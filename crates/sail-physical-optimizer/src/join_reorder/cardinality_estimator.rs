@@ -2555,4 +2555,92 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_estimate_join_cardinality_for_type_non_inner_bounds() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let mut graph = QueryGraph::new();
+        for id in 0..2 {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.num_rows = Precision::Exact(100);
+            stats.column_statistics[0].distinct_count = Precision::Exact(100);
+            graph.add_relation(RelationNode::new(
+                Arc::new(EmptyExec::new(schema.clone())),
+                id,
+                100.0,
+                100.0,
+                stats,
+            ));
+        }
+        let eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::Eq,
+            Arc::new(Column::new("k", 0)),
+        ));
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            eq,
+            JoinType::Inner,
+            vec![(
+                StableColumn {
+                    relation_id: 0,
+                    column_index: 0,
+                    name: "R0.C0".to_string(),
+                },
+                StableColumn {
+                    relation_id: 1,
+                    column_index: 0,
+                    name: "R1.C0".to_string(),
+                },
+            )],
+        ))?;
+
+        let mut estimator = CardinalityEstimator::new(graph);
+        let l = JoinSet::new_singleton(0)?;
+        let r = JoinSet::new_singleton(1)?;
+
+        // With D=100, inner = left_card * right_card / 100.
+        // Table: (left_card, right_card, join_type, expected)
+        let cases = [
+            // Low multiplicity: left=100, right=20 -> inner=20
+            (100.0, 20.0, JoinType::Inner, 20.0),
+            (100.0, 20.0, JoinType::Left, 100.0),
+            (100.0, 20.0, JoinType::Right, 20.0),
+            (100.0, 20.0, JoinType::LeftSemi, 20.0),
+            (100.0, 20.0, JoinType::RightSemi, 20.0),
+            (100.0, 20.0, JoinType::LeftAnti, 80.0),
+            (100.0, 20.0, JoinType::RightAnti, 10.0), // match_ratio=1.0 clamped to 0.5
+            // High multiplicity: left=50, right=1000 -> inner=500
+            (50.0, 1000.0, JoinType::Left, 500.0),
+            (50.0, 1000.0, JoinType::Right, 1000.0),
+            (50.0, 1000.0, JoinType::LeftSemi, 50.0),
+            (50.0, 1000.0, JoinType::RightSemi, 500.0),
+            (50.0, 1000.0, JoinType::LeftAnti, 25.0), // match_ratio=10.0 clamped to 0.5
+            (50.0, 1000.0, JoinType::RightAnti, 500.0), // match_ratio=0.5
+            // Empty inputs
+            (0.0, 100.0, JoinType::Left, 0.0),
+            (0.0, 100.0, JoinType::Right, 100.0),
+            (0.0, 100.0, JoinType::LeftSemi, 0.0),
+            (0.0, 100.0, JoinType::RightSemi, 0.0),
+            (0.0, 100.0, JoinType::LeftAnti, 0.0),
+            (0.0, 100.0, JoinType::RightAnti, 100.0),
+            (100.0, 0.0, JoinType::Left, 100.0),
+            (100.0, 0.0, JoinType::Right, 0.0),
+            (100.0, 0.0, JoinType::LeftSemi, 0.0),
+            (100.0, 0.0, JoinType::RightSemi, 0.0),
+            (100.0, 0.0, JoinType::LeftAnti, 100.0),
+            (100.0, 0.0, JoinType::RightAnti, 0.0),
+        ];
+
+        for (left_card, right_card, join_type, expected) in cases {
+            let actual = estimator
+                .estimate_join_cardinality_for_type(l, r, left_card, right_card, join_type);
+            assert!(
+                (actual - expected).abs() <= 1e-9,
+                "left={left_card}, right={right_card}, join_type={join_type:?}: expected={expected}, actual={actual}"
+            );
+        }
+        Ok(())
+    }
 }

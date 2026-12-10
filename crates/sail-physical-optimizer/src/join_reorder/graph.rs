@@ -749,4 +749,75 @@ mod tests {
         // Non-preserved leaf R cannot join D directly before LEFT JOIN
         assert!(!graph.is_join_pair_legal(r, d, &[]));
     }
+
+    #[test]
+    fn test_right_preserving_non_inner_join_legality() {
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::expressions::Column;
+
+        let dummy_filter =
+            Arc::new(Column::new("col1", 0)) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
+
+        for join_type in [JoinType::Right, JoinType::RightSemi, JoinType::RightAnti] {
+            let mut graph = QueryGraph::new();
+            for relation_id in 0..3 {
+                graph.add_relation(create_test_relation(relation_id));
+            }
+            // Edge 0: R (0, non-preserved) RIGHT/RIGHT_SEMI/RIGHT_ANTI JOIN S (1, preserved)
+            graph
+                .add_edge(JoinEdge::new(
+                    JoinSet::new_singleton(0).unwrap(),
+                    JoinSet::new_singleton(1).unwrap(),
+                    dummy_filter.clone(),
+                    join_type,
+                    vec![],
+                ))
+                .unwrap();
+            // Edge 1: S (1, preserved) INNER JOIN D (2)
+            graph
+                .add_edge(JoinEdge::new(
+                    JoinSet::new_singleton(1).unwrap(),
+                    JoinSet::new_singleton(2).unwrap(),
+                    dummy_filter.clone(),
+                    JoinType::Inner,
+                    vec![],
+                ))
+                .unwrap();
+
+            let r = JoinSet::new_singleton(0).unwrap();
+            let s = JoinSet::new_singleton(1).unwrap();
+            let d = JoinSet::new_singleton(2).unwrap();
+            let sd = s | d;
+
+            // Preserved-side inner join S INNER JOIN D first is legal
+            assert!(
+                graph.is_join_pair_legal(s, d, &[1]),
+                "{join_type:?}: S ⋈ D should be legal"
+            );
+            // R <join_type> (S ⋈ D) is legal
+            assert!(
+                graph.is_join_pair_legal(r, sd, &[0]),
+                "{join_type:?}: R join (S ⋈ D) should be legal"
+            );
+            // Reversed orientation (S ⋈ D) <join_type> R is illegal
+            assert!(
+                !graph.is_join_pair_legal(sd, r, &[0]),
+                "{join_type:?}: reversed orientation must be illegal"
+            );
+            // Premature join of non-preserved leaf R with D before edge 0 is illegal
+            assert!(
+                !graph.is_join_pair_legal(r, d, &[]),
+                "{join_type:?}: non-preserved leaf R cannot join D prematurely"
+            );
+            assert!(
+                !graph.is_join_pair_legal(d, r, &[]),
+                "{join_type:?}: non-preserved leaf R cannot join D prematurely (swapped)"
+            );
+            // Mixing non-inner edge 0 with inner edge 1 in a single join is illegal
+            assert!(
+                !graph.is_join_pair_legal(r, sd, &[0, 1]),
+                "{join_type:?}: mixing non-inner and inner edges must be illegal"
+            );
+        }
+    }
 }
