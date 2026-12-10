@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 
 
 def test_set_current_database_with_dashes(spark: SparkSession, unity_rest_url: str) -> None:
+    spark.sql(f"CREATE SCHEMA IF NOT EXISTS {DEFAULT_CATALOG}.`default`")
+    prev_catalog = spark.sql("SELECT current_catalog()").collect()[0][0]
+    prev_db = spark.sql("SELECT current_database()").collect()[0][0]
     # Create the schema outside Sail, like a schema that already exists in the catalog.
     name = "dash-current-db-unity"
     response = requests.post(
@@ -36,10 +39,14 @@ def test_set_current_database_with_dashes(spark: SparkSession, unity_rest_url: s
         spark.sql(f"USE SCHEMA {DEFAULT_CATALOG}.`{name}`")
         assert spark.sql("SELECT current_database()").collect()[0][0] == f"{DEFAULT_CATALOG}.`{name}`"
     finally:
-        requests.delete(
-            f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{name}', safe='')}",
-            timeout=10,
-        ).raise_for_status()
+        try:
+            spark.sql(f"USE CATALOG `{prev_catalog}`")
+            spark.sql(f"USE SCHEMA {prev_db}")
+        finally:
+            requests.delete(
+                f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{name}', safe='')}",
+                timeout=10,
+            ).raise_for_status()
 
 
 def test_unity_four_part_relation_wildcard_and_dml(
@@ -110,6 +117,8 @@ def test_unity_four_part_relation_wildcard_and_dml(
     spark.sql(f"TRUNCATE TABLE {three_part}")
     assert spark.sql(f"SELECT count(*) FROM {three_part}").collect()[0][0] == 0
 
+    spark.sql(f"CREATE SCHEMA IF NOT EXISTS {DEFAULT_CATALOG}.`default`")
+    prev_catalog = spark.sql("SELECT current_catalog()").collect()[0][0]
     prev_db = spark.sql("SELECT current_database()").collect()[0][0]
     try:
         spark.sql(f"USE SCHEMA {DEFAULT_CATALOG}.{database}")
@@ -121,4 +130,5 @@ def test_unity_four_part_relation_wildcard_and_dml(
         spark.sql("TRUNCATE TABLE four_part_items")
         assert spark.sql("SELECT count(*) FROM four_part_items").collect()[0][0] == 0
     finally:
+        spark.sql(f"USE CATALOG `{prev_catalog}`")
         spark.sql(f"USE SCHEMA {prev_db}")

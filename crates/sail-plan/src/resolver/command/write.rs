@@ -54,7 +54,10 @@ use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::listing::format_partition_scalar_value;
 use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
-use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
+use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::{
+    cast_timestamp_ntz_to_ltz, session_wall_clock,
+};
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_plan::barrier::BarrierNode;
@@ -763,17 +766,13 @@ impl PlanResolver<'_> {
                                     ));
                                 }
                             }
-                            let mut combined_options = vec![OptionLayer::TablePropertyList {
-                                items: resolved.info.properties.clone(),
-                            }];
-                            combined_options.extend(sink_info.options.clone());
                             let overwrite_schema = Self::resolve_boolean_write_option(
-                                &combined_options,
+                                &sink_info.options,
                                 &["overwriteSchema", "overwrite_schema"],
                             )?
                             .unwrap_or(false);
                             let merge_schema = Self::resolve_boolean_write_option(
-                                &combined_options,
+                                &sink_info.options,
                                 &["mergeSchema", "merge_schema"],
                             )?
                             .unwrap_or(false);
@@ -784,7 +783,7 @@ impl PlanResolver<'_> {
                             }
                             let dynamic_partition_overwrite =
                                 Self::resolve_delta_partition_overwrite_mode(
-                                    &combined_options,
+                                    &sink_info.options,
                                     self.config.dynamic_partition_overwrite,
                                 )?;
                             if dynamic_partition_overwrite
@@ -867,12 +866,8 @@ impl PlanResolver<'_> {
                 let schema_for_cond = if matches!(mode, WriteMode::TruncateIf { .. }) {
                     if let Some(info) = info.as_ref() {
                         if info.format.eq_ignore_ascii_case("delta") {
-                            let mut combined_options = vec![OptionLayer::TablePropertyList {
-                                items: info.properties.clone(),
-                            }];
-                            combined_options.extend(sink_info.options.clone());
                             let merge_schema = Self::resolve_boolean_write_option(
-                                &combined_options,
+                                &sink_info.options,
                                 &["mergeSchema", "merge_schema"],
                             )?
                             .unwrap_or(false);
@@ -1921,19 +1916,15 @@ impl PlanResolver<'_> {
         )?;
         let is_delta = existing.format.eq_ignore_ascii_case("delta");
         let is_iceberg = existing.format.eq_ignore_ascii_case("iceberg");
-        let mut combined_options = vec![OptionLayer::TablePropertyList {
-            items: existing.properties.clone(),
-        }];
-        combined_options.extend(sink_info.options.clone());
         let delta_merge_schema = is_delta
             && Self::resolve_boolean_write_option(
-                &combined_options,
+                &sink_info.options,
                 &["mergeSchema", "merge_schema"],
             )?
             .unwrap_or(false);
         let delta_overwrite_schema = is_delta
             && Self::resolve_boolean_write_option(
-                &combined_options,
+                &sink_info.options,
                 &["overwriteSchema", "overwrite_schema"],
             )?
             .unwrap_or(false)
@@ -1955,7 +1946,7 @@ impl PlanResolver<'_> {
         }
         let iceberg_merge_schema = is_iceberg
             && Self::resolve_boolean_write_option(
-                &combined_options,
+                &sink_info.options,
                 &["mergeSchema", "merge_schema", "merge-schema"],
             )?
             .unwrap_or(false);
@@ -3429,10 +3420,9 @@ impl PlanResolver<'_> {
         }
     }
 
-    /// Casts a value to the type of its table column. Spark takes the wall-clock time of a
-    /// TIMESTAMP value in the session time zone for a TIMESTAMP_NTZ column, and Arrow in UTC.
-    // TODO: Spark does the same for nested TIMESTAMP_NTZ fields, which still take the UTC
-    //  wall-clock time here.
+    /// Casts a value to the type of its table column, interpreting session-local wall-clock
+    /// conversions (`TIMESTAMP <-> TIMESTAMP_NTZ`, `DATE -> TIMESTAMP`, and `STRING -> TIMESTAMP`)
+    /// in the session time zone rather than Arrow's UTC default.
     pub(super) fn cast_to_column(
         &self,
         expr: Expr,
@@ -3452,6 +3442,45 @@ impl PlanResolver<'_> {
         Ok(match (expr.get_type(schema)?, data_type) {
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
                 session_wall_clock(expr, data_type, &self.config.session_timezone_label())
+            }
+            (DataType::Timestamp(_, None), DataType::Timestamp(TimeUnit::Microsecond, Some(_))) => {
+                let localized =
+                    cast_timestamp_ntz_to_ltz(expr, &self.config.session_timezone, false);
+                if localized.get_type(schema)? == *data_type {
+                    localized
+                } else {
+                    cast(localized, data_type.clone())
+                }
+            }
+            (
+                DataType::Date32 | DataType::Date64,
+                DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+            ) => {
+                let ntz = cast(expr, DataType::Timestamp(TimeUnit::Microsecond, None));
+                let localized =
+                    cast_timestamp_ntz_to_ltz(ntz, &self.config.session_timezone, false);
+                if localized.get_type(schema)? == *data_type {
+                    localized
+                } else {
+                    cast(localized, data_type.clone())
+                }
+            }
+            (
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                DataType::Timestamp(TimeUnit::Microsecond, tz),
+            ) => {
+                let parsed = Arc::new(ScalarUDF::new_from_impl(Timestamp::try_new(
+                    tz.as_ref()
+                        .map(|_| Arc::clone(&self.config.session_timezone)),
+                    self.config.ansi_mode,
+                    false,
+                )?))
+                .call(vec![expr]);
+                if parsed.get_type(schema)? == *data_type {
+                    parsed
+                } else {
+                    cast(parsed, data_type.clone())
+                }
             }
             _ => expr.cast_to(data_type, schema)?,
         })
@@ -4481,20 +4510,6 @@ impl PlanResolver<'_> {
                 for (key, value) in items.iter().rev() {
                     if matches_key(key) {
                         return Some((key.as_str(), value.as_str()));
-                    }
-                }
-            }
-        }
-        for layer in options.iter().rev() {
-            if let OptionLayer::TablePropertyList { items } = layer {
-                for (key, value) in items.iter().rev() {
-                    if key
-                        .get(..7)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("option."))
-                        && let Some(rest) = key.get(7..)
-                        && matches_key(rest)
-                    {
-                        return Some((rest, value.as_str()));
                     }
                 }
             }

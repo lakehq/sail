@@ -389,7 +389,8 @@ def test_delta_wire_ordered_boolean_options_and_empty_value(spark, tmp_path):
             extra_df.write.format("delta").mode("append").option("mergeSchema", bad_bool).save(str(path))
 
     # Empty string `""` option values (`empty_tag=""` and `userMetadata=""`) survive wire serialization,
-    # and explicit writer `.option("mergeschema", "false")` overrides table-level `OPTIONS ('mergeSchema' = 'true')`.
+    # creation-time `.option("mergeSchema", "true")` does not make future `saveAsTable` appends auto-merge,
+    # and explicit writer `.option("mergeschema", "true")` evolves the table schema.
     tbl = "delta_empty_option_wire_tbl"
     empty_opt_path = tmp_path / "empty_opt_tbl"
     try:
@@ -410,18 +411,21 @@ def test_delta_wire_ordered_boolean_options_and_empty_value(spark, tmp_path):
             for line in (empty_opt_path / "_delta_log" / "00000000000000000000.json").read_text().splitlines()
         ]
         assert next(a["commitInfo"]["userMetadata"] for a in commit0 if "commitInfo" in a) == ""
-        with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|extra)"):
-            (
-                spark.createDataFrame([(2, "blocked")], "id INT, extra STRING")
-                .write.format("delta")
-                .mode("append")
-                .option("mergeschema", "false")
-                .saveAsTable(tbl)
-            )
+        for blocked_writer in (
+            spark.createDataFrame([(2, "blocked")], "id INT, extra STRING")
+            .write.format("delta")
+            .mode("append")
+            .option("mergeschema", "false"),
+            spark.createDataFrame([(2, "blocked")], "id INT, extra STRING").write.format("delta").mode("append"),
+        ):
+            with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|extra)"):
+                blocked_writer.saveAsTable(tbl)
         (
             spark.createDataFrame([(3, "evolved")], "id INT, extra STRING")
             .write.format("delta")
             .mode("append")
+            .option("mergeschema", "false")
+            .option("mergeschema", "true")
             .saveAsTable(tbl)
         )
         named_v0 = spark.read.option("versionasof", "0").table(tbl).collect()

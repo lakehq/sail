@@ -3940,9 +3940,8 @@ fn validate_existing_delta_create_table_column_metadata(
         .metadata()
         .parse_schema()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let normalized_declared = strip_column_mapping_metadata(&normalize_delta_schema(&Arc::new(
-        declared_arrow.clone(),
-    )));
+    let normalized_declared =
+        strip_column_mapping_metadata(&normalize_delta_schema(&Arc::new(declared_arrow.clone())));
     let mut declared_kernel = StructType::try_from(normalized_declared.as_ref())
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     declared_kernel = inject_generation_expressions(

@@ -517,11 +517,13 @@ def test_sliced_null_masked_containers_non_null_targets_and_arrow_timestamp_dst_
             f"""
             CREATE TABLE {nn_tbl} (
                 id INT,
-                s_top STRUCT<x: INT NOT NULL>,
+                s_slice STRUCT<x: INT NOT NULL>,
+                s_top STRUCT<x: INT>,
                 s_fsl ARRAY<STRUCT<x: INT NOT NULL>>,
                 s_lv ARRAY<STRUCT<x: INT NOT NULL>>,
                 s_map MAP<STRING, STRUCT<x: INT NOT NULL>>,
-                s_dict STRUCT<x: INT NOT NULL>
+                s_dict STRUCT<x: INT>,
+                s_dict_nn STRUCT<x: INT NOT NULL>
             )
             USING DELTA
             LOCATION '{nn_loc}'
@@ -534,15 +536,24 @@ def test_sliced_null_masked_containers_non_null_targets_and_arrow_timestamp_dst_
             SELECT
                 0,
                 named_struct('x', CAST(NULL AS INT)),
+                named_struct('x', CAST(NULL AS INT)),
                 array(named_struct('x', CAST(NULL AS INT))),
                 array(named_struct('x', CAST(NULL AS INT))),
                 map('k', named_struct('x', CAST(NULL AS INT))),
+                named_struct('x', CAST(NULL AS INT)),
                 named_struct('x', CAST(NULL AS INT))
             WHERE false
             """
         )
 
         str_struct_type = pa.struct([pa.field("X", pa.string(), nullable=True)])
+        # Sliced StructArray where sliced-off slot 0 holds `"unparseable"` and active rows hold `"10"`, `"11"`.
+        s_slice_full = pa.StructArray.from_arrays(
+            [pa.array(["unparseable", "10", "11"], type=pa.string())],
+            fields=list(str_struct_type),
+            mask=pa.array([True, False, False], type=pa.bool_()),
+        )
+        s_slice = s_slice_full.slice(1, 2)
         # Row 1 is a null outer struct whose underlying child buffer holds `"unparseable"`.
         s_top = pa.StructArray.from_arrays(
             [pa.array(["10", "unparseable"], type=pa.string())],
@@ -580,32 +591,47 @@ def test_sliced_null_masked_containers_non_null_targets_and_arrow_timestamp_dst_
             [pa.py_buffer(b"\x01"), pa.array([0, 1, 2], type=pa.int32()).buffers()[1]],
             children=[map_entries],
         )
-        # DictionaryArray where dictionary index 0 is unreferenced and holds `"unused_bad"`.
-        s_dict = pa.DictionaryArray.from_arrays(
-            pa.array([1, None], type=pa.int8()),
-            pa.StructArray.from_arrays(
-                [pa.array(["unused_bad", "50"], type=pa.string())],
-                fields=list(str_struct_type),
-            ),
+        # DictionaryArray where dictionary index 0 is unreferenced (`"unused_bad"`) and row 1 is null.
+        dict_values = pa.StructArray.from_arrays(
+            [pa.array(["unused_bad", "50"], type=pa.string())],
+            fields=list(str_struct_type),
         )
+        s_dict = pa.DictionaryArray.from_arrays(pa.array([1, None], type=pa.int8()), dict_values)
+        # DictionaryArray into `STRUCT<x: INT NOT NULL>` where unreferenced slot 0 holds `"unused_bad"`.
+        s_dict_nn = pa.DictionaryArray.from_arrays(pa.array([1, 1], type=pa.int8()), dict_values)
         nn_arrow = pa.Table.from_arrays(
-            [pa.array([1, 2], type=pa.int32()), s_top, s_fsl, s_lv, s_map, s_dict],
-            names=["id", "s_top", "s_fsl", "s_lv", "s_map", "s_dict"],
+            [pa.array([1, 2], type=pa.int32()), s_slice, s_top, s_fsl, s_lv, s_map, s_dict, s_dict_nn],
+            names=["id", "s_slice", "s_top", "s_fsl", "s_lv", "s_map", "s_dict", "s_dict_nn"],
         )
         nn_src = write_arrow_file(tmp_path / "arrow_nn_masked_src", nn_arrow)
-        spark.read.format("arrow").load(str(nn_src)).write.format("delta").mode("append").save(str(nn_dir))
+        nn_df = spark.read.format("arrow").load(str(nn_src))
+        # Path-based `.save(path)` enforces `allowImplicitConversions = false` and rejects String -> Int leaves.
+        with pytest.raises(Exception, match="Schema mismatch"):
+            nn_df.write.format("delta").mode("append").save(str(nn_dir))
+        nn_df.write.format("delta").mode("append").saveAsTable(nn_tbl)
 
         nn_rows = spark.sql(f"SELECT * FROM {nn_tbl} ORDER BY id").collect()  # noqa: S608
         assert nn_rows == [
             Row(
                 id=1,
+                s_slice=Row(x=10),
                 s_top=Row(x=10),
                 s_fsl=[Row(x=20)],
                 s_lv=[Row(x=30)],
                 s_map={"m1": Row(x=40)},
                 s_dict=Row(x=50),
+                s_dict_nn=Row(x=50),
             ),
-            Row(id=2, s_top=None, s_fsl=None, s_lv=None, s_map=None, s_dict=None),
+            Row(
+                id=2,
+                s_slice=Row(x=11),
+                s_top=None,
+                s_fsl=None,
+                s_lv=None,
+                s_map=None,
+                s_dict=None,
+                s_dict_nn=Row(x=50),
+            ),
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {nn_tbl}")
@@ -627,7 +653,13 @@ def test_sliced_null_masked_containers_non_null_targets_and_arrow_timestamp_dst_
                     from_str: TIMESTAMP,
                     from_date: TIMESTAMP,
                     from_ms_utc: TIMESTAMP
-                >
+                >,
+                arr ARRAY<STRUCT<
+                    from_ntz: TIMESTAMP,
+                    from_str: TIMESTAMP,
+                    from_date: TIMESTAMP,
+                    from_ms_utc: TIMESTAMP
+                >>
             )
             USING DELTA
             LOCATION '{dst_loc}'
@@ -642,12 +674,16 @@ def test_sliced_null_masked_containers_non_null_targets_and_arrow_timestamp_dst_
             ],
             names=["from_ntz", "from_str", "from_date", "from_ms_utc"],
         )
+        dst_arr = pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), dst_struct)
         dst_arrow = pa.Table.from_arrays(
-            [pa.array([1], type=pa.int32()), dst_struct],
-            names=["id", "s"],
+            [pa.array([1], type=pa.int32()), dst_struct, dst_arr],
+            names=["id", "s", "arr"],
         )
         dst_src = write_arrow_file(tmp_path / "arrow_dst_src", dst_arrow)
-        spark.read.format("arrow").load(str(dst_src)).write.format("delta").mode("append").save(str(dst_dir))
+        dst_df = spark.read.format("arrow").load(str(dst_src))
+        with pytest.raises(Exception, match="Schema mismatch"):
+            dst_df.write.format("delta").mode("append").save(str(dst_dir))
+        dst_df.write.format("delta").mode("append").saveAsTable(dst_tbl)
 
         epoch_row = spark.sql(
             f"""
@@ -655,16 +691,27 @@ def test_sliced_null_masked_containers_non_null_targets_and_arrow_timestamp_dst_
                 unix_timestamp(s.from_ntz) AS ntz_ep,
                 unix_timestamp(s.from_str) AS str_ep,
                 unix_timestamp(s.from_date) AS date_ep,
-                unix_timestamp(s.from_ms_utc) AS ms_ep
+                unix_timestamp(s.from_ms_utc) AS ms_ep,
+                unix_timestamp(arr[0].from_ntz) AS arr_ntz_ep,
+                unix_timestamp(arr[0].from_str) AS arr_str_ep,
+                unix_timestamp(arr[0].from_date) AS arr_date_ep,
+                unix_timestamp(arr[0].from_ms_utc) AS arr_ms_ep
             FROM {dst_tbl}
             """  # noqa: S608
         ).first()
-        assert (epoch_row.ntz_ep, epoch_row.str_ep, epoch_row.date_ep, epoch_row.ms_ep) == (
+        expected_epochs = (
             1730622600,
             1730622600,
             1721026800,
             1730622600,
         )
+        assert (epoch_row.ntz_ep, epoch_row.str_ep, epoch_row.date_ep, epoch_row.ms_ep) == expected_epochs
+        assert (
+            epoch_row.arr_ntz_ep,
+            epoch_row.arr_str_ep,
+            epoch_row.arr_date_ep,
+            epoch_row.arr_ms_ep,
+        ) == expected_epochs
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
         spark.sql(f"DROP TABLE IF EXISTS {dst_tbl}")

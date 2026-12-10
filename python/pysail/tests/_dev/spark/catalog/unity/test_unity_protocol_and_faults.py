@@ -3440,16 +3440,17 @@ def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
             assert len(csu_reconcile_gets) == 4, f"expected reconciliation GET 500s: {csu_reconcile_gets}"
             assert _rows(spark_a, f"SELECT id, val FROM {tbl} ORDER BY id") == [(1, "init"), (99, "concurrent")]
 
-            # 3. Catalog-managed ALTER TABLE hitting real concurrent 409 in local-cluster:
-            #    must NOT retry (0 retries) and the property must remain unset!
+            # 3. Catalog-managed ALTER TABLE hitting real concurrent metadata-conflict 409 in local-cluster:
+            #    must NOT retry (0 retries) and the losing property must remain unset!
             proxy.reset()
+            win_sql = f"ALTER TABLE {tbl} SET TBLPROPERTIES ('concurrent_winner_prop' = 'won')"
             proxy.add_rule(
                 FaultRule(
                     "main",
                     "POST",
                     is_table_delta_path,
                     "before_forward",
-                    callback=lambda: spark_b.sql(f"INSERT INTO {tbl} VALUES (100, 'concurrent_alter')").collect(),
+                    callback=lambda: spark_b.sql(win_sql).collect(),
                     remaining=1,
                 )
             )
@@ -3460,9 +3461,9 @@ def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
             assert _rows(spark_a, f"SELECT id, val FROM {tbl} ORDER BY id") == [
                 (1, "init"),
                 (99, "concurrent"),
-                (100, "concurrent_alter"),
             ]
             props = {r.key: r.value for r in spark_a.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
+            assert props.get("concurrent_winner_prop") == "won", props
             assert "cluster_nr_prop" not in props, props
     finally:
         proxy.close()
