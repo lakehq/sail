@@ -93,7 +93,9 @@ impl MokaFileRangeCache {
 
     pub(crate) fn insert(&self, key: FileRangeCacheKey, bytes: Bytes) {
         if self.max_entry_size.is_none_or(|limit| bytes.len() <= limit) {
-            self.cache.insert(key, bytes);
+            // Copy into an independently sized buffer so coalesced/batched reads do not retain
+            // a larger backing allocation beyond what the cache weigher accounts for.
+            self.cache.insert(key, Bytes::copy_from_slice(&bytes));
         }
     }
 }

@@ -1260,16 +1260,23 @@ impl AsyncFileReader for ScopedParquetFileReader {
             }
 
             if !missing_ranges.is_empty() {
+                let had_cache_hits = missing_ranges.len() < ranges.len();
                 let fetched = self.inner.get_byte_ranges(missing_ranges.clone()).await?;
                 let (post_version, post_policy, _) =
                     self.scope.sample_read_snapshot(&self.object_meta.location);
-                let cache_scoped_key = if can_cache_after_read_fetch(
+                let policy_valid = can_cache_after_read_fetch(
                     pre_version,
                     &pre_policy,
                     pre_cold,
                     post_version,
                     &post_policy,
-                ) {
+                );
+                if !policy_valid && had_cache_hits {
+                    // The read route changed while fetching missing ranges; discard hits from the
+                    // previous route and refetch the entire batch consistently.
+                    return self.inner.get_byte_ranges(ranges).await;
+                }
+                let cache_scoped_key = if policy_valid {
                     pre_scoped_key.or_else(|| {
                         self.scope
                             .scoped_key_for_policy(&post_policy, &self.object_meta.location)
