@@ -928,8 +928,6 @@ def test_rewrite_data_files_options_delete_thresholds_group_limits_and_sequence(
                 f"CALL system.rewrite_data_files('{table}', options => map('rewrite-job-order', 'bad'))"
             ).collect()
         with pytest.raises(Exception, match="Cannot find partition spec"):
-            spark.sql(
-                f"CALL system.rewrite_data_files('{table}', options => map('output-spec-id', '99'))"
-            ).collect()
+            spark.sql(f"CALL system.rewrite_data_files('{table}', options => map('output-spec-id', '99'))").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

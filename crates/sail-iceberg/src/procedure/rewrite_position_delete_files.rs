@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
@@ -685,6 +685,52 @@ pub(crate) struct RewritePositionDeleteFiles {
     raw_options: RawRewriteOptions,
     predicate: Option<Predicate>,
     batch_filter: Option<Vec<Vec<DeleteFileIdentity>>>,
+    memory_tracker: Option<Arc<CoordinatorMemoryTracker>>,
+}
+
+struct TrackedPartialProgressBatches {
+    batches: VecDeque<(Vec<Vec<DeleteFileIdentity>>, usize)>,
+    guard: MemoryGuard,
+}
+
+impl TrackedPartialProgressBatches {
+    fn empty(tracker: Arc<CoordinatorMemoryTracker>) -> Self {
+        Self {
+            batches: VecDeque::new(),
+            guard: MemoryGuard::new(tracker),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.batches.is_empty()
+    }
+}
+
+fn estimate_delete_file_identity_bytes(id: &DeleteFileIdentity) -> usize {
+    std::mem::size_of::<DeleteFileIdentity>().saturating_add(id.file_path.len())
+}
+
+fn is_fatal_partial_progress_error(error: &DataFusionError) -> bool {
+    match error {
+        DataFusionError::Internal(_)
+        | DataFusionError::NotImplemented(_)
+        | DataFusionError::ResourcesExhausted(_) => true,
+        DataFusionError::External(source) => {
+            source
+                .downcast_ref::<sail_common_datafusion::error::CommitStateUnknownError>()
+                .is_some()
+                || source
+                    .downcast_ref::<sail_catalog::error::CatalogError>()
+                    .is_some_and(|err| {
+                        matches!(
+                            err,
+                            sail_catalog::error::CatalogError::CommitStateUnknown(_)
+                        )
+                    })
+        }
+        DataFusionError::Context(_, inner) => is_fatal_partial_progress_error(inner),
+        _ => false,
+    }
 }
 
 pub(super) async fn plan_predicate(
@@ -732,6 +778,7 @@ impl RewritePositionDeleteFiles {
             raw_options,
             predicate,
             batch_filter: None,
+            memory_tracker: None,
         })
     }
 
@@ -754,25 +801,31 @@ impl RewritePositionDeleteFiles {
             )
             .await;
         }
+        let memory_tracker =
+            CoordinatorMemoryTracker::new(ctx.memory_pool(), MAX_MATERIALIZED_BYTES);
         let (store, metadata) =
             load_commit_metadata(ctx, table_url, table_properties, lakehouse_table).await?;
-        let batches = self
-            .plan_partial_progress_batches(ctx, &store, &metadata)
+        let mut planned = self
+            .plan_partial_progress_batches(&store, &metadata, Arc::clone(&memory_tracker))
             .await?;
-        if batches.is_empty() {
+        if planned.is_empty() {
             return build_output(output_schema, 0, 0, 0, 0);
         }
         let mut total_rewritten_files: usize = 0;
         let mut total_added_files: usize = 0;
         let mut total_rewritten_bytes: u64 = 0;
         let mut total_added_bytes: u64 = 0;
-        for batch_groups in batches {
+        let mut succeeded_batches: usize = 0;
+        let mut first_error: Option<DataFusionError> = None;
+
+        while let Some((batch_groups, batch_bytes)) = planned.batches.pop_front() {
             let batch_op = Self {
                 raw_options: self.raw_options.clone(),
                 predicate: self.predicate.clone(),
                 batch_filter: Some(batch_groups),
+                memory_tracker: Some(Arc::clone(&memory_tracker)),
             };
-            let batch_output = commit_snapshot_operation(
+            let result = commit_snapshot_operation(
                 ctx,
                 table_url,
                 table_properties,
@@ -780,25 +833,54 @@ impl RewritePositionDeleteFiles {
                 batch_op,
                 output_schema.clone(),
             )
-            .await?;
-            let (rewritten_files, added_files, rewritten_bytes, added_bytes) =
-                extract_output_counts(&batch_output)?;
-            total_rewritten_files = total_rewritten_files
-                .checked_add(rewritten_files)
-                .ok_or_else(|| {
-                    DataFusionError::Execution("Rewritten delete file count overflow".into())
-                })?;
-            total_added_files = total_added_files.checked_add(added_files).ok_or_else(|| {
-                DataFusionError::Execution("Added delete file count overflow".into())
-            })?;
-            total_rewritten_bytes = total_rewritten_bytes
-                .checked_add(rewritten_bytes)
-                .ok_or_else(|| {
-                    DataFusionError::Execution("Rewritten delete byte count overflow".into())
-                })?;
-            total_added_bytes = total_added_bytes.checked_add(added_bytes).ok_or_else(|| {
-                DataFusionError::Execution("Added delete byte count overflow".into())
-            })?;
+            .await;
+            planned.guard.shrink_by(batch_bytes);
+            match result {
+                Ok(batch_output) => {
+                    let (rewritten_files, added_files, rewritten_bytes, added_bytes) =
+                        extract_output_counts(&batch_output)?;
+                    total_rewritten_files = total_rewritten_files
+                        .checked_add(rewritten_files)
+                        .ok_or_else(|| {
+                            DataFusionError::Execution(
+                                "Rewritten delete file count overflow".into(),
+                            )
+                        })?;
+                    total_added_files =
+                        total_added_files.checked_add(added_files).ok_or_else(|| {
+                            DataFusionError::Execution("Added delete file count overflow".into())
+                        })?;
+                    total_rewritten_bytes = total_rewritten_bytes
+                        .checked_add(rewritten_bytes)
+                        .ok_or_else(|| {
+                            DataFusionError::Execution(
+                                "Rewritten delete byte count overflow".into(),
+                            )
+                        })?;
+                    total_added_bytes =
+                        total_added_bytes.checked_add(added_bytes).ok_or_else(|| {
+                            DataFusionError::Execution("Added delete byte count overflow".into())
+                        })?;
+                    succeeded_batches += 1;
+                }
+                Err(error) => {
+                    if is_fatal_partial_progress_error(&error) {
+                        return Err(error);
+                    }
+                    log::warn!(
+                        "rewrite_position_delete_files partial-progress batch failed and will be skipped: {error}"
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        drop(planned);
+        if succeeded_batches == 0
+            && let Some(error) = first_error
+        {
+            return Err(error);
         }
         build_output(
             output_schema,
@@ -811,12 +893,12 @@ impl RewritePositionDeleteFiles {
 
     async fn plan_partial_progress_batches(
         &self,
-        ctx: &TaskContext,
         store: &StoreContext,
         metadata: &TableMetadata,
-    ) -> Result<Vec<Vec<Vec<DeleteFileIdentity>>>> {
+        memory_tracker: Arc<CoordinatorMemoryTracker>,
+    ) -> Result<TrackedPartialProgressBatches> {
         let Some(parent) = metadata.current_snapshot() else {
-            return Ok(vec![]);
+            return Ok(TrackedPartialProgressBatches::empty(memory_tracker));
         };
         if parent.key_id.is_some() || !metadata.encryption_keys.is_empty() {
             return not_impl_err!(
@@ -825,7 +907,7 @@ impl RewritePositionDeleteFiles {
         }
         let options = resolve_options(&self.raw_options, &metadata.properties)?;
         if metadata.format_version == FormatVersion::V1 {
-            return Ok(vec![]);
+            return Ok(TrackedPartialProgressBatches::empty(memory_tracker));
         }
         if metadata.format_version != FormatVersion::V3 {
             validate_v2_delete_format(&metadata.properties)?;
@@ -837,8 +919,6 @@ impl RewritePositionDeleteFiles {
             .map(|spec| (spec.spec_id(), spec))
             .collect();
         let mut read_budget = ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES);
-        let memory_tracker =
-            CoordinatorMemoryTracker::new(ctx.memory_pool(), MAX_MATERIALIZED_BYTES);
         let delete_manifests = scan_manifests_with_budget(
             store,
             metadata,
@@ -850,7 +930,7 @@ impl RewritePositionDeleteFiles {
         )
         .await?;
         if delete_manifests.is_empty() {
-            return Ok(vec![]);
+            return Ok(TrackedPartialProgressBatches::empty(memory_tracker));
         }
         let mut matching_candidates = Vec::new();
         let mut candidates_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
@@ -913,13 +993,15 @@ impl RewritePositionDeleteFiles {
             drop(manifest_guard);
         }
         if matching_candidates.is_empty() {
-            return Ok(vec![]);
+            return Ok(TrackedPartialProgressBatches::empty(memory_tracker));
         }
         let planned_groups = select_delete_groups(matching_candidates, &options)?;
-        Ok(partition_groups_for_partial_progress(
-            &planned_groups,
+        partition_groups_for_partial_progress_tracked(
+            planned_groups,
             self.raw_options.partial_progress_max_commits,
-        ))
+            candidates_guard,
+            memory_tracker,
+        )
     }
 
     pub(crate) async fn prepare(
@@ -930,7 +1012,9 @@ impl RewritePositionDeleteFiles {
         metadata: &TableMetadata,
         output_schema: SchemaRef,
     ) -> Result<PreparedPositionDeleteRewrite> {
-        let tracker = CoordinatorMemoryTracker::new(ctx.memory_pool(), MAX_MATERIALIZED_BYTES);
+        let tracker = self.memory_tracker.clone().unwrap_or_else(|| {
+            CoordinatorMemoryTracker::new(ctx.memory_pool(), MAX_MATERIALIZED_BYTES)
+        });
         self.prepare_with_limits(
             ctx,
             store,
@@ -2267,29 +2351,57 @@ fn select_delete_groups(
     Ok(selected)
 }
 
-fn partition_groups_for_partial_progress(
-    planned_groups: &[PlannedDeleteGroup],
+fn partition_groups_for_partial_progress_tracked(
+    planned_groups: Vec<PlannedDeleteGroup>,
     max_commits: usize,
-) -> Vec<Vec<Vec<DeleteFileIdentity>>> {
+    mut candidates_guard: MemoryGuard,
+    memory_tracker: Arc<CoordinatorMemoryTracker>,
+) -> Result<TrackedPartialProgressBatches> {
     if planned_groups.is_empty() {
-        return vec![];
+        drop(candidates_guard);
+        return Ok(TrackedPartialProgressBatches::empty(memory_tracker));
     }
     let groups_per_commit = planned_groups.len().div_ceil(max_commits.max(1));
-    planned_groups
-        .chunks(groups_per_commit)
-        .map(|chunk| {
-            chunk
-                .iter()
-                .map(|group| {
-                    group
-                        .entries
-                        .iter()
-                        .map(|entry| DeleteFileIdentity::from_data_file(&entry.data_file))
-                        .collect()
-                })
-                .collect()
-        })
-        .collect()
+    let mut batches = VecDeque::with_capacity(planned_groups.len().div_ceil(groups_per_commit));
+    let mut batches_guard = MemoryGuard::new(memory_tracker);
+    let mut current_batch: Vec<Vec<DeleteFileIdentity>> = Vec::with_capacity(groups_per_commit);
+    let mut current_batch_bytes: usize = 0;
+
+    for group in planned_groups {
+        let mut group_ids = Vec::with_capacity(group.entries.len());
+        let mut group_bytes = std::mem::size_of::<Vec<DeleteFileIdentity>>();
+        for entry in group.entries {
+            let candidate_bytes = estimate_candidate_bytes(&entry);
+            let id = DeleteFileIdentity {
+                file_path: entry.data_file.file_path,
+                content_offset: entry.data_file.content_offset,
+                content_size_in_bytes: entry.data_file.content_size_in_bytes,
+            };
+            let id_bytes = estimate_delete_file_identity_bytes(&id);
+            candidates_guard.shrink_by(candidate_bytes);
+            batches_guard.try_grow(id_bytes)?;
+            group_bytes = group_bytes.saturating_add(id_bytes);
+            group_ids.push(id);
+        }
+        batches_guard.try_grow(std::mem::size_of::<Vec<DeleteFileIdentity>>())?;
+        current_batch_bytes = current_batch_bytes.saturating_add(group_bytes);
+        current_batch.push(group_ids);
+        if current_batch.len() == groups_per_commit {
+            batches.push_back((
+                std::mem::replace(&mut current_batch, Vec::with_capacity(groups_per_commit)),
+                current_batch_bytes,
+            ));
+            current_batch_bytes = 0;
+        }
+    }
+    if !current_batch.is_empty() {
+        batches.push_back((current_batch, current_batch_bytes));
+    }
+    drop(candidates_guard);
+    Ok(TrackedPartialProgressBatches {
+        batches,
+        guard: batches_guard,
+    })
 }
 
 fn select_batch_groups(
@@ -3427,22 +3539,71 @@ mod tests {
         let groups = select_delete_groups(entries.clone(), &opts).expect("groups");
         assert_eq!(groups.len(), 5);
 
-        let batches_cap_2 = partition_groups_for_partial_progress(&groups, 2);
-        assert_eq!(batches_cap_2.len(), 2);
-        assert_eq!(batches_cap_2[0].len(), 3);
-        assert_eq!(batches_cap_2[1].len(), 2);
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let tracker = CoordinatorMemoryTracker::new(&pool, MAX_MATERIALIZED_BYTES);
+        let batches_cap_2 = partition_groups_for_partial_progress_tracked(
+            groups.clone(),
+            2,
+            MemoryGuard::new(Arc::clone(&tracker)),
+            Arc::clone(&tracker),
+        )
+        .expect("batches_cap_2");
+        assert_eq!(batches_cap_2.batches.len(), 2);
+        assert_eq!(batches_cap_2.batches[0].0.len(), 3);
+        assert_eq!(batches_cap_2.batches[1].0.len(), 2);
+        assert!(batches_cap_2.guard.bytes > 0);
+        assert!(tracker.peak_bytes() >= batches_cap_2.guard.bytes);
 
-        let batches_cap_10 = partition_groups_for_partial_progress(&groups, 10);
-        assert_eq!(batches_cap_10.len(), 5);
-        assert!(batches_cap_10.iter().all(|b| b.len() == 1));
+        let batches_cap_10 = partition_groups_for_partial_progress_tracked(
+            groups.clone(),
+            10,
+            MemoryGuard::new(Arc::clone(&tracker)),
+            Arc::clone(&tracker),
+        )
+        .expect("batches_cap_10");
+        assert_eq!(batches_cap_10.batches.len(), 5);
+        assert!(batches_cap_10.batches.iter().all(|(b, _)| b.len() == 1));
 
         // Reconstructing batch 0 preserves order and drops entries no longer live.
         let mut remaining = entries;
         remaining.remove(4); // drop highest-byte candidate (index 4)
-        let rebuilt = select_batch_groups(remaining, &batches_cap_2[0]).expect("rebuilt");
+        let rebuilt = select_batch_groups(remaining, &batches_cap_2.batches[0].0).expect("rebuilt");
         assert_eq!(rebuilt.len(), 2);
         assert_eq!(rebuilt[0].input_bytes, 40);
         assert_eq!(rebuilt[1].input_bytes, 30);
+
+        // Exceeding the coordinator limit when reserving batch identities fails with ResourcesExhausted.
+        let tiny_tracker = CoordinatorMemoryTracker::new(&pool, 1);
+        let err = partition_groups_for_partial_progress_tracked(
+            groups,
+            2,
+            MemoryGuard::new(Arc::clone(&tiny_tracker)),
+            Arc::clone(&tiny_tracker),
+        )
+        .err()
+        .expect("tiny limit must fail");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+
+        // Fatal vs recoverable partial-progress error classification.
+        assert!(is_fatal_partial_progress_error(&DataFusionError::External(
+            Box::new(
+                sail_common_datafusion::error::CommitStateUnknownError::from(
+                    "lost ack".to_string()
+                )
+            )
+        )));
+        assert!(is_fatal_partial_progress_error(&DataFusionError::External(
+            Box::new(sail_catalog::error::CatalogError::CommitStateUnknown(
+                "ambiguous".to_string().into()
+            ))
+        )));
+        assert!(is_fatal_partial_progress_error(
+            &DataFusionError::ResourcesExhausted("oom".into())
+        ));
+        assert!(!is_fatal_partial_progress_error(
+            &DataFusionError::Execution("unreadable delete file".into())
+        ));
     }
 
     #[test]
