@@ -224,24 +224,33 @@ def test_merge_cardinality_failure_preserves_table(spark, merge_table, api, reco
 
 
 @pytest.mark.parametrize("api", MERGE_APIS)
-def test_merge_schema_evolution_rejection_preserves_table(spark, merge_table, api):
+def test_merge_schema_evolution_adds_columns(spark, merge_table, api):
     name, path, _, _ = merge_table
-    spark.sql(f"INSERT INTO {name} VALUES (1, 'original')")
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'original'), (3, 'keep')")
     source = spark.createDataFrame(
-        [(1, "updated", "extra"), (2, "insert", "extra")], "id INT, dep STRING, extra STRING"
+        [(1, "updated", "extra-1"), (2, "insert", "extra-2")], "id INT, dep STRING, extra STRING"
     )
     source.createOrReplaceTempView(SOURCE_VIEW)
     before_metadata = _find_latest_metadata(path)
-    before_head = _latest_metadata_path(path)
-    before_files = _table_files(path)
 
-    with pytest.raises(Exception, match=r"Iceberg MERGE WITH SCHEMA EVOLUTION.*not supported"):
-        _merge_stars(spark, name, source, api, schema_evolution=True)
+    _merge_stars(spark, name, source, api, schema_evolution=True)
 
-    _assert_rows_and_schema(spark.table(name), [(1, "original")])
-    assert _find_latest_metadata(path) == before_metadata
-    assert _latest_metadata_path(path) == before_head
-    assert _table_files(path) == before_files
+    evolved_schema = StructType(
+        [
+            StructField("id", IntegerType()),
+            StructField("dep", StringType()),
+            StructField("extra", StringType()),
+        ]
+    )
+    expected = [(1, "updated", "extra-1"), (2, "insert", "extra-2"), (3, "keep", None)]
+    for frame in (spark.table(name), spark.read.format("iceberg").load(str(path))):
+        assert frame.schema == evolved_schema
+        assert [tuple(row) for row in frame.orderBy("id").collect()] == expected
+
+    after_metadata = _find_latest_metadata(path)
+    assert len(after_metadata["schemas"]) == len(before_metadata["schemas"]) + 1
+    assert after_metadata["current-schema-id"] == before_metadata["current-schema-id"] + 1
+    assert after_metadata["last-column-id"] == before_metadata["last-column-id"] + 1
 
 
 @pytest.mark.skipif(not hasattr(SparkDataFrame, "mergeInto"), reason="DataFrame.mergeInto requires Spark 4.0+")

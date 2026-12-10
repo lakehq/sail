@@ -380,8 +380,8 @@ def test_iceberg_merge_rejects_position_deletes_on_v1_table(spark, tmp_path):
         _drop_table(spark, table_name)
 
 
-def test_iceberg_merge_with_schema_evolution_is_rejected_without_side_effects(spark, tmp_path):
-    table_name = "iceberg_merge_schema_evolution_reject"
+def test_iceberg_merge_with_schema_evolution_adds_columns_and_updates_metadata(spark, tmp_path):
+    table_name = "iceberg_merge_schema_evolution"
     table_path = tmp_path / table_name
 
     _drop_table(spark, table_name)
@@ -400,34 +400,42 @@ def test_iceberg_merge_with_schema_evolution_is_rejected_without_side_effects(sp
             )
             """
         )
-        spark.sql("INSERT INTO iceberg_merge_schema_evolution_reject VALUES (1, 'old')")
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'old'), (2, 'keep')")
         spark.sql(
             """
             CREATE OR REPLACE TEMP VIEW iceberg_merge_schema_evolution_source AS
-            SELECT 1 AS id, 'new' AS value, 'extra' AS extra
+            SELECT * FROM VALUES
+              (1, 'new', 'extra-1'),
+              (3, 'ins', 'extra-3')
+            AS src(id, value, extra)
             """
         )
-        before_metadata_path = _latest_metadata_path(table_path)
-        before_parquet_files = _parquet_file_paths(table_path)
 
-        with pytest.raises(Exception, match=r"Iceberg MERGE WITH SCHEMA EVOLUTION.*not supported"):
-            spark.sql(
-                f"""
-                MERGE WITH SCHEMA EVOLUTION INTO {table_name} AS t
-                USING iceberg_merge_schema_evolution_source AS s
-                ON t.id = s.id
-                WHEN MATCHED THEN UPDATE SET *
-                WHEN NOT MATCHED THEN INSERT *
-                """
-            ).collect()
+        spark.sql(
+            f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {table_name} AS t
+            USING iceberg_merge_schema_evolution_source AS s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT *
+            """
+        ).collect()
 
-        assert spark.table(table_name).schema.names == ["id", "value"]
+        assert spark.table(table_name).schema.names == ["id", "value", "extra"]
         rows = [
-            tuple(row) for row in spark.sql("SELECT id, value FROM iceberg_merge_schema_evolution_reject").collect()
+            tuple(row)
+            for row in spark.sql(f"SELECT id, value, extra FROM {table_name} ORDER BY id").collect()  # noqa: S608
         ]
-        assert rows == [(1, "old")]
-        assert _latest_metadata_path(table_path) == before_metadata_path
-        assert _parquet_file_paths(table_path) == before_parquet_files
+        assert rows == [
+            (1, "new", "extra-1"),
+            (2, "keep", None),
+            (3, "ins", "extra-3"),
+        ]
+
+        metadata = _find_latest_metadata(table_path)
+        assert len(metadata["schemas"]) == 2
+        assert metadata["current-schema-id"] == 1
+        assert metadata["last-column-id"] == 3
     finally:
         _drop_table(spark, table_name)
 

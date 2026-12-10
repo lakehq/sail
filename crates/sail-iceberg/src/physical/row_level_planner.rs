@@ -429,6 +429,14 @@ fn resolve_row_level_writer_options(
         iceberg_options.branch.as_deref(),
     )?;
     let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
+    if node.with_schema_evolution()
+        || table_meta
+            .properties
+            .get("write.spark.accept-any-schema")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        writer_options.merge_schema = true;
+    }
     writer_options.apply_variant_shredding_option_presence(variant_presence);
     writer_options.table_properties = table_properties;
     writer_options.lakehouse_table = node.target_lakehouse_table().cloned();

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use datafusion::logical_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, Result, ScalarValue, not_impl_err};
+use datafusion_common::{Column, Result, ScalarValue};
 use datafusion_expr::logical_plan::Extension;
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{Expr, LogicalPlan, TableScanBuilder, TableSource, lit};
@@ -30,10 +30,6 @@ use crate::row_level_metadata::{MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC
 ///
 /// The table mode selects either affected-file rewrites or position deletes.
 pub fn expand_merge_node(info: MergeInfo) -> Result<LogicalPlan> {
-    // TODO: Add Iceberg MERGE schema evolution support.
-    if info.options.with_schema_evolution {
-        return not_impl_err!("Iceberg MERGE WITH SCHEMA EVOLUTION is not supported");
-    }
     validate_merge_internal_columns(
         &info,
         &[

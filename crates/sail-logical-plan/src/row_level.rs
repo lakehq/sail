@@ -147,50 +147,127 @@ pub fn evolve_row_level_field(
     target_field: &Field,
     source_field: &Field,
     case_sensitive: bool,
+    widen_types: bool,
 ) -> Field {
-    fn evolve_data_type(
-        target_type: &DataType,
-        source_type: &DataType,
-        case_sensitive: bool,
-    ) -> DataType {
-        let (DataType::Struct(target_fields), DataType::Struct(source_fields)) =
-            (target_type, source_type)
-        else {
-            return target_type.clone();
-        };
-        let names_equal = |left: &str, right: &str| {
-            if case_sensitive {
-                left == right
-            } else {
-                left.eq_ignore_ascii_case(right)
-            }
-        };
-        let mut evolved_fields = target_fields
-            .iter()
-            .map(|field| field.as_ref().clone())
-            .collect::<Vec<_>>();
-        for source_child in source_fields {
-            if let Some(index) = evolved_fields
-                .iter()
-                .position(|target_child| names_equal(target_child.name(), source_child.name()))
-            {
-                evolved_fields[index] = evolve_row_level_field(
-                    &evolved_fields[index],
-                    source_child.as_ref(),
-                    case_sensitive,
-                );
-            } else {
-                evolved_fields.push(source_child.as_ref().clone().with_nullable(true));
-            }
-        }
-        DataType::Struct(evolved_fields.into())
-    }
-
-    target_field.clone().with_data_type(evolve_data_type(
+    let evolved_type = evolve_row_level_data_type(
         target_field.data_type(),
         source_field.data_type(),
         case_sensitive,
-    ))
+        widen_types,
+    );
+    let field = target_field.clone().with_data_type(evolved_type);
+    if widen_types && source_field.is_nullable() {
+        field.with_nullable(true)
+    } else {
+        field
+    }
+}
+
+fn widen_row_level_primitive_type(target_type: &DataType, source_type: &DataType) -> Option<DataType> {
+    match (target_type, source_type) {
+        (DataType::Int32, DataType::Int64) => Some(DataType::Int64),
+        (DataType::Float32, DataType::Float64) => Some(DataType::Float64),
+        (DataType::Decimal128(old_p, old_s), DataType::Decimal128(new_p, new_s))
+            if old_s == new_s && new_p > old_p =>
+        {
+            Some(DataType::Decimal128(*new_p, *new_s))
+        }
+        (DataType::Decimal128(old_p, old_s), DataType::Decimal256(new_p, new_s))
+            if old_s == new_s && new_p > old_p =>
+        {
+            Some(DataType::Decimal256(*new_p, *new_s))
+        }
+        (DataType::Decimal256(old_p, old_s), DataType::Decimal256(new_p, new_s))
+            if old_s == new_s && new_p > old_p =>
+        {
+            Some(DataType::Decimal256(*new_p, *new_s))
+        }
+        _ => None,
+    }
+}
+
+fn evolve_row_level_data_type(
+    target_type: &DataType,
+    source_type: &DataType,
+    case_sensitive: bool,
+    widen_types: bool,
+) -> DataType {
+    match (target_type, source_type) {
+        (DataType::Struct(target_fields), DataType::Struct(source_fields)) => {
+            let names_equal = |left: &str, right: &str| {
+                if case_sensitive {
+                    left == right
+                } else {
+                    left.eq_ignore_ascii_case(right)
+                }
+            };
+            let mut evolved_fields = target_fields
+                .iter()
+                .map(|field| field.as_ref().clone())
+                .collect::<Vec<_>>();
+            for source_child in source_fields {
+                if let Some(index) = evolved_fields
+                    .iter()
+                    .position(|target_child| names_equal(target_child.name(), source_child.name()))
+                {
+                    evolved_fields[index] = evolve_row_level_field(
+                        &evolved_fields[index],
+                        source_child.as_ref(),
+                        case_sensitive,
+                        widen_types,
+                    );
+                } else {
+                    evolved_fields.push(source_child.as_ref().clone().with_nullable(true));
+                }
+            }
+            DataType::Struct(evolved_fields.into())
+        }
+        (DataType::List(target_elem), DataType::List(source_elem)) if widen_types => {
+            if let Some(widened) =
+                widen_row_level_primitive_type(target_elem.data_type(), source_elem.data_type())
+            {
+                DataType::List(Arc::new(target_elem.as_ref().clone().with_data_type(widened)))
+            } else {
+                target_type.clone()
+            }
+        }
+        (DataType::LargeList(target_elem), DataType::LargeList(source_elem)) if widen_types => {
+            if let Some(widened) =
+                widen_row_level_primitive_type(target_elem.data_type(), source_elem.data_type())
+            {
+                DataType::LargeList(Arc::new(
+                    target_elem.as_ref().clone().with_data_type(widened),
+                ))
+            } else {
+                target_type.clone()
+            }
+        }
+        (DataType::Map(target_entries, sorted), DataType::Map(source_entries, _))
+            if widen_types =>
+        {
+            if let (DataType::Struct(target_kv), DataType::Struct(source_kv)) =
+                (target_entries.data_type(), source_entries.data_type())
+                && target_kv.len() == 2
+                && source_kv.len() == 2
+                && let Some(widened) = widen_row_level_primitive_type(
+                    target_kv[1].data_type(),
+                    source_kv[1].data_type(),
+                )
+            {
+                let value_field = Arc::new(target_kv[1].as_ref().clone().with_data_type(widened));
+                let entries_struct = DataType::Struct(vec![Arc::clone(&target_kv[0]), value_field].into());
+                DataType::Map(
+                    Arc::new(target_entries.as_ref().clone().with_data_type(entries_struct)),
+                    *sorted,
+                )
+            } else {
+                target_type.clone()
+            }
+        }
+        _ if widen_types => widen_row_level_primitive_type(target_type, source_type)
+            .unwrap_or_else(|| target_type.clone()),
+        _ => target_type.clone(),
+    }
 }
 
 /// Sparse logical plans required to materialize a row-level write.

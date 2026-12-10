@@ -317,7 +317,13 @@ pub fn expand_merge(
         target_scan_fields
     );
 
+    let widen_types = options.target.format.eq_ignore_ascii_case("iceberg");
     let evolves_star_columns = options.with_schema_evolution && merge_has_star_action(&options);
+    let explicit_assignment_types = if options.with_schema_evolution {
+        collect_explicit_merge_assignment_types(&options, &merge_schema)?
+    } else {
+        Vec::new()
+    };
     let mut target_proj_exprs = target_plan
         .schema()
         .fields()
@@ -334,7 +340,7 @@ pub fn expand_merge(
                         "MERGE target field is missing during schema evolution".to_string(),
                     )
                 })?;
-            let evolved_target = if evolves_star_columns {
+            let mut evolved_target = if evolves_star_columns {
                 desired_source_names
                     .iter()
                     .position(|source_name| {
@@ -344,11 +350,38 @@ pub fn expand_merge(
                         options.resolved_source_schema.fields().get(source_index)
                     })
                     .map(|source_field| {
-                        evolve_row_level_field(target_field, source_field, options.case_sensitive)
+                        evolve_row_level_field(
+                            target_field,
+                            source_field,
+                            options.case_sensitive,
+                            widen_types,
+                        )
                     })
             } else {
                 None
             };
+            if options.with_schema_evolution {
+                for (assigned_col, assigned_type) in &explicit_assignment_types {
+                    if assigned_col == target_field.name()
+                        || merge_names_equal(assigned_col, desired, options.case_sensitive)
+                    {
+                        let base = evolved_target
+                            .as_ref()
+                            .unwrap_or_else(|| target_field.as_ref());
+                        let candidate = datafusion_common::arrow::datatypes::Field::new(
+                            desired,
+                            assigned_type.clone(),
+                            true,
+                        );
+                        evolved_target = Some(evolve_row_level_field(
+                            base,
+                            &candidate,
+                            options.case_sensitive,
+                            widen_types,
+                        ));
+                    }
+                }
+            }
             let target_type = evolved_target
                 .as_ref()
                 .map(|field| field.data_type())
@@ -366,31 +399,93 @@ pub fn expand_merge(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    if evolves_star_columns {
-        for (source_field, source_name) in options
-            .resolved_source_schema
-            .fields()
-            .iter()
-            .zip(&desired_source_names)
-        {
-            if desired_target_names.iter().any(|target_name| {
-                merge_names_equal(target_name, source_name, options.case_sensitive)
-            }) {
+    if options.with_schema_evolution {
+        let mut evolved_new_columns: Vec<(String, datafusion_common::arrow::datatypes::DataType)> =
+            Vec::new();
+        if evolves_star_columns {
+            for (source_field, source_name) in options
+                .resolved_source_schema
+                .fields()
+                .iter()
+                .zip(&desired_source_names)
+            {
+                if desired_target_names.iter().any(|target_name| {
+                    merge_names_equal(target_name, source_name, options.case_sensitive)
+                }) {
+                    continue;
+                }
+                if is_reserved_merge_column(
+                    source_name,
+                    path_column,
+                    row_index_column,
+                    row_delete_metadata_columns,
+                    options.case_sensitive,
+                ) {
+                    return plan_err!(
+                        "MERGE schema evolution cannot add reserved internal column '{source_name}'"
+                    );
+                }
+                evolved_new_columns.push((source_name.clone(), source_field.data_type().clone()));
+            }
+        }
+        for (assigned_col, assigned_type) in &explicit_assignment_types {
+            let matches_existing = options
+                .resolved_target_schema
+                .fields()
+                .iter()
+                .any(|f| f.name() == assigned_col)
+                || desired_target_names.iter().any(|target_name| {
+                    merge_names_equal(target_name, assigned_col, options.case_sensitive)
+                });
+            if matches_existing {
                 continue;
             }
             if is_reserved_merge_column(
-                source_name,
+                assigned_col,
                 path_column,
                 row_index_column,
                 row_delete_metadata_columns,
                 options.case_sensitive,
             ) {
                 return plan_err!(
-                    "MERGE schema evolution cannot add reserved internal column '{source_name}'"
+                    "MERGE schema evolution cannot add reserved internal column '{assigned_col}'"
                 );
             }
-            let null_value = ScalarValue::try_new_null(source_field.data_type())?;
-            target_proj_exprs.push(lit(null_value).alias(source_name.clone()));
+            if let Some((_, existing_type)) = evolved_new_columns.iter_mut().find(|(name, _)| {
+                merge_names_equal(name, assigned_col, options.case_sensitive)
+            }) {
+                if matches!(existing_type, datafusion_common::arrow::datatypes::DataType::Null) {
+                    *existing_type = assigned_type.clone();
+                } else if !matches!(
+                    assigned_type,
+                    datafusion_common::arrow::datatypes::DataType::Null
+                ) {
+                    let base = datafusion_common::arrow::datatypes::Field::new(
+                        assigned_col,
+                        existing_type.clone(),
+                        true,
+                    );
+                    let candidate = datafusion_common::arrow::datatypes::Field::new(
+                        assigned_col,
+                        assigned_type.clone(),
+                        true,
+                    );
+                    *existing_type = evolve_row_level_field(
+                        &base,
+                        &candidate,
+                        options.case_sensitive,
+                        widen_types,
+                    )
+                    .data_type()
+                    .clone();
+                }
+            } else {
+                evolved_new_columns.push((assigned_col.clone(), assigned_type.clone()));
+            }
+        }
+        for (col_name, col_type) in evolved_new_columns {
+            let null_value = ScalarValue::try_new_null(&col_type)?;
+            target_proj_exprs.push(lit(null_value).alias(col_name));
         }
     }
 
@@ -1306,6 +1401,46 @@ fn merge_has_star_action(options: &MergeIntoOptions) -> bool {
             .not_matched_by_target_clauses
             .iter()
             .any(|clause| matches!(clause.action, MergeNotMatchedByTargetAction::InsertAll))
+}
+
+fn collect_explicit_merge_assignment_types(
+    options: &MergeIntoOptions,
+    merge_schema: &DFSchemaRef,
+) -> Result<Vec<(String, datafusion_common::arrow::datatypes::DataType)>> {
+    let mut out = Vec::new();
+    for clause in &options.matched_clauses {
+        if let MergeMatchedAction::UpdateSet(assignments) = &clause.action {
+            for assignment in assignments {
+                out.push((
+                    assignment.column.clone(),
+                    assignment.value.get_type(merge_schema)?,
+                ));
+            }
+        }
+    }
+    for clause in &options.not_matched_by_source_clauses {
+        if let MergeNotMatchedBySourceAction::UpdateSet(assignments) = &clause.action {
+            for assignment in assignments {
+                out.push((
+                    assignment.column.clone(),
+                    assignment
+                        .value
+                        .get_type(&options.resolved_target_schema)?,
+                ));
+            }
+        }
+    }
+    for clause in &options.not_matched_by_target_clauses {
+        if let MergeNotMatchedByTargetAction::InsertColumns { columns, values } = &clause.action {
+            for (column, value) in columns.iter().zip(values.iter()) {
+                out.push((
+                    column.clone(),
+                    value.get_type(&options.resolved_source_schema)?,
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn insert_only_insert_filter(options: &MergeIntoOptions) -> Expr {
