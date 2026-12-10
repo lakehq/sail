@@ -688,4 +688,100 @@ mod tests {
         assert!(parse_one_statement("SELECT convert, delta FROM delta").is_ok());
         Ok(())
     }
+
+    #[test]
+    fn test_ddl_parity_statements() -> SqlResult<()> {
+        use sail_common::spec;
+
+        use crate::statement::from_ast_statement;
+
+        // 1. CREATE TABLE ... LIKE
+        let plan = from_ast_statement(parse_one_statement(
+            "CREATE TABLE IF NOT EXISTS db.t2 LIKE db.t1 USING delta LOCATION '/tmp/t2' TBLPROPERTIES ('k' = 'v')",
+        )?)?;
+        assert!(matches!(
+            &plan,
+            spec::Plan::Command(cmd) if matches!(
+                &cmd.node,
+                spec::CommandNode::CreateTableLike { table, source, definition }
+                    if table == &spec::ObjectName::from(vec!["db".to_string(), "t2".to_string()])
+                        && source == &spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()])
+                        && definition.mode == spec::CreateTableMode::CreateIfNotExists
+                        && definition.location.as_deref() == Some("/tmp/t2")
+                        && definition.properties == vec![("k".to_string(), "v".to_string())]
+            )
+        ));
+        assert!(
+            from_ast_statement(parse_one_statement("CREATE OR REPLACE TABLE t2 LIKE t1")?).is_err()
+        );
+        assert!(
+            from_ast_statement(parse_one_statement("CREATE TEMP TABLE t2 LIKE t1")?).is_err()
+        );
+        assert!(
+            from_ast_statement(parse_one_statement("CREATE TABLE t2 (a INT) LIKE t1")?).is_err()
+        );
+        assert!(
+            from_ast_statement(parse_one_statement("CREATE TABLE t2 LIKE t1 AS SELECT 1")?)
+                .is_err()
+        );
+
+        // 2. SHOW CREATE TABLE [AS SERDE]
+        let plan = from_ast_statement(parse_one_statement("SHOW CREATE TABLE db.t1")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ShowCreateTable {
+                table: spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()]),
+                as_serde: false,
+            }))
+        );
+        let plan = from_ast_statement(parse_one_statement("SHOW CREATE TABLE t1 AS SERDE")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ShowCreateTable {
+                table: spec::ObjectName::from(vec!["t1".to_string()]),
+                as_serde: true,
+            }))
+        );
+
+        // 3. TRUNCATE TABLE ... PARTITION (...)
+        let plan = from_ast_statement(parse_one_statement("TRUNCATE TABLE t1")?)?;
+        assert!(matches!(
+            &plan,
+            spec::Plan::Command(cmd) if matches!(
+                &cmd.node,
+                spec::CommandNode::TruncateTable { partition, .. } if partition.is_empty()
+            )
+        ));
+        let plan = from_ast_statement(parse_one_statement(
+            "TRUNCATE TABLE db.t1 PARTITION (year = 2024, month = 1)",
+        )?)?;
+        assert!(matches!(
+            &plan,
+            spec::Plan::Command(cmd) if matches!(
+                &cmd.node,
+                spec::CommandNode::TruncateTable { table, partition }
+                    if table == &spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()])
+                        && partition.len() == 2
+                        && partition[0].0.as_ref() == "year"
+                        && partition[0].1.is_some()
+                        && partition[1].0.as_ref() == "month"
+                        && partition[1].1.is_some()
+            )
+        ));
+        assert!(
+            from_ast_statement(parse_one_statement("TRUNCATE TABLE t1 PARTITION (year)")?).is_err()
+        );
+
+        // 4. DROP TABLE [IF EXISTS] ... PURGE
+        let plan = from_ast_statement(parse_one_statement("DROP TABLE IF EXISTS db.t1 PURGE")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::DropTable {
+                table: spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()]),
+                if_exists: true,
+                purge: true,
+            }))
+        );
+        Ok(())
+    }
 }

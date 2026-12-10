@@ -62,6 +62,235 @@ impl PlanResolver<'_> {
         }
     }
 
+    pub(in super::super) async fn resolve_catalog_create_table_like(
+        &self,
+        table: spec::ObjectName,
+        source: spec::ObjectName,
+        definition: spec::TableDefinition,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        use sail_catalog::lakehouse::ResolveLakehouseTableRequest;
+        use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
+        use sail_common_datafusion::datasource::{
+            DataSourceRegistry, OptionLayer, SourceInfo, is_lakehouse_format,
+        };
+
+        let spec::TableDefinition {
+            external,
+            columns,
+            comment,
+            constraints,
+            location,
+            file_format,
+            row_format,
+            partition_by,
+            sort_by,
+            bucket_by,
+            cluster_by,
+            mode,
+            options,
+            properties,
+        } = definition;
+
+        if !columns.is_empty() {
+            return Err(PlanError::invalid(
+                "Columns cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if !constraints.is_empty() {
+            return Err(PlanError::invalid(
+                "Constraints cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if !partition_by.is_empty() {
+            return Err(PlanError::invalid(
+                "PARTITIONED BY cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if !sort_by.is_empty() {
+            return Err(PlanError::invalid(
+                "SORT BY cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if bucket_by.is_some() {
+            return Err(PlanError::invalid(
+                "CLUSTERED BY cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if cluster_by.is_some() {
+            return Err(PlanError::invalid(
+                "CLUSTER BY cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if row_format.is_some() {
+            return Err(PlanError::todo(
+                "ROW FORMAT in CREATE TABLE ... LIKE statement",
+            ));
+        }
+        if matches!(
+            mode,
+            spec::CreateTableMode::CreateOrReplace | spec::CreateTableMode::Replace
+        ) {
+            return Err(PlanError::invalid(
+                "OR REPLACE is not allowed with CREATE TABLE ... LIKE",
+            ));
+        }
+
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let source_ref: Vec<String> = source.into();
+        let source_status = manager.get_table_or_view(&source_ref).await?;
+
+        let (source_columns, source_partition_by, source_format, source_sort_by, source_bucket_by) =
+            match source_status.kind {
+                TableKind::Table {
+                    mut columns,
+                    location: source_location,
+                    format: source_format,
+                    mut partition_by,
+                    sort_by,
+                    bucket_by,
+                    properties: source_properties,
+                    ..
+                } => {
+                    if columns.is_empty()
+                        && is_lakehouse_format(&source_format)
+                        && let Some(loc) = source_location
+                    {
+                        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                        let lake_source = registry.get_lake_source(&source_format)?;
+                        let resolved = manager
+                            .resolve_lakehouse_table(
+                                &source_ref,
+                                ResolveLakehouseTableRequest {
+                                    catalog_table: source_ref.clone(),
+                                    operation: LakehouseOperation::Read,
+                                    requested_format: None,
+                                    options: vec![],
+                                },
+                            )
+                            .await?;
+                        let context = self
+                            .begin_resolved_table_access(&resolved, LakehouseOperation::Read)
+                            .await?;
+                        let metadata = lake_source
+                            .infer_metadata(
+                                &self.ctx.state(),
+                                SourceInfo {
+                                    paths: vec![loc],
+                                    lakehouse_table: Some(context),
+                                    schema: None,
+                                    constraints: Default::default(),
+                                    partition_by: vec![],
+                                    bucket_by: None,
+                                    sort_order: vec![],
+                                    options: vec![OptionLayer::TablePropertyList {
+                                        items: source_properties,
+                                    }],
+                                    read_case_sensitive: self.config.case_sensitive,
+                                    snapshot_pins: state.existing_lake_snapshot_pins(),
+                                },
+                            )
+                            .await?;
+                        if partition_by.is_empty()
+                            && let Some(inferred_partitions) = metadata.partition_by
+                        {
+                            partition_by = inferred_partitions;
+                        }
+                        columns = metadata
+                            .schema
+                            .fields()
+                            .iter()
+                            .map(|field| {
+                                let comment = field.metadata().get("comment").cloned();
+                                sail_common_datafusion::catalog::TableColumnStatus {
+                                    metadata: field
+                                        .metadata()
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), v.clone()))
+                                        .collect(),
+                                    name: field.name().clone(),
+                                    data_type: field.data_type().clone(),
+                                    nullable: field.is_nullable(),
+                                    comment,
+                                    default: None,
+                                    generated_always_as: None,
+                                    identity: None,
+                                    is_partition: false,
+                                    is_bucket: false,
+                                    is_cluster: false,
+                                }
+                            })
+                            .collect();
+                    }
+                    (columns, partition_by, Some(source_format), sort_by, bucket_by)
+                }
+                TableKind::View { columns, .. }
+                | TableKind::TemporaryView { columns, .. }
+                | TableKind::GlobalTemporaryView { columns, .. } => {
+                    (columns, vec![], None, vec![], None)
+                }
+            };
+
+        let target_columns = source_columns
+            .into_iter()
+            .map(|col| CreateTableColumnOptions {
+                name: col.name,
+                data_type: col.data_type,
+                nullable: col.nullable,
+                comment: col.comment,
+                default: col.default,
+                generated_always_as: col.generated_always_as,
+                identity: col.identity,
+                metadata: col.metadata.into_iter().collect(),
+            })
+            .collect();
+
+        let format = if let Some(file_format) = file_format {
+            self.resolve_catalog_data_source_format(Some(file_format))?
+        } else if let Some(source_format) = source_format {
+            source_format
+        } else {
+            self.resolve_catalog_data_source_format(None)?
+        };
+
+        let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
+        let location = if let Some(location) = location {
+            location
+        } else {
+            self.resolve_default_table_location(&table).await?
+        };
+        let properties = properties
+            .into_iter()
+            .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
+            .collect();
+
+        let (target_sort_by, target_bucket_by) = if is_lakehouse_format(&format) {
+            (vec![], None)
+        } else {
+            (source_sort_by, source_bucket_by)
+        };
+
+        let command = CatalogCommand::CreateTable {
+            table: table.into(),
+            options: CreateTableOptions {
+                columns: target_columns,
+                comment,
+                constraints: vec![],
+                location: Some(location),
+                format,
+                partition_by: source_partition_by,
+                sort_by: target_sort_by,
+                bucket_by: target_bucket_by,
+                cluster_by: None,
+                mode,
+                properties,
+                is_external,
+                is_write_precondition: false,
+            },
+        };
+        self.resolve_catalog_command(command)
+    }
+
     pub(in super::super) async fn resolve_catalog_clone_table(
         &self,
         table: spec::ObjectName,

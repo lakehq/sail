@@ -707,37 +707,66 @@ impl CatalogProvider for MemoryCatalogProvider {
         options: DropTableOptions,
     ) -> CatalogResult<()> {
         let _access = self.table_access(database, table).await;
-        // In Spark, the `DROP TABLE ... PURGE` SQL statement deletes data if the table
-        // is managed by the Hive metastore. `PURGE` is ignored if the table is external.
-        // In Sail, all tables are external, so we ignore the `purge` option.
-        let DropTableOptions {
-            if_exists,
-            purge: _,
-        } = options;
-        match self.databases.get_mut(database) {
+        // In Spark, `DROP TABLE ... PURGE` deletes underlying data for managed tables
+        // and leaves external table data untouched.
+        let DropTableOptions { if_exists, purge } = options;
+        let removed_managed_location = match self.databases.get_mut(database) {
             Some(mut db) => {
                 db.check_known(table)?;
                 db.changed(table);
-                if db.tables.remove(table).is_some() || if_exists {
-                    Ok(())
-                } else {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
+                match db.tables.remove(table) {
+                    Some(entry) => match entry.kind {
+                        TableKind::Table {
+                            is_external: false,
+                            location,
+                            ..
+                        } if purge => location,
+                        _ => None,
+                    },
+                    None if if_exists => None,
+                    None => {
+                        return Err(CatalogError::NotFound(
+                            CatalogObject::Table,
+                            table.to_string(),
+                        ));
+                    }
                 }
             }
             _ => {
                 if if_exists {
-                    Ok(())
+                    None
                 } else {
-                    Err(CatalogError::NotFound(
+                    return Err(CatalogError::NotFound(
                         CatalogObject::Database,
                         quote_namespace_if_needed(database),
-                    ))
+                    ));
                 }
             }
+        };
+        if let Some(location) = removed_managed_location
+            && let Some(dir) =
+                sail_catalog::utils::resolve_local_table_dir(&location, "DROP TABLE PURGE")?
+        {
+            if dir.parent().is_none() {
+                return Err(CatalogError::External(format!(
+                    "DROP TABLE PURGE on filesystem root is not allowed: {}",
+                    dir.display()
+                )));
+            }
+            tokio::task::spawn_blocking(move || -> CatalogResult<()> {
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(CatalogError::External(format!(
+                        "failed to purge table directory at {}: {e}",
+                        dir.display()
+                    ))),
+                }
+            })
+            .await
+            .map_err(|e| CatalogError::External(format!("DROP TABLE PURGE task failed: {e}")))??;
         }
+        Ok(())
     }
 
     async fn rename_table(
@@ -943,5 +972,143 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sail_catalog::provider::{
+        CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+        DropTableOptions, Namespace,
+    };
+
+    use super::MemoryCatalogProvider;
+
+    fn make_table_options(location: String, is_external: bool) -> CreateTableOptions {
+        CreateTableOptions {
+            columns: vec![CreateTableColumnOptions {
+                name: "id".to_string(),
+                data_type: arrow::datatypes::DataType::Int32,
+                nullable: true,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+                metadata: Default::default(),
+            }],
+            comment: None,
+            constraints: vec![],
+            location: Some(location),
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::Create,
+            properties: vec![],
+            is_external,
+            is_write_precondition: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_table_purge_removes_managed_dir_and_preserves_external_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let db = Namespace::try_from(vec!["default".to_string()])?;
+
+        let base = std::env::temp_dir().join(format!(
+            "sail-drop-purge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let managed_purge_dir = base.join("managed_purge");
+        let managed_keep_dir = base.join("managed_keep");
+        let external_purge_dir = base.join("external_purge");
+        for dir in [&managed_purge_dir, &managed_keep_dir, &external_purge_dir] {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join("data.parquet"), b"rows")?;
+        }
+
+        provider
+            .create_table(
+                &db,
+                "managed_purge",
+                make_table_options(managed_purge_dir.to_string_lossy().into_owned(), false),
+            )
+            .await?;
+        provider
+            .create_table(
+                &db,
+                "managed_keep",
+                make_table_options(managed_keep_dir.to_string_lossy().into_owned(), false),
+            )
+            .await?;
+        provider
+            .create_table(
+                &db,
+                "external_purge",
+                make_table_options(external_purge_dir.to_string_lossy().into_owned(), true),
+            )
+            .await?;
+
+        // PURGE on managed table removes directory.
+        provider
+            .drop_table(
+                &db,
+                "managed_purge",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: true,
+                },
+            )
+            .await?;
+        assert!(!managed_purge_dir.exists());
+
+        // DROP without PURGE keeps directory.
+        provider
+            .drop_table(
+                &db,
+                "managed_keep",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+            )
+            .await?;
+        assert!(managed_keep_dir.exists());
+
+        // PURGE on external table preserves external directory.
+        provider
+            .drop_table(
+                &db,
+                "external_purge",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: true,
+                },
+            )
+            .await?;
+        assert!(external_purge_dir.exists());
+
+        // IF EXISTS + PURGE on missing table succeeds.
+        provider
+            .drop_table(
+                &db,
+                "does_not_exist",
+                DropTableOptions {
+                    if_exists: true,
+                    purge: true,
+                },
+            )
+            .await?;
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 }

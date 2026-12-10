@@ -236,7 +236,7 @@ impl PlanResolver<'_> {
         Ok(values)
     }
 
-    async fn resolve_static_partition_value(
+    pub(super) async fn resolve_static_partition_value(
         &self,
         value: spec::Expr,
         field: &arrow_schema::Field,

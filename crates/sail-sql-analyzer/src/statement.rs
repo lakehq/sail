@@ -362,8 +362,32 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             clauses,
             r#as,
         } => {
+            if like.is_some() && clone.is_some() {
+                return Err(SqlError::invalid(
+                    "CREATE TABLE cannot specify both LIKE and SHALLOW CLONE",
+                ));
+            }
             if like.is_some() {
-                return Err(SqlError::todo("LIKE in CREATE TABLE"));
+                if temporary.is_some() {
+                    return Err(SqlError::invalid(
+                        "CREATE TABLE ... LIKE cannot create a temporary table",
+                    ));
+                }
+                if or_replace.is_some() {
+                    return Err(SqlError::invalid(
+                        "OR REPLACE is not allowed with CREATE TABLE ... LIKE",
+                    ));
+                }
+                if columns.is_some() {
+                    return Err(SqlError::invalid(
+                        "Columns cannot be specified with CREATE TABLE ... LIKE",
+                    ));
+                }
+                if r#as.is_some() {
+                    return Err(SqlError::invalid(
+                        "AS SELECT cannot be specified with CREATE TABLE ... LIKE",
+                    ));
+                }
             }
             if clone.is_some() && temporary.is_some() {
                 return Err(SqlError::invalid(
@@ -382,7 +406,13 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             let table = from_ast_object_name(name)?;
             let (definition, query) = from_ast_table_definition(definition)?;
-            let node = if let Some((_, _, source)) = clone {
+            let node = if let Some((_, source)) = like {
+                spec::CommandNode::CreateTableLike {
+                    table,
+                    source: from_ast_object_name(source)?,
+                    definition,
+                }
+            } else if let Some((_, _, source)) = clone {
                 if query.is_some() {
                     return Err(SqlError::invalid("SHALLOW CLONE cannot have AS SELECT"));
                 }
@@ -486,9 +516,20 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             truncate: _,
             table: _,
             name,
+            partition,
         } => {
+            let partition = partition.map(from_ast_partition).transpose()?.unwrap_or_default();
+            for (col, val) in &partition {
+                if val.is_none() {
+                    return Err(SqlError::invalid(format!(
+                        "TRUNCATE TABLE PARTITION requires a value for partition column `{}`",
+                        col.as_ref()
+                    )));
+                }
+            }
             let node = spec::CommandNode::TruncateTable {
                 table: from_ast_object_name(name)?,
+                partition,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -533,7 +574,19 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let node = spec::CommandNode::ShowTableExtended { database, pattern };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
-        Statement::ShowCreateTable { .. } => Err(SqlError::todo("SHOW CREATE TABLE")),
+        Statement::ShowCreateTable {
+            show: _,
+            create: _,
+            table: _,
+            name,
+            as_serde,
+        } => {
+            let node = spec::CommandNode::ShowCreateTable {
+                table: from_ast_object_name(name)?,
+                as_serde: as_serde.is_some(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::ShowColumns {
             show: _,
             columns: _,

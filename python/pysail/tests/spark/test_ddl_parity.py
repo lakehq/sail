@@ -1,0 +1,412 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from pathlib import Path
+import re
+
+import pytest
+
+
+def _escape(path: Path) -> str:
+    return str(path).replace("\\", "\\\\").replace("'", "\\'")
+
+
+@pytest.fixture
+def managed_db(spark, tmp_path):
+    db = f"ddl_parity_db_{abs(hash(str(tmp_path))) % 1_000_000}"
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    spark.sql(f"CREATE DATABASE {db} LOCATION '{_escape(warehouse)}'")
+    try:
+        yield db
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+# ---------------------------------------------------------------------------
+# 1. CREATE TABLE ... LIKE
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_create_table_like_formats(spark, managed_db, fmt):
+    src = f"{managed_db}.ddl_like_src_{fmt}"
+    dst = f"{managed_db}.ddl_like_dst_{fmt}"
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {dst}")
+        spark.sql(f"DROP TABLE IF EXISTS {src}")
+        spark.sql(
+            f"""
+            CREATE TABLE {src} (
+                id INT NOT NULL COMMENT 'identifier',
+                name STRING COMMENT 'user name',
+                p INT
+            ) USING {fmt}
+            PARTITIONED BY (p)
+            """
+        )
+        spark.sql(f"INSERT INTO {src} VALUES (1, 'alice', 10), (2, 'bob', 20)")
+
+        spark.sql(f"CREATE TABLE {dst} LIKE {src}")
+
+        # Target table is empty (data is NOT copied).
+        assert spark.table(dst).collect() == []
+
+        # Schema (column names, types, nullability) matches source.
+        src_fields = [(f.name, f.dataType, f.nullable) for f in spark.table(src).schema.fields]
+        dst_fields = [(f.name, f.dataType, f.nullable) for f in spark.table(dst).schema.fields]
+        assert dst_fields == src_fields
+
+        # Can insert into the newly created table.
+        spark.sql(f"INSERT INTO {dst} VALUES (3, 'charlie', 30)")
+        rows = [(r.id, r.name, r.p) for r in spark.table(dst).collect()]
+        assert rows == [(3, "charlie", 30)]
+
+        # IF NOT EXISTS succeeds as a no-op and preserves existing data.
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {dst} LIKE {src}")
+        rows_after = [(r.id, r.name, r.p) for r in spark.table(dst).collect()]
+        assert rows_after == [(3, "charlie", 30)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst}")
+        spark.sql(f"DROP TABLE IF EXISTS {src}")
+
+
+def test_create_table_like_overrides_format_location_and_properties(spark, tmp_path):
+    src = "ddl_like_override_src"
+    dst = "ddl_like_override_dst"
+    dst_path = tmp_path / "like_ext_dst"
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {dst}")
+        spark.sql(f"DROP TABLE IF EXISTS {src}")
+        spark.sql(f"CREATE TABLE {src} (id INT, val STRING) USING parquet")
+        spark.sql(f"INSERT INTO {src} VALUES (1, 'a')")
+
+        spark.sql(
+            f"""
+            CREATE TABLE {dst} LIKE {src}
+            USING delta
+            LOCATION '{_escape(dst_path)}'
+            TBLPROPERTIES ('owner.team' = 'analytics')
+            """
+        )
+        assert spark.table(dst).collect() == []
+        spark.sql(f"INSERT INTO {dst} VALUES (2, 'b')")
+        assert [(r.id, r.val) for r in spark.table(dst).collect()] == [(2, "b")]
+        assert (dst_path / "_delta_log").is_dir()
+
+        props = {r.key: r.value for r in spark.sql(f"SHOW TBLPROPERTIES {dst}").collect()}
+        assert props.get("owner.team") == "analytics"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst}")
+        spark.sql(f"DROP TABLE IF EXISTS {src}")
+
+
+def test_create_table_like_from_views(spark):
+    src_tbl = "ddl_like_view_base"
+    perm_view = "ddl_like_perm_view"
+    temp_view = "ddl_like_temp_view"
+    dst_from_perm = "ddl_like_from_perm"
+    dst_from_temp = "ddl_like_from_temp"
+    try:
+        for t in [dst_from_perm, dst_from_temp, src_tbl]:
+            spark.sql(f"DROP TABLE IF EXISTS {t}")
+        spark.sql(f"DROP VIEW IF EXISTS {perm_view}")
+        spark.sql(f"DROP VIEW IF EXISTS {temp_view}")
+
+        spark.sql(f"CREATE TABLE {src_tbl} (id INT, label STRING) USING parquet")
+        spark.sql(f"INSERT INTO {src_tbl} VALUES (1, 'x')")
+        spark.sql(f"CREATE VIEW {perm_view} AS SELECT id, label FROM {src_tbl}")
+        spark.sql(f"CREATE TEMP VIEW {temp_view} AS SELECT id, label FROM {src_tbl}")
+
+        spark.sql(f"CREATE TABLE {dst_from_perm} LIKE {perm_view}")
+        spark.sql(f"CREATE TABLE {dst_from_temp} LIKE {temp_view}")
+
+        assert spark.table(dst_from_perm).collect() == []
+        assert spark.table(dst_from_temp).collect() == []
+        assert [f.name for f in spark.table(dst_from_perm).schema.fields] == ["id", "label"]
+        assert [f.name for f in spark.table(dst_from_temp).schema.fields] == ["id", "label"]
+
+        spark.sql(f"INSERT INTO {dst_from_perm} VALUES (9, 'ok')")
+        assert [(r.id, r.label) for r in spark.table(dst_from_perm).collect()] == [(9, "ok")]
+    finally:
+        for t in [dst_from_perm, dst_from_temp, src_tbl]:
+            spark.sql(f"DROP TABLE IF EXISTS {t}")
+        spark.sql(f"DROP VIEW IF EXISTS {perm_view}")
+        spark.sql(f"DROP VIEW IF EXISTS {temp_view}")
+
+
+def test_create_table_like_errors(spark):
+    with pytest.raises(Exception):
+        spark.sql("CREATE TABLE ddl_like_err LIKE ddl_nonexistent_source_table").collect()
+    with pytest.raises(Exception):
+        spark.sql("CREATE OR REPLACE TABLE ddl_like_err LIKE ddl_nonexistent_source_table").collect()
+    with pytest.raises(Exception):
+        spark.sql("CREATE TABLE ddl_like_err (a INT) LIKE ddl_nonexistent_source_table").collect()
+
+
+# ---------------------------------------------------------------------------
+# 2. SHOW CREATE TABLE
+# ---------------------------------------------------------------------------
+
+
+def test_show_create_table_parquet_and_roundtrip(spark, tmp_path):
+    tbl = "ddl_show_create_parquet"
+    recreated = "ddl_show_create_parquet_copy"
+    ext_tbl = "ddl_show_create_ext"
+    ext_path = tmp_path / "show_create_ext"
+    try:
+        for t in [tbl, recreated, ext_tbl]:
+            spark.sql(f"DROP TABLE IF EXISTS {t}")
+
+        spark.sql(
+            f"""
+            CREATE TABLE {tbl} (
+                id BIGINT NOT NULL COMMENT 'primary id',
+                amount DECIMAL(10, 2),
+                tags ARRAY<STRING>,
+                dt DATE
+            ) USING parquet
+            PARTITIONED BY (dt)
+            COMMENT 'parquet test table'
+            TBLPROPERTIES ('custom.key' = 'custom.val')
+            """
+        )
+
+        df = spark.sql(f"SHOW CREATE TABLE {tbl}")
+        assert df.columns == ["createtab_stmt"]
+        ddl = df.collect()[0]["createtab_stmt"]
+        assert f"`{tbl}`" in ddl
+        assert "`id` BIGINT NOT NULL COMMENT 'primary id'" in ddl
+        assert "`amount` DECIMAL(10, 2)" in ddl
+        assert "`tags` ARRAY<STRING>" in ddl
+        assert "USING parquet" in ddl
+        assert "PARTITIONED BY (`dt`)" in ddl
+        assert "COMMENT 'parquet test table'" in ddl
+        assert "'custom.key' = 'custom.val'" in ddl
+        assert "LOCATION" not in ddl
+
+        # Round-trip: execute the returned DDL under a new table name.
+        recreated_ddl = re.sub(
+            rf"CREATE TABLE [^\n(]+",
+            f"CREATE TABLE {recreated}",
+            ddl,
+            count=1,
+        )
+        spark.sql(recreated_ddl)
+        orig_cols = [(f.name, f.dataType, f.nullable) for f in spark.table(tbl).schema.fields]
+        copy_cols = [(f.name, f.dataType, f.nullable) for f in spark.table(recreated).schema.fields]
+        assert copy_cols == orig_cols
+
+        # AS SERDE on Parquet table emits STORED AS PARQUET.
+        serde_ddl = spark.sql(f"SHOW CREATE TABLE {tbl} AS SERDE").collect()[0]["createtab_stmt"]
+        assert "STORED AS PARQUET" in serde_ddl
+
+        # External table includes LOCATION.
+        spark.sql(
+            f"CREATE TABLE {ext_tbl} (id INT) USING parquet LOCATION '{_escape(ext_path)}'"
+        )
+        ext_ddl = spark.sql(f"SHOW CREATE TABLE {ext_tbl}").collect()[0]["createtab_stmt"]
+        assert "LOCATION" in ext_ddl
+    finally:
+        for t in [tbl, recreated, ext_tbl]:
+            spark.sql(f"DROP TABLE IF EXISTS {t}")
+
+
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_show_create_table_lakehouse_formats(spark, managed_db, fmt):
+    tbl = f"{managed_db}.ddl_show_create_{fmt}"
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+        spark.sql(
+            f"""
+            CREATE TABLE {tbl} (
+                id INT NOT NULL,
+                region STRING
+            ) USING {fmt}
+            PARTITIONED BY (region)
+            COMMENT '{fmt} table'
+            """
+        )
+        ddl = spark.sql(f"SHOW CREATE TABLE {tbl}").collect()[0]["createtab_stmt"]
+        assert f"`ddl_show_create_{fmt}`" in ddl
+        assert f"USING {fmt}" in ddl
+        assert "PARTITIONED BY (`region`)" in ddl
+        assert f"COMMENT '{fmt} table'" in ddl
+
+        # AS SERDE is rejected on lakehouse formats.
+        with pytest.raises(Exception, match=r"(?i)serde|not supported"):
+            spark.sql(f"SHOW CREATE TABLE {tbl} AS SERDE").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+def test_show_create_table_view_and_temp_view(spark):
+    base = "ddl_show_create_view_base"
+    view = "ddl_show_create_view"
+    temp_view = "ddl_show_create_temp_view"
+    try:
+        spark.sql(f"DROP VIEW IF EXISTS {view}")
+        spark.sql(f"DROP VIEW IF EXISTS {temp_view}")
+        spark.sql(f"DROP TABLE IF EXISTS {base}")
+
+        spark.sql(f"CREATE TABLE {base} (id INT, name STRING) USING parquet")
+        spark.sql(f"CREATE VIEW {view} COMMENT 'sample view' AS SELECT id, name FROM {base}")
+        spark.sql(f"CREATE TEMP VIEW {temp_view} AS SELECT id FROM {base}")
+
+        ddl = spark.sql(f"SHOW CREATE TABLE {view}").collect()[0]["createtab_stmt"]
+        assert ddl.startswith("CREATE VIEW ")
+        assert f"`{view}`" in ddl
+        assert "COMMENT 'sample view'" in ddl
+        assert re.search(rf"AS SELECT id\s*,\s*name FROM {base}", ddl)
+
+        with pytest.raises(Exception, match=r"(?i)serde|not supported"):
+            spark.sql(f"SHOW CREATE TABLE {view} AS SERDE").collect()
+
+        with pytest.raises(Exception, match=r"(?i)temporary view|not supported"):
+            spark.sql(f"SHOW CREATE TABLE {temp_view}").collect()
+    finally:
+        spark.sql(f"DROP VIEW IF EXISTS {view}")
+        spark.sql(f"DROP VIEW IF EXISTS {temp_view}")
+        spark.sql(f"DROP TABLE IF EXISTS {base}")
+
+
+# ---------------------------------------------------------------------------
+# 3. TRUNCATE TABLE ... PARTITION (...)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_truncate_table_partition_full_and_partial(spark, managed_db, fmt):
+    tbl = f"{managed_db}.ddl_trunc_part_{fmt}"
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+        spark.sql(
+            f"""
+            CREATE TABLE {tbl} (
+                id INT,
+                year INT,
+                month INT
+            ) USING {fmt}
+            PARTITIONED BY (year, month)
+            """
+        )
+        spark.sql(
+            f"""
+            INSERT INTO {tbl} VALUES
+                (1, 2024, 1),
+                (2, 2024, 2),
+                (3, 2025, 1),
+                (4, 2025, 2)
+            """
+        )
+
+        # Full partition spec: remove only (2024, 1).
+        spark.sql(f"TRUNCATE TABLE {tbl} PARTITION (year = 2024, month = 1)").collect()
+        remaining = sorted((r.id, r.year, r.month) for r in spark.table(tbl).collect())
+        assert remaining == [(2, 2024, 2), (3, 2025, 1), (4, 2025, 2)]
+
+        # Partial partition spec: remove all remaining 2024 partitions.
+        spark.sql(f"TRUNCATE TABLE {tbl} PARTITION (year = 2024)").collect()
+        remaining = sorted((r.id, r.year, r.month) for r in spark.table(tbl).collect())
+        assert remaining == [(3, 2025, 1), (4, 2025, 2)]
+
+        # Non-existent partition value is a no-op.
+        spark.sql(f"TRUNCATE TABLE {tbl} PARTITION (year = 1999)").collect()
+        remaining = sorted((r.id, r.year, r.month) for r in spark.table(tbl).collect())
+        assert remaining == [(3, 2025, 1), (4, 2025, 2)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_truncate_table_partition_errors(spark, managed_db, fmt):
+    unpart = f"{managed_db}.ddl_trunc_unpart_{fmt}"
+    part = f"{managed_db}.ddl_trunc_part_err_{fmt}"
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {unpart}")
+        spark.sql(f"DROP TABLE IF EXISTS {part}")
+
+        spark.sql(f"CREATE TABLE {unpart} (id INT, p INT) USING {fmt}")
+        spark.sql(f"INSERT INTO {unpart} VALUES (1, 1)")
+        with pytest.raises(Exception, match=r"(?i)not.*partitioned|non-partitioned"):
+            spark.sql(f"TRUNCATE TABLE {unpart} PARTITION (p = 1)").collect()
+
+        spark.sql(f"CREATE TABLE {part} (id INT, p INT) USING {fmt} PARTITIONED BY (p)")
+        spark.sql(f"INSERT INTO {part} VALUES (1, 1)")
+        with pytest.raises(Exception, match=r"(?i)not a valid partition column"):
+            spark.sql(f"TRUNCATE TABLE {part} PARTITION (id = 1)").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {unpart}")
+        spark.sql(f"DROP TABLE IF EXISTS {part}")
+
+
+def test_truncate_table_partition_rejects_external_parquet(spark, tmp_path):
+    ext = "ddl_trunc_part_ext_parquet"
+    ext_path = tmp_path / "trunc_part_ext"
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {ext}")
+        spark.sql(
+            f"""
+            CREATE TABLE {ext} (id INT, p INT)
+            USING parquet
+            PARTITIONED BY (p)
+            LOCATION '{_escape(ext_path)}'
+            """
+        )
+        spark.sql(f"INSERT INTO {ext} VALUES (1, 1), (2, 2)")
+        with pytest.raises(Exception, match=r"CANNOT_TRUNCATE_EXTERNAL_TABLE"):
+            spark.sql(f"TRUNCATE TABLE {ext} PARTITION (p = 1)").collect()
+        assert sorted(r.id for r in spark.table(ext).collect()) == [1, 2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {ext}")
+
+
+# ---------------------------------------------------------------------------
+# 4. DROP TABLE ... PURGE
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_drop_table_purge_managed_and_external(spark, managed_db, tmp_path, fmt):
+    managed = f"{managed_db}.ddl_drop_purge_managed_{fmt}"
+    external = f"{managed_db}.ddl_drop_purge_external_{fmt}"
+    ext_path = tmp_path / f"drop_purge_ext_{fmt}"
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {managed}")
+        spark.sql(f"DROP TABLE IF EXISTS {external}")
+
+        # Managed table: PURGE deletes both catalog entry and underlying directory.
+        spark.sql(f"CREATE TABLE {managed} (id INT) USING {fmt}")
+        spark.sql(f"INSERT INTO {managed} VALUES (1), (2)")
+        desc = {
+            r.col_name: r.data_type
+            for r in spark.sql(f"DESCRIBE EXTENDED {managed}").collect()
+        }
+        managed_loc = desc.get("Location")
+        assert managed_loc
+        managed_dir = Path(managed_loc.removeprefix("file://"))
+        assert managed_dir.exists()
+
+        spark.sql(f"DROP TABLE {managed} PURGE").collect()
+        assert not spark.catalog.tableExists(managed)
+        assert not managed_dir.exists()
+
+        # External table: PURGE removes metadata only and preserves external data.
+        spark.sql(
+            f"CREATE TABLE {external} (id INT) USING {fmt} LOCATION '{_escape(ext_path)}'"
+        )
+        spark.sql(f"INSERT INTO {external} VALUES (10)")
+        assert ext_path.exists()
+
+        spark.sql(f"DROP TABLE {external} PURGE").collect()
+        assert not spark.catalog.tableExists(external)
+        assert ext_path.exists()
+
+        # IF EXISTS + PURGE on missing table succeeds.
+        spark.sql(f"DROP TABLE IF EXISTS {managed} PURGE").collect()
+
+        # Without IF EXISTS on missing table raises error.
+        with pytest.raises(Exception, match=r"(?i)not found|does not exist"):
+            spark.sql(f"DROP TABLE {managed} PURGE").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {managed}")
+        spark.sql(f"DROP TABLE IF EXISTS {external}")

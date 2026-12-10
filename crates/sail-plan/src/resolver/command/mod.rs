@@ -90,6 +90,12 @@ impl PlanResolver<'_> {
             CommandNode::ShowTableProperties { table, property } => {
                 self.resolve_show_table_properties(table, property).await
             }
+            CommandNode::ShowCreateTable { table, as_serde } => {
+                self.resolve_catalog_command(CatalogCommand::ShowCreateTable {
+                    table: table.into(),
+                    as_serde,
+                })
+            }
             CommandNode::ShowTables { database, pattern } => {
                 self.resolve_catalog_command(CatalogCommand::ShowTables {
                     database: database.map(|x| x.into()).unwrap_or_default(),
@@ -173,6 +179,14 @@ impl PlanResolver<'_> {
             }
             CommandNode::CreateTable { table, definition } => {
                 self.resolve_catalog_create_table(table, definition, state)
+                    .await
+            }
+            CommandNode::CreateTableLike {
+                table,
+                source,
+                definition,
+            } => {
+                self.resolve_catalog_create_table_like(table, source, definition, state)
                     .await
             }
             CommandNode::CloneTable {
@@ -360,8 +374,8 @@ impl PlanResolver<'_> {
                 };
                 self.resolve_command_delete(delete, state).await
             }
-            CommandNode::TruncateTable { table } => {
-                self.resolve_command_truncate(table, state).await
+            CommandNode::TruncateTable { table, partition } => {
+                self.resolve_command_truncate(table, partition, state).await
             }
             CommandNode::AlterTable {
                 table,

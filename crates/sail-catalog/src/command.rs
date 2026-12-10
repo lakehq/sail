@@ -222,8 +222,13 @@ pub enum CatalogCommand {
         #[serde(default)]
         redaction: PropertyRedaction,
     },
+    ShowCreateTable {
+        table: Vec<String>,
+        as_serde: bool,
+    },
     TruncateTable {
         table: Vec<String>,
+        partition: Vec<(String, Option<String>)>,
     },
     DescribeDatabase {
         database: Vec<String>,
@@ -277,6 +282,7 @@ impl CatalogCommand {
             CatalogCommand::CreateTemporaryView { .. } => "CreateTemporaryView",
             CatalogCommand::CreateView { .. } => "CreateView",
             CatalogCommand::DescribeTable { .. } => "DescribeTable",
+            CatalogCommand::ShowCreateTable { .. } => "ShowCreateTable",
             CatalogCommand::TruncateTable { .. } => "TruncateTable",
             CatalogCommand::DescribeDatabase { .. } => "DescribeDatabase",
         }
@@ -320,6 +326,9 @@ impl CatalogCommand {
             }
             CatalogCommand::DescribeTable { .. } => {
                 ArrowSerializer::default().schema::<DescribeTableRow>()?
+            }
+            CatalogCommand::ShowCreateTable { .. } => {
+                ArrowSerializer::default().schema::<ShowCreateTableRow>()?
             }
             CatalogCommand::DescribeDatabase { .. } => {
                 ArrowSerializer::default().schema::<DescribeDatabaseRow>()?
@@ -1376,6 +1385,15 @@ impl CatalogCommand {
 
                 serializer.build_record_batch(&rows)?
             }
+            CatalogCommand::ShowCreateTable { table, as_serde } => {
+                let mut table_status = manager.get_table_or_view(&table).await?;
+                hydrate_missing_lakehouse_columns(ctx, manager, &table, &mut table_status).await?;
+                let ddl = format_show_create_table(&table_status, as_serde)?;
+                let serializer = ArrowSerializer::default();
+                serializer.build_record_batch(&[ShowCreateTableRow {
+                    createtab_stmt: ddl,
+                }])?
+            }
             CatalogCommand::FunctionExists {
                 function,
                 system_functions,
@@ -1497,7 +1515,7 @@ impl CatalogCommand {
                 manager.create_view(&view, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::TruncateTable { table } => {
+            CatalogCommand::TruncateTable { table, partition } => {
                 // Resolve views first, as Spark does, so that a temporary view cannot
                 // redirect the command to a table of the same name.
                 let status = manager.get_table_or_view(&table).await?;
@@ -1535,6 +1553,25 @@ impl CatalogCommand {
                     .iter()
                     .map(|field| field.column.clone())
                     .collect::<Vec<_>>();
+                if !partition.is_empty() {
+                    if partition_columns.is_empty() {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "Operation not allowed: TRUNCATE TABLE on a non-partitioned table `{}` with a partition spec.",
+                            status.name
+                        )));
+                    }
+                    for (col, _) in &partition {
+                        if !partition_columns
+                            .iter()
+                            .any(|part_col| part_col.eq_ignore_ascii_case(col))
+                        {
+                            return Err(CatalogError::InvalidArgument(format!(
+                                "`{col}` is not a valid partition column in table `{}`.",
+                                status.name
+                            )));
+                        }
+                    }
+                }
                 if let Some(ref loc) = location {
                     let Some(dir) = local_table_dir(loc)? else {
                         return Err(CatalogError::NotSupported(format!(
@@ -1588,7 +1625,7 @@ impl CatalogCommand {
                         if partition_columns.is_empty() {
                             replace_with_empty_dir(&dir)
                         } else {
-                            clear_partition_dirs(&dir, &partition_columns)
+                            clear_partition_dirs(&dir, &partition_columns, &partition)
                         }
                         .map_err(|e| {
                             CatalogError::External(format!(
@@ -2074,21 +2111,46 @@ fn local_table_dir(location: &str) -> CatalogResult<Option<std::path::PathBuf>> 
 /// `TruncateTableCommand` does with the partition locations it gets from the catalog. Each
 /// partition directory is replaced by an empty one, so a symlinked partition becomes a plain
 /// directory and its target is left alone.
-fn clear_partition_dirs(dir: &std::path::Path, columns: &[String]) -> std::io::Result<()> {
+fn clear_partition_dirs(
+    dir: &std::path::Path,
+    columns: &[String],
+    partition_filter: &[(String, Option<String>)],
+) -> std::io::Result<()> {
     let Some((column, rest)) = columns.split_first() else {
         return replace_with_empty_dir(dir);
     };
+    let expected_filter = partition_filter
+        .iter()
+        .find(|(col, _)| col.eq_ignore_ascii_case(column))
+        .map(|(_, val)| val.as_deref());
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         // `Path::is_dir` follows symlinks, as the table reads do.
-        let is_partition = path.is_dir()
-            && entry.file_name().to_str().is_some_and(|name| {
+        let matched_value = path.is_dir().then(|| {
+            entry.file_name().to_str().and_then(|name| {
                 sail_common::utils::hive_partition::partition_value_for_column(name, column, false)
-                    .is_some()
-            });
-        if is_partition {
-            clear_partition_dirs(&path, rest)?;
+                    .map(str::to_string)
+            })
+        });
+        let Some(Some(raw_value)) = matched_value else {
+            continue;
+        };
+        let matches = match expected_filter {
+            None => true,
+            Some(None) | Some(Some("")) => {
+                raw_value == sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
+            }
+            Some(Some(expected)) => {
+                sail_common::utils::hive_partition::unescape_path_name(&raw_value) == expected
+                    || raw_value
+                        == sail_common::utils::hive_partition::get_partition_value_string(Some(
+                            expected,
+                        ))
+            }
+        };
+        if matches {
+            clear_partition_dirs(&path, rest, partition_filter)?;
         }
     }
     Ok(())
@@ -2155,6 +2217,337 @@ struct DescribeTableRow {
     col_name: String,
     data_type: String,
     comment: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ShowCreateTableRow {
+    createtab_stmt: String,
+}
+
+fn quote_sql_ident(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn escape_sql_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn format_qualified_sql_name(status: &sail_common_datafusion::catalog::TableStatus) -> String {
+    status
+        .catalog
+        .iter()
+        .chain(status.database.iter())
+        .chain(std::iter::once(&status.name))
+        .map(|part| quote_sql_ident(part))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn format_sql_field_type(field: &datafusion::arrow::datatypes::Field) -> CatalogResult<String> {
+    if sail_common_datafusion::uuid::is_uuid_field(field) {
+        Ok("UUID".to_string())
+    } else if sail_common_datafusion::variant::is_variant_storage_field(field) {
+        Ok("VARIANT".to_string())
+    } else {
+        format_sql_data_type(field.data_type())
+    }
+}
+
+fn format_sql_data_type(data_type: &datafusion::arrow::datatypes::DataType) -> CatalogResult<String> {
+    use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
+
+    match data_type {
+        DataType::Null => Ok("VOID".to_string()),
+        DataType::Boolean => Ok("BOOLEAN".to_string()),
+        DataType::Int8 => Ok("TINYINT".to_string()),
+        DataType::Int16 => Ok("SMALLINT".to_string()),
+        DataType::Int32 => Ok("INT".to_string()),
+        DataType::Int64 => Ok("BIGINT".to_string()),
+        DataType::UInt8 => Ok("SMALLINT".to_string()),
+        DataType::UInt16 => Ok("INT".to_string()),
+        DataType::UInt32 => Ok("BIGINT".to_string()),
+        DataType::UInt64 => Ok("DECIMAL(20, 0)".to_string()),
+        DataType::Float16 | DataType::Float32 => Ok("FLOAT".to_string()),
+        DataType::Float64 => Ok("DOUBLE".to_string()),
+        DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => Ok(format!("DECIMAL({p}, {s})")),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok("STRING".to_string()),
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::FixedSizeBinary(_)
+        | DataType::BinaryView => Ok("BINARY".to_string()),
+        DataType::Date32 | DataType::Date64 => Ok("DATE".to_string()),
+        DataType::Time32(TimeUnit::Second) => Ok("TIME(0)".to_string()),
+        DataType::Time32(TimeUnit::Millisecond) => Ok("TIME(3)".to_string()),
+        DataType::Time64(TimeUnit::Microsecond) => Ok("TIME(6)".to_string()),
+        DataType::Time64(TimeUnit::Nanosecond) => Ok("TIME(9)".to_string()),
+        DataType::Timestamp(_, Some(_)) => Ok("TIMESTAMP".to_string()),
+        DataType::Timestamp(_, None) => Ok("TIMESTAMP_NTZ".to_string()),
+        DataType::Interval(IntervalUnit::YearMonth) => Ok("INTERVAL YEAR TO MONTH".to_string()),
+        DataType::Interval(IntervalUnit::DayTime) | DataType::Duration(TimeUnit::Microsecond) => {
+            Ok("INTERVAL DAY TO SECOND".to_string())
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) => Ok("INTERVAL".to_string()),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field) => {
+            Ok(format!("ARRAY<{}>", format_sql_field_type(field)?))
+        }
+        DataType::Struct(fields) => {
+            let formatted = fields
+                .iter()
+                .map(|field| {
+                    let mut entry = format!(
+                        "{}: {}",
+                        quote_sql_ident(field.name()),
+                        format_sql_field_type(field)?
+                    );
+                    if let Some(comment) = field.metadata().get("comment") {
+                        entry.push_str(&format!(" COMMENT '{}'", escape_sql_string(comment)));
+                    }
+                    Ok(entry)
+                })
+                .collect::<CatalogResult<Vec<_>>>()?;
+            Ok(format!("STRUCT<{}>", formatted.join(", ")))
+        }
+        DataType::Map(field, _) => {
+            let DataType::Struct(fields) = field.data_type() else {
+                return Err(CatalogError::InvalidArgument(
+                    "expected a struct field for map data type".to_string(),
+                ));
+            };
+            if fields.len() != 2 {
+                return Err(CatalogError::InvalidArgument(
+                    "expected a struct field with two fields for map data type".to_string(),
+                ));
+            }
+            Ok(format!(
+                "MAP<{}, {}>",
+                format_sql_field_type(&fields[0])?,
+                format_sql_field_type(&fields[1])?
+            ))
+        }
+        other => Err(CatalogError::NotSupported(format!(
+            "unsupported data type in SHOW CREATE TABLE: {other:?}"
+        ))),
+    }
+}
+
+fn format_partition_field_sql(
+    field: &sail_common_datafusion::catalog::CatalogPartitionField,
+) -> String {
+    use sail_common_datafusion::catalog::PartitionTransform;
+
+    let col = quote_sql_ident(&field.column);
+    match field.transform.unwrap_or_default() {
+        PartitionTransform::Identity => col,
+        PartitionTransform::Year => format!("years({col})"),
+        PartitionTransform::Month => format!("months({col})"),
+        PartitionTransform::Day => format!("days({col})"),
+        PartitionTransform::Hour => format!("hours({col})"),
+        PartitionTransform::Bucket(n) => format!("bucket({n}, {col})"),
+        PartitionTransform::Truncate(w) => format!("truncate({w}, {col})"),
+    }
+}
+
+fn format_table_column_ddl(
+    col: &sail_common_datafusion::catalog::TableColumnStatus,
+) -> CatalogResult<String> {
+    let field = col.field();
+    let sql_type = format_sql_field_type(&field)?;
+    let mut def = format!("  {} {sql_type}", quote_sql_ident(&col.name));
+    if !col.nullable {
+        def.push_str(" NOT NULL");
+    }
+    if let Some(default) = &col.default {
+        def.push_str(&format!(" DEFAULT {default}"));
+    }
+    if let Some(gen_expr) = &col.generated_always_as {
+        def.push_str(&format!(" GENERATED ALWAYS AS ({gen_expr})"));
+    }
+    if let Some(comment) = &col.comment {
+        def.push_str(&format!(" COMMENT '{}'", escape_sql_string(comment)));
+    }
+    Ok(def)
+}
+
+fn is_internal_show_create_property(key: &str) -> bool {
+    matches!(
+        key,
+        "comment"
+            | "collation"
+            | "location"
+            | "provider"
+            | "owner"
+            | "external"
+            | "EXTERNAL"
+            | "is_managed_location"
+            | "table_type"
+    )
+}
+
+fn format_sql_property_list(props: &std::collections::BTreeMap<String, String>) -> String {
+    props
+        .iter()
+        .map(|(k, v)| format!("  '{}' = '{}'", escape_sql_string(k), escape_sql_string(v)))
+        .collect::<Vec<_>>()
+        .join(",\n")
+}
+
+fn format_show_create_table(
+    status: &sail_common_datafusion::catalog::TableStatus,
+    as_serde: bool,
+) -> CatalogResult<String> {
+    let qualified_name = format_qualified_sql_name(status);
+    match &status.kind {
+        TableKind::TemporaryView { .. } | TableKind::GlobalTemporaryView { .. } => {
+            Err(CatalogError::NotSupported(format!(
+                "SHOW CREATE TABLE is not supported on a temporary view: `{}`.",
+                status.name
+            )))
+        }
+        TableKind::View {
+            definition,
+            columns,
+            comment,
+            properties,
+        } => {
+            if as_serde {
+                return Err(CatalogError::NotSupported(format!(
+                    "SHOW CREATE TABLE AS SERDE is not supported on views: `{}`.",
+                    status.name
+                )));
+            }
+            let mut ddl = format!("CREATE VIEW {qualified_name}");
+            if !columns.is_empty() {
+                ddl.push_str(" (\n");
+                let cols = columns
+                    .iter()
+                    .map(|col| {
+                        let mut entry = format!("  {}", quote_sql_ident(&col.name));
+                        if let Some(comment) = &col.comment {
+                            entry.push_str(&format!(" COMMENT '{}'", escape_sql_string(comment)));
+                        }
+                        entry
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",\n");
+                ddl.push_str(&cols);
+                ddl.push(')');
+            }
+            ddl.push('\n');
+            if let Some(comment) = comment {
+                ddl.push_str(&format!("COMMENT '{}'\n", escape_sql_string(comment)));
+            }
+            let user_props: std::collections::BTreeMap<String, String> = properties
+                .iter()
+                .filter(|(k, _)| !is_internal_show_create_property(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !user_props.is_empty() {
+                ddl.push_str("TBLPROPERTIES (\n");
+                ddl.push_str(&format_sql_property_list(&user_props));
+                ddl.push_str(")\n");
+            }
+            ddl.push_str(&format!("AS {definition}\n"));
+            Ok(ddl)
+        }
+        TableKind::Table {
+            columns,
+            comment,
+            constraints: _,
+            location,
+            format,
+            partition_by,
+            sort_by,
+            bucket_by,
+            properties,
+            is_external,
+        } => {
+            if as_serde && is_lakehouse_format(format) {
+                return Err(CatalogError::NotSupported(format!(
+                    "SHOW CREATE TABLE AS SERDE is not supported for {format} table `{}`.",
+                    status.name
+                )));
+            }
+            let mut ddl = format!("CREATE TABLE {qualified_name}");
+            if !columns.is_empty() {
+                ddl.push_str(" (\n");
+                let cols = columns
+                    .iter()
+                    .map(format_table_column_ddl)
+                    .collect::<CatalogResult<Vec<_>>>()?
+                    .join(",\n");
+                ddl.push_str(&cols);
+                ddl.push(')');
+            }
+            ddl.push('\n');
+            if as_serde {
+                ddl.push_str(&format!("STORED AS {}\n", format.to_ascii_uppercase()));
+            } else {
+                ddl.push_str(&format!("USING {format}\n"));
+            }
+            if !partition_by.is_empty() {
+                let parts = partition_by
+                    .iter()
+                    .map(format_partition_field_sql)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ddl.push_str(&format!("PARTITIONED BY ({parts})\n"));
+            }
+            if let Some(bucket_by) = bucket_by {
+                let cols = bucket_by
+                    .columns
+                    .iter()
+                    .map(|c| quote_sql_ident(c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ddl.push_str(&format!("CLUSTERED BY ({cols})\n"));
+                if !sort_by.is_empty() {
+                    let sorts = sort_by
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{} {}",
+                                quote_sql_ident(&s.column),
+                                if s.ascending { "ASC" } else { "DESC" }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ddl.push_str(&format!("SORTED BY ({sorts})\n"));
+                }
+                ddl.push_str(&format!("INTO {} BUCKETS\n", bucket_by.num_buckets));
+            }
+            if let Some(comment) = comment {
+                ddl.push_str(&format!("COMMENT '{}'\n", escape_sql_string(comment)));
+            }
+            if *is_external && let Some(location) = location {
+                ddl.push_str(&format!("LOCATION '{}'\n", escape_sql_string(location)));
+            }
+            let mut options = std::collections::BTreeMap::new();
+            let mut user_props = std::collections::BTreeMap::new();
+            for (k, v) in properties {
+                if let Some(opt_key) = k.strip_prefix("option.") {
+                    options.insert(opt_key.to_string(), v.clone());
+                } else if !is_internal_show_create_property(k) {
+                    user_props.insert(k.clone(), v.clone());
+                }
+            }
+            if !options.is_empty() {
+                ddl.push_str("OPTIONS (\n");
+                ddl.push_str(&format_sql_property_list(&options));
+                ddl.push_str(")\n");
+            }
+            if !user_props.is_empty() {
+                ddl.push_str("TBLPROPERTIES (\n");
+                ddl.push_str(&format_sql_property_list(&user_props));
+                ddl.push_str(")\n");
+            }
+            Ok(ddl)
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2678,7 +3071,7 @@ mod tests {
         std::fs::create_dir_all(&unrelated)?;
         std::fs::write(unrelated.join("keep.parquet"), b"keep")?;
 
-        clear_partition_dirs(tmp.path(), &["a=b".to_string(), "k'2".to_string()])?;
+        clear_partition_dirs(tmp.path(), &["a=b".to_string(), "k'2".to_string()], &[])?;
 
         assert!(part_dir.is_dir());
         assert_eq!(std::fs::read_dir(&part_dir)?.count(), 0);
@@ -2788,6 +3181,7 @@ mod tests {
         // Rejected `TruncateTable` on a `_delta_log` directory must leave cached listings intact.
         let delta_truncate = CatalogCommand::TruncateTable {
             table: vec!["items".to_string()],
+            partition: vec![],
         }
         .execute(ctx.task_ctx().as_ref(), &manager)
         .await;
@@ -4099,6 +4493,179 @@ mod tests {
             .ok_or("missing populated_cols in SHOW TABLE EXTENDED")?;
         assert!(str_val(extended.column(3), pop_idx).contains("existing"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn format_show_create_table_covers_tables_views_and_serde() -> CatalogResult<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Fields};
+        use sail_common_datafusion::catalog::{
+            CatalogPartitionField, CatalogTableBucketBy, CatalogTableSort, PartitionTransform,
+            TableColumnStatus, TableStatus,
+        };
+
+        let struct_type = DataType::Struct(Fields::from(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("y", DataType::Utf8, true),
+        ]));
+        let managed_table = TableStatus {
+            catalog: Some("sail".to_string()),
+            database: vec!["default".to_string()],
+            name: "events".to_string(),
+            kind: TableKind::Table {
+                columns: vec![
+                    TableColumnStatus {
+                        metadata: Default::default(),
+                        name: "id".to_string(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                        comment: Some("primary key".to_string()),
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                        is_partition: false,
+                        is_bucket: true,
+                        is_cluster: false,
+                    },
+                    TableColumnStatus {
+                        metadata: Default::default(),
+                        name: "payload".to_string(),
+                        data_type: struct_type,
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                        is_partition: false,
+                        is_bucket: false,
+                        is_cluster: false,
+                    },
+                    TableColumnStatus {
+                        metadata: Default::default(),
+                        name: "dt".to_string(),
+                        data_type: DataType::Date32,
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                        is_partition: true,
+                        is_bucket: false,
+                        is_cluster: false,
+                    },
+                ],
+                comment: Some("event log".to_string()),
+                constraints: vec![],
+                location: Some("/tmp/warehouse/events".to_string()),
+                format: "parquet".to_string(),
+                partition_by: vec![CatalogPartitionField {
+                    column: "dt".to_string(),
+                    transform: Some(PartitionTransform::Identity),
+                }],
+                sort_by: vec![CatalogTableSort {
+                    column: "id".to_string(),
+                    ascending: false,
+                }],
+                bucket_by: Some(CatalogTableBucketBy {
+                    columns: vec!["id".to_string()],
+                    num_buckets: 4,
+                }),
+                properties: vec![("custom.prop".to_string(), "val".to_string())],
+                is_external: false,
+            },
+            catalog_metadata: vec![],
+        };
+
+        let ddl = format_show_create_table(&managed_table, false)?;
+        assert!(ddl.contains("CREATE TABLE `sail`.`default`.`events`"));
+        assert!(ddl.contains("`id` BIGINT NOT NULL COMMENT 'primary key'"));
+        assert!(ddl.contains("`payload` STRUCT<`x`: INT, `y`: STRING>"));
+        assert!(ddl.contains("USING parquet"));
+        assert!(ddl.contains("PARTITIONED BY (`dt`)"));
+        assert!(ddl.contains("CLUSTERED BY (`id`)"));
+        assert!(ddl.contains("SORTED BY (`id` DESC)"));
+        assert!(ddl.contains("INTO 4 BUCKETS"));
+        assert!(ddl.contains("COMMENT 'event log'"));
+        assert!(!ddl.contains("LOCATION"));
+        assert!(ddl.contains("'custom.prop' = 'val'"));
+
+        let serde_ddl = format_show_create_table(&managed_table, true)?;
+        assert!(serde_ddl.contains("STORED AS PARQUET"));
+
+        let view = TableStatus {
+            catalog: Some("sail".to_string()),
+            database: vec!["default".to_string()],
+            name: "v_events".to_string(),
+            kind: TableKind::View {
+                definition: "SELECT id FROM events".to_string(),
+                columns: vec![TableColumnStatus {
+                    metadata: Default::default(),
+                    name: "id".to_string(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                    comment: None,
+                    default: None,
+                    generated_always_as: None,
+                    identity: None,
+                    is_partition: false,
+                    is_bucket: false,
+                    is_cluster: false,
+                }],
+                comment: Some("my view".to_string()),
+                properties: vec![],
+            },
+            catalog_metadata: vec![],
+        };
+        let view_ddl = format_show_create_table(&view, false)?;
+        assert!(view_ddl.contains("CREATE VIEW `sail`.`default`.`v_events`"));
+        assert!(view_ddl.contains("COMMENT 'my view'"));
+        assert!(view_ddl.contains("AS SELECT id FROM events"));
+        assert!(matches!(
+            format_show_create_table(&view, true),
+            Err(CatalogError::NotSupported(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn clear_partition_dirs_supports_partial_and_full_partition_specs() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let y24_m1 = tmp.path().join("year=2024").join("month=1");
+        let y24_m2 = tmp.path().join("year=2024").join("month=2");
+        let y25_m1 = tmp.path().join("year=2025").join("month=1");
+        let y_null_m1 = tmp
+            .path()
+            .join("year=__HIVE_DEFAULT_PARTITION__")
+            .join("month=1");
+        for d in [&y24_m1, &y24_m2, &y25_m1, &y_null_m1] {
+            std::fs::create_dir_all(d)?;
+            std::fs::write(d.join("part-0.parquet"), b"data")?;
+        }
+        let cols = vec!["year".to_string(), "month".to_string()];
+
+        // Partial partition spec: only year=2024 is cleared.
+        clear_partition_dirs(tmp.path(), &cols, &[("year".to_string(), Some("2024".to_string()))])?;
+        assert!(!y24_m1.join("part-0.parquet").exists());
+        assert!(!y24_m2.join("part-0.parquet").exists());
+        assert!(y25_m1.join("part-0.parquet").exists());
+        assert!(y_null_m1.join("part-0.parquet").exists());
+
+        // Null partition spec: only __HIVE_DEFAULT_PARTITION__ is cleared.
+        clear_partition_dirs(tmp.path(), &cols, &[("year".to_string(), None)])?;
+        assert!(!y_null_m1.join("part-0.parquet").exists());
+        assert!(y25_m1.join("part-0.parquet").exists());
+
+        // Full partition spec on remaining partition.
+        clear_partition_dirs(
+            tmp.path(),
+            &cols,
+            &[
+                ("year".to_string(), Some("2025".to_string())),
+                ("month".to_string(), Some("1".to_string())),
+            ],
+        )?;
+        assert!(!y25_m1.join("part-0.parquet").exists());
         Ok(())
     }
 }

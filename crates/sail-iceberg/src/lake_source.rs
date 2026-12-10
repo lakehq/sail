@@ -455,10 +455,11 @@ impl LakeSource for IcebergLakeSource {
         let current_schema = table.metadata().current_schema().ok_or_else(|| {
             DataFusionError::Plan("No current schema found in table metadata".to_string())
         })?;
+        let partition_by = partition_columns_from_table_metadata(table.metadata())?;
         Ok(LakeSourceMetadata {
             schema: Arc::new(iceberg_schema_to_arrow(current_schema)?),
             properties: vec![],
-            partition_by: None,
+            partition_by: Some(partition_by),
         })
     }
 
