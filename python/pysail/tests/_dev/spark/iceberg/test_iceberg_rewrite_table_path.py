@@ -364,8 +364,12 @@ def test_rewrite_table_path_validation_errors(spark, tmp_path):
         LOCATION '{escape_sql_string_literal(src_uri)}'
         """
     )
+    staging_symlink = tmp_path / "staging_symlink"
+    staging_symlink.symlink_to(src_path)
+    staging_symlink_uri = staging_symlink.as_uri()
     try:
         spark.sql(f"INSERT INTO {name} VALUES (1)")
+        original_meta_text = _metadata_files(src_path)[-1].read_text(encoding="utf-8")
 
         for call, pattern in [
             (
@@ -401,11 +405,16 @@ def test_rewrite_table_path_validation_errors(spark, tmp_path):
                 "Staging location cannot be the same as source prefix",
             ),
             (
+                f"CALL system.rewrite_table_path(table => '{name}', source_prefix => '{escape_sql_string_literal(src_uri)}', target_prefix => '{escape_sql_string_literal(dst_uri)}', staging_location => '{escape_sql_string_literal(staging_symlink_uri)}')",
+                "Staging location cannot be the same as source prefix",
+            ),
+            (
                 f"CALL system.rewrite_table_path('{name}', 'file:///wrong/prefix', '{escape_sql_string_literal(dst_uri)}')",
                 "does not start with",
             ),
         ]:
             with pytest.raises(Exception, match=pattern):
                 spark.sql(call).collect()
+        assert _metadata_files(src_path)[-1].read_text(encoding="utf-8") == original_meta_text
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")

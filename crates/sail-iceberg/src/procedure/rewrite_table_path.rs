@@ -215,7 +215,7 @@ pub(super) async fn execute(
     };
 
     if staging_dir == maybe_append_file_separator(&args.source_prefix)
-        || same_object_location(ctx, &store, &staging_dir, &args.source_prefix).await?
+        || same_staging_and_source(ctx, &store, &staging_dir, "", &args.source_prefix).await?
     {
         return plan_err!(
             "Staging location cannot be the same as source prefix ({})",
@@ -510,7 +510,8 @@ pub(super) async fn execute(
             csv.push_str(&format_csv_field(target));
             csv.push('\n');
         }
-        write_staging_object_bytes(ctx, &store, &file_list_path, csv.into_bytes()).await?;
+        write_staging_relative_bytes(ctx, &store, &staging_dir, RESULT_LOCATION, csv.into_bytes())
+            .await?;
         file_list_path
     } else {
         NOT_APPLICABLE.to_string()
@@ -587,48 +588,114 @@ async fn resolve_io(
     }
 }
 
-async fn resolve_staging_io(
+fn resolve_staging_root(
     ctx: &TaskContext,
     table_store: &StoreContext,
-    location: &str,
-) -> Result<(Arc<dyn ObjectStore>, ObjectPath)> {
-    if let Some(url) = crate::utils::parse_absolute_url(location) {
+    staging_dir: &str,
+) -> Result<(Arc<dyn ObjectStore>, ObjectPath, Option<std::path::PathBuf>)> {
+    if let Some(url) = crate::utils::parse_absolute_url(staging_dir) {
         let store = ctx
             .runtime_env()
             .object_store_registry
             .get_store(&url)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let path = if url.scheme() == "file" {
-            let file = url
+        if url.scheme() == "file" {
+            let root_fs = url
                 .to_file_path()
                 .map_err(|()| DataFusionError::Plan(format!("Invalid staging file URI {url}")))?;
-            ObjectPath::from_absolute_path(file)?
+            let base_path = ObjectPath::from_absolute_path(&root_fs)?;
+            Ok((store, base_path, Some(root_fs)))
         } else {
-            table_store.resolve_to_absolute_path(location)?
-        };
-        Ok((store, path))
+            let base_path = table_store.resolve_to_absolute_path(staging_dir)?;
+            Ok((store, base_path, None))
+        }
     } else {
-        let (store, path) = table_store.resolve(location)?;
-        Ok((store.clone(), path))
+        let (store, base_path) = table_store.resolve(staging_dir)?;
+        let local_root = std::path::Path::new(staging_dir)
+            .is_absolute()
+            .then(|| std::path::PathBuf::from(staging_dir));
+        Ok((store.clone(), base_path, local_root))
     }
 }
 
-async fn same_object_location(
+fn append_literal_object_relative(base: &ObjectPath, relative: &str) -> Result<ObjectPath> {
+    let relative = relative.trim_matches('/');
+    if relative.is_empty() {
+        return Ok(base.clone());
+    }
+    let joined = if base.as_ref().is_empty() {
+        relative.to_string()
+    } else {
+        format!("{}/{relative}", base.as_ref())
+    };
+    ObjectPath::parse(joined).map_err(|error| DataFusionError::External(Box::new(error)))
+}
+
+fn append_literal_fs_relative(base: &std::path::Path, relative: &str) -> std::path::PathBuf {
+    let mut full = base.to_path_buf();
+    for segment in relative.split(FILE_SEPARATOR).filter(|s| !s.is_empty()) {
+        full.push(segment);
+    }
+    full
+}
+
+fn canonicalize_existing_prefix(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let mut current = path;
+    let mut missing = Vec::new();
+    while !current.exists() {
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    let mut canonical = if current.exists() {
+        std::fs::canonicalize(current)?
+    } else {
+        current.to_path_buf()
+    };
+    for component in missing.into_iter().rev() {
+        canonical.push(component);
+    }
+    Ok(canonical)
+}
+
+async fn same_staging_and_source(
     ctx: &TaskContext,
     table_store: &StoreContext,
-    left: &str,
-    right: &str,
+    staging_dir: &str,
+    relative: &str,
+    source_location: &str,
 ) -> Result<bool> {
-    if left == right {
+    let Ok((stg_store, stg_base, stg_local)) = resolve_staging_root(ctx, table_store, staging_dir)
+    else {
+        return Ok(false);
+    };
+    let stg_path = append_literal_object_relative(&stg_base, relative)?;
+    let Ok((src_store, src_path)) = resolve_io(ctx, table_store, source_location).await else {
+        return Ok(false);
+    };
+    if !Arc::ptr_eq(&stg_store, &src_store) {
+        return Ok(false);
+    }
+    if stg_path == src_path {
         return Ok(true);
     }
-    let Ok((left_store, left_path)) = resolve_staging_io(ctx, table_store, left).await else {
-        return Ok(false);
-    };
-    let Ok((right_store, right_path)) = resolve_io(ctx, table_store, right).await else {
-        return Ok(false);
-    };
-    Ok(Arc::ptr_eq(&left_store, &right_store) && left_path == right_path)
+    if let Some(stg_root_fs) = stg_local {
+        let stg_fs = append_literal_fs_relative(&stg_root_fs, relative);
+        let src_fs = std::path::PathBuf::from(FILE_SEPARATOR).join(src_path.as_ref());
+        if let (Ok(stg_canon), Ok(src_canon)) = (
+            canonicalize_existing_prefix(&stg_fs),
+            canonicalize_existing_prefix(&src_fs),
+        ) && stg_canon == src_canon
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn object_exists(
@@ -680,13 +747,15 @@ async fn read_object_bytes_bounded(
         .map_err(|error| DataFusionError::External(Box::new(error)))
 }
 
-async fn write_staging_object_bytes(
+async fn write_staging_relative_bytes(
     ctx: &TaskContext,
     table_store: &StoreContext,
-    location: &str,
+    staging_dir: &str,
+    relative: &str,
     bytes: Vec<u8>,
 ) -> Result<()> {
-    let (store, path) = resolve_staging_io(ctx, table_store, location).await?;
+    let (store, base_path, _) = resolve_staging_root(ctx, table_store, staging_dir)?;
+    let path = append_literal_object_relative(&base_path, relative)?;
     store
         .put(&path, PutPayload::from(Bytes::from(bytes)))
         .await
@@ -698,13 +767,15 @@ async fn write_staged_object_bytes(
     ctx: &TaskContext,
     table_store: &StoreContext,
     source_location: &str,
-    staged_location: &str,
+    source_prefix: &str,
+    staging_dir: &str,
     bytes: Vec<u8>,
 ) -> Result<()> {
-    if same_object_location(ctx, table_store, staged_location, source_location).await? {
+    let relative = relativize(source_location, source_prefix)?;
+    if same_staging_and_source(ctx, table_store, staging_dir, &relative, source_location).await? {
         return plan_err!("Staging location cannot overwrite source file {source_location}");
     }
-    write_staging_object_bytes(ctx, table_store, staged_location, bytes).await
+    write_staging_relative_bytes(ctx, table_store, staging_dir, &relative, bytes).await
 }
 
 async fn read_table_metadata(
@@ -836,7 +907,15 @@ async fn rewrite_version_file(
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let encoded = encode_metadata_file(&staged, &json)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    write_staged_object_bytes(ctx, store, version_file_path, &staged, encoded).await?;
+    write_staged_object_bytes(
+        ctx,
+        store,
+        version_file_path,
+        source_prefix,
+        staging_dir,
+        encoded,
+    )
+    .await?;
     copy_plan.insert((
         staged,
         new_path(version_file_path, source_prefix, target_prefix)?,
@@ -1044,13 +1123,12 @@ async fn rewrite_manifest_file(
     let rewritten_len = i64::try_from(bytes.len())
         .map_err(|_| DataFusionError::Execution("Rewritten manifest size overflow".into()))?;
     if stage_output {
-        let staged_manifest_path =
-            staging_path(&descriptor.manifest_path, source_prefix, staging_dir)?;
         write_staged_object_bytes(
             ctx,
             store,
             &descriptor.manifest_path,
-            &staged_manifest_path,
+            source_prefix,
+            staging_dir,
             bytes,
         )
         .await?;
@@ -1143,7 +1221,15 @@ async fn rewrite_manifest_list_file(
         .map_err(DataFusionError::Execution)?;
 
     let staged_ml_path = staging_path(&snapshot.manifest_list, source_prefix, staging_dir)?;
-    write_staged_object_bytes(ctx, store, &snapshot.manifest_list, &staged_ml_path, bytes).await?;
+    write_staged_object_bytes(
+        ctx,
+        store,
+        &snapshot.manifest_list,
+        source_prefix,
+        staging_dir,
+        bytes,
+    )
+    .await?;
     copy_plan.insert((
         staged_ml_path,
         new_path(&snapshot.manifest_list, source_prefix, target_prefix)?,
@@ -1191,8 +1277,15 @@ async fn rewrite_position_delete_file(
     payload_budget.check_output(rewritten_bytes.len())?;
     let rewritten_len = rewritten_bytes.len() as u64;
     if stage_output {
-        let staged_path = staging_path(path, source_prefix, staging_dir)?;
-        write_staged_object_bytes(ctx, store, path, &staged_path, rewritten_bytes).await?;
+        write_staged_object_bytes(
+            ctx,
+            store,
+            path,
+            source_prefix,
+            staging_dir,
+            rewritten_bytes,
+        )
+        .await?;
     }
     Ok(rewritten_len)
 }
@@ -1771,5 +1864,13 @@ mod tests {
             .expect("reader");
         let total_rows: usize = reader.map(|b| b.expect("batch").num_rows()).sum();
         assert_eq!(total_rows, 0);
+    }
+
+    #[test]
+    fn staging_relative_append_preserves_literal_partition_escapes() {
+        let base = ObjectPath::from("tmp/staging dir");
+        let full =
+            append_literal_object_relative(&base, "data/p=a%2Fb/del.parquet").expect("append");
+        assert_eq!(full.as_ref(), "tmp/staging dir/data/p=a%2Fb/del.parquet");
     }
 }
