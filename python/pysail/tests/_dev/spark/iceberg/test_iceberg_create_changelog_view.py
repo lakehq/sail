@@ -54,7 +54,7 @@ def test_create_changelog_view_basic_inserts_and_snapshot_range(spark, tmp_path)
             f"SELECT id, name, _change_type, _change_ordinal, _commit_snapshot_id "  # noqa: S608
             f"FROM {table_name}_changes ORDER BY _change_ordinal, id"
         ).collect()
-        assert [(r.id, r.name, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+        assert [tuple(r) for r in rows] == [
             (1, "a", "INSERT", 0, s1),
             (2, "b", "INSERT", 0, s1),
             (3, "c", "INSERT", 1, s2),
@@ -75,7 +75,7 @@ def test_create_changelog_view_basic_inserts_and_snapshot_range(spark, tmp_path)
         rows = spark.sql(
             "SELECT id, name, _change_type, _change_ordinal, _commit_snapshot_id FROM range_changes ORDER BY id"
         ).collect()
-        assert [(r.id, r.name, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+        assert [tuple(r) for r in rows] == [
             (3, "c", "INSERT", 0, s2),
         ]
 
@@ -134,7 +134,7 @@ def test_create_changelog_view_cow_carryovers_and_compute_updates(spark, tmp_pat
             "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
             "FROM cow_no_carryovers ORDER BY _change_ordinal, _change_type, id"
         ).collect()
-        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+        assert [tuple(r) for r in rows] == [
             (2, "b", "DELETE", 0, s2),
             (2, "b2", "INSERT", 0, s2),
             (1, "a", "DELETE", 1, s3),
@@ -151,10 +151,8 @@ def test_create_changelog_view_cow_carryovers_and_compute_updates(spark, tmp_pat
             )
             """
         ).collect()
-        rows = spark.sql(
-            "SELECT id, val, _change_type FROM cow_with_carryovers ORDER BY id, _change_type"
-        ).collect()
-        assert [(r.id, r.val, r._change_type) for r in rows] == [
+        rows = spark.sql("SELECT id, val, _change_type FROM cow_with_carryovers ORDER BY id, _change_type").collect()
+        assert [tuple(r) for r in rows] == [
             (1, "a", "DELETE"),
             (1, "a", "INSERT"),
             (2, "b", "DELETE"),
@@ -179,7 +177,7 @@ def test_create_changelog_view_cow_carryovers_and_compute_updates(spark, tmp_pat
             "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
             "FROM cow_updates ORDER BY _change_ordinal, _change_type, id"
         ).collect()
-        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+        assert [tuple(r) for r in rows] == [
             (2, "b2", "UPDATE_AFTER", 0, s2),
             (2, "b", "UPDATE_BEFORE", 0, s2),
             (1, "a", "DELETE", 1, s3),
@@ -196,10 +194,8 @@ def test_create_changelog_view_cow_carryovers_and_compute_updates(spark, tmp_pat
             )
             """
         ).collect()
-        rows = spark.sql(
-            "SELECT id, val, _change_type FROM cow_implicit_updates ORDER BY _change_type"
-        ).collect()
-        assert [(r.id, r.val, r._change_type) for r in rows] == [
+        rows = spark.sql("SELECT id, val, _change_type FROM cow_implicit_updates ORDER BY _change_type").collect()
+        assert [tuple(r) for r in rows] == [
             (2, "b2", "UPDATE_AFTER"),
             (2, "b", "UPDATE_BEFORE"),
         ]
@@ -244,7 +240,7 @@ def test_create_changelog_view_net_changes(spark, tmp_path):
         df = spark.table("net_view")
         assert df.columns == ["id", "val", "_change_type"]
         rows = df.orderBy("id", "_change_type").collect()
-        assert [(r.id, r.val, r._change_type) for r in rows] == [
+        assert [tuple(r) for r in rows] == [
             (1, "a", "DELETE"),
             (1, "a3", "INSERT"),
         ]
@@ -297,7 +293,7 @@ def test_create_changelog_view_mor_deletes_and_updates(spark, tmp_path):
             "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
             "FROM mor_changes ORDER BY _change_ordinal, _change_type, id"
         ).collect()
-        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+        assert [tuple(r) for r in rows] == [
             (1, "a", "DELETE", 0, s2),
             (2, "b", "DELETE", 1, s3),
             (3, "c2", "UPDATE_AFTER", 2, s4),
@@ -344,7 +340,7 @@ def test_create_changelog_view_skips_replace_snapshots(spark, tmp_path):
             "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
             "FROM skip_replace_view ORDER BY _change_ordinal, id"
         ).collect()
-        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+        assert [tuple(r) for r in rows] == [
             (1, "a", "INSERT", 0, s1),
             (2, "b", "INSERT", 1, s2),
             (3, "c", "INSERT", 2, s4),
@@ -411,9 +407,7 @@ def test_create_changelog_view_validation_errors(spark, tmp_path):
             ).collect()
 
         with pytest.raises(Exception, match="no identifier columns"):
-            spark.sql(
-                f"CALL system.create_changelog_view(table => '{table_name}', compute_updates => true)"
-            ).collect()
+            spark.sql(f"CALL system.create_changelog_view(table => '{table_name}', compute_updates => true)").collect()
 
         with pytest.raises(Exception, match="does not exist in table schema"):
             spark.sql(
@@ -472,10 +466,9 @@ def test_create_changelog_view_local_cluster(local_cluster_spark, tmp_path):
         ).collect()
         assert [row.changelog_view for row in res] == ["dist_changes"]
         rows = spark.sql(
-            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
-            "FROM dist_changes ORDER BY _change_type"
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id FROM dist_changes ORDER BY _change_type"
         ).collect()
-        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+        assert [tuple(r) for r in rows] == [
             (2, "b2", "UPDATE_AFTER", 0, s2),
             (2, "b", "UPDATE_BEFORE", 0, s2),
         ]
@@ -517,7 +510,7 @@ def test_create_changelog_view_table_identifier_fields_and_nulls(spark, tmp_path
             "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
             "FROM ident_fallback_view ORDER BY _change_type"
         ).collect()
-        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+        assert [tuple(r) for r in rows] == [
             (1, "x", "UPDATE_AFTER", 0, s2),
             (1, None, "UPDATE_BEFORE", 0, s2),
         ]
@@ -566,10 +559,7 @@ def test_create_changelog_view_mor_then_cow_and_schema_evolution(spark, tmp_path
             "SELECT id, val, extra, _change_type, _change_ordinal, _commit_snapshot_id "
             "FROM evo_view ORDER BY _change_ordinal, id"
         ).collect()
-        assert [
-            (r.id, r.val, r.extra, r._change_type, r._change_ordinal, r._commit_snapshot_id)
-            for r in rows
-        ] == [
+        assert [tuple(r) for r in rows] == [
             (1, "a", None, "INSERT", 0, s1),
             (2, "b", None, "INSERT", 0, s1),
             (3, "c", None, "INSERT", 0, s1),
@@ -582,6 +572,6 @@ def test_create_changelog_view_mor_then_cow_and_schema_evolution(spark, tmp_path
         agg = spark.sql(
             "SELECT _change_type, count(*) AS cnt FROM evo_view GROUP BY _change_type ORDER BY _change_type"
         ).collect()
-        assert [(r._change_type, r.cnt) for r in agg] == [("DELETE", 2), ("INSERT", 4)]
+        assert [tuple(r) for r in agg] == [("DELETE", 2), ("INSERT", 4)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")

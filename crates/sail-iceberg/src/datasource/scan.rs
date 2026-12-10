@@ -581,7 +581,10 @@ impl IcebergScan {
     }
 
     /// Create file groups from partitioned files
-    pub(super) fn create_file_groups(&self, partitioned_files: Vec<PartitionedFile>) -> Vec<FileGroup> {
+    pub(super) fn create_file_groups(
+        &self,
+        partitioned_files: Vec<PartitionedFile>,
+    ) -> Vec<FileGroup> {
         // Group files by partition values
         let mut file_groups: HashMap<Vec<ScalarValue>, Vec<PartitionedFile>> = HashMap::new();
 
