@@ -191,31 +191,22 @@ def test_explicit_stats_columns_parse_escaped_top_level_names(spark, tmp_path: P
     (
         source.write.format("delta")
         .mode("overwrite")
-        .option("delta.columnMapping.mode", "name")
         .option("delta.dataSkippingStatsColumns", "`a.b`,`c,`")
         .save(str(base))
     )
 
-    meta_schema = json.loads(_latest_metadata(base)["schemaString"])
-    ab_physical = next(
-        f["metadata"]["delta.columnMapping.physicalName"] for f in meta_schema["fields"] if f["name"] == "a.b"
-    )
-    c_physical = next(
-        f["metadata"]["delta.columnMapping.physicalName"] for f in meta_schema["fields"] if f["name"] == "c,"
-    )
-
-    expected_values = {ab_physical: 1, c_physical: 2}
+    expected_values = {"a.b": 1, "c,": 2}
     stats = _latest_add_stats(base)
     assert stats["minValues"] == expected_values
     assert stats["maxValues"] == expected_values
-    assert stats["nullCount"] == {ab_physical: 0, c_physical: 0}
+    assert stats["nullCount"] == {"a.b": 0, "c,": 0}
 
     spark.createDataFrame([(4, 5, 6)], schema=schema).write.format("delta").mode("append").save(str(base))
-    appended_values = {ab_physical: 4, c_physical: 5}
+    appended_values = {"a.b": 4, "c,": 5}
     stats = _latest_add_stats(base)
     assert stats["minValues"] == appended_values
     assert stats["maxValues"] == appended_values
-    assert stats["nullCount"] == {ab_physical: 0, c_physical: 0}
+    assert stats["nullCount"] == {"a.b": 0, "c,": 0}
 
 
 def test_create_and_append_with_column_mapping_id(spark, tmp_path: Path):

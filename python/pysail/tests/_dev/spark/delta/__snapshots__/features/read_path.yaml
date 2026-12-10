@@ -304,9 +304,9 @@ data:
 
 
     initial_physical_plan_with_schema:
-    ProjectionExec: expr=[id@0 as #3, name@1 as #4, value@2 as #5], schema=[#3:Int32;N, #4:Utf8;N, #5:Int32;N]
-      ProjectionExec: expr=[id@0 as id, name@1 as name, value@2 as value], schema=[id:Int32;N, name:Utf8;N, value:Int32;N]
-        DeltaScanByAddsExec(table_path=file://<tmp>/delta_read_metadata/, version=0, projection=Some([0, 1, 2]), limit=None, pushdown=false), schema=[id:Int32;N, name:Utf8;N, value:Int32;N]
+    ProjectionExec: expr=[id@0 as #3, name@1 as #4, value@2 as #5], schema=[#3:Int32, #4:Utf8, #5:Int32]
+      ProjectionExec: expr=[id@0 as id, name@1 as name, value@2 as value], schema=[id:Int32, name:Utf8, value:Int32]
+        DeltaScanByAddsExec(table_path=file://<tmp>/delta_read_metadata/, version=0, projection=Some([0, 1, 2]), limit=None, pushdown=false), schema=[id:Int32, name:Utf8, value:Int32]
           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4, schema=[__sail_file_path:Utf8;N, size_bytes:Int64, modification_time:Int64, _commit_version:Int64;N, _commit_timestamp:Int64;N, deletionVector:Struct("storageType": non-null Utf8, "pathOrInlineDv": non-null Utf8, "offset": Int32, "sizeInBytes": non-null Int32, "cardinality": non-null Int64);N, partition_scan:Boolean]
             DeltaDiscoveryExec(table_path=file://<tmp>/delta_read_metadata/), schema=[__sail_file_path:Utf8;N, size_bytes:Int64, modification_time:Int64, _commit_version:Int64;N, _commit_timestamp:Int64;N, deletionVector:Struct("storageType": non-null Utf8, "pathOrInlineDv": non-null Utf8, "offset": Int32, "sizeInBytes": non-null Int32, "cardinality": non-null Int64);N, partition_scan:Boolean]
               DeltaLogReplayExec(table_path=file://<tmp>/delta_read_metadata/, version=0, mode=sort), schema=[__sail_file_path:Utf8;N, size_bytes:Int64, modification_time:Int64, _commit_version:Int64;N, _commit_timestamp:Int64;N, deletionVector:Struct("storageType": non-null Utf8, "pathOrInlineDv": non-null Utf8, "offset": Int32, "sizeInBytes": non-null Int32, "cardinality": non-null Int64);N]

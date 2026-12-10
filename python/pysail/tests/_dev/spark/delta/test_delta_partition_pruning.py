@@ -196,13 +196,13 @@ def test_delta_pruning_with_null_string_partition_round_trips_as_null(spark, tmp
 
     filtered_df = spark.read.format("delta").load(delta_table_path).filter("region IS NULL")
     assert filtered_df.orderBy("id").collect() == [
-        Row(id=2, region=None, payload="b"),
-        Row(id=4, region=None, payload="d"),
+        Row(id=2, payload="b", region=None),
+        Row(id=4, payload="d", region=None),
     ]
 
     assert (
         spark.read.format("delta").load(delta_table_path).filter("region = '__HIVE_DEFAULT_PARTITION__'").collect()
-    ) == [Row(id=5, region="__HIVE_DEFAULT_PARTITION__", payload="e")]
+    ) == [Row(id=5, payload="e", region="__HIVE_DEFAULT_PARTITION__")]
 
 
 def test_delta_pruning_with_complex_expressions(spark, tmp_path):

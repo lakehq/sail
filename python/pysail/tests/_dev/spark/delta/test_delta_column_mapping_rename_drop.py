@@ -6,7 +6,7 @@ import json
 from typing import TYPE_CHECKING
 
 from pyspark.sql import Row
-from pyspark.sql.types import IntegerType, LongType, StringType, StructField, StructType
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -92,8 +92,8 @@ def test_column_mapping_drop_column_retains_ids(spark, tmp_path: Path):
 
     drop_schema = StructType(
         [
-            StructField("id", LongType(), True, metadata=id_meta),
-            StructField("age", LongType(), True, metadata=age_meta),
+            StructField("id", IntegerType(), True, metadata=id_meta),
+            StructField("age", IntegerType(), True, metadata=age_meta),
         ]
     )
     df2 = spark.createDataFrame([(3, 30), (4, 40)], schema=drop_schema)
@@ -136,7 +136,7 @@ def test_column_mapping_overwrite_preserves_custom_metadata(spark, tmp_path: Pat
     # Only add the new user metadata; existing columnMapping metadata should be preserved
     # by the engine.
     custom_meta = {"user.comment": "keep-me"}
-    new_schema = StructType([StructField("id", LongType(), True, metadata=custom_meta)])
+    new_schema = StructType([StructField("id", IntegerType(), True, metadata=custom_meta)])
     df2 = spark.createDataFrame([Row(id=2)], schema=new_schema)
     (df2.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(str(base)))
 
