@@ -23,6 +23,12 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{FileRange, PartitionedFile};
 use sail_common_datafusion::scan::ParquetScanMetadata;
 
+/// Minimum compressed scan size (32 MiB) before inserting a downstream
+/// `RoundRobinBatch` repartition to restore parallelism when a large file
+/// has fewer row groups than `desired_partitions` (e.g. a multi-GiB single-file
+/// Parquet table with only 2-4 giant row groups).
+const MIN_SCAN_BYTES_FOR_ROUND_ROBIN: u64 = 32 * 1024 * 1024;
+
 /// Correct automatic parallelism using Parquet's actual units of scan work.
 /// Runs after EnsureRequirements, which otherwise splits files by byte size and
 /// treats filtered (inexact) row counts as a reason to add round-robin exchanges.
@@ -76,7 +82,7 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<d
         && let Some(source) = plan.downcast_ref::<DataSourceExec>()
         && let Some(scan) = source.data_source().downcast_ref::<FileScanConfig>()
         && scan.file_source.is::<ParquetSource>()
-        && let Some((groups, desired_partitions)) =
+        && let Some((groups, desired_partitions, total_size)) =
             repartition_row_groups(scan, config.optimizer.repartition_file_min_size)
     {
         let group_count = groups.len();
@@ -84,7 +90,7 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<d
             .with_file_groups(groups)
             .build();
         let source_exec: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(scan);
-        if desired_partitions > group_count {
+        if desired_partitions > group_count && total_size >= MIN_SCAN_BYTES_FOR_ROUND_ROBIN {
             return Ok(Arc::new(RepartitionExec::try_new(
                 source_exec,
                 Partitioning::RoundRobinBatch(desired_partitions),
@@ -125,6 +131,14 @@ fn scan_partition_budget(plan: &Arc<dyn ExecutionPlan>, min_size: usize) -> Opti
         };
         return scan_partition_budget(child, min_size);
     }
+    if let Some(exchange) = plan.downcast_ref::<RepartitionExec>()
+        && matches!(exchange.partitioning(), Partitioning::RoundRobinBatch(_))
+        && !exchange.preserve_order()
+    {
+        let (_, by_size) = scan_partition_budget(exchange.input(), min_size)?;
+        let count = exchange.partitioning().partition_count();
+        return Some((count, by_size));
+    }
     let source = plan.downcast_ref::<DataSourceExec>()?;
     let scan = source.data_source().downcast_ref::<FileScanConfig>()?;
     if !scan.file_source.is::<ParquetSource>() {
@@ -154,7 +168,7 @@ fn scan_partition_budget(plan: &Arc<dyn ExecutionPlan>, min_size: usize) -> Opti
 fn repartition_row_groups(
     scan: &FileScanConfig,
     min_size: usize,
-) -> Option<(Vec<FileGroup>, usize)> {
+) -> Option<(Vec<FileGroup>, usize, u64)> {
     // Retain file-group partitioning and ordering contracts. Limit pushdown can
     // also make the identity/order of a file group observable.
     if scan.file_groups.len() <= 1
@@ -228,5 +242,82 @@ fn repartition_row_groups(
     Some((
         groups.into_iter().map(FileGroup::new).collect(),
         desired_partitions,
+        total_size,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::object_store::ObjectMeta;
+    use datafusion::object_store::path::Path;
+    use datafusion::physical_expr::expressions::lit;
+    use sail_common_datafusion::scan::{ParquetRowGroup, ParquetScanMetadata};
+
+    use super::*;
+
+    #[test]
+    fn outer_round_robin_collapses_above_inserted_scan_exchange() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let row_group_size = 20 * 1024 * 1024; // 20 MiB each -> 40 MiB total (>= 32 MiB)
+        let metadata = ParquetScanMetadata {
+            row_groups: vec![
+                ParquetRowGroup {
+                    offset: 0,
+                    compressed_size: row_group_size,
+                    num_rows: 1_000_000,
+                },
+                ParquetRowGroup {
+                    offset: row_group_size as i64,
+                    compressed_size: row_group_size,
+                    num_rows: 1_000_000,
+                },
+            ],
+        };
+        let mut file = PartitionedFile::from(ObjectMeta {
+            location: Path::from("large.parquet"),
+            last_modified: Default::default(),
+            size: row_group_size * 2,
+            e_tag: None,
+            version: None,
+        });
+        file.extensions.insert(metadata);
+
+        // Start with 64 file groups (oversized byte-split) under Filter -> RoundRobinBatch(64)
+        let file_groups: Vec<FileGroup> = (0..64)
+            .map(|i| {
+                let mut f = file.clone();
+                if i > 0 {
+                    f.range = Some(FileRange {
+                        start: (row_group_size * 2) as i64,
+                        end: (row_group_size * 2) as i64,
+                    });
+                }
+                FileGroup::new(vec![f])
+            })
+            .collect();
+        let scan = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(Arc::clone(&schema))),
+        )
+        .with_file_groups(file_groups)
+        .build();
+        let source: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(scan);
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(lit(true), source)?);
+        let outer: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            filter,
+            Partitioning::RoundRobinBatch(64),
+        )?);
+
+        let mut config = ConfigOptions::default();
+        config.optimizer.repartition_file_scans = true;
+        config.optimizer.repartition_file_min_size = 4 * 1024 * 1024; // 40 MiB / 4 MiB = 10
+
+        let optimized = OptimizeScanPartitions.optimize(outer, &config)?;
+        // Outer RoundRobin(64) must be removed because inner RoundRobin(10) already meets by_size=10.
+        assert!(optimized.is::<FilterExec>());
+        assert_eq!(optimized.output_partitioning().partition_count(), 10);
+        Ok(())
+    }
 }

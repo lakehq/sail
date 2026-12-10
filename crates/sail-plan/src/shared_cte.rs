@@ -617,6 +617,20 @@ pub fn session_state_for_restart(state: &SessionState) -> SessionState {
     state
 }
 
+/// Returns the session state for optimizing an internal shared CTE body.
+/// Disables `expand_views_at_output` so `Utf8View`/`BinaryView` columns keep
+/// their types to match `CteReference` scans; output view expansion still
+/// applies when optimizing the outer query.
+pub fn session_state_for_shared_cte_body(state: &SessionState) -> SessionState {
+    let mut state = state.clone();
+    state
+        .config_mut()
+        .options_mut()
+        .optimizer
+        .expand_views_at_output = false;
+    state
+}
+
 /// Returns whether the predicate holds for a node of the plan or of the CTE definitions
 /// that the plan refers to, as if each reference was its definition.
 pub fn exists_in_plan_or_cte_definitions(
