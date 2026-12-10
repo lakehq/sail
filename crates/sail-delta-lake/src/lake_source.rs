@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::Session;
 use datafusion::common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
 use datafusion::logical_expr::{LogicalPlan, TableSource};
@@ -3153,6 +3153,80 @@ fn required_property_value_matches(value: &str, required: &str) -> bool {
             && value.eq_ignore_ascii_case(required))
 }
 
+fn delta_create_table_data_types_match(existing: &ArrowDataType, declared: &ArrowDataType) -> bool {
+    match (existing, declared) {
+        (ArrowDataType::Struct(existing_fields), ArrowDataType::Struct(declared_fields)) => {
+            existing_fields.len() == declared_fields.len()
+                && existing_fields.iter().zip(declared_fields.iter()).all(
+                    |(existing_field, declared_field)| {
+                        existing_field.name() == declared_field.name()
+                            && existing_field.is_nullable() == declared_field.is_nullable()
+                            && delta_create_table_data_types_match(
+                                existing_field.data_type(),
+                                declared_field.data_type(),
+                            )
+                    },
+                )
+        }
+        (ArrowDataType::List(existing_item), ArrowDataType::List(declared_item))
+        | (ArrowDataType::LargeList(existing_item), ArrowDataType::LargeList(declared_item))
+        | (ArrowDataType::ListView(existing_item), ArrowDataType::ListView(declared_item))
+        | (
+            ArrowDataType::LargeListView(existing_item),
+            ArrowDataType::LargeListView(declared_item),
+        ) => {
+            existing_item.is_nullable() == declared_item.is_nullable()
+                && delta_create_table_data_types_match(
+                    existing_item.data_type(),
+                    declared_item.data_type(),
+                )
+        }
+        (
+            ArrowDataType::FixedSizeList(existing_item, existing_size),
+            ArrowDataType::FixedSizeList(declared_item, declared_size),
+        ) => {
+            existing_size == declared_size
+                && existing_item.is_nullable() == declared_item.is_nullable()
+                && delta_create_table_data_types_match(
+                    existing_item.data_type(),
+                    declared_item.data_type(),
+                )
+        }
+        (
+            ArrowDataType::Map(existing_entries, existing_sorted),
+            ArrowDataType::Map(declared_entries, declared_sorted),
+        ) => {
+            existing_sorted == declared_sorted
+                && existing_entries.is_nullable() == declared_entries.is_nullable()
+                && match (existing_entries.data_type(), declared_entries.data_type()) {
+                    (ArrowDataType::Struct(existing_kv), ArrowDataType::Struct(declared_kv))
+                        if existing_kv.len() == 2 && declared_kv.len() == 2 =>
+                    {
+                        existing_kv[0].is_nullable() == declared_kv[0].is_nullable()
+                            && delta_create_table_data_types_match(
+                                existing_kv[0].data_type(),
+                                declared_kv[0].data_type(),
+                            )
+                            && existing_kv[1].is_nullable() == declared_kv[1].is_nullable()
+                            && delta_create_table_data_types_match(
+                                existing_kv[1].data_type(),
+                                declared_kv[1].data_type(),
+                            )
+                    }
+                    _ => delta_create_table_data_types_match(
+                        existing_entries.data_type(),
+                        declared_entries.data_type(),
+                    ),
+                }
+        }
+        (
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+        ) => true,
+        _ => existing == declared,
+    }
+}
+
 fn validate_existing_delta_create_table_schema(
     existing: &Schema,
     declared: &Schema,
@@ -3170,7 +3244,10 @@ fn validate_existing_delta_create_table_schema(
     }
     for (existing_field, declared_field) in existing_fields.iter().zip(declared_fields.iter()) {
         if existing_field.name() != declared_field.name()
-            || existing_field.data_type() != declared_field.data_type()
+            || !delta_create_table_data_types_match(
+                existing_field.data_type(),
+                declared_field.data_type(),
+            )
             || existing_field.is_nullable() != declared_field.is_nullable()
         {
             return plan_err!(
@@ -3951,5 +4028,166 @@ mod tests {
             !source.pins_snapshot(&opts(&[("readChangeFeed", "1"), ("startingVersion", "0"),]))
         );
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "not-an-int")])));
+    }
+
+    fn make_map_type(
+        entries_name: &str,
+        key_type: ArrowDataType,
+        value_type: ArrowDataType,
+        value_nullable: bool,
+    ) -> ArrowDataType {
+        ArrowDataType::Map(
+            Arc::new(Field::new(
+                entries_name,
+                ArrowDataType::Struct(
+                    vec![
+                        Field::new("key", key_type, false),
+                        Field::new("value", value_type, value_nullable),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        )
+    }
+
+    #[test]
+    fn validate_existing_delta_create_table_schema_ignores_map_and_list_internal_names() {
+        let existing = Schema::new(vec![
+            Field::new(
+                "m",
+                make_map_type("key_value", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                true,
+            ),
+            Field::new(
+                "nested_m",
+                make_map_type(
+                    "key_value",
+                    ArrowDataType::Utf8,
+                    make_map_type("key_value", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                    true,
+                ),
+                true,
+            ),
+            Field::new(
+                "arr_m",
+                ArrowDataType::List(Arc::new(Field::new(
+                    "element",
+                    make_map_type("key_value", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new(
+                "s",
+                ArrowDataType::Struct(
+                    vec![Field::new(
+                        "inner",
+                        make_map_type("key_value", ArrowDataType::Utf8, ArrowDataType::Int32, true),
+                        true,
+                    )]
+                    .into(),
+                ),
+                true,
+            ),
+        ]);
+        let declared = Schema::new(vec![
+            Field::new(
+                "m",
+                make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                true,
+            ),
+            Field::new(
+                "nested_m",
+                make_map_type(
+                    "entries",
+                    ArrowDataType::Utf8,
+                    make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                    true,
+                ),
+                true,
+            ),
+            Field::new(
+                "arr_m",
+                ArrowDataType::List(Arc::new(Field::new(
+                    "item",
+                    make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new(
+                "s",
+                ArrowDataType::Struct(
+                    vec![Field::new(
+                        "inner",
+                        make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Int32, true),
+                        true,
+                    )]
+                    .into(),
+                ),
+                true,
+            ),
+        ]);
+
+        assert!(
+            validate_existing_delta_create_table_schema(&existing, &declared, "/tmp/t").is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_existing_delta_create_table_schema_rejects_real_mismatches() {
+        let existing_map = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("key_value", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+            true,
+        )]);
+        let mismatched_value_type = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Int32, true),
+            true,
+        )]);
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_map,
+                &mismatched_value_type,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+
+        let mismatched_value_nullability = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Utf8, false),
+            true,
+        )]);
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_map,
+                &mismatched_value_nullability,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+
+        let existing_struct = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![Field::new("a", ArrowDataType::Utf8, true)].into()),
+            true,
+        )]);
+        let renamed_struct_field = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![Field::new("b", ArrowDataType::Utf8, true)].into()),
+            true,
+        )]);
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_struct,
+                &renamed_struct_field,
+                "/tmp/t"
+            )
+            .is_err()
+        );
     }
 }

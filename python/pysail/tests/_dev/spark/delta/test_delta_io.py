@@ -196,6 +196,100 @@ def test_delta_io_create_table_rejects_mismatched_existing_log_nullability(spark
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
+def test_delta_io_create_table_if_not_exists_on_existing_location_with_map_columns(spark, tmp_path):
+    delta_path = tmp_path / "delta_existing_map_columns"
+    escaped_path = escape_sql_string_literal(str(delta_path))
+    table_name = "delta_existing_map_columns_test"
+    reregistered_name = "delta_existing_map_columns_reregistered_test"
+    mismatched_name = "delta_existing_map_columns_mismatch_test"
+    mismatched_struct_name = "delta_existing_map_columns_struct_mismatch_test"
+
+    for name in (table_name, reregistered_name, mismatched_name, mismatched_struct_name):
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+    try:
+        ddl_columns = """
+            m MAP<STRING, STRING>,
+            nested_m MAP<STRING, MAP<STRING, STRING>>,
+            arr_m ARRAY<MAP<STRING, STRING>>,
+            s STRUCT<k: STRING>,
+            a STRING
+        """
+        spark.sql(
+            f"""
+            CREATE TABLE IF NOT EXISTS {table_name} ({ddl_columns})
+            USING DELTA
+            LOCATION '{escaped_path}'
+            """
+        )
+        spark.sql(
+            f"""
+            INSERT INTO {table_name}
+            VALUES (
+              map('k', 'v'),
+              map('outer', map('inner', 'val')),
+              array(map('ak', 'av')),
+              named_struct('k', 'sv'),
+              'x'
+            )
+            """
+        )
+
+        # Re-register the existing Delta location under a table name not in the catalog.
+        spark.sql(
+            f"""
+            CREATE TABLE IF NOT EXISTS {reregistered_name} ({ddl_columns})
+            USING DELTA
+            LOCATION '{escaped_path}'
+            """
+        )
+        rows = spark.sql(f"SELECT m, nested_m, arr_m, s, a FROM {reregistered_name}").collect()
+        assert rows == [
+            Row(
+                m={"k": "v"},
+                nested_m={"outer": {"inner": "val"}},
+                arr_m=[{"ak": "av"}],
+                s=Row(k="sv"),
+                a="x",
+            )
+        ]
+
+        # A real map value type mismatch must still be rejected.
+        with pytest.raises(Exception, match="different schema"):
+            spark.sql(
+                f"""
+                CREATE TABLE IF NOT EXISTS {mismatched_name} (
+                  m MAP<STRING, INT>,
+                  nested_m MAP<STRING, MAP<STRING, STRING>>,
+                  arr_m ARRAY<MAP<STRING, STRING>>,
+                  s STRUCT<k: STRING>,
+                  a STRING
+                )
+                USING DELTA
+                LOCATION '{escaped_path}'
+                """
+            )
+
+        # A struct field name mismatch must still be rejected.
+        with pytest.raises(Exception, match="different schema"):
+            spark.sql(
+                f"""
+                CREATE TABLE IF NOT EXISTS {mismatched_struct_name} (
+                  m MAP<STRING, STRING>,
+                  nested_m MAP<STRING, MAP<STRING, STRING>>,
+                  arr_m ARRAY<MAP<STRING, STRING>>,
+                  s STRUCT<other: STRING>,
+                  a STRING
+                )
+                USING DELTA
+                LOCATION '{escaped_path}'
+                """
+            )
+    finally:
+        for name in (table_name, reregistered_name, mismatched_name, mismatched_struct_name):
+            spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
 def test_delta_io_create_or_replace_existing_table_with_same_schema_clears_rows(spark, tmp_path):
     delta_path = tmp_path / "delta_replace_existing"
     table_name = "delta_create_or_replace_existing_test"
