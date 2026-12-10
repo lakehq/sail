@@ -49,6 +49,7 @@ pub(crate) fn schema(metadata: &TableMetadata) -> Result<SchemaRef> {
 
 #[derive(Default)]
 struct PartitionMetrics {
+    spec_id: i32,
     record_count: i64,
     file_count: i32,
     total_data_file_size_in_bytes: i64,
@@ -61,7 +62,12 @@ struct PartitionMetrics {
 }
 
 impl PartitionMetrics {
-    fn update_timestamp(&mut self, snapshot_id: Option<i64>, snapshot_times: &HashMap<i64, i64>) {
+    fn update_timestamp(
+        &mut self,
+        file_spec_id: i32,
+        snapshot_id: Option<i64>,
+        snapshot_times: &HashMap<i64, i64>,
+    ) {
         let Some(sid) = snapshot_id else {
             return;
         };
@@ -72,6 +78,7 @@ impl PartitionMetrics {
             .last_updated_at_ms
             .is_none_or(|current| ts_ms > current)
         {
+            self.spec_id = file_spec_id;
             self.last_updated_at_ms = Some(ts_ms);
             self.last_updated_snapshot_id = Some(sid);
         }
@@ -101,9 +108,10 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
     .await?;
 
     let selection = EntrySelection::live();
-    // Preserve deterministic insertion order using a Vec of keys + HashMap index.
-    let mut groups: Vec<((Option<ScalarValue>, i32), PartitionMetrics)> = Vec::new();
-    let mut index_by_key: HashMap<(Option<ScalarValue>, i32), usize> = HashMap::new();
+    // Group by partition tuple only (matching upstream Iceberg PartitionsTable), preserving
+    // deterministic insertion order.
+    let mut groups: Vec<(Option<ScalarValue>, PartitionMetrics)> = Vec::new();
+    let mut index_by_key: HashMap<Option<ScalarValue>, usize> = HashMap::new();
 
     for manifest in &manifests {
         let entries = manifest_entries(table.store_context(), manifest).await?;
@@ -113,17 +121,22 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
             }
             let file = &entry.data_file;
             let key = if is_partitioned {
-                let part = partition_value(metadata, file, &partition_type)?;
-                (Some(part), file.partition_spec_id)
+                Some(partition_value(metadata, file, &partition_type)?)
             } else {
-                (None, 0)
+                None
             };
             let metrics = match index_by_key.get(&key).copied() {
                 Some(idx) => &mut groups[idx].1,
                 None => {
                     let idx = groups.len();
                     index_by_key.insert(key.clone(), idx);
-                    groups.push((key, PartitionMetrics::default()));
+                    groups.push((
+                        key,
+                        PartitionMetrics {
+                            spec_id: file.partition_spec_id,
+                            ..Default::default()
+                        },
+                    ));
                     &mut groups[idx].1
                 }
             };
@@ -188,7 +201,7 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
                         })?;
                 }
             }
-            metrics.update_timestamp(entry.snapshot_id, &snapshot_times);
+            metrics.update_timestamp(file.partition_spec_id, entry.snapshot_id, &snapshot_times);
         }
     }
 
@@ -205,7 +218,7 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
     if is_partitioned {
         let partitions = groups
             .iter()
-            .map(|((part, _), _)| {
+            .map(|(part, _)| {
                 part.clone().ok_or_else(|| {
                     DataFusionError::Internal(
                         "Missing partition value for partitioned table".into(),
@@ -215,7 +228,7 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
             .collect::<Result<Vec<_>>>()?;
         columns.push(ScalarValue::iter_to_array(partitions)?);
         columns.push(Arc::new(Int32Array::from_iter_values(
-            groups.iter().map(|((_, spec_id), _)| *spec_id),
+            groups.iter().map(|(_, m)| m.spec_id),
         )));
     }
 

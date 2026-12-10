@@ -26,6 +26,7 @@ pub(super) fn data_file_fields(partition_type: &StructType) -> Result<Vec<Field>
         Field::new("content", DataType::Int32, true),
         Field::new("file_path", DataType::Utf8, false),
         Field::new("file_format", DataType::Utf8, false),
+        Field::new("spec_id", DataType::Int32, true),
     ];
     if !partition_type.fields().is_empty() {
         fields.push(Field::new(
@@ -131,7 +132,6 @@ pub(crate) fn schema(metadata: &TableMetadata) -> Result<SchemaRef> {
     let partition_type = unified_partition_type(metadata, false)?;
     let readable_fields = readable_fields(metadata)?;
     let mut fields = data_file_fields(&partition_type)?;
-    fields.insert(3, Field::new("spec_id", DataType::Int32, true));
     fields.push(Field::new(
         "readable_metrics",
         readable_metrics_type(&readable_fields)?,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::builder::{
     ArrayBuilder, BooleanBuilder, ListBuilder, StringBuilder, StructBuilder,
 };
-use datafusion::arrow::array::{Int32Array, Int64Array, RecordBatch};
+use datafusion::arrow::array::{BinaryArray, Int32Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion::common::{DataFusionError, Result};
 
@@ -50,6 +50,7 @@ pub(super) fn all_manifests_schema() -> Arc<ArrowSchema> {
         DataType::Int64,
         false,
     )));
+    fields.push(Arc::new(Field::new("key_metadata", DataType::Binary, true)));
     Arc::new(ArrowSchema::new(fields))
 }
 
@@ -85,6 +86,11 @@ pub(super) fn batch_from_snapshot_manifest_files(
     let mut columns = base.columns().to_vec();
     columns.push(Arc::new(Int64Array::from_iter_values(
         pairs.iter().map(|(snapshot_id, _)| *snapshot_id),
+    )));
+    columns.push(Arc::new(BinaryArray::from_iter(
+        pairs
+            .iter()
+            .map(|(_, manifest)| manifest.key_metadata.as_deref()),
     )));
     RecordBatch::try_new(all_manifests_schema(), columns).map_err(Into::into)
 }

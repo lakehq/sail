@@ -14,7 +14,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use super::files::{partition_value, unified_partition_type};
 use crate::datasource::type_converter::iceberg_type_to_arrow;
 use crate::io::StoreContext;
-use crate::spec::{DataFile, DataFileFormat, StructType, TableMetadata, Type};
+use crate::spec::{DataFile, DataFileFormat, FormatVersion, StructType, TableMetadata, Type};
 
 const POS_DELETE_FILE_PATH_COL: &str = "file_path";
 const POS_DELETE_POS_COL: &str = "pos";
@@ -60,6 +60,11 @@ pub(crate) fn schema(metadata: &TableMetadata) -> Result<SchemaRef> {
 
     fields.push(Field::new("spec_id", DataType::Int32, false));
     fields.push(Field::new("delete_file_path", DataType::Utf8, false));
+
+    if metadata.format_version >= FormatVersion::V3 {
+        fields.push(Field::new("content_offset", DataType::Int64, true));
+        fields.push(Field::new("content_size_in_bytes", DataType::Int64, true));
+    }
 
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
@@ -201,6 +206,10 @@ impl<'a> PositionDeletesProjection<'a> {
                 "spec_id" => Arc::new(Int32Array::from(vec![file.partition_spec_id; num_rows])),
                 "delete_file_path" => {
                     Arc::new(StringArray::from(vec![file.file_path.as_str(); num_rows]))
+                }
+                "content_offset" => Arc::new(Int64Array::from(vec![file.content_offset; num_rows])),
+                "content_size_in_bytes" => {
+                    Arc::new(Int64Array::from(vec![file.content_size_in_bytes; num_rows]))
                 }
                 other => {
                     return Err(DataFusionError::Internal(format!(
