@@ -44,8 +44,13 @@ fn rewrite_with_rejected(
 ) -> Result<Transformed<LogicalPlan>> {
     match plan {
         LogicalPlan::Filter(mut filter) => {
-            let mut child_rejected = rejected.clone();
-            child_rejected.extend(collect_null_rejected_columns(&filter.predicate));
+            let child_rejected = if filter.predicate.is_volatile() {
+                HashSet::new()
+            } else {
+                let mut next = rejected.clone();
+                next.extend(collect_null_rejected_columns(&filter.predicate));
+                next
+            };
             let input = rewrite_with_rejected(Arc::unwrap_or_clone(filter.input), &child_rejected)?;
             let transformed = input.transformed;
             filter.input = Arc::new(input.data);
@@ -56,7 +61,7 @@ fn rewrite_with_rejected(
         }
         LogicalPlan::Projection(mut proj) => {
             let mut child_rejected = HashSet::new();
-            if !rejected.is_empty() {
+            if !rejected.is_empty() && !proj.expr.iter().any(Expr::is_volatile) {
                 for col in rejected {
                     if let Ok(idx) = proj.schema.index_of_column(col)
                         && let Some(expr) = proj.expr.get(idx)
@@ -94,10 +99,22 @@ fn rewrite_with_rejected(
                 transformed,
             ))
         }
-        LogicalPlan::Sort(ref sort) if sort.fetch.is_none() => {
+        LogicalPlan::Sort(ref sort)
+            if sort.fetch.is_none() && !sort.expr.iter().any(|s| s.expr.is_volatile()) =>
+        {
             plan.map_children(|child| rewrite_with_rejected(child, rejected))
         }
-        LogicalPlan::Repartition(_) | LogicalPlan::Distinct(Distinct::All(_)) => {
+        LogicalPlan::Repartition(ref repart)
+            if !match &repart.partitioning_scheme {
+                datafusion_expr::Partitioning::Hash(exprs, _) => {
+                    exprs.iter().any(Expr::is_volatile)
+                }
+                _ => false,
+            } =>
+        {
+            plan.map_children(|child| rewrite_with_rejected(child, rejected))
+        }
+        LogicalPlan::Distinct(Distinct::All(_)) => {
             plan.map_children(|child| rewrite_with_rejected(child, rejected))
         }
         LogicalPlan::Join(mut join) => {
@@ -131,82 +148,98 @@ fn rewrite_with_rejected(
             let mut left_child_rejected = HashSet::new();
             let mut right_child_rejected = HashSet::new();
 
-            // Propagate null-rejections from ancestors to sides whose nullability is preserved.
-            match join.join_type {
-                JoinType::Inner => {
-                    insert_matching_columns(join.left.schema(), rejected, &mut left_child_rejected);
-                    insert_matching_columns(
-                        join.right.schema(),
-                        rejected,
-                        &mut right_child_rejected,
-                    );
-                }
-                JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => {
-                    insert_matching_columns(join.left.schema(), rejected, &mut left_child_rejected);
-                }
-                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
-                    insert_matching_columns(
-                        join.right.schema(),
-                        rejected,
-                        &mut right_child_rejected,
-                    );
-                }
-                JoinType::Full | JoinType::LeftMark | JoinType::RightMark => {}
-            }
+            let join_is_volatile = join
+                .on
+                .iter()
+                .any(|(l, r)| l.is_volatile() || r.is_volatile())
+                || join.filter.as_ref().is_some_and(Expr::is_volatile);
 
-            // Collect null-rejections from this join's `on` conditions.
-            if join.null_equality == NullEquality::NullEqualsNothing {
-                let (reject_left_on, reject_right_on) = match join.join_type {
-                    JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi => (true, true),
-                    JoinType::Left => (false, true),
-                    JoinType::Right => (true, false),
-                    JoinType::Full
-                    | JoinType::LeftAnti
-                    | JoinType::RightAnti
-                    | JoinType::LeftMark
-                    | JoinType::RightMark => (false, false),
-                };
-                if reject_left_on || reject_right_on {
-                    for (left_on, right_on) in &join.on {
-                        if reject_left_on {
-                            left_child_rejected
-                                .extend(collect_columns_that_make_expr_null(left_on));
-                        }
-                        if reject_right_on {
-                            right_child_rejected
-                                .extend(collect_columns_that_make_expr_null(right_on));
-                        }
-                    }
-                }
-            }
-
-            // Collect null-rejections from this join's non-equi `filter`.
-            if let Some(filter_expr) = &join.filter {
-                let (reject_left_filter, reject_right_filter) = match join.join_type {
-                    JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi => (true, true),
-                    JoinType::Left => (false, true),
-                    JoinType::Right => (true, false),
-                    JoinType::Full
-                    | JoinType::LeftAnti
-                    | JoinType::RightAnti
-                    | JoinType::LeftMark
-                    | JoinType::RightMark => (false, false),
-                };
-                if reject_left_filter || reject_right_filter {
-                    let filter_rejected = collect_null_rejected_columns(filter_expr);
-                    if reject_left_filter {
+            if !join_is_volatile {
+                // Propagate null-rejections from ancestors to sides whose nullability is preserved.
+                match join.join_type {
+                    JoinType::Inner => {
                         insert_matching_columns(
                             join.left.schema(),
-                            &filter_rejected,
+                            rejected,
+                            &mut left_child_rejected,
+                        );
+                        insert_matching_columns(
+                            join.right.schema(),
+                            rejected,
+                            &mut right_child_rejected,
+                        );
+                    }
+                    JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => {
+                        insert_matching_columns(
+                            join.left.schema(),
+                            rejected,
                             &mut left_child_rejected,
                         );
                     }
-                    if reject_right_filter {
+                    JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
                         insert_matching_columns(
                             join.right.schema(),
-                            &filter_rejected,
+                            rejected,
                             &mut right_child_rejected,
                         );
+                    }
+                    JoinType::Full | JoinType::LeftMark | JoinType::RightMark => {}
+                }
+
+                // Collect null-rejections from this join's `on` conditions.
+                if join.null_equality == NullEquality::NullEqualsNothing {
+                    let (reject_left_on, reject_right_on) = match join.join_type {
+                        JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi => (true, true),
+                        JoinType::Left => (false, true),
+                        JoinType::Right => (true, false),
+                        JoinType::Full
+                        | JoinType::LeftAnti
+                        | JoinType::RightAnti
+                        | JoinType::LeftMark
+                        | JoinType::RightMark => (false, false),
+                    };
+                    if reject_left_on || reject_right_on {
+                        for (left_on, right_on) in &join.on {
+                            if reject_left_on {
+                                left_child_rejected
+                                    .extend(collect_columns_that_make_expr_null(left_on));
+                            }
+                            if reject_right_on {
+                                right_child_rejected
+                                    .extend(collect_columns_that_make_expr_null(right_on));
+                            }
+                        }
+                    }
+                }
+
+                // Collect null-rejections from this join's non-equi `filter`.
+                if let Some(filter_expr) = &join.filter {
+                    let (reject_left_filter, reject_right_filter) = match join.join_type {
+                        JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi => (true, true),
+                        JoinType::Left => (false, true),
+                        JoinType::Right => (true, false),
+                        JoinType::Full
+                        | JoinType::LeftAnti
+                        | JoinType::RightAnti
+                        | JoinType::LeftMark
+                        | JoinType::RightMark => (false, false),
+                    };
+                    if reject_left_filter || reject_right_filter {
+                        let filter_rejected = collect_null_rejected_columns(filter_expr);
+                        if reject_left_filter {
+                            insert_matching_columns(
+                                join.left.schema(),
+                                &filter_rejected,
+                                &mut left_child_rejected,
+                            );
+                        }
+                        if reject_right_filter {
+                            insert_matching_columns(
+                                join.right.schema(),
+                                &filter_rejected,
+                                &mut right_child_rejected,
+                            );
+                        }
                     }
                 }
             }
@@ -276,6 +309,12 @@ impl OptimizerRule for RewriteOuterJoinToAnti {
         if !matches!(join.join_type, JoinType::Left | JoinType::Right)
             || join.null_equality != NullEquality::NullEqualsNothing
             || join.null_aware
+            || filter.predicate.is_volatile()
+            || join
+                .on
+                .iter()
+                .any(|(l, r)| l.is_volatile() || r.is_volatile())
+            || join.filter.as_ref().is_some_and(Expr::is_volatile)
         {
             return Ok(Transformed::no(LogicalPlan::Filter(filter)));
         }
@@ -800,6 +839,84 @@ mod tests {
         assert!(
             !result.transformed,
             "bounded Sort (with fetch) must act as a null-rejection barrier"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn do_not_reduce_outer_join_through_volatile_projection_or_filter() -> Result<()> {
+        use datafusion_expr::{ColumnarValue, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct VolatileIntUdf {
+            signature: Signature,
+        }
+
+        impl ScalarUDFImpl for VolatileIntUdf {
+            fn name(&self) -> &str {
+                "test_volatile_int"
+            }
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Int32)
+            }
+            fn invoke_with_args(
+                &self,
+                _args: datafusion_expr::ScalarFunctionArgs,
+            ) -> Result<ColumnarValue> {
+                Ok(ColumnarValue::Scalar(ScalarValue::Int32(Some(1))))
+            }
+        }
+
+        let udf = ScalarUDF::new_from_impl(VolatileIntUdf {
+            signature: Signature::exact(vec![DataType::Int32], Volatility::Volatile),
+        });
+
+        let s = test_scan("s", vec![Field::new("k", DataType::Int32, true)]);
+        let r = test_scan(
+            "r",
+            vec![
+                Field::new("k", DataType::Int32, true),
+                Field::new("v", DataType::Int32, true),
+            ],
+        );
+        let d = test_scan("d", vec![Field::new("v", DataType::Int32, true)]);
+
+        // Volatile Projection above LEFT JOIN must block null-rejection from upper INNER JOIN.
+        let left_join = LogicalPlanBuilder::from(s.clone())
+            .join(r.clone(), JoinType::Left, (vec!["s.k"], vec!["r.k"]), None)?
+            .project(vec![
+                col("s.k"),
+                col("r.v"),
+                udf.call(vec![col("s.k")]).alias("vol"),
+            ])?
+            .build()?;
+        let proj_plan = LogicalPlanBuilder::from(left_join)
+            .join(d.clone(), JoinType::Inner, (vec!["r.v"], vec!["d.v"]), None)?
+            .build()?;
+        assert!(
+            !ReduceOuterJoin
+                .rewrite(proj_plan, &OptimizerContext::new())?
+                .transformed,
+            "volatile Projection must act as a null-rejection barrier"
+        );
+
+        // Volatile Filter above LEFT JOIN must also block null-rejection.
+        let filter_plan = LogicalPlanBuilder::from(s)
+            .join(r, JoinType::Left, (vec!["s.k"], vec!["r.k"]), None)?
+            .filter(
+                col("r.v")
+                    .is_not_null()
+                    .and(udf.call(vec![col("s.k")]).gt(lit(0))),
+            )?
+            .build()?;
+        assert!(
+            !ReduceOuterJoin
+                .rewrite(filter_plan, &OptimizerContext::new())?
+                .transformed,
+            "volatile Filter must act as a null-rejection barrier"
         );
         Ok(())
     }
