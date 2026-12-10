@@ -80,7 +80,9 @@ impl HmsVersionConfig {
 
         let mut parts = stripped.split('.');
         let major = parts.next().unwrap_or_default();
-        let valid_rest = parts.all(|part| part == "x" || (!part.is_empty() && part.chars().all(|c| c.is_ascii_digit())));
+        let valid_rest = parts.all(|part| {
+            part == "x" || (!part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        });
         if !valid_rest {
             return Err(invalid_version_error(raw));
         }
@@ -422,16 +424,40 @@ pub(crate) async fn create_table(
 ) -> CatalogResult<()> {
     match version {
         HmsProtocolVersion::V2 => {
-            v2::create_table(client, db_name, table_name, table, object, if_not_exists, attempt)
-                .await
+            v2::create_table(
+                client,
+                db_name,
+                table_name,
+                table,
+                object,
+                if_not_exists,
+                attempt,
+            )
+            .await
         }
         HmsProtocolVersion::V3 => {
-            v3::create_table(client, db_name, table_name, table, object, if_not_exists, attempt)
-                .await
+            v3::create_table(
+                client,
+                db_name,
+                table_name,
+                table,
+                object,
+                if_not_exists,
+                attempt,
+            )
+            .await
         }
         HmsProtocolVersion::V4 => {
-            v4::create_table(client, db_name, table_name, table, object, if_not_exists, attempt)
-                .await
+            v4::create_table(
+                client,
+                db_name,
+                table_name,
+                table,
+                object,
+                if_not_exists,
+                attempt,
+            )
+            .await
         }
     }
 }
@@ -599,12 +625,9 @@ pub(super) async fn create_table_legacy(
         {
             Ok(())
         }
-        Ok(MaybeException::Exception(ThriftHiveMetastoreCreateTableException::O1(_))) => {
-            Err(CatalogError::AlreadyExists(
-                object,
-                format!("{db_name}.{table_name}"),
-            ))
-        }
+        Ok(MaybeException::Exception(ThriftHiveMetastoreCreateTableException::O1(_))) => Err(
+            CatalogError::AlreadyExists(object, format!("{db_name}.{table_name}")),
+        ),
         Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
             "Failed to create HMS {label} '{db_name}.{table_name}': {err:?}"
         ))),

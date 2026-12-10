@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+# ruff: noqa: S608
 """Comprehensive Delta Lake operations across multiple Hive Metastore versions."""
 
 from __future__ import annotations
@@ -66,7 +67,7 @@ def test_hms_version_auto_and_pinned_catalog_parity(
 
     # Exercise native PyHmsCatalogProvider directly with both auto and pinned versions.
     for version in ("auto", hms_version_target.spec.pinned_version):
-        provider = _native._catalog._hms.HmsCatalogProvider(
+        provider = _native._catalog._hms.HmsCatalogProvider(  # noqa: SLF001
             f"native-{version}",
             [hms_version_target.endpoint],
             version=version,
@@ -318,8 +319,7 @@ def test_delta_change_data_feed(
     """Exercise Change Data Feed across INSERT, UPDATE, and DELETE."""
     tbl = f"{hms_database}.cdf_tbl"
     spark.sql(
-        f"CREATE TABLE {tbl} (id INT, val STRING) USING delta "
-        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+        f"CREATE TABLE {tbl} (id INT, val STRING) USING delta TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
     )
     spark.sql(f"INSERT INTO {tbl} VALUES (1, 'a'), (2, 'b')")
     spark.sql(f"UPDATE {tbl} SET val = 'a2' WHERE id = 1")
@@ -330,7 +330,7 @@ def test_delta_change_data_feed(
         .orderBy("_commit_version", "id", "_change_type")
         .collect()
     )
-    observed = {(r.id, r.val, r._change_type) for r in changes}
+    observed = {(r.id, r.val, r["_change_type"]) for r in changes}
     assert (1, "a", "insert") in observed
     assert (2, "b", "insert") in observed
     assert (1, "a", "update_preimage") in observed
@@ -345,8 +345,7 @@ def test_delta_deletion_vectors(
     """Exercise Deletion Vectors across UPDATE, DELETE, and MERGE."""
     tbl = f"{hms_database}.dv_tbl"
     spark.sql(
-        f"CREATE TABLE {tbl} (id INT, val STRING) USING delta "
-        "TBLPROPERTIES ('delta.enableDeletionVectors'='true')"
+        f"CREATE TABLE {tbl} (id INT, val STRING) USING delta TBLPROPERTIES ('delta.enableDeletionVectors'='true')"
     )
     spark.sql(f"INSERT INTO {tbl} VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')")
     spark.sql(f"DELETE FROM {tbl} WHERE id = 2")

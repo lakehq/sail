@@ -75,9 +75,10 @@ def _wait_for_sail_hms(remote: str, timeout: float) -> None:
             try:
                 spark.sql("SHOW DATABASES").collect()
                 spark.sql("SHOW DATABASES IN hms_pinned").collect()
-                return
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
+            else:
+                return
         time.sleep(1)
     msg = f"Sail HMS catalog did not become queryable within {timeout}s; last error: {last_error}"
     raise TimeoutError(msg)
@@ -96,7 +97,7 @@ def hms_version_target(
     """Start an HMS container for the requested Hive version with a shared warehouse."""
     spec: HmsVersionSpec = request.param
     warehouse_dir = tmp_path_factory.mktemp(f"hms_warehouse_{spec.label}")
-    os.chmod(warehouse_dir, 0o1777)
+    os.chmod(warehouse_dir, 0o1777)  # noqa: S103
 
     container = (
         DockerContainer(spec.image)

@@ -798,8 +798,14 @@ impl CatalogProvider for HmsCatalogProvider {
             let database = database.clone();
             let db_name = db_name.clone();
             async move {
-                version::create_database(&session.client, database, &db_name, if_not_exists, attempt)
-                    .await
+                version::create_database(
+                    &session.client,
+                    database,
+                    &db_name,
+                    if_not_exists,
+                    attempt,
+                )
+                .await
             }
         })
         .await?;
@@ -1296,8 +1302,13 @@ impl CatalogProvider for HmsCatalogProvider {
             .with_failover(|session| {
                 let database = database.clone();
                 async move {
-                    version::get_partition_names(&session.client, &database, table, partition_values)
-                        .await
+                    version::get_partition_names(
+                        &session.client,
+                        &database,
+                        table,
+                        partition_values,
+                    )
+                    .await
                 }
             })
             .await?;

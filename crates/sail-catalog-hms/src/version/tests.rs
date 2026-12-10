@@ -41,7 +41,10 @@ impl Connector for TestConnector {
     }
 }
 
-fn mock_client() -> (ThriftHiveMetastoreClient, mpsc::UnboundedReceiver<DuplexStream>) {
+fn mock_client() -> (
+    ThriftHiveMetastoreClient,
+    mpsc::UnboundedReceiver<DuplexStream>,
+) {
     let (peers, receiver) = mpsc::unbounded_channel();
     (
         ThriftHiveMetastoreClient(Client::new(TestConnector { peers }, Transport::Buffered)),
@@ -276,14 +279,18 @@ fn test_parse_hms_version_config() {
         HmsVersionConfig::Auto
     );
 
-    for raw in ["2", "2.x", "2.3", "2.3.10", "v2", "hms2", "hive2", "hive-2.3"] {
+    for raw in [
+        "2", "2.x", "2.3", "2.3.10", "v2", "hms2", "hive2", "hive-2.3",
+    ] {
         assert_eq!(
             HmsVersionConfig::from_config(Some(raw)).unwrap(),
             HmsVersionConfig::Pinned(HmsProtocolVersion::V2),
             "expected V2 for '{raw}'"
         );
     }
-    for raw in ["3", "3.x", "3.1", "3.1.3", "v3", "hms3", "hive3", "hive-3.1"] {
+    for raw in [
+        "3", "3.x", "3.1", "3.1.3", "v3", "hms3", "hive3", "hive-3.1",
+    ] {
         assert_eq!(
             HmsVersionConfig::from_config(Some(raw)).unwrap(),
             HmsVersionConfig::Pinned(HmsProtocolVersion::V3),

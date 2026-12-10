@@ -129,12 +129,9 @@ pub(super) async fn create_table(
         {
             Ok(())
         }
-        Ok(MaybeException::Exception(ThriftHiveMetastoreCreateTableReqException::O1(_))) => {
-            Err(CatalogError::AlreadyExists(
-                object,
-                format!("{db_name}.{table_name}"),
-            ))
-        }
+        Ok(MaybeException::Exception(ThriftHiveMetastoreCreateTableReqException::O1(_))) => Err(
+            CatalogError::AlreadyExists(object, format!("{db_name}.{table_name}")),
+        ),
         Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
             "Failed to create HMS {label} '{db_name}.{table_name}': {err:?}"
         ))),
