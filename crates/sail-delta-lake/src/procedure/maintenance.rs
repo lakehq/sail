@@ -30,9 +30,10 @@ use sail_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 use super::optimize::DeltaOptimizePlan;
 use super::{optimize, vacuum};
 use crate::DeltaLakeSource;
+use crate::catalog::coordinator::DeltaCatalogManagedTable;
 use crate::options::r#gen::DeltaReadOptions;
 use crate::spec::TableFeature;
-use crate::table::{DeltaPinAccess, load_delta_read_state};
+use crate::table::{DeltaPinAccess, load_delta_read_state, resolved_delta_catalog_context};
 use crate::transaction::PROTOCOL;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]
@@ -309,7 +310,7 @@ async fn execute(
         DeltaPinAccess::None,
     )
     .await?;
-    validate_snapshot(&snapshot, &call.invocation)?;
+    validate_snapshot(&snapshot, &call.invocation, info.lakehouse_table.as_ref())?;
     match call.invocation.procedure.name.as_str() {
         "optimize" => {
             let (Some(input), Some(plan)) = (input, optimize) else {
@@ -318,12 +319,22 @@ async fn execute(
             if snapshot.metadata().id() != plan.table_id {
                 return plan_err!("OPTIMIZE table identity changed after planning");
             }
-            let mut output = input.execute(0, context)?;
+            let mut output = input.execute(0, context.clone())?;
             let mut added = Vec::new();
             while let Some(batch) = output.try_next().await? {
                 added.extend(crate::physical_plan::decode_adds_from_batch(&batch)?);
             }
-            optimize::finish(snapshot, log_store, &call.invocation, &plan, added, started).await
+            optimize::finish(
+                context.as_ref(),
+                info.lakehouse_table.as_ref(),
+                snapshot,
+                log_store,
+                &call.invocation,
+                &plan,
+                added,
+                started,
+            )
+            .await
         }
         "vacuum" => {
             vacuum::execute(&session, snapshot, log_store, &call.invocation, &options).await
@@ -350,6 +361,7 @@ pub(super) fn resolve_maintenance_read_options(
 pub(super) fn validate_snapshot(
     snapshot: &crate::snapshot::DeltaSnapshot,
     invocation: &sail_common_datafusion::lakeprocedure::LakeProcedureInvocation,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
 ) -> Result<()> {
     PROTOCOL
         .can_write_to_protocol(snapshot.protocol())
@@ -358,11 +370,24 @@ pub(super) fn validate_snapshot(
         .protocol()
         .has_writer_feature(&TableFeature::CatalogManaged)
     {
-        // TODO: Integrate catalog-managed maintenance commits and file-lifecycle authorization.
-        return not_impl_err!(
-            "Delta {} is not supported for catalog-managed tables",
-            invocation.procedure.name
-        );
+        if invocation.procedure.name == "optimize" {
+            let Some(lakehouse) = resolved_delta_catalog_context(lakehouse_table) else {
+                return plan_err!(
+                    "catalog-managed Delta writes require a managed catalog table reference"
+                );
+            };
+            if DeltaCatalogManagedTable::from_context(lakehouse).is_none() {
+                return plan_err!(
+                    "Missing catalog table identity for catalog-managed Delta commit"
+                );
+            }
+        } else {
+            // TODO: Integrate catalog-managed maintenance commits and file-lifecycle authorization.
+            return not_impl_err!(
+                "Delta {} is not supported for catalog-managed tables",
+                invocation.procedure.name
+            );
+        }
     }
     Ok(())
 }
@@ -412,6 +437,133 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validate_snapshot_catalog_managed_rules() -> Result<()> {
+        use std::collections::HashMap;
+
+        use object_store::memory::InMemory;
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
+            LakehouseFormat, LakehouseOperation, MetadataPointerAuthority, ScanAuthority,
+            TableLifecycle,
+        };
+        use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
+        use url::Url;
+
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
+        use crate::spec::{
+            CommitAction, DataType, DeltaOperation, Metadata, Protocol, SaveMode, StructField,
+            StructType, TableFeature,
+        };
+        use crate::transaction::CommitBuilder;
+
+        let store = Arc::new(InMemory::new());
+        let url = Url::parse("memory:///validate-catalog-managed/").unwrap();
+        let log_store = default_logstore(store.clone(), store, &url, &StorageConfig);
+        let protocol = Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::CatalogManaged]),
+            Some(vec![
+                TableFeature::CatalogManaged,
+                TableFeature::InCommitTimestamp,
+            ]),
+        );
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)])?,
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.enableInCommitTimestamps".to_string(),
+                "true".to_string(),
+            )]),
+        )?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await?;
+        let snapshot = DeltaSnapshot::try_new(
+            log_store.as_ref(),
+            DeltaSnapshotConfig::default(),
+            Some(0),
+            None,
+        )
+        .await?;
+
+        let make_invocation = |kind: crate::spec::inspection::DeltaCommandType| {
+            let procedure = super::super::descriptor(kind);
+            LakeProcedureInvocation {
+                arguments: vec![LakeProcedureValue::Null; procedure.parameters.len()],
+                procedure,
+            }
+        };
+        let optimize_inv = make_invocation(crate::spec::inspection::DeltaCommandType::Optimize);
+        let vacuum_inv = make_invocation(crate::spec::inspection::DeltaCommandType::Vacuum);
+
+        let catalog_context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("unity".to_string()),
+            vec!["unity".into(), "db".into(), "t".into()],
+            CatalogTableIdentity {
+                table_id: Some("table-id-1".to_string()),
+                table_uri: Some(url.to_string()),
+            },
+            LakehouseOperation::Maintenance,
+            LakehouseFormat::Delta,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::DeltaRatifiedCommits,
+                commit: CommitAuthority::DeltaRatifiedCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+
+        // OPTIMIZE with valid catalog context succeeds.
+        validate_snapshot(&snapshot, &optimize_inv, Some(&catalog_context))?;
+
+        // Path-based OPTIMIZE without catalog context is rejected.
+        let err = validate_snapshot(&snapshot, &optimize_inv, None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("catalog-managed Delta writes require a managed catalog table reference"),
+            "unexpected error: {err}"
+        );
+
+        // OPTIMIZE with missing table identity is rejected.
+        let mut missing_id = catalog_context.clone();
+        missing_id.table_identity.table_id = None;
+        let err = validate_snapshot(&snapshot, &optimize_inv, Some(&missing_id)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Missing catalog table identity for catalog-managed Delta commit"),
+            "unexpected error: {err}"
+        );
+
+        // VACUUM on catalog-managed tables remains unsupported.
+        let err = validate_snapshot(&snapshot, &vacuum_inv, Some(&catalog_context)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Delta vacuum is not supported for catalog-managed tables"),
+            "unexpected error: {err}"
+        );
+
         Ok(())
     }
 }

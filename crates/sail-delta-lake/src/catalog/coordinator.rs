@@ -348,6 +348,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         })?;
         let blind_append =
             CommitData::is_blind_append(actions, operation, properties.reads_target_table);
+        let can_rebase = blind_append || matches!(operation, DeltaOperation::Optimize { .. });
         let mut resolved = self
             .lakehouse_table
             .delta
@@ -386,7 +387,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                     reference.version()
                 ))));
             }
-            if blind_append {
+            if can_rebase {
                 reference = self
                     .rebase_reference(
                         log_store,
@@ -473,7 +474,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                     return Ok(staged);
                 }
                 StagedCommitOutcome::Conflict(message) => {
-                    if !blind_append || retries >= properties.max_retries() as u64 {
+                    if !can_rebase || retries >= properties.max_retries() as u64 {
                         return Err(commit_conflict_error(&message));
                     }
                     retries += 1;
