@@ -101,12 +101,14 @@ def hms_version_target(
 
     container = (
         DockerContainer(spec.image)
+        .with_kwargs(entrypoint=["sh", "-c", "umask 0000 && exec /entrypoint.sh"])
         .with_exposed_ports(_HMS_METASTORE_PORT)
         .with_env("SERVICE_NAME", "metastore")
         .with_env("VERBOSE", "true")
         .with_env(
             "SERVICE_OPTS",
             f"-Dhive.metastore.warehouse.dir={warehouse_dir.as_uri()} "
+            "-Dfs.permissions.umask-mode=000 "
             "-Dhive.metastore.disallow.incompatible.col.type.changes=false",
         )
         .with_volume_mapping(warehouse_dir, str(warehouse_dir), mode="rw")
@@ -162,11 +164,13 @@ def hms_database(
     digest = hashlib.sha1(request.node.nodeid.encode(), usedforsecurity=False).hexdigest()[:10]
     database = f"delta_{safe[:40]}_{digest}"
     db_dir = hms_version_target.warehouse_dir / database
+    managed_db_dir = hms_version_target.warehouse_dir / f"{database}.db"
     location = db_dir.as_uri()
 
     spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
-    db_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(db_dir, 0o1777)  # noqa: S103
+    for directory in (db_dir, managed_db_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(directory, 0o1777)  # noqa: S103
     spark.sql(f"CREATE DATABASE {database} LOCATION '{location}'")
     yield database
     spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
