@@ -35,6 +35,8 @@ pub(crate) struct ManifestScope {
 pub(crate) struct EntrySelection {
     pub statuses: Vec<ManifestStatus>,
     pub content: Option<DataContentType>,
+    #[serde(default)]
+    pub exclude_data: bool,
 }
 
 impl EntrySelection {
@@ -42,6 +44,43 @@ impl EntrySelection {
         Self {
             statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
             content: None,
+            exclude_data: false,
+        }
+    }
+
+    pub(crate) fn live_data() -> Self {
+        Self {
+            statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
+            content: Some(DataContentType::Data),
+            exclude_data: false,
+        }
+    }
+
+    pub(crate) fn live_deletes() -> Self {
+        Self {
+            statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
+            content: None,
+            exclude_data: true,
+        }
+    }
+
+    pub(crate) fn live_position_deletes() -> Self {
+        Self {
+            statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
+            content: Some(DataContentType::PositionDeletes),
+            exclude_data: false,
+        }
+    }
+
+    pub(crate) fn all() -> Self {
+        Self {
+            statuses: vec![
+                ManifestStatus::Added,
+                ManifestStatus::Existing,
+                ManifestStatus::Deleted,
+            ],
+            content: None,
+            exclude_data: false,
         }
     }
 
@@ -50,6 +89,7 @@ impl EntrySelection {
             && self
                 .content
                 .is_none_or(|content| content == entry.data_file.content)
+            && (!self.exclude_data || entry.data_file.content != DataContentType::Data)
     }
 }
 
@@ -99,6 +139,23 @@ pub(crate) async fn scan_manifests_with_budget(
         }
     }
     Ok(manifests)
+}
+
+/// Manifest-list descriptors across all retained snapshots together with each referencing snapshot ID.
+pub(crate) async fn scan_all_snapshot_manifests(
+    store: &StoreContext,
+    metadata: &TableMetadata,
+) -> Result<Vec<(i64, ManifestFile)>> {
+    let mut input = ManifestReadBudget::new(u64::MAX, usize::MAX);
+    let mut results = vec![];
+    for snapshot in &metadata.snapshots {
+        let snapshot_id = snapshot.snapshot_id();
+        let list = load_snapshot_manifest_list_with_budget(store, snapshot, &mut input).await?;
+        for manifest in list.into_entries() {
+            results.push((snapshot_id, manifest));
+        }
+    }
+    Ok(results)
 }
 
 /// Read entries without losing status or lineage when constructing a live-file view.

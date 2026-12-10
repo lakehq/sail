@@ -257,6 +257,28 @@ impl Table {
         Ok((schema, snapshot, self.metadata.partition_specs.clone()))
     }
 
+    /// Resolve an explicit snapshot ID for metadata table time travel, or `None` for the current
+    /// table snapshot.
+    pub(crate) fn resolve_metadata_snapshot_id(
+        &self,
+        options: &IcebergReadOptions,
+    ) -> Result<Option<i64>> {
+        let has_selector = options.snapshot_id.is_some()
+            || options.version_as_of.is_some()
+            || options.timestamp_as_of.is_some()
+            || options.tag.is_some()
+            || options.use_ref.is_some()
+            || options
+                .branch
+                .as_deref()
+                .is_some_and(|name| name != MAIN_BRANCH);
+        if !has_selector {
+            return Ok(None);
+        }
+        let (_, snapshot) = self.select_snapshot(options)?;
+        Ok(Some(snapshot.snapshot_id()))
+    }
+
     /// Build an Iceberg table scan that reflects the requested snapshot options.
     pub fn new_scan(&self, options: &IcebergReadOptions) -> Result<IcebergScan> {
         if self.metadata.current_snapshot().is_none()

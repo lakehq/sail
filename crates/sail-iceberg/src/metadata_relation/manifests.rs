@@ -14,7 +14,9 @@ use crate::spec::{
     FieldSummary, ManifestContentType, ManifestFile, PartitionSpec, StructType, TableMetadata, Type,
 };
 use crate::table::Table;
-use crate::table::files::{ManifestScope, SnapshotScope, scan_manifests};
+use crate::table::files::{
+    ManifestScope, SnapshotScope, scan_all_snapshot_manifests, scan_manifests,
+};
 
 pub(super) fn schema() -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(vec![
@@ -41,18 +43,50 @@ pub(super) fn schema() -> Arc<ArrowSchema> {
     ]))
 }
 
-pub(super) async fn batch(table: &Table) -> Result<RecordBatch> {
+pub(super) fn all_manifests_schema() -> Arc<ArrowSchema> {
+    let mut fields = schema().fields().iter().cloned().collect::<Vec<_>>();
+    fields.push(Arc::new(Field::new(
+        "reference_snapshot_id",
+        DataType::Int64,
+        false,
+    )));
+    Arc::new(ArrowSchema::new(fields))
+}
+
+pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<RecordBatch> {
     let metadata = table.metadata();
     let manifests = scan_manifests(
         table.store_context(),
         metadata,
         &ManifestScope {
-            snapshots: SnapshotScope::Current,
+            snapshots,
             content: None,
         },
     )
     .await?;
     batch_from_manifest_files(metadata, &manifests)
+}
+
+pub(super) async fn all_manifests_batch(table: &Table) -> Result<RecordBatch> {
+    let metadata = table.metadata();
+    let pairs = scan_all_snapshot_manifests(table.store_context(), metadata).await?;
+    batch_from_snapshot_manifest_files(metadata, &pairs)
+}
+
+pub(super) fn batch_from_snapshot_manifest_files(
+    metadata: &TableMetadata,
+    pairs: &[(i64, ManifestFile)],
+) -> Result<RecordBatch> {
+    let manifests = pairs
+        .iter()
+        .map(|(_, manifest)| manifest.clone())
+        .collect::<Vec<_>>();
+    let base = batch_from_manifest_files(metadata, &manifests)?;
+    let mut columns = base.columns().to_vec();
+    columns.push(Arc::new(Int64Array::from_iter_values(
+        pairs.iter().map(|(snapshot_id, _)| *snapshot_id),
+    )));
+    RecordBatch::try_new(all_manifests_schema(), columns).map_err(Into::into)
 }
 
 pub(super) fn batch_from_manifest_files(

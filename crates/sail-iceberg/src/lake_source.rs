@@ -232,11 +232,16 @@ fn parse_iceberg_table_selector(name: &str) -> Option<IcebergTableSelector<'_>> 
 impl LakeRelationProvider for IcebergLakeSource {
     fn resolve_relation(&self, name: &str) -> LakeRelationResolution {
         if let Some(relation_type) = IcebergMetadataRelationType::parse(name) {
+            let time_travel = if relation_type.supports_time_travel() {
+                LakeRelationTimeTravel::Supported
+            } else {
+                LakeRelationTimeTravel::Unsupported
+            };
             return if relation_type.is_supported() {
                 LakeRelationResolution::Supported(LakeRelation::new(
                     relation_type.name(),
                     LakeRelationAccess::MetadataRead,
-                    LakeRelationTimeTravel::Unsupported,
+                    time_travel,
                 ))
             } else {
                 LakeRelationResolution::Unsupported {
@@ -328,8 +333,14 @@ impl LakeRelationProvider for IcebergLakeSource {
         }
         let read = resolve_iceberg_read(ctx, info, IcebergReadPurpose::MetadataRelation).await?;
         Ok(datafusion::datasource::provider_as_source(
-            metadata_relation_provider(ctx, read.table_url, read.metadata_location, relation_type)
-                .await?,
+            metadata_relation_provider(
+                ctx,
+                read.table_url,
+                read.metadata_location,
+                relation_type,
+                &read.options,
+            )
+            .await?,
         ))
     }
 }
@@ -2158,7 +2169,7 @@ mod tests {
             LakeRelationResolution::Supported(LakeRelation::new(
                 "manifests",
                 LakeRelationAccess::MetadataRead,
-                LakeRelationTimeTravel::Unsupported,
+                LakeRelationTimeTravel::Supported,
             ))
         );
         assert_eq!(
@@ -2166,7 +2177,23 @@ mod tests {
             LakeRelationResolution::Supported(LakeRelation::new(
                 "files",
                 LakeRelationAccess::MetadataRead,
+                LakeRelationTimeTravel::Supported,
+            ))
+        );
+        assert_eq!(
+            relation_provider.resolve_relation("all_manifests"),
+            LakeRelationResolution::Supported(LakeRelation::new(
+                "all_manifests",
+                LakeRelationAccess::MetadataRead,
                 LakeRelationTimeTravel::Unsupported,
+            ))
+        );
+        assert_eq!(
+            relation_provider.resolve_relation("position_deletes"),
+            LakeRelationResolution::Supported(LakeRelation::new(
+                "position_deletes",
+                LakeRelationAccess::MetadataRead,
+                LakeRelationTimeTravel::Supported,
             ))
         );
         assert_eq!(
