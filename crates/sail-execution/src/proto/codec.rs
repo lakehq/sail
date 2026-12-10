@@ -100,7 +100,6 @@ use datafusion_spark::function::math::hex::SparkHex;
 use datafusion_spark::function::math::width_bucket::SparkWidthBucket;
 use datafusion_spark::function::string::elt::SparkElt;
 use datafusion_spark::function::string::format_string::FormatStringFunc;
-use datafusion_spark::function::string::length::SparkLengthFunc;
 use datafusion_spark::function::string::luhn_check::SparkLuhnCheck;
 use datafusion_spark::function::url::try_url_decode::TryUrlDecode;
 use datafusion_spark::function::url::url_decode::UrlDecode;
@@ -281,7 +280,7 @@ use sail_function::scalar::string::concat_ws::ConcatWs;
 use sail_function::scalar::string::encode_decode::{Decode, Encode};
 use sail_function::scalar::string::format_number::FormatNumber;
 use sail_function::scalar::string::jaro_winkler::JaroWinklerSimilarity;
-use sail_function::scalar::string::length::{BitLength, OctetLength};
+use sail_function::scalar::string::length::{BitLength, CharLength, OctetLength};
 use sail_function::scalar::string::levenshtein::Levenshtein;
 use sail_function::scalar::string::lower::LowerFunc;
 use sail_function::scalar::string::ltrim::LtrimFunc;
@@ -290,6 +289,7 @@ use sail_function::scalar::string::mask::Mask;
 use sail_function::scalar::string::quote::Quote;
 use sail_function::scalar::string::randstr::Randstr;
 use sail_function::scalar::string::regexp_extract_all::{RegexpExtract, RegexpExtractAll};
+use sail_function::scalar::string::regexp_replace::FastAnchoredRegexpReplace;
 use sail_function::scalar::string::replace::ReplaceFunc;
 use sail_function::scalar::string::rtrim::RtrimFunc;
 use sail_function::scalar::string::sentences::Sentences;
@@ -4663,6 +4663,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = FloatToDecimal::new(precision, scale, null_on_overflow);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
+            UdfKind::FastAnchoredRegexpReplace(r#gen::FastAnchoredRegexpReplaceUdf { pattern }) => {
+                let udf = FastAnchoredRegexpReplace::try_new(&pattern).ok_or_else(|| {
+                    plan_datafusion_err!("invalid fast anchored regexp_replace pattern: {pattern}")
+                })?;
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
             UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf { session_timezone }) => {
                 let udf = DateFormat::new(Arc::from(session_timezone));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
@@ -4850,7 +4856,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "format_string" => Ok(Arc::new(ScalarUDF::from(FormatStringFunc::new()))),
             "greatest" => Ok(Arc::new(ScalarUDF::from(GreatestFunc::new()))),
             "least" => Ok(Arc::new(ScalarUDF::from(LeastFunc::new()))),
-            "length" => Ok(Arc::new(ScalarUDF::from(SparkLengthFunc::new()))),
+            "length" => Ok(Arc::new(ScalarUDF::from(CharLength::new()))),
             "levenshtein" => Ok(Arc::new(ScalarUDF::from(Levenshtein::new()))),
             "make_valid_utf8" => Ok(Arc::new(ScalarUDF::from(MakeValidUtf8::new()))),
             "make_valid_utf8_preserving_nullability" => Ok(Arc::new(ScalarUDF::from(
@@ -5106,7 +5112,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<StGeomFromWKB>()
             || node_inner.is::<StGeogFromWKB>()
             || node_inner.is::<MakeValidUtf8>()
-            || node_inner.is::<SparkLengthFunc>()
+            || node_inner.is::<CharLength>()
             || node_inner.is::<BitLength>()
             || node_inner.is::<OctetLength>()
             || node_inner.is::<MapEntries>()
@@ -5462,6 +5468,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type })
+        } else if let Some(func) = node.inner().downcast_ref::<FastAnchoredRegexpReplace>() {
+            UdfKind::FastAnchoredRegexpReplace(r#gen::FastAnchoredRegexpReplaceUdf {
+                pattern: func.pattern().to_string(),
+            })
         } else {
             return Ok(());
         };
@@ -12594,6 +12604,83 @@ mod tests {
         assert!(decoded.inner().downcast_ref::<DatePart>().is_some());
         assert_eq!(decoded.name(), "date_part");
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_char_length_udf() -> Result<()> {
+        use datafusion::arrow::array::{BinaryArray, Int32Array, LargeStringArray};
+        use datafusion::config::ConfigOptions;
+        use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs};
+
+        let decoded = round_trip_udf(ScalarUDF::from(CharLength::new()))?;
+        assert!(decoded.inner().downcast_ref::<CharLength>().is_some());
+        assert_eq!(decoded.name(), "length");
+
+        // Verify binary input returns Int32 byte lengths (not rejected as invalid UTF-8).
+        let bin_array: ArrayRef = Arc::new(BinaryArray::from_opt_vec(vec![
+            Some(&[0xff_u8, 0xfe, 0x01][..]),
+            None,
+        ]));
+        let bin_field = Arc::new(Field::new("b", DataType::Binary, true));
+        let bin_return = decoded.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &[Arc::clone(&bin_field)],
+            scalar_arguments: &[None],
+        })?;
+        assert_eq!(bin_return.data_type(), &DataType::Int32);
+        let bin_out = decoded.invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(bin_array)],
+            arg_fields: vec![bin_field],
+            number_rows: 2,
+            return_field: bin_return,
+            config_options: Arc::new(ConfigOptions::default()),
+        })?;
+        let ColumnarValue::Array(bin_out) = bin_out else {
+            return plan_err!("expected array result for binary length");
+        };
+        let Some(bin_out) = bin_out.as_any().downcast_ref::<Int32Array>() else {
+            return plan_err!("expected Int32Array result for binary length");
+        };
+        assert_eq!(bin_out.value(0), 3);
+        assert!(bin_out.is_null(1));
+
+        // Verify LargeUtf8 input returns Int32 character counts (Spark semantics, not Int64).
+        let large_array: ArrayRef = Arc::new(LargeStringArray::from(vec![Some("héllo"), None]));
+        let large_field = Arc::new(Field::new("s", DataType::LargeUtf8, true));
+        let large_return = decoded.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &[Arc::clone(&large_field)],
+            scalar_arguments: &[None],
+        })?;
+        assert_eq!(large_return.data_type(), &DataType::Int32);
+        let large_out = decoded.invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(large_array)],
+            arg_fields: vec![large_field],
+            number_rows: 2,
+            return_field: large_return,
+            config_options: Arc::new(ConfigOptions::default()),
+        })?;
+        let ColumnarValue::Array(large_out) = large_out else {
+            return plan_err!("expected array result for LargeUtf8 length");
+        };
+        let Some(large_out) = large_out.as_any().downcast_ref::<Int32Array>() else {
+            return plan_err!("expected Int32Array result for LargeUtf8 length");
+        };
+        assert_eq!(large_out.value(0), 5);
+        assert!(large_out.is_null(1));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_fast_anchored_regexp_replace_udf() -> Result<()> {
+        let pattern = r"^https?://(?:www\.)?([^/]+)/.*$";
+        let Some(udf) = FastAnchoredRegexpReplace::try_new(pattern) else {
+            return plan_err!("expected FastAnchoredRegexpReplace to compile");
+        };
+        let decoded = round_trip_udf(ScalarUDF::from(udf))?;
+        let decoded =
+            downcast_udf::<FastAnchoredRegexpReplace>(&decoded, "FastAnchoredRegexpReplace")?;
+        assert_eq!(decoded.pattern(), pattern);
         Ok(())
     }
 }

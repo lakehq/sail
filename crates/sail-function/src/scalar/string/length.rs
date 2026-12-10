@@ -162,16 +162,14 @@ fn utf8_char_count(bytes: &[u8]) -> i32 {
     // is clear: `(w & !(w << 1)) & 0x8080_8080_8080_8080`.
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
     let mut cont = 0usize;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let w = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
         if (w & HIGH_BITS) != 0 {
             cont += ((w & !(w << 1)) & HIGH_BITS).count_ones() as usize;
         }
     }
-    for &b in chunks.remainder() {
+    for &b in remainder {
         cont += usize::from((b & 0xC0) == 0x80);
     }
     (bytes.len() - cont) as i32

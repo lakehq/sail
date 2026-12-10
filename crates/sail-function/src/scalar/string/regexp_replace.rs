@@ -33,10 +33,7 @@ impl PrefixPattern {
     fn match_prefix(&self, s: &str, pos: usize) -> Option<usize> {
         let rest = s.get(pos..)?;
         match self {
-            Self::Literal(lit) => rest
-                .as_bytes()
-                .starts_with(lit)
-                .then_some(pos + lit.len()),
+            Self::Literal(lit) => rest.as_bytes().starts_with(lit).then_some(pos + lit.len()),
             Self::Mixed(atoms) => {
                 let mut cur = pos;
                 for atom in atoms {
@@ -68,6 +65,12 @@ enum PrefixStep {
     Required(PrefixPattern),
     Optional(PrefixPattern),
 }
+
+/// Maximum number of optional prefix steps allowed in `AnchoredExtractMatcher`.
+/// Bounding this prevents exponential backtracking (`O(2^k)`) on adversarial
+/// regexes with many consecutive optional groups; patterns exceeding this limit
+/// fall back to linear-time `regex::Regex`.
+const MAX_OPTIONAL_PREFIX_STEPS: usize = 4;
 
 /// Precompiled matcher for anchored single-capture extraction patterns of the form:
 /// `^<prefix>([^<delim>]+)<delim>.*$` with replacement `${1}` / `$1`.
@@ -107,6 +110,7 @@ impl AnchoredExtractMatcher {
         }
 
         let mut prefix = Vec::new();
+        let mut optional_count = 0usize;
         for item in &items[1..items.len() - 4] {
             if let Some(pat) = extract_prefix_pattern(item) {
                 if let (
@@ -118,10 +122,13 @@ impl AnchoredExtractMatcher {
                 } else {
                     prefix.push(PrefixStep::Required(pat));
                 }
-            } else if let Some(pat) = extract_optional_prefix_pattern(item) {
-                prefix.push(PrefixStep::Optional(pat));
             } else {
-                return None;
+                let pat = extract_optional_prefix_pattern(item)?;
+                optional_count += 1;
+                if optional_count > MAX_OPTIONAL_PREFIX_STEPS {
+                    return None;
+                }
+                prefix.push(PrefixStep::Optional(pat));
             }
         }
         Some(Self { prefix, delim })
@@ -129,6 +136,9 @@ impl AnchoredExtractMatcher {
 
     #[inline]
     pub fn apply<'a>(&self, s: &'a str) -> &'a str {
+        if memchr(self.delim, s.as_bytes()).is_none() {
+            return s;
+        }
         match self.match_from(s, 0, 0) {
             Some((start, end)) => &s[start..end],
             None => s,
@@ -283,6 +293,7 @@ fn is_single_negated_ascii_plus_capture(hir: &Hir, delim: u8) -> bool {
 /// extraction patterns (e.g. `^https?://(?:www\.)?([^/]+)/.*$` -> `${1}`).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct FastAnchoredRegexpReplace {
+    pattern: String,
     matcher: AnchoredExtractMatcher,
     signature: Signature,
 }
@@ -300,9 +311,14 @@ impl FastAnchoredRegexpReplace {
             ]));
         }
         Some(Self {
+            pattern: pattern.to_string(),
             matcher,
             signature: Signature::one_of(sigs, Volatility::Immutable),
         })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
     }
 }
 
@@ -413,19 +429,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_clickbench_q28_pattern_parity() {
+    fn test_clickbench_q28_pattern_parity() -> Result<()> {
         for pattern in [
             r"^https?://(?:www\.)?([^/]+)/.*$",
             r"^https?://(?:www.)?([^/]+)/.*$",
         ] {
             let Some(matcher) = AnchoredExtractMatcher::try_compile(pattern) else {
-                assert!(false, "expected matcher to compile for {pattern}");
-                return;
+                return internal_err!("expected matcher to compile for {pattern}");
             };
-            let Ok(re) = Regex::new(pattern) else {
-                assert!(false, "expected regex to compile for {pattern}");
-                return;
-            };
+            let re = Regex::new(pattern)
+                .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
 
             let cases = [
                 "http://www.google.com/search?q=test",
@@ -455,5 +468,15 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_rejects_excessive_optional_prefix_steps() {
+        assert!(AnchoredExtractMatcher::try_compile(r"^a?b?c?d?([^/]+)/.*$").is_some());
+        assert!(AnchoredExtractMatcher::try_compile(r"^a?b?c?d?e?([^/]+)/.*$").is_none());
+        let adversarial = format!("^{}([^/]+)/.*$", "a?(?:aa)?".repeat(15));
+        assert!(AnchoredExtractMatcher::try_compile(&adversarial).is_none());
+        assert!(FastAnchoredRegexpReplace::try_new(&adversarial).is_none());
     }
 }

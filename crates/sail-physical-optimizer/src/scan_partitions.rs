@@ -95,10 +95,8 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<d
     if let Some(exchange) = plan.downcast_ref::<RepartitionExec>()
         && matches!(exchange.partitioning(), Partitioning::RoundRobinBatch(_))
         && !exchange.preserve_order()
-        && let Some((count, by_size)) = scan_partition_budget(
-            exchange.input(),
-            config.optimizer.repartition_file_min_size,
-        )
+        && let Some((count, by_size)) =
+            scan_partition_budget(exchange.input(), config.optimizer.repartition_file_min_size)
     {
         let exchange_partitions = exchange.partitioning().partition_count();
         if count <= exchange_partitions && by_size <= count {
@@ -148,8 +146,8 @@ fn scan_partition_budget(plan: &Arc<dyn ExecutionPlan>, min_size: usize) -> Opti
         }
     }
     let count = plan.output_partitioning().partition_count();
-    let by_size = usize::try_from(total_size.div_ceil(min_size.max(1) as u64).max(1))
-        .unwrap_or(usize::MAX);
+    let by_size =
+        usize::try_from(total_size.div_ceil(min_size.max(1) as u64).max(1)).unwrap_or(usize::MAX);
     Some((count, by_size))
 }
 
@@ -213,8 +211,8 @@ fn repartition_row_groups(
     let total_size = units
         .iter()
         .try_fold(0u64, |total, (size, _)| total.checked_add(*size))?;
-    let by_size = usize::try_from(total_size.div_ceil(min_size.max(1) as u64).max(1))
-        .unwrap_or(usize::MAX);
+    let by_size =
+        usize::try_from(total_size.div_ceil(min_size.max(1) as u64).max(1)).unwrap_or(usize::MAX);
     let desired_partitions = scan.file_groups.len().min(by_size);
     let count = desired_partitions.min(units.len());
     // Even when the count does not decrease, align byte ranges to row groups to

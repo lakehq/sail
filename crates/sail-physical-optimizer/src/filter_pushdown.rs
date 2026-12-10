@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{JoinType, Result};
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{JoinType, Result};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::{
     FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
@@ -83,56 +83,65 @@ fn is_late_materialization_profitable(
 
 /// Enables Parquet row-level filter pushdown (late materialization) on filtered scans
 /// with sufficient non-filter payload columns when `parquet.pushdown_filters` is globally `false`.
-#[derive(Debug)]
-pub struct EnableWideScanFilterPushdown;
+fn enable_wide_scan_filter_pushdown(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if config.execution.parquet.pushdown_filters {
+        return Ok(plan);
+    }
+    let transformed = plan.transform_up(|node| {
+        let Some(filter) = node.downcast_ref::<FilterExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(source_exec) = filter.input().downcast_ref::<DataSourceExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(scan) = source_exec.data_source().downcast_ref::<FileScanConfig>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(parquet) = scan.file_source.downcast_ref::<ParquetSource>() else {
+            return Ok(Transformed::no(node));
+        };
+        if parquet.table_parquet_options().global.pushdown_filters {
+            return Ok(Transformed::no(node));
+        }
+        if !is_late_materialization_profitable(source_exec, filter.predicate(), 2, 3) {
+            return Ok(Transformed::no(node));
+        }
+        let updated_parquet = Arc::new(
+            parquet
+                .clone()
+                .with_pushdown_filters(true)
+                .with_reorder_filters(true),
+        );
+        let updated_scan = FileScanConfigBuilder::from(scan.clone())
+            .with_source(updated_parquet)
+            .build();
+        let updated_source: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(updated_scan);
+        let updated_filter = replace_children_if_necessary(node, vec![updated_source])?;
+        Ok(Transformed::yes(updated_filter))
+    })?;
+    Ok(transformed.data)
+}
 
-impl PhysicalOptimizerRule for EnableWideScanFilterPushdown {
+/// Wraps DataFusion's pre-optimization `FilterPushdown` to adaptively enable
+/// Parquet late materialization on filtered wide scans before pushdown runs.
+#[derive(Debug)]
+pub struct PreFilterPushdown;
+
+impl PhysicalOptimizerRule for PreFilterPushdown {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if config.execution.parquet.pushdown_filters {
-            return Ok(plan);
-        }
-        let transformed = plan.transform_up(|node| {
-            let Some(filter) = node.downcast_ref::<FilterExec>() else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(source_exec) = filter.input().downcast_ref::<DataSourceExec>() else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(scan) = source_exec.data_source().downcast_ref::<FileScanConfig>() else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(parquet) = scan.file_source.downcast_ref::<ParquetSource>() else {
-                return Ok(Transformed::no(node));
-            };
-            if parquet.table_parquet_options().global.pushdown_filters {
-                return Ok(Transformed::no(node));
-            }
-            if !is_late_materialization_profitable(source_exec, filter.predicate(), 2, 3) {
-                return Ok(Transformed::no(node));
-            }
-            let updated_parquet = Arc::new(
-                parquet
-                    .clone()
-                    .with_pushdown_filters(true)
-                    .with_reorder_filters(true),
-            );
-            let updated_scan = FileScanConfigBuilder::from(scan.clone())
-                .with_source(updated_parquet)
-                .build();
-            let updated_source: Arc<dyn ExecutionPlan> =
-                DataSourceExec::from_data_source(updated_scan);
-            let updated_filter = replace_children_if_necessary(node, vec![updated_source])?;
-            Ok(Transformed::yes(updated_filter))
-        })?;
-        Ok(transformed.data)
+        let plan = enable_wide_scan_filter_pushdown(plan, config)?;
+        FilterPushdown::new().optimize(plan, config)
     }
 
     fn name(&self) -> &str {
-        "EnableWideScanFilterPushdown"
+        "FilterPushdown"
     }
 
     fn schema_check(&self) -> bool {
@@ -185,7 +194,9 @@ fn build_side_is_selective(plan: &Arc<dyn ExecutionPlan>) -> bool {
 
 /// Collect `expression_id`s of `DynamicFilterPhysicalExpr`s produced by `HashJoinExec`s
 /// whose build side has no selective filter.
-fn collect_unfiltered_join_dynamic_filter_ids(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<u64>> {
+fn collect_unfiltered_join_dynamic_filter_ids(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<HashSet<u64>> {
     let mut ids = HashSet::new();
     plan.apply(|node| {
         if let Some(join) = node.downcast_ref::<HashJoinExec>()
@@ -262,24 +273,40 @@ fn optimize_post_pushdown_parquet_scans(
             && updated_pred
                 .as_ref()
                 .is_some_and(|p| is_late_materialization_profitable(source_exec, p, 4, 6));
+        let will_pushdown_rows = currently_pushing || enable_pushdown;
 
-        if !pred_changed && !enable_pushdown {
+        // When row-level `pushdown_filters` is disabled, keep all dynamic filters on
+        // `ParquetSource` so row-group/page min/max metadata pruning still benefits
+        // from unfiltered build-side key bounds.
+        if !will_pushdown_rows {
             return Ok(Transformed::no(node));
         }
 
         let mut updated_parquet = parquet.clone();
+        let mut modified = false;
         if pred_changed {
-            updated_parquet = match updated_pred {
-                Some(p) => updated_parquet.with_predicate(p),
-                None => updated_parquet
-                    .with_predicate(datafusion::physical_expr::expressions::lit(true))
-                    .with_pushdown_filters(false),
-            };
+            match updated_pred {
+                Some(p) => {
+                    updated_parquet = updated_parquet.with_predicate(p);
+                    modified = true;
+                }
+                None => {
+                    // Only unfiltered join dynamic filters are present: disable row-level
+                    // `RowFilter` evaluation to avoid redundant per-row `hash_lookup`, while
+                    // preserving the predicate for row-group/page min/max metadata pruning.
+                    updated_parquet = updated_parquet.with_pushdown_filters(false);
+                    modified = true;
+                }
+            }
         }
         if enable_pushdown {
             updated_parquet = updated_parquet
                 .with_pushdown_filters(true)
                 .with_reorder_filters(true);
+            modified = true;
+        }
+        if !modified {
+            return Ok(Transformed::no(node));
         }
         let updated_scan = FileScanConfigBuilder::from(scan.clone())
             .with_source(Arc::new(updated_parquet))
@@ -406,7 +433,12 @@ mod tests {
             .build(),
         );
         let pred = col("a", &narrow_schema)?;
-        assert!(!is_late_materialization_profitable(&narrow_scan, &pred, 2, 4));
+        assert!(!is_late_materialization_profitable(
+            &narrow_scan,
+            &pred,
+            2,
+            4
+        ));
 
         // 1 filter col + 3 Decimal128 payload cols -> weight 6 >= 4 -> profitable (like TPC-DS Q7/Q27)
         let wide_schema = Arc::new(Schema::new(vec![
@@ -423,8 +455,73 @@ mod tests {
             .build(),
         );
         let wide_pred = col("k", &wide_schema)?;
-        assert!(is_late_materialization_profitable(&wide_scan, &wide_pred, 2, 4));
-        assert!(!is_late_materialization_profitable(&wide_scan, &wide_pred, 4, 6));
+        assert!(is_late_materialization_profitable(
+            &wide_scan, &wide_pred, 2, 4
+        ));
+        assert!(!is_late_materialization_profitable(
+            &wide_scan, &wide_pred, 4, 6
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unfiltered_join_dynamic_filter_preserved_when_pushdown_disabled() -> Result<()> {
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        let left_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        let left_scan = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(ParquetSource::new(Arc::clone(&left_schema))),
+            )
+            .build(),
+        );
+        let right_scan = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(ParquetSource::new(Arc::clone(&right_schema))),
+            )
+            .build(),
+        );
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            left_scan,
+            right_scan,
+            vec![(col("k", &left_schema)?, col("k", &right_schema)?)],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            datafusion::common::NullEquality::NullEqualsNothing,
+            false,
+        )?);
+
+        // When global `pushdown_filters` is false and the probe scan is narrow,
+        // the dynamic filter pushed to `ParquetSource` must be kept for min/max metadata pruning.
+        let config = ConfigOptions::default();
+        let optimized = PostFilterPushdown.optimize(join, &config)?;
+        let Some(opt_join) = optimized.downcast_ref::<HashJoinExec>() else {
+            return datafusion::common::internal_err!("expected HashJoinExec");
+        };
+        let Some(probe_source) = opt_join.right().downcast_ref::<DataSourceExec>() else {
+            return datafusion::common::internal_err!("expected probe DataSourceExec");
+        };
+        let Some(probe_scan) = probe_source.data_source().downcast_ref::<FileScanConfig>() else {
+            return datafusion::common::internal_err!("expected probe FileScanConfig");
+        };
+        let Some(probe_parquet) = probe_scan.file_source.downcast_ref::<ParquetSource>() else {
+            return datafusion::common::internal_err!("expected probe ParquetSource");
+        };
+        assert!(probe_parquet.filter().is_some());
+        assert!(
+            !probe_parquet
+                .table_parquet_options()
+                .global
+                .pushdown_filters
+        );
         Ok(())
     }
 }
