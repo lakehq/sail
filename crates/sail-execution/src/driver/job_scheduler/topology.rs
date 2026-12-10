@@ -49,24 +49,14 @@ impl JobTopology {
 
         for (s, stage) in graph.stages().iter().enumerate() {
             for input in &stage.inputs {
-                if let Some(input_stage_topology) = stages.get_mut(input.stage) {
-                    input_stage_topology.consumers.push(s);
-                }
-                // A stage that waits for the split points of a range shuffle or a stage barrier
-                // reads the stages that run before them once they have run, as a blocking input.
-                if graph
-                    .stages()
-                    .get(input.stage)
-                    .is_some_and(|producer| matches!(producer.mode, OutputMode::Pipelined))
+                stages[input.stage].consumers.push(s);
+                // A stage that waits for the split points of a range shuffle reads the
+                // stages that run before them once they have run, as a blocking input.
+                if matches!(&graph.stages()[input.stage].mode, OutputMode::Pipelined)
                     && !graph.reads_after_range_split_points(input.stage, s)
-                    && !graph.reads_after_stage_barrier(input.stage, s)
                 {
-                    if let Some(adj) = pipelined_adjacency.get_mut(s) {
-                        adj.push(input.stage);
-                    }
-                    if let Some(adj) = pipelined_adjacency.get_mut(input.stage) {
-                        adj.push(s);
-                    }
+                    pipelined_adjacency[s].push(input.stage);
+                    pipelined_adjacency[input.stage].push(s);
                 }
             }
         }
@@ -188,17 +178,15 @@ impl JobTopology {
         }
         for (r, region) in regions.iter_mut().enumerate() {
             for task in &region.tasks {
-                let Some(task_stage) = graph.stages().get(task.stage) else {
-                    continue;
-                };
-                for input in &task_stage.inputs {
-                    let Some(producer_stage) = graph.stages().get(input.stage) else {
-                        continue;
-                    };
-                    let input_partitions =
-                        producer_stage.plan.output_partitioning().partition_count();
-                    let consumer_partitions =
-                        task_stage.plan.output_partitioning().partition_count();
+                for input in &graph.stages()[task.stage].inputs {
+                    let input_partitions = graph.stages()[input.stage]
+                        .plan
+                        .output_partitioning()
+                        .partition_count();
+                    let consumer_partitions = graph.stages()[task.stage]
+                        .plan
+                        .output_partitioning()
+                        .partition_count();
                     if matches!(input.mode, InputMode::Forward)
                         && input_partitions == consumer_partitions
                     {
@@ -221,45 +209,6 @@ impl JobTopology {
                             }) && d != r
                             {
                                 region.dependencies.insert(d);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for barrier in graph.stage_barriers() {
-            let mut pre_regions = IndexSet::new();
-            for pre_stage in barrier.before_stages() {
-                let Some(stage) = graph.stages().get(pre_stage) else {
-                    continue;
-                };
-                let pre_partitions = stage.plan.output_partitioning().partition_count();
-                for p in 0..pre_partitions {
-                    if let Some(&r_pre) = task_to_region.get(&TaskTopology {
-                        stage: pre_stage,
-                        partition: p,
-                    }) {
-                        pre_regions.insert(r_pre);
-                    }
-                }
-            }
-            if pre_regions.is_empty() {
-                continue;
-            }
-            for dep_stage in barrier.after_stages() {
-                let Some(stage) = graph.stages().get(dep_stage) else {
-                    continue;
-                };
-                let dep_partitions = stage.plan.output_partitioning().partition_count();
-                for p in 0..dep_partitions {
-                    if let Some(&r_dep) = task_to_region.get(&TaskTopology {
-                        stage: dep_stage,
-                        partition: p,
-                    }) && let Some(region) = regions.get_mut(r_dep)
-                    {
-                        for &r_pre in &pre_regions {
-                            if r_pre != r_dep {
-                                region.dependencies.insert(r_pre);
                             }
                         }
                     }

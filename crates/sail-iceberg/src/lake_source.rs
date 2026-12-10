@@ -466,7 +466,6 @@ impl LakeSource for IcebergLakeSource {
             schema: Arc::new(iceberg_schema_to_arrow(current_schema)?),
             properties: vec![],
             partition_by: None,
-            comment: None,
         })
     }
 

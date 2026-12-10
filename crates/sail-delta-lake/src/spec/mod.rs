@@ -65,7 +65,6 @@ pub use schema::{
     ArrayType, ColumnMappingMode, ColumnMetadataKey, ColumnName, DataType, DecimalType, MapType,
     MetadataValue, PrimitiveType, Schema, StructField, StructType,
 };
-pub(crate) use schema::{validate_non_empty_physical_write_schema, validate_void_placement};
 pub(crate) use statistics::parse_stats_json_array;
 pub use statistics::{
     ColumnCountStat, ColumnValueStat, MaxStat, MinStat, SelectedStatsColumn, StatValue, Stats,

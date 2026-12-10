@@ -85,9 +85,6 @@ static JDK_17_ASSIGNED_CHARACTER: LazyLock<Regex> = LazyLock::new(|| {
 /// Compares names using Spark's `String.equalsIgnoreCase` resolver on OpenJDK 17.
 /// Java uses simple upper/lower mappings, not Unicode full case folding.
 pub fn spark_case_insensitive_name_eq(left: &str, right: &str) -> bool {
-    if left.is_ascii() && right.is_ascii() {
-        return left.eq_ignore_ascii_case(right);
-    }
     let case_mapper = CaseMapper::new();
     let mut left_chars = left.chars();
     let mut right_chars = right.chars();
@@ -104,9 +101,6 @@ pub fn spark_case_insensitive_name_eq(left: &str, right: &str) -> bool {
 /// Returns a canonical key for `spark_case_insensitive_name_eq` so callers can build O(N)
 /// hash indexes without losing OpenJDK 17 Unicode case-folding semantics.
 pub fn spark_case_insensitive_name_key(name: &str) -> String {
-    if name.is_ascii() {
-        return name.to_ascii_lowercase();
-    }
     let case_mapper = CaseMapper::new();
     let mut buffer = [0; 4];
     let mut key = String::with_capacity(name.len());
@@ -139,53 +133,6 @@ fn java_char_eq_ignore_case(case_mapper: &CaseMapperBorrowed<'_>, left: char, ri
     let right_upper = case_mapper.simple_uppercase(right);
     left_upper == right_upper
         || case_mapper.simple_lowercase(left_upper) == case_mapper.simple_lowercase(right_upper)
-}
-
-/// Lowercases an identifier using OpenJDK 17 `String.toLowerCase(Locale.ROOT)` semantics
-/// (Unicode 13.0 age guard; contextual `Final_Sigma` whole-string lowercasing; ASCII fast-path).
-pub fn delta_col_key(name: &str) -> String {
-    if name.is_ascii() {
-        return name.to_ascii_lowercase();
-    }
-    let mut buffer = [0u8; 4];
-    if name
-        .chars()
-        .all(|ch| ch.is_ascii() || JDK_17_ASSIGNED_CHARACTER.is_match(ch.encode_utf8(&mut buffer)))
-    {
-        return name.to_lowercase();
-    }
-    let mut out = String::with_capacity(name.len());
-    let mut run_start = None;
-    for (idx, ch) in name.char_indices() {
-        let assigned =
-            ch.is_ascii() || JDK_17_ASSIGNED_CHARACTER.is_match(ch.encode_utf8(&mut buffer));
-        if assigned {
-            run_start.get_or_insert(idx);
-        } else {
-            if let Some(start) = run_start.take()
-                && let Some(run) = name.get(start..idx)
-            {
-                out.push_str(&run.to_lowercase());
-            }
-            out.push(ch);
-        }
-    }
-    if let Some(start) = run_start
-        && let Some(run) = name.get(start..)
-    {
-        out.push_str(&run.to_lowercase());
-    }
-    out
-}
-
-/// Compares two identifiers using OpenJDK 17 `String.toLowerCase(Locale.ROOT)` equality.
-#[inline]
-pub fn delta_col_eq(left: &str, right: &str) -> bool {
-    if left.is_ascii() && right.is_ascii() {
-        left.eq_ignore_ascii_case(right)
-    } else {
-        delta_col_key(left) == delta_col_key(right)
-    }
 }
 
 #[cfg(test)]

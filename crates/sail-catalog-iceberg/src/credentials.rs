@@ -6,9 +6,9 @@ use std::collections::HashMap;
 
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common_datafusion::catalog::{
-    CloudBackendKind, S3Endpoint, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
+    S3Endpoint, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
     StorageLocationPrefix, TableStorageCredentials, canonical_storage_scheme,
-    classify_cloud_storage_url, is_valid_storage_scheme, normalize_public_azure_endpoint_host,
+    is_valid_storage_scheme,
 };
 
 const S3_ACCESS_KEY_ID_KEY: &str = "s3.access-key-id";
@@ -132,23 +132,12 @@ impl IcebergCredentialPrefix {
 fn is_supported_cloud_scheme(scheme: &str) -> bool {
     matches!(
         canonical_storage_scheme(scheme).as_ref(),
-        "s3" | "abfs" | "wasb" | "adl" | "gs" | "http" | "https"
-    )
-}
-
-fn is_supported_scheme_only_prefix(scheme: &str) -> bool {
-    matches!(
-        canonical_storage_scheme(scheme).as_ref(),
-        "s3" | "abfs" | "wasb" | "adl" | "gs"
+        "s3" | "abfs" | "wasb" | "gs"
     )
 }
 
 fn is_routable_cloud_location(prefix: &StorageLocationPrefix) -> bool {
-    match canonical_storage_scheme(prefix.scheme()).as_ref() {
-        "s3" | "abfs" | "wasb" | "adl" | "gs" => prefix.host().is_some(),
-        "http" | "https" => prefix.to_logical_cloud_location().is_some(),
-        _ => false,
-    }
+    is_supported_cloud_scheme(prefix.scheme()) && prefix.host().is_some()
 }
 
 /// Returns whether a parsed location prefix is safe to install as a disjoint/unclamped route:
@@ -207,35 +196,29 @@ pub(crate) fn parent_directory_location(location: &str) -> Option<String> {
 }
 
 /// Specificity rank for a covering prefix match:
-/// `(kind, raw_obj_match_len, logical_depth, exact_raw_obj, same_scheme_covers)`.
+/// `(kind, raw_match_len, segment_len, exact_raw)`.
 ///
 /// Full URL prefixes (`kind = 1`) always outrank scheme-only prefixes (`kind = 0`).
-/// Among full URL prefixes, longer verbatim-matching raw object-path prefixes outrank
-/// unencoded or shorter decoys, deeper logical object-path depth breaks ties (including
-/// across equivalent cloud schemes/endpoints), exact raw object-segment matches outrank
-/// partial raw matches, and same-`(scheme, authority)` coverage breaks remaining ties.
-type PrefixRank = (u8, usize, usize, bool, bool);
+/// Among full URL prefixes, a longer verbatim-matching raw path prefix outranks a
+/// shorter one, longer decoded segment prefixes outrank shorter ancestors, and exact
+/// raw-segment matches outrank percent-decoded fallback matches of the same length.
+type PrefixRank = (u8, usize, usize, bool);
 
 fn location_covers_rank(
     prefix: &StorageLocationPrefix,
     target: &StorageLocationPrefix,
 ) -> Option<PrefixRank> {
-    let logical_depth = prefix.logical_cloud_cover_depth(target)?;
-    let raw_prefix = prefix.raw_object_segments();
-    let raw_target = target.raw_object_segments();
-    let raw_obj_match_len = raw_prefix
+    if !prefix.covers(target) {
+        return None;
+    }
+    let raw_match_len = prefix
+        .raw_segments()
         .iter()
-        .zip(raw_target.iter())
+        .zip(target.raw_segments().iter())
         .take_while(|(p, t)| p == t)
         .count();
-    let exact_raw_obj = raw_obj_match_len == raw_prefix.len();
-    Some((
-        1,
-        raw_obj_match_len,
-        logical_depth,
-        exact_raw_obj,
-        prefix.covers(target),
-    ))
+    let exact_raw = raw_match_len == prefix.raw_segments().len();
+    Some((1, raw_match_len, prefix.decoded_segments().len(), exact_raw))
 }
 
 /// Returns a specificity rank if `prefix` covers `target` on a decoded path-segment boundary.
@@ -244,33 +227,12 @@ fn prefix_covers(
     target: &StorageLocationPrefix,
 ) -> Option<PrefixRank> {
     match prefix {
-        IcebergCredentialPrefix::SchemeOnly(p_scheme) => {
-            let matches_scheme = target.scheme() == p_scheme
-                || resolve_cloud_backend_and_host(p_scheme, None)
-                    .map(|(b, _)| b)
-                    .zip(
-                        target
-                            .to_logical_cloud_location()
-                            .map(|loc| loc.backend)
-                            .or_else(|| {
-                                resolve_cloud_backend_and_host(target.scheme(), target.host())
-                                    .map(|(b, _)| b)
-                            }),
-                    )
-                    .is_some_and(|(left, right)| left == right);
-            matches_scheme.then_some((0, 0, p_scheme.len(), false, target.scheme() == p_scheme))
+        IcebergCredentialPrefix::SchemeOnly(p_scheme) if target.scheme() == p_scheme => {
+            Some((0, 0, p_scheme.len(), false))
         }
         IcebergCredentialPrefix::Location(p_loc) => location_covers_rank(p_loc, target),
+        _ => None,
     }
-}
-
-fn is_strict_logical_ancestor(
-    prefix: &StorageLocationPrefix,
-    target: &StorageLocationPrefix,
-) -> bool {
-    prefix
-        .logical_cloud_cover_depth(target)
-        .is_some_and(|depth| depth < target.object_segments().len())
 }
 
 fn is_strict_ancestor(prefix: &StorageLocationPrefix, target: &StorageLocationPrefix) -> bool {
@@ -471,16 +433,10 @@ fn extract_adls_credential(
     }
 
     let host = host?;
-    let normalized_host = normalize_public_azure_endpoint_host(&host.to_ascii_lowercase());
-    let short_account = normalized_host
-        .split('.')
-        .next()
-        .unwrap_or(normalized_host.as_str());
+    let short_account = host.split('.').next().unwrap_or(host);
     let (suffix, token) = sas_entries
         .iter()
-        .find(|(suffix, _)| {
-            normalize_public_azure_endpoint_host(&suffix.to_ascii_lowercase()) == normalized_host
-        })
+        .find(|(suffix, _)| suffix.eq_ignore_ascii_case(host))
         .or_else(|| {
             sas_entries
                 .iter()
@@ -518,24 +474,6 @@ fn extract_gcs_credential(
     })
 }
 
-fn resolve_cloud_backend_and_host<'a>(
-    scheme: &str,
-    host: Option<&'a str>,
-) -> Option<(CloudBackendKind, Option<&'a str>)> {
-    match canonical_storage_scheme(scheme).as_ref() {
-        "s3" => Some((CloudBackendKind::S3, host)),
-        "abfs" | "wasb" | "adl" => Some((CloudBackendKind::Azure, host)),
-        "gs" => Some((CloudBackendKind::Gcs, host)),
-        "http" | "https" => {
-            let h = host?;
-            let probe = url::Url::parse(&format!("{scheme}://{h}/dummy")).ok()?;
-            let backend = classify_cloud_storage_url(&probe)?;
-            Some((backend, Some(h)))
-        }
-        _ => None,
-    }
-}
-
 fn extract_credential(
     scheme: &str,
     host: Option<&str>,
@@ -545,21 +483,19 @@ fn extract_credential(
     credential_config: Option<&HashMap<String, String>>,
     s3_defaults: Option<&S3Endpoint>,
 ) -> CatalogResult<ExtractedCredential> {
-    match resolve_cloud_backend_and_host(scheme, host) {
-        Some((CloudBackendKind::S3, _)) => extract_s3_credential(
+    match canonical_storage_scheme(scheme).as_ref() {
+        "s3" => extract_s3_credential(
             secret_config,
             catalog_props,
             table_config,
             credential_config,
             s3_defaults,
         ),
-        Some((CloudBackendKind::Azure, resolved_host)) => {
-            Ok(extract_adls_credential(secret_config, resolved_host)
-                .map_or(ExtractedCredential::None, ExtractedCredential::Vended))
-        }
-        Some((CloudBackendKind::Gcs, _)) => Ok(extract_gcs_credential(secret_config)
+        "abfs" | "wasb" => Ok(extract_adls_credential(secret_config, host)
             .map_or(ExtractedCredential::None, ExtractedCredential::Vended)),
-        None => Ok(ExtractedCredential::None),
+        "gs" => Ok(extract_gcs_credential(secret_config)
+            .map_or(ExtractedCredential::None, ExtractedCredential::Vended)),
+        _ => Ok(ExtractedCredential::None),
     }
 }
 
@@ -641,10 +577,10 @@ fn parse_storage_credentials<'a>(
                 Some(extracted)
             }
             IcebergCredentialPrefix::SchemeOnly(scheme) => {
-                if !is_supported_scheme_only_prefix(scheme) || !covers_any_root {
+                if !covers_any_root {
                     continue;
                 }
-                if matches!(scheme.as_str(), "abfs" | "wasb" | "adl") {
+                if matches!(scheme.as_str(), "abfs" | "wasb") {
                     None
                 } else {
                     let extracted = extract_credential(
@@ -792,7 +728,7 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             .collect();
     let out_of_root_extras: Vec<(&str, &StorageLocationPrefix)> = parsed_additional_locations
         .iter()
-        .filter(|(_, extra)| table_prefix.logical_cloud_cover_depth(extra).is_none())
+        .filter(|(_, extra)| !table_prefix.covers(extra))
         .map(|(raw, extra)| (*raw, extra))
         .collect();
 
@@ -830,22 +766,19 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             let IcebergCredentialPrefix::Location(entry_loc) = &entry.prefix else {
                 continue;
             };
-            if entry_loc.is_bucket_root()
-                || entry_loc.logical_cloud_cover_depth(&table_prefix).is_some()
-            {
+            if entry_loc.is_bucket_root() || entry_loc.covers(&table_prefix) {
                 continue;
             }
             // Broad ancestors covering out-of-root table locations (e.g. a shared warehouse
             // prefix covering `write.data.path` and sibling tables) must not be installed
             // verbatim; clamp them strictly to the validated `additional_table_locations` below.
-            let covers_extra_outside_table_roots =
-                table_prefix.logical_cloud_cover_depth(entry_loc).is_none()
-                    && !out_of_root_extras
-                        .iter()
-                        .any(|(_, extra)| is_strict_logical_ancestor(extra, entry_loc))
-                    && out_of_root_extras
-                        .iter()
-                        .any(|(_, extra)| entry_loc.logical_cloud_cover_depth(extra).is_some());
+            let covers_extra_outside_table_roots = !table_prefix.covers(entry_loc)
+                && !out_of_root_extras
+                    .iter()
+                    .any(|(_, extra)| is_strict_ancestor(extra, entry_loc))
+                && out_of_root_extras
+                    .iter()
+                    .any(|(_, extra)| entry_loc.covers(extra));
             if covers_extra_outside_table_roots {
                 continue;
             }
@@ -900,7 +833,7 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             if best_table_match.is_some()
                 && matches!(
                     location_covers_rank(&table_prefix, extra_prefix),
-                    Some((_, _, _, true, true))
+                    Some((_, _, _, true))
                 )
             {
                 continue;
@@ -908,7 +841,7 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             if additional.iter().any(|(prefix, _, _, _)| {
                 matches!(
                     location_covers_rank(prefix, extra_prefix),
-                    Some((_, _, _, true, true))
+                    Some((_, _, _, true))
                 )
             }) {
                 continue;
@@ -999,11 +932,11 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
         for (trimmed_extra, extra_prefix) in &parsed_additional_locations {
             if matches!(
                 location_covers_rank(&table_prefix, extra_prefix),
-                Some((_, _, _, true, true))
+                Some((_, _, _, true))
             ) || legacy_extra_prefixes.iter().any(|prefix| {
                 matches!(
                     location_covers_rank(prefix, extra_prefix),
-                    Some((_, _, _, true, true))
+                    Some((_, _, _, true))
                 )
             }) {
                 continue;

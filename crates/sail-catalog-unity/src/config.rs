@@ -53,82 +53,70 @@ pub enum UnityCatalogConfigKey {
     /// Service principal client id for authorizing requests
     ///
     /// Supported keys:
-    /// - `client_id`
+    /// - `azure_client_id`
     /// - `unity_client_id`
-    /// - `uc_client_id`
-    /// - `databricks_client_id`
+    /// - `client_id`
     ClientId,
 
     /// Service principal client secret for authorizing requests
     ///
     /// Supported keys:
-    /// - `client_secret`
+    /// - `azure_client_secret`
     /// - `unity_client_secret`
-    /// - `uc_client_secret`
-    /// - `databricks_client_secret`
+    /// - `client_secret`
     ClientSecret,
 
     /// Authority (tenant) id used in oauth flows
     ///
     /// Supported keys:
-    /// - `authority_id`
-    /// - `unity_authority_id`
-    /// - `uc_authority_id`
-    /// - `databricks_authority_id`
+    /// - `azure_tenant_id`
+    /// - `unity_tenant_id`
+    /// - `tenant_id`
     AuthorityId,
 
     /// Authority host used in oauth flows
     ///
     /// Supported keys:
-    /// - `authority_host`
+    /// - `azure_authority_host`
     /// - `unity_authority_host`
-    /// - `uc_authority_host`
-    /// - `databricks_authority_host`
+    /// - `authority_host`
     AuthorityHost,
 
-    /// Endpoint to request an IMDS managed identity token
+    /// Endpoint to request a imds managed identity token
     ///
     /// Supported keys:
+    /// - `azure_msi_endpoint`
+    /// - `azure_identity_endpoint`
+    /// - `identity_endpoint`
     /// - `msi_endpoint`
-    /// - `unity_msi_endpoint`
-    /// - `uc_msi_endpoint`
-    /// - `databricks_msi_endpoint`
     MsiEndpoint,
 
-    /// MSI resource id for use with managed identity authentication
+    /// Msi resource id for use with managed identity authentication
     ///
     /// Supported keys:
+    /// - `azure_msi_resource_id`
     /// - `msi_resource_id`
-    /// - `unity_msi_resource_id`
-    /// - `uc_msi_resource_id`
-    /// - `databricks_msi_resource_id`
     MsiResourceId,
 
     /// Object id for use with managed identity authentication
     ///
     /// Supported keys:
+    /// - `azure_object_id`
     /// - `object_id`
-    /// - `unity_object_id`
-    /// - `uc_object_id`
-    /// - `databricks_object_id`
     ObjectId,
 
     /// File containing token for Azure AD workload identity federation
     ///
     /// Supported keys:
+    /// - `azure_federated_token_file`
     /// - `federated_token_file`
-    /// - `unity_federated_token_file`
-    /// - `uc_federated_token_file`
-    /// - `databricks_federated_token_file`
     FederatedTokenFile,
 
-    /// Use Azure CLI for acquiring access token
+    /// Use azure cli for acquiring access token
     ///
     /// Supported keys:
+    /// - `azure_use_azure_cli`
     /// - `use_azure_cli`
-    /// - `unity_use_azure_cli`
-    /// - `uc_use_azure_cli`
-    /// - `databricks_use_azure_cli`
     UseAzureCli,
 
     /// Allow http url (e.g. http://localhost:8080/api/2.1/...)
@@ -421,21 +409,14 @@ fn str_is_truthy(value: &str) -> bool {
 
 /// Returns the URI of the Unity Catalog API for a workspace URL.
 ///
-/// Preserves any reverse-proxy subpath prefix (such as `https://proxy.corp/uc-gateway`)
-/// and appends `/api/2.1/unity-catalog` unless already present.
+/// The API path is added if the URL has no path, since the host of a workspace
+/// (e.g. `DATABRICKS_HOST`) is configured without it.
 fn workspace_api_uri(workspace_url: &str) -> String {
-    let trimmed = workspace_url.trim().trim_end_matches('/');
-    match reqwest::Url::parse(trimmed) {
-        Ok(url) if url.has_host() => {
-            let path = url.path().trim_end_matches('/');
-            let origin = url.origin().ascii_serialization();
-            if path.ends_with(WORKSPACE_API_PATH) {
-                format!("{origin}{path}")
-            } else {
-                format!("{origin}{path}{WORKSPACE_API_PATH}")
-            }
+    match reqwest::Url::parse(workspace_url) {
+        Ok(url) if url.has_host() && matches!(url.path(), "" | "/") => {
+            format!("{}{WORKSPACE_API_PATH}", url.origin().ascii_serialization())
         }
-        _ => trimmed.to_string(),
+        _ => workspace_url.to_string(),
     }
 }
 
@@ -491,7 +472,7 @@ impl UnityCatalogConfig {
         config.apply_env(env, &explicit_slots)?;
 
         if let Some(uri) = uri {
-            config.uri = workspace_api_uri(&uri);
+            config.uri = uri;
         }
         if let Some(token) = token {
             config.set_option(
@@ -688,18 +669,17 @@ fn resolve_option_entries(
     let mut selected: HashMap<ConfigSlot, ((u8, u8), String, UnityCatalogConfigKey, String)> =
         HashMap::new();
     for (key, value) in options {
-        let lower = key.trim().to_ascii_lowercase();
-        let config_key = UnityCatalogConfigKey::from_str(&lower)?;
+        let config_key = UnityCatalogConfigKey::from_str(&key)?;
         let slot = config_key.slot();
-        let rank = key_precedence(&lower);
+        let rank = key_precedence(&key);
         let replace = match selected.get(&slot) {
             None => true,
             Some((existing_rank, existing_key, _, _)) => {
-                rank > *existing_rank || (rank == *existing_rank && lower > *existing_key)
+                rank > *existing_rank || (rank == *existing_rank && key > *existing_key)
             }
         };
         if replace {
-            selected.insert(slot, (rank, lower, config_key, value));
+            selected.insert(slot, (rank, key, config_key, value));
         }
     }
     Ok(selected

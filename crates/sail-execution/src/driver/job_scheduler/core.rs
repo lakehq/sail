@@ -131,17 +131,14 @@ impl JobScheduler {
         stage_idx: usize,
         input: &Arc<dyn ExecutionPlan>,
     ) -> bool {
-        let Some(stage) = graph.stages().get(stage_idx) else {
-            return false;
-        };
+        let stage = &graph.stages()[stage_idx];
         let mut persisted = false;
         let _ = input.apply(|node| {
             if let Some(placeholder) = node.downcast_ref::<StageInputExec<usize>>()
                 && let Some(input) = stage.inputs.get(*placeholder.input())
                 && let Some(producer) = graph.stages().get(input.stage)
                 && (!matches!(producer.mode, OutputMode::Pipelined)
-                    || graph.reads_after_range_split_points(input.stage, stage_idx)
-                    || graph.reads_after_stage_barrier(input.stage, stage_idx))
+                    || graph.reads_after_range_split_points(input.stage, stage_idx))
             {
                 persisted = true;
                 return Ok(TreeNodeRecursion::Stop);

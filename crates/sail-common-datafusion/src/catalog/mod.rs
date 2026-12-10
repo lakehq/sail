@@ -6,8 +6,8 @@ pub mod iceberg;
 pub mod lakehouse;
 pub mod managed;
 mod replacement;
-pub mod status;
-pub mod storage_credential;
+mod status;
+mod storage_credential;
 
 use datafusion_common::Column;
 use datafusion_expr::expr;

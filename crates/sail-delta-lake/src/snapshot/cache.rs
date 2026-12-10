@@ -421,9 +421,7 @@ where
         .and_then(|commits| version.or_else(|| commits.latest_replay_version()));
     // Catalog-only reuse requires both a catalog-reported target version and a stable catalog
     // `table_id` so recreating a table at the same URL with an empty commit set cannot collide.
-    let catalog_only_validation_allowed = table_id.is_some()
-        && catalog_target_version.is_some()
-        && !table_url.scheme().eq_ignore_ascii_case("file");
+    let catalog_only_validation_allowed = table_id.is_some() && catalog_target_version.is_some();
     let needs_storage_validation = !catalog_managed || !catalog_only_validation_allowed;
     let scope_guard = compute_cache_scope(
         ctx,

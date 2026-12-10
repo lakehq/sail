@@ -508,11 +508,10 @@ pub(crate) fn invalidation_scope_key(base_scope: &str) -> Cow<'_, str> {
         } else {
             Cow::Borrowed(host)
         };
-        let rewritten_host =
-            sail_common_datafusion::catalog::parse_public_azure_storage_endpoint(&lower_host)
-                .map(|(acct, service)| format!("{acct}.blob.{service}"))
-                .filter(|norm| norm != lower_host.as_ref());
-        if let Some(norm_host) = rewritten_host {
+        if let Some((account, domain)) = lower_host.split_once('.')
+            && let Some(service) = domain.strip_prefix("dfs.")
+            && matches!(service, "core.windows.net" | "fabric.microsoft.com")
+        {
             let port_lower;
             let (colon, port_str) = match port {
                 Some(p) => {
@@ -522,8 +521,11 @@ pub(crate) fn invalidation_scope_key(base_scope: &str) -> Cow<'_, str> {
                 None => ("", ""),
             };
             Some(match userinfo {
-                Some(user) => format!("{}@{norm_host}{colon}{port_str}", user.to_ascii_lowercase()),
-                None => format!("{norm_host}{colon}{port_str}"),
+                Some(user) => format!(
+                    "{}@{account}.blob.{service}{colon}{port_str}",
+                    user.to_ascii_lowercase()
+                ),
+                None => format!("{account}.blob.{service}{colon}{port_str}"),
             })
         } else {
             None
@@ -2127,7 +2129,7 @@ mod tests {
             ),
             (
                 "wasbs://Cont@Acct.blob.core.windows.net",
-                "abfs://Cont@Acct.blob.core.windows.net/",
+                "wasb://Cont@Acct.blob.core.windows.net/",
             ),
             ("gcs://Mixed-GCS-Bucket", "gs://Mixed-GCS-Bucket/"),
             ("file:///", "file:///"),
