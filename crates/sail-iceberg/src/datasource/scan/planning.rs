@@ -84,23 +84,32 @@ impl IcebergScan {
         let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
         let manifests = self.load_manifest_list(&store_ctx).await?;
         let (pruning_filters, _) = self.separate_filters(filters);
+        let data_manifests = self.prune_data_manifests(&manifests, &pruning_filters);
+        if data_manifests.is_empty() {
+            return Ok(planned);
+        }
         let has_delete_manifests = manifests
             .entries()
             .iter()
             .any(|manifest| manifest.content == ManifestContentType::Deletes);
         let (mut files, deletes) = if has_delete_manifests {
             tokio::try_join!(
-                self.load_data_files_with_seq(
+                self.load_data_files_from_manifests(
                     &pruning_filters,
                     &store_ctx,
-                    &manifests,
+                    data_manifests,
                     concurrency
                 ),
                 self.build_delete_file_index(&store_ctx, &manifests, concurrency),
             )?
         } else {
             let files = self
-                .load_data_files_with_seq(&pruning_filters, &store_ctx, &manifests, concurrency)
+                .load_data_files_from_manifests(
+                    &pruning_filters,
+                    &store_ctx,
+                    data_manifests,
+                    concurrency,
+                )
                 .await?;
             (files, DeleteFileIndex::new())
         };
@@ -172,15 +181,11 @@ impl IcebergScan {
         load_snapshot_manifest_list(store_ctx, snapshot).await
     }
 
-    /// Load live data files from manifests, preserving per-file data sequence numbers and the
-    /// IDs of the snapshots that added them.
-    pub(super) async fn load_data_files_with_seq(
+    fn prune_data_manifests(
         &self,
-        filters: &[Expr],
-        store_ctx: &StoreContext,
         manifest_list: &ManifestList,
-        concurrency: usize,
-    ) -> Result<Vec<ManifestDataFile>> {
+        filters: &[Expr],
+    ) -> Vec<crate::spec::ManifestFile> {
         let spec_map: HashMap<i32, PartitionSpec> = self
             .partition_specs
             .iter()
@@ -190,7 +195,7 @@ impl IcebergScan {
             .candidate_file_predicate
             .as_ref()
             .map(|predicate| vec![predicate.clone()]);
-        let data_manifests: Vec<_> = prune_manifests_by_partition_summaries(
+        prune_manifests_by_partition_summaries(
             manifest_list,
             &self.schema,
             &spec_map,
@@ -199,7 +204,35 @@ impl IcebergScan {
         .into_iter()
         .filter(|mf| mf.content == ManifestContentType::Data)
         .cloned()
-        .collect();
+        .collect()
+    }
+
+    /// Load live data files from manifests, preserving per-file data sequence numbers and the
+    /// IDs of the snapshots that added them.
+    pub(super) async fn load_data_files_with_seq(
+        &self,
+        filters: &[Expr],
+        store_ctx: &StoreContext,
+        manifest_list: &ManifestList,
+        concurrency: usize,
+    ) -> Result<Vec<ManifestDataFile>> {
+        let data_manifests = self.prune_data_manifests(manifest_list, filters);
+        self.load_data_files_from_manifests(filters, store_ctx, data_manifests, concurrency)
+            .await
+    }
+
+    async fn load_data_files_from_manifests(
+        &self,
+        filters: &[Expr],
+        store_ctx: &StoreContext,
+        data_manifests: Vec<crate::spec::ManifestFile>,
+        concurrency: usize,
+    ) -> Result<Vec<ManifestDataFile>> {
+        let spec_map: HashMap<i32, PartitionSpec> = self
+            .partition_specs
+            .iter()
+            .map(|s| (s.spec_id(), s.clone()))
+            .collect();
 
         let mut manifest_stream = stream::iter(data_manifests)
             .map(|manifest_file| async move {

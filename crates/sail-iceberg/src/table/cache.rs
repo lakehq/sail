@@ -616,4 +616,133 @@ mod tests {
         }
         assert_eq!(m_loads.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn vended_credentials_isolate_and_invalidate_on_rotation() {
+        use datafusion::execution::object_store::DefaultObjectStoreRegistry;
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use sail_common_datafusion::catalog::{
+            S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials,
+        };
+        use sail_object_store::{
+            ScopedRouteInstall, StorageCredentialFetch, StorageRouteTarget, TableOwnerKey,
+            VendedRegistryTarget, VendedStoreFactory,
+        };
+
+        let table_url = Url::parse("s3://bucket/warehouse/db/t/").expect("url");
+        let meta_loc = "s3://bucket/warehouse/db/t/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let meta_path = ObjectPath::from(
+            "warehouse/db/t/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
+        );
+
+        let make_route = |tok: &str, ep: &str| -> ScopedRouteInstall {
+            let creds = TableStorageCredentials {
+                credential: StorageCredential::S3 {
+                    access_key_id: format!("ak-{tok}"),
+                    secret_access_key: format!("sk-{tok}"),
+                    session_token: Some(format!("st-{tok}")),
+                    endpoint: Some(S3Endpoint {
+                        url: Some(ep.to_string()),
+                        region: Some("us-east-1".to_string()),
+                        path_style_access: Some(true),
+                    }),
+                },
+                expires_at_ms: None,
+                access: StorageAccess::Read,
+            };
+            let fetch: StorageCredentialFetch = Arc::new({
+                let creds = creds.clone();
+                move |_| {
+                    let creds = creds.clone();
+                    Box::pin(async move { Ok(creds) })
+                }
+            });
+            let target = StorageRouteTarget::from_url(&table_url).expect("target");
+            ScopedRouteInstall::new(target, creds, fetch)
+        };
+
+        let make_vended = |tok: &str, ep: &str| -> (Arc<VendedObjectStores>, TableOwnerKey) {
+            use datafusion::execution::object_store::ObjectStoreRegistry;
+
+            let registry = Arc::new(DefaultObjectStoreRegistry::new());
+            registry.register_store(&table_url, Arc::new(InMemory::new()));
+            let factory: VendedStoreFactory =
+                Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
+            let vended = Arc::new(VendedObjectStores::with_factory(
+                VendedRegistryTarget::Generic(registry),
+                factory,
+            ));
+            let owner = TableOwnerKey::new("cat", ["db"], "tbl", false);
+            vended
+                .install_all(&owner, vec![make_route(tok, ep)])
+                .expect("install route");
+            (vended, owner)
+        };
+
+        let shared_cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(64)));
+
+        // Session A with vended credentials v1
+        let (vended_a, owner_a) = make_vended("v1", "http://ep1.test");
+        let mut cfg_a = SessionConfig::new();
+        cfg_a.set_extension(Arc::clone(&shared_cache));
+        cfg_a.set_extension(Arc::clone(&vended_a));
+        let session_a = SessionContext::new_with_config(cfg_a);
+        let state_a = session_a.state();
+        let cache_a = IcebergCacheContext::from_session(&state_a, &table_url).expect("cache A");
+
+        // Session B sharing the same global cache but with distinct vended credentials v2
+        let (vended_b, _owner_b) = make_vended("v2", "http://ep2.test");
+        let mut cfg_b = SessionConfig::new();
+        cfg_b.set_extension(Arc::clone(&shared_cache));
+        cfg_b.set_extension(Arc::clone(&vended_b));
+        let session_b = SessionContext::new_with_config(cfg_b);
+        let state_b = session_b.state();
+        let cache_b = IcebergCacheContext::from_session(&state_b, &table_url).expect("cache B");
+
+        // Populate cache from Session A.
+        let guard_a = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None) {
+            CacheLookup::Miss(guard) => guard,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("expected cold miss with insert guard for session A");
+        cache_a.store_table_metadata(
+            Some(guard_a),
+            Arc::new(dummy_table_metadata("s3://bucket/warehouse/db/t")),
+        );
+        // Session A hits its own entry.
+        assert!(matches!(
+            cache_a.lookup_table_metadata(meta_loc, &meta_path, None),
+            CacheLookup::Hit(_)
+        ));
+        // Session B must NOT hit Session A's entry.
+        assert!(matches!(
+            cache_b.lookup_table_metadata(meta_loc, &meta_path, None),
+            CacheLookup::Miss(_)
+        ));
+
+        // Rotate Session A's credentials between lookups: old entry must not be reused.
+        vended_a
+            .install_all(&owner_a, vec![make_route("v3", "http://ep3.test")])
+            .expect("rotate route");
+        let guard_before_rotate = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None) {
+            CacheLookup::Miss(guard) => guard,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("rotated credentials must miss cached entry with insert guard");
+
+        // Rotate Session A's credentials while the fetch is in flight (between lookup and store):
+        // storing with the stale guard must be rejected.
+        vended_a
+            .install_all(&owner_a, vec![make_route("v4", "http://ep4.test")])
+            .expect("rotate route in-flight");
+        cache_a.store_table_metadata(
+            Some(guard_before_rotate),
+            Arc::new(dummy_table_metadata("s3://bucket/warehouse/db/t")),
+        );
+        assert!(matches!(
+            cache_a.lookup_table_metadata(meta_loc, &meta_path, None),
+            CacheLookup::Miss(_)
+        ));
+    }
 }
