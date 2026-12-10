@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime};
@@ -132,7 +132,15 @@ pub(super) async fn execute(
             if name.trim().is_empty() {
                 return plan_err!("changelog_view name must not be empty");
             }
-            name
+            let parts = table_name(&name)?;
+            match parts.as_slice() {
+                [single] if !single.trim().is_empty() => single.clone(),
+                _ => {
+                    return plan_err!(
+                        "changelog_view must be a single-part temporary view name: '{name}'"
+                    );
+                }
+            }
         }
         None => format!("{short_table_name}_changes"),
     };
@@ -143,15 +151,8 @@ pub(super) async fn execute(
     let explicit_identifier_columns = optional_string_array(invocation, "identifier_columns")?;
     let net_changes = optional_bool(invocation, "net_changes")?.unwrap_or(false);
 
-    let should_compute_updates = match compute_updates_arg {
-        Some(value) => value,
-        None => {
-            !net_changes
-                && explicit_identifier_columns
-                    .as_ref()
-                    .is_some_and(|cols| !cols.is_empty())
-        }
-    };
+    let should_compute_updates =
+        compute_updates_arg.unwrap_or(explicit_identifier_columns.is_some());
 
     if net_changes && should_compute_updates {
         return plan_err!("Not support net changes with update images");
@@ -235,9 +236,7 @@ fn resolve_identifier_columns(
     schema: &Schema,
     explicit: Option<&[String]>,
 ) -> Result<Vec<Vec<String>>> {
-    if let Some(explicit) = explicit
-        && !explicit.is_empty()
-    {
+    if let Some(explicit) = explicit {
         let mut seen = HashSet::with_capacity(explicit.len());
         let mut resolved = Vec::with_capacity(explicit.len());
         for name in explicit {
@@ -331,19 +330,18 @@ fn identifier_path_expr(plan: &LogicalPlan, path: &[String]) -> Result<Expr> {
     Ok(expr)
 }
 
-fn find_snapshot(metadata: &TableMetadata, snapshot_id: i64) -> Option<&crate::spec::Snapshot> {
-    metadata
-        .snapshots
-        .iter()
-        .find(|snapshot| snapshot.snapshot_id == snapshot_id)
-}
-
 fn resolve_changelog_snapshots(
     metadata: &TableMetadata,
     options: &ChangelogOptions,
 ) -> Result<Vec<ChangelogSnapshot>> {
+    let snapshots_by_id: HashMap<i64, &crate::spec::Snapshot> = metadata
+        .snapshots
+        .iter()
+        .map(|snapshot| (snapshot.snapshot_id, snapshot))
+        .collect();
+
     let end_snapshot_id = if let Some(end_id) = options.end_snapshot_id {
-        if find_snapshot(metadata, end_id).is_none() {
+        if !snapshots_by_id.contains_key(&end_id) {
             return plan_err!("Cannot find snapshot with ID {end_id}");
         }
         Some(end_id)
@@ -351,7 +349,7 @@ fn resolve_changelog_snapshots(
         let Some(current_id) = metadata.current_snapshot_id else {
             return plan_err!("Cannot find a snapshot older than {end_ts}");
         };
-        let chain = ancestor_snapshots(metadata, current_id)?;
+        let chain = ancestor_snapshots(&snapshots_by_id, current_id)?;
         let found = chain
             .into_iter()
             .find(|snapshot| snapshot.timestamp_ms <= end_ts)
@@ -372,10 +370,10 @@ fn resolve_changelog_snapshots(
     };
 
     // Ancestry chain ordered newest -> oldest: [end_snapshot, parent, ..., root]
-    let chain = ancestor_snapshots(metadata, end_snapshot_id)?;
+    let chain = ancestor_snapshots(&snapshots_by_id, end_snapshot_id)?;
 
     let selected: Vec<&crate::spec::Snapshot> = if let Some(start_id) = options.start_snapshot_id {
-        if find_snapshot(metadata, start_id).is_none() {
+        if !snapshots_by_id.contains_key(&start_id) {
             return plan_err!("Cannot find snapshot with ID {start_id}");
         }
         let Some(pos) = chain.iter().position(|s| s.snapshot_id == start_id) else {
@@ -406,7 +404,7 @@ fn resolve_changelog_snapshots(
         }
         let parent_snapshot = snapshot
             .parent_snapshot_id()
-            .and_then(|parent_id| find_snapshot(metadata, parent_id))
+            .and_then(|parent_id| snapshots_by_id.get(&parent_id).copied())
             .cloned();
         result.push(ChangelogSnapshot {
             change_ordinal: ordinal,
@@ -420,10 +418,10 @@ fn resolve_changelog_snapshots(
     Ok(result)
 }
 
-fn ancestor_snapshots(
-    metadata: &TableMetadata,
+fn ancestor_snapshots<'a>(
+    snapshots_by_id: &HashMap<i64, &'a crate::spec::Snapshot>,
     start_id: i64,
-) -> Result<Vec<&crate::spec::Snapshot>> {
+) -> Result<Vec<&'a crate::spec::Snapshot>> {
     let mut ancestors = Vec::new();
     let mut visited = HashSet::new();
     let mut current = Some(start_id);
@@ -431,7 +429,7 @@ fn ancestor_snapshots(
         if !visited.insert(snapshot_id) {
             return plan_err!("Cyclic snapshot parent chain detected at snapshot {snapshot_id}");
         }
-        let Some(snapshot) = find_snapshot(metadata, snapshot_id) else {
+        let Some(&snapshot) = snapshots_by_id.get(&snapshot_id) else {
             break;
         };
         ancestors.push(snapshot);

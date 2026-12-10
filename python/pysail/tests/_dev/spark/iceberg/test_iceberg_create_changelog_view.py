@@ -430,6 +430,22 @@ def test_create_changelog_view_validation_errors(spark, tmp_path):
             spark.sql(
                 f"CALL system.create_changelog_view(table => '{table_name}', options => map('start-snapshot-id', '{s1}', 'start-timestamp', '1000'))"
             ).collect()
+
+        with pytest.raises(Exception, match="Not support net changes with update images"):
+            spark.sql(
+                f"CALL system.create_changelog_view(table => '{table_name}', identifier_columns => array('id'), net_changes => true)"
+            ).collect()
+
+        with pytest.raises(Exception, match="single-part temporary view name"):
+            spark.sql(
+                f"CALL system.create_changelog_view(table => '{table_name}', changelog_view => 'db.multi_part')"
+            ).collect()
+
+        res = spark.sql(
+            f"CALL system.create_changelog_view(table => '{table_name}', changelog_view => '`quoted_changes`')"
+        ).collect()
+        assert [row.changelog_view for row in res] == ["quoted_changes"]
+        assert spark.table("quoted_changes").count() == 2
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
@@ -516,6 +532,20 @@ def test_create_changelog_view_table_identifier_fields_and_nulls(spark, tmp_path
             (1, "x", "UPDATE_AFTER", 0, s2),
             (1, None, "UPDATE_BEFORE", 0, s2),
         ]
+
+        # Explicitly empty identifier_columns must NOT fall back to table identifier fields.
+        with pytest.raises(Exception, match="no identifier columns"):
+            spark.sql(
+                f"""
+                CALL system.create_changelog_view(
+                  table => '{table_name}',
+                  changelog_view => 'empty_ident_view',
+                  options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+                  compute_updates => true,
+                  identifier_columns => array()
+                )
+                """
+            ).collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
