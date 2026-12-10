@@ -336,7 +336,7 @@ pub async fn load_manifest(
     store_ctx: &StoreContext,
     manifest_path_str: &str,
 ) -> Result<Manifest, DataFusionError> {
-    load_manifest_cached(store_ctx, manifest_path_str, None)
+    load_manifest_cached(store_ctx, manifest_path_str)
         .await
         .map(Arc::unwrap_or_clone)
 }
@@ -344,11 +344,10 @@ pub async fn load_manifest(
 pub(crate) async fn load_manifest_cached(
     store_ctx: &StoreContext,
     manifest_path_str: &str,
-    manifest_length: Option<i64>,
 ) -> Result<Arc<Manifest>, DataFusionError> {
     if let Some(cache) = &store_ctx.cache {
         let abs_path = store_ctx.resolve_to_absolute_path(manifest_path_str)?;
-        return match cache.lookup_manifest(&abs_path, manifest_length) {
+        return match cache.lookup_manifest(&abs_path) {
             CacheLookup::Hit(manifest) => Ok(manifest),
             CacheLookup::Miss(guard) => {
                 let manifest =
@@ -403,12 +402,8 @@ pub(crate) async fn load_delete_file_index(
 
     let mut manifest_stream = stream::iter(delete_manifests)
         .map(|manifest_file| async move {
-            let manifest = load_manifest_cached(
-                store_ctx,
-                manifest_file.manifest_path.as_str(),
-                Some(manifest_file.manifest_length),
-            )
-            .await?;
+            let manifest =
+                load_manifest_cached(store_ctx, manifest_file.manifest_path.as_str()).await?;
             Ok::<_, DataFusionError>((manifest_file, manifest))
         })
         .buffered(concurrency.max(1));

@@ -70,7 +70,6 @@ enum IcebergMetadataCacheKey {
     },
     Manifest {
         scoped_path: ObjectPath,
-        manifest_length: Option<i64>,
     },
 }
 
@@ -233,19 +232,38 @@ pub(crate) enum CacheLookup<T> {
 }
 
 impl IcebergCacheContext {
+    pub(crate) fn sample_policy(&self, object_path: &ObjectPath) -> (u64, RouteCachePolicy) {
+        read_route_cache_policy_with_version(&self.object_store_url, self, object_path)
+    }
+
     pub(crate) fn lookup_table_metadata(
         &self,
         metadata_location: &str,
         object_path: &ObjectPath,
         fingerprint: Option<FileFingerprint>,
+        pre_list_policy: Option<(u64, RouteCachePolicy)>,
     ) -> CacheLookup<Arc<TableMetadata>> {
         let allow_immutable = is_immutable_metadata_file_name(metadata_location);
         if fingerprint.is_none() && !allow_immutable {
             return CacheLookup::Miss(None);
         }
 
-        let (pre_version, pre_policy, scoped_path) =
+        let (cur_version, cur_policy, scoped_path) =
             try_scoped_path_with_policy(&self.object_store_url, self, object_path);
+        let (pre_version, pre_policy) = match pre_list_policy {
+            Some((pre_list_version, pre_list_policy)) => {
+                if !can_cache_after_policy_check(
+                    pre_list_version,
+                    &pre_list_policy,
+                    cur_version,
+                    &cur_policy,
+                ) {
+                    return CacheLookup::Miss(None);
+                }
+                (pre_list_version, pre_list_policy)
+            }
+            None => (cur_version, cur_policy),
+        };
         let Some(scoped_path) = scoped_path else {
             return CacheLookup::Miss(None);
         };
@@ -283,6 +301,9 @@ impl IcebergCacheContext {
         object_path: &ObjectPath,
         snapshot_id: i64,
     ) -> CacheLookup<Arc<ManifestList>> {
+        if !is_immutable_manifest_list_file_name(object_path.as_ref()) {
+            return CacheLookup::Miss(None);
+        }
         let (pre_version, pre_policy, scoped_path) =
             try_scoped_path_with_policy(&self.object_store_url, self, object_path);
         let Some(scoped_path) = scoped_path else {
@@ -318,20 +339,16 @@ impl IcebergCacheContext {
         self.store_entry(guard, IcebergMetadataCacheEntry::ManifestList(list));
     }
 
-    pub(crate) fn lookup_manifest(
-        &self,
-        object_path: &ObjectPath,
-        manifest_length: Option<i64>,
-    ) -> CacheLookup<Arc<Manifest>> {
+    pub(crate) fn lookup_manifest(&self, object_path: &ObjectPath) -> CacheLookup<Arc<Manifest>> {
+        if !is_immutable_manifest_file_name(object_path.as_ref()) {
+            return CacheLookup::Miss(None);
+        }
         let (pre_version, pre_policy, scoped_path) =
             try_scoped_path_with_policy(&self.object_store_url, self, object_path);
         let Some(scoped_path) = scoped_path else {
             return CacheLookup::Miss(None);
         };
-        let key = IcebergMetadataCacheKey::Manifest {
-            scoped_path,
-            manifest_length,
-        };
+        let key = IcebergMetadataCacheKey::Manifest { scoped_path };
 
         if let Some(IcebergMetadataCacheEntry::Manifest(manifest)) = self.cache.get(&key) {
             log::trace!("Iceberg manifest cache hit: path={}", object_path);
@@ -399,6 +416,60 @@ pub(crate) fn is_immutable_metadata_file_name(path: &str) -> bool {
     if let Some((prefix, rest)) = stem.split_once('-')
         && prefix.parse::<i32>().is_ok()
         && Uuid::parse_str(rest).is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+fn has_trailing_uuid(stem: &str) -> bool {
+    if Uuid::parse_str(stem).is_ok() {
+        return true;
+    }
+    for uuid_len in [36usize, 32usize] {
+        if stem.len() > uuid_len + 1 {
+            let sep_idx = stem.len() - uuid_len - 1;
+            if stem.as_bytes()[sep_idx] == b'-'
+                && stem.is_char_boundary(sep_idx + 1)
+                && Uuid::parse_str(&stem[sep_idx + 1..]).is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `path` names a UUID-tagged Iceberg manifest list file (e.g.
+/// `snap-<id>-<attempt>-<uuid>.avro`, `snap-<id>-<uuid>.avro`, or `<uuid>.avro`)
+/// rather than a deterministic name like `snap-1.avro` or `list.avro`.
+pub(crate) fn is_immutable_manifest_list_file_name(path: &str) -> bool {
+    let Some(file_name) = path.rsplit('/').next() else {
+        return false;
+    };
+    let Some(stem) = file_name.strip_suffix(".avro") else {
+        return false;
+    };
+    has_trailing_uuid(stem)
+}
+
+/// Returns `true` when `path` names a UUID-tagged Iceberg manifest file (e.g.
+/// `<uuid>-m0.avro`, `manifest-<uuid>.avro`, or `<uuid>.avro`) rather than a
+/// deterministic name like `manifest.avro` or `m0.avro`.
+pub(crate) fn is_immutable_manifest_file_name(path: &str) -> bool {
+    let Some(file_name) = path.rsplit('/').next() else {
+        return false;
+    };
+    let Some(stem) = file_name.strip_suffix(".avro") else {
+        return false;
+    };
+    if has_trailing_uuid(stem) {
+        return true;
+    }
+    if let Some((prefix, suffix)) = stem.rsplit_once("-m")
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && Uuid::parse_str(prefix).is_ok()
     {
         return true;
     }
@@ -507,7 +578,7 @@ mod tests {
         let loads = AtomicUsize::new(0);
 
         for _ in 0..3 {
-            match cache_ctx.lookup_table_metadata(uuid_loc, &uuid_path, None) {
+            match cache_ctx.lookup_table_metadata(uuid_loc, &uuid_path, None, None) {
                 CacheLookup::Hit(_) => {}
                 CacheLookup::Miss(guard) => {
                     loads.fetch_add(1, Ordering::SeqCst);
@@ -525,7 +596,7 @@ mod tests {
         let v1_path = ObjectPath::from("warehouse/db/t/metadata/v1.metadata.json");
         let v1_loads = AtomicUsize::new(0);
         for _ in 0..2 {
-            match cache_ctx.lookup_table_metadata(v1_loc, &v1_path, None) {
+            match cache_ctx.lookup_table_metadata(v1_loc, &v1_path, None, None) {
                 CacheLookup::Hit(_) => {}
                 CacheLookup::Miss(guard) => {
                     v1_loads.fetch_add(1, Ordering::SeqCst);
@@ -555,7 +626,7 @@ mod tests {
         });
         let fp_loads = AtomicUsize::new(0);
         for fp in [&fp1, &fp1, &fp2] {
-            match cache_ctx.lookup_table_metadata(v1_loc, &v1_path, Some(fp.clone())) {
+            match cache_ctx.lookup_table_metadata(v1_loc, &v1_path, Some(fp.clone()), None) {
                 CacheLookup::Hit(_) => {}
                 CacheLookup::Miss(guard) => {
                     fp_loads.fetch_add(1, Ordering::SeqCst);
@@ -570,7 +641,65 @@ mod tests {
     }
 
     #[test]
-    fn caches_manifest_list_and_manifest() {
+    fn recognizes_uuid_manifest_list_and_manifest_file_names() {
+        // Manifest list files
+        assert!(is_immutable_manifest_list_file_name(
+            "lh/Tables/t/metadata/snap-1-1-9441e604-b3c2-498a-a45a-6320e8ab9006.avro"
+        ));
+        assert!(is_immutable_manifest_list_file_name(
+            "lh/Tables/t/metadata/snap-1-9441e604-b3c2-498a-a45a-6320e8ab9006.avro"
+        ));
+        assert!(is_immutable_manifest_list_file_name(
+            "lh/Tables/t/metadata/snap-1-1-bd906859f70c4296af5a9f02b2a285cd.avro"
+        ));
+        assert!(is_immutable_manifest_list_file_name(
+            "lh/Tables/t/metadata/9441e604-b3c2-498a-a45a-6320e8ab9006.avro"
+        ));
+        assert!(!is_immutable_manifest_list_file_name(
+            "lh/Tables/t/metadata/snap-1.avro"
+        ));
+        assert!(!is_immutable_manifest_list_file_name(
+            "lh/Tables/t/metadata/snap-1-1-uuid.avro"
+        ));
+        assert!(!is_immutable_manifest_list_file_name(
+            "lh/Tables/t/metadata/list.avro"
+        ));
+        assert!(!is_immutable_manifest_list_file_name(
+            "lh/Tables/t/metadata/snap-1-9441e604-b3c2-498a-a45a-6320e8ab9006.json"
+        ));
+
+        // Manifest files
+        assert!(is_immutable_manifest_file_name(
+            "lh/Tables/t/metadata/9441e604-b3c2-498a-a45a-6320e8ab9006-m0.avro"
+        ));
+        assert!(is_immutable_manifest_file_name(
+            "lh/Tables/t/metadata/bd906859f70c4296af5a9f02b2a285cd-m12.avro"
+        ));
+        assert!(is_immutable_manifest_file_name(
+            "lh/Tables/t/metadata/manifest-9441e604-b3c2-498a-a45a-6320e8ab9006.avro"
+        ));
+        assert!(is_immutable_manifest_file_name(
+            "lh/Tables/t/metadata/9441e604-b3c2-498a-a45a-6320e8ab9006.avro"
+        ));
+        assert!(!is_immutable_manifest_file_name(
+            "lh/Tables/t/metadata/manifest.avro"
+        ));
+        assert!(!is_immutable_manifest_file_name(
+            "lh/Tables/t/metadata/manifest-0.avro"
+        ));
+        assert!(!is_immutable_manifest_file_name(
+            "lh/Tables/t/metadata/manifest-uuid.avro"
+        ));
+        assert!(!is_immutable_manifest_file_name(
+            "lh/Tables/t/metadata/m0.avro"
+        ));
+        assert!(!is_immutable_manifest_file_name(
+            "lh/Tables/t/metadata/9441e604-b3c2-498a-a45a-6320e8ab9006-m.avro"
+        ));
+    }
+
+    #[test]
+    fn caches_uuid_manifest_list_and_manifest_and_bypasses_non_uuid() {
         let cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(16)));
         let ctx = session_with_cache(cache);
         let state = ctx.state();
@@ -578,7 +707,9 @@ mod tests {
             Url::parse("abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/t/").expect("url");
         let cache_ctx = IcebergCacheContext::from_session(&state, &url).expect("cache ctx");
 
-        let ml_path = ObjectPath::from("lh/Tables/t/metadata/snap-1-1-uuid.avro");
+        let ml_path = ObjectPath::from(
+            "lh/Tables/t/metadata/snap-1-1-9441e604-b3c2-498a-a45a-6320e8ab9006.avro",
+        );
         let ml_loads = AtomicUsize::new(0);
         for _ in 0..3 {
             match cache_ctx.lookup_manifest_list(&ml_path, 1) {
@@ -591,10 +722,18 @@ mod tests {
         }
         assert_eq!(ml_loads.load(Ordering::SeqCst), 1);
 
-        let m_path = ObjectPath::from("lh/Tables/t/metadata/manifest-uuid.avro");
+        // Non-UUID manifest list must bypass cache.
+        let non_uuid_ml = ObjectPath::from("lh/Tables/t/metadata/snap-1.avro");
+        assert!(matches!(
+            cache_ctx.lookup_manifest_list(&non_uuid_ml, 1),
+            CacheLookup::Miss(None)
+        ));
+
+        let m_path =
+            ObjectPath::from("lh/Tables/t/metadata/9441e604-b3c2-498a-a45a-6320e8ab9006-m0.avro");
         let m_loads = AtomicUsize::new(0);
         for _ in 0..3 {
-            match cache_ctx.lookup_manifest(&m_path, Some(4096)) {
+            match cache_ctx.lookup_manifest(&m_path) {
                 CacheLookup::Hit(_) => {}
                 CacheLookup::Miss(guard) => {
                     m_loads.fetch_add(1, Ordering::SeqCst);
@@ -615,6 +754,13 @@ mod tests {
             }
         }
         assert_eq!(m_loads.load(Ordering::SeqCst), 1);
+
+        // Non-UUID manifest must bypass cache.
+        let non_uuid_m = ObjectPath::from("lh/Tables/t/metadata/manifest.avro");
+        assert!(matches!(
+            cache_ctx.lookup_manifest(&non_uuid_m),
+            CacheLookup::Miss(None)
+        ));
     }
 
     #[test]
@@ -701,7 +847,7 @@ mod tests {
         let cache_b = IcebergCacheContext::from_session(&state_b, &table_url).expect("cache B");
 
         // Populate cache from Session A.
-        let guard_a = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None) {
+        let guard_a = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None, None) {
             CacheLookup::Miss(guard) => guard,
             CacheLookup::Hit(_) => None,
         }
@@ -712,12 +858,12 @@ mod tests {
         );
         // Session A hits its own entry.
         assert!(matches!(
-            cache_a.lookup_table_metadata(meta_loc, &meta_path, None),
+            cache_a.lookup_table_metadata(meta_loc, &meta_path, None, None),
             CacheLookup::Hit(_)
         ));
         // Session B must NOT hit Session A's entry.
         assert!(matches!(
-            cache_b.lookup_table_metadata(meta_loc, &meta_path, None),
+            cache_b.lookup_table_metadata(meta_loc, &meta_path, None, None),
             CacheLookup::Miss(_)
         ));
 
@@ -725,11 +871,12 @@ mod tests {
         vended_a
             .install_all(&owner_a, vec![make_route("v3", "http://ep3.test")])
             .expect("rotate route");
-        let guard_before_rotate = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None) {
-            CacheLookup::Miss(guard) => guard,
-            CacheLookup::Hit(_) => None,
-        }
-        .expect("rotated credentials must miss cached entry with insert guard");
+        let guard_before_rotate =
+            match cache_a.lookup_table_metadata(meta_loc, &meta_path, None, None) {
+                CacheLookup::Miss(guard) => guard,
+                CacheLookup::Hit(_) => None,
+            }
+            .expect("rotated credentials must miss cached entry with insert guard");
 
         // Rotate Session A's credentials while the fetch is in flight (between lookup and store):
         // storing with the stale guard must be rejected.
@@ -741,8 +888,30 @@ mod tests {
             Arc::new(dummy_table_metadata("s3://bucket/warehouse/db/t")),
         );
         assert!(matches!(
-            cache_a.lookup_table_metadata(meta_loc, &meta_path, None),
+            cache_a.lookup_table_metadata(meta_loc, &meta_path, None, None),
             CacheLookup::Miss(_)
+        ));
+
+        // Pre-listing TOCTOU: if credentials rotate between sampling pre-list policy and
+        // lookup_table_metadata, lookup must neither hit nor return an insert guard.
+        let metadata_prefix = ObjectPath::from("warehouse/db/t/metadata");
+        let pre_list_policy = cache_a.sample_policy(&metadata_prefix);
+        vended_a
+            .install_all(&owner_a, vec![make_route("v5", "http://ep5.test")])
+            .expect("rotate route during listing");
+        // Populate an entry under v5 so we also verify a stale pre-list snapshot cannot hit it.
+        let v5_guard = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None, None) {
+            CacheLookup::Miss(guard) => guard,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("v5 guard");
+        cache_a.store_table_metadata(
+            Some(v5_guard),
+            Arc::new(dummy_table_metadata("s3://bucket/warehouse/db/t")),
+        );
+        assert!(matches!(
+            cache_a.lookup_table_metadata(meta_loc, &meta_path, None, Some(pre_list_policy)),
+            CacheLookup::Miss(None)
         ));
     }
 }

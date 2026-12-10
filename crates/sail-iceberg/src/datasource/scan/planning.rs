@@ -238,12 +238,7 @@ impl IcebergScan {
             .map(|manifest_file| async move {
                 let manifest_path_str = manifest_file.manifest_path.as_str();
                 log::trace!("Loading manifest: {}", manifest_path_str);
-                let manifest = load_manifest_cached(
-                    store_ctx,
-                    manifest_path_str,
-                    Some(manifest_file.manifest_length),
-                )
-                .await?;
+                let manifest = load_manifest_cached(store_ctx, manifest_path_str).await?;
                 Ok::<_, DataFusionError>((manifest_file, manifest))
             })
             .buffered(concurrency.max(1));

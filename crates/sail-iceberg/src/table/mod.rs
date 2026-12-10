@@ -94,6 +94,14 @@ impl Table {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let store_ctx =
             StoreContext::new(object_store.clone(), &table_url)?.with_cache(cache_ctx.clone());
+        let pre_list_policy = if metadata_location.is_none() {
+            let metadata_prefix = crate::utils::url_to_object_path(&table_url)?.join("metadata");
+            cache_ctx
+                .as_ref()
+                .map(|ctx| ctx.sample_policy(&metadata_prefix))
+        } else {
+            None
+        };
         let (metadata_file, metadata_location, fingerprint) = match metadata_location {
             Some(location) => {
                 let metadata_file =
@@ -131,23 +139,30 @@ impl Table {
             Some(ref meta_cache) => match meta_cache.lookup_table_metadata(
                 &metadata_location,
                 &metadata_object_path,
-                fingerprint,
+                fingerprint.clone(),
+                pre_list_policy,
             ) {
                 CacheLookup::Hit(cached) => Arc::unwrap_or_clone(cached),
                 CacheLookup::Miss(guard) => {
-                    let metadata_data = metadata_loader::load_registered_metadata(
-                        runtime,
-                        &object_store,
-                        Some(&metadata_location),
-                        &metadata_file,
-                    )
-                    .await?;
+                    let (metadata_data, get_meta) =
+                        metadata_loader::load_registered_metadata_with_meta(
+                            runtime,
+                            &object_store,
+                            Some(&metadata_location),
+                            &metadata_file,
+                        )
+                        .await?;
                     let parsed =
                         Arc::new(TableMetadata::from_json(&metadata_data).map_err(|e| {
                             log::trace!("Failed to parse table metadata: {:?}", e);
                             DataFusionError::External(Box::new(e))
                         })?);
-                    meta_cache.store_table_metadata(guard, Arc::clone(&parsed));
+                    let fingerprint_matches = fingerprint.as_ref().is_none_or(|listed| {
+                        cache::FileFingerprint::from_meta(&get_meta) == *listed
+                    });
+                    if fingerprint_matches {
+                        meta_cache.store_table_metadata(guard, Arc::clone(&parsed));
+                    }
                     Arc::unwrap_or_clone(parsed)
                 }
             },
@@ -668,6 +683,179 @@ mod tests {
             2
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used)]
+    async fn load_with_session_skips_cache_store_when_get_fingerprint_differs_from_list()
+    -> Result<()> {
+        use std::fmt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use futures::stream::BoxStream;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{
+            GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+            ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+
+        use super::cache::{CacheLookup, FileFingerprint, IcebergCacheContext};
+        use super::{IcebergMetadataCache, Table};
+
+        fn metadata_json(location: &str, last_sequence_number: i64, marker: &str) -> Bytes {
+            let value = serde_json::json!({
+                "format-version": 2,
+                "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+                "location": location,
+                "last-sequence-number": last_sequence_number,
+                "last-updated-ms": 1700000000000i64,
+                "last-column-id": 1,
+                "current-schema-id": 0,
+                "schemas": [{
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [{"id": 1, "name": "id", "required": true, "type": "int"}]
+                }],
+                "default-spec-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}],
+                "last-partition-id": 999,
+                "default-sort-order-id": 0,
+                "sort-orders": [{"order-id": 0, "fields": []}],
+                "properties": {"marker": marker}
+            });
+            Bytes::from(serde_json::to_vec(&value).expect("serialize metadata"))
+        }
+
+        #[derive(Debug)]
+        struct OverwriteBeforeFirstGetStore {
+            inner: Arc<InMemory>,
+            target_path: ObjectPath,
+            replacement: Bytes,
+            overwritten: AtomicBool,
+        }
+
+        impl fmt::Display for OverwriteBeforeFirstGetStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "OverwriteBeforeFirstGetStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for OverwriteBeforeFirstGetStore {
+            async fn put_opts(
+                &self,
+                location: &ObjectPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjectPath,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjectPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                if location == &self.target_path && !self.overwritten.swap(true, Ordering::SeqCst) {
+                    self.inner
+                        .put(&self.target_path, self.replacement.clone().into())
+                        .await?;
+                }
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &ObjectPath,
+                to: &ObjectPath,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let table_url = url("s3://bucket/warehouse/db/t_toctou/")?;
+        let v1_path = ObjectPath::from("warehouse/db/t_toctou/metadata/v1.metadata.json");
+        let v1_loc = "s3://bucket/warehouse/db/t_toctou/metadata/v1.metadata.json";
+        let inner = Arc::new(InMemory::new());
+        inner
+            .put(
+                &v1_path,
+                metadata_json("s3://bucket/warehouse/db/t_toctou", 1, "listed-v1").into(),
+            )
+            .await?;
+        let listed_meta = inner.head(&v1_path).await?;
+        let listed_fp = FileFingerprint::from_meta(&listed_meta);
+
+        let store = Arc::new(OverwriteBeforeFirstGetStore {
+            inner: Arc::clone(&inner),
+            target_path: v1_path.clone(),
+            replacement: metadata_json(
+                "s3://bucket/warehouse/db/t_toctou",
+                2,
+                "overwritten-before-get",
+            ),
+            overwritten: AtomicBool::new(false),
+        });
+
+        let mut config = SessionConfig::new();
+        config.set_extension(Arc::new(IcebergMetadataCache::new(Some(60), Some(64))));
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_object_store(&url("s3://bucket/")?, store as Arc<dyn ObjectStore>);
+        let state = ctx.state();
+
+        let loaded = Table::load_with_session(&state, table_url.clone(), None).await?;
+        assert_eq!(loaded.metadata().last_sequence_number, 2);
+        assert_eq!(
+            loaded
+                .metadata()
+                .properties
+                .get("marker")
+                .map(String::as_str),
+            Some("overwritten-before-get")
+        );
+
+        // The mismatched GET result must NOT have been cached under the stale listed fingerprint.
+        let cache_ctx = IcebergCacheContext::from_session(&state, &table_url).expect("cache ctx");
+        assert!(matches!(
+            cache_ctx.lookup_table_metadata(v1_loc, &v1_path, Some(listed_fp), None),
+            CacheLookup::Miss(_)
+        ));
         Ok(())
     }
 }
