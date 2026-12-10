@@ -996,7 +996,8 @@ mod tests {
     #[derive(Debug)]
     struct AgedObjectStore {
         inner: InMemory,
-        timestamps: std::sync::Mutex<std::collections::HashMap<Path, chrono::DateTime<chrono::Utc>>>,
+        timestamps:
+            std::sync::Mutex<std::collections::HashMap<Path, chrono::DateTime<chrono::Utc>>>,
     }
 
     impl std::fmt::Display for AgedObjectStore {
@@ -1101,7 +1102,8 @@ mod tests {
             &self,
             _: &sail_catalog::provider::Namespace,
             _: &str,
-        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus> {
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
             let count = self
                 .get_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1166,9 +1168,8 @@ mod tests {
         async fn list_databases(
             &self,
             _: Option<&sail_catalog::provider::Namespace>,
-        ) -> sail_catalog::error::CatalogResult<
-            Vec<sail_common_datafusion::catalog::DatabaseStatus>,
-        > {
+        ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::DatabaseStatus>>
+        {
             orphan_unsupported()
         }
         async fn drop_database(
@@ -1183,7 +1184,8 @@ mod tests {
             _: &sail_catalog::provider::Namespace,
             _: &str,
             _: sail_catalog::provider::CreateTableOptions,
-        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus> {
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
             orphan_unsupported()
         }
         async fn list_tables(
@@ -1214,14 +1216,16 @@ mod tests {
             _: &sail_catalog::provider::Namespace,
             _: &str,
             _: sail_catalog::provider::CreateViewOptions,
-        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus> {
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
             orphan_unsupported()
         }
         async fn get_view(
             &self,
             _: &sail_catalog::provider::Namespace,
             _: &str,
-        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus> {
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
             orphan_unsupported()
         }
         async fn list_views(
@@ -1269,8 +1273,14 @@ mod tests {
                 (Path::from("table/data/recent-orphan.parquet"), recent_ts),
                 (Path::from("table/metadata/m1.avro"), old_ts),
                 (Path::from("table/metadata/list-1.avro"), old_ts),
-                (Path::from("table/metadata/00000-prev.metadata.json"), old_ts),
-                (Path::from("table/metadata/00001-curr.metadata.json"), old_ts),
+                (
+                    Path::from("table/metadata/00000-prev.metadata.json"),
+                    old_ts,
+                ),
+                (
+                    Path::from("table/metadata/00001-curr.metadata.json"),
+                    old_ts,
+                ),
                 (Path::from("table/metadata/orphan.metadata.json"), old_ts),
             ])),
         });
@@ -1398,14 +1408,15 @@ mod tests {
                 sail_catalog::lakehouse::ResolveLakehouseTableRequest {
                     catalog_table: vec!["glue_or_hms".into(), "default".into(), "items".into()],
                     operation: sail_common_datafusion::catalog::LakehouseOperation::Maintenance,
-                    requested_format: Some(sail_common_datafusion::catalog::LakehouseFormat::Iceberg),
+                    requested_format: Some(
+                        sail_common_datafusion::catalog::LakehouseFormat::Iceberg,
+                    ),
                     options: vec![],
                 },
             )
             .await
             .expect("resolve");
-        let session =
-            SessionContext::new_with_config(SessionConfig::new().with_extension(manager));
+        let session = SessionContext::new_with_config(SessionConfig::new().with_extension(manager));
         session.runtime_env().register_object_store(&url, base);
         let table = ProcedureTable {
             table_location,
@@ -1467,8 +1478,20 @@ mod tests {
                 "s3://bucket/table/metadata/orphan.metadata.json",
             ]
         );
-        assert!(store.inner.head(&Path::from("table/data/orphan.parquet")).await.is_ok());
-        assert!(store.inner.head(&Path::from("table/metadata/orphan.metadata.json")).await.is_ok());
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/orphan.parquet"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/orphan.metadata.json"))
+                .await
+                .is_ok()
+        );
 
         // dry_run = false deletes only the old orphan files and preserves everything live/recent.
         let deleted = execute(
@@ -1487,14 +1510,62 @@ mod tests {
                 "s3://bucket/table/metadata/orphan.metadata.json",
             ]
         );
-        assert!(store.inner.head(&Path::from("table/data/orphan.parquet")).await.is_err());
-        assert!(store.inner.head(&Path::from("table/metadata/orphan.metadata.json")).await.is_err());
-        assert!(store.inner.head(&Path::from("table/data/live.parquet")).await.is_ok());
-        assert!(store.inner.head(&Path::from("table/data/recent-orphan.parquet")).await.is_ok());
-        assert!(store.inner.head(&Path::from("table/metadata/m1.avro")).await.is_ok());
-        assert!(store.inner.head(&Path::from("table/metadata/list-1.avro")).await.is_ok());
-        assert!(store.inner.head(&Path::from("table/metadata/00000-prev.metadata.json")).await.is_ok());
-        assert!(store.inner.head(&Path::from("table/metadata/00001-curr.metadata.json")).await.is_ok());
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/orphan.parquet"))
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/orphan.metadata.json"))
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/live.parquet"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/recent-orphan.parquet"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/m1.avro"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/list-1.avro"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/00000-prev.metadata.json"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/00001-curr.metadata.json"))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1520,8 +1591,20 @@ mod tests {
             "{error}"
         );
         // Nothing deleted on concurrent modification.
-        assert!(store.inner.head(&Path::from("table/data/orphan.parquet")).await.is_ok());
-        assert!(store.inner.head(&Path::from("table/metadata/orphan.metadata.json")).await.is_ok());
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/orphan.parquet"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/orphan.metadata.json"))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1543,6 +1626,12 @@ mod tests {
                 .contains("Iceberg garbage collection supports only"),
             "{error}"
         );
-        assert!(store.inner.head(&Path::from("table/data/orphan.parquet")).await.is_ok());
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/orphan.parquet"))
+                .await
+                .is_ok()
+        );
     }
 }

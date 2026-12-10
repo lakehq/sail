@@ -99,9 +99,7 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     client = _s3_client(hms_s3_env)
     orphan_key = location.path.lstrip("/").rstrip("/") + "/data/orphan.parquet"
     client.put_object(Bucket=location.netloc, Key=orphan_key, Body=b"orphan")
-    dry_run_rows = spark.sql(
-        f"CALL system.remove_orphan_files('{name}', dry_run => true)"
-    ).collect()
+    dry_run_rows = spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => true)").collect()
     assert dry_run_rows is not None
     assert [row.id for row in spark.table(name).collect()] == [2]
     assert [row.id for row in jvm_spark.table(f"iceberg.{name}").collect()] == [2]

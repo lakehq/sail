@@ -314,65 +314,69 @@ async fn two_snapshot_pointer_fixture(
     let spec = PartitionSpec::unpartitioned_spec();
 
     // Write two snapshots: snapshot 10 (old.parquet) and snapshot 20 (live.parquet).
-    let write_snapshot = |snap_id: i64, seq: i64, data_name: &str, manifest_name: &str, list_name: &str| {
-        let store_ctx = StoreContext::new(memory.clone(), &url).expect("store");
-        let schema = schema.clone();
-        let spec = spec.clone();
-        let data_name = data_name.to_string();
-        let manifest_name = manifest_name.to_string();
-        let list_name = list_name.to_string();
-        async move {
-            let data_rel = format!("data/{data_name}");
-            store_ctx
-                .prefixed
-                .put(&Path::from(data_rel.as_str()), b"parquet-bytes".to_vec().into())
-                .await
-                .expect("put data");
-            let mut writer = ManifestWriter::new(
-                Some(snap_id),
-                None,
-                ManifestMetadata::new(
-                    Arc::new(schema),
-                    0,
-                    spec,
-                    FormatVersion::V2,
-                    ManifestContentType::Data,
-                ),
-            );
-            let mut manifest_entry = entry(1, FormatVersion::V2);
-            manifest_entry.data_file.file_path = format!("memory://bucket/table/{data_rel}");
-            writer.add_entry(manifest_entry);
-            let manifest_bytes = writer.to_avro_bytes_v2().expect("manifest");
-            let manifest_rel = format!("metadata/{manifest_name}");
-            let manifest_uri = format!("memory://bucket/table/{manifest_rel}");
-            let mut descriptor = writer
-                .into_manifest_file(manifest_uri, 0, snap_id)
-                .expect("descriptor");
-            descriptor.manifest_length = manifest_bytes.len() as i64;
-            store_ctx
-                .prefixed
-                .put(&Path::from(manifest_rel.as_str()), manifest_bytes.into())
-                .await
-                .expect("put manifest");
-            let mut list = ManifestListWriter::new();
-            list.append(descriptor);
-            let list_bytes = list
-                .to_bytes_with_context(ManifestListWriteContext {
-                    version: FormatVersion::V2,
-                    snapshot_id: snap_id,
-                    parent_snapshot_id: (snap_id == 20).then_some(10),
-                    sequence_number: seq,
-                    first_row_id: None,
-                })
-                .expect("list");
-            let list_rel = format!("metadata/{list_name}");
-            store_ctx
-                .prefixed
-                .put(&Path::from(list_rel.as_str()), list_bytes.into())
-                .await
-                .expect("put list");
-        }
-    };
+    let write_snapshot =
+        |snap_id: i64, seq: i64, data_name: &str, manifest_name: &str, list_name: &str| {
+            let store_ctx = StoreContext::new(memory.clone(), &url).expect("store");
+            let schema = schema.clone();
+            let spec = spec.clone();
+            let data_name = data_name.to_string();
+            let manifest_name = manifest_name.to_string();
+            let list_name = list_name.to_string();
+            async move {
+                let data_rel = format!("data/{data_name}");
+                store_ctx
+                    .prefixed
+                    .put(
+                        &Path::from(data_rel.as_str()),
+                        b"parquet-bytes".to_vec().into(),
+                    )
+                    .await
+                    .expect("put data");
+                let mut writer = ManifestWriter::new(
+                    Some(snap_id),
+                    None,
+                    ManifestMetadata::new(
+                        Arc::new(schema),
+                        0,
+                        spec,
+                        FormatVersion::V2,
+                        ManifestContentType::Data,
+                    ),
+                );
+                let mut manifest_entry = entry(1, FormatVersion::V2);
+                manifest_entry.data_file.file_path = format!("memory://bucket/table/{data_rel}");
+                writer.add_entry(manifest_entry);
+                let manifest_bytes = writer.to_avro_bytes_v2().expect("manifest");
+                let manifest_rel = format!("metadata/{manifest_name}");
+                let manifest_uri = format!("memory://bucket/table/{manifest_rel}");
+                let mut descriptor = writer
+                    .into_manifest_file(manifest_uri, 0, snap_id)
+                    .expect("descriptor");
+                descriptor.manifest_length = manifest_bytes.len() as i64;
+                store_ctx
+                    .prefixed
+                    .put(&Path::from(manifest_rel.as_str()), manifest_bytes.into())
+                    .await
+                    .expect("put manifest");
+                let mut list = ManifestListWriter::new();
+                list.append(descriptor);
+                let list_bytes = list
+                    .to_bytes_with_context(ManifestListWriteContext {
+                        version: FormatVersion::V2,
+                        snapshot_id: snap_id,
+                        parent_snapshot_id: (snap_id == 20).then_some(10),
+                        sequence_number: seq,
+                        first_row_id: None,
+                    })
+                    .expect("list");
+                let list_rel = format!("metadata/{list_name}");
+                store_ctx
+                    .prefixed
+                    .put(&Path::from(list_rel.as_str()), list_bytes.into())
+                    .await
+                    .expect("put list");
+            }
+        };
 
     write_snapshot(10, 1, "old.parquet", "m10.avro", "snap-10.avro").await;
     write_snapshot(20, 2, "live.parquet", "m20.avro", "snap-20.avro").await;
@@ -426,7 +430,8 @@ async fn two_snapshot_pointer_fixture(
         .expect("put metadata");
 
     let store = Arc::new(TestStore::new(memory));
-    let (store, catalog, ctx, url, _) = pointer_fixture(cas_fault, store, url, initial_pointer.clone());
+    let (store, catalog, ctx, url, _) =
+        pointer_fixture(cas_fault, store, url, initial_pointer.clone());
     *catalog.marker.lock().expect("marker") = Some("table_type");
 
     let resolved = IcebergCatalogCommitCoordinator::load_gc_table(
@@ -439,7 +444,14 @@ async fn two_snapshot_pointer_fixture(
         resolved.execution.commit,
         CommitAuthority::IcebergMetadataLocationCas
     );
-    (store, catalog, ctx, url, resolved.execution, initial_pointer)
+    (
+        store,
+        catalog,
+        ctx,
+        url,
+        resolved.execution,
+        initial_pointer,
+    )
 }
 
 fn expire_operation(
@@ -516,12 +528,48 @@ async fn expiration_succeeds_on_pointer_authoritative_catalog() {
     );
 
     // Expired files are deleted; live files and metadata files remain.
-    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_err());
-    assert!(store.inner.head(&Path::from("table/metadata/m10.avro")).await.is_err());
-    assert!(store.inner.head(&Path::from("table/metadata/snap-10.avro")).await.is_err());
-    assert!(store.inner.head(&Path::from("table/data/live.parquet")).await.is_ok());
-    assert!(store.inner.head(&Path::from("table/metadata/m20.avro")).await.is_ok());
-    assert!(store.inner.head(&Path::from("table/metadata/snap-20.avro")).await.is_ok());
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/data/old.parquet"))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/metadata/m10.avro"))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/metadata/snap-10.avro"))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/data/live.parquet"))
+            .await
+            .is_ok()
+    );
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/metadata/m20.avro"))
+            .await
+            .is_ok()
+    );
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/metadata/snap-20.avro"))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -536,7 +584,13 @@ async fn expiration_respects_retain_last_and_older_than_on_pointer_authoritative
     assert_eq!(expiration_counts(&output), [0, 0, 0, 0, 0, 0]);
     assert_eq!(catalog.attempts.load(Ordering::SeqCst), 0);
     assert_eq!(*catalog.pointer.lock().expect("pointer"), initial_pointer);
-    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_ok());
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/data/old.parquet"))
+            .await
+            .is_ok()
+    );
 
     // older_than before snapshot 10 timestamp (1000ms = 1_000_000us) -> nothing expires.
     let (operation, schema) = expire_operation(Some(500_000), Some(1));
@@ -546,11 +600,18 @@ async fn expiration_respects_retain_last_and_older_than_on_pointer_authoritative
     assert_eq!(expiration_counts(&output), [0, 0, 0, 0, 0, 0]);
     assert_eq!(catalog.attempts.load(Ordering::SeqCst), 0);
     assert_eq!(*catalog.pointer.lock().expect("pointer"), initial_pointer);
-    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_ok());
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/data/old.parquet"))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
-async fn expiration_retries_cas_conflict_and_handles_exhausted_conflict_on_pointer_authoritative_catalog() {
+async fn expiration_retries_cas_conflict_and_handles_exhausted_conflict_on_pointer_authoritative_catalog()
+ {
     // 1 conflict -> cleans up unpublished metadata and succeeds on retry.
     let (store, catalog, ctx, url, context, initial_pointer) =
         two_snapshot_pointer_fixture(CasFault::Conflicts(1)).await;
@@ -561,8 +622,20 @@ async fn expiration_retries_cas_conflict_and_handles_exhausted_conflict_on_point
     assert_eq!(expiration_counts(&output), [1, 0, 0, 1, 1, 0]);
     assert_eq!(catalog.attempts.load(Ordering::SeqCst), 2);
     assert_ne!(*catalog.pointer.lock().expect("pointer"), initial_pointer);
-    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_err());
-    assert!(store.inner.head(&Path::from("table/data/live.parquet")).await.is_ok());
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/data/old.parquet"))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/data/live.parquet"))
+            .await
+            .is_ok()
+    );
 
     // Exhausted conflicts -> fails cleanly, preserves pointer and all files.
     let (store, catalog, ctx, url, context, initial_pointer) =
@@ -571,14 +644,29 @@ async fn expiration_retries_cas_conflict_and_handles_exhausted_conflict_on_point
     let error = commit_snapshot_operation(&ctx, &url, &[], Some(&context), operation, schema)
         .await
         .expect_err("exhausted CAS conflicts");
-    assert!(error.to_string().contains("concurrent metadata updates"), "{error}");
+    assert!(
+        error.to_string().contains("concurrent metadata updates"),
+        "{error}"
+    );
     assert_eq!(
         catalog.attempts.load(Ordering::SeqCst),
         MAX_PROCEDURE_COMMIT_RETRIES
     );
     assert_eq!(*catalog.pointer.lock().expect("pointer"), initial_pointer);
-    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_ok());
-    assert!(store.inner.head(&Path::from("table/data/live.parquet")).await.is_ok());
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/data/old.parquet"))
+            .await
+            .is_ok()
+    );
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/data/live.parquet"))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -598,8 +686,20 @@ async fn expiration_unknown_cas_outcome_preserves_files_on_pointer_authoritative
     assert_eq!(catalog.attempts.load(Ordering::SeqCst), 1);
     // Unknown commit state must NOT delete any data, manifest, or newly written metadata files.
     assert!(store.deletes.lock().expect("deletes").is_empty());
-    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_ok());
-    assert!(store.inner.head(&Path::from("table/data/live.parquet")).await.is_ok());
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/data/old.parquet"))
+            .await
+            .is_ok()
+    );
+    assert!(
+        store
+            .inner
+            .head(&Path::from("table/data/live.parquet"))
+            .await
+            .is_ok()
+    );
 }
 
 async fn assert_pointer_is_readable(store: &TestStore, catalog: &PointerCatalog, url: &url::Url) {

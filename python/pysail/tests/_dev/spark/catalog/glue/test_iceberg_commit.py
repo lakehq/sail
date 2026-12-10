@@ -315,15 +315,11 @@ def test_expire_snapshots_and_remove_orphan_files_on_glue(spark, moto_endpoint, 
         old_time = time.time() - 4 * 24 * 60 * 60
         os.utime(orphan, (old_time, old_time))
 
-        dry_run_rows = spark.sql(
-            f"CALL system.remove_orphan_files('{name}', dry_run => true)"
-        ).collect()
+        dry_run_rows = spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => true)").collect()
         assert any(row["orphan_file_location"].endswith("orphan.parquet") for row in dry_run_rows)
         assert orphan.exists()
 
-        deleted_rows = spark.sql(
-            f"CALL system.remove_orphan_files('{name}', dry_run => false)"
-        ).collect()
+        deleted_rows = spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => false)").collect()
         assert any(row["orphan_file_location"].endswith("orphan.parquet") for row in deleted_rows)
         assert not orphan.exists()
         assert [row.id for row in spark.table(name).collect()] == [2]

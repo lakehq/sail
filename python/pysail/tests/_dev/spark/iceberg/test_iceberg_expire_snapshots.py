@@ -151,17 +151,21 @@ def test_expiration_preserves_encoded_partition_uris(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
-def test_pointer_authoritative_memory_registration_rejects_expiration(spark, table):
+def test_pointer_authoritative_memory_registration_supports_expiration(spark, table):
     name, path = table
     spark.sql(f"INSERT INTO {name} VALUES (1)")
     spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
     spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('table_type'='ICEBERG')")
-    before = {p: p.read_bytes() for p in path.rglob("*") if p.is_file()}
-    properties = spark.sql(f"SHOW TBLPROPERTIES {name}").collect()
-    with pytest.raises(PySparkException, match="pointer-authoritative registrations"):
-        expire(spark, name, f", older_than => {FUTURE}")
-    assert {p: p.read_bytes() for p in path.rglob("*") if p.is_file()} == before
-    assert spark.sql(f"SHOW TBLPROPERTIES {name}").collect() == properties
+    before_metadata_files = {p.name for p in (path / "metadata").glob("*.metadata.json")}
+    before_parquet_files = {p.name for p in path.rglob("*.parquet")}
+    counts = expire(spark, name, f", older_than => {FUTURE}, retain_last => 1")
+    assert counts[0] == 1
+    assert counts[3] >= 1
+    assert counts[4] >= 1
+    after_metadata_files = {p.name for p in (path / "metadata").glob("*.metadata.json")}
+    after_parquet_files = {p.name for p in path.rglob("*.parquet")}
+    assert len(after_metadata_files - before_metadata_files) == 1
+    assert len(before_parquet_files - after_parquet_files) == 1
     assert [row.id for row in spark.table(name).collect()] == [2]
 
 
