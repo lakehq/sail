@@ -235,6 +235,7 @@ use sail_function::scalar::hash::murmur3_hash::Murmur3Hash;
 use sail_function::scalar::json::{
     FromJson, JsonAsText, JsonLength, JsonObjectKeys, SchemaOfJson, ToJson,
 };
+use sail_function::scalar::map::canonicalize_map::CanonicalizeMap;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from;
 use sail_function::scalar::map::str_to_map::StrToMap;
@@ -4907,6 +4908,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             ))),
             "spark_bit_length" => Ok(Arc::new(ScalarUDF::from(BitLength::new()))),
             "spark_octet_length" => Ok(Arc::new(ScalarUDF::from(OctetLength::new()))),
+            "canonicalize_map" => Ok(Arc::new(ScalarUDF::from(CanonicalizeMap::new()))),
             "map_entries" => Ok(Arc::new(ScalarUDF::from(MapEntries::new()))),
             "map_from_arrays" => Ok(Arc::new(ScalarUDF::from(MapFromArrays::new()))),
             "map_from_entries" => Ok(Arc::new(ScalarUDF::from(MapFromEntries::new()))),
@@ -5158,6 +5160,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<SparkLengthFunc>()
             || node_inner.is::<BitLength>()
             || node_inner.is::<OctetLength>()
+            || node_inner.is::<CanonicalizeMap>()
             || node_inner.is::<MapEntries>()
             || node_inner.is::<MapFromArrays>()
             || node_inner.is::<MapFromEntries>()

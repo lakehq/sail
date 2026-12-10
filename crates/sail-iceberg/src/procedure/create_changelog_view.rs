@@ -21,6 +21,7 @@ use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CreateTemporaryViewOptions;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
+use sail_function::scalar::map::canonicalize_map::CanonicalizeMap;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use url::Url;
 
@@ -201,7 +202,7 @@ pub(super) async fn execute(
     )?
     .build()?;
 
-    if remove_carryovers {
+    if remove_carryovers || net_changes {
         plan = apply_remove_carryovers(plan, &data_column_names)?;
     }
     if net_changes {
@@ -519,6 +520,17 @@ fn partition_row_number(
     }))
 }
 
+fn comparison_key_expr(plan: &LogicalPlan, name: &str) -> Result<Expr> {
+    let col = find_column(plan, name)?;
+    let (_, field) = plan.schema().qualified_field_from_column(&col)?;
+    let expr = Expr::Column(col);
+    if CanonicalizeMap::contains_map(field.data_type()) {
+        Ok(ScalarUDF::from(CanonicalizeMap::new()).call(vec![expr]))
+    } else {
+        Ok(expr)
+    }
+}
+
 fn apply_remove_carryovers(plan: LogicalPlan, data_column_names: &[String]) -> Result<LogicalPlan> {
     let orig_columns: Vec<Expr> = plan
         .schema()
@@ -533,7 +545,7 @@ fn apply_remove_carryovers(plan: LogicalPlan, data_column_names: &[String]) -> R
     let mut partition_by = Vec::with_capacity(data_column_names.len() + 1);
     partition_by.push(Expr::Column(change_ordinal_col));
     for name in data_column_names {
-        partition_by.push(Expr::Column(find_column(&plan, name)?));
+        partition_by.push(comparison_key_expr(&plan, name)?);
     }
 
     let mut rn_partition_by = partition_by.clone();
@@ -670,7 +682,7 @@ fn apply_net_changes(plan: LogicalPlan, data_column_names: &[String]) -> Result<
 
     let mut partition_by = Vec::with_capacity(data_column_names.len());
     for name in data_column_names {
-        partition_by.push(Expr::Column(find_column(&plan, name)?));
+        partition_by.push(comparison_key_expr(&plan, name)?);
     }
 
     // Assign a deterministic per-partition chronological sequence number so that

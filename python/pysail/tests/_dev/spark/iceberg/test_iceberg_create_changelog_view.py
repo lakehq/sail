@@ -914,3 +914,73 @@ def test_create_changelog_view_net_changes_insert_delete_reinsert(spark, tmp_pat
         assert [tuple(r) for r in rows] == [(1, "a", "INSERT", 2, s3)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_net_changes_ignores_carryovers_even_when_disabled(spark, tmp_path):
+    table_name = "changelog_net_carryover_flag"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        TBLPROPERTIES ('write.update.mode' = 'copy-on-write')
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        # COW update of row 2 rewrites row 1 as a carryover in snapshot 2.
+        spark.sql(f"UPDATE {table_name} SET val = 'b2' WHERE id = 2")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'net_carryover_view',
+              net_changes => true,
+              remove_carryovers => false
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id FROM net_carryover_view ORDER BY id"
+        ).collect()
+        assert [tuple(r) for r in rows] == [
+            (1, "a", "INSERT", 0, s1),
+            (2, "b2", "INSERT", 1, s2),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_reordered_map_carryover(spark, tmp_path):
+    table_name = "changelog_reordered_map"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, attrs MAP<STRING, INT>)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, map('a', 1, 'b', 2))")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        # Overwrite with the exact same logical map in reversed entry order.
+        spark.sql(f"INSERT OVERWRITE {table_name} VALUES (1, map('b', 2, 'a', 1))")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'map_carryover_view',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}')
+            )
+            """
+        ).collect()
+        assert spark.table("map_carryover_view").collect() == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
