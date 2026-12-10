@@ -536,4 +536,138 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used)]
+    async fn load_with_session_caches_remote_metadata_and_detects_overwrites() -> Result<()> {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{ObjectStore, ObjectStoreExt};
+
+        use super::{IcebergMetadataCache, Table};
+        use crate::io::test_store::TestStore;
+
+        fn metadata_json(location: &str, last_sequence_number: i64, extra_prop: &str) -> Bytes {
+            let value = serde_json::json!({
+                "format-version": 2,
+                "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+                "location": location,
+                "last-sequence-number": last_sequence_number,
+                "last-updated-ms": 1700000000000i64,
+                "last-column-id": 1,
+                "current-schema-id": 0,
+                "schemas": [{
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [{"id": 1, "name": "id", "required": true, "type": "int"}]
+                }],
+                "default-spec-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}],
+                "last-partition-id": 999,
+                "default-sort-order-id": 0,
+                "sort-orders": [{"order-id": 0, "fields": []}],
+                "properties": {"marker": extra_prop}
+            });
+            Bytes::from(serde_json::to_vec(&value).expect("serialize metadata"))
+        }
+
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = Arc::new(TestStore::new(Arc::clone(&inner)));
+        let mut config = SessionConfig::new();
+        config.set_extension(Arc::new(IcebergMetadataCache::new(Some(60), Some(64))));
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_object_store(
+            &url("s3://bucket/")?,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let state = ctx.state();
+
+        // 1. Explicit UUID-named metadata_location caches and avoids repeated object-store GETs.
+        let uuid_table_url = url("s3://bucket/warehouse/db/t_uuid/")?;
+        let uuid_meta_obj =
+            "warehouse/db/t_uuid/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let uuid_meta_loc = format!("s3://bucket/{uuid_meta_obj}");
+        inner
+            .put(
+                &ObjectPath::from(uuid_meta_obj),
+                metadata_json("s3://bucket/warehouse/db/t_uuid", 1, "v1").into(),
+            )
+            .await?;
+
+        let t1 =
+            Table::load_with_session(&state, uuid_table_url.clone(), Some(uuid_meta_loc.clone()))
+                .await?;
+        let t2 = Table::load_with_session(&state, uuid_table_url, Some(uuid_meta_loc)).await?;
+        assert_eq!(t1.metadata().last_sequence_number, 1);
+        assert_eq!(t2.metadata().last_sequence_number, 1);
+        assert_eq!(
+            store
+                .gets
+                .lock()
+                .expect("gets lock")
+                .get(uuid_meta_obj)
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+
+        // 2. Listed Hadoop-style v1.metadata.json hits cache via fingerprint and invalidates on overwrite.
+        let listed_table_url = url("s3://bucket/warehouse/db/t_listed/")?;
+        let v1_meta_obj = "warehouse/db/t_listed/metadata/v1.metadata.json";
+        inner
+            .put(
+                &ObjectPath::from(v1_meta_obj),
+                metadata_json("s3://bucket/warehouse/db/t_listed", 1, "first").into(),
+            )
+            .await?;
+
+        let first = Table::load_with_session(&state, listed_table_url.clone(), None).await?;
+        let second = Table::load_with_session(&state, listed_table_url.clone(), None).await?;
+        assert_eq!(first.metadata().last_sequence_number, 1);
+        assert_eq!(second.metadata().last_sequence_number, 1);
+        assert_eq!(
+            store
+                .gets
+                .lock()
+                .expect("gets lock")
+                .get(v1_meta_obj)
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+
+        // Overwrite v1.metadata.json with a different size/etag/content and verify fresh load.
+        inner
+            .put(
+                &ObjectPath::from(v1_meta_obj),
+                metadata_json("s3://bucket/warehouse/db/t_listed", 2, "second-overwritten").into(),
+            )
+            .await?;
+        let third = Table::load_with_session(&state, listed_table_url, None).await?;
+        assert_eq!(third.metadata().last_sequence_number, 2);
+        assert_eq!(
+            third
+                .metadata()
+                .properties
+                .get("marker")
+                .map(String::as_str),
+            Some("second-overwritten")
+        );
+        assert_eq!(
+            store
+                .gets
+                .lock()
+                .expect("gets lock")
+                .get(v1_meta_obj)
+                .copied()
+                .unwrap_or(0),
+            2
+        );
+
+        Ok(())
+    }
 }
