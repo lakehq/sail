@@ -71,14 +71,14 @@ impl FileFingerprint {
     }
 }
 
+/// Fingerprint of the full listed Delta log replay segment up to a target version,
+/// covering the replay-base checkpoint (if any) and every commit/compaction file from the
+/// replay base through the target version.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum VersionFingerprint {
-    Commit(FileFingerprint),
-    Checkpoint(Vec<(String, FileFingerprint)>),
-    Compaction {
-        path: String,
-        fingerprint: FileFingerprint,
-    },
+struct SegmentFingerprint {
+    base_checkpoint: Option<(i64, Vec<(String, FileFingerprint)>)>,
+    commits: Vec<(i64, FileFingerprint)>,
+    compactions: Vec<(i64, i64, String, FileFingerprint)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,11 +87,11 @@ enum SnapshotValidator {
     CatalogManagedWithStorage {
         commits: CatalogManagedCommitSet,
         version: i64,
-        fingerprint: VersionFingerprint,
+        fingerprint: SegmentFingerprint,
     },
     Filesystem {
         version: i64,
-        fingerprint: VersionFingerprint,
+        fingerprint: SegmentFingerprint,
     },
 }
 
@@ -157,6 +157,7 @@ struct CacheScopeGuard {
 
 #[derive(Debug, Clone)]
 struct ListedLogSummary {
+    listed_offset: i64,
     max_version: Option<i64>,
     commit_fingerprints: Vec<(i64, FileFingerprint)>,
     checkpoint_fingerprints: Vec<(i64, Vec<(String, FileFingerprint)>)>,
@@ -164,7 +165,7 @@ struct ListedLogSummary {
 }
 
 impl ListedLogSummary {
-    fn from_entries(entries: Vec<ObjectMeta>) -> Self {
+    fn from_entries(listed_offset: i64, entries: Vec<ObjectMeta>) -> Self {
         let mut max_version: Option<i64> = None;
         let mut commit_fingerprints: Vec<(i64, FileFingerprint)> = Vec::new();
         let mut checkpoint_candidates: Vec<ObjectMeta> = Vec::new();
@@ -187,6 +188,12 @@ impl ListedLogSummary {
                 ));
             }
         }
+        commit_fingerprints.sort_by_key(|(v, _)| *v);
+        compaction_fingerprints.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         let mut checkpoint_fingerprints: Vec<(i64, Vec<(String, FileFingerprint)>)> = Vec::new();
         for set in complete_checkpoint_file_sets(checkpoint_candidates) {
             let version = set.version();
@@ -199,7 +206,9 @@ impl ListedLogSummary {
             files.sort_by(|a, b| a.0.cmp(&b.0));
             checkpoint_fingerprints.push((version, files));
         }
+        checkpoint_fingerprints.sort_by_key(|(v, _)| *v);
         Self {
+            listed_offset,
             max_version,
             commit_fingerprints,
             checkpoint_fingerprints,
@@ -207,33 +216,59 @@ impl ListedLogSummary {
         }
     }
 
-    fn version_fingerprint(&self, version: i64) -> Option<VersionFingerprint> {
-        if let Some((_, fp)) = self.commit_fingerprints.iter().find(|(v, _)| *v == version) {
-            return Some(VersionFingerprint::Commit(fp.clone()));
+    fn has_complete_replay_base(&self, target_version: Option<i64>) -> bool {
+        if self.listed_offset == 0 {
+            return true;
         }
-        if let Some((_, files)) = self
+        let Some(limit) = target_version.or(self.max_version) else {
+            return false;
+        };
+        self.checkpoint_fingerprints
+            .iter()
+            .any(|(v, _)| *v <= limit)
+    }
+
+    fn segment_fingerprint(&self, version: i64) -> Option<SegmentFingerprint> {
+        let base_checkpoint = self
             .checkpoint_fingerprints
             .iter()
             .rev()
-            .find(|(v, _)| *v == version)
-        {
-            return Some(VersionFingerprint::Checkpoint(files.clone()));
+            .find(|(v, _)| *v <= version)
+            .cloned();
+        if base_checkpoint.is_none() && self.listed_offset > 0 {
+            return None;
         }
-        self.compaction_fingerprints
+        let min_commit_version = base_checkpoint.as_ref().map_or(0, |(v, _)| *v);
+        let commits: Vec<(i64, FileFingerprint)> = self
+            .commit_fingerprints
             .iter()
-            .filter(|(_, end, _, _)| *end == version)
-            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)))
-            .map(|(_, _, path, fp)| VersionFingerprint::Compaction {
-                path: path.clone(),
-                fingerprint: fp.clone(),
-            })
+            .filter(|(v, _)| *v >= min_commit_version && *v <= version)
+            .cloned()
+            .collect();
+        let compactions: Vec<(i64, i64, String, FileFingerprint)> = self
+            .compaction_fingerprints
+            .iter()
+            .filter(|(_, end, _, _)| *end >= min_commit_version && *end <= version)
+            .cloned()
+            .collect();
+        let has_terminal = commits.iter().any(|(v, _)| *v == version)
+            || base_checkpoint.as_ref().is_some_and(|(v, _)| *v == version)
+            || compactions.iter().any(|(_, end, _, _)| *end == version);
+        if !has_terminal {
+            return None;
+        }
+        Some(SegmentFingerprint {
+            base_checkpoint,
+            commits,
+            compactions,
+        })
     }
 
     fn matches_cached(
         &self,
         requested_version: Option<i64>,
         cached_version: i64,
-        cached_fp: &VersionFingerprint,
+        cached_fp: &SegmentFingerprint,
     ) -> bool {
         let version_unchanged = match requested_version {
             None => self.max_version == Some(cached_version),
@@ -241,14 +276,15 @@ impl ListedLogSummary {
         };
         version_unchanged
             && self
-                .version_fingerprint(cached_version)
+                .segment_fingerprint(cached_version)
                 .is_some_and(|fp| fp == *cached_fp)
     }
 }
 
 /// Lists `_delta_log` entries starting from a bounded offset anchored at `_last_checkpoint`
 /// (matching `latest_version_from_listing`), falling back to offset `0` if the bounded listing
-/// finds no versions (e.g., after a table is recreated at a lower version).
+/// finds no versions or no complete replay-base checkpoint (e.g., after a table is recreated at a
+/// lower version or when `_last_checkpoint` is stale).
 async fn list_bounded_log_summary(
     store: Arc<dyn ObjectStore>,
     requested_version: Option<i64>,
@@ -264,10 +300,12 @@ async fn list_bounded_log_summary(
     let entries = list_delta_log_entries_from(store.clone(), offset_version)
         .await
         .ok()?;
-    let summary = ListedLogSummary::from_entries(entries);
-    if summary.max_version.is_none() && offset_version > 0 {
+    let summary = ListedLogSummary::from_entries(offset_version, entries);
+    if (summary.max_version.is_none() || !summary.has_complete_replay_base(requested_version))
+        && offset_version > 0
+    {
         let entries = list_delta_log_entries_from(store, 0).await.ok()?;
-        return Some(ListedLogSummary::from_entries(entries));
+        return Some(ListedLogSummary::from_entries(0, entries));
     }
     Some(summary)
 }
@@ -499,8 +537,8 @@ where
             let store = log_store.object_store(None);
             match list_bounded_log_summary(store, Some(snapshot.version())).await {
                 Some(post_summary) => {
-                    let pre_fp = pre_summary.version_fingerprint(snapshot.version());
-                    let post_fp = post_summary.version_fingerprint(snapshot.version());
+                    let pre_fp = pre_summary.segment_fingerprint(snapshot.version());
+                    let post_fp = post_summary.segment_fingerprint(snapshot.version());
                     match (pre_fp, post_fp) {
                         (Some(pre_fp), Some(post_fp)) if pre_fp == post_fp => {
                             if let Some(commits) = config.catalog_managed_commits.as_ref() {
@@ -745,13 +783,16 @@ mod tests {
 
     #[test]
     fn overlapping_compaction_and_compaction_fingerprint_work() {
-        let cached_fp = VersionFingerprint::Commit(FileFingerprint::from_meta(&meta(
+        let commit_1_meta = meta(
             "_delta_log/00000000000000000001.json",
             128,
             1_700_000_000,
             0,
             Some("etag-1"),
-        )));
+        );
+        let initial_summary = ListedLogSummary::from_entries(0, vec![commit_1_meta.clone()]);
+        let cached_fp = initial_summary.segment_fingerprint(1);
+        assert!(cached_fp.is_some());
         let entries = vec![
             meta(
                 "_delta_log/00000000000000000000.00000000000000000002.compacted.json",
@@ -760,23 +801,20 @@ mod tests {
                 0,
                 Some("etag-c"),
             ),
-            meta(
-                "_delta_log/00000000000000000001.json",
-                128,
-                1_700_000_000,
-                0,
-                Some("etag-1"),
-            ),
+            commit_1_meta,
         ];
-        let summary = ListedLogSummary::from_entries(entries);
+        let summary = ListedLogSummary::from_entries(0, entries);
         assert_eq!(summary.max_version, Some(2));
-        assert!(!summary.matches_cached(None, 1, &cached_fp));
+        if let Some(cached_fp) = cached_fp.as_ref() {
+            assert!(!summary.matches_cached(None, 1, cached_fp));
+        }
 
-        let compaction_fp = summary.version_fingerprint(2);
-        assert!(matches!(
-            compaction_fp,
-            Some(VersionFingerprint::Compaction { .. })
-        ));
+        let compaction_fp = summary.segment_fingerprint(2);
+        assert!(
+            compaction_fp
+                .as_ref()
+                .is_some_and(|fp| !fp.compactions.is_empty())
+        );
         if let Some(fp) = compaction_fp {
             assert!(summary.matches_cached(None, 2, &fp));
         }
@@ -791,11 +829,45 @@ mod tests {
             0,
             Some("ckpt-etag"),
         );
-        let summary = ListedLogSummary::from_entries(vec![checkpoint_meta]);
-        let fp = summary.version_fingerprint(10);
-        assert!(matches!(fp, Some(VersionFingerprint::Checkpoint(_))));
+        let summary = ListedLogSummary::from_entries(9, vec![checkpoint_meta]);
+        let fp = summary.segment_fingerprint(10);
+        assert!(fp.as_ref().is_some_and(|fp| fp.base_checkpoint.is_some()));
         if let Some(fp) = fp {
             assert!(summary.matches_cached(None, 10, &fp));
+        }
+    }
+
+    #[test]
+    fn segment_fingerprint_detects_same_version_recreation_with_unchanged_terminal_commit() {
+        let terminal_v1 = meta(
+            "_delta_log/00000000000000000001.json",
+            128,
+            1_700_000_010,
+            0,
+            Some("etag-v1-unchanged"),
+        );
+        let initial_v0 = meta(
+            "_delta_log/00000000000000000000.json",
+            256,
+            1_700_000_000,
+            0,
+            Some("etag-v0-old"),
+        );
+        let replaced_v0 = meta(
+            "_delta_log/00000000000000000000.json",
+            300,
+            1_700_000_020,
+            0,
+            Some("etag-v0-new"),
+        );
+
+        let before = ListedLogSummary::from_entries(0, vec![initial_v0, terminal_v1.clone()]);
+        let after = ListedLogSummary::from_entries(0, vec![replaced_v0, terminal_v1]);
+        let before_fp = before.segment_fingerprint(1);
+        assert!(before_fp.is_some());
+        if let Some(fp) = before_fp {
+            assert!(before.matches_cached(None, 1, &fp));
+            assert!(!after.matches_cached(None, 1, &fp));
         }
     }
 
@@ -914,6 +986,19 @@ mod tests {
             load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
         assert_eq!(s_v1_again.version(), 1);
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_tt);
+
+        // 3b. Same-version recreation leaving terminal commit v1 untouched still invalidates cache.
+        inner
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("tbl-same-version-recreated").into(),
+            )
+            .await?;
+        let s_same_ver =
+            load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
+        assert_eq!(s_same_ver.version(), 1);
+        assert_eq!(s_same_ver.metadata().id(), "tbl-same-version-recreated");
+        assert!(json_gets.load(Ordering::SeqCst) > gets_after_tt);
 
         // 4. Lower-version recreation replaces obsolete v1 entry and becomes cacheable.
         inner
