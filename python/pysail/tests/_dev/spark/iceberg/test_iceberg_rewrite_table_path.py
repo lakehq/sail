@@ -369,6 +369,9 @@ def test_rewrite_table_path_validation_errors(spark, tmp_path):
     staging_symlink_uri = staging_symlink.as_uri()
     try:
         spark.sql(f"INSERT INTO {name} VALUES (1)")
+        v1_meta = _metadata_files(src_path)[-1].name
+        spark.sql(f"INSERT INTO {name} VALUES (2)")
+        v2_meta = _metadata_files(src_path)[-1].name
         original_meta_text = _metadata_files(src_path)[-1].read_text(encoding="utf-8")
 
         for call, pattern in [
@@ -395,6 +398,14 @@ def test_rewrite_table_path_validation_errors(spark, tmp_path):
             (
                 f"CALL system.rewrite_table_path(table => '{name}', source_prefix => '{escape_sql_string_literal(src_uri)}', target_prefix => '{escape_sql_string_literal(dst_uri)}', end_version => 'missing.metadata.json')",
                 "Cannot find provided version file",
+            ),
+            (
+                f"CALL system.rewrite_table_path(table => '{name}', source_prefix => '{escape_sql_string_literal(src_uri)}', target_prefix => '{escape_sql_string_literal(dst_uri)}', start_version => '{v2_meta}', end_version => '{v2_meta}')",
+                "must precede end version",
+            ),
+            (
+                f"CALL system.rewrite_table_path(table => '{name}', source_prefix => '{escape_sql_string_literal(src_uri)}', target_prefix => '{escape_sql_string_literal(dst_uri)}', start_version => '{v2_meta}', end_version => '{v1_meta}')",
+                "must precede end version",
             ),
             (
                 f"CALL system.rewrite_table_path(table => '{name}', source_prefix => '{escape_sql_string_literal(src_uri)}', target_prefix => '{escape_sql_string_literal(dst_uri)}', staging_location => '')",

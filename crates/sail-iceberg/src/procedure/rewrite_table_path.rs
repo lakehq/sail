@@ -242,6 +242,20 @@ pub(super) async fn execute(
         return plan_err!("Cannot rewrite table paths for encrypted tables");
     }
 
+    if let Some(start_path) = &start_version_path
+        && (start_path == &end_version_path
+            || !end_metadata
+                .metadata_log
+                .iter()
+                .any(|entry| entry.metadata_file == *start_path))
+    {
+        return plan_err!(
+            "Start version {} must precede end version {} in metadata log.",
+            file_name(start_path),
+            file_name(&end_version_path)
+        );
+    }
+
     let mut copy_plan: BTreeSet<(String, String)> = BTreeSet::new();
     let mut rewritten_statistics_paths: BTreeSet<String> = BTreeSet::new();
 
