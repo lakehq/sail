@@ -422,6 +422,35 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::RewriteTablePath => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("source_prefix", string),
+                    LakeProcedureParameter::required("target_prefix", string),
+                    LakeProcedureParameter::optional("start_version", string),
+                    LakeProcedureParameter::optional("end_version", string),
+                    LakeProcedureParameter::optional("staging_location", string),
+                    LakeProcedureParameter::optional(
+                        "create_file_list",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                ],
+                vec![
+                    LakeProcedureField::new("latest_version", string, true),
+                    LakeProcedureField::new("file_list_location", string, true),
+                    LakeProcedureField::new(
+                        "rewritten_manifest_file_paths_count",
+                        LakeProcedureDataType::Int32,
+                        true,
+                    ),
+                    LakeProcedureField::new(
+                        "rewritten_delete_file_paths_count",
+                        LakeProcedureDataType::Int32,
+                        true,
+                    ),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
             _ => return None,
         };
         Some(LakeProcedure {

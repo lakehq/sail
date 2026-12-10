@@ -286,16 +286,20 @@ async fn latest_metadata_file_with_fingerprint(
     let metadata_prefix = base_path.join("metadata");
 
     let objects = object_store.list(Some(&metadata_prefix));
+    let metadata_prefix_ref = &metadata_prefix;
 
     let metadata_files: Result<Vec<_>, _> = objects
         .try_filter_map(|obj| async move {
-            let path_str = obj.location.to_string();
-            if let Some(filename) = path_str.split('/').next_back()
-                && let Some(metadata_file) = parse_metadata_file_name(filename)
-            {
+            let Some(mut parts) = obj.location.prefix_match(metadata_prefix_ref) else {
+                return Ok(None);
+            };
+            let (Some(part), None) = (parts.next(), parts.next()) else {
+                return Ok(None);
+            };
+            if let Some(metadata_file) = parse_metadata_file_name(part.as_ref()) {
                 return Ok(Some((
                     metadata_file.version,
-                    path_str,
+                    obj.location.to_string(),
                     FileFingerprint::from_meta(&obj),
                 )));
             }
