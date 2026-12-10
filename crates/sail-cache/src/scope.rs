@@ -1164,18 +1164,18 @@ struct ScopedParquetFileReader {
     range_cache: Option<Arc<MokaFileRangeCache>>,
 }
 
+fn should_bypass_range_cache(url: &ObjectStoreUrl) -> bool {
+    let url = url.as_str();
+    url.starts_with("memory://") || url.starts_with("file://")
+}
+
 impl AsyncFileReader for ScopedParquetFileReader {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
         async move {
             let Some(cache) = self.range_cache.as_ref() else {
                 return self.inner.get_bytes(range).await;
             };
-            if self
-                .scope
-                .object_store_url
-                .as_str()
-                .starts_with("memory://")
-            {
+            if should_bypass_range_cache(&self.scope.object_store_url) {
                 return self.inner.get_bytes(range).await;
             }
             let (pre_version, pre_policy, pre_cold) =
@@ -1220,13 +1220,7 @@ impl AsyncFileReader for ScopedParquetFileReader {
             let Some(cache) = self.range_cache.as_ref() else {
                 return self.inner.get_byte_ranges(ranges).await;
             };
-            if ranges.is_empty()
-                || self
-                    .scope
-                    .object_store_url
-                    .as_str()
-                    .starts_with("memory://")
-            {
+            if ranges.is_empty() || should_bypass_range_cache(&self.scope.object_store_url) {
                 return self.inner.get_byte_ranges(ranges).await;
             }
             let (pre_version, pre_policy, pre_cold) =
@@ -2746,5 +2740,19 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn file_range_cache_bypasses_local_and_memory_stores() -> Result<()> {
+        assert!(should_bypass_range_cache(&ObjectStoreUrl::parse(
+            "file:///"
+        )?));
+        assert!(should_bypass_range_cache(&ObjectStoreUrl::parse(
+            "memory:///"
+        )?));
+        assert!(!should_bypass_range_cache(&ObjectStoreUrl::parse(
+            "s3://bucket/"
+        )?));
+        Ok(())
     }
 }

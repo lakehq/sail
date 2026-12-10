@@ -46,6 +46,7 @@ struct DeltaSnapshotCacheKey {
     scoped_path: String,
     catalog_managed: bool,
     table_id: Option<String>,
+    require_files: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +282,7 @@ fn compute_cache_scope<C>(
     table_url: &Url,
     catalog_managed: bool,
     table_id: Option<&str>,
+    require_files: bool,
 ) -> Option<CacheScopeGuard>
 where
     C: SessionExtensionAccessor + ?Sized,
@@ -295,6 +297,7 @@ where
             scoped_path: scoped_path.to_string(),
             catalog_managed,
             table_id: table_id.map(str::to_string),
+            require_files,
         },
         pre_version,
         pre_policy,
@@ -310,7 +313,9 @@ fn satisfies_requirements(
         return false;
     }
     let cached_cfg = cached.snapshot.load_config();
-    if config.require_files && !cached_cfg.require_files {
+    // `require_files` changes downstream planning (eager active-file scan vs metadata-as-data
+    // replay), so entries with different `require_files` modes are not interchangeable.
+    if cached_cfg.require_files != config.require_files {
         return false;
     }
     // Full-state replay (`require_files == true`) always loads transaction actions.
@@ -326,7 +331,7 @@ fn should_replace_cached(
     requested_version: Option<i64>,
     invalidated_stale: bool,
     new_version: i64,
-    require_files: bool,
+    require_transactions: bool,
     authoritative: bool,
 ) -> bool {
     let Some(existing) = existing else {
@@ -340,7 +345,7 @@ fn should_replace_cached(
     }
     new_version > existing.snapshot.version()
         || (new_version == existing.snapshot.version()
-            && (require_files || !existing.snapshot.load_config().require_files)
+            && (require_transactions || !existing.snapshot.load_config().require_transactions)
             && (authoritative || !existing.authoritative))
 }
 
@@ -374,7 +379,13 @@ where
         .as_ref()
         .and_then(|commits| version.or_else(|| commits.latest_replay_version()));
     let needs_storage_validation = !catalog_managed || catalog_target_version.is_none();
-    let scope_guard = compute_cache_scope(ctx, table_url, catalog_managed, table_id);
+    let scope_guard = compute_cache_scope(
+        ctx,
+        table_url,
+        catalog_managed,
+        table_id,
+        config.require_files,
+    );
 
     let mut pre_replay_summary: Option<ListedLogSummary> = None;
     let mut invalidated_stale = false;
@@ -523,7 +534,7 @@ where
                     version,
                     invalidated_stale,
                     snapshot.version(),
-                    config.require_files,
+                    config.require_transactions,
                     authoritative,
                 ) {
                     cache.cache.insert(
@@ -810,7 +821,8 @@ mod tests {
             runtime: Arc::new(RuntimeEnv::default()),
         };
 
-        // 1. Header-only load populates cache; stronger require_files reloads.
+        // 1. Header-only (`require_files: false`) and full (`require_files: true`) loads are
+        // cached under separate keys and do not satisfy each other.
         let header_cfg = DeltaSnapshotConfig {
             require_files: false,
             ..Default::default()
@@ -818,6 +830,7 @@ mod tests {
         let s_header =
             load_cached_delta_snapshot(&ctx, &log_store, &header_cfg, None, false, None).await?;
         assert_eq!(s_header.version(), 0);
+        assert!(!s_header.load_config().require_files);
         let gets_after_header = json_gets.load(Ordering::SeqCst);
         assert!(gets_after_header >= 1);
 
@@ -825,24 +838,51 @@ mod tests {
         let s_full =
             load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
         assert_eq!(s_full.version(), 0);
+        assert!(s_full.load_config().require_files);
         let gets_after_full = json_gets.load(Ordering::SeqCst);
         assert!(gets_after_full > gets_after_header);
 
-        // 2. Second full load AND txnAppId (`require_transactions`) load reuse cached snapshot with 0 JSON reads.
+        // Header-only load still hits its own cached entry (0 JSON reads) and preserves
+        // `require_files == false`.
+        let s_header_hit =
+            load_cached_delta_snapshot(&ctx, &log_store, &header_cfg, None, false, None).await?;
+        assert!(!s_header_hit.load_config().require_files);
+        assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_full);
+
+        // 2. Second full load AND full+txnAppId load reuse cached full snapshot with 0 JSON reads.
         let s_hit =
             load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
         assert_eq!(s_hit.version(), 0);
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_full);
 
-        let txn_cfg = DeltaSnapshotConfig {
+        let full_txn_cfg = DeltaSnapshotConfig {
+            require_files: true,
+            require_transactions: true,
+            ..Default::default()
+        };
+        let s_full_txn =
+            load_cached_delta_snapshot(&ctx, &log_store, &full_txn_cfg, None, false, None).await?;
+        assert_eq!(s_full_txn.version(), 0);
+        assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_full);
+
+        // Header-only `require_transactions: true` reloads over `require_transactions: false`,
+        // then satisfies subsequent header-only requests with 0 JSON reads.
+        let header_txn_cfg = DeltaSnapshotConfig {
             require_files: false,
             require_transactions: true,
             ..Default::default()
         };
-        let s_txn =
-            load_cached_delta_snapshot(&ctx, &log_store, &txn_cfg, None, false, None).await?;
-        assert_eq!(s_txn.version(), 0);
-        assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_full);
+        let s_header_txn =
+            load_cached_delta_snapshot(&ctx, &log_store, &header_txn_cfg, None, false, None)
+                .await?;
+        assert!(!s_header_txn.load_config().require_files);
+        let gets_after_header_txn = json_gets.load(Ordering::SeqCst);
+        assert!(gets_after_header_txn > gets_after_full);
+        let s_header_txn_hit =
+            load_cached_delta_snapshot(&ctx, &log_store, &header_txn_cfg, None, false, None)
+                .await?;
+        assert_eq!(s_header_txn_hit.version(), 0);
+        assert_eq!(json_gets.load(Ordering::SeqCst), gets_after_header_txn);
 
         // 3. New commit v1 invalidates cache; time-travel to v0 does not displace latest v1.
         inner
@@ -855,7 +895,7 @@ mod tests {
             load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, None, false, None).await?;
         assert_eq!(s_v1.version(), 1);
         let gets_after_v1 = json_gets.load(Ordering::SeqCst);
-        assert!(gets_after_v1 > gets_after_full);
+        assert!(gets_after_v1 > gets_after_header_txn);
 
         let s_tt =
             load_cached_delta_snapshot(&ctx, &log_store, &full_cfg, Some(0), false, None).await?;
