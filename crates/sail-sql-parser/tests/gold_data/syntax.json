@@ -1866,6 +1866,28 @@
               }
             },
             {
+              "name": "ConvertToDeltaPartitionByClause",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Partitioned)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(By)"
+                  },
+                  {
+                    "nonTerminal": "Operator(LeftParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Sequence(ColumnTypeDefinition, Operator(Comma))"
+                  },
+                  {
+                    "nonTerminal": "Operator(RightParenthesis)"
+                  }
+                ]
+              }
+            },
+            {
               "name": "CreateDatabaseClause",
               "node": {
                 "choice": [
@@ -4899,6 +4921,14 @@
               }
             },
             {
+              "name": "Keyword(Convert)",
+              "node": {
+                "terminal": {
+                  "keyword": "CONVERT"
+                }
+              }
+            },
+            {
               "name": "Keyword(Cost)",
               "node": {
                 "terminal": {
@@ -5079,6 +5109,14 @@
               "node": {
                 "terminal": {
                   "keyword": "DELIMITED"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Delta)",
+              "node": {
+                "terminal": {
+                  "keyword": "DELTA"
                 }
               }
             },
@@ -5919,6 +5957,14 @@
               "node": {
                 "terminal": {
                   "keyword": "NATURAL"
+                }
+              }
+            },
+            {
+              "name": "Keyword(No)",
+              "node": {
+                "terminal": {
+                  "keyword": "NO"
                 }
               }
             },
@@ -7908,6 +7954,14 @@
               }
             },
             {
+              "name": "Option(ConvertToDeltaPartitionByClause)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "ConvertToDeltaPartitionByClause"
+                }
+              }
+            },
+            {
               "name": "Option(DataType)",
               "node": {
                 "optional": {
@@ -8560,6 +8614,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Keyword(Limit), IntegerLiteral)"
+                }
+              }
+            },
+            {
+              "name": "Option(Tuple(Keyword(No), Keyword(Statistics)))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(No), Keyword(Statistics))"
                 }
               }
             },
@@ -9613,6 +9675,28 @@
               }
             },
             {
+              "name": "Sequence(ColumnTypeDefinition, Operator(Comma))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "ColumnTypeDefinition"
+                  },
+                  {
+                    "zeroOrMore": {
+                      "sequence": [
+                        {
+                          "nonTerminal": "Operator(Comma)"
+                        },
+                        {
+                          "nonTerminal": "ColumnTypeDefinition"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
               "name": "Sequence(Expression, Operator(Comma))",
               "node": {
                 "sequence": [
@@ -10465,6 +10549,28 @@
                       },
                       {
                         "nonTerminal": "Vector(VacuumClause)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Convert)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(To)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Delta)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(No), Keyword(Statistics)))"
+                      },
+                      {
+                        "nonTerminal": "Option(ConvertToDeltaPartitionByClause)"
                       }
                     ]
                   },
@@ -12485,6 +12591,19 @@
                   },
                   {
                     "nonTerminal": "Keyword(Data)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Keyword(No), Keyword(Statistics))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(No)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Statistics)"
                   }
                 ]
               }

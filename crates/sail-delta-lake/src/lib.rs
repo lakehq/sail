@@ -7,6 +7,7 @@ mod checkpoint;
 mod clone;
 pub mod clustering;
 pub mod conversion;
+mod convert;
 pub mod datasource;
 mod ddl;
 pub mod deletion_vector;
