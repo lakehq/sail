@@ -71,34 +71,38 @@ def _assert_uuid_metadata_location(location: str, expected_version: int | None =
         assert filename.startswith(f"{expected_version:05}-"), filename
 
 
-def test_expiration_rejects_hms_without_mutation(spark, jvm_spark, hms_s3_database, hms_s3_env):
+def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s3_database, hms_s3_env):
     from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata, _s3_client
 
-    table = "unsupported_expiration"
+    table = "hms_maintenance"
     name = f"{hms_s3_database}.{table}"
     spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg")
     spark.sql(f"INSERT INTO {name} VALUES (1)")
     spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
-    pointer, metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
-    before = _reference_catalog_table(jvm_spark, hms_s3_database, table)
+    before_pointer, metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    result = spark.sql(
+        f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
+    ).first()
+    assert result["deleted_data_files_count"] == 1
+    assert result["deleted_manifest_files_count"] >= 1
+    assert result["deleted_manifest_lists_count"] >= 1
+    after_pointer = _metadata_location(jvm_spark, hms_s3_database, table)
+    assert after_pointer != before_pointer
+    _assert_uuid_metadata_location(after_pointer)
+    properties = _catalog_properties(jvm_spark, hms_s3_database, table)
+    assert properties.get("previous_metadata_location") == before_pointer
+    assert [row.id for row in spark.table(name).collect()] == [2]
+    assert [row.id for row in jvm_spark.table(f"iceberg.{name}").collect()] == [2]
+
+    # Verify remove_orphan_files dry_run on HMS table succeeds without mutating live data.
     location = urllib.parse.urlparse(metadata["location"])
     client = _s3_client(hms_s3_env)
-
-    def inventory():
-        return {
-            item["Key"]: client.get_object(Bucket=location.netloc, Key=item["Key"])["Body"].read()
-            for page in client.get_paginator("list_objects_v2").paginate(
-                Bucket=location.netloc, Prefix=location.path.lstrip("/").rstrip("/") + "/"
-            )
-            for item in page.get("Contents", [])
-        }
-
-    files = inventory()
-    with pytest.raises(Exception, match="pointer-authoritative registrations"):
-        spark.sql(f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01')").collect()
-    assert _reference_catalog_table(jvm_spark, hms_s3_database, table).equals(before)
-    assert _metadata_location(jvm_spark, hms_s3_database, table) == pointer
-    assert inventory() == files
+    orphan_key = location.path.lstrip("/").rstrip("/") + "/data/orphan.parquet"
+    client.put_object(Bucket=location.netloc, Key=orphan_key, Body=b"orphan")
+    dry_run_rows = spark.sql(
+        f"CALL system.remove_orphan_files('{name}', dry_run => true)"
+    ).collect()
+    assert dry_run_rows is not None
     assert [row.id for row in spark.table(name).collect()] == [2]
     assert [row.id for row in jvm_spark.table(f"iceberg.{name}").collect()] == [2]
 

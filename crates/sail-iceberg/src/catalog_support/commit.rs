@@ -243,12 +243,14 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             CommitAuthority::Filesystem => {
                 !catalog_managed_iceberg_from_properties(&resolved.status.display_properties)
             }
-            CommitAuthority::IcebergRestCommit => true,
+            CommitAuthority::IcebergRestCommit | CommitAuthority::IcebergMetadataLocationCas => {
+                true
+            }
             _ => false,
         };
         if !supported || resolved.execution.format != LakehouseFormat::Iceberg {
             return plan_err!(
-                "Iceberg garbage collection supports only filesystem-authoritative tables and Iceberg REST catalogs; pointer-authoritative registrations (including Glue and HMS) are unsupported"
+                "Iceberg garbage collection supports only filesystem-authoritative tables, Iceberg REST catalogs, and pointer-authoritative catalogs (such as Glue and HMS)"
             );
         }
         Ok(resolved)

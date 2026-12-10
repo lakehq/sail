@@ -551,7 +551,10 @@ pub(crate) async fn commit_snapshot_operation(
                 || matches!(commit_mode, IcebergCatalogCommitMode::Filesystem))
             && let Err(error) = IcebergCatalogCommitCoordinator::new(ctx, table)
                 .update_metadata_location(
-                    table_properties,
+                    strict_catalog
+                        .as_ref()
+                        .map(|table| table.status.display_properties.as_slice())
+                        .unwrap_or(table_properties),
                     recorded_metadata_location.as_deref(),
                     prepared_metadata.location(),
                     use_metadata_location_fallback.then_some(&metadata),

@@ -240,57 +240,366 @@ fn pointer_fixture(
 }
 
 #[tokio::test]
-async fn expiration_rejects_pointer_authority_without_mutating_catalog_or_files() {
+async fn expiration_rejects_classification_only_without_mutating_catalog_or_files() {
     use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 
     use crate::procedure::descriptor::IcebergProcedureType;
 
-    // HMS/Glue and pointer-authoritative memory registrations use table_type;
-    // classification-only providers must not silently fall back to filesystem publication.
-    for marker in ["table_type", "classification"] {
-        let (store, catalog, ctx, url, context) = fixture(CasFault::None, None).await;
-        *catalog.marker.lock().expect("marker") = Some(marker);
-        let before = store
+    // Classification-only providers without table_type=ICEBERG must not silently fall back
+    // to filesystem publication.
+    let (store, catalog, ctx, url, context) = fixture(CasFault::None, None).await;
+    *catalog.marker.lock().expect("marker") = Some("classification");
+    let before = store
+        .inner
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("inventory");
+    let pointer = catalog.pointer.lock().expect("pointer").clone();
+    let procedure = IcebergProcedureType::ExpireSnapshots
+        .descriptor()
+        .expect("descriptor");
+    let schema = procedure.schema();
+    let mut arguments = vec![LakeProcedureValue::Null; procedure.parameters.len()];
+    arguments[0] = LakeProcedureValue::Utf8("items".into());
+    let operation = ExpireSnapshots::from_invocation(&LakeProcedureInvocation {
+        procedure,
+        arguments,
+    })
+    .expect("operation");
+    let error = commit_snapshot_operation(&ctx, &url, &[], Some(&context), operation, schema)
+        .await
+        .expect_err("classification-only registration must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("Iceberg garbage collection supports only"),
+        "{error}"
+    );
+    assert_eq!(catalog.attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+    assert!(store.deletes.lock().expect("deletes").is_empty());
+    assert_eq!(*catalog.pointer.lock().expect("pointer"), pointer);
+    assert_eq!(
+        store
             .inner
             .list(None)
             .try_collect::<Vec<_>>()
             .await
-            .expect("inventory");
-        let pointer = catalog.pointer.lock().expect("pointer").clone();
-        let procedure = IcebergProcedureType::ExpireSnapshots
-            .descriptor()
-            .expect("descriptor");
-        let schema = procedure.schema();
-        let mut arguments = vec![LakeProcedureValue::Null; procedure.parameters.len()];
-        arguments[0] = LakeProcedureValue::Utf8("items".into());
-        let operation = ExpireSnapshots::from_invocation(&LakeProcedureInvocation {
-            procedure,
-            arguments,
-        })
-        .expect("operation");
-        let error = commit_snapshot_operation(&ctx, &url, &[], Some(&context), operation, schema)
-            .await
-            .expect_err("unsupported pointer authority");
-        assert!(
-            error
-                .to_string()
-                .contains("pointer-authoritative registrations"),
-            "{error}"
-        );
-        assert_eq!(catalog.attempts.load(Ordering::SeqCst), 0);
-        assert_eq!(store.puts.load(Ordering::SeqCst), 0);
-        assert!(store.deletes.lock().expect("deletes").is_empty());
-        assert_eq!(*catalog.pointer.lock().expect("pointer"), pointer);
-        assert_eq!(
-            store
-                .inner
-                .list(None)
-                .try_collect::<Vec<_>>()
+            .expect("inventory"),
+        before
+    );
+}
+
+async fn two_snapshot_pointer_fixture(
+    cas_fault: CasFault,
+) -> (
+    Arc<TestStore>,
+    Arc<PointerCatalog>,
+    Arc<TaskContext>,
+    url::Url,
+    LakehouseExecutionContext,
+    String,
+) {
+    use crate::procedure::rewrite_manifests::tests::entry;
+    use crate::spec::{
+        FormatVersion, ManifestContentType, ManifestListWriteContext, ManifestListWriter,
+        ManifestMetadata, ManifestWriter, PartitionSpec, Schema as IcebergSchema,
+    };
+
+    let url = url::Url::parse("memory://bucket/table/").expect("url");
+    let memory = Arc::new(object_store::memory::InMemory::new());
+    let store_ctx = StoreContext::new(memory.clone(), &url).expect("store");
+    let schema = IcebergSchema::builder().build().expect("schema");
+    let spec = PartitionSpec::unpartitioned_spec();
+
+    // Write two snapshots: snapshot 10 (old.parquet) and snapshot 20 (live.parquet).
+    let write_snapshot = |snap_id: i64, seq: i64, data_name: &str, manifest_name: &str, list_name: &str| {
+        let store_ctx = StoreContext::new(memory.clone(), &url).expect("store");
+        let schema = schema.clone();
+        let spec = spec.clone();
+        let data_name = data_name.to_string();
+        let manifest_name = manifest_name.to_string();
+        let list_name = list_name.to_string();
+        async move {
+            let data_rel = format!("data/{data_name}");
+            store_ctx
+                .prefixed
+                .put(&Path::from(data_rel.as_str()), b"parquet-bytes".to_vec().into())
                 .await
-                .expect("inventory"),
-            before
-        );
+                .expect("put data");
+            let mut writer = ManifestWriter::new(
+                Some(snap_id),
+                None,
+                ManifestMetadata::new(
+                    Arc::new(schema),
+                    0,
+                    spec,
+                    FormatVersion::V2,
+                    ManifestContentType::Data,
+                ),
+            );
+            let mut manifest_entry = entry(1, FormatVersion::V2);
+            manifest_entry.data_file.file_path = format!("memory://bucket/table/{data_rel}");
+            writer.add_entry(manifest_entry);
+            let manifest_bytes = writer.to_avro_bytes_v2().expect("manifest");
+            let manifest_rel = format!("metadata/{manifest_name}");
+            let manifest_uri = format!("memory://bucket/table/{manifest_rel}");
+            let mut descriptor = writer
+                .into_manifest_file(manifest_uri, 0, snap_id)
+                .expect("descriptor");
+            descriptor.manifest_length = manifest_bytes.len() as i64;
+            store_ctx
+                .prefixed
+                .put(&Path::from(manifest_rel.as_str()), manifest_bytes.into())
+                .await
+                .expect("put manifest");
+            let mut list = ManifestListWriter::new();
+            list.append(descriptor);
+            let list_bytes = list
+                .to_bytes_with_context(ManifestListWriteContext {
+                    version: FormatVersion::V2,
+                    snapshot_id: snap_id,
+                    parent_snapshot_id: (snap_id == 20).then_some(10),
+                    sequence_number: seq,
+                    first_row_id: None,
+                })
+                .expect("list");
+            let list_rel = format!("metadata/{list_name}");
+            store_ctx
+                .prefixed
+                .put(&Path::from(list_rel.as_str()), list_bytes.into())
+                .await
+                .expect("put list");
+        }
+    };
+
+    write_snapshot(10, 1, "old.parquet", "m10.avro", "snap-10.avro").await;
+    write_snapshot(20, 2, "live.parquet", "m20.avro", "snap-20.avro").await;
+
+    let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+        "format-version": 2,
+        "table-uuid": "00000000-0000-0000-0000-000000000042",
+        "location": "memory://bucket/table",
+        "last-sequence-number": 2,
+        "last-updated-ms": 2000,
+        "last-column-id": 0,
+        "current-schema-id": 0,
+        "schemas": [schema],
+        "default-spec-id": 0,
+        "partition-specs": [spec],
+        "last-partition-id": 999,
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "current-snapshot-id": 20,
+        "refs": {
+            "main": { "snapshot-id": 20, "type": "branch" }
+        },
+        "snapshots": [
+            {
+                "snapshot-id": 10,
+                "sequence-number": 1,
+                "timestamp-ms": 1000,
+                "manifest-list": "memory://bucket/table/metadata/snap-10.avro",
+                "summary": {"operation": "append"}
+            },
+            {
+                "snapshot-id": 20,
+                "parent-snapshot-id": 10,
+                "sequence-number": 2,
+                "timestamp-ms": 2000,
+                "manifest-list": "memory://bucket/table/metadata/snap-20.avro",
+                "summary": {"operation": "overwrite"}
+            }
+        ]
+    }))
+    .expect("metadata");
+
+    let initial_pointer = "memory://bucket/table/metadata/00001-base.metadata.json".to_string();
+    store_ctx
+        .prefixed
+        .put(
+            &Path::from("metadata/00001-base.metadata.json"),
+            metadata.to_json().expect("json").into(),
+        )
+        .await
+        .expect("put metadata");
+
+    let store = Arc::new(TestStore::new(memory));
+    let (store, catalog, ctx, url, _) = pointer_fixture(cas_fault, store, url, initial_pointer.clone());
+    *catalog.marker.lock().expect("marker") = Some("table_type");
+
+    let resolved = IcebergCatalogCommitCoordinator::load_gc_table(
+        ctx.as_ref(),
+        &["test".into(), "default".into(), "items".into()],
+    )
+    .await
+    .expect("resolve pointer-authoritative table");
+    assert_eq!(
+        resolved.execution.commit,
+        CommitAuthority::IcebergMetadataLocationCas
+    );
+    (store, catalog, ctx, url, resolved.execution, initial_pointer)
+}
+
+fn expire_operation(
+    older_than_us: Option<i64>,
+    retain_last: Option<i32>,
+) -> (ExpireSnapshots, datafusion::arrow::datatypes::SchemaRef) {
+    use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
+
+    use crate::procedure::descriptor::IcebergProcedureType;
+
+    let procedure = IcebergProcedureType::ExpireSnapshots
+        .descriptor()
+        .expect("descriptor");
+    let schema = procedure.schema();
+    let mut arguments = vec![LakeProcedureValue::Null; procedure.parameters.len()];
+    arguments[0] = LakeProcedureValue::Utf8("items".into());
+    if let Some(ts) = older_than_us {
+        arguments[1] = LakeProcedureValue::TimestampMicros(ts);
     }
+    if let Some(retain) = retain_last {
+        arguments[2] = LakeProcedureValue::Int32(retain);
+    }
+    let operation = ExpireSnapshots::from_invocation(&LakeProcedureInvocation {
+        procedure,
+        arguments,
+    })
+    .expect("operation");
+    (operation, schema)
+}
+
+fn expiration_counts(batch: &RecordBatch) -> [i64; 6] {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::Int64Type;
+
+    std::array::from_fn(|i| batch.column(i).as_primitive::<Int64Type>().value(0))
+}
+
+#[tokio::test]
+async fn expiration_succeeds_on_pointer_authoritative_catalog() {
+    let (store, catalog, ctx, url, context, initial_pointer) =
+        two_snapshot_pointer_fixture(CasFault::None).await;
+    let (operation, schema) = expire_operation(Some(5_000_000), Some(1));
+    let output = commit_snapshot_operation(&ctx, &url, &[], Some(&context), operation, schema)
+        .await
+        .expect("expire_snapshots on pointer-authoritative catalog");
+
+    // 1 data file, 0 pos deletes, 0 eq deletes, 1 manifest, 1 manifest list, 0 stats
+    assert_eq!(expiration_counts(&output), [1, 0, 0, 1, 1, 0]);
+    assert_eq!(catalog.attempts.load(Ordering::SeqCst), 1);
+
+    let new_pointer = catalog.pointer.lock().expect("pointer").clone();
+    assert_ne!(new_pointer, initial_pointer);
+    assert!(new_pointer.contains("/metadata/00002-"), "{new_pointer}");
+
+    // Verify new metadata has only snapshot 20 and records the old metadata in metadata-log.
+    let store_ctx = StoreContext::new(store.inner.clone(), &url).expect("store");
+    let (_, new_path) = store_ctx.resolve(&new_pointer).expect("resolve");
+    let bytes = store
+        .inner
+        .get(&new_path)
+        .await
+        .expect("get new metadata")
+        .bytes()
+        .await
+        .expect("bytes");
+    let committed = TableMetadata::from_json(&bytes).expect("parse metadata");
+    assert_eq!(committed.snapshots.len(), 1);
+    assert_eq!(committed.snapshots[0].snapshot_id, 20);
+    assert!(
+        committed
+            .metadata_log
+            .iter()
+            .any(|entry| entry.metadata_file == initial_pointer)
+    );
+
+    // Expired files are deleted; live files and metadata files remain.
+    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_err());
+    assert!(store.inner.head(&Path::from("table/metadata/m10.avro")).await.is_err());
+    assert!(store.inner.head(&Path::from("table/metadata/snap-10.avro")).await.is_err());
+    assert!(store.inner.head(&Path::from("table/data/live.parquet")).await.is_ok());
+    assert!(store.inner.head(&Path::from("table/metadata/m20.avro")).await.is_ok());
+    assert!(store.inner.head(&Path::from("table/metadata/snap-20.avro")).await.is_ok());
+}
+
+#[tokio::test]
+async fn expiration_respects_retain_last_and_older_than_on_pointer_authoritative_catalog() {
+    // retain_last = 2 retains both snapshots -> no catalog mutation, no deletions.
+    let (store, catalog, ctx, url, context, initial_pointer) =
+        two_snapshot_pointer_fixture(CasFault::None).await;
+    let (operation, schema) = expire_operation(Some(5_000_000), Some(2));
+    let output = commit_snapshot_operation(&ctx, &url, &[], Some(&context), operation, schema)
+        .await
+        .expect("retain_last=2");
+    assert_eq!(expiration_counts(&output), [0, 0, 0, 0, 0, 0]);
+    assert_eq!(catalog.attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(*catalog.pointer.lock().expect("pointer"), initial_pointer);
+    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_ok());
+
+    // older_than before snapshot 10 timestamp (1000ms = 1_000_000us) -> nothing expires.
+    let (operation, schema) = expire_operation(Some(500_000), Some(1));
+    let output = commit_snapshot_operation(&ctx, &url, &[], Some(&context), operation, schema)
+        .await
+        .expect("older_than before all snapshots");
+    assert_eq!(expiration_counts(&output), [0, 0, 0, 0, 0, 0]);
+    assert_eq!(catalog.attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(*catalog.pointer.lock().expect("pointer"), initial_pointer);
+    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_ok());
+}
+
+#[tokio::test]
+async fn expiration_retries_cas_conflict_and_handles_exhausted_conflict_on_pointer_authoritative_catalog() {
+    // 1 conflict -> cleans up unpublished metadata and succeeds on retry.
+    let (store, catalog, ctx, url, context, initial_pointer) =
+        two_snapshot_pointer_fixture(CasFault::Conflicts(1)).await;
+    let (operation, schema) = expire_operation(Some(5_000_000), Some(1));
+    let output = commit_snapshot_operation(&ctx, &url, &[], Some(&context), operation, schema)
+        .await
+        .expect("succeeds after 1 CAS conflict");
+    assert_eq!(expiration_counts(&output), [1, 0, 0, 1, 1, 0]);
+    assert_eq!(catalog.attempts.load(Ordering::SeqCst), 2);
+    assert_ne!(*catalog.pointer.lock().expect("pointer"), initial_pointer);
+    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_err());
+    assert!(store.inner.head(&Path::from("table/data/live.parquet")).await.is_ok());
+
+    // Exhausted conflicts -> fails cleanly, preserves pointer and all files.
+    let (store, catalog, ctx, url, context, initial_pointer) =
+        two_snapshot_pointer_fixture(CasFault::Conflicts(MAX_PROCEDURE_COMMIT_RETRIES)).await;
+    let (operation, schema) = expire_operation(Some(5_000_000), Some(1));
+    let error = commit_snapshot_operation(&ctx, &url, &[], Some(&context), operation, schema)
+        .await
+        .expect_err("exhausted CAS conflicts");
+    assert!(error.to_string().contains("concurrent metadata updates"), "{error}");
+    assert_eq!(
+        catalog.attempts.load(Ordering::SeqCst),
+        MAX_PROCEDURE_COMMIT_RETRIES
+    );
+    assert_eq!(*catalog.pointer.lock().expect("pointer"), initial_pointer);
+    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_ok());
+    assert!(store.inner.head(&Path::from("table/data/live.parquet")).await.is_ok());
+}
+
+#[tokio::test]
+async fn expiration_unknown_cas_outcome_preserves_files_on_pointer_authoritative_catalog() {
+    let (store, catalog, ctx, url, context, _) =
+        two_snapshot_pointer_fixture(CasFault::LostAck).await;
+    let (operation, schema) = expire_operation(Some(5_000_000), Some(1));
+    let error = commit_snapshot_operation(&ctx, &url, &[], Some(&context), operation, schema)
+        .await
+        .expect_err("lost ack");
+    assert!(
+        error
+            .to_string()
+            .contains("injected lost pointer acknowledgement"),
+        "{error}"
+    );
+    assert_eq!(catalog.attempts.load(Ordering::SeqCst), 1);
+    // Unknown commit state must NOT delete any data, manifest, or newly written metadata files.
+    assert!(store.deletes.lock().expect("deletes").is_empty());
+    assert!(store.inner.head(&Path::from("table/data/old.parquet")).await.is_ok());
+    assert!(store.inner.head(&Path::from("table/data/live.parquet")).await.is_ok());
 }
 
 async fn assert_pointer_is_readable(store: &TestStore, catalog: &PointerCatalog, url: &url::Url) {

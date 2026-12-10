@@ -2312,4 +2312,57 @@ mod tests {
 
         assert_eq!(timeout, Duration::from_secs(12));
     }
+
+    #[test]
+    fn test_hms_iceberg_table_resolves_metadata_location_cas_for_maintenance() {
+        let metadata_location = "s3://bucket/db/items/metadata/00001-uuid.metadata.json";
+        let mut parameters = std::collections::HashMap::new();
+        parameters.insert("table_type".to_string(), "ICEBERG".to_string());
+        parameters.insert(
+            "metadata_location".to_string(),
+            metadata_location.to_string(),
+        );
+        let hms_table = sail_common_hms::hms::Table {
+            table_name: Some("items".to_string()),
+            db_name: Some("db".to_string()),
+            table_type: Some("EXTERNAL_TABLE".to_string()),
+            sd: Some(sail_common_hms::hms::StorageDescriptor {
+                location: Some("s3://bucket/db/items".to_string()),
+                ..Default::default()
+            }),
+            parameters: Some(parameters),
+            ..Default::default()
+        };
+        let database = sail_catalog::provider::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let status = crate::convert::table_to_status("hms", &database, &hms_table).unwrap();
+        let resolved = sail_catalog::lakehouse::resolve_lakehouse_table_status(
+            "hms",
+            vec!["hms".into(), "db".into(), "items".into()],
+            &status,
+            sail_common_datafusion::catalog::LakehouseOperation::Maintenance,
+            &[sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration],
+        );
+        assert_eq!(
+            resolved.execution.format,
+            sail_common_datafusion::catalog::LakehouseFormat::Iceberg
+        );
+        assert_eq!(
+            resolved.execution.commit,
+            sail_common_datafusion::catalog::CommitAuthority::IcebergMetadataLocationCas
+        );
+        assert_eq!(
+            resolved.execution.pointer,
+            sail_common_datafusion::catalog::MetadataPointerAuthority::CatalogPropertyCas
+        );
+        assert_eq!(
+            sail_common_datafusion::catalog::managed::metadata_location_value(
+                resolved
+                    .status
+                    .display_properties
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+            ),
+            Some(metadata_location)
+        );
+    }
 }

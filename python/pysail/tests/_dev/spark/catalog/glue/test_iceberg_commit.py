@@ -283,7 +283,10 @@ def test_positional_insert_follows_iceberg_schema_order(spark, moto_endpoint, tm
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-def test_expiration_rejects_glue_without_mutation(spark, moto_endpoint, tmp_path):
+def test_expire_snapshots_and_remove_orphan_files_on_glue(spark, moto_endpoint, tmp_path):
+    import os
+    import time
+
     database = "glue_expiration_db"
     name = f"{database}.items"
     spark.sql(f"CREATE DATABASE {database}")
@@ -291,13 +294,38 @@ def test_expiration_rejects_glue_without_mutation(spark, moto_endpoint, tmp_path
         spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
         spark.sql(f"INSERT INTO {name} VALUES (1)")
         spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+        before_location = _metadata_location(moto_endpoint, database, "items")
+        result = spark.sql(
+            f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
+        ).first()
+        assert result["deleted_data_files_count"] == 1
+        assert result["deleted_manifest_files_count"] >= 1
+        assert result["deleted_manifest_lists_count"] >= 1
+        after_location = _metadata_location(moto_endpoint, database, "items")
+        assert after_location != before_location
+        _assert_uuid_metadata_location(after_location)
         client = _glue_client(moto_endpoint)
-        before = client.get_table(DatabaseName=database, Name="items")["Table"]
-        files = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
-        with pytest.raises(Exception, match="pointer-authoritative registrations"):
-            spark.sql(f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01')").collect()
-        assert client.get_table(DatabaseName=database, Name="items")["Table"] == before
-        assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files
+        params = client.get_table(DatabaseName=database, Name="items")["Table"]["Parameters"]
+        assert params.get("previous_metadata_location") == before_location
+        assert [row.id for row in spark.table(name).collect()] == [2]
+
+        # Verify remove_orphan_files (dry_run and delete) on the Glue table.
+        orphan = tmp_path / "data" / "orphan.parquet"
+        orphan.write_bytes(b"orphan")
+        old_time = time.time() - 4 * 24 * 60 * 60
+        os.utime(orphan, (old_time, old_time))
+
+        dry_run_rows = spark.sql(
+            f"CALL system.remove_orphan_files('{name}', dry_run => true)"
+        ).collect()
+        assert any(row["orphan_file_location"].endswith("orphan.parquet") for row in dry_run_rows)
+        assert orphan.exists()
+
+        deleted_rows = spark.sql(
+            f"CALL system.remove_orphan_files('{name}', dry_run => false)"
+        ).collect()
+        assert any(row["orphan_file_location"].endswith("orphan.parquet") for row in deleted_rows)
+        assert not orphan.exists()
         assert [row.id for row in spark.table(name).collect()] == [2]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
