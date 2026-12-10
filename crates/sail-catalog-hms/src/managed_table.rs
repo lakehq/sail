@@ -78,6 +78,7 @@ pub(crate) async fn alter_table_with_lock(
             &session.client,
             db_name,
             table_name,
+            session.default_catalog.as_deref(),
             "Failed to fetch HMS table for locked alter",
         )
         .await?;
@@ -90,6 +91,7 @@ pub(crate) async fn alter_table_with_lock(
             db_name,
             table_name,
             hms_table,
+            session.default_catalog.as_deref(),
         )
         .await
     }
@@ -136,6 +138,7 @@ pub(crate) async fn replace_table_with_lock(
             &session.client,
             db_name,
             table_name,
+            session.default_catalog.as_deref(),
             "Failed to fetch HMS table for locked replacement",
         )
         .await
@@ -186,6 +189,7 @@ pub(crate) async fn replace_table_with_lock(
             db_name,
             table_name,
             hms_table,
+            session.default_catalog.as_deref(),
         )
         .await
     }

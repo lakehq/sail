@@ -63,6 +63,7 @@ struct HmsEndpoint {
 pub(crate) struct HmsSessionClient {
     pub(crate) client: ThriftHiveMetastoreClient,
     pub(crate) version: HmsProtocolVersion,
+    pub(crate) default_catalog: Option<String>,
 }
 
 #[derive(Clone)]
@@ -485,7 +486,12 @@ impl HmsCatalogProvider {
             HmsVersionConfig::Pinned(version) => version,
             HmsVersionConfig::Auto => version::detect_version(&client).await?,
         };
-        Ok(HmsSessionClient { client, version })
+        let default_catalog = version::resolve_default_catalog(version, &client).await?;
+        Ok(HmsSessionClient {
+            client,
+            version,
+            default_catalog,
+        })
     }
 
     pub(crate) async fn current_client(&self) -> CatalogResult<(usize, HmsSessionClient)> {
@@ -607,6 +613,7 @@ impl HmsCatalogProvider {
                     &db_name,
                     &table_name,
                     table,
+                    session.default_catalog.as_deref(),
                     CatalogObject::Table,
                     if_not_exists,
                     attempt,
@@ -636,6 +643,7 @@ impl HmsCatalogProvider {
                     &session.client,
                     &db_name,
                     &table_name,
+                    session.default_catalog.as_deref(),
                     "Failed to fetch HMS table",
                 )
                 .await
@@ -663,8 +671,14 @@ impl HmsCatalogProvider {
             let db_name = db_name_owned.clone();
             let tbl_names = tbl_names.clone();
             async move {
-                version::get_tables_by_name(session.version, &session.client, &db_name, tbl_names)
-                    .await
+                version::get_tables_by_name(
+                    session.version,
+                    &session.client,
+                    &db_name,
+                    tbl_names,
+                    session.default_catalog.as_deref(),
+                )
+                .await
             }
         })
         .await
@@ -802,6 +816,7 @@ impl CatalogProvider for HmsCatalogProvider {
                     &session.client,
                     database,
                     &db_name,
+                    session.default_catalog.as_deref(),
                     if_not_exists,
                     attempt,
                 )
@@ -820,7 +835,13 @@ impl CatalogProvider for HmsCatalogProvider {
             .with_failover(|session| {
                 let db_name = db_name.clone();
                 async move {
-                    version::get_database(session.version, &session.client, &db_name).await
+                    version::get_database(
+                        session.version,
+                        &session.client,
+                        &db_name,
+                        session.default_catalog.as_deref(),
+                    )
+                    .await
                 }
             })
             .await?;
@@ -878,6 +899,7 @@ impl CatalogProvider for HmsCatalogProvider {
                     session.version,
                     &session.client,
                     &db_name,
+                    session.default_catalog.as_deref(),
                     false,
                     options.cascade,
                     options.if_exists,
@@ -1238,6 +1260,7 @@ impl CatalogProvider for HmsCatalogProvider {
                 &db_name,
                 table,
                 hms_table,
+                session.default_catalog.as_deref(),
             )
             .await
             {
@@ -1448,8 +1471,15 @@ impl CatalogProvider for HmsCatalogProvider {
         // Replaying ALTER after losing its acknowledgement can rename a different table
         // that has since acquired the old name. Retry only the readback.
         let (_, session) = self.current_client().await?;
-        match version::alter_table(session.version, &session.client, &db_name, table, metadata)
-            .await
+        match version::alter_table(
+            session.version,
+            &session.client,
+            &db_name,
+            table,
+            metadata,
+            session.default_catalog.as_deref(),
+        )
+        .await
         {
             Err(error) if Self::should_retry(&error) => {
                 let original = self.fetch_hms_table(database, table).await;
@@ -1501,6 +1531,7 @@ impl CatalogProvider for HmsCatalogProvider {
                     &session.client,
                     &db_name,
                     &table_name,
+                    session.default_catalog.as_deref(),
                     "Failed to fetch HMS table for alter",
                 )
                 .await?;
@@ -1512,6 +1543,7 @@ impl CatalogProvider for HmsCatalogProvider {
                     &db_name,
                     &table_name,
                     hms_table,
+                    session.default_catalog.as_deref(),
                 )
                 .await
             }
@@ -1557,6 +1589,7 @@ impl CatalogProvider for HmsCatalogProvider {
                     &db_name,
                     &view,
                     table,
+                    session.default_catalog.as_deref(),
                     CatalogObject::View,
                     if_not_exists,
                     attempt,

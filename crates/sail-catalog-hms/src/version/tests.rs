@@ -21,8 +21,9 @@ use tokio::io::{BufReader, DuplexStream};
 use tokio::sync::{Mutex, mpsc};
 
 use super::{
-    HmsProtocolVersion, HmsVersionConfig, alter_table, create_table, detect_version, drop_database,
-    get_database, get_table, get_tables_by_name,
+    HmsProtocolVersion, HmsVersionConfig, alter_table, create_database, create_table,
+    detect_version, drop_database, get_database, get_table, get_tables_by_name,
+    resolve_default_catalog,
 };
 
 struct TestConnector {
@@ -112,10 +113,11 @@ fn spawn_mock_server(
                     seen.lock().await.push(header.name.clone());
 
                     let reply = match (supported_version, header.name.as_str()) {
-                        (HmsProtocolVersion::V4, "get_database_req")
-                        | (HmsProtocolVersion::V2 | HmsProtocolVersion::V3, "get_database") => {
+                        (HmsProtocolVersion::V4, "get_database_req") | (_, "get_database") => {
                             let db = Database {
                                 name: Some("default".to_string()),
+                                catalog_name: (supported_version == HmsProtocolVersion::V4)
+                                    .then(|| "custom_cat".to_string()),
                                 ..Default::default()
                             };
                             encode_ok_reply(&header.name, header.sequence_number, |p| {
@@ -127,6 +129,9 @@ fn spawn_mock_server(
                                 db.write_to_out_protocol(p)?;
                                 p.write_field_end()
                             })
+                        }
+                        (_, "create_database") => {
+                            encode_ok_reply(&header.name, header.sequence_number, |_| Ok(()))
                         }
                         (HmsProtocolVersion::V3 | HmsProtocolVersion::V4, "get_catalogs") => {
                             let resp = GetCatalogsResponse {
@@ -381,22 +386,66 @@ async fn test_version_routing_selects_expected_rpcs() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let server = spawn_mock_server(peers, version, seen.clone());
 
-        let db = get_database(version, &client, "default").await.unwrap();
+        let default_catalog = resolve_default_catalog(version, &client).await.unwrap();
+        if version == HmsProtocolVersion::V4 {
+            assert_eq!(default_catalog.as_deref(), Some("custom_cat"));
+            // Clear the probe method recorded during resolve_default_catalog before checking routed RPCs.
+            seen.lock().await.clear();
+        } else {
+            assert!(default_catalog.is_none());
+        }
+
+        create_database(
+            &client,
+            Database {
+                name: Some("default".to_string()),
+                ..Default::default()
+            },
+            "default",
+            default_catalog.as_deref(),
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+
+        let db = get_database(version, &client, "default", default_catalog.as_deref())
+            .await
+            .unwrap();
         assert_eq!(db.name.as_deref(), Some("default"));
 
-        let table = get_table(version, &client, "default", "orders", "fetch")
-            .await
-            .unwrap();
+        let table = get_table(
+            version,
+            &client,
+            "default",
+            "orders",
+            default_catalog.as_deref(),
+            "fetch",
+        )
+        .await
+        .unwrap();
         assert_eq!(table.table_name.as_deref(), Some("orders"));
 
-        let empty = get_tables_by_name(version, &client, "default", vec![])
-            .await
-            .unwrap();
+        let empty = get_tables_by_name(
+            version,
+            &client,
+            "default",
+            vec![],
+            default_catalog.as_deref(),
+        )
+        .await
+        .unwrap();
         assert!(empty.is_empty());
 
-        let tables = get_tables_by_name(version, &client, "default", vec!["orders".to_string()])
-            .await
-            .unwrap();
+        let tables = get_tables_by_name(
+            version,
+            &client,
+            "default",
+            vec!["orders".to_string()],
+            default_catalog.as_deref(),
+        )
+        .await
+        .unwrap();
         assert_eq!(tables.len(), 1);
 
         create_table(
@@ -405,6 +454,7 @@ async fn test_version_routing_selects_expected_rpcs() {
             "default",
             "orders",
             table.clone(),
+            default_catalog.as_deref(),
             CatalogObject::Table,
             false,
             0,
@@ -412,16 +462,34 @@ async fn test_version_routing_selects_expected_rpcs() {
         .await
         .unwrap();
 
-        alter_table(version, &client, "default", "orders", table)
-            .await
-            .unwrap();
+        alter_table(
+            version,
+            &client,
+            "default",
+            "orders",
+            table,
+            default_catalog.as_deref(),
+        )
+        .await
+        .unwrap();
 
-        drop_database(version, &client, "default", false, false, false, 0)
-            .await
-            .unwrap();
+        drop_database(
+            version,
+            &client,
+            "default",
+            default_catalog.as_deref(),
+            false,
+            false,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
 
         let methods = seen.lock().await.clone();
-        assert_eq!(methods, expected_methods, "mismatch for HMS {version}");
+        let mut expected = vec!["create_database"];
+        expected.extend(expected_methods);
+        assert_eq!(methods, expected, "mismatch for HMS {version}");
         server.abort();
     }
 }

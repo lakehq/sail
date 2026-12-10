@@ -161,9 +161,12 @@ def hms_database(
     safe = re.sub(r"[^0-9A-Za-z_]+", "_", test).strip("_").lower()
     digest = hashlib.sha1(request.node.nodeid.encode(), usedforsecurity=False).hexdigest()[:10]
     database = f"delta_{safe[:40]}_{digest}"
-    location = (hms_version_target.warehouse_dir / database).as_uri()
+    db_dir = hms_version_target.warehouse_dir / database
+    location = db_dir.as_uri()
 
     spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+    db_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(db_dir, 0o1777)  # noqa: S103
     spark.sql(f"CREATE DATABASE {database} LOCATION '{location}'")
     yield database
     spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")

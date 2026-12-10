@@ -40,7 +40,7 @@ pub(super) async fn get_table(
     table_name: &str,
     context: &str,
 ) -> CatalogResult<Table> {
-    get_table_req(client, db_name, table_name, context).await
+    get_table_req(client, db_name, table_name, None, context).await
 }
 
 pub(super) async fn get_tables_by_name(
@@ -48,7 +48,7 @@ pub(super) async fn get_tables_by_name(
     db_name: &str,
     table_names: Vec<String>,
 ) -> CatalogResult<Vec<Table>> {
-    get_tables_by_name_req(client, db_name, table_names).await
+    get_tables_by_name_req(client, db_name, table_names, None).await
 }
 
 pub(super) async fn create_table(

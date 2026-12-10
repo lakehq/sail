@@ -11,18 +11,28 @@ use sail_common_hms::hms::{
 };
 use sail_thrift::MaybeException;
 
-use super::{get_table_req, get_tables_by_name_req, hms_client_error};
+use super::{DEFAULT_HMS_CATALOG, get_table_req, get_tables_by_name_req, hms_client_error};
 
-const DEFAULT_HMS_CATALOG: &str = "hive";
+fn catalog_name(default_catalog: Option<&str>) -> String {
+    default_catalog.unwrap_or(DEFAULT_HMS_CATALOG).to_string()
+}
+
+fn with_catalog(mut table: Table, default_catalog: Option<&str>) -> Table {
+    if table.cat_name.is_none() {
+        table.cat_name = Some(catalog_name(default_catalog));
+    }
+    table
+}
 
 pub(super) async fn get_database(
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
+    default_catalog: Option<&str>,
 ) -> CatalogResult<Database> {
     match client
         .get_database_req(GetDatabaseRequest {
             name: Some(db_name.to_string()),
-            catalog_name: Some(DEFAULT_HMS_CATALOG.to_string()),
+            catalog_name: Some(catalog_name(default_catalog)),
             ..Default::default()
         })
         .await
@@ -44,6 +54,7 @@ pub(super) async fn get_database(
 pub(super) async fn drop_database(
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
+    default_catalog: Option<&str>,
     delete_data: bool,
     cascade: bool,
     if_exists: bool,
@@ -53,7 +64,7 @@ pub(super) async fn drop_database(
     match client
         .drop_database_req(DropDatabaseRequest {
             name: db_name.to_string(),
-            catalog_name: Some(DEFAULT_HMS_CATALOG.to_string()),
+            catalog_name: Some(catalog_name(default_catalog)),
             ignore_unknown_db,
             delete_data,
             cascade,
@@ -86,17 +97,21 @@ pub(super) async fn get_table(
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
     table_name: &str,
+    default_catalog: Option<&str>,
     context: &str,
 ) -> CatalogResult<Table> {
-    get_table_req(client, db_name, table_name, context).await
+    let cat = catalog_name(default_catalog);
+    get_table_req(client, db_name, table_name, Some(&cat), context).await
 }
 
 pub(super) async fn get_tables_by_name(
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
     table_names: Vec<String>,
+    default_catalog: Option<&str>,
 ) -> CatalogResult<Vec<Table>> {
-    get_tables_by_name_req(client, db_name, table_names).await
+    let cat = catalog_name(default_catalog);
+    get_tables_by_name_req(client, db_name, table_names, Some(&cat)).await
 }
 
 pub(super) async fn create_table(
@@ -104,6 +119,7 @@ pub(super) async fn create_table(
     db_name: &str,
     table_name: &str,
     table: Table,
+    default_catalog: Option<&str>,
     object: CatalogObject,
     if_not_exists: bool,
     attempt: usize,
@@ -114,7 +130,7 @@ pub(super) async fn create_table(
     };
     match client
         .create_table_req(CreateTableRequest {
-            table,
+            table: with_catalog(table, default_catalog),
             env_context: None,
             primary_keys: None,
             foreign_keys: None,
@@ -147,10 +163,11 @@ pub(super) async fn create_table_once(
     db_name: &str,
     table_name: &str,
     table: Table,
+    default_catalog: Option<&str>,
 ) -> CatalogResult<()> {
     match client
         .create_table_req(CreateTableRequest {
-            table,
+            table: with_catalog(table, default_catalog),
             env_context: None,
             primary_keys: None,
             foreign_keys: None,
@@ -180,10 +197,13 @@ pub(super) async fn alter_table(
     db_name: &str,
     table_name: &str,
     table: Table,
+    default_catalog: Option<&str>,
 ) -> CatalogResult<()> {
+    let cat = catalog_name(default_catalog);
+    let table = with_catalog(table, default_catalog);
     match client
         .alter_table_req(AlterTableRequest {
-            cat_name: Some(DEFAULT_HMS_CATALOG.to_string()),
+            cat_name: Some(cat),
             db_name: db_name.to_string(),
             table_name: table_name.to_string(),
             table,

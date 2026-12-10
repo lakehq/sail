@@ -113,6 +113,55 @@ pub(crate) fn hms_client_error(context: &str, error: ClientError) -> CatalogErro
     }
 }
 
+/// Default catalog name used by Hive Metastore when none can be queried from the server.
+pub(crate) const DEFAULT_HMS_CATALOG: &str = "hive";
+
+/// Resolves the server's default HMS catalog name for V4 RPCs.
+///
+/// Hive 4.x `*_req` RPCs require a consistent catalog name across database and table
+/// operations. Legacy `get_database` resolves the server's configured
+/// `metastore.catalog.default` and populates `Database.catalog_name`, so querying
+/// `"default"` (or the first existing database) discovers the active server default
+/// instead of assuming `"hive"`.
+pub(crate) async fn resolve_default_catalog(
+    version: HmsProtocolVersion,
+    client: &ThriftHiveMetastoreClient,
+) -> CatalogResult<Option<String>> {
+    if version != HmsProtocolVersion::V4 {
+        return Ok(None);
+    }
+
+    match client.get_database("default".to_string()).await {
+        Ok(MaybeException::Ok(db)) => {
+            return Ok(Some(
+                db.catalog_name
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| DEFAULT_HMS_CATALOG.to_string()),
+            ));
+        }
+        Ok(MaybeException::Exception(_)) => {}
+        Err(err) if err.is_unknown_method() => {
+            return Ok(Some(DEFAULT_HMS_CATALOG.to_string()));
+        }
+        Err(err) => {
+            return Err(hms_client_error(
+                "Failed to resolve HMS default catalog via get_database",
+                err,
+            ));
+        }
+    }
+
+    if let Ok(MaybeException::Ok(databases)) = client.get_all_databases().await
+        && let Some(first_db) = databases.into_iter().next()
+        && let Ok(MaybeException::Ok(db)) = client.get_database(first_db).await
+        && let Some(catalog) = db.catalog_name.filter(|c| !c.is_empty())
+    {
+        return Ok(Some(catalog));
+    }
+
+    Ok(Some(DEFAULT_HMS_CATALOG.to_string()))
+}
+
 /// Probes the connected HMS server to determine its protocol version.
 ///
 /// Detection uses lightweight, read-only RPC capability probes:
@@ -125,7 +174,7 @@ pub(crate) async fn detect_version(
     match client
         .get_database_req(GetDatabaseRequest {
             name: Some("default".to_string()),
-            catalog_name: Some("hive".to_string()),
+            catalog_name: Some(DEFAULT_HMS_CATALOG.to_string()),
             ..Default::default()
         })
         .await
@@ -156,11 +205,17 @@ pub(crate) async fn detect_version(
 
 pub(crate) async fn create_database(
     client: &ThriftHiveMetastoreClient,
-    database: Database,
+    mut database: Database,
     db_name: &str,
+    default_catalog: Option<&str>,
     if_not_exists: bool,
     attempt: usize,
 ) -> CatalogResult<()> {
+    if database.catalog_name.is_none()
+        && let Some(catalog) = default_catalog
+    {
+        database.catalog_name = Some(catalog.to_string());
+    }
     match client.create_database(database).await {
         Ok(MaybeException::Ok(())) => Ok(()),
         Ok(MaybeException::Exception(ThriftHiveMetastoreCreateDatabaseException::O1(_)))
@@ -352,11 +407,12 @@ pub(crate) async fn get_database(
     version: HmsProtocolVersion,
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
+    default_catalog: Option<&str>,
 ) -> CatalogResult<Database> {
     match version {
         HmsProtocolVersion::V2 => v2::get_database(client, db_name).await,
         HmsProtocolVersion::V3 => v3::get_database(client, db_name).await,
-        HmsProtocolVersion::V4 => v4::get_database(client, db_name).await,
+        HmsProtocolVersion::V4 => v4::get_database(client, db_name, default_catalog).await,
     }
 }
 
@@ -364,6 +420,7 @@ pub(crate) async fn drop_database(
     version: HmsProtocolVersion,
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
+    default_catalog: Option<&str>,
     delete_data: bool,
     cascade: bool,
     if_exists: bool,
@@ -377,7 +434,16 @@ pub(crate) async fn drop_database(
             v3::drop_database(client, db_name, delete_data, cascade, if_exists, attempt).await
         }
         HmsProtocolVersion::V4 => {
-            v4::drop_database(client, db_name, delete_data, cascade, if_exists, attempt).await
+            v4::drop_database(
+                client,
+                db_name,
+                default_catalog,
+                delete_data,
+                cascade,
+                if_exists,
+                attempt,
+            )
+            .await
         }
     }
 }
@@ -387,12 +453,15 @@ pub(crate) async fn get_table(
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
     table_name: &str,
+    default_catalog: Option<&str>,
     context: &str,
 ) -> CatalogResult<Table> {
     match version {
         HmsProtocolVersion::V2 => v2::get_table(client, db_name, table_name, context).await,
         HmsProtocolVersion::V3 => v3::get_table(client, db_name, table_name, context).await,
-        HmsProtocolVersion::V4 => v4::get_table(client, db_name, table_name, context).await,
+        HmsProtocolVersion::V4 => {
+            v4::get_table(client, db_name, table_name, default_catalog, context).await
+        }
     }
 }
 
@@ -401,6 +470,7 @@ pub(crate) async fn get_tables_by_name(
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
     table_names: Vec<String>,
+    default_catalog: Option<&str>,
 ) -> CatalogResult<Vec<Table>> {
     if table_names.is_empty() {
         return Ok(Vec::new());
@@ -408,16 +478,20 @@ pub(crate) async fn get_tables_by_name(
     match version {
         HmsProtocolVersion::V2 => v2::get_tables_by_name(client, db_name, table_names).await,
         HmsProtocolVersion::V3 => v3::get_tables_by_name(client, db_name, table_names).await,
-        HmsProtocolVersion::V4 => v4::get_tables_by_name(client, db_name, table_names).await,
+        HmsProtocolVersion::V4 => {
+            v4::get_tables_by_name(client, db_name, table_names, default_catalog).await
+        }
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn create_table(
     version: HmsProtocolVersion,
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
     table_name: &str,
     table: Table,
+    default_catalog: Option<&str>,
     object: CatalogObject,
     if_not_exists: bool,
     attempt: usize,
@@ -453,6 +527,7 @@ pub(crate) async fn create_table(
                 db_name,
                 table_name,
                 table,
+                default_catalog,
                 object,
                 if_not_exists,
                 attempt,
@@ -468,11 +543,14 @@ pub(crate) async fn create_table_once(
     db_name: &str,
     table_name: &str,
     table: Table,
+    default_catalog: Option<&str>,
 ) -> CatalogResult<()> {
     match version {
         HmsProtocolVersion::V2 => v2::create_table_once(client, db_name, table_name, table).await,
         HmsProtocolVersion::V3 => v3::create_table_once(client, db_name, table_name, table).await,
-        HmsProtocolVersion::V4 => v4::create_table_once(client, db_name, table_name, table).await,
+        HmsProtocolVersion::V4 => {
+            v4::create_table_once(client, db_name, table_name, table, default_catalog).await
+        }
     }
 }
 
@@ -482,11 +560,14 @@ pub(crate) async fn alter_table(
     db_name: &str,
     table_name: &str,
     table: Table,
+    default_catalog: Option<&str>,
 ) -> CatalogResult<()> {
     match version {
         HmsProtocolVersion::V2 => v2::alter_table(client, db_name, table_name, table).await,
         HmsProtocolVersion::V3 => v3::alter_table(client, db_name, table_name, table).await,
-        HmsProtocolVersion::V4 => v4::alter_table(client, db_name, table_name, table).await,
+        HmsProtocolVersion::V4 => {
+            v4::alter_table(client, db_name, table_name, table, default_catalog).await
+        }
     }
 }
 
@@ -552,6 +633,7 @@ pub(super) async fn get_table_req(
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
     table_name: &str,
+    cat_name: Option<&str>,
     context: &str,
 ) -> CatalogResult<Table> {
     use sail_common_hms::hms::{GetTableRequest, ThriftHiveMetastoreGetTableReqException};
@@ -561,7 +643,7 @@ pub(super) async fn get_table_req(
             db_name: db_name.to_string(),
             tbl_name: table_name.to_string(),
             capabilities: None,
-            cat_name: None,
+            cat_name: cat_name.map(ToString::to_string),
         })
         .await
     {
@@ -583,6 +665,7 @@ pub(super) async fn get_tables_by_name_req(
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
     table_names: Vec<String>,
+    cat_name: Option<&str>,
 ) -> CatalogResult<Vec<Table>> {
     use sail_common_hms::hms::GetTablesRequest;
 
@@ -591,7 +674,7 @@ pub(super) async fn get_tables_by_name_req(
             db_name: db_name.to_string(),
             tbl_names: Some(table_names),
             capabilities: None,
-            cat_name: None,
+            cat_name: cat_name.map(ToString::to_string),
         })
         .await
     {
