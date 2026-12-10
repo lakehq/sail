@@ -18,6 +18,7 @@ use sail_common_datafusion::lakeprocedure::{
 mod add_files;
 mod arguments;
 mod cherrypick;
+mod create_changelog_view;
 mod descriptor;
 mod expire_snapshots;
 mod import_schema;
@@ -165,9 +166,16 @@ impl LakeProcedureProvider for IcebergLakeSource {
         let implementation = LogicalPlan::Extension(Extension {
             node: Arc::new(IcebergProcedureNode::try_new(call.clone(), planned_table)?),
         });
-        Ok(match call.invocation.procedure.access {
-            LakeProcedureAccess::MetadataRead => LakeProcedurePlan::distributed(implementation),
-            LakeProcedureAccess::MetadataCommit => LakeProcedurePlan::coordinator(implementation),
+        Ok(match (procedure_type, call.invocation.procedure.access) {
+            (IcebergProcedureType::CreateChangelogView, _) => {
+                LakeProcedurePlan::coordinator(implementation)
+            }
+            (_, LakeProcedureAccess::MetadataRead) => {
+                LakeProcedurePlan::distributed(implementation)
+            }
+            (_, LakeProcedureAccess::MetadataCommit) => {
+                LakeProcedurePlan::coordinator(implementation)
+            }
         })
     }
 }
@@ -228,6 +236,9 @@ pub(crate) async fn execute_iceberg_procedure(
                 invocation.procedure.schema(),
             )
             .await
+        }
+        IcebergProcedureType::CreateChangelogView => {
+            create_changelog_view::execute(ctx, &table, &table_url, &invocation).await
         }
         IcebergProcedureType::AncestorsOf => {
             let metadata =
@@ -455,6 +466,7 @@ mod tests {
                 "ancestors_of",
                 "register_table",
                 "publish_changes",
+                "create_changelog_view",
                 "rewrite_position_delete_files",
                 "fast_forward",
                 "compute_table_stats",

@@ -1652,7 +1652,7 @@ async fn resolve_iceberg_read(
     })
 }
 
-fn validate_iceberg_read_lakehouse_context(
+pub(crate) fn validate_iceberg_read_lakehouse_context(
     lakehouse_table: Option<&LakehouseExecutionContext>,
 ) -> Result<()> {
     let Some(context) = lakehouse_table else {

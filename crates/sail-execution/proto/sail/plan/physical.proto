@@ -1465,6 +1465,8 @@ message IcebergDeleteApplyExecNode {
   string table_url = 5;
   string iceberg_schema_json = 6;
   repeated PhysicalProjectionExpr input_file_projection = 7;
+  string include_positional_deletes_json = 8;
+  string include_equality_deletes_json = 9;
 }
 
 message IcebergRowLineage {

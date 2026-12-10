@@ -82,6 +82,26 @@ pub(super) fn optional_string_map(
     }
 }
 
+pub(super) fn optional_string_array(
+    invocation: &LakeProcedureInvocation,
+    name: &str,
+) -> Result<Option<Vec<String>>> {
+    match invocation.argument(name) {
+        Some(LakeProcedureValue::StringArray(values)) => {
+            let mut result = Vec::with_capacity(values.len());
+            for value in values {
+                let Some(value) = value else {
+                    return plan_err!("Procedure argument '{name}' must not contain null elements");
+                };
+                result.push(value.clone());
+            }
+            Ok(Some(result))
+        }
+        Some(LakeProcedureValue::Null) | None => Ok(None),
+        value => plan_err!("Procedure argument '{name}' is not a string array: {value:?}"),
+    }
+}
+
 pub(super) fn table_name(name: &str) -> Result<Vec<String>> {
     sail_sql_analyzer::parser::parse_object_name(name)
         .and_then(sail_sql_analyzer::expression::from_ast_object_name)
