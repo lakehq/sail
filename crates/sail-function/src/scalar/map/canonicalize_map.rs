@@ -6,6 +6,7 @@ use arrow::array::{
     Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray,
     UInt32Array,
 };
+use arrow::buffer::OffsetBuffer;
 use arrow::compute::take;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow::row::{RowConverter, SortField};
@@ -98,12 +99,6 @@ fn canonicalize_array(array: &ArrayRef) -> Result<ArrayRef> {
                 .ok_or_else(|| DataFusionError::Internal("expected MapArray".to_string()))?;
             let entries_ref: ArrayRef = Arc::new(map_array.entries().clone());
             let canonical_entries = canonicalize_array(&entries_ref)?;
-            let canonical_struct = canonical_entries
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal("expected StructArray for map entries".to_string())
-                })?;
 
             let converter =
                 RowConverter::new(vec![SortField::new(canonical_entries.data_type().clone())])
@@ -113,12 +108,16 @@ fn canonicalize_array(array: &ArrayRef) -> Result<ArrayRef> {
                 .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
 
             let offsets = map_array.offsets();
-            let total_entries = canonical_struct.len();
+            let base_offset = offsets[0] as usize;
+            let end_offset = offsets[map_array.len()] as usize;
+            let total_entries = end_offset.saturating_sub(base_offset);
             let mut take_indices = Vec::with_capacity(total_entries);
+            let mut lengths = Vec::with_capacity(map_array.len());
             let mut slice_indices = Vec::new();
             for row_idx in 0..map_array.len() {
                 let start = offsets[row_idx] as usize;
                 let end = offsets[row_idx + 1] as usize;
+                lengths.push(end - start);
                 slice_indices.clear();
                 slice_indices.extend(start..end);
                 slice_indices.sort_by(|&a, &b| rows.row(a).cmp(&rows.row(b)));
@@ -139,9 +138,10 @@ fn canonicalize_array(array: &ArrayRef) -> Result<ArrayRef> {
                     DataFusionError::Internal("expected StructArray after take".to_string())
                 })?
                 .clone();
+            let rebased_offsets = OffsetBuffer::<i32>::from_lengths(lengths);
             let result = MapArray::try_new(
                 Arc::clone(entries_field),
-                offsets.clone(),
+                rebased_offsets,
                 sorted_struct,
                 map_array.nulls().cloned(),
                 *ordered,
@@ -212,5 +212,54 @@ fn canonicalize_array(array: &ArrayRef) -> Result<ArrayRef> {
             Ok(Arc::new(result))
         }
         _ => Ok(Arc::clone(array)),
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use arrow::array::{Int32Array, StringArray};
+    use arrow::datatypes::Fields;
+
+    use super::*;
+
+    #[test]
+    fn canonicalizes_sliced_map_array() {
+        let keys = Arc::new(StringArray::from(vec!["b", "a", "d", "c"])) as ArrayRef;
+        let values = Arc::new(Int32Array::from(vec![2, 1, 4, 3])) as ArrayRef;
+        let fields = Fields::from(vec![
+            Field::new("keys", DataType::Utf8, false),
+            Field::new("values", DataType::Int32, true),
+        ]);
+        let entries = StructArray::try_new(fields.clone(), vec![keys, values], None).unwrap();
+        let entries_field = Arc::new(Field::new("entries", DataType::Struct(fields), false));
+        let map = MapArray::try_new(
+            entries_field,
+            OffsetBuffer::from_lengths([2, 2]),
+            entries,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let sliced: ArrayRef = Arc::new(map.slice(1, 1));
+        let canonical = canonicalize_array(&sliced).unwrap();
+        let canonical_map = canonical.as_any().downcast_ref::<MapArray>().unwrap();
+        assert_eq!(canonical_map.len(), 1);
+        let out_keys = canonical_map
+            .keys()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let out_vals = canonical_map
+            .values()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(
+            out_keys.iter().collect::<Vec<_>>(),
+            vec![Some("c"), Some("d")]
+        );
+        assert_eq!(out_vals.iter().collect::<Vec<_>>(), vec![Some(3), Some(4)]);
     }
 }
