@@ -24,6 +24,7 @@ use sail_common::config::{
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_delta_lake::DeltaSnapshotCache;
+use sail_iceberg::IcebergMetadataCache;
 use sail_object_store::{DynamicObjectStoreRegistry, VendedRegistryTarget};
 
 pub struct SessionRuntime {
@@ -32,6 +33,7 @@ pub struct SessionRuntime {
     pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
     pub file_range_cache: Option<Arc<MokaFileRangeCache>>,
     pub delta_snapshot_cache: Option<Arc<DeltaSnapshotCache>>,
+    pub iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
 }
 
 pub(crate) struct RegisteredSessionRuntime {
@@ -40,6 +42,7 @@ pub(crate) struct RegisteredSessionRuntime {
     pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
     pub file_range_cache: Option<Arc<MokaFileRangeCache>>,
     pub delta_snapshot_cache: Option<Arc<DeltaSnapshotCache>>,
+    pub iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
     pub registry_target: VendedRegistryTarget,
 }
 
@@ -51,6 +54,7 @@ pub struct RuntimeEnvFactory {
     global_file_metadata_cache: Option<Arc<MokaFileMetadataCache>>,
     global_file_range_cache: Option<Arc<MokaFileRangeCache>>,
     global_delta_snapshot_cache: Option<Arc<DeltaSnapshotCache>>,
+    global_iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
 }
 
 impl RuntimeEnvFactory {
@@ -63,6 +67,7 @@ impl RuntimeEnvFactory {
             global_file_metadata_cache: None,
             global_file_range_cache: None,
             global_delta_snapshot_cache: None,
+            global_iceberg_metadata_cache: None,
         }
     }
 
@@ -85,6 +90,7 @@ impl RuntimeEnvFactory {
             file_listing_cache,
             file_range_cache,
             delta_snapshot_cache,
+            iceberg_metadata_cache,
             registry_target: _,
         } = self.create_with_registry(mutator)?;
         let multipart =
@@ -95,6 +101,7 @@ impl RuntimeEnvFactory {
             file_listing_cache,
             file_range_cache,
             delta_snapshot_cache,
+            iceberg_metadata_cache,
         })
     }
 
@@ -115,6 +122,7 @@ impl RuntimeEnvFactory {
         let file_listing_cache = self.create_file_listing_cache();
         let file_range_cache = self.create_file_range_cache();
         let delta_snapshot_cache = self.create_delta_snapshot_cache();
+        let iceberg_metadata_cache = self.create_iceberg_metadata_cache();
         let cache_config = CacheManagerConfig::default()
             .with_file_statistics_cache(self.create_file_statistics_cache())
             .with_list_files_cache(
@@ -161,6 +169,7 @@ impl RuntimeEnvFactory {
             file_listing_cache,
             file_range_cache,
             delta_snapshot_cache,
+            iceberg_metadata_cache,
             registry_target,
         })
     }
@@ -314,6 +323,31 @@ impl RuntimeEnvFactory {
             CacheType::Session => {
                 debug!("Using session Delta snapshot cache");
                 Some(Arc::new(DeltaSnapshotCache::new(ttl, max_entries)))
+            }
+        }
+    }
+
+    fn create_iceberg_metadata_cache(&mut self) -> Option<Arc<IcebergMetadataCache>> {
+        let ttl = self.config.execution.iceberg_metadata_cache.ttl;
+        let max_entries = self.config.execution.iceberg_metadata_cache.max_entries;
+        match &self.config.execution.iceberg_metadata_cache.r#type {
+            CacheType::None => {
+                debug!("Not using Iceberg metadata cache");
+                None
+            }
+            CacheType::Global => {
+                debug!("Using global Iceberg metadata cache");
+                Some(
+                    self.global_iceberg_metadata_cache
+                        .get_or_insert_with(|| {
+                            Arc::new(IcebergMetadataCache::new(ttl, max_entries))
+                        })
+                        .clone(),
+                )
+            }
+            CacheType::Session => {
+                debug!("Using session Iceberg metadata cache");
+                Some(Arc::new(IcebergMetadataCache::new(ttl, max_entries)))
             }
         }
     }

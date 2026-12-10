@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod cache;
 pub(crate) mod files;
 pub mod metadata_loader;
 
+use std::sync::Arc;
+
+pub use cache::IcebergMetadataCache;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::TaskContext;
 pub use metadata_loader::find_latest_metadata_file;
 use url::Url;
 
@@ -15,6 +20,7 @@ use crate::operations::Transaction;
 use crate::options::r#gen::IcebergReadOptions;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{PartitionSpec, Schema, Snapshot, TableMetadata};
+use crate::table::cache::{CacheLookup, IcebergCacheContext};
 
 /// High-level representation of an Iceberg table backed by ObjectStore + metadata.
 pub struct Table {
@@ -27,7 +33,39 @@ pub struct Table {
 impl Table {
     /// Load table metadata and IO context using the provided execution session.
     pub async fn load(ctx: &dyn Session, table_url: Url) -> Result<Self> {
-        Self::load_with_metadata_location(ctx.runtime_env().as_ref(), table_url, None).await
+        Self::load_with_session(ctx, table_url, None).await
+    }
+
+    /// Load table metadata from an explicit metadata location using session-scoped caches.
+    pub async fn load_with_session(
+        ctx: &dyn Session,
+        table_url: Url,
+        metadata_location: Option<String>,
+    ) -> Result<Self> {
+        let cache_ctx = IcebergCacheContext::from_session(ctx, &table_url);
+        Self::load_internal(
+            ctx.runtime_env().as_ref(),
+            table_url,
+            metadata_location,
+            cache_ctx,
+        )
+        .await
+    }
+
+    /// Load table metadata from an explicit metadata location using task-scoped caches.
+    pub async fn load_with_task_context(
+        ctx: &TaskContext,
+        table_url: Url,
+        metadata_location: Option<String>,
+    ) -> Result<Self> {
+        let cache_ctx = IcebergCacheContext::from_task_context(ctx, &table_url);
+        Self::load_internal(
+            ctx.runtime_env().as_ref(),
+            table_url,
+            metadata_location,
+            cache_ctx,
+        )
+        .await
     }
 
     /// Load table metadata from an explicit metadata location when one is provided.
@@ -35,6 +73,15 @@ impl Table {
         runtime: &datafusion::execution::runtime_env::RuntimeEnv,
         table_url: Url,
         metadata_location: Option<String>,
+    ) -> Result<Self> {
+        Self::load_internal(runtime, table_url, metadata_location, None).await
+    }
+
+    async fn load_internal(
+        runtime: &datafusion::execution::runtime_env::RuntimeEnv,
+        table_url: Url,
+        metadata_location: Option<String>,
+        cache_ctx: Option<Arc<IcebergCacheContext>>,
     ) -> Result<Self> {
         log::trace!(
             "Loading Iceberg table: table_url={}, metadata_location={:?}",
@@ -45,8 +92,9 @@ impl Table {
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let store_ctx = StoreContext::new(object_store.clone(), &table_url)?;
-        let (metadata_file, metadata_location) = match metadata_location {
+        let store_ctx =
+            StoreContext::new(object_store.clone(), &table_url)?.with_cache(cache_ctx.clone());
+        let (metadata_file, metadata_location, fingerprint) = match metadata_location {
             Some(location) => {
                 let metadata_file =
                     metadata_loader::metadata_location_to_object_path_string(&location)?;
@@ -55,28 +103,67 @@ impl Table {
                 } else {
                     metadata_loader::table_metadata_location(&table_url, &metadata_file)?
                 };
-                (metadata_file, metadata_location)
+                (metadata_file, metadata_location, None)
             }
             None => {
-                let metadata_file =
-                    metadata_loader::find_latest_metadata_file(&object_store, &table_url).await?;
+                let latest = metadata_loader::find_latest_metadata_file_with_fingerprint(
+                    &object_store,
+                    &table_url,
+                )
+                .await?;
                 let metadata_location =
-                    metadata_loader::table_metadata_location(&table_url, &metadata_file)?;
-                (metadata_file, metadata_location)
+                    metadata_loader::table_metadata_location(&table_url, &latest.path)?;
+                (latest.path, metadata_location, Some(latest.fingerprint))
             }
         };
         log::trace!("Found Iceberg metadata file at {}", metadata_location);
-        let metadata_data = metadata_loader::load_registered_metadata(
-            runtime,
-            &object_store,
-            Some(&metadata_location),
-            &metadata_file,
-        )
-        .await?;
-        let metadata = TableMetadata::from_json(&metadata_data).map_err(|e| {
-            log::trace!("Failed to parse table metadata: {:?}", e);
-            DataFusionError::External(Box::new(e))
-        })?;
+
+        let metadata_cache_ctx = cache_ctx.as_ref().and_then(|ctx| {
+            match crate::utils::parse_absolute_url(&metadata_location) {
+                Some(url) => ctx.for_store_url(&url),
+                None => Some(Arc::clone(ctx)),
+            }
+        });
+        let metadata_object_path =
+            metadata_loader::metadata_location_to_object_path(&metadata_file)?;
+
+        let metadata = match metadata_cache_ctx {
+            Some(ref meta_cache) => match meta_cache.lookup_table_metadata(
+                &metadata_location,
+                &metadata_object_path,
+                fingerprint,
+            ) {
+                CacheLookup::Hit(cached) => Arc::unwrap_or_clone(cached),
+                CacheLookup::Miss(guard) => {
+                    let metadata_data = metadata_loader::load_registered_metadata(
+                        runtime,
+                        &object_store,
+                        Some(&metadata_location),
+                        &metadata_file,
+                    )
+                    .await?;
+                    let parsed = Arc::new(TableMetadata::from_json(&metadata_data).map_err(|e| {
+                        log::trace!("Failed to parse table metadata: {:?}", e);
+                        DataFusionError::External(Box::new(e))
+                    })?);
+                    meta_cache.store_table_metadata(guard, Arc::clone(&parsed));
+                    Arc::unwrap_or_clone(parsed)
+                }
+            },
+            None => {
+                let metadata_data = metadata_loader::load_registered_metadata(
+                    runtime,
+                    &object_store,
+                    Some(&metadata_location),
+                    &metadata_file,
+                )
+                .await?;
+                TableMetadata::from_json(&metadata_data).map_err(|e| {
+                    log::trace!("Failed to parse table metadata: {:?}", e);
+                    DataFusionError::External(Box::new(e))
+                })?
+            }
+        };
 
         let (table_url, store_ctx) = match metadata_root_on_other_authority(
             &table_url,
@@ -92,7 +179,10 @@ impl Table {
                     .object_store_registry
                     .get_store(&metadata_url)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let store_ctx = StoreContext::new(store, &metadata_url)?;
+                let rebound_cache = cache_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.for_store_url(&metadata_url));
+                let store_ctx = StoreContext::new(store, &metadata_url)?.with_cache(rebound_cache);
                 (metadata_url, store_ctx)
             }
             None => (table_url, store_ctx),
