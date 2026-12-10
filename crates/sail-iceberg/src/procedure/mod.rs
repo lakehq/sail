@@ -29,6 +29,7 @@ mod remove_orphan_files;
 mod rewrite_data_files;
 mod rewrite_manifests;
 mod rewrite_position_delete_files;
+mod rewrite_table_path;
 pub(crate) mod snapshot;
 mod stats;
 pub(crate) mod table;
@@ -347,6 +348,9 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::RewriteTablePath => {
+            rewrite_table_path::execute(ctx, &table, &table_url, &invocation).await
+        }
         unsupported => not_impl_err!(
             "Iceberg system procedure '{}' is not implemented",
             unsupported.name()
@@ -451,6 +455,7 @@ mod tests {
                 "fast_forward",
                 "compute_table_stats",
                 "compute_partition_stats",
+                "rewrite_table_path",
             ]
         );
     }

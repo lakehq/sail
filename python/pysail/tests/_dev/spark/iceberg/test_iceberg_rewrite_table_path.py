@@ -1,0 +1,397 @@
+# SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: S608
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType
+
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.tests._dev.spark.iceberg.utils import _local_file_path
+
+
+def _execute_copy_plan(file_list_location: str) -> list[tuple[str, str]]:
+    file_list_path = _local_file_path(file_list_location)
+    pairs = []
+    for line in file_list_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        source, target = line.split(",", 1)
+        src_path = _local_file_path(source)
+        dst_path = _local_file_path(target)
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_path, dst_path)
+        pairs.append((source, target))
+    return pairs
+
+
+def _metadata_files(table_path: Path) -> list[Path]:
+    return sorted((table_path / "metadata").glob("*.metadata.json"))
+
+
+def test_rewrite_table_path_full_copy_and_register(spark, tmp_path):
+    src_name = "rtp_src_full"
+    dst_name = "rtp_dst_full"
+    src_path = tmp_path / "src_warehouse" / src_name
+    dst_path = tmp_path / "dst_warehouse" / dst_name
+    staging_path = tmp_path / "staging_full"
+
+    src_uri = src_path.as_uri()
+    dst_uri = dst_path.as_uri()
+    staging_uri = staging_path.as_uri()
+
+    spark.sql(
+        f"""
+        CREATE TABLE {src_name} (id BIGINT, p STRING)
+        USING iceberg
+        PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(src_uri)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {src_name} VALUES (1, 'a'), (2, 'b')")
+        spark.sql(f"INSERT INTO {src_name} VALUES (3, 'a'), (4, 'c')")
+
+        df = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{src_name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}',
+                staging_location => '{escape_sql_string_literal(staging_uri)}'
+            )
+            """
+        )
+        assert df.schema == StructType(
+            [
+                StructField("latest_version", StringType(), True),
+                StructField("file_list_location", StringType(), True),
+                StructField("rewritten_manifest_file_paths_count", IntegerType(), True),
+                StructField("rewritten_delete_file_paths_count", IntegerType(), True),
+            ]
+        )
+        row = df.first()
+        assert row is not None
+        latest_meta = _metadata_files(src_path)[-1]
+        assert row.latest_version == latest_meta.name
+        assert row.file_list_location == f"{staging_uri}/file-list"
+        assert row.rewritten_manifest_file_paths_count >= 2
+        assert row.rewritten_delete_file_paths_count == 0
+
+        pairs = _execute_copy_plan(row.file_list_location)
+        assert len(pairs) > 0
+
+        target_meta = dst_path / "metadata" / row.latest_version
+        assert target_meta.exists()
+        target_meta_json = json.loads(target_meta.read_text(encoding="utf-8"))
+        assert target_meta_json["location"].rstrip("/") == dst_uri.rstrip("/")
+        for snap in target_meta_json["snapshots"]:
+            assert snap["manifest-list"].startswith(dst_uri)
+
+        spark.sql(
+            f"""
+            CALL system.register_table(
+                table => '{dst_name}',
+                metadata_file => '{escape_sql_string_literal(target_meta.as_uri())}'
+            )
+            """
+        )
+        rows = sorted(spark.sql(f"SELECT id, p FROM {dst_name}").collect())
+        assert [(r.id, r.p) for r in rows] == [(1, "a"), (2, "b"), (3, "a"), (4, "c")]
+        assert spark.table(f"{dst_name}.snapshots").count() == 2
+        for file_row in spark.table(f"{dst_name}.files").collect():
+            assert file_row.file_path.startswith(dst_uri)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+def test_rewrite_table_path_default_staging_and_no_file_list(spark, tmp_path):
+    name = "rtp_default_staging"
+    src_path = tmp_path / "src_default" / name
+    dst_path = tmp_path / "dst_default" / name
+    src_uri = src_path.as_uri()
+    dst_uri = dst_path.as_uri()
+
+    spark.sql(
+        f"""
+        CREATE TABLE {name} (id BIGINT)
+        USING iceberg
+        LOCATION '{escape_sql_string_literal(src_uri)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (10)")
+
+        row_default = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}'
+            )
+            """
+        ).first()
+        assert row_default is not None
+        assert "copy-table-staging-" in row_default.file_list_location
+        assert _local_file_path(row_default.file_list_location).exists()
+
+        staging_no_list = (tmp_path / "staging_no_list").as_uri()
+        row_no_list = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}',
+                staging_location => '{escape_sql_string_literal(staging_no_list)}',
+                create_file_list => false
+            )
+            """
+        ).first()
+        assert row_no_list is not None
+        assert row_no_list.file_list_location == "N/A"
+        assert not (tmp_path / "staging_no_list" / "file-list").exists()
+        assert (tmp_path / "staging_no_list" / "metadata" / row_no_list.latest_version).exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_rewrite_table_path_incremental_start_and_end_version(spark, tmp_path):
+    src_name = "rtp_src_inc"
+    dst_name = "rtp_dst_inc"
+    src_path = tmp_path / "src_inc" / src_name
+    dst_path = tmp_path / "dst_inc" / dst_name
+    src_uri = src_path.as_uri()
+    dst_uri = dst_path.as_uri()
+
+    spark.sql(
+        f"""
+        CREATE TABLE {src_name} (id BIGINT)
+        USING iceberg
+        LOCATION '{escape_sql_string_literal(src_uri)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {src_name} VALUES (1)")
+        v1_meta = _metadata_files(src_path)[-1].name
+
+        spark.sql(f"INSERT INTO {src_name} VALUES (2)")
+        v2_meta = _metadata_files(src_path)[-1].name
+
+        spark.sql(f"INSERT INTO {src_name} VALUES (3)")
+        v3_meta = _metadata_files(src_path)[-1].name
+
+        # Step 1: full rewrite up to v2
+        stage1 = (tmp_path / "stage_inc_1").as_uri()
+        r1 = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{src_name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}',
+                end_version => '{v2_meta}',
+                staging_location => '{escape_sql_string_literal(stage1)}'
+            )
+            """
+        ).first()
+        assert r1 is not None
+        assert r1.latest_version == v2_meta
+        pairs1 = _execute_copy_plan(r1.file_list_location)
+        data_files_1 = {dst for _, dst in pairs1 if dst.endswith(".parquet")}
+        assert len(data_files_1) == 2
+
+        # Step 2: incremental rewrite from v2 to v3
+        stage2 = (tmp_path / "stage_inc_2").as_uri()
+        r2 = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{src_name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}',
+                start_version => '{v2_meta}',
+                end_version => '{v3_meta}',
+                staging_location => '{escape_sql_string_literal(stage2)}'
+            )
+            """
+        ).first()
+        assert r2 is not None
+        assert r2.latest_version == v3_meta
+        assert r2.rewritten_manifest_file_paths_count == 1
+        pairs2 = _execute_copy_plan(r2.file_list_location)
+        data_files_2 = {dst for _, dst in pairs2 if dst.endswith(".parquet")}
+        assert len(data_files_2) == 1
+        assert data_files_2.isdisjoint(data_files_1)
+        assert all(v1_meta not in dst and v2_meta not in dst for _, dst in pairs2)
+
+        # Register v3 at target and verify all 3 snapshots' data is readable
+        target_v3 = dst_path / "metadata" / v3_meta
+        spark.sql(
+            f"""
+            CALL system.register_table(
+                table => '{dst_name}',
+                metadata_file => '{escape_sql_string_literal(target_v3.as_uri())}'
+            )
+            """
+        )
+        rows = sorted(r.id for r in spark.sql(f"SELECT id FROM {dst_name}").collect())
+        assert rows == [1, 2, 3]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+@pytest.mark.parametrize("format_version", [2, 3])
+def test_rewrite_table_path_with_position_deletes(spark, tmp_path, format_version):
+    src_name = f"rtp_src_del_v{format_version}"
+    dst_name = f"rtp_dst_del_v{format_version}"
+    src_path = tmp_path / f"src_del_v{format_version}" / src_name
+    dst_path = tmp_path / f"dst_del_v{format_version}" / dst_name
+    staging_path = tmp_path / f"staging_del_v{format_version}"
+
+    src_uri = src_path.as_uri()
+    dst_uri = dst_path.as_uri()
+    staging_uri = staging_path.as_uri()
+
+    spark.sql(
+        f"""
+        CREATE TABLE {src_name} (id BIGINT, val STRING)
+        USING iceberg
+        LOCATION '{escape_sql_string_literal(src_uri)}'
+        TBLPROPERTIES (
+            'format-version' = '{format_version}',
+            'write.delete.mode' = 'merge-on-read'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {src_name} VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        spark.sql(f"DELETE FROM {src_name} WHERE id = 2")
+
+        row = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{src_name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}',
+                staging_location => '{escape_sql_string_literal(staging_uri)}'
+            )
+            """
+        ).first()
+        assert row is not None
+        assert row.rewritten_delete_file_paths_count == 1
+        assert row.rewritten_manifest_file_paths_count >= 2
+
+        _execute_copy_plan(row.file_list_location)
+        target_meta = dst_path / "metadata" / row.latest_version
+        spark.sql(
+            f"""
+            CALL system.register_table(
+                table => '{dst_name}',
+                metadata_file => '{escape_sql_string_literal(target_meta.as_uri())}'
+            )
+            """
+        )
+        rows = sorted((r.id, r.val) for r in spark.sql(f"SELECT id, val FROM {dst_name}").collect())
+        assert rows == [(1, "a"), (3, "c")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+def test_rewrite_table_path_with_statistics(spark, tmp_path):
+    name = "rtp_stats"
+    src_path = tmp_path / "src_stats" / name
+    dst_path = tmp_path / "dst_stats" / name
+    staging_path = tmp_path / "staging_stats"
+    src_uri = src_path.as_uri()
+    dst_uri = dst_path.as_uri()
+    staging_uri = staging_path.as_uri()
+
+    spark.sql(
+        f"""
+        CREATE TABLE {name} (id BIGINT, p INT)
+        USING iceberg
+        PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(src_uri)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 10), (2, 20)")
+        table_stat = spark.sql(f"CALL system.compute_table_stats('{name}')").first().statistics_file
+        part_stat = spark.sql(f"CALL system.compute_partition_stats('{name}')").first().partition_statistics_file
+
+        row = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}',
+                staging_location => '{escape_sql_string_literal(staging_uri)}'
+            )
+            """
+        ).first()
+        assert row is not None
+        pairs = _execute_copy_plan(row.file_list_location)
+        sources = {src for src, _ in pairs}
+        assert table_stat in sources
+        assert part_stat in sources
+
+        target_meta = json.loads((dst_path / "metadata" / row.latest_version).read_text(encoding="utf-8"))
+        assert all(s["statistics-path"].startswith(dst_uri) for s in target_meta["statistics"])
+        assert all(s["statistics-path"].startswith(dst_uri) for s in target_meta["partition-statistics"])
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_rewrite_table_path_validation_errors(spark, tmp_path):
+    name = "rtp_validation"
+    src_path = tmp_path / "src_val" / name
+    src_uri = src_path.as_uri()
+    dst_uri = (tmp_path / "dst_val" / name).as_uri()
+
+    spark.sql(
+        f"""
+        CREATE TABLE {name} (id BIGINT)
+        USING iceberg
+        LOCATION '{escape_sql_string_literal(src_uri)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1)")
+
+        for call, pattern in [
+            (
+                f"CALL system.rewrite_table_path('{name}', '', '{escape_sql_string_literal(dst_uri)}')",
+                "Source prefix.*cannot be empty",
+            ),
+            (
+                f"CALL system.rewrite_table_path('{name}', '{escape_sql_string_literal(src_uri)}', '')",
+                "Target prefix.*cannot be empty",
+            ),
+            (
+                f"CALL system.rewrite_table_path('{name}', '{escape_sql_string_literal(src_uri)}', '{escape_sql_string_literal(src_uri)}')",
+                "Source prefix cannot be the same as target prefix",
+            ),
+            (
+                f"CALL system.rewrite_table_path(table => '{name}', source_prefix => '{escape_sql_string_literal(src_uri)}', target_prefix => '{escape_sql_string_literal(dst_uri)}', start_version => 'missing.metadata.json')",
+                "Cannot find provided version file",
+            ),
+            (
+                f"CALL system.rewrite_table_path(table => '{name}', source_prefix => '{escape_sql_string_literal(src_uri)}', target_prefix => '{escape_sql_string_literal(dst_uri)}', end_version => 'missing.metadata.json')",
+                "Cannot find provided version file",
+            ),
+            (
+                f"CALL system.rewrite_table_path(table => '{name}', source_prefix => '{escape_sql_string_literal(src_uri)}', target_prefix => '{escape_sql_string_literal(dst_uri)}', staging_location => '')",
+                "Staging location.*cannot be empty",
+            ),
+            (
+                f"CALL system.rewrite_table_path('{name}', 'file:///wrong/prefix', '{escape_sql_string_literal(dst_uri)}')",
+                "does not start with",
+            ),
+        ]:
+            with pytest.raises(Exception, match=pattern):
+                spark.sql(call).collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
