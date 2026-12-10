@@ -55,17 +55,43 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::path::{Path, PathPart};
 use object_store::{ObjectMeta, ObjectStore};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::scan::ParquetMetadataFetcher;
 use sail_object_store::{ColdReadRouteToken, RouteReadToken, VendedObjectStores};
 pub use sail_object_store::{RouteCachePolicy, RouteCacheScope};
 use url::Url;
 
 use crate::file_listing_cache::MokaFileListingCache;
+use crate::file_range_cache::{FileRangeCacheKey, MokaFileRangeCache};
 
 /// Session or task context used to compute cache isolation scopes.
 pub trait CacheScopeContext {
     fn cache_session_id(&self) -> Cow<'_, str>;
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>>;
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        None
+    }
+}
+
+/// Adapter allowing any [`SessionExtensionAccessor`] to participate in cache scoping.
+pub struct SessionExtensionCacheScope<'a, C: SessionExtensionAccessor + ?Sized>(pub &'a C);
+
+impl<C: SessionExtensionAccessor + ?Sized> CacheScopeContext for SessionExtensionCacheScope<'_, C> {
+    fn cache_session_id(&self) -> Cow<'_, str> {
+        Cow::Owned(format!("env:{:p}", Arc::as_ptr(&self.0.runtime_env())))
+    }
+
+    fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
+        self.0
+            .session_config()
+            .get_extension::<VendedObjectStores>()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.0
+            .session_config()
+            .get_extension::<MokaFileRangeCache>()
+    }
 }
 
 impl CacheScopeContext for dyn Session + '_ {
@@ -75,6 +101,10 @@ impl CacheScopeContext for dyn Session + '_ {
 
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         self.config().get_extension::<VendedObjectStores>()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.config().get_extension::<MokaFileRangeCache>()
     }
 }
 
@@ -86,6 +116,10 @@ impl CacheScopeContext for SessionState {
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         self.config().get_extension::<VendedObjectStores>()
     }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.config().get_extension::<MokaFileRangeCache>()
+    }
 }
 
 impl CacheScopeContext for TaskContext {
@@ -95,6 +129,10 @@ impl CacheScopeContext for TaskContext {
 
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         self.session_config().get_extension::<VendedObjectStores>()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.session_config().get_extension::<MokaFileRangeCache>()
     }
 }
 
@@ -106,6 +144,10 @@ impl<T: CacheScopeContext + ?Sized> CacheScopeContext for &T {
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         (**self).vended_object_stores()
     }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        (**self).file_range_cache()
+    }
 }
 
 impl<T: CacheScopeContext + ?Sized> CacheScopeContext for Arc<T> {
@@ -115,6 +157,10 @@ impl<T: CacheScopeContext + ?Sized> CacheScopeContext for Arc<T> {
 
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         (**self).vended_object_stores()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        (**self).file_range_cache()
     }
 }
 
@@ -1039,6 +1085,7 @@ pub struct ScopedParquetFileReaderFactory {
     inner: DefaultParquetFileReaderFactory,
     scope: FileMetadataScope,
     metadata_cache: Arc<FileMetadataCache>,
+    range_cache: Option<Arc<MokaFileRangeCache>>,
 }
 
 impl ScopedParquetFileReaderFactory {
@@ -1050,11 +1097,13 @@ impl ScopedParquetFileReaderFactory {
     ) -> Self {
         let inner = DefaultParquetFileReaderFactory::new(Arc::clone(&store));
         let scope = FileMetadataScope::new(object_store_url, ctx);
+        let range_cache = ctx.file_range_cache();
         Self {
             store,
             inner,
             scope,
             metadata_cache,
+            range_cache,
         }
     }
 }
@@ -1081,6 +1130,7 @@ impl ParquetFileReaderFactory for ScopedParquetFileReaderFactory {
             metadata_size_hint,
             scope: self.scope.clone(),
             metadata_cache: Arc::clone(&self.metadata_cache),
+            range_cache: self.range_cache.clone(),
         }))
     }
 }
@@ -1092,18 +1142,135 @@ struct ScopedParquetFileReader {
     metadata_size_hint: Option<usize>,
     scope: FileMetadataScope,
     metadata_cache: Arc<FileMetadataCache>,
+    range_cache: Option<Arc<MokaFileRangeCache>>,
 }
 
 impl AsyncFileReader for ScopedParquetFileReader {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
-        self.inner.get_bytes(range)
+        async move {
+            let Some(cache) = self.range_cache.as_ref() else {
+                return self.inner.get_bytes(range).await;
+            };
+            if self.scope.object_store_url.as_str().starts_with("memory://") {
+                return self.inner.get_bytes(range).await;
+            }
+            let (pre_version, pre_policy, pre_cold) =
+                self.scope.sample_read_snapshot(&self.object_meta.location);
+            let pre_scoped_key = self
+                .scope
+                .scoped_key_for_policy(&pre_policy, &self.object_meta.location);
+            if let Some(scoped_key) = pre_scoped_key.as_ref() {
+                let key = FileRangeCacheKey::new(scoped_key, &self.object_meta, &range);
+                if let Some(bytes) = cache.get(&key) {
+                    return Ok(bytes);
+                }
+            }
+            let bytes = self.inner.get_bytes(range.clone()).await?;
+            if pre_scoped_key.is_some() || pre_cold.is_some() {
+                let (post_version, post_policy, _) =
+                    self.scope.sample_read_snapshot(&self.object_meta.location);
+                if can_cache_after_read_fetch(
+                    pre_version,
+                    &pre_policy,
+                    pre_cold,
+                    post_version,
+                    &post_policy,
+                ) && let Some(scoped_key) = pre_scoped_key.or_else(|| {
+                    self.scope
+                        .scoped_key_for_policy(&post_policy, &self.object_meta.location)
+                }) {
+                    let key = FileRangeCacheKey::new(&scoped_key, &self.object_meta, &range);
+                    cache.insert(key, bytes.clone());
+                }
+            }
+            Ok(bytes)
+        }
+        .boxed()
     }
 
     fn get_byte_ranges(
         &mut self,
         ranges: Vec<Range<u64>>,
     ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
-        self.inner.get_byte_ranges(ranges)
+        async move {
+            let Some(cache) = self.range_cache.as_ref() else {
+                return self.inner.get_byte_ranges(ranges).await;
+            };
+            if ranges.is_empty() || self.scope.object_store_url.as_str().starts_with("memory://") {
+                return self.inner.get_byte_ranges(ranges).await;
+            }
+            let (pre_version, pre_policy, pre_cold) =
+                self.scope.sample_read_snapshot(&self.object_meta.location);
+            let pre_scoped_key = self
+                .scope
+                .scoped_key_for_policy(&pre_policy, &self.object_meta.location);
+            if pre_scoped_key.is_none() && pre_cold.is_none() {
+                return self.inner.get_byte_ranges(ranges).await;
+            }
+
+            let mut results: Vec<Option<Bytes>> = vec![None; ranges.len()];
+            let mut missing_indices: Vec<usize> = Vec::new();
+            let mut missing_ranges: Vec<Range<u64>> = Vec::new();
+
+            if let Some(scoped_key) = pre_scoped_key.as_ref() {
+                for (idx, range) in ranges.iter().enumerate() {
+                    let key = FileRangeCacheKey::new(scoped_key, &self.object_meta, range);
+                    if let Some(bytes) = cache.get(&key) {
+                        results[idx] = Some(bytes);
+                    } else {
+                        missing_indices.push(idx);
+                        missing_ranges.push(range.clone());
+                    }
+                }
+            } else {
+                for (idx, range) in ranges.iter().enumerate() {
+                    missing_indices.push(idx);
+                    missing_ranges.push(range.clone());
+                }
+            }
+
+            if !missing_ranges.is_empty() {
+                let fetched = self.inner.get_byte_ranges(missing_ranges.clone()).await?;
+                let (post_version, post_policy, _) =
+                    self.scope.sample_read_snapshot(&self.object_meta.location);
+                let cache_scoped_key = if can_cache_after_read_fetch(
+                    pre_version,
+                    &pre_policy,
+                    pre_cold,
+                    post_version,
+                    &post_policy,
+                ) {
+                    pre_scoped_key.or_else(|| {
+                        self.scope
+                            .scoped_key_for_policy(&post_policy, &self.object_meta.location)
+                    })
+                } else {
+                    None
+                };
+
+                for ((idx, range), bytes) in missing_indices
+                    .into_iter()
+                    .zip(missing_ranges.into_iter())
+                    .zip(fetched.into_iter())
+                {
+                    if let Some(scoped_key) = cache_scoped_key.as_ref() {
+                        let key = FileRangeCacheKey::new(scoped_key, &self.object_meta, &range);
+                        cache.insert(key, bytes.clone());
+                    }
+                    results[idx] = Some(bytes);
+                }
+            }
+
+            results
+                .into_iter()
+                .map(|entry| {
+                    entry.ok_or_else(|| {
+                        ParquetError::General("Missing cached byte range entry".to_string())
+                    })
+                })
+                .collect()
+        }
+        .boxed()
     }
 
     fn get_metadata<'a>(

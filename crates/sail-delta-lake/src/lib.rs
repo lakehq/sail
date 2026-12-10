@@ -35,4 +35,5 @@ pub use crate::delta_log::{
     CommitOrBytes, LogStore, LogStoreConfig, LogStoreRef, ObjectStoreRef, StorageConfig,
 };
 pub use crate::snapshot::DeltaSnapshotConfig;
+pub use crate::snapshot::cache::DeltaSnapshotCache;
 pub use crate::spec::{DeltaError, DeltaError as DeltaTableError, DeltaResult};
