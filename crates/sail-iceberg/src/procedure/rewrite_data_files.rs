@@ -243,6 +243,7 @@ pub(super) async fn plan_rewrite_data_files(
             metadata.format_version,
             table.store_context(),
             &manifests,
+            crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY,
         )
         .await?
     } else {

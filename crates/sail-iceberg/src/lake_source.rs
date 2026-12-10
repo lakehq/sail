@@ -389,12 +389,7 @@ impl LakeSource for IcebergLakeSource {
             metadata_location_from_options(&info.options),
             catalog_managed_iceberg_from_options(&info.options),
         )?;
-        let table = Table::load_with_metadata_location(
-            ctx.runtime_env().as_ref(),
-            table_url,
-            metadata_location,
-        )
-        .await?;
+        let table = Table::load_with_session(ctx, table_url, metadata_location).await?;
         let metadata = table.metadata();
         let mut properties = metadata.properties.clone();
         let file_format = properties
@@ -1123,8 +1118,8 @@ pub(crate) async fn plan_iceberg_write(
 
     let table = if let Some(metadata_path) = &metadata_path {
         Some(
-            Table::load_with_metadata_location(
-                ctx.runtime_env().as_ref(),
+            Table::load_with_session(
+                ctx,
                 table_url.clone(),
                 Some(
                     replacement_cas_metadata_location
@@ -1593,12 +1588,7 @@ pub(crate) async fn load_iceberg_read_table(
     {
         return Ok((table, read.options));
     }
-    let table = Table::load_with_metadata_location(
-        ctx.runtime_env().as_ref(),
-        read.table_url.clone(),
-        read.metadata_location,
-    )
-    .await;
+    let table = Table::load_with_session(ctx, read.table_url.clone(), read.metadata_location).await;
     let table = match table {
         Err(error) if path_read && is_missing_table_metadata(&error) => {
             let url =

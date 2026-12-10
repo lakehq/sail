@@ -110,6 +110,7 @@ impl SessionJobRunnerFactory for ServerSessionJobRunnerFactory {
                     runtime_env: base_runtime,
                     file_listing_cache,
                     file_range_cache,
+                    iceberg_metadata_cache,
                     ..
                 } = RuntimeEnvFactory::new(self.config.clone(), self.runtime.clone()).create(Ok)?;
                 let config = self.config.clone();
@@ -126,6 +127,7 @@ impl SessionJobRunnerFactory for ServerSessionJobRunnerFactory {
                                 &base_runtime,
                                 file_listing_cache.clone(),
                                 file_range_cache.clone(),
+                                iceberg_metadata_cache.clone(),
                             )
                             .map_err(Into::into)
                         },

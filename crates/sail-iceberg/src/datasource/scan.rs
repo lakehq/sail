@@ -346,10 +346,12 @@ impl IcebergScan {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))?;
         let object_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(object_store, &table_url)?;
+        let store_ctx =
+            StoreContext::new(object_store, &table_url)?.with_session_cache(session, &table_url);
+        let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
         let manifests = self.load_manifest_list(&store_ctx).await?;
         let files = self
-            .load_data_files_with_seq(&[], &store_ctx, &manifests)
+            .load_data_files_with_seq(&[], &store_ctx, &manifests, concurrency)
             .await?;
         let selected = crate::datasource::copy_on_write::select_copy_on_write_files(
             predicate,
@@ -422,10 +424,12 @@ impl IcebergScan {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))?;
         let object_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(object_store, &table_url)?;
+        let store_ctx =
+            StoreContext::new(object_store, &table_url)?.with_session_cache(session, &table_url);
+        let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
         let manifest_list = self.load_manifest_list(&store_ctx).await?;
         if !self
-            .build_delete_file_index(&store_ctx, &manifest_list)
+            .build_delete_file_index(&store_ctx, &manifest_list, concurrency)
             .await?
             .is_empty()
         {
@@ -434,7 +438,7 @@ impl IcebergScan {
             );
         }
         let files = self
-            .load_data_files_with_seq(&[], &store_ctx, &manifest_list)
+            .load_data_files_with_seq(&[], &store_ctx, &manifest_list, concurrency)
             .await?
             .into_iter()
             .map(|file| file.data_file)
