@@ -691,6 +691,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: DELETE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -714,4 +715,5 @@ data:
     writeTimeMs: <time_ms>
   operationParameters:
     predicate: 'department = ''Engineering'' '
+  readVersion: 1
   timestamp: <timestamp>
