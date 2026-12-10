@@ -1353,4 +1353,250 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_right_and_right_anti_reordering_preserves_results_under_dp_and_greedy()
+    -> Result<()> {
+        use datafusion::arrow::array::{Array, Int32Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::common::{JoinSide, NullEquality};
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::logical_expr::{JoinType, Operator};
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::join_selection::JoinSelection;
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+
+        fn resolve_join_modes(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+            JoinSelection::new().optimize(plan, &ConfigOptions::default())
+        }
+
+        fn collect_sorted_rows(batches: &[RecordBatch]) -> Vec<Vec<Option<i32>>> {
+            let mut rows = Vec::new();
+            for batch in batches {
+                let cols: Vec<&Int32Array> = (0..batch.num_columns())
+                    .map(|c| {
+                        batch
+                            .column(c)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .expect("Int32Array column")
+                    })
+                    .collect();
+                for r in 0..batch.num_rows() {
+                    let row = cols
+                        .iter()
+                        .map(|col| (!col.is_null(r)).then(|| col.value(r)))
+                        .collect();
+                    rows.push(row);
+                }
+            }
+            rows.sort();
+            rows
+        }
+
+        // R (non-preserved): duplicate keys (1, 1), NULL key, and values that partially satisfy
+        // residual predicate `r_val > s_val`.
+        let r_schema = Arc::new(Schema::new(vec![
+            Field::new("r_id", DataType::Int32, true),
+            Field::new("r_val", DataType::Int32, true),
+        ]));
+        let r_batch = RecordBatch::try_new(
+            Arc::clone(&r_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![
+                    Some(1),
+                    Some(1),
+                    Some(2),
+                    None,
+                    Some(4),
+                ])),
+                Arc::new(Int32Array::from(vec![
+                    Some(10),
+                    Some(1),
+                    Some(20),
+                    Some(30),
+                    Some(40),
+                ])),
+            ],
+        )?;
+
+        // S (preserved): duplicate keys (1, 1), unmatched preserved rows (3, NULL), and join key to D.
+        let s_schema = Arc::new(Schema::new(vec![
+            Field::new("s_id", DataType::Int32, true),
+            Field::new("s_val", DataType::Int32, true),
+            Field::new("s_d", DataType::Int32, true),
+        ]));
+        let s_batch = RecordBatch::try_new(
+            Arc::clone(&s_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![
+                    Some(1),
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    None,
+                ])),
+                Arc::new(Int32Array::from(vec![
+                    Some(5),
+                    Some(5),
+                    Some(25),
+                    Some(1),
+                    Some(1),
+                ])),
+                Arc::new(Int32Array::from(vec![
+                    Some(100),
+                    Some(200),
+                    Some(100),
+                    Some(100),
+                    Some(100),
+                ])),
+            ],
+        )?;
+
+        // D (inner-joined with S): duplicate key 100, key 200, unmatched 300.
+        let d_schema = Arc::new(Schema::new(vec![Field::new("d_id", DataType::Int32, true)]));
+        let d_batch = RecordBatch::try_new(
+            Arc::clone(&d_schema),
+            vec![Arc::new(Int32Array::from(vec![
+                Some(100),
+                Some(100),
+                Some(200),
+                Some(300),
+            ]))],
+        )?;
+
+        for join_type in [JoinType::Right, JoinType::RightAnti] {
+            let r_plan = MemorySourceConfig::try_new_exec(
+                &[vec![r_batch.clone()]],
+                Arc::clone(&r_schema),
+                None,
+            )?;
+            let s_plan = MemorySourceConfig::try_new_exec(
+                &[vec![s_batch.clone()]],
+                Arc::clone(&s_schema),
+                None,
+            )?;
+            let d_plan = MemorySourceConfig::try_new_exec(
+                &[vec![d_batch.clone()]],
+                Arc::clone(&d_schema),
+                None,
+            )?;
+
+            // Residual ON filter: r_val > s_val
+            let filter_schema = Arc::new(Schema::new(vec![
+                Field::new("r_val", DataType::Int32, true),
+                Field::new("s_val", DataType::Int32, true),
+            ]));
+            let residual_filter = JoinFilter::new(
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("r_val", 0)),
+                    Operator::Gt,
+                    Arc::new(Column::new("s_val", 1)),
+                )),
+                vec![
+                    ColumnIndex {
+                        index: 1,
+                        side: JoinSide::Left,
+                    },
+                    ColumnIndex {
+                        index: 1,
+                        side: JoinSide::Right,
+                    },
+                ],
+                filter_schema,
+            );
+
+            let non_inner: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+                r_plan,
+                s_plan,
+                vec![(
+                    Arc::new(Column::new("r_id", 0)) as Arc<dyn PhysicalExpr>,
+                    Arc::new(Column::new("s_id", 0)) as Arc<dyn PhysicalExpr>,
+                )],
+                Some(residual_filter),
+                &join_type,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?);
+
+            let s_d_idx = non_inner.schema().index_of("s_d")?;
+            let root: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+                non_inner,
+                d_plan,
+                vec![(
+                    Arc::new(Column::new("s_d", s_d_idx)) as Arc<dyn PhysicalExpr>,
+                    Arc::new(Column::new("d_id", 0)) as Arc<dyn PhysicalExpr>,
+                )],
+                None,
+                &JoinType::Inner,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?);
+
+            let expected_batches =
+                collect(Arc::clone(&root), Arc::new(TaskContext::default())).await?;
+            let expected_rows = collect_sorted_rows(&expected_batches);
+            assert!(
+                !expected_rows.is_empty(),
+                "{join_type:?}: expected non-empty result"
+            );
+
+            // 1. Dynamic programming enumeration
+            let dp_reorder = JoinReorder::default();
+            let dp_plan = dp_reorder.find_and_optimize_regions(Arc::clone(&root))?;
+            let dp_outcomes = dp_reorder.take_recorded_outcomes();
+            assert!(
+                dp_outcomes
+                    .iter()
+                    .any(|o| o.path == RegionOutcomePath::DpCompleted),
+                "{join_type:?}: expected DP completion, got {dp_outcomes:?}"
+            );
+            let dp_batches = collect(
+                resolve_join_modes(dp_plan)?,
+                Arc::new(TaskContext::default()),
+            )
+            .await?;
+            assert_eq!(
+                collect_sorted_rows(&dp_batches),
+                expected_rows,
+                "{join_type:?}: DP reordered result mismatch"
+            );
+
+            // 2. Forced greedy fallback (`emit_threshold: 1`)
+            let greedy_reorder = JoinReorder::new(JoinReorderOptions {
+                emit_threshold: 1,
+                ..JoinReorderOptions::default()
+            });
+            let greedy_plan = greedy_reorder.find_and_optimize_regions(Arc::clone(&root))?;
+            let greedy_outcomes = greedy_reorder.take_recorded_outcomes();
+            assert!(
+                greedy_outcomes
+                    .iter()
+                    .any(|o| o.path == RegionOutcomePath::GreedyFallbackEmitThreshold),
+                "{join_type:?}: expected greedy fallback, got {greedy_outcomes:?}"
+            );
+            let greedy_batches = collect(
+                resolve_join_modes(greedy_plan)?,
+                Arc::new(TaskContext::default()),
+            )
+            .await?;
+            assert_eq!(
+                collect_sorted_rows(&greedy_batches),
+                expected_rows,
+                "{join_type:?}: greedy reordered result mismatch"
+            );
+        }
+
+        Ok(())
+    }
 }
