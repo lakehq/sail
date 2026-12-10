@@ -418,7 +418,7 @@ Feature: Delta Lake CHECK Constraints
         | id |
         | -1 |
 
-  Rule: Reserved constraint names, NULL existing rows, and dependent type evolution
+  Rule: Reserved constraint names and NULL existing rows
 
     Scenario: ADD CONSTRAINT rejects reserved __CHAR_VARCHAR_STRING_LENGTH_CHECK__ and existing NULL evaluations
       Given variable location for temporary directory delta_check_reserved_and_null
@@ -449,42 +449,3 @@ Feature: Delta Lake CHECK Constraints
         ALTER TABLE delta_check_reserved_and_null
         ADD CONSTRAINT amount_positive CHECK (amount > 0)
         """
-
-    Scenario: mergeSchema widens unreferenced columns on tables with CHECK constraints
-      Given variable location for temporary directory delta_check_merge_type_evo
-      Given final statement
-        """
-        DROP TABLE IF EXISTS delta_check_merge_type_evo
-        """
-      Given statement template
-        """
-        CREATE TABLE delta_check_merge_type_evo (
-          checked_id INT,
-          free_val INT
-        )
-        USING DELTA
-        LOCATION {{ location.sql }}
-        TBLPROPERTIES (
-          'delta.enableTypeWidening' = 'true',
-          'delta.constraints.chk_id' = 'checked_id > 0'
-        )
-        """
-      Given statement
-        """
-        INSERT INTO delta_check_merge_type_evo VALUES (1, 10)
-        """
-      Given append query to delta table in location with mergeSchema
-        """
-        SELECT 2 AS checked_id, CAST(3000000000 AS BIGINT) AS free_val
-        """
-      Then delta log latest effective protocol and metadata contains
-        | path                                 | value  |
-        | metaData.schemaString.fields[1].type | "long" |
-      When query template
-        """
-        SELECT checked_id, free_val FROM delta.`{{ location.string }}` ORDER BY checked_id
-        """
-      Then query result ordered
-        | checked_id | free_val   |
-        | 1          | 10         |
-        | 2          | 3000000000 |

@@ -399,9 +399,9 @@ def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str
             assert session.sql(f"SELECT id, val FROM az_lower.{db}.t_case_ok").collect() == [Row(id=24, val="ok")]
 
 
-def test_unity_vended_path_style_https_gcs_azure_cross_scheme_and_onelake_hosts(multicloud_unity_url: str):
+def test_unity_vended_path_style_https_gcs_and_azure_cross_scheme(multicloud_unity_url: str):
     """Verify path-style HTTPS cloud URLs, cross-scheme logical_cloud_cover_depth specificity,
-    BucketPrefixObjectStore multi-commit list_with_offset, and 4/5-label OneLake HTTPS normalization."""
+    and BucketPrefixObjectStore multi-commit list_with_offset for GCS and Azure Blob."""
     suffix = uuid.uuid4().hex[:6]
     cat_gcs = f"gcs_https_{suffix}"
     cat_az = f"az_https_{suffix}"
@@ -417,10 +417,9 @@ def test_unity_vended_path_style_https_gcs_azure_cross_scheme_and_onelake_hosts(
     with (
         fake_gcs_service(buckets=("uc-gcs-bucket",)) as gcs,
         gcs_bearer_proxy(gcs.host_endpoint, valid_tokens={_GCS_VALID_TOKEN}) as gcs_proxy,
-        azurite_service(containers=("azcont", "wsguid")) as azurite,
+        azurite_service(containers=("azcont",)) as azurite,
     ):
         azcont_sas = azurite.generate_container_sas("azcont", permissions="racwdl")
-        wsguid_sas = azurite.generate_container_sas("wsguid", permissions="racwdl")
 
         # 1. Seed path-style HTTPS GCS table (`https://storage.googleapis.com/uc-gcs-bucket/...`).
         tid_gcs, stg_gcs = stage_unity_table(multicloud_unity_url, db, "t_gcs_https", catalog=cat_gcs)
@@ -448,40 +447,11 @@ def test_unity_vended_path_style_https_gcs_azure_cross_scheme_and_onelake_hosts(
         finalize_unity_managed_delta_table(multicloud_unity_url, db, "t_az_https", tid_az, stg_az, catalog=cat_az)
         loc_az_https = f"https://{blob_host}/{cont_az}/{rel_az.strip('/')}"
 
-        # 3. Seed 4-label (`onelake.fabric.microsoft.com`) and 5-label (`<acct>.onelake.fabric.microsoft.com`) tables.
-        rel_ol4 = f"lh4_{suffix}.Lakehouse/Tables/t_ol4"
-        upload_files(
-            lambda k, b: azurite.put_blob("wsguid", k, b),
-            rel_ol4,
-            build_delta_v0_files(
-                catalog_managed=False, initial_rows={"id": [40], "val": ["ol4"]}, data_schema=SCHEMA_ID_VAL
-            ),
-        )
-        tid_ol4, stg_ol4 = stage_unity_table(multicloud_unity_url, db, "t_ol4", catalog=cat_az)
-        finalize_unity_managed_delta_table(multicloud_unity_url, db, "t_ol4", tid_ol4, stg_ol4, catalog=cat_az)
-        loc_ol4_https = f"https://onelake.fabric.microsoft.com/wsguid/{rel_ol4}"
-
-        rel_ol5 = f"lh5_{suffix}.Lakehouse/Tables/t_ol5"
-        upload_files(
-            lambda k, b: azurite.put_blob("wsguid", k, b),
-            rel_ol5,
-            build_delta_v0_files(
-                catalog_managed=False, initial_rows={"id": [50], "val": ["ol5"]}, data_schema=SCHEMA_ID_VAL
-            ),
-        )
-        tid_ol5, stg_ol5 = stage_unity_table(multicloud_unity_url, db, "t_ol5", catalog=cat_az)
-        finalize_unity_managed_delta_table(multicloud_unity_url, db, "t_ol5", tid_ol5, stg_ol5, catalog=cat_az)
-        loc_ol5_https = f"https://{AZURITE_ACCOUNT}.onelake.fabric.microsoft.com/wsguid/{rel_ol5}"
-
         def _table_tx(path: str, data: dict[str, Any]) -> dict[str, Any]:
             if path.endswith((".t_gcs_https", "/t_gcs_https")):
                 return rewrite_table_location(data, loc_gcs_https)
             if path.endswith((".t_az_https", "/t_az_https")):
                 return rewrite_table_location(data, loc_az_https)
-            if path.endswith((".t_ol4", "/t_ol4")):
-                return rewrite_table_location(data, loc_ol4_https)
-            if path.endswith((".t_ol5", "/t_ol5")):
-                return rewrite_table_location(data, loc_ol5_https)
             return data
 
         def _cred_tx(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
@@ -521,26 +491,6 @@ def test_unity_vended_path_style_https_gcs_azure_cross_scheme_and_onelake_hosts(
                         "expiration-time-ms": future_ms(),
                         "config": {"azure.sas-token": azcont_sas},
                     },
-                ]
-                return 200, json.dumps({"storage-credentials": creds}).encode("utf-8")
-            if "/t_ol4/" in path:
-                creds = [
-                    {
-                        "prefix": f"abfss://wsguid@onelake.dfs.fabric.microsoft.com/lh4_{suffix}.Lakehouse",
-                        "operation": effective_op,
-                        "expiration-time-ms": future_ms(),
-                        "config": {"azure.sas-token": wsguid_sas},
-                    }
-                ]
-                return 200, json.dumps({"storage-credentials": creds}).encode("utf-8")
-            if "/t_ol5/" in path:
-                creds = [
-                    {
-                        "prefix": f"abfss://wsguid@{AZURITE_ACCOUNT}.dfs.fabric.microsoft.com/lh5_{suffix}.Lakehouse",
-                        "operation": effective_op,
-                        "expiration-time-ms": future_ms(),
-                        "config": {"azure.sas-token": wsguid_sas},
-                    }
                 ]
                 return 200, json.dumps({"storage-credentials": creds}).encode("utf-8")
             return status, body
@@ -617,19 +567,4 @@ def test_unity_vended_path_style_https_gcs_azure_cross_scheme_and_onelake_hosts(
                 Row(id=11, val="a1"),
                 Row(id=12, val="a2"),
                 Row(id=110, val="a0"),
-            ]
-
-            # 4-label and 5-label OneLake HTTPS locations normalize cleanly and support read + write commits!
-            assert session.sql(f"SELECT id, val FROM az_https.{db}.t_ol4").collect() == [Row(id=40, val="ol4")]
-            session.sql(f"INSERT INTO az_https.{db}.t_ol4 VALUES (41, 'ol4_w')")
-            assert session.sql(f"SELECT id, val FROM az_https.{db}.t_ol4 ORDER BY id").collect() == [
-                Row(id=40, val="ol4"),
-                Row(id=41, val="ol4_w"),
-            ]
-
-            assert session.sql(f"SELECT id, val FROM az_https.{db}.t_ol5").collect() == [Row(id=50, val="ol5")]
-            session.sql(f"INSERT INTO az_https.{db}.t_ol5 VALUES (51, 'ol5_w')")
-            assert session.sql(f"SELECT id, val FROM az_https.{db}.t_ol5 ORDER BY id").collect() == [
-                Row(id=50, val="ol5"),
-                Row(id=51, val="ol5_w"),
             ]

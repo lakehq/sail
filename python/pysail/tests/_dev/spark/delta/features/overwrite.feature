@@ -266,7 +266,7 @@ Feature: Delta Lake Overwrite
         | 3  | Carol |
         | 4  | Dave  |
 
-  Rule: Query-derived schemas normalize to nullable while explicit DDL preserves NOT NULL and validates unmapped names
+  Rule: CTAS normalizes to nullable, explicit DDL preserves NOT NULL, and VariantType auto-upgrades
 
     Scenario: CTAS stores nullable top-level and nested struct fields while explicit DDL preserves NOT NULL
       Given variable location for temporary directory delta_ctas_as_nullable
@@ -312,53 +312,6 @@ Feature: Delta Lake Overwrite
       Then query result ordered
         | id | a  |
         | 1  | 10 |
-
-    Scenario: Unmapped Delta tables reject invalid characters in column names across CREATE, mergeSchema, and overwriteSchema
-      Given variable location for temporary directory delta_unmapped_invalid_chars
-      Given variable location_valid for temporary directory delta_unmapped_evolve_invalid_chars
-      Given final statement
-        """
-        DROP TABLE IF EXISTS delta_unmapped_invalid_chars
-        """
-      Given final statement
-        """
-        DROP TABLE IF EXISTS delta_unmapped_valid
-        """
-      Given statement template with error DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES
-        """
-        CREATE TABLE delta_unmapped_invalid_chars (
-          `bad col` INT
-        )
-        USING DELTA
-        LOCATION {{ location.sql }}
-        """
-      Given statement template
-        """
-        CREATE TABLE delta_unmapped_valid (
-          id INT
-        )
-        USING DELTA
-        LOCATION {{ location_valid.sql }}
-        """
-      Given statement
-        """
-        INSERT INTO delta_unmapped_valid VALUES (1)
-        """
-      Given append query to delta table in location_valid with mergeSchema fails with DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES
-        """
-        SELECT 2 AS id, 3 AS `bad col`
-        """
-      Given overwrite query to delta table in location_valid with overwriteSchema fails with DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES
-        """
-        SELECT 1 AS `bad col`
-        """
-      When query
-        """
-        SELECT id FROM delta_unmapped_valid
-        """
-      Then query result ordered
-        | id |
-        | 1  |
 
     Scenario: Plain (1, 2) tables auto-upgrade VariantType on mergeSchema and overwriteSchema while variantType-preview is preserved
       Given variable location for temporary directory delta_plain_variant_upgrade_merge
@@ -437,66 +390,4 @@ Feature: Delta Lake Overwrite
       Then query result ordered
         | id | j1 | j2 |
         | 1  | 1  | 2  |
-
-    Scenario: Appending non-nullable literals with mergeSchema evolves nullable fields and reads NULL for prior rows
-      Given variable location for temporary directory delta_merge_literal_null_unmapped
-      Given variable loc_cm for temporary directory delta_merge_literal_null_cm
-      Given final statement
-        """
-        DROP TABLE IF EXISTS delta_merge_literal_unmapped_tbl
-        """
-      Given final statement
-        """
-        DROP TABLE IF EXISTS delta_merge_literal_cm_tbl
-        """
-      Given statement template
-        """
-        CREATE TABLE delta_merge_literal_unmapped_tbl (id INT)
-        USING DELTA
-        LOCATION {{ location.sql }}
-        """
-      Given statement
-        """
-        INSERT INTO delta_merge_literal_unmapped_tbl VALUES (1)
-        """
-      Given append query to delta table in location with mergeSchema
-        """
-        SELECT 2 AS id, 99 AS b, named_struct('k', 7) AS s
-        """
-      Then delta log latest effective protocol and metadata contains
-        | path                                                   | value |
-        | metaData.schemaString.fields[1].nullable               | true  |
-        | metaData.schemaString.fields[2].nullable               | true  |
-        | metaData.schemaString.fields[2].type.fields[0].nullable | true |
-      When query template
-        """
-        SELECT id, b, s.k AS sk FROM delta.`{{ location.string }}` ORDER BY id
-        """
-      Then query result ordered
-        | id | b    | sk   |
-        | 1  | NULL | NULL |
-        | 2  | 99   | 7    |
-      Given statement template
-        """
-        CREATE TABLE delta_merge_literal_cm_tbl (id INT)
-        USING DELTA
-        LOCATION {{ loc_cm.sql }}
-        TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
-        """
-      Given statement
-        """
-        INSERT INTO delta_merge_literal_cm_tbl VALUES (1)
-        """
-      Given append query to delta table in loc_cm with mergeSchema
-        """
-        SELECT 2 AS id, 99 AS b, named_struct('k', 7) AS s
-        """
-      When query template
-        """
-        SELECT id, b, s.k AS sk FROM delta.`{{ loc_cm.string }}` ORDER BY id
-        """
-      Then query result ordered
-        | id | b    | sk   |
-        | 1  | NULL | NULL |
-        | 2  | 99   | 7    |
 

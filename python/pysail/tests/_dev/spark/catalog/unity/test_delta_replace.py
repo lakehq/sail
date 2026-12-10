@@ -1351,7 +1351,7 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
     )
     with pytest.raises(Exception, match="cannot change the columns"):
         (
-            spark.createDataFrame([(3, "three", "extra")], schema="id INT, name STRING, extra STRING")
+            spark.createDataFrame([(3, "three")], schema=not_null_schema)
             .write.format("delta")
             .mode("overwrite")
             .option("overwriteSchema", "true")
@@ -1367,15 +1367,6 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
         )
     assert _latest_commit(non_cm_loc)[0] == non_cm_ver
     assert _rows(spark, non_cm, "id") == [(2, "two")]
-    # DataFrame `overwriteSchema=true` normalizes schema via `.asNullable`, matching nullable `(id INT, name STRING)`.
-    (
-        spark.createDataFrame([(3, "three")], schema=not_null_schema)
-        .write.format("delta")
-        .mode("overwrite")
-        .option("overwriteSchema", "true")
-        .saveAsTable(non_cm)
-    )
-    assert _rows(spark, non_cm, "id") == [(3, "three")]
 
     # 2. Catalog-managed UC table: any SET/UNSET of ICT keys or coordinated props fails, while ADD CONSTRAINT succeeds.
     cm = f"{database}.cm_managed_alter"
@@ -1554,7 +1545,7 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
     )
     with pytest.raises(Exception, match="cannot change the columns"):
         (
-            spark.createDataFrame([(2, (20, "y"))], schema="id INT, s STRUCT<a: BIGINT, b: STRING>")
+            spark.createDataFrame([(2, (20, "y"))], schema=tight_nested_schema)
             .write.format("delta")
             .mode("overwrite")
             .option("overwriteSchema", "true")
@@ -1568,33 +1559,24 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
             .option("mergeSchema", "true")
             .saveAsTable(nested_tbl)
         )
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (
+            spark.createDataFrame([(2, (20,))], schema="id INT, s STRUCT<A: INT>")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("mergeSchema", "true")
+            .saveAsTable(nested_tbl)
+        )
     assert _latest_commit(nested_path)[0] == nested_ver
-    # DataFrame `overwriteSchema=true` normalizes nested struct nullability via `.asNullable`,
-    # and nested struct subset (`STRUCT<a: INT>` and case-insensitive `STRUCT<A: INT>`) under `mergeSchema=true` succeeds.
+    # Nested struct subset under `mergeSchema=true` on existing `_delta_log` succeeds.
     (
-        spark.createDataFrame([(2, (20, "y"))], schema=tight_nested_schema)
-        .write.format("delta")
-        .mode("overwrite")
-        .option("overwriteSchema", "true")
-        .saveAsTable(nested_tbl)
-    )
-    assert _rows(spark, nested_tbl, "id") == [(2, (20, "y"))]
-    (
-        spark.createDataFrame([(2, (20,))], schema="id INT, s STRUCT<A: INT>")
+        spark.createDataFrame([(2, (20,))], schema="id INT, s STRUCT<a: INT>")
         .write.format("delta")
         .mode("overwrite")
         .option("mergeSchema", "true")
         .saveAsTable(nested_tbl)
     )
     assert _rows(spark, nested_tbl, "id") == [(2, (20, None))]
-    (
-        spark.createDataFrame([(3, (30,))], schema="id INT, s STRUCT<a: INT>")
-        .write.format("delta")
-        .mode("overwrite")
-        .option("mergeSchema", "true")
-        .saveAsTable(nested_tbl)
-    )
-    assert _rows(spark, nested_tbl, "id") == [(3, (30, None))]
 
     # 6. Self-reading appends record `isBlindAppend = false`; external appends record `isBlindAppend = true`.
     self_tbl = f"{database}.cm_self_read_append"

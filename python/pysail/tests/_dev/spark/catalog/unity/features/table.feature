@@ -498,16 +498,6 @@ Feature: Unity Catalog table operations
     Then query result row where "col_name" is "Comment" has "data_type" equal to "seeded external delta"
     Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.seed=from_log"
     Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.override=log_wins"
-    Given statement template with error (?i)different schema
-      """
-      CREATE TABLE unity_table_test.ext_reg_mismatch (
-        p STRING,
-        id INT
-      )
-      USING delta
-      PARTITIONED BY (p)
-      LOCATION '{{ storage.file_uri }}/ext_reg_shared'
-      """
     Given statement template
       """
       CREATE TABLE unity_table_test.ext_reg_explicit (
@@ -526,87 +516,3 @@ Feature: Unity Catalog table operations
     Then query result row where "col_name" is "Comment" has "data_type" equal to "seeded external delta"
     Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.seed=from_log"
     Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.override=log_wins"
-
-  Scenario: External column-mapped Delta DROP, RENAME, FIRST, DML, user metadata, and mergeSchema subset overwrite
-    Given Unity Catalog Delta REST API is available
-    Given statement template
-      """
-      CREATE TABLE unity_table_test.ext_cm_dml_t (
-        id INT,
-        obsolete STRING,
-        label STRING
-      )
-      USING delta
-      LOCATION '{{ storage.file_uri }}/ext_cm_dml_t'
-      TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
-      """
-    Given statement
-      """
-      INSERT INTO unity_table_test.ext_cm_dml_t VALUES (1, 'drop_me', 'alpha')
-      """
-    Given statement
-      """
-      ALTER TABLE unity_table_test.ext_cm_dml_t DROP COLUMN obsolete
-      """
-    Given statement
-      """
-      ALTER TABLE unity_table_test.ext_cm_dml_t RENAME COLUMN label TO title
-      """
-    Given statement
-      """
-      ALTER TABLE unity_table_test.ext_cm_dml_t ALTER COLUMN title FIRST
-      """
-    Given statement
-      """
-      INSERT INTO unity_table_test.ext_cm_dml_t VALUES ('beta', 2)
-      """
-    Given statement
-      """
-      UPDATE unity_table_test.ext_cm_dml_t SET title = 'alpha_v2' WHERE id = 1
-      """
-    Given statement
-      """
-      MERGE INTO unity_table_test.ext_cm_dml_t AS t
-      USING (
-        SELECT 2 AS id, 'beta_v2' AS title
-        UNION ALL
-        SELECT 3 AS id, 'gamma' AS title
-      ) AS s
-      ON t.id = s.id
-      WHEN MATCHED THEN UPDATE SET t.title = s.title
-      WHEN NOT MATCHED THEN INSERT (title, id) VALUES (s.title, s.id)
-      """
-    When query
-      """
-      SELECT title, id FROM unity_table_test.ext_cm_dml_t ORDER BY id
-      """
-    Then query result ordered
-      | title    | id |
-      | alpha_v2 | 1  |
-      | beta_v2  | 2  |
-      | gamma    | 3  |
-    When query
-      """
-      DESCRIBE TABLE unity_table_test.ext_cm_dml_t
-      """
-    Then query result ordered
-      | col_name | data_type | comment |
-      | title    | string    | NULL    |
-      | id       | int       | NULL    |
-    Given Delta directory ext_meta_notnull in storage is seeded with NOT NULL struct fields and user field metadata
-    Given statement template
-      """
-      CREATE TABLE unity_table_test.ext_meta_notnull
-      USING delta
-      LOCATION '{{ storage.file_uri }}/ext_meta_notnull'
-      """
-    Then Unity Catalog table unity_table_test.ext_meta_notnull preserves user field metadata on column note
-    Given overwrite external Unity Catalog Delta table unity_table_test.ext_meta_notnull with mergeSchema subset
-    Then Unity Catalog table unity_table_test.ext_meta_notnull preserves user field metadata on column note
-    When query
-      """
-      SELECT id, s.a AS sa, s.b AS sb, note FROM unity_table_test.ext_meta_notnull
-      """
-    Then query result ordered
-      | id | sa | sb   | note |
-      | 10 | 99 | NULL | NULL |

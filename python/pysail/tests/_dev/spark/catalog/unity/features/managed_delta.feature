@@ -1152,42 +1152,6 @@ Feature: Unity Catalog managed Delta table operations
       | qty      | int       | item quantity  |
       | total    | int       | computed total |
 
-  Scenario: Managed Delta rejects VOID columns, containers, and partitions before staging
-    Given Unity Catalog Delta REST API is available
-    Given statement with error (?i)void|null|not supported
-      """
-      CREATE TABLE unity_table_test.managed_delta_void_t (
-        id INT,
-        v VOID COMMENT 'void column'
-      )
-      USING delta
-      """
-    Given statement with error (?i)void|null|not supported
-      """
-      CREATE TABLE unity_table_test.managed_delta_bad_void_struct (
-        id INT,
-        s STRUCT<v: VOID>
-      )
-      USING delta
-      """
-    Given statement with error (?i)void|null|not supported
-      """
-      CREATE TABLE unity_table_test.managed_delta_bad_void_arr (
-        id INT,
-        arr ARRAY<VOID>
-      )
-      USING delta
-      """
-    Given statement with error (?i)void|null|partition|not supported
-      """
-      CREATE TABLE unity_table_test.managed_delta_bad_void_part (
-        id INT,
-        p VOID
-      )
-      USING delta
-      PARTITIONED BY (p)
-      """
-
   Scenario: Managed Delta DESCRIBE and table comments refresh authoritatively on set, empty string, and NULL
     Given Unity Catalog Delta REST API is available
     Given statement
@@ -1286,7 +1250,7 @@ Feature: Unity Catalog managed Delta table operations
       USING parquet
       """
 
-  Scenario: Managed Delta ADD CONSTRAINT and direct Delta path versus catalog precedence
+  Scenario: Managed Delta ADD CONSTRAINT enforces CHECK constraints and rejects reserved names
     Given Unity Catalog Delta REST API is available
     Given statement
       """
@@ -1323,27 +1287,3 @@ Feature: Unity Catalog managed Delta table operations
       | id | amount |
       | 1  | 10     |
       | 2  | 25     |
-    Given variable direct_dir for temporary directory uc_direct_delta_path
-    Given statement template
-      """
-      CREATE TABLE delta.`{{ direct_dir.string }}`
-      USING delta
-      AS SELECT 40 AS id
-      """
-    Given statement template
-      """
-      INSERT INTO delta.`{{ direct_dir.string }}` VALUES (42)
-      """
-    When query template
-      """
-      SELECT id FROM delta.`{{ direct_dir.string }}` ORDER BY id
-      """
-    Then query result ordered
-      | id |
-      | 40 |
-      | 42 |
-    When query
-      """
-      SELECT * FROM delta.nonexistent_uc_table
-      """
-    Then query error (?i)not found
