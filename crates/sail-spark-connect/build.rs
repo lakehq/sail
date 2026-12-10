@@ -6,132 +6,26 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use prost::Message;
 use prost_build::Config;
 use quote::{format_ident, quote};
 use serde::Deserialize;
 
-fn clear_map_entry_at_path(
-    messages: &mut [prost_types::DescriptorProto],
-    path: &[&str],
-    loc_prefix: &[i32],
-    list_tag: i32,
-    missing_locations: &mut Vec<Vec<i32>>,
-) -> Result<(), String> {
-    let Some((&head, tail)) = path.split_first() else {
-        return Err("empty descriptor path".to_string());
-    };
-    let (idx, msg) = messages
-        .iter_mut()
-        .enumerate()
-        .find(|(_, m)| m.name() == head)
-        .ok_or_else(|| format!("descriptor message `{head}` not found"))?;
-    let idx = i32::try_from(idx).map_err(|e| e.to_string())?;
-    let mut loc_path = Vec::with_capacity(loc_prefix.len() + 2);
-    loc_path.extend_from_slice(loc_prefix);
-    loc_path.push(list_tag);
-    loc_path.push(idx);
-    if tail.is_empty() {
-        if let Some(opts) = msg.options.as_mut() {
-            opts.map_entry = None;
-        }
-        missing_locations.push(loc_path.clone());
-        for field_idx in 0..msg.field.len() {
-            let field_idx = i32::try_from(field_idx).map_err(|e| e.to_string())?;
-            let mut field_loc = Vec::with_capacity(loc_path.len() + 2);
-            field_loc.extend_from_slice(&loc_path);
-            field_loc.push(2);
-            field_loc.push(field_idx);
-            missing_locations.push(field_loc);
-        }
-        Ok(())
-    } else {
-        clear_map_entry_at_path(&mut msg.nested_type, tail, &loc_path, 3, missing_locations)
-    }
-}
-
-fn clear_wire_ordered_map_entries(
-    fds: &mut prost_types::FileDescriptorSet,
-) -> Result<Vec<String>, String> {
-    const TARGETS: &[(&str, &[&[&str]])] = &[
-        (
-            "spark/connect/commands.proto",
-            &[
-                &["WriteOperation", "OptionsEntry"],
-                &["WriteOperationV2", "OptionsEntry"],
-                &["WriteOperationV2", "TablePropertiesEntry"],
-                &["WriteStreamOperationStart", "OptionsEntry"],
-            ],
-        ),
-        (
-            "spark/connect/relations.proto",
-            &[
-                &["Read", "NamedTable", "OptionsEntry"],
-                &["Read", "DataSource", "OptionsEntry"],
-            ],
-        ),
-        (
-            "spark/connect/catalog.proto",
-            &[
-                &["CreateExternalTable", "OptionsEntry"],
-                &["CreateTable", "OptionsEntry"],
-            ],
-        ),
-    ];
-
-    let mut synthetic_entries = Vec::new();
-    for &(file_name, paths) in TARGETS {
-        let file = fds
-            .file
-            .iter_mut()
-            .find(|f| f.name() == file_name)
-            .ok_or_else(|| format!("FileDescriptorProto `{file_name}` not found"))?;
-        let package = file.package().to_string();
-        let mut missing_locations = Vec::new();
-        for &path in paths {
-            clear_map_entry_at_path(&mut file.message_type, path, &[], 4, &mut missing_locations)?;
-            let joined = path.join(".");
-            if package.is_empty() {
-                synthetic_entries.push(format!(".{joined}"));
-            } else {
-                synthetic_entries.push(format!(".{package}.{joined}"));
-            }
-        }
-        if let Some(sci) = file.source_code_info.as_mut() {
-            for loc_path in missing_locations {
-                if !sci.location.iter().any(|l| l.path == loc_path) {
-                    sci.location.push(prost_types::source_code_info::Location {
-                        path: loc_path,
-                        ..Default::default()
-                    });
-                }
-            }
-            sci.location.sort_by(|a, b| a.path.cmp(&b.path));
-        }
-    }
-    Ok(synthetic_entries)
-}
-
 fn build_proto() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
     let descriptor_path = out_dir.join("spark_connect_descriptor.bin");
-    let discard_dir = out_dir.join("reflection_discard");
-    std::fs::create_dir_all(&discard_dir)?;
-
-    let mut pass1_config = Config::new();
-    pass1_config.skip_debug([
+    let mut config = Config::new();
+    config.skip_debug([
         "spark.connect.LocalRelation",
         "spark.connect.ExecutePlanResponse.ArrowBatch",
     ]);
     tonic_prost_build::configure()
         .protoc_arg("--experimental_allow_proto3_optional")
-        .out_dir(&discard_dir)
         .file_descriptor_set_path(&descriptor_path)
         .compile_well_known_types(true)
         .extern_path(".google.protobuf", "::pbjson_types")
         .build_server(true)
         .compile_with_config(
-            pass1_config,
+            config,
             &[
                 "proto/spark/connect/base.proto",
                 "proto/spark/connect/catalog.proto",
@@ -147,194 +41,10 @@ fn build_proto() -> Result<(), Box<dyn std::error::Error>> {
             &["proto"],
         )?;
 
-    let raw_bytes = std::fs::read(&descriptor_path)?;
-    let mut fds = prost_types::FileDescriptorSet::decode(raw_bytes.as_slice())?;
-    let synthetic_entries = clear_wire_ordered_map_entries(&mut fds)?;
-
-    let mut pass2_config = Config::new();
-    pass2_config.skip_debug([
-        "spark.connect.LocalRelation",
-        "spark.connect.ExecutePlanResponse.ArrowBatch",
-    ]);
-    pass2_config.disable_comments(synthetic_entries);
-    let modified_bytes = prost::Message::encode_to_vec(&fds);
-    tonic_prost_build::configure()
-        .compile_well_known_types(true)
-        .extern_path(".google.protobuf", "::pbjson_types")
-        .build_server(true)
-        .compile_fds_with_config(fds, pass2_config)?;
-
+    let descriptors = std::fs::read(descriptor_path)?;
     pbjson_build::Builder::new()
-        .register_descriptors(&modified_bytes)?
+        .register_descriptors(&descriptors)?
         .build(&[".spark.connect"])?;
-    patch_wire_map_serde(&out_dir.join("spark.connect.serde.rs"))?;
-    Ok(())
-}
-
-fn replace_in_impl_block(
-    src: &mut String,
-    header: &str,
-    target: &str,
-    replacement: &str,
-) -> Result<(), String> {
-    let start = src
-        .find(header)
-        .ok_or_else(|| format!("missing `{header}` in spark.connect.serde.rs"))?;
-    let tail = src
-        .get(start..)
-        .ok_or_else(|| format!("invalid slice start for `{header}`"))?;
-    let rel_end = tail
-        .find("\n}\n")
-        .ok_or_else(|| format!("unterminated impl block `{header}` in spark.connect.serde.rs"))?;
-    let end = start + rel_end + 3;
-    let block = src
-        .get(start..end)
-        .ok_or_else(|| format!("invalid slice range for `{header}`"))?;
-    let pos = block
-        .find(target)
-        .ok_or_else(|| format!("missing `{target}` inside `{header}`"))?;
-    if block
-        .get(pos + target.len()..)
-        .is_some_and(|rest| rest.contains(target))
-    {
-        return Err(format!("ambiguous `{target}` inside `{header}`"));
-    }
-    src.replace_range(start + pos..start + pos + target.len(), replacement);
-    Ok(())
-}
-
-fn patch_wire_map_serde(serde_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    const WIRE_MAP_FIELDS: &[(&str, &str, &str)] = &[
-        ("WriteOperation", "options", "options"),
-        ("WriteOperationV2", "options", "options"),
-        ("WriteOperationV2", "table_properties", "tableProperties"),
-        ("WriteStreamOperationStart", "options", "options"),
-        ("read::NamedTable", "options", "options"),
-        ("read::DataSource", "options", "options"),
-        ("CreateExternalTable", "options", "options"),
-        ("CreateTable", "options", "options"),
-    ];
-
-    let mut serde_src = std::fs::read_to_string(serde_path)?;
-    for &(rust_type, rust_field, json_field) in WIRE_MAP_FIELDS {
-        let ser_header = format!("impl serde::Serialize for {rust_type} {{");
-        let ser_target =
-            format!("struct_ser.serialize_field(\"{json_field}\", &self.{rust_field})?;");
-        let ser_replacement = format!(
-            "struct_ser.serialize_field(\"{json_field}\", &wire_map_serde::AsProtoMap(&self.{rust_field}))?;"
-        );
-        replace_in_impl_block(&mut serde_src, &ser_header, &ser_target, &ser_replacement)?;
-
-        let de_header = format!("impl<'de> serde::Deserialize<'de> for {rust_type} {{");
-        let de_target = format!("{rust_field}__ = Some(map_.next_value()?);");
-        let de_replacement = format!(
-            "{rust_field}__ = Some(map_.next_value_seed(wire_map_serde::WireMapSeed(std::marker::PhantomData))?);"
-        );
-        replace_in_impl_block(&mut serde_src, &de_header, &de_target, &de_replacement)?;
-    }
-
-    serde_src.push_str(
-        r#"
-mod wire_map_serde {
-    pub(super) trait WireMapEntry: Sized {
-        fn entry_kv(&self) -> (&str, &str);
-        fn from_entry_kv(key: String, value: String) -> Self;
-    }
-
-    macro_rules! impl_wire_map_entry {
-        ($ty:path) => {
-            impl WireMapEntry for $ty {
-                fn entry_kv(&self) -> (&str, &str) {
-                    (self.key.as_str(), self.value.as_str())
-                }
-
-                fn from_entry_kv(key: String, value: String) -> Self {
-                    Self { key, value }
-                }
-            }
-        };
-    }
-
-    impl_wire_map_entry!(super::write_operation::OptionsEntry);
-    impl_wire_map_entry!(super::write_operation_v2::OptionsEntry);
-    impl_wire_map_entry!(super::write_operation_v2::TablePropertiesEntry);
-    impl_wire_map_entry!(super::write_stream_operation_start::OptionsEntry);
-    impl_wire_map_entry!(super::read::named_table::OptionsEntry);
-    impl_wire_map_entry!(super::read::data_source::OptionsEntry);
-    impl_wire_map_entry!(super::create_external_table::OptionsEntry);
-    impl_wire_map_entry!(super::create_table::OptionsEntry);
-
-    pub(super) struct AsProtoMap<'a, E>(pub(super) &'a [E]);
-
-    impl<E: WireMapEntry> serde::Serialize for AsProtoMap<'_, E> {
-        fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-        where
-            S: serde::Serializer,
-        {
-            use serde::ser::SerializeMap;
-            let mut map = serializer.serialize_map(Some(self.0.len()))?;
-            for entry in self.0 {
-                let (k, v) = entry.entry_kv();
-                map.serialize_entry(k, v)?;
-            }
-            map.end()
-        }
-    }
-
-    pub(super) struct WireMapSeed<E>(pub(super) std::marker::PhantomData<E>);
-
-    impl<'de, E> serde::de::DeserializeSeed<'de> for WireMapSeed<E>
-    where
-        E: WireMapEntry + serde::Deserialize<'de>,
-    {
-        type Value = Vec<E>;
-
-        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            struct WireMapVisitor<E>(std::marker::PhantomData<E>);
-
-            impl<'de, E> serde::de::Visitor<'de> for WireMapVisitor<E>
-            where
-                E: WireMapEntry + serde::Deserialize<'de>,
-            {
-                type Value = Vec<E>;
-
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a map object or sequence of key/value entries")
-                }
-
-                fn visit_map<M>(self, mut access: M) -> std::result::Result<Self::Value, M::Error>
-                where
-                    M: serde::de::MapAccess<'de>,
-                {
-                    let mut out = Vec::with_capacity(access.size_hint().unwrap_or(0));
-                    while let Some((k, v)) = access.next_entry::<String, String>()? {
-                        out.push(E::from_entry_kv(k, v));
-                    }
-                    Ok(out)
-                }
-
-                fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-                where
-                    A: serde::de::SeqAccess<'de>,
-                {
-                    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                    while let Some(entry) = seq.next_element::<E>()? {
-                        out.push(entry);
-                    }
-                    Ok(out)
-                }
-            }
-
-            deserializer.deserialize_any(WireMapVisitor(std::marker::PhantomData))
-        }
-    }
-}
-"#,
-    );
-    std::fs::write(serde_path, serde_src)?;
     Ok(())
 }
 

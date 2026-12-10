@@ -1589,11 +1589,11 @@ def test_delta_mixed_non_float_and_float_parquet_filter_preserves_nan_and_neg_ze
         spark.read.format("delta")
         .load(str(flt_path))
         .where("grp = 'target' AND k <= 2 AND d = 0.0D")
-        .selectExpr("k", "CAST(1.0D / d AS STRING) AS recip")
+        .select("k", "d")
         .orderBy("k")
         .collect()
     )
-    assert [(r.k, r.recip) for r in zero_rows] == [(1, "-Infinity"), (2, "Infinity")]
+    assert [(r.k, math.copysign(1.0, r.d)) for r in zero_rows] == [(1, -1.0), (2, 1.0)]
 
     gt_rows = (
         spark.read.format("delta")

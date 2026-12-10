@@ -18,9 +18,7 @@ use datafusion::logical_expr::{Expr, Operator, lit, when};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 
-use crate::conversion::scalar::{
-    CANONICAL_F16_NAN_BITS, CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS, F16,
-};
+use crate::conversion::scalar::{CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS};
 use crate::datasource::pruning::{
     canonicalize_float_scalar, canonicalize_physical_predicate_floats,
 };
@@ -647,13 +645,6 @@ impl ExprTemplate {
 
 fn float_nan_and_zero_literals(leaf_type: &ArrowDataType) -> Option<(Expr, Expr)> {
     match leaf_type {
-        ArrowDataType::Float16 => Some((
-            Expr::Literal(
-                ScalarValue::Float16(Some(F16::from_bits(CANONICAL_F16_NAN_BITS))),
-                None,
-            ),
-            Expr::Literal(ScalarValue::Float16(Some(F16::ZERO)), None),
-        )),
         ArrowDataType::Float32 => Some((
             Expr::Literal(
                 ScalarValue::Float32(Some(f32::from_bits(CANONICAL_F32_NAN_BITS))),
@@ -676,21 +667,13 @@ fn wrap_canonical_float_expr(expr: Expr, leaf_type: &ArrowDataType) -> Option<Ex
     let Some((nan_lit, zero_lit)) = float_nan_and_zero_literals(leaf_type) else {
         return Some(expr);
     };
-    let check_expr = if matches!(leaf_type, ArrowDataType::Float16) {
-        Expr::Cast(Cast::new(Box::new(expr.clone()), ArrowDataType::Float32))
-    } else {
-        expr.clone()
-    };
-    when(isnan(check_expr), nan_lit)
+    when(isnan(expr.clone()), nan_lit)
         .otherwise(binary(expr, Operator::Plus, zero_lit))
         .ok()
 }
 
 fn canonicalize_float_operand_expr(expr: Expr, leaf_type: &ArrowDataType) -> Option<Expr> {
-    if !matches!(
-        leaf_type,
-        ArrowDataType::Float16 | ArrowDataType::Float32 | ArrowDataType::Float64
-    ) {
+    if !matches!(leaf_type, ArrowDataType::Float32 | ArrowDataType::Float64) {
         return Some(expr);
     }
     match expr {

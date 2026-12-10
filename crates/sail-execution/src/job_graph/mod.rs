@@ -110,28 +110,18 @@ impl RangeShuffle {
 pub struct StageBarrier {
     precondition_stages: Vec<usize>,
     dependent_stages: Vec<usize>,
-    barrier_id: usize,
     before: Vec<bool>,
     after: Vec<bool>,
 }
 
 impl StageBarrier {
-    pub(crate) fn new(
-        precondition_stages: Vec<usize>,
-        dependent_stages: Vec<usize>,
-        barrier_id: usize,
-    ) -> Self {
+    pub(crate) fn new(precondition_stages: Vec<usize>, dependent_stages: Vec<usize>) -> Self {
         Self {
             precondition_stages,
             dependent_stages,
-            barrier_id,
             before: vec![],
             after: vec![],
         }
-    }
-
-    pub(crate) fn barrier_id(&self) -> usize {
-        self.barrier_id
     }
 
     pub(crate) fn add_dependent_stage(&mut self, stage: usize) {

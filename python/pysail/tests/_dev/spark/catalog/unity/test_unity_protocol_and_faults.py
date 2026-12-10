@@ -3875,6 +3875,7 @@ def test_unlatched_staged_ctas_preserves_staging_api_mode_across_v1_latch(
 
 def test_preview_fallback_ddl_staging_variant_and_comment_clear_on_v070(
     spark: SparkSession,
+    database: str,
     unity_rest_url: str,
     unity_storage_root: Path,
     unity_fault_proxy: UnityFaultProxy,
@@ -3956,11 +3957,11 @@ def test_preview_fallback_ddl_staging_variant_and_comment_clear_on_v070(
         unity_fault_proxy.clear_records()
         with pytest.raises(Exception, match=r"(?i)catalogManaged|supported"):
             spark.sql(
-                f"CREATE TABLE {DEFAULT_CATALOG}.default.bad_cm_false_wire (id INT) USING delta "
+                f"CREATE TABLE {DEFAULT_CATALOG}.{database}.bad_cm_false_wire (id INT) USING delta "
                 "TBLPROPERTIES ('delta.feature.catalogManaged' = 'false')"
             )
         with pytest.raises(Exception, match=r"(?i)LOCATION|managed|Delta"):
-            spark.sql(f"CREATE TABLE {DEFAULT_CATALOG}.default.bad_managed_pq_ctas USING parquet AS SELECT 1 AS id")
+            spark.sql(f"CREATE TABLE {DEFAULT_CATALOG}.{database}.bad_managed_pq_ctas USING parquet AS SELECT 1 AS id")
         staging_posts = [
             r
             for r in unity_fault_proxy.records("main")
@@ -3994,7 +3995,7 @@ def test_preview_fallback_ddl_staging_variant_and_comment_clear_on_v070(
             "\n".join(json.dumps(a, separators=(",", ":")) for a in void_v0) + "\n",
             encoding="utf-8",
         )
-        ext_void_tbl = f"{DEFAULT_CATALOG}.default.ext_void_reg_{uuid.uuid4().hex[:6]}"
+        ext_void_tbl = f"{DEFAULT_CATALOG}.{database}.ext_void_reg_{uuid.uuid4().hex[:6]}"
         with pytest.raises(Exception, match=r"(?i)void|null|not supported"):
             spark.sql(f"CREATE TABLE {ext_void_tbl} USING delta LOCATION '{ext_void_dir.as_uri()}'")
         assert not spark.catalog.tableExists(ext_void_tbl)

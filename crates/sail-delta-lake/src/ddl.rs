@@ -447,7 +447,10 @@ fn replace_delta_type(
         collection: bool,
     ) -> Result<FieldRef> {
         if old.is_nullable() && !new.is_nullable() {
-            return plan_err!("Cannot tighten nullability of '{}'", path.join("."));
+            return plan_err!(
+                "Cannot change nullable column to non-nullable: '{}'",
+                path.join(".")
+            );
         }
         let old_var = is_variant_storage_field(old.as_ref());
         let new_var = is_variant_storage_field(new.as_ref());
@@ -973,10 +976,7 @@ fn reject_required_children_of_field(field: &datafusion::arrow::datatypes::Field
             let synth = field.clone().with_data_type((**val).clone());
             reject_required_children_of_field(&synth)?;
         }
-        DataType::RunEndEncoded(_, val) => {
-            reject_required_children_of_field(val.as_ref())?;
-        }
-        DataType::Union(_, _) => {
+        DataType::RunEndEncoded(_, _) | DataType::Union(_, _) => {
             return plan_err!("Invalid data type for Delta Lake: {}", field.data_type());
         }
         _ => {}

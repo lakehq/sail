@@ -861,20 +861,103 @@ where
             Err(
                 DeltaTableError::MissingVersion
                 | DeltaTableError::MissingDeltaLog
+                | DeltaTableError::TableNotFound(_)
                 | DeltaTableError::InvalidTableLocation(_)
                 | DeltaTableError::FileNotFound(_)
                 | DeltaTableError::ObjectStore(object_store::Error::NotFound { .. }),
             ) => Ok(None),
+            Err(DeltaTableError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(open_table_error(error)),
         },
     };
     match result {
         Ok(table) => Ok(table),
-        Err(err) if sail_common_datafusion::error::is_missing_lake_table_location_error(&err) => {
-            Ok(None)
-        }
+        Err(err) if is_missing_delta_storage_error(&err) => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+fn is_missing_delta_storage_error(err: &DataFusionError) -> bool {
+    const MAX_ERROR_DEPTH: usize = 16;
+
+    fn inspect_df(err: &DataFusionError, depth: usize) -> bool {
+        if depth > MAX_ERROR_DEPTH {
+            return false;
+        }
+        match err {
+            DataFusionError::ObjectStore(os_err) => {
+                matches!(os_err.as_ref(), object_store::Error::NotFound { .. })
+            }
+            DataFusionError::IoError(io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
+            DataFusionError::ArrowError(arrow_err, _) => {
+                inspect_arrow(arrow_err.as_ref(), depth + 1)
+            }
+            DataFusionError::External(ext_err) => inspect_dyn(ext_err.as_ref(), depth + 1),
+            DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => {
+                inspect_df(inner.as_ref(), depth + 1)
+            }
+            DataFusionError::Shared(inner) => inspect_df(inner.as_ref(), depth + 1),
+            _ => false,
+        }
+    }
+
+    fn inspect_arrow(err: &datafusion::arrow::error::ArrowError, depth: usize) -> bool {
+        if depth > MAX_ERROR_DEPTH {
+            return false;
+        }
+        match err {
+            datafusion::arrow::error::ArrowError::IoError(_, io_err) => {
+                io_err.kind() == std::io::ErrorKind::NotFound
+            }
+            datafusion::arrow::error::ArrowError::ExternalError(ext_err) => {
+                inspect_dyn(ext_err.as_ref(), depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn inspect_dyn(err: &(dyn std::error::Error + 'static), depth: usize) -> bool {
+        if depth > MAX_ERROR_DEPTH {
+            return false;
+        }
+        if let Some(read_err) = err.downcast_ref::<sail_common_datafusion::error::ReadPathError>() {
+            return matches!(
+                read_err,
+                sail_common_datafusion::error::ReadPathError::PathNotFound(_)
+                    | sail_common_datafusion::error::ReadPathError::DeltaTableNotFound(_)
+            );
+        }
+        if let Some(os_err) = err.downcast_ref::<object_store::Error>() {
+            return matches!(os_err, object_store::Error::NotFound { .. });
+        }
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            return io_err.kind() == std::io::ErrorKind::NotFound;
+        }
+        if let Some(delta_err) = err.downcast_ref::<DeltaTableError>() {
+            return match delta_err {
+                DeltaTableError::MissingVersion
+                | DeltaTableError::MissingDeltaLog
+                | DeltaTableError::TableNotFound(_)
+                | DeltaTableError::FileNotFound(_)
+                | DeltaTableError::ObjectStore(object_store::Error::NotFound { .. }) => true,
+                DeltaTableError::Io(io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
+                DeltaTableError::DataFusion(df_err) => inspect_df(df_err, depth + 1),
+                DeltaTableError::Arrow(arrow_err) => inspect_arrow(arrow_err, depth + 1),
+                DeltaTableError::External(ext_err) => inspect_dyn(ext_err.as_ref(), depth + 1),
+                _ => false,
+            };
+        }
+        if let Some(df_err) = err.downcast_ref::<DataFusionError>() {
+            return inspect_df(df_err, depth + 1);
+        }
+        if let Some(arrow_err) = err.downcast_ref::<datafusion::arrow::error::ArrowError>() {
+            return inspect_arrow(arrow_err, depth + 1);
+        }
+        err.source()
+            .is_some_and(|source| inspect_dyn(source, depth + 1))
+    }
+
+    inspect_df(err, 0)
 }
 
 /// Like [`open_catalog_table`], but loads the snapshot authoritatively from the Delta log
@@ -1425,6 +1508,11 @@ pub(crate) async fn load_delta_read_state(
                             sail_data_source::ensure_read_path_exists(ctx, &url).await?;
                             return Err(DeltaTableError::TableNotFound(log_store.root_uri()).into());
                         }
+                    } else if matches!(
+                        err,
+                        DeltaTableError::MissingDeltaLog | DeltaTableError::TableNotFound(_)
+                    ) {
+                        return Err(DeltaTableError::TableNotFound(log_store.root_uri()).into());
                     }
                     return Err(open_table_error(err));
                 }

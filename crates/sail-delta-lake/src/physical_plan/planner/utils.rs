@@ -408,14 +408,8 @@ fn needs_write_container_align(src_field: &Field, target_field: &Field) -> bool 
     }
     if src_field.data_type().is_nested()
         || target_field.data_type().is_nested()
-        || matches!(
-            src_field.data_type(),
-            DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-        )
-        || matches!(
-            target_field.data_type(),
-            DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-        )
+        || matches!(src_field.data_type(), DataType::Dictionary(..))
+        || matches!(target_field.data_type(), DataType::Dictionary(..))
     {
         return !nested_fields_match_for_alignment(src_field, target_field);
     }
@@ -430,7 +424,7 @@ fn needs_write_container_align(src_field: &Field, target_field: &Field) -> bool 
     }
 }
 
-pub fn align_plan_to_target_schema(
+pub(crate) fn align_plan_to_target_schema(
     plan: Arc<dyn ExecutionPlan>,
     target_schema: &SchemaRef,
     session_tz: Option<Arc<str>>,

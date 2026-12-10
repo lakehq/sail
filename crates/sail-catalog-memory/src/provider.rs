@@ -367,12 +367,8 @@ impl MemoryCatalogProvider {
                             name.join(".")
                         ))
                     }),
-                    AlterTableOptions::AlterColumnDefault {
-                        name,
-                        default,
-                        case_sensitive,
-                    } => {
-                        alter_column_default(columns, &name, default, case_sensitive).map_err(|e| {
+                    AlterTableOptions::AlterColumnDefault { name, default } => {
+                        alter_column_default(columns, &name, default).map_err(|e| {
                             CatalogError::InvalidArgument(format!(
                                 "failed to alter column default for '{}': {e}",
                                 name.join(".")

@@ -587,12 +587,12 @@ Feature: Unity Catalog table operations
       | gamma    | 3  |
     When query
       """
-      SHOW COLUMNS IN unity_table_test.ext_cm_dml_t
+      DESCRIBE TABLE unity_table_test.ext_cm_dml_t
       """
     Then query result ordered
-      | col_name |
-      | title    |
-      | id       |
+      | col_name | data_type | comment |
+      | title    | string    | NULL    |
+      | id       | int       | NULL    |
     Given Delta directory ext_meta_notnull in storage is seeded with NOT NULL struct fields and user field metadata
     Given statement template
       """

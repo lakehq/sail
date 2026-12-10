@@ -1254,6 +1254,11 @@ fn store_assignment_compatible_field(
                     return false;
                 };
                 matching_fields.next().is_none()
+                    && (allow_nullable_container_children
+                        || resolvable_nullability(
+                            write_child.is_nullable(),
+                            target_child.is_nullable(),
+                        ))
                     && store_assignment_compatible_field(
                         write_child.as_ref(),
                         target_child.as_ref(),

@@ -207,32 +207,35 @@ pub(crate) fn parent_directory_location(location: &str) -> Option<String> {
 }
 
 /// Specificity rank for a covering prefix match:
-/// `(kind, logical_depth, raw_match_len, exact_raw)`.
+/// `(kind, raw_obj_match_len, logical_depth, exact_raw_obj, same_scheme_covers)`.
 ///
 /// Full URL prefixes (`kind = 1`) always outrank scheme-only prefixes (`kind = 0`).
-/// Among full URL prefixes, deeper logical object-path depth outranks shallower ancestors
-/// (including across equivalent cloud schemes/endpoints), longer verbatim-matching raw
-/// path prefixes outrank shorter or cross-scheme matches of the same depth, and exact
-/// same-scheme raw-segment matches set `exact_raw = true`.
-type PrefixRank = (u8, usize, usize, bool);
+/// Among full URL prefixes, longer verbatim-matching raw object-path prefixes outrank
+/// unencoded or shorter decoys, deeper logical object-path depth breaks ties (including
+/// across equivalent cloud schemes/endpoints), exact raw object-segment matches outrank
+/// partial raw matches, and same-`(scheme, authority)` coverage breaks remaining ties.
+type PrefixRank = (u8, usize, usize, bool, bool);
 
 fn location_covers_rank(
     prefix: &StorageLocationPrefix,
     target: &StorageLocationPrefix,
 ) -> Option<PrefixRank> {
     let logical_depth = prefix.logical_cloud_cover_depth(target)?;
-    if prefix.covers(target) {
-        let raw_match_len = prefix
-            .raw_segments()
-            .iter()
-            .zip(target.raw_segments().iter())
-            .take_while(|(p, t)| p == t)
-            .count();
-        let exact_raw = raw_match_len == prefix.raw_segments().len();
-        Some((1, logical_depth, raw_match_len, exact_raw))
-    } else {
-        Some((1, logical_depth, 0, false))
-    }
+    let raw_prefix = prefix.raw_object_segments();
+    let raw_target = target.raw_object_segments();
+    let raw_obj_match_len = raw_prefix
+        .iter()
+        .zip(raw_target.iter())
+        .take_while(|(p, t)| p == t)
+        .count();
+    let exact_raw_obj = raw_obj_match_len == raw_prefix.len();
+    Some((
+        1,
+        raw_obj_match_len,
+        logical_depth,
+        exact_raw_obj,
+        prefix.covers(target),
+    ))
 }
 
 /// Returns a specificity rank if `prefix` covers `target` on a decoded path-segment boundary.
@@ -255,7 +258,7 @@ fn prefix_covers(
                             }),
                     )
                     .is_some_and(|(left, right)| left == right);
-            matches_scheme.then_some((0, 0, p_scheme.len(), false))
+            matches_scheme.then_some((0, 0, p_scheme.len(), false, target.scheme() == p_scheme))
         }
         IcebergCredentialPrefix::Location(p_loc) => location_covers_rank(p_loc, target),
     }
@@ -897,7 +900,7 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             if best_table_match.is_some()
                 && matches!(
                     location_covers_rank(&table_prefix, extra_prefix),
-                    Some((_, _, _, true))
+                    Some((_, _, _, true, true))
                 )
             {
                 continue;
@@ -905,7 +908,7 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             if additional.iter().any(|(prefix, _, _, _)| {
                 matches!(
                     location_covers_rank(prefix, extra_prefix),
-                    Some((_, _, _, true))
+                    Some((_, _, _, true, true))
                 )
             }) {
                 continue;
@@ -996,11 +999,11 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
         for (trimmed_extra, extra_prefix) in &parsed_additional_locations {
             if matches!(
                 location_covers_rank(&table_prefix, extra_prefix),
-                Some((_, _, _, true))
+                Some((_, _, _, true, true))
             ) || legacy_extra_prefixes.iter().any(|prefix| {
                 matches!(
                     location_covers_rank(prefix, extra_prefix),
-                    Some((_, _, _, true))
+                    Some((_, _, _, true, true))
                 )
             }) {
                 continue;

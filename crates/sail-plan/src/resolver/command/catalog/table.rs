@@ -3,6 +3,7 @@
 use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::LogicalPlan;
 use sail_catalog::command::{CatalogCommand, CloneTarget};
+use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
@@ -10,7 +11,9 @@ use sail_catalog::provider::{
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
+    LakehouseOperation, TableColumnStatus, TableKind,
 };
+use sail_common_datafusion::datasource::is_lakehouse_format;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -894,11 +897,10 @@ impl PlanResolver<'_> {
                 }
             }
             spec::AlterTableOperation::AlterColumnDefault { name, default } => {
-                AlterTableOptions::AlterColumnDefault {
-                    name: name.into(),
-                    default,
-                    case_sensitive: self.config.case_sensitive,
-                }
+                let name = self
+                    .resolve_alter_column_default_name(&table, name, state)
+                    .await?;
+                AlterTableOptions::AlterColumnDefault { name, default }
             }
             spec::AlterTableOperation::DropCheckConstraint { name, if_exists } => {
                 AlterTableOptions::DropCheckConstraint {
@@ -924,6 +926,80 @@ impl PlanResolver<'_> {
             if_exists,
             options,
         })
+    }
+
+    async fn resolve_alter_column_default_name(
+        &self,
+        table: &spec::ObjectName,
+        name: spec::ObjectName,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Vec<String>> {
+        let name_vec: Vec<String> = name.into();
+        let [col] = name_vec.as_slice() else {
+            return Ok(name_vec);
+        };
+        let matches_col = |candidate: &str, target: &str| {
+            if self.config.case_sensitive {
+                candidate == target
+            } else {
+                sail_common::utils::string::spark_case_insensitive_name_eq(candidate, target)
+            }
+        };
+        let find_in_resolved = |columns: &[TableColumnStatus]| {
+            columns
+                .iter()
+                .find(|c| matches_col(&c.name, col))
+                .map(|found| vec![found.name.clone()])
+                .ok_or_else(|| PlanError::invalid(format!("Cannot resolve column '{col}'")))
+        };
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let table_parts: Vec<String> = table.clone().into();
+        match manager.get_table(&table_parts).await {
+            Ok(status) => {
+                if let TableKind::Table {
+                    columns, format, ..
+                } = &status.kind
+                {
+                    if let Some(found) = columns.iter().find(|c| matches_col(&c.name, col)) {
+                        return Ok(vec![found.name.clone()]);
+                    }
+                    if !is_lakehouse_format(format) {
+                        return Err(PlanError::invalid(format!("Cannot resolve column '{col}'")));
+                    }
+                    if let Some(resolved) = self
+                        .resolve_table_info_with_relation(
+                            table,
+                            true,
+                            LakehouseOperation::Read,
+                            state,
+                        )
+                        .await?
+                    {
+                        return find_in_resolved(&resolved.info.columns);
+                    }
+                }
+                Ok(name_vec)
+            }
+            Err(CatalogError::NotFound(_, _)) => {
+                if let [_, path_part] = table.parts()
+                    && crate::resolver::command::row_level::is_sql_path_identifier(
+                        path_part.as_ref(),
+                    )
+                    && let Some(resolved) = self
+                        .resolve_table_info_with_relation(
+                            table,
+                            true,
+                            LakehouseOperation::Read,
+                            state,
+                        )
+                        .await?
+                {
+                    return find_in_resolved(&resolved.info.columns);
+                }
+                Ok(name_vec)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 }
 

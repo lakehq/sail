@@ -13,6 +13,7 @@ use datafusion::arrow::array::{Array, NullBufferBuilder, StringArray, StructArra
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, SchemaRef as ArrowSchemaRef};
 use datafusion::arrow::json::ReaderBuilder as JsonReaderBuilder;
 use datafusion::arrow::record_batch::RecordBatch;
+use sail_common::utils::string::delta_col_eq;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::error::DeltaError as DeltaTableError;
@@ -625,11 +626,7 @@ fn min_max_stats_schema(schema: &StructType) -> Option<StructType> {
 }
 
 fn physical_path_eq_ref(left: &[&str], right: &[String]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| delta_col_eq(a, b))
 }
 
 fn should_include_column(column_path: &[&str], column_names: &[ColumnName]) -> bool {
@@ -650,7 +647,7 @@ pub fn column_path_starts_with<A: AsRef<str>>(
             .zip(prefix)
             .all(|(column_part, prefix_part)| {
                 if case_insensitive {
-                    column_part.as_ref().to_lowercase() == prefix_part.to_lowercase()
+                    delta_col_eq(column_part.as_ref(), prefix_part)
                 } else {
                     column_part.as_ref() == prefix_part
                 }
@@ -658,8 +655,8 @@ pub fn column_path_starts_with<A: AsRef<str>>(
 }
 
 /// Returns `true` if `dt` is an Arrow binary-like leaf type (`Binary`, `LargeBinary`,
-/// `BinaryView`, `FixedSizeBinary`, or `Dictionary` / `RunEndEncoded` wrapping a binary-like
-/// type). Binary columns do not emit `minValues`/`maxValues` in Delta file statistics.
+/// `BinaryView`, `FixedSizeBinary`, or `Dictionary` wrapping a binary-like type).
+/// Binary columns do not emit `minValues`/`maxValues` in Delta file statistics.
 pub(crate) fn is_binary_like_arrow_type(dt: &ArrowDataType) -> bool {
     match dt {
         ArrowDataType::Binary
@@ -667,9 +664,6 @@ pub(crate) fn is_binary_like_arrow_type(dt: &ArrowDataType) -> bool {
         | ArrowDataType::BinaryView
         | ArrowDataType::FixedSizeBinary(_) => true,
         ArrowDataType::Dictionary(_, value_type) => is_binary_like_arrow_type(value_type),
-        ArrowDataType::RunEndEncoded(_, values_field) => {
-            is_binary_like_arrow_type(values_field.data_type())
-        }
         _ => false,
     }
 }

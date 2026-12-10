@@ -103,88 +103,6 @@ pub struct CommitRequiresReplanningError(pub String);
 #[error("{0}")]
 pub struct NonRetryableError(#[source] pub Box<dyn std::error::Error + Send + Sync + 'static>);
 
-/// Typed marker indicating that a lakehouse table path or metadata log does not exist in storage.
-#[derive(Debug, Error)]
-#[error("{0}")]
-pub struct MissingLakeTableLocationError(pub String);
-
-impl MissingLakeTableLocationError {
-    pub fn into_datafusion_error(message: impl Into<String>) -> DataFusionError {
-        DataFusionError::External(Box::new(Self(message.into())))
-    }
-}
-
-fn is_missing_lake_table_std_error(
-    mut err: &(dyn std::error::Error + 'static),
-    seen: &mut HashSet<*const dyn std::error::Error>,
-) -> bool {
-    loop {
-        let ptr = err as *const _;
-        if !seen.insert(ptr) {
-            return false;
-        }
-        if err
-            .downcast_ref::<MissingLakeTableLocationError>()
-            .is_some()
-        {
-            return true;
-        }
-        if let Some(os_err) = err.downcast_ref::<object_store::Error>() {
-            return matches!(os_err, object_store::Error::NotFound { .. });
-        }
-        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-            return io_err.kind() == std::io::ErrorKind::NotFound;
-        }
-        if let Some(df_err) = err.downcast_ref::<DataFusionError>() {
-            return is_missing_lake_table_location_error_inner(df_err, seen);
-        }
-        if let Some(arrow_err) = err.downcast_ref::<ArrowError>() {
-            return match arrow_err {
-                ArrowError::ExternalError(ext) => {
-                    is_missing_lake_table_std_error(ext.as_ref(), seen)
-                }
-                ArrowError::IoError(_, io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
-                _ => false,
-            };
-        }
-        if let Some(nr) = err.downcast_ref::<NonRetryableError>() {
-            return is_missing_lake_table_std_error(nr.0.as_ref(), seen);
-        }
-        let Some(source) = err.source() else {
-            return false;
-        };
-        err = source;
-    }
-}
-
-fn is_missing_lake_table_location_error_inner(
-    err: &DataFusionError,
-    seen: &mut HashSet<*const dyn std::error::Error>,
-) -> bool {
-    match err {
-        DataFusionError::ObjectStore(os_err) => {
-            matches!(os_err.as_ref(), object_store::Error::NotFound { .. })
-        }
-        DataFusionError::IoError(io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
-        DataFusionError::External(ext) => is_missing_lake_table_std_error(ext.as_ref(), seen),
-        DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => {
-            is_missing_lake_table_location_error_inner(inner, seen)
-        }
-        DataFusionError::Shared(inner) => is_missing_lake_table_location_error_inner(inner, seen),
-        DataFusionError::ArrowError(arrow_err, _) => {
-            is_missing_lake_table_std_error(arrow_err.as_ref(), seen)
-        }
-        _ => false,
-    }
-}
-
-/// Typed predicate replacing cross-crate error string guessing.
-/// Unwraps `DataFusionError::Context` / `Shared` recursively and returns `true` for
-/// `External(MissingLakeTableLocationError)`, `ObjectStore(NotFound)`, or `IoError(NotFound)`.
-pub fn is_missing_lake_table_location_error(err: &DataFusionError) -> bool {
-    is_missing_lake_table_location_error_inner(err, &mut HashSet::new())
-}
-
 impl NonRetryableError {
     pub fn wrap(error: DataFusionError) -> DataFusionError {
         if matches!(
@@ -431,10 +349,6 @@ impl CommonErrorCause {
 
         if let Some(e) = error.downcast_ref::<CommitRequiresReplanningError>() {
             return Self::CommitRequiresReplanning(e.to_string());
-        }
-
-        if let Some(e) = error.downcast_ref::<MissingLakeTableLocationError>() {
-            return Self::Plan(e.0.clone());
         }
 
         if let Some(e) = error.downcast_ref::<NonRetryableError>() {

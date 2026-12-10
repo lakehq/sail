@@ -11,14 +11,12 @@ use std::sync::Arc;
 
 use chrono::{DateTime, TimeZone, Utc};
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Float16Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
-    UInt32Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, LargeStringArray, RecordBatch, StringArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
 use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
-use datafusion::arrow::datatypes::{
-    ArrowPrimitiveType, DataType as ArrowDataType, Float16Type, i256,
-};
+use datafusion::arrow::datatypes::{DataType as ArrowDataType, i256};
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -29,20 +27,8 @@ use crate::spec::{
     ColumnValueStat, DeltaError as DeltaTableError, DeltaResult as DeltaResultLocal, StatValue,
 };
 
-pub(crate) type F16 = <Float16Type as ArrowPrimitiveType>::Native;
-
-pub(crate) const CANONICAL_F16_NAN_BITS: u16 = 0x7e00;
 pub(crate) const CANONICAL_F32_NAN_BITS: u32 = 0x7fc0_0000;
 pub(crate) const CANONICAL_F64_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
-
-#[inline]
-pub(crate) fn canonicalize_nan_f16(v: F16) -> F16 {
-    if v.is_nan() {
-        F16::from_bits(CANONICAL_F16_NAN_BITS)
-    } else {
-        v
-    }
-}
 
 #[inline]
 pub(crate) fn canonicalize_nan_f32(v: f32) -> f32 {
@@ -57,17 +43,6 @@ pub(crate) fn canonicalize_nan_f32(v: f32) -> f32 {
 pub(crate) fn canonicalize_nan_f64(v: f64) -> f64 {
     if v.is_nan() {
         f64::from_bits(CANONICAL_F64_NAN_BITS)
-    } else {
-        v
-    }
-}
-
-#[inline]
-pub(crate) fn canonicalize_f16(v: F16) -> F16 {
-    if v.is_nan() {
-        F16::from_bits(CANONICAL_F16_NAN_BITS)
-    } else if v == F16::ZERO {
-        F16::ZERO
     } else {
         v
     }
@@ -150,10 +125,6 @@ fn parse_delta_float_str_f32(raw: &str) -> Option<f32> {
         Some(NonFiniteFloat::NegInf) => Some(f32::NEG_INFINITY),
         None => trimmed.parse::<f32>().ok().map(canonicalize_nan_f32),
     }
-}
-
-fn parse_delta_float_str_f16(raw: &str) -> Option<F16> {
-    parse_delta_float_str_f32(raw).map(|v| canonicalize_nan_f16(F16::from_f32(v)))
 }
 
 pub const NULL_PARTITION_VALUE_DATA_PATH: &str = "__HIVE_DEFAULT_PARTITION__";
@@ -244,16 +215,6 @@ impl ScalarConverter {
                 StatValue::Number(value) => value.as_u64(),
                 _ => None,
             }),
-            ArrowDataType::Float16 => {
-                typed_array!(Float16Array, |value: &StatValue| match value {
-                    StatValue::Number(value) => value
-                        .as_f64()
-                        .map(|v| canonicalize_nan_f16(F16::from_f32(v as f32))),
-                    StatValue::ExactNumber(value) => parse_delta_float_str_f16(value.get()),
-                    StatValue::String(value) => parse_delta_float_str_f16(value),
-                    _ => None,
-                })
-            }
             ArrowDataType::Float32 => {
                 typed_array!(Float32Array, |value: &StatValue| match value {
                     StatValue::Number(value) => {
@@ -413,9 +374,6 @@ impl ScalarConverter {
                 .and_then(|v| u32::try_from(v).ok())
                 .map(|v| ScalarValue::UInt32(Some(v))),
             ArrowDataType::UInt64 => value.as_u64().map(|v| ScalarValue::UInt64(Some(v))),
-            ArrowDataType::Float16 => value
-                .as_f64()
-                .map(|v| ScalarValue::Float16(Some(canonicalize_nan_f16(F16::from_f32(v as f32))))),
             ArrowDataType::Float32 => value
                 .as_f64()
                 .map(|v| ScalarValue::Float32(Some(canonicalize_nan_f32(v as f32)))),
@@ -439,13 +397,6 @@ impl ScalarConverter {
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<ScalarValue> {
         match field_dt {
-            ArrowDataType::Float16 => parse_delta_float_str_f16(value)
-                .map(|v| ScalarValue::Float16(Some(v)))
-                .ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "Cannot cast string '{value}' to value of Float16 type"
-                    ))
-                }),
             ArrowDataType::Float32 => parse_delta_float_str_f32(value)
                 .map(|v| ScalarValue::Float32(Some(v)))
                 .ok_or_else(|| {
@@ -532,13 +483,6 @@ impl ScalarExt for ScalarValue {
             ScalarValue::UInt16(Some(v)) => Cow::Owned(v.to_string()),
             ScalarValue::UInt32(Some(v)) => Cow::Owned(v.to_string()),
             ScalarValue::UInt64(Some(v)) => Cow::Owned(v.to_string()),
-            ScalarValue::Float16(Some(v)) => {
-                if !v.is_finite() {
-                    Cow::Borrowed(format_delta_non_finite_float(f64::from(v.to_f32())))
-                } else {
-                    Cow::Owned(canonicalize_nan_f16(*v).to_string())
-                }
-            }
             ScalarValue::Float32(Some(v)) => {
                 if !v.is_finite() {
                     Cow::Borrowed(format_delta_non_finite_float(f64::from(*v)))
@@ -612,7 +556,6 @@ impl ScalarExt for ScalarValue {
             ScalarValue::UInt16(Some(v)) => Value::Number((*v).into()),
             ScalarValue::UInt32(Some(v)) => Value::Number((*v).into()),
             ScalarValue::UInt64(Some(v)) => Value::Number((*v).into()),
-            ScalarValue::Float16(Some(v)) => number_from_f64(f64::from(v.to_f32())),
             ScalarValue::Float32(Some(v)) => number_from_f64(f64::from(*v)),
             ScalarValue::Float64(Some(v)) => number_from_f64(*v),
             ScalarValue::Boolean(Some(v)) => Value::Bool(*v),

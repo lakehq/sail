@@ -297,22 +297,6 @@ pub fn normalize_delta_arrow_field(field: &Field) -> Field {
         let unwrapped = field.clone().with_data_type((**value_type).clone());
         return normalize_delta_arrow_field(&unwrapped);
     }
-    if let DataType::RunEndEncoded(_, values_field) = field.data_type() {
-        let mut unwrapped = field
-            .clone()
-            .with_data_type(values_field.data_type().clone());
-        if !unwrapped.metadata().contains_key("ARROW:extension:name")
-            && let Some(ext) = values_field.metadata().get("ARROW:extension:name")
-        {
-            let mut meta = unwrapped.metadata().clone();
-            meta.insert("ARROW:extension:name".to_string(), ext.clone());
-            if let Some(ext_meta) = values_field.metadata().get("ARROW:extension:metadata") {
-                meta.insert("ARROW:extension:metadata".to_string(), ext_meta.clone());
-            }
-            unwrapped = unwrapped.with_metadata(meta);
-        }
-        return normalize_delta_arrow_field(&unwrapped);
-    }
     if is_variant_storage_field(field) {
         let normalized = field
             .clone()

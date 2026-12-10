@@ -280,8 +280,6 @@ pub enum AlterTableOptions {
     AlterColumnDefault {
         name: Vec<String>,
         default: Option<String>,
-        #[serde(default)]
-        case_sensitive: bool,
     },
     DropCheckConstraint {
         name: String,
@@ -382,15 +380,12 @@ impl From<&AlterTableOptions>
                 metadata: metadata.clone(),
                 case_sensitive: *case_sensitive,
             },
-            AlterTableOptions::AlterColumnDefault {
-                name,
-                default,
-                case_sensitive,
-            } => LakeSourceAlterTableOperation::AlterColumnDefault {
-                column_path: name.clone(),
-                default: default.clone(),
-                case_sensitive: *case_sensitive,
-            },
+            AlterTableOptions::AlterColumnDefault { name, default } => {
+                LakeSourceAlterTableOperation::AlterColumnDefault {
+                    column_path: name.clone(),
+                    default: default.clone(),
+                }
+            }
             AlterTableOptions::DropCheckConstraint { name, if_exists } => {
                 LakeSourceAlterTableOperation::DropCheckConstraint {
                     name: name.clone(),

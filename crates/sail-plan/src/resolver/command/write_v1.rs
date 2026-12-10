@@ -6,7 +6,7 @@ use sail_common::spec;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
 use crate::resolver::command::write::{WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget};
-use crate::resolver::state::{PlanResolverState, ident_eq_ci};
+use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
     /// Resolves the write operation for the Spark DataFrameWriter v1 API.
@@ -29,15 +29,25 @@ impl PlanResolver<'_> {
             options,
         } = write;
 
-        let replace_where = options.iter().rev().find_map(|(k, v)| {
-            if ident_eq_ci(k, "replaceWhere") || ident_eq_ci(k, "replace_where") {
+        let replace_where = options.iter().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case("replaceWhere") || k.eq_ignore_ascii_case("replace_where") {
                 Some(v.clone())
             } else {
                 None
             }
         });
 
-        let input = self.resolve_write_input(*input, state).await?;
+        let input = if matches!(
+            save_type,
+            SaveType::Table {
+                save_method: TableSaveMethod::InsertInto,
+                ..
+            }
+        ) {
+            self.resolve_positional_write_input(*input, state).await?
+        } else {
+            self.resolve_write_input(*input, state).await?
+        };
         let clustering_columns = self.resolve_write_cluster_by_columns(clustering_columns)?;
 
         let partition_by = self.resolve_write_partition_by_expressions(partitioning_columns)?;

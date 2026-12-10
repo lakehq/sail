@@ -11,7 +11,7 @@ use crate::spec::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DependentMutation {
+pub(crate) enum DependentMutation {
     Drop,
     Rename,
     DdlTypeChange,
@@ -19,7 +19,7 @@ pub enum DependentMutation {
     WriteTypeEvolution,
 }
 
-pub fn validate_no_dependent_expressions(
+pub(crate) fn validate_no_dependent_expressions(
     schema: &StructType,
     configuration: &HashMap<String, String>,
     changed_path: &[String],

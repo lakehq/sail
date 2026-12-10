@@ -160,7 +160,7 @@ pub fn annotate_new_fields_for_column_mapping(
 /// names, reusing `(id, physicalName)` from `existing` (matched case-insensitively) only when
 /// `existing` already possesses column-mapping annotations and the data types match with
 /// compatible nullability, without copying non-column-mapping field metadata from `existing`.
-pub fn annotate_schema_for_overwrite(
+pub(crate) fn annotate_schema_for_overwrite(
     existing: &StructType,
     candidate: &StructType,
     start_id: i64,

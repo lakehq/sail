@@ -62,9 +62,7 @@ def test_unity_four_part_relation_wildcard_and_dml(
     rows = spark.sql(f"SELECT {four_part}.* FROM {four_part} WHERE {four_part}.id = 1").collect()
     assert [(r.id, r.val, r.note) for r in rows] == [(1, 10, "one")]
 
-    short_from_rows = spark.sql(
-        f"SELECT {four_part}.id, {four_part}.* EXCEPT (id) FROM {three_part} WHERE {four_part}.id = 1"
-    ).collect()
+    short_from_rows = spark.sql(f"SELECT {four_part}.* FROM {three_part} WHERE {four_part}.id = 1").collect()
     assert [(r.id, r.val, r.note) for r in short_from_rows] == [(1, 10, "one")]
 
     mixed_join = spark.sql(
@@ -117,9 +115,9 @@ def test_unity_four_part_relation_wildcard_and_dml(
         spark.sql(f"USE SCHEMA {DEFAULT_CATALOG}.{database}")
         spark.sql("INSERT INTO four_part_items VALUES (6, 60, 'six')")
         one_part_fqn = spark.sql(
-            f"SELECT {four_part}.id, {four_part}.* EXCEPT (note) FROM four_part_items WHERE {four_part}.id = 6"
+            f"SELECT {four_part}.id, {four_part}.* FROM four_part_items WHERE {four_part}.id = 6"
         ).collect()
-        assert [(r[0], r[1], r[2]) for r in one_part_fqn] == [(6, 6, 60)]
+        assert [(r[0], r[1], r[2], r[3]) for r in one_part_fqn] == [(6, 6, 60, "six")]
         spark.sql("TRUNCATE TABLE four_part_items")
         assert spark.sql("SELECT count(*) FROM four_part_items").collect()[0][0] == 0
     finally:

@@ -46,9 +46,7 @@ use crate::function::{
     is_built_in_generator_function,
 };
 use crate::resolver::PlanResolver;
-use crate::resolver::command::row_level::{
-    is_sql_path_identifier, map_plan_missing_lake_path_error,
-};
+use crate::resolver::command::row_level::is_sql_path_identifier;
 use crate::resolver::function::PythonUdtf;
 use crate::resolver::state::{
     CatalogTableLookup, LakePathSourceKey, PlanResolverState, TableSourceKey, WrittenLookupKey,
@@ -96,36 +94,28 @@ impl PlanResolver<'_> {
         } = table;
 
         // Check if the name is in the form `<format>.<path>` where `<format>` is a
-        // registered data source and `<path>` is an explicit path/URI identifier.
-        // Bare 2-part identifiers such as `delta.tbl` resolve through the catalog first.
-        if let [format, path] = name.parts()
-            && is_sql_path_identifier(path.as_ref())
-        {
+        // registered data source. Bare 2-part lakehouse identifiers such as `delta.tbl`
+        // resolve through the catalog rather than as relative paths.
+        if let [format, path] = name.parts() {
             let format = format.as_ref().to_ascii_lowercase();
             let registry = self.ctx.extension::<DataSourceRegistry>()?;
-            if registry.get_data_source(&format).is_ok() {
-                let is_lake = registry.get_lake_source(&format).is_ok();
+            let is_lake = registry.get_lake_source(&format).is_ok();
+            if (!is_lake || is_sql_path_identifier(path.as_ref()))
+                && registry.get_data_source(&format).is_ok()
+            {
                 let temporal_options = self
                     .resolve_time_travel_options(&format, temporal, state)
                     .await?;
-                let raw_path = path.as_ref().to_string();
                 let source = spec::ReadDataSource {
                     format: Some(format),
                     schema: None,
                     options: options.into_iter().chain(temporal_options).collect(),
-                    paths: vec![raw_path.clone()],
+                    paths: vec![path.as_ref().to_string()],
                     predicates: vec![],
                 };
                 let plan = self
                     .resolve_query_read_data_source_by_path(source, state)
-                    .await
-                    .map_err(|err| {
-                        if is_lake {
-                            map_plan_missing_lake_path_error(err, &raw_path)
-                        } else {
-                            err
-                        }
-                    })?;
+                    .await?;
                 return if let Some(table_sample) = sample {
                     self.apply_table_sample(plan, table_sample, state).await
                 } else {
@@ -327,37 +317,7 @@ impl PlanResolver<'_> {
                         CatalogError::NotFound(_, _)
                         | CatalogError::NotSupported(_)
                         | CatalogError::InvalidArgument(_),
-                    ) => {
-                        if required_format.is_none()
-                            && matches!(error, CatalogError::NotFound(_, _))
-                            && let [first, second] = reference.as_slice()
-                            && !is_sql_path_identifier(second)
-                            && data_source_registry
-                                .get_lake_source_if_supported(first)?
-                                .is_some_and(|s| s.allows_bare_two_part_path_fallback())
-                        {
-                            let format = first.to_ascii_lowercase();
-                            let temporal_options = self
-                                .resolve_time_travel_options(&format, temporal, state)
-                                .await?;
-                            let source = spec::ReadDataSource {
-                                format: Some(format),
-                                schema: None,
-                                options: options.into_iter().chain(temporal_options).collect(),
-                                paths: vec![second.clone()],
-                                predicates: vec![],
-                            };
-                            let plan = self
-                                .resolve_query_read_data_source_by_path(source, state)
-                                .await?;
-                            return if let Some(table_sample) = sample {
-                                self.apply_table_sample(plan, table_sample, state).await
-                            } else {
-                                Ok(plan)
-                            };
-                        }
-                        return Err(error.into());
-                    }
+                    ) => return Err(error.into()),
                     Err(base_error) => return Err(base_error.into()),
                 };
                 let TableKind::Table { format, .. } = &base_lookup.0.kind else {

@@ -6,8 +6,8 @@ use std::time::Duration;
 use object_store::path::Path;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ReplacementAuthority,
-    ScopedStorageCredentials, ScopedTableStorageCredentials, StorageAccess, TableAccessCleanup,
-    TableStorageCredentials,
+    ScopedStorageCredentials, ScopedTableStorageCredentials, StorageAccess, StorageLocationPrefix,
+    TableAccessCleanup, TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_object_store::{
@@ -63,6 +63,25 @@ fn storage_route_target(location: &str, format: &LakehouseFormat) -> Option<Stor
             StorageRouteTarget::from_url_and_prefix(&url, prefix).ok()
         }
         _ => StorageRouteTarget::from_url(&url).ok(),
+    }
+}
+
+/// Builds the primary [`StorageRouteTarget`] for `location` together with its companion
+/// native cloud route (`s3://`, `gs://`, or `abfss://`) when `location` is an `http[s]://`
+/// cloud object-storage URL, so direct native-scheme paths (`delta.\`s3a://...\``,
+/// `delta.\`abfss://...\``) hit the same vended session routes as the table's registered URL.
+fn storage_route_targets(location: &str, format: &LakehouseFormat) -> Vec<StorageRouteTarget> {
+    let Some(primary) = storage_route_target(location, format) else {
+        return Vec::new();
+    };
+    if let Ok(parsed) = StorageLocationPrefix::parse_credential_prefix(location)
+        && let Some(companion_loc) = parsed.companion_native_cloud_location()
+        && let Some(companion) = storage_route_target(&companion_loc, format)
+        && companion.canonical_place() != primary.canonical_place()
+    {
+        vec![primary, companion]
+    } else {
+        vec![primary]
     }
 }
 
@@ -391,21 +410,30 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
 
     match action {
         InstallAction::Provided(entries) => {
-            let prepared = entries
-                .into_iter()
-                .filter_map(|entry| {
-                    let target = storage_route_target(&entry.location, &execution.format)?;
-                    match entry.credentials {
-                        ScopedStorageCredentials::Vended(credentials) => {
-                            let fetch = make_fetch(entry.location, staging_table_id.clone());
-                            Some(ScopedRouteInstall::new(target, credentials, fetch))
-                        }
-                        ScopedStorageCredentials::DefaultStore => {
-                            Some(ScopedRouteInstall::default_store(target))
+            let mut prepared = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let targets = storage_route_targets(&entry.location, &execution.format);
+                if targets.is_empty() {
+                    continue;
+                }
+                match entry.credentials {
+                    ScopedStorageCredentials::Vended(credentials) => {
+                        let fetch = make_fetch(entry.location, staging_table_id.clone());
+                        for target in targets {
+                            prepared.push(ScopedRouteInstall::new(
+                                target,
+                                credentials.clone(),
+                                Arc::clone(&fetch),
+                            ));
                         }
                     }
-                })
-                .collect::<Vec<_>>();
+                    ScopedStorageCredentials::DefaultStore => {
+                        for target in targets {
+                            prepared.push(ScopedRouteInstall::default_store(target));
+                        }
+                    }
+                }
+            }
             if prepared.is_empty() {
                 return Ok(None);
             }
@@ -422,13 +450,18 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             let Some(location) = location.or(execution.table_identity.table_uri.as_deref()) else {
                 return Ok(None);
             };
-            let Some(target) = storage_route_target(location, &execution.format) else {
+            let targets = storage_route_targets(location, &execution.format);
+            if targets.is_empty() {
                 return Ok(None);
-            };
+            }
             let requested_access =
                 access_override.unwrap_or_else(|| required_storage_access(execution.operation));
-            if stores.contains_access(&owner, &target, requested_access)
-                || stores.is_not_issued(&owner, &target, requested_access)
+            if targets
+                .iter()
+                .all(|target| stores.contains_access(&owner, target, requested_access))
+                || targets
+                    .iter()
+                    .all(|target| stores.is_not_issued(&owner, target, requested_access))
             {
                 return Ok(None);
             }
@@ -439,15 +472,21 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             };
             let initial_result = source.get_table_storage_credentials(request).await;
             match initial_result {
-                // When a cold `ReadWrite` fetch fails with `403 Forbidden` (e.g. a SELECT-only
-                // principal running `EXPLAIN INSERT` or `INSERT` with CHECK constraints), attempt
-                // one `Read` fetch so cold and warm tables behave identically (vended read with
-                // a write-`NotIssued` overlay on grant, split `NotIssued` on decline or error),
-                // while non-`Forbidden` declines stay single-RPC.
-                Err(CatalogError::Forbidden(write_message))
-                    if requested_access == StorageAccess::ReadWrite
-                        && !stores.contains_access(&owner, &target, StorageAccess::Read)
-                        && !stores.is_not_issued(&owner, &target, StorageAccess::Read) =>
+                // When a cold `ReadWrite` fetch fails with `403 Forbidden` or
+                // `CredentialUnavailable` (e.g. a SELECT-only principal or a catalog that does
+                // not vend `ReadWrite` credentials), attempt one `Read` fetch so cold and warm
+                // tables behave identically (vended read with a write-`NotIssued` overlay on
+                // grant, split `NotIssued` on decline or error).
+                Err(
+                    CatalogError::Forbidden(write_message)
+                    | CatalogError::CredentialUnavailable(write_message),
+                ) if requested_access == StorageAccess::ReadWrite
+                    && !targets.iter().all(|target| {
+                        stores.contains_access(&owner, target, StorageAccess::Read)
+                    })
+                    && !targets.iter().all(|target| {
+                        stores.is_not_issued(&owner, target, StorageAccess::Read)
+                    }) =>
                 {
                     let read_request = TableStorageCredentialsRequest {
                         location: location.to_string(),
@@ -457,15 +496,26 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                     match classify_credential_fetch(
                         source.get_table_storage_credentials(read_request).await,
                     )? {
-                        FetchOutcome::Credentials(read_initial) => {
+                        FetchOutcome::Credentials(mut read_initial) => {
+                            read_initial.access = StorageAccess::Read;
                             let fetch = make_fetch(location.to_string(), staging_table_id);
                             let write_reason =
                                 format_not_issued_reason(&name, Some(&write_message));
                             stores.report_refused(&owner, &name, &write_message);
+                            let read_entries = targets
+                                .into_iter()
+                                .map(|target| {
+                                    ScopedRouteInstall::new(
+                                        target,
+                                        read_initial.clone(),
+                                        Arc::clone(&fetch),
+                                    )
+                                })
+                                .collect();
                             let generation = stores
-                                .install_read_with_write_not_issued(
+                                .install_all_read_with_write_not_issued(
                                     &owner,
-                                    ScopedRouteInstall::new(target, read_initial, fetch),
+                                    read_entries,
                                     write_reason,
                                     Some(NOT_ISSUED_TTL),
                                 )
@@ -489,9 +539,9 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                             let write_reason =
                                 format_not_issued_reason(&name, Some(&write_message));
                             let generation = stores
-                                .install_split_not_issued(
+                                .install_all_split_not_issued(
                                     &owner,
-                                    target,
+                                    targets,
                                     read_reason,
                                     Some(read_ttl),
                                     write_reason,
@@ -509,11 +559,14 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                 other => match classify_credential_fetch(other)? {
                     FetchOutcome::Credentials(initial) => {
                         let fetch = make_fetch(location.to_string(), staging_table_id);
+                        let entries = targets
+                            .into_iter()
+                            .map(|target| {
+                                ScopedRouteInstall::new(target, initial.clone(), Arc::clone(&fetch))
+                            })
+                            .collect();
                         let generation = stores
-                            .install_all(
-                                &owner,
-                                vec![ScopedRouteInstall::new(target, initial, fetch)],
-                            )
+                            .install_all(&owner, entries)
                             .map_err(|e| CatalogError::External(e.to_string()))?;
                         Ok(Some(InstalledTableRoutes {
                             stores,
@@ -527,7 +580,13 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                         }
                         let reason = format_not_issued_reason(&name, message.as_deref());
                         let generation = stores
-                            .install_not_issued(&owner, target, requested_access, reason, Some(ttl))
+                            .install_all_not_issued(
+                                &owner,
+                                targets,
+                                requested_access,
+                                reason,
+                                Some(ttl),
+                            )
                             .map_err(|e| CatalogError::External(e.to_string()))?;
                         Ok(Some(InstalledTableRoutes {
                             stores,

@@ -1326,7 +1326,7 @@ Feature: Unity Catalog managed Delta table operations
     Given variable direct_dir for temporary directory uc_direct_delta_path
     Given statement template
       """
-      CREATE TABLE delta.`{{ direct_dir.string }}` (id INT)
+      CREATE TABLE delta.`{{ direct_dir.string }}`
       USING delta
       AS SELECT 40 AS id
       """

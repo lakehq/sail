@@ -101,8 +101,8 @@ enum ConcurrentAlreadyExistsOutcome {
     },
 }
 
-struct ResolvedTableInfo {
-    info: TableInfo,
+pub(super) struct ResolvedTableInfo {
+    pub(super) info: TableInfo,
     status: TableStatus,
     execution: Option<LakehouseExecutionContext>,
 }
@@ -705,6 +705,7 @@ impl PlanResolver<'_> {
                 let mut v1_delta_in_place_overwrite = false;
                 let mut v1_delta_overwrite_schema = false;
                 let mut v1_delta_dynamic_partition_overwrite = false;
+                let mut v1_delta_has_ratified_commits = false;
                 let mode = match mode {
                     WriteMode::SaveAsTableOverwrite { replace_where } => {
                         let matching_delta = resolved_info.as_ref().filter(|resolved| {
@@ -732,6 +733,7 @@ impl PlanResolver<'_> {
                                 &catalog_table,
                                 LakehouseCapability::DeltaRatifiedCommits,
                             )?;
+                            v1_delta_has_ratified_commits = has_ratified_commits;
                             if let Some(requested) = requested_location.as_deref() {
                                 if has_ratified_commits {
                                     if let TableKind::Table {
@@ -798,9 +800,12 @@ impl PlanResolver<'_> {
                             match replace_where {
                                 Some(predicate) => WriteMode::truncate_where(predicate)?,
                                 None if !resolved.info.has_committed_storage_metadata
-                                    && resolved.info.columns.is_empty() =>
+                                    && (resolved.info.columns.is_empty()
+                                        || has_ratified_commits) =>
                                 {
                                     v1_delta_in_place_overwrite = true;
+                                    v1_delta_overwrite_schema = overwrite_schema
+                                        && resolved.info.format.eq_ignore_ascii_case("delta");
                                     WriteMode::Truncate
                                 }
                                 None if !overwrite_schema => {
@@ -900,11 +905,11 @@ impl PlanResolver<'_> {
                         "Cannot create or replace a branch or table selector",
                     ));
                 }
-                if let Some(resolved) = resolved_info.as_ref().filter(|_| {
+                if let Some(resolved) = resolved_info.as_ref().filter(|r| {
                     v1_delta_in_place_overwrite
-                        && (!resolved_info.as_ref().is_some_and(|r| {
-                            r.info.has_committed_storage_metadata || !r.info.columns.is_empty()
-                        }) || v1_delta_overwrite_schema)
+                        && ((!r.info.has_committed_storage_metadata
+                            && (r.info.columns.is_empty() || v1_delta_has_ratified_commits))
+                            || v1_delta_overwrite_schema)
                 }) {
                     if !table_properties.is_empty() {
                         return Err(PlanError::invalid(
@@ -1967,28 +1972,9 @@ impl PlanResolver<'_> {
                     sink_info.sql_insert,
                     delta_merge_schema,
                 )?);
-            if conditional_delta_by_name && !delta_merge_schema {
-                // Name alignment can fill omitted columns, but must not discard
-                // unknown columns before Delta validates a conditional overwrite.
-                let use_delta_locale_root = is_delta && !sink_info.sql_insert;
-                for field in input.schema().fields() {
-                    if !existing.columns.iter().any(|column| {
-                        if use_delta_locale_root {
-                            delta_col_eq(&column.name, field.name())
-                        } else {
-                            ident_eq(&column.name, field.name(), self.config.case_sensitive)
-                        }
-                    }) {
-                        return Err(PlanError::invalid(format!(
-                            "column not found in target table: {}",
-                            field.name()
-                        )));
-                    }
-                }
-            }
-            let force_column_expressions = conditional_delta_by_name
-                && !delta_merge_schema
-                && input.schema().fields().len() < existing.columns.len();
+            // Name alignment can fill omitted columns, but must not discard
+            // unknown columns before Delta validates a conditional overwrite.
+            let force_column_expressions = conditional_delta_by_name && !delta_merge_schema;
             input = self
                 .rewrite_write_input_for_target(
                     input,
@@ -2042,6 +2028,45 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LogicalPlan> {
         let input = self.resolve_query_plan(input, state).await?;
         let fields = Self::get_field_names(input.schema(), state)?;
+        Ok(rename_logical_plan(input, &fields)?)
+    }
+
+    pub(super) async fn resolve_positional_write_input(
+        &self,
+        input: spec::QueryPlan,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let input = self.resolve_query_plan(input, state).await?;
+        let display_names = Self::get_field_names(input.schema(), state)?;
+        let mut display_counts = HashMap::with_capacity(display_names.len());
+        for name in &display_names {
+            *display_counts.entry(name.as_str()).or_insert(0usize) += 1;
+        }
+        let kept_internal_ids: HashSet<&str> = input
+            .schema()
+            .fields()
+            .iter()
+            .zip(display_names.iter())
+            .filter_map(|(field, display)| {
+                (display_counts.get(display.as_str()).copied().unwrap_or(0) > 1)
+                    .then_some(field.name().as_str())
+            })
+            .collect();
+        let fields: Vec<String> = input
+            .schema()
+            .fields()
+            .iter()
+            .zip(display_names.iter())
+            .map(|(field, display)| {
+                if display_counts.get(display.as_str()).copied().unwrap_or(0) == 1
+                    && !kept_internal_ids.contains(display.as_str())
+                {
+                    display.clone()
+                } else {
+                    field.name().clone()
+                }
+            })
+            .collect();
         Ok(rename_logical_plan(input, &fields)?)
     }
 
@@ -2204,7 +2229,7 @@ impl PlanResolver<'_> {
         Ok(())
     }
 
-    async fn resolve_table_info_with_relation(
+    pub(super) async fn resolve_table_info_with_relation(
         &self,
         table: &spec::ObjectName,
         allow_lake_relation: bool,
@@ -2241,8 +2266,7 @@ impl PlanResolver<'_> {
                 };
                 let metadata = lake_source
                     .infer_metadata(&self.ctx.state(), source_info)
-                    .await
-                    .map_err(|err| super::row_level::map_missing_lake_path_error(err, raw_path))?;
+                    .await?;
                 let mut default_values = HashMap::new();
                 for field in metadata.schema.fields() {
                     if let Some(value) =
@@ -2560,7 +2584,7 @@ impl PlanResolver<'_> {
         let required_count = info
             .columns
             .iter()
-            .filter(|column| !info.column_is_omittable(column, column_match, sql_insert))
+            .filter(|column| !info.column_is_omittable(column, column_match))
             .count();
         let classified = Self::classify_input_to_table_columns(
             input,
@@ -2572,6 +2596,7 @@ impl PlanResolver<'_> {
                 merge_schema,
                 case_sensitive: self.config.case_sensitive,
             },
+            None,
         )?;
         Ok(info
             .columns
@@ -2650,9 +2675,7 @@ impl PlanResolver<'_> {
         let requires_delta_not_null_metadata = is_delta && info.columns.iter().any(|c| !c.nullable);
         let missing_lakehouse_columns = input.schema().fields().len() < info.columns.len()
             && match &spec.column_match {
-                WriteColumnMatch::ByName => {
-                    is_iceberg || (is_delta && (spec.is_data_source_target || !spec.sql_insert))
-                }
+                WriteColumnMatch::ByName => is_iceberg || (is_delta && spec.is_data_source_target),
                 WriteColumnMatch::ByColumns { .. } => is_iceberg || is_delta,
                 WriteColumnMatch::ByPosition => false,
             };
@@ -3610,7 +3633,7 @@ impl PlanResolver<'_> {
         let optional_count = info
             .columns
             .iter()
-            .filter(|c| info.column_is_omittable(c, &column_match, sql_insert))
+            .filter(|c| info.column_is_omittable(c, &column_match))
             .count();
 
         let required_count = table_field_count - optional_count;
@@ -3631,6 +3654,7 @@ impl PlanResolver<'_> {
                 merge_schema,
                 case_sensitive: self.config.case_sensitive,
             },
+            Some(state),
         )?;
         let default_input_exprs = self.resolve_default_input_expressions(info, state).await?;
         let input = self.rewrite_default_column_values_in_input(
@@ -3715,9 +3739,7 @@ impl PlanResolver<'_> {
             }
             let input_expr = if let Some(input_expr) = provided {
                 input_expr.clone()
-            } else if info.column_is_omittable(col, &column_match, sql_insert)
-                || (merge_schema && col.nullable)
-            {
+            } else if info.column_is_omittable(col, &column_match) {
                 default_input_exprs.get(idx).cloned().ok_or_else(|| {
                     PlanError::internal(format!("missing default expression at index {idx}"))
                 })?
@@ -3918,6 +3940,7 @@ impl PlanResolver<'_> {
         info: &TableInfo,
         required_count: usize,
         match_cfg: TableInputMatchConfig,
+        state: Option<&PlanResolverState>,
     ) -> PlanResult<ClassifiedTableInputColumns> {
         let input_field_count = input.schema().fields().len();
         let table_field_count = info.columns.len();
@@ -3974,16 +3997,19 @@ impl PlanResolver<'_> {
                         .skip(table_field_count)
                         .zip(input_cols.iter().skip(table_field_count))
                     {
-                        if info.columns.iter().any(|c| names_eq(&c.name, field.name()))
-                            || extras.iter().any(|(e, _)| names_eq(e.name(), field.name()))
+                        let evolved_name = state
+                            .and_then(|s| s.get_field_info(field.name()).ok())
+                            .map(|fi| fi.name())
+                            .unwrap_or_else(|| field.name().as_str());
+                        if info.columns.iter().any(|c| names_eq(&c.name, evolved_name))
+                            || extras.iter().any(|(e, _)| names_eq(e.name(), evolved_name))
                         {
                             return Err(PlanError::invalid(format!(
-                                "duplicate column in schema evolution: {}",
-                                field.name()
+                                "duplicate column in schema evolution: {evolved_name}"
                             )));
                         }
                         extras.push((
-                            Arc::new(nullable_query_field(field.as_ref())),
+                            Arc::new(nullable_query_field(field.as_ref()).with_name(evolved_name)),
                             col(input_col.clone()),
                         ));
                     }
@@ -3992,30 +4018,13 @@ impl PlanResolver<'_> {
                 {
                     let mut required_idx = 0usize;
                     for (slot, table_col) in out.iter_mut().zip(info.columns.iter()) {
-                        if info.column_is_omittable(table_col, column_match, match_cfg.sql_insert) {
+                        if info.column_is_omittable(table_col, column_match) {
                             continue;
                         }
                         if let Some(input_col) = input_cols.get(required_idx) {
                             *slot = Some(col(input_col.clone()));
                         }
                         required_idx += 1;
-                    }
-                } else if merge_schema && input_field_count < table_field_count {
-                    for (i, input_col) in input_cols.iter().enumerate() {
-                        if let Some(table_col) = info.columns.get(i)
-                            && table_col
-                                .identity
-                                .as_ref()
-                                .is_some_and(|id| !id.allow_explicit_insert)
-                        {
-                            return Err(PlanError::invalid(format!(
-                                "Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
-                                table_col.name
-                            )));
-                        }
-                        if let Some(slot) = out.get_mut(i) {
-                            *slot = Some(col(input_col.clone()));
-                        }
                     }
                 } else {
                     return Err(PlanError::invalid(format!(
@@ -4075,11 +4084,7 @@ impl PlanResolver<'_> {
                                 table_col.name
                             )));
                         }
-                    } else if !info.column_is_omittable(
-                        table_col,
-                        column_match,
-                        match_cfg.sql_insert,
-                    ) {
+                    } else if !info.column_is_omittable(table_col, column_match) {
                         return Err(PlanError::invalid(format!(
                             "column not found for INSERT by name: {}",
                             table_col.name
@@ -4128,7 +4133,7 @@ impl PlanResolver<'_> {
                     *slot = Some(col(input_col.clone()));
                 }
                 for table_col in &info.columns {
-                    if !info.column_is_omittable(table_col, column_match, match_cfg.sql_insert)
+                    if !info.column_is_omittable(table_col, column_match)
                         && !columns
                             .iter()
                             .any(|name| names_eq(name.as_ref(), &table_col.name))
@@ -4783,14 +4788,12 @@ impl TableInfo {
         &self,
         column: &TableColumnStatus,
         column_match: &WriteColumnMatch,
-        sql_insert: bool,
     ) -> bool {
         let is_delta = self.format.eq_ignore_ascii_case("delta");
         let is_iceberg = self.format.eq_ignore_ascii_case("iceberg");
         column.generated_always_as.is_some()
             || self.has_column_default(column)
             || column.identity.is_some()
-            || (is_delta && !sql_insert && matches!(column_match, WriteColumnMatch::ByName))
             || ((is_iceberg || is_delta)
                 && column.nullable
                 && !matches!(column_match, WriteColumnMatch::ByPosition))

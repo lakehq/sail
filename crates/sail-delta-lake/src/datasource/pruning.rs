@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Float16Array, Float32Array, Float64Array, RecordBatch,
-    StructArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, RecordBatch, StructArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt64Array, new_empty_array,
 };
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
@@ -25,8 +25,7 @@ use datafusion_common::scalar::ScalarValue;
 use datafusion_common::{Column, DataFusionError};
 
 use crate::conversion::scalar::{
-    canonicalize_f16, canonicalize_f32, canonicalize_f64, canonicalize_nan_f16,
-    canonicalize_nan_f32, canonicalize_nan_f64,
+    canonicalize_f32, canonicalize_f64, canonicalize_nan_f32, canonicalize_nan_f64,
 };
 use crate::conversion::{ScalarConverter, parse_optional_partition_value};
 use crate::schema::arrow_field_physical_name;
@@ -36,13 +35,6 @@ use crate::table::DeltaSnapshot;
 
 pub(crate) fn canonicalize_float_stat_array(array: ArrayRef) -> ArrayRef {
     match array.data_type() {
-        DataType::Float16 => {
-            let Some(values) = array.as_any().downcast_ref::<Float16Array>() else {
-                return array;
-            };
-            let canonical: Float16Array = values.unary(canonicalize_f16);
-            Arc::new(canonical) as ArrayRef
-        }
         DataType::Float32 => {
             let Some(values) = array.as_any().downcast_ref::<Float32Array>() else {
                 return array;
@@ -82,7 +74,7 @@ pub(crate) fn canonicalize_float_stat_array(array: ArrayRef) -> ArrayRef {
 
 fn scalar_contains_float(value: &ScalarValue) -> bool {
     match value {
-        ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_) => true,
+        ScalarValue::Float32(_) | ScalarValue::Float64(_) => true,
         ScalarValue::Dictionary(_, inner) => scalar_contains_float(inner),
         ScalarValue::Struct(struct_arr) => struct_arr
             .fields()
@@ -94,27 +86,17 @@ fn scalar_contains_float(value: &ScalarValue) -> bool {
 
 fn arrow_type_contains_float(dt: &DataType) -> bool {
     match dt {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        DataType::Float32 | DataType::Float64 => true,
         DataType::Struct(fields) => fields
             .iter()
             .any(|field| arrow_type_contains_float(field.data_type())),
         DataType::Dictionary(_, value_type) => arrow_type_contains_float(value_type),
-        DataType::RunEndEncoded(_, values_field) => {
-            arrow_type_contains_float(values_field.data_type())
-        }
         _ => false,
     }
 }
 
 pub(crate) fn canonicalize_float_nan_array(array: ArrayRef) -> ArrayRef {
     match array.data_type() {
-        DataType::Float16 => {
-            let Some(values) = array.as_any().downcast_ref::<Float16Array>() else {
-                return array;
-            };
-            let canonical: Float16Array = values.unary(canonicalize_nan_f16);
-            Arc::new(canonical) as ArrayRef
-        }
         DataType::Float32 => {
             let Some(values) = array.as_any().downcast_ref::<Float32Array>() else {
                 return array;
@@ -154,7 +136,6 @@ pub(crate) fn canonicalize_float_nan_array(array: ArrayRef) -> ArrayRef {
 
 pub(crate) fn canonicalize_float_nan_scalar(value: ScalarValue) -> ScalarValue {
     match value {
-        ScalarValue::Float16(Some(v)) => ScalarValue::Float16(Some(canonicalize_nan_f16(v))),
         ScalarValue::Float32(Some(v)) => ScalarValue::Float32(Some(canonicalize_nan_f32(v))),
         ScalarValue::Float64(Some(v)) => ScalarValue::Float64(Some(canonicalize_nan_f64(v))),
         ScalarValue::Dictionary(key_type, inner) => {
@@ -174,7 +155,6 @@ pub(crate) fn canonicalize_float_nan_scalar(value: ScalarValue) -> ScalarValue {
 
 pub(crate) fn canonicalize_float_scalar(value: ScalarValue) -> ScalarValue {
     match value {
-        ScalarValue::Float16(Some(v)) => ScalarValue::Float16(Some(canonicalize_f16(v))),
         ScalarValue::Float32(Some(v)) => ScalarValue::Float32(Some(canonicalize_f32(v))),
         ScalarValue::Float64(Some(v)) => ScalarValue::Float64(Some(canonicalize_f64(v))),
         ScalarValue::Dictionary(key_type, inner) => {
@@ -200,7 +180,6 @@ pub(crate) fn canonicalize_physical_predicate_floats(
             if let Some(neg) = expr.downcast_ref::<NegativeExpr>()
                 && let Some(lit) = neg.arg().downcast_ref::<Literal>()
                 && match lit.value() {
-                    ScalarValue::Float16(Some(v)) => v.is_nan(),
                     ScalarValue::Float32(Some(v)) => v.is_nan(),
                     ScalarValue::Float64(Some(v)) => v.is_nan(),
                     _ => false,

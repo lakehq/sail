@@ -650,15 +650,14 @@ impl StructType {
         self.fields.get(name.as_ref())
     }
 
-    pub fn field_ignore_case(&self, name: impl AsRef<str>) -> Option<&StructField> {
+    pub(crate) fn field_ignore_case(&self, name: impl AsRef<str>) -> Option<&StructField> {
         let name = name.as_ref();
         if let Some(exact) = self.fields.get(name) {
             return Some(exact);
         }
-        let target = crate::schema::delta_col_key(name);
         self.fields
             .values()
-            .find(|field| crate::schema::delta_col_key(&field.name) == target)
+            .find(|field| crate::schema::delta_col_eq(&field.name, name))
     }
 
     pub fn fields(
@@ -977,7 +976,7 @@ impl FromStr for ColumnMappingMode {
     }
 }
 
-pub fn validate_void_placement(schema: &StructType) -> DeltaResult<()> {
+pub(crate) fn validate_void_placement(schema: &StructType) -> DeltaResult<()> {
     fn visit(dt: &DataType, path: &mut Vec<String>, in_collection: bool) -> DeltaResult<()> {
         match dt {
             DataType::Primitive(PrimitiveType::Void) => {
@@ -1025,7 +1024,7 @@ pub fn validate_void_placement(schema: &StructType) -> DeltaResult<()> {
     Ok(())
 }
 
-pub fn validate_non_empty_physical_write_schema(
+pub(crate) fn validate_non_empty_physical_write_schema(
     schema: &StructType,
     partition_columns: &[String],
 ) -> DeltaResult<()> {

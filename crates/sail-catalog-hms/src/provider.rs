@@ -153,10 +153,8 @@ pub(crate) fn apply_alter_table_options(
         // Iceberg partition specs live in format metadata; HMS partition keys stay empty.
         AlterTableOptions::AlterSnapshotReference { .. }
         | AlterTableOptions::AlterIdentifierFields { .. }
-        | AlterTableOptions::AlterPartitionSpec { .. } => {}
-        AlterTableOptions::SetPartitioning { partition_by } => {
-            crate::convert::set_partitioning(hms_table, &partition_by)?;
-        }
+        | AlterTableOptions::AlterPartitionSpec { .. }
+        | AlterTableOptions::SetPartitioning { .. } => {}
         AlterTableOptions::SetWriteOrder { distribution, .. } => {
             if let Some(value) = distribution {
                 hms_table
@@ -211,10 +209,7 @@ pub(crate) fn apply_alter_table_options(
             }
         }
         AlterTableOptions::AlterColumnType {
-            name,
-            data_type,
-            case_sensitive,
-            ..
+            name, data_type, ..
         } => {
             let [column_name] = name.as_slice() else {
                 return Err(CatalogError::NotSupported(
@@ -237,14 +232,10 @@ pub(crate) fn apply_alter_table_options(
                 .iter_mut()
                 .chain(hms_table.partition_keys.iter_mut().flatten())
                 .find(|column| {
-                    column.name.as_deref().is_some_and(|n| {
-                        n == column_name
-                            || (!case_sensitive
-                                && sail_common::utils::string::spark_case_insensitive_name_eq(
-                                    n,
-                                    column_name,
-                                ))
-                    })
+                    column
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(column_name))
                 })
             else {
                 if crate::convert::extract_property(
@@ -253,21 +244,17 @@ pub(crate) fn apply_alter_table_options(
                 )
                 .is_some_and(|provider| provider.eq_ignore_ascii_case("delta"))
                 {
-                    return alter_spark_column_type(hms_table, &name, &data_type, case_sensitive);
+                    return alter_spark_column_type(hms_table, &name, &data_type);
                 }
                 return Err(CatalogError::InvalidArgument(format!(
                     "Column '{column_name}' does not exist on '{db_name}.{table_name}'"
                 )));
             };
             column.r#type = Some(hive_type);
-            alter_spark_column_type(hms_table, &name, &data_type, case_sensitive)?;
+            alter_spark_column_type(hms_table, &name, &data_type)?;
         }
-        AlterTableOptions::AlterColumnDefault {
-            name,
-            default,
-            case_sensitive,
-        } => {
-            alter_spark_column_default(hms_table, &name, default, case_sensitive)?;
+        AlterTableOptions::AlterColumnDefault { name, default } => {
+            alter_spark_column_default(hms_table, &name, default)?;
         }
         AlterTableOptions::AddCheckConstraint { .. }
         | AlterTableOptions::DropCheckConstraint { .. } => {

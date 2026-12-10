@@ -250,10 +250,6 @@ pub(crate) fn strip_implicit_column_features_arrow_field(field: &ArrowField) -> 
             ArrowDataType::Dictionary(key, val) => {
                 ArrowDataType::Dictionary(key.clone(), Box::new(strip_data_type(val)))
             }
-            ArrowDataType::RunEndEncoded(run_ends, values) => ArrowDataType::RunEndEncoded(
-                Arc::clone(run_ends),
-                Arc::new(strip_implicit_column_features_arrow_field(values.as_ref())),
-            ),
             other => other.clone(),
         }
     }
@@ -301,7 +297,7 @@ pub(crate) fn strip_implicit_column_features_arrow_field(field: &ArrowField) -> 
 /// `EXISTS_DEFAULT`, `delta.identity.*`, `delta.typeChanges`) from an implicit query-derived
 /// write or `overwriteSchema = true` schema while preserving `"delta.invariants"`, `"comment"`,
 /// and `DataType::Variant`.
-pub fn strip_implicit_write_column_feature_metadata(schema: &StructType) -> StructType {
+pub(crate) fn strip_implicit_write_column_feature_metadata(schema: &StructType) -> StructType {
     fn strip_field(field: &StructField) -> StructField {
         let data_type = strip_type(field.data_type());
         let mut metadata = field.metadata().clone();
@@ -338,7 +334,7 @@ pub fn strip_implicit_write_column_feature_metadata(schema: &StructType) -> Stru
 /// Replace table schema for `overwriteSchema = true`, stripping implicit DDL column features,
 /// reusing column-mapping `(id, physicalName)` only for unchanged-type fields while keeping
 /// `maxColumnId` monotonic and `metadata.configuration()` (`delta.constraints.*`) intact.
-pub fn overwrite_table_schema(
+pub(crate) fn overwrite_table_schema(
     existing: &StructType,
     candidate: &StructType,
     metadata: &Metadata,
@@ -369,7 +365,7 @@ pub fn overwrite_table_schema(
 /// Auto-upgrade protocol during implicit write metadata updates (`mergeSchema = true` /
 /// `overwriteSchema = true`) strictly for `VariantType` / `VariantShreddingPreview` (or stable
 /// `VariantShredding` when explicitly requested), never auto-enabling `timestampNtz`.
-pub fn protocol_for_implicit_metadata_update(
+pub(crate) fn protocol_for_implicit_metadata_update(
     existing: &Protocol,
     metadata: &Metadata,
 ) -> DeltaResult<(Protocol, bool)> {

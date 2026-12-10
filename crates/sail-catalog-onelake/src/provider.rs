@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock as StdRwLock};
 
 use sail_catalog::credentials::CatalogCredentials;
-use sail_catalog::error::CatalogResult;
+use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::lakehouse::{
     BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
@@ -62,6 +62,44 @@ pub struct OneLakeCatalogProvider {
 }
 
 impl OneLakeCatalogProvider {
+    /// Parses a OneLake catalog URL in friendly (`workspace/item.type`), GUID
+    /// (`workspaceId/itemId`), or explicit endpoint-override
+    /// (`http[s]://<host>[:<port>][/<prefix>]/<workspace>/<item>`) form.
+    pub fn from_url(
+        name: String,
+        url: &str,
+        api: OneLakeApiKind,
+        bearer_token: Option<String>,
+        vended_credentials: bool,
+    ) -> CatalogResult<Self> {
+        let (endpoint_override, workspace, item) = parse_onelake_catalog_url(url)?;
+        let (item_name, item_type) = match item.split_once('.') {
+            Some((name, item_type)) => (name.to_string(), Some(item_type.to_string())),
+            None => (item, None),
+        };
+        match endpoint_override {
+            Some(endpoint) => Self::new_with_endpoint(
+                name,
+                workspace,
+                item_name,
+                item_type,
+                api,
+                bearer_token,
+                vended_credentials,
+                Some(endpoint),
+            ),
+            None => Self::new(
+                name,
+                workspace,
+                item_name,
+                item_type,
+                api,
+                bearer_token,
+                vended_credentials,
+            ),
+        }
+    }
+
     pub fn new(
         name: String,
         workspace: String,
@@ -243,6 +281,48 @@ impl OneLakeCatalogProvider {
             .map(|status| self.normalize_table_status(status))
             .collect()
     }
+}
+
+fn parse_onelake_catalog_url(raw: &str) -> CatalogResult<(Option<String>, String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = Url::parse(trimmed).map_err(|e| {
+            CatalogError::InvalidArgument(format!("Invalid OneLake URL `{trimmed}`: {e}"))
+        })?;
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|it| it.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        let Some((&item, rest)) = segments.split_last() else {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Invalid OneLake URL `{trimmed}`: expected `<base>/<workspace>/<item>`"
+            )));
+        };
+        let Some((&workspace, prefix_segments)) = rest.split_last() else {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Invalid OneLake URL `{trimmed}`: expected `<base>/<workspace>/<item>`"
+            )));
+        };
+        let origin = parsed.origin().ascii_serialization();
+        let base_endpoint = if prefix_segments.is_empty() {
+            origin
+        } else {
+            format!("{origin}/{}", prefix_segments.join("/"))
+        };
+        return Ok((Some(base_endpoint), workspace.to_string(), item.to_string()));
+    }
+    let trimmed = trimmed.trim_end_matches('/');
+    let Some((workspace, item)) = trimmed.split_once('/') else {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Invalid OneLake URL format: expected 'workspace/item.type' or 'workspaceId/itemId', got '{raw}'"
+        )));
+    };
+    if workspace.is_empty() || item.is_empty() || item.contains('/') {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Invalid OneLake URL format: expected 'workspace/item.type' or 'workspaceId/itemId', got '{raw}'"
+        )));
+    }
+    Ok((None, workspace.to_string(), item.to_string()))
 }
 
 // Converts OneLake's absolute `https://` location form into `abfss://`:

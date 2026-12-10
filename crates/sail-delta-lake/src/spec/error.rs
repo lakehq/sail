@@ -275,15 +275,11 @@ impl From<DeltaError> for DataFusionError {
                 DataFusionError::Configuration(format!("Invalid table location: {location}"))
             }
             DeltaError::MissingVersion => {
-                sail_common_datafusion::error::MissingLakeTableLocationError::into_datafusion_error(
-                    "No table version found.",
-                )
+                DataFusionError::Execution("No table version found.".to_string())
             }
-            DeltaError::MissingDeltaLog => {
-                sail_common_datafusion::error::MissingLakeTableLocationError::into_datafusion_error(
-                    "Invalid table location: No commit files found in _delta_log",
-                )
-            }
+            DeltaError::MissingDeltaLog => DataFusionError::Configuration(
+                "Invalid table location: No commit files found in _delta_log".to_string(),
+            ),
             DeltaError::Unsupported(msg) => DataFusionError::NotImplemented(msg),
             DeltaError::Generic(msg) | DeltaError::Schema(msg) => DataFusionError::Execution(msg),
             DeltaError::External(source) => DataFusionError::External(source),

@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, Float16Array, Float32Array, Float64Array, RecordBatch, StructArray,
+    Array, ArrayData, ArrayRef, Float32Array, Float64Array, RecordBatch, StructArray, make_array,
 };
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::cast;
@@ -45,6 +45,9 @@ use variant_shredding::{
 };
 
 use crate::conversion::ScalarExt;
+use crate::conversion::scalar::{
+    CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS, canonicalize_nan_f32, canonicalize_nan_f64,
+};
 use crate::spec::{
     Add, ColumnName, DataSkippingNumIndexedCols, DeltaError as DeltaTableError, DeltaResult,
     SelectedStatsColumn,
@@ -476,13 +479,14 @@ impl PartitionWriter {
     }
 
     async fn write_physical_batch(&mut self, batch: &RecordBatch) -> Result<(), DeltaTableError> {
+        let batch = canonicalize_batch_float_nans(batch)?;
         let batch: Cow<'_, RecordBatch> = if self.arrow_writer.is_some()
             && self.void_null_paths.is_empty()
             && !schema_has_null_type(batch.schema().as_ref())
         {
-            Cow::Borrowed(batch)
+            batch
         } else {
-            let (stripped, void_null_paths) = strip_null_type_from_batch(batch)?;
+            let (stripped, void_null_paths) = strip_null_type_from_batch(batch.as_ref())?;
             if self.arrow_writer.is_none() {
                 self.physical_file_schema = stripped.schema();
                 self.void_null_paths = void_null_paths;
@@ -600,11 +604,11 @@ impl PartitionWriter {
                     path.pop();
                 }
             }
-            DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+            DataType::Float32 | DataType::Float64 => {
                 let col_name = ColumnName::new(path.iter().cloned());
                 let mut slot = self.float_bounds.get(&col_name).copied();
                 macro_rules! observe_float_array {
-                    ($arr_ty:ty, $label:literal, $observe:ident, $conv:expr) => {{
+                    ($arr_ty:ty, $label:literal, $observe:ident) => {{
                         let arr = column.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
                             DeltaTableError::generic(format!(
                                 "expected {} for path {}",
@@ -616,33 +620,25 @@ impl PartitionWriter {
                             && arr.null_count() == 0
                         {
                             for &raw in arr.values() {
-                                FloatStatBounds::$observe(&mut slot, ($conv)(raw));
+                                FloatStatBounds::$observe(&mut slot, raw);
                             }
                         } else {
                             for row in 0..arr.len() {
                                 if ancestor_nulls.is_none_or(|n| n.is_valid(row))
                                     && arr.is_valid(row)
                                 {
-                                    FloatStatBounds::$observe(&mut slot, ($conv)(arr.value(row)));
+                                    FloatStatBounds::$observe(&mut slot, arr.value(row));
                                 }
                             }
                         }
                     }};
                 }
                 match data_type {
-                    DataType::Float16 => {
-                        observe_float_array!(
-                            Float16Array,
-                            "Float16Array",
-                            observe_f32,
-                            |v: crate::conversion::scalar::F16| v.to_f32()
-                        );
-                    }
                     DataType::Float32 => {
-                        observe_float_array!(Float32Array, "Float32Array", observe_f32, |v: f32| v);
+                        observe_float_array!(Float32Array, "Float32Array", observe_f32);
                     }
                     DataType::Float64 => {
-                        observe_float_array!(Float64Array, "Float64Array", observe_f64, |v: f64| v);
+                        observe_float_array!(Float64Array, "Float64Array", observe_f64);
                     }
                     _ => {}
                 }
@@ -656,18 +652,6 @@ impl PartitionWriter {
             }
             DataType::Dictionary(_, value_type) => {
                 if let Some(target_float) = unpacked_float_leaf_type(value_type) {
-                    let unpacked = cast(column.as_ref(), &target_float)?;
-                    self.accumulate_column_float_bounds(
-                        &target_float,
-                        &unpacked,
-                        path,
-                        ancestor_nulls,
-                        in_variant,
-                    )?;
-                }
-            }
-            DataType::RunEndEncoded(_, values_field) => {
-                if let Some(target_float) = unpacked_float_leaf_type(values_field.data_type()) {
                     let unpacked = cast(column.as_ref(), &target_float)?;
                     self.accumulate_column_float_bounds(
                         &target_float,
@@ -973,27 +957,195 @@ fn record_batch_without_partitions_projected(
         .map_err(|e| DeltaTableError::generic(format!("Failed to build record batch: {e}")))
 }
 
+fn data_type_contains_float_anywhere(dt: &DataType) -> bool {
+    match dt {
+        DataType::Float32 | DataType::Float64 => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| data_type_contains_float_anywhere(field.data_type())),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => data_type_contains_float_anywhere(field.data_type()),
+        DataType::Dictionary(_, value_type) => data_type_contains_float_anywhere(value_type),
+        DataType::RunEndEncoded(_, values_field) => {
+            data_type_contains_float_anywhere(values_field.data_type())
+        }
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| data_type_contains_float_anywhere(field.data_type())),
+        _ => false,
+    }
+}
+
+fn float32_array_has_non_canonical_nan(arr: &Float32Array) -> bool {
+    if arr.null_count() == 0 {
+        arr.values()
+            .iter()
+            .any(|&v| v.is_nan() && v.to_bits() != CANONICAL_F32_NAN_BITS)
+    } else {
+        (0..arr.len()).any(|i| {
+            arr.is_valid(i) && {
+                let v = arr.value(i);
+                v.is_nan() && v.to_bits() != CANONICAL_F32_NAN_BITS
+            }
+        })
+    }
+}
+
+fn float64_array_has_non_canonical_nan(arr: &Float64Array) -> bool {
+    if arr.null_count() == 0 {
+        arr.values()
+            .iter()
+            .any(|&v| v.is_nan() && v.to_bits() != CANONICAL_F64_NAN_BITS)
+    } else {
+        (0..arr.len()).any(|i| {
+            arr.is_valid(i) && {
+                let v = arr.value(i);
+                v.is_nan() && v.to_bits() != CANONICAL_F64_NAN_BITS
+            }
+        })
+    }
+}
+
+fn canonicalize_nan_in_array_data(data: &ArrayData) -> Result<Option<ArrayData>, DeltaTableError> {
+    if data.is_empty() || !data_type_contains_float_anywhere(data.data_type()) {
+        return Ok(None);
+    }
+    match data.data_type() {
+        DataType::Float32 => {
+            let arr = Float32Array::from(data.clone());
+            if !float32_array_has_non_canonical_nan(&arr) {
+                return Ok(None);
+            }
+            let canonical: Float32Array = arr.unary(canonicalize_nan_f32);
+            Ok(Some(canonical.into_data()))
+        }
+        DataType::Float64 => {
+            let arr = Float64Array::from(data.clone());
+            if !float64_array_has_non_canonical_nan(&arr) {
+                return Ok(None);
+            }
+            let canonical: Float64Array = arr.unary(canonicalize_nan_f64);
+            Ok(Some(canonical.into_data()))
+        }
+        DataType::Struct(_)
+        | DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::FixedSizeList(_, _)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::Map(_, _)
+        | DataType::Dictionary(_, _)
+        | DataType::RunEndEncoded(_, _)
+        | DataType::Union(_, _) => {
+            let mut changed = false;
+            let mut new_children = Vec::with_capacity(data.child_data().len());
+            for child in data.child_data() {
+                if let Some(updated_child) = canonicalize_nan_in_array_data(child)? {
+                    changed = true;
+                    new_children.push(updated_child);
+                } else {
+                    new_children.push(child.clone());
+                }
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let rebuilt = data
+                .clone()
+                .into_builder()
+                .child_data(new_children)
+                .build()?;
+            Ok(Some(rebuilt))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn canonicalize_nan_in_array(array: &ArrayRef) -> Result<Option<ArrayRef>, DeltaTableError> {
+    if array.is_empty() || !data_type_contains_float_anywhere(array.data_type()) {
+        return Ok(None);
+    }
+    match array.data_type() {
+        DataType::Float32 => {
+            let Some(arr) = array.as_any().downcast_ref::<Float32Array>() else {
+                return Ok(None);
+            };
+            if !float32_array_has_non_canonical_nan(arr) {
+                return Ok(None);
+            }
+            let canonical: Float32Array = arr.unary(canonicalize_nan_f32);
+            Ok(Some(Arc::new(canonical) as ArrayRef))
+        }
+        DataType::Float64 => {
+            let Some(arr) = array.as_any().downcast_ref::<Float64Array>() else {
+                return Ok(None);
+            };
+            if !float64_array_has_non_canonical_nan(arr) {
+                return Ok(None);
+            }
+            let canonical: Float64Array = arr.unary(canonicalize_nan_f64);
+            Ok(Some(Arc::new(canonical) as ArrayRef))
+        }
+        _ => {
+            let data = array.to_data();
+            Ok(canonicalize_nan_in_array_data(&data)?.map(make_array))
+        }
+    }
+}
+
+fn canonicalize_batch_float_nans(
+    batch: &RecordBatch,
+) -> Result<Cow<'_, RecordBatch>, DeltaTableError> {
+    if batch.num_rows() == 0
+        || !batch
+            .schema()
+            .fields()
+            .iter()
+            .any(|field| data_type_contains_float_anywhere(field.data_type()))
+    {
+        return Ok(Cow::Borrowed(batch));
+    }
+    let mut updated_columns: Option<Vec<ArrayRef>> = None;
+    for (idx, col) in batch.columns().iter().enumerate() {
+        if let Some(fixed) = canonicalize_nan_in_array(col)? {
+            let cols = updated_columns.get_or_insert_with(|| batch.columns().to_vec());
+            if let Some(slot) = cols.get_mut(idx) {
+                *slot = fixed;
+            }
+        }
+    }
+    match updated_columns {
+        Some(columns) => {
+            let rebuilt = RecordBatch::try_new_with_options(
+                batch.schema(),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+            )?;
+            Ok(Cow::Owned(rebuilt))
+        }
+        None => Ok(Cow::Borrowed(batch)),
+    }
+}
+
 fn data_type_has_float_leaf(dt: &DataType) -> bool {
     match dt {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        DataType::Float32 | DataType::Float64 => true,
         DataType::Struct(fields) => fields
             .iter()
             .any(|field| data_type_has_float_leaf(field.data_type())),
         DataType::Dictionary(_, inner) => unpacked_float_leaf_type(inner).is_some(),
-        DataType::RunEndEncoded(_, values_field) => {
-            unpacked_float_leaf_type(values_field.data_type()).is_some()
-        }
         _ => false,
     }
 }
 
 fn unpacked_float_leaf_type(dt: &DataType) -> Option<DataType> {
     match dt {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => Some(dt.clone()),
+        DataType::Float32 | DataType::Float64 => Some(dt.clone()),
         DataType::Dictionary(_, inner) => unpacked_float_leaf_type(inner),
-        DataType::RunEndEncoded(_, values_field) => {
-            unpacked_float_leaf_type(values_field.data_type())
-        }
         _ => None,
     }
 }

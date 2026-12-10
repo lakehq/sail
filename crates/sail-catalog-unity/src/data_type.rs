@@ -166,8 +166,7 @@ fn reject_delta_unsupported_types(data_type: &DataType, is_variant: bool) -> Cat
         | DataType::FixedSizeList(field, _)
         | DataType::ListView(field)
         | DataType::LargeListView(field)
-        | DataType::Map(field, _)
-        | DataType::RunEndEncoded(_, field) => reject_delta_unsupported_types(
+        | DataType::Map(field, _) => reject_delta_unsupported_types(
             field.data_type(),
             is_variant_storage_field(field.as_ref()),
         ),
@@ -213,8 +212,7 @@ fn validate_non_empty_physical_delta_type(
         | DataType::LargeList(field)
         | DataType::FixedSizeList(field, _)
         | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::RunEndEncoded(_, field) => validate_non_empty_physical_delta_type(
+        | DataType::LargeListView(field) => validate_non_empty_physical_delta_type(
             field.data_type(),
             is_variant_storage_field(field.as_ref()),
         ),

@@ -987,23 +987,23 @@ Feature: Delta Lake Checkpoint stats_parsed and partitionValues_parsed
       When query
         """
         SELECT
-          CASE WHEN 1.0D / MIN(d) = CAST('-Infinity' AS DOUBLE) THEN '-Infinity' ELSE 'WRONG' END AS inv_min_d,
-          CASE WHEN 1.0D / MAX(d) = CAST('-Infinity' AS DOUBLE) THEN '-Infinity' ELSE 'WRONG' END AS inv_max_d
+          CAST(MIN(d) AS STRING) AS min_d,
+          CAST(MAX(d) AS STRING) AS max_d
         FROM delta_neg_zero_default
         """
       Then query result
-        | inv_min_d | inv_max_d |
-        | -Infinity | -Infinity |
+        | min_d | max_d |
+        | -0.0  | -0.0  |
       When query
         """
         SELECT
-          CASE WHEN 1.0D / MIN(d) = CAST('-Infinity' AS DOUBLE) THEN '-Infinity' ELSE 'WRONG' END AS inv_min_d,
-          CASE WHEN 1.0D / MAX(d) = CAST('-Infinity' AS DOUBLE) THEN '-Infinity' ELSE 'WRONG' END AS inv_max_d
+          CAST(MIN(d) AS STRING) AS min_d,
+          CAST(MAX(d) AS STRING) AS max_d
         FROM delta_neg_zero_meta
         """
       Then query result
-        | inv_min_d | inv_max_d |
-        | -Infinity | -Infinity |
+        | min_d | max_d |
+        | -0.0  | -0.0  |
       Given statement template
         """
         CREATE TABLE delta_struct_null_child_tbl (id INT, s STRUCT<a: INT, b: INT>)

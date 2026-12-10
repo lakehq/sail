@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, Float16Array, Float32Array, Float64Array, StringArray, StringBuilder,
-    StructArray, UInt32Array, new_null_array,
+    Array, ArrayRef, Float32Array, Float64Array, StringArray, StringBuilder, StructArray,
+    UInt32Array, new_null_array,
 };
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{
@@ -530,11 +530,6 @@ macro_rules! impl_delta_float_encoder {
     };
 }
 
-impl_delta_float_encoder!(
-    DeltaFloat16Encoder,
-    Float16Array,
-    |v: crate::conversion::scalar::F16| v.to_f32()
-);
 impl_delta_float_encoder!(DeltaFloat32Encoder, Float32Array, |v: f32| v);
 impl_delta_float_encoder!(DeltaFloat64Encoder, Float64Array, |v: f64| v);
 
@@ -562,9 +557,6 @@ impl EncoderFactory for DeltaStatsFloatEncoderFactory {
             }};
         }
         match array.data_type() {
-            ArrowDataType::Float16 => {
-                build_encoder!(Float16Array, DeltaFloat16Encoder, "expected Float16Array")
-            }
             ArrowDataType::Float32 => {
                 build_encoder!(Float32Array, DeltaFloat32Encoder, "expected Float32Array")
             }

@@ -22,33 +22,45 @@ def test_iceberg_wire_ordered_merge_schema_options_and_strict_booleans(spark, sq
         )
         extra_df = spark.createDataFrame([(2, "extra_row", 42)], "id LONG, name STRING, bonus INT")
 
-        # Cross-alias keys (`mergeSchema` vs `merge-schema`) remain distinct in PySpark's client
-        # option dict and travel as two wire entries; last entry in wire arrival order wins.
-        for first_key, second_key in (("mergeSchema", "merge-schema"), ("merge-schema", "mergeSchema")):
+        # Both `mergeSchema` and `merge-schema` aliases (including sequential same-key overwrite)
+        # reject schema evolution when resolved to `"false"`.
+        for key in ("mergeSchema", "merge-schema"):
             with pytest.raises(Exception, match=r"(?i)(column|schema|not found|bonus)"):
                 (
                     extra_df.write.format("iceberg")
                     .mode("append")
-                    .option(first_key, "true")
-                    .option(second_key, "false")
+                    .option(key, "true")
+                    .option(key, "false")
                     .save(table.location())
                 )
 
-        # Non-standard boolean strings `"1"` and `"0"` must be rejected cleanly.
-        for bad_bool in ("1", "0"):
+        # Non-standard boolean strings `"1"`, `"0"`, and `"yes"` must be rejected cleanly.
+        for bad_bool in ("1", "0", "yes"):
             with pytest.raises(Exception, match=r"(?i)boolean|invalid option"):
                 extra_df.write.format("iceberg").mode("append").option("mergeSchema", bad_bool).save(table.location())
 
-        # `"false"` followed by `"true"` across distinct option aliases must evolve the schema.
+        # `"false"` followed by `"true"` on `merge-schema` evolves `bonus`, and `"true"` on
+        # `mergeSchema` evolves `tag`.
         (
             extra_df.write.format("iceberg")
             .mode("append")
-            .option("mergeSchema", "false")
+            .option("merge-schema", "false")
             .option("merge-schema", "true")
             .save(table.location())
         )
+        (
+            spark.createDataFrame([(3, "camel_row", 7, "ok")], "id LONG, name STRING, bonus INT, tag STRING")
+            .write.format("iceberg")
+            .mode("append")
+            .option("mergeSchema", "true")
+            .save(table.location())
+        )
         rows = spark.read.format("iceberg").load(table.location()).orderBy("id").collect()
-        assert [(r.id, r.name, r.bonus) for r in rows] == [(1, "seed", None), (2, "extra_row", 42)]
+        assert [(r.id, r.name, r.bonus, r.tag) for r in rows] == [
+            (1, "seed", None, None),
+            (2, "extra_row", 42, None),
+            (3, "camel_row", 7, "ok"),
+        ]
     finally:
         sql_catalog.drop_table(identifier)
 

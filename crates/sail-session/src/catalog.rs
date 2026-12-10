@@ -153,48 +153,19 @@ pub fn create_catalog_manager(
                     vended_credentials,
                     cache,
                 } => {
-                    // Parse URL format:
-                    //   - `workspace/item.type`: friendly names (e.g. "duckrun/data.lakehouse")
-                    //   - `workspaceId/itemId`: GUIDs (e.g. "8f.../3a...")
-                    //   - `http[s]://<host>[:<port>][/<prefix>]/<workspace>/<item>`: explicit
-                    //     OneLake endpoint override (used for integration testing and custom
-                    //     gateways).
-                    let (endpoint_override, workspace, item) = parse_onelake_catalog_url(url)?;
-
-                    // Friendly form: ("data.Lakehouse" -> name="data", type=Some("Lakehouse"))
-                    // GUID form: ("data" -> name="data", type=None)
-                    let (item_name, item_type) = match item.split_once('.') {
-                        Some((name, item_type)) => (name.to_string(), Some(item_type.to_string())),
-                        None => (item, None),
-                    };
-
                     let token = bearer_token.as_ref().map(|t| t.expose_secret().to_string());
                     let api = match api {
                         OneLakeApi::Delta => OneLakeApiKind::Delta,
                         OneLakeApi::Iceberg => OneLakeApiKind::Iceberg,
                     };
                     wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
-                        match endpoint_override {
-                            Some(endpoint) => OneLakeCatalogProvider::new_with_endpoint(
-                                name.clone(),
-                                workspace,
-                                item_name,
-                                item_type,
-                                api,
-                                token.clone(),
-                                *vended_credentials,
-                                Some(endpoint),
-                            ),
-                            None => OneLakeCatalogProvider::new(
-                                name.clone(),
-                                workspace,
-                                item_name,
-                                item_type,
-                                api,
-                                token.clone(),
-                                *vended_credentials,
-                            ),
-                        }
+                        OneLakeCatalogProvider::from_url(
+                            name.clone(),
+                            url,
+                            api,
+                            token,
+                            *vended_credentials,
+                        )
                     })
                 }
                 CatalogType::Glue {
@@ -277,48 +248,6 @@ pub fn create_catalog_manager(
     };
     CatalogManager::try_new(options)
         .map_err(|e| plan_datafusion_err!("failed to create catalog manager: {e}"))
-}
-
-fn parse_onelake_catalog_url(raw: &str) -> CatalogResult<(Option<String>, String, String)> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let parsed = url::Url::parse(trimmed).map_err(|e| {
-            CatalogError::InvalidArgument(format!("Invalid OneLake URL `{trimmed}`: {e}"))
-        })?;
-        let segments: Vec<&str> = parsed
-            .path_segments()
-            .map(|it| it.filter(|s| !s.is_empty()).collect())
-            .unwrap_or_default();
-        let Some((&item, rest)) = segments.split_last() else {
-            return Err(CatalogError::InvalidArgument(format!(
-                "Invalid OneLake URL `{trimmed}`: expected `<base>/<workspace>/<item>`"
-            )));
-        };
-        let Some((&workspace, prefix_segments)) = rest.split_last() else {
-            return Err(CatalogError::InvalidArgument(format!(
-                "Invalid OneLake URL `{trimmed}`: expected `<base>/<workspace>/<item>`"
-            )));
-        };
-        let origin = parsed.origin().ascii_serialization();
-        let base_endpoint = if prefix_segments.is_empty() {
-            origin
-        } else {
-            format!("{origin}/{}", prefix_segments.join("/"))
-        };
-        return Ok((Some(base_endpoint), workspace.to_string(), item.to_string()));
-    }
-    let trimmed = trimmed.trim_end_matches('/');
-    let Some((workspace, item)) = trimmed.split_once('/') else {
-        return Err(CatalogError::InvalidArgument(format!(
-            "Invalid OneLake URL format: expected 'workspace/item.type' or 'workspaceId/itemId', got '{raw}'"
-        )));
-    };
-    if workspace.is_empty() || item.is_empty() || item.contains('/') {
-        return Err(CatalogError::InvalidArgument(format!(
-            "Invalid OneLake URL format: expected 'workspace/item.type' or 'workspaceId/itemId', got '{raw}'"
-        )));
-    }
-    Ok((None, workspace.to_string(), item.to_string()))
 }
 
 fn wrap_remote_catalog_provider<P, F>(

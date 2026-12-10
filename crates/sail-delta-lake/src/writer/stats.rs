@@ -225,8 +225,7 @@ fn stats_from_metadata(
 
         let logical_type = column_descr.logical_type_ref();
         let collect_min_max = allow_min_max
-            && (is_skipping_eligible_parquet_column(column_descr.physical_type(), logical_type)
-                || matches!(logical_type, Some(LogicalType::Float16)));
+            && is_skipping_eligible_parquet_column(column_descr.physical_type(), logical_type);
         let mut maybe_stats: Option<AggregatedStats> = None;
         for group in &row_group_metadata {
             let Some(statistics) = group.column(idx).statistics() else {

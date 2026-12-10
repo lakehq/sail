@@ -462,34 +462,10 @@ pub(crate) fn invalidation_scope_key(base_scope: &str) -> Cow<'_, str> {
         } else {
             Cow::Borrowed(host)
         };
-        let rewritten_host = if lower_host.as_ref() == "onelake.fabric.microsoft.com" {
-            Some("onelake.blob.fabric.microsoft.com".to_string())
-        } else if let Some((account, domain)) = lower_host.split_once('.')
-            && !account.is_empty()
-        {
-            if let Some(service) = domain
-                .strip_prefix("dfs.")
-                .or_else(|| domain.strip_prefix("onelake."))
-                && matches!(
-                    service,
-                    "core.windows.net"
-                        | "core.usgovcloudapi.net"
-                        | "core.chinacloudapi.cn"
-                        | "fabric.microsoft.com"
-                )
-            {
-                Some(format!("{account}.blob.{service}"))
-            } else if let Some((zone, rest)) = domain.split_once('.')
-                && !zone.is_empty()
-                && rest == "onelake.fabric.microsoft.com"
-            {
-                Some(format!("{account}.{zone}.dfs.fabric.microsoft.com"))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let rewritten_host =
+            sail_common_datafusion::catalog::parse_public_azure_storage_endpoint(&lower_host)
+                .map(|(acct, service)| format!("{acct}.blob.{service}"))
+                .filter(|norm| norm != lower_host.as_ref());
         if let Some(norm_host) = rewritten_host {
             let port_lower;
             let (colon, port_str) = match port {

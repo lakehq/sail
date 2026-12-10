@@ -237,22 +237,6 @@ fn unwrap_encoded_arrow_field(field: &ArrowField) -> std::borrow::Cow<'_, ArrowF
             unwrap_encoded_arrow_field(&field.clone().with_data_type((**value_type).clone()))
                 .into_owned(),
         ),
-        ArrowDataType::RunEndEncoded(_, values_field) => {
-            let mut next = field
-                .clone()
-                .with_data_type(values_field.data_type().clone());
-            if !next.metadata().contains_key(EXTENSION_TYPE_NAME_KEY)
-                && let Some(ext) = values_field.metadata().get(EXTENSION_TYPE_NAME_KEY)
-            {
-                let mut meta = next.metadata().clone();
-                meta.insert(EXTENSION_TYPE_NAME_KEY.to_string(), ext.clone());
-                if let Some(ext_meta) = values_field.metadata().get(EXTENSION_TYPE_METADATA_KEY) {
-                    meta.insert(EXTENSION_TYPE_METADATA_KEY.to_string(), ext_meta.clone());
-                }
-                next = next.with_metadata(meta);
-            }
-            std::borrow::Cow::Owned(unwrap_encoded_arrow_field(&next).into_owned())
-        }
         _ => std::borrow::Cow::Borrowed(field),
     }
 }
@@ -470,9 +454,6 @@ impl TryFrom<&ArrowDataType> for DataType {
             }
             ArrowDataType::Dictionary(_, value_type) => {
                 Ok(DataType::try_from(value_type.as_ref())?)
-            }
-            ArrowDataType::RunEndEncoded(_, values_field) => {
-                Ok(StructField::try_from(values_field.as_ref())?.data_type)
             }
             unsupported => Err(ArrowError::SchemaError(format!(
                 "Invalid data type for Delta Lake: {unsupported}"

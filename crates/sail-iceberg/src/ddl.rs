@@ -190,12 +190,10 @@ fn catalog_alter_options(
         LakeSourceAlterTableOperation::AlterColumnDefault {
             column_path,
             default,
-            case_sensitive,
         } => {
             vec![AlterTableOptions::AlterColumnDefault {
                 name: column_path.clone(),
                 default: default.clone(),
-                case_sensitive: *case_sensitive,
             }]
         }
         LakeSourceAlterTableOperation::AddCheckConstraint { .. }
@@ -333,12 +331,11 @@ pub(crate) fn apply_operation(
         LakeSourceAlterTableOperation::AlterColumnDefault {
             column_path,
             default,
-            case_sensitive,
         } => {
             if metadata.format_version < FormatVersion::V3 {
                 return plan_err!("Iceberg column defaults require format-version=3");
             }
-            update_column(metadata, column_path, *case_sensitive, |field| {
+            update_column(metadata, column_path, false, |field| {
                 field.write_default = default
                     .as_deref()
                     .map(|default| parse_default(default, field))

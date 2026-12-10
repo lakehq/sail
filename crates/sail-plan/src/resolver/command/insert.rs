@@ -91,8 +91,6 @@ impl PlanResolver<'_> {
             ));
         }
 
-        let input = self.resolve_write_input(input, state).await?;
-
         let (mode, column_match) = match mode {
             InsertMode::InsertByPosition { overwrite } => (
                 Self::insert_write_mode(overwrite),
@@ -113,10 +111,18 @@ impl PlanResolver<'_> {
 
         // A temporary view created with `USING` is backed by a data source.
         // `INSERT INTO/OVERWRITE` writes to the same location, as Spark treats it as a table.
-        if let Some((source, columns)) = self
+        let temp_view = self
             .resolve_temporary_view_insert_target(&table, !partition.is_empty())
-            .await?
-        {
+            .await?;
+        let use_positional_input = !matches!(column_match, WriteColumnMatch::ByName)
+            && !temp_view.as_ref().is_some_and(|(_, cols)| cols.is_empty());
+        let input = if use_positional_input {
+            self.resolve_positional_write_input(input, state).await?
+        } else {
+            self.resolve_write_input(input, state).await?
+        };
+
+        if let Some((source, columns)) = temp_view {
             return self
                 .resolve_insert_into_temporary_view(
                     input,
@@ -344,7 +350,7 @@ impl PlanResolver<'_> {
                 });
                 let full_width = input_columns.len() == remaining.clone().count();
                 remaining
-                    .filter(|c| full_width || !info.column_is_omittable(c, &column_match, true))
+                    .filter(|c| full_width || !info.column_is_omittable(c, &column_match))
                     .map(|c| c.name.clone().into())
                     .collect()
             }
@@ -522,8 +528,7 @@ impl PlanResolver<'_> {
                     snapshot_pins: state.existing_lake_snapshot_pins(),
                 },
             )
-            .await
-            .map_err(|e| super::row_level::map_missing_lake_path_error(e, path))?;
+            .await?;
         let columns = Self::table_columns_from_format_schema(metadata.schema.as_ref());
         let mut default_values = std::collections::HashMap::new();
         for field in metadata.schema.fields() {

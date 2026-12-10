@@ -30,29 +30,74 @@ pub(in crate::resolver) fn is_sql_path_identifier(candidate: &str) -> bool {
         || Url::parse(candidate).is_ok_and(|u| !u.cannot_be_a_base() && u.scheme().len() > 1)
 }
 
-pub(in crate::resolver) fn is_missing_lake_path_datafusion_error(err: &DataFusionError) -> bool {
-    sail_common_datafusion::error::is_missing_lake_table_location_error(err)
-}
+fn is_missing_lake_path_std_error(
+    mut err: &(dyn std::error::Error + 'static),
+    depth: usize,
+) -> bool {
+    use datafusion_common::arrow::error::ArrowError;
+    use sail_common_datafusion::error::{NonRetryableError, ReadPathError};
 
-pub(in crate::resolver) fn map_missing_lake_path_error(
-    err: DataFusionError,
-    raw_path: &str,
-) -> PlanError {
-    if is_missing_lake_path_datafusion_error(&err) {
-        PlanError::analysis(format!("[PATH_NOT_FOUND] Path does not exist: {raw_path}"))
-    } else {
-        PlanError::from(err)
+    for _ in 0..depth {
+        if let Some(read_err) = err.downcast_ref::<ReadPathError>() {
+            return matches!(
+                read_err,
+                ReadPathError::PathNotFound(_)
+                    | ReadPathError::DeltaTableNotFound(_)
+                    | ReadPathError::IcebergTableNotFound(_)
+            );
+        }
+        if let Some(os_err) = err.downcast_ref::<object_store::Error>() {
+            return matches!(os_err, object_store::Error::NotFound { .. });
+        }
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            return io_err.kind() == std::io::ErrorKind::NotFound;
+        }
+        if let Some(df_err) = err.downcast_ref::<DataFusionError>() {
+            return is_missing_lake_path_df_error(df_err, depth.saturating_sub(1));
+        }
+        if let Some(arrow_err) = err.downcast_ref::<ArrowError>() {
+            return match arrow_err {
+                ArrowError::ExternalError(ext) => {
+                    is_missing_lake_path_std_error(ext.as_ref(), depth.saturating_sub(1))
+                }
+                ArrowError::IoError(_, io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
+                _ => false,
+            };
+        }
+        if let Some(nr) = err.downcast_ref::<NonRetryableError>() {
+            return is_missing_lake_path_std_error(nr.0.as_ref(), depth.saturating_sub(1));
+        }
+        let Some(source) = err.source() else {
+            return false;
+        };
+        err = source;
     }
+    false
 }
 
-pub(in crate::resolver) fn map_plan_missing_lake_path_error(
-    err: PlanError,
-    raw_path: &str,
-) -> PlanError {
+fn is_missing_lake_path_df_error(err: &DataFusionError, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
     match err {
-        PlanError::DataFusionError(df_err) => map_missing_lake_path_error(df_err, raw_path),
-        other => other,
+        DataFusionError::ObjectStore(os_err) => {
+            matches!(os_err.as_ref(), object_store::Error::NotFound { .. })
+        }
+        DataFusionError::IoError(io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
+        DataFusionError::External(ext) => is_missing_lake_path_std_error(ext.as_ref(), depth),
+        DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => {
+            is_missing_lake_path_df_error(inner, depth - 1)
+        }
+        DataFusionError::Shared(inner) => is_missing_lake_path_df_error(inner, depth - 1),
+        DataFusionError::ArrowError(arrow_err, _) => {
+            is_missing_lake_path_std_error(arrow_err.as_ref(), depth)
+        }
+        _ => false,
     }
+}
+
+pub(in crate::resolver) fn is_missing_lake_path_datafusion_error(err: &DataFusionError) -> bool {
+    is_missing_lake_path_df_error(err, 16)
 }
 
 impl PlanResolver<'_> {
@@ -133,8 +178,7 @@ impl PlanResolver<'_> {
                     snapshot_pins: state.existing_lake_snapshot_pins(),
                 },
             )
-            .await
-            .map_err(|err| map_missing_lake_path_error(err, &location))?;
+            .await?;
         Ok(Some(RowLevelTarget {
             table_name: table.clone().into(),
             format,
@@ -214,9 +258,21 @@ impl PlanResolver<'_> {
                 };
                 let registry = self.ctx.extension::<DataSourceRegistry>()?;
                 let Some(lake_source) = registry.get_lake_source_if_supported(format)? else {
+                    if let Some(target) = self
+                        .resolve_direct_lake_path_row_level_target(table, state)
+                        .await?
+                    {
+                        return Ok(target);
+                    }
                     return Err(error.into());
                 };
                 let Some(relation_provider) = lake_source.relation_provider() else {
+                    if let Some(target) = self
+                        .resolve_direct_lake_path_row_level_target(table, state)
+                        .await?
+                    {
+                        return Ok(target);
+                    }
                     return Err(error.into());
                 };
                 match relation_provider.resolve_relation(candidate_name) {

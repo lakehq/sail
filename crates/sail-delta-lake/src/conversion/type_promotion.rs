@@ -19,24 +19,6 @@ fn unwrap_encoded_delta_field(field: &Field) -> Option<Field> {
         DataType::Dictionary(_, value_type) => {
             Some(field.clone().with_data_type((**value_type).clone()))
         }
-        DataType::RunEndEncoded(_, values_field) => {
-            let mut unwrapped = field
-                .clone()
-                .with_data_type(values_field.data_type().clone());
-            let mut meta: Option<std::collections::HashMap<String, String>> = None;
-            for ext_key in ["ARROW:extension:name", "ARROW:extension:metadata"] {
-                if !unwrapped.metadata().contains_key(ext_key)
-                    && let Some(ext_val) = values_field.metadata().get(ext_key)
-                {
-                    meta.get_or_insert_with(|| unwrapped.metadata().clone().into())
-                        .insert(ext_key.to_string(), ext_val.clone());
-                }
-            }
-            if let Some(meta) = meta {
-                unwrapped = unwrapped.with_metadata(meta);
-            }
-            Some(unwrapped)
-        }
         _ => None,
     }
 }
@@ -377,12 +359,6 @@ impl DeltaTypeConverter {
             }
             (_, DataType::Dictionary(_, target_value)) => {
                 return Self::validate_cast_safety(from_type, target_value, field_name);
-            }
-            (DataType::RunEndEncoded(_, source_val), _) => {
-                return Self::validate_cast_safety(source_val.data_type(), to_type, field_name);
-            }
-            (_, DataType::RunEndEncoded(_, target_val)) => {
-                return Self::validate_cast_safety(from_type, target_val.data_type(), field_name);
             }
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
                 for source_field in source_fields {

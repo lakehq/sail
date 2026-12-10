@@ -52,8 +52,6 @@ pyo3 = { workspace = true }
 sail-telemetry = { path = "../sail-telemetry" }
 
 [build-dependencies]
-prost = { workspace = true }
-prost-types = { workspace = true }
 prost-build = { workspace = true }
 tonic-prost-build = { workspace = true }
 pbjson-build = { workspace = true }

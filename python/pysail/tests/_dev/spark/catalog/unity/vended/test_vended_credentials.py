@@ -1597,8 +1597,19 @@ def test_cold_optimize_and_vacuum_read_write_purpose_and_501_ambient_fallback(
 ):
     """Cold `OPTIMIZE` and `VACUUM` request `READ_WRITE` credentials in a single RPC (no prior `READ` RPC),
     and fall back to ambient S3 write credentials when Unity Catalog returns 501 for `READ_WRITE`."""
-    tbl_vended = _table()
-    spark.sql(f"CREATE TABLE {tbl_vended} (id INT, val STRING) USING DELTA")
+    s3_admin = vended_storage.client("s3")
+
+    def _seed_managed_table() -> str:
+        qualified = _table()
+        schema, tname = qualified.split(".", 1)
+        tid, stg_loc = stage_unity_table(vended_unity_url, schema, tname)
+        _, rel = parse_bucket_prefix(stg_loc)
+        files = build_delta_v0_files(catalog_managed=False, initial_rows=None, data_schema=SCHEMA_ID_VAL)
+        upload_files(lambda k, b: s3_admin.put_object(Bucket="unity", Key=k, Body=b), rel, files)
+        finalize_unity_managed_delta_table(vended_unity_url, schema, tname, tid, stg_loc)
+        return qualified
+
+    tbl_vended = _seed_managed_table()
     spark.sql(f"INSERT INTO {tbl_vended} VALUES (1, 'a')")
     spark.sql(f"INSERT INTO {tbl_vended} VALUES (2, 'b')")
 
@@ -1625,8 +1636,7 @@ def test_cold_optimize_and_vacuum_read_write_purpose_and_501_ambient_fallback(
 
     # 2. Split-RBAC `READ_WRITE` = 501, `READ` = 200 with valid ambient S3 write credentials:
     #    cold OPTIMIZE and cold VACUUM fall back cleanly and preserve table data.
-    tbl_split = _table()
-    spark.sql(f"CREATE TABLE {tbl_split} (id INT, val STRING) USING DELTA")
+    tbl_split = _seed_managed_table()
     spark.sql(f"INSERT INTO {tbl_split} VALUES (10, 'x')")
     spark.sql(f"INSERT INTO {tbl_split} VALUES (20, 'y')")
 

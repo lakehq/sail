@@ -547,7 +547,6 @@ impl LakeSource for DeltaLakeSource {
             LakeSourceAlterTableOperation::AlterColumnDefault {
                 column_path,
                 default,
-                case_sensitive,
             } => {
                 self.alter_table_column_default(
                     ctx,
@@ -555,7 +554,6 @@ impl LakeSource for DeltaLakeSource {
                     lakehouse_table.as_ref(),
                     column_path,
                     default,
-                    case_sensitive,
                 )
                 .await
             }
@@ -2377,7 +2375,6 @@ impl DeltaLakeSource {
         lakehouse_table: Option<&LakehouseExecutionContext>,
         column_path: Vec<String>,
         default: Option<String>,
-        case_sensitive: bool,
     ) -> Result<bool> {
         if column_path.len() != 1 {
             return plan_err!("ALTER COLUMN DEFAULT only supports top-level columns");
@@ -2393,13 +2390,9 @@ impl DeltaLakeSource {
         }
         let current_kernel = StructType::try_from(snapshot.schema())
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let candidate_kernel = alter_delta_column_default(
-            &current_kernel,
-            &column_path,
-            default.clone(),
-            case_sensitive,
-        )
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let candidate_kernel =
+            alter_delta_column_default(&current_kernel, &column_path, default.clone())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
         if candidate_kernel == current_kernel {
             return Ok(false);
         }
@@ -2413,9 +2406,8 @@ impl DeltaLakeSource {
             protocol_for_existing_table(snapshot.protocol(), &updated_metadata)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-        let operation_column =
-            operation_column_json_with_case(&candidate_kernel, &column_path, case_sensitive)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let operation_column = operation_column_json(&candidate_kernel, &column_path)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let mut actions = Vec::new();
         if protocol_upgraded {
             actions.push(CommitAction::Protocol(merged_protocol));
@@ -2441,7 +2433,6 @@ fn alter_delta_column_default(
     schema: &StructType,
     column_path: &[String],
     default: Option<String>,
-    case_sensitive: bool,
 ) -> crate::spec::DeltaResult<StructType> {
     let Some((name, nested_path)) = column_path.split_first() else {
         return Err(DeltaTableError::schema(
@@ -2450,19 +2441,12 @@ fn alter_delta_column_default(
     };
     let mut found = false;
     StructType::try_from_results(schema.fields().map(|field| {
-        let matches = field.name() == name || (!case_sensitive && delta_col_eq(field.name(), name));
-        if matches {
+        if field.name() == name {
             found = true;
             if nested_path.is_empty() {
                 Ok(apply_default_to_field(field, default.clone()))
             } else {
-                alter_nested_delta_column_default(
-                    field,
-                    nested_path,
-                    column_path,
-                    default.clone(),
-                    case_sensitive,
-                )
+                alter_nested_delta_column_default(field, nested_path, column_path, default.clone())
             }
         } else {
             Ok(field.clone())
@@ -2482,7 +2466,6 @@ fn alter_nested_delta_column_default(
     nested_path: &[String],
     full_path: &[String],
     default: Option<String>,
-    case_sensitive: bool,
 ) -> crate::spec::DeltaResult<StructField> {
     match field.data_type() {
         DeltaDataType::Struct(struct_type) => {
@@ -2490,7 +2473,6 @@ fn alter_nested_delta_column_default(
                 struct_type,
                 nested_path,
                 default,
-                case_sensitive,
             )?);
             Ok(StructField {
                 name: field.name().clone(),
@@ -3308,27 +3290,32 @@ fn create_table_protocol_and_metadata(
     if let Some((first_key, _)) = specified_ict_version.or(specified_ict_timestamp) {
         let is_catalog_managed_replace = catalog_managed_table_id.is_some()
             || existing_snapshot.is_some_and(|s| s.protocol().is_catalog_managed());
-        let allowed_matching_replace = match (
-            existing_snapshot,
-            is_catalog_managed_replace,
-            specified_ict_version,
-            specified_ict_timestamp,
-        ) {
-            (Some(snapshot), false, Some((_, ver)), Some((_, ts))) => {
-                let existing_cfg = snapshot.metadata().configuration();
-                let existing_ver = existing_cfg.iter().find_map(|(k, v)| {
-                    k.eq_ignore_ascii_case("delta.inCommitTimestampEnablementVersion")
-                        .then_some(v.as_str())
+        let ict_remains_enabled = !is_catalog_managed_replace
+            && existing_snapshot.is_some_and(|snapshot| {
+                if !snapshot.in_commit_timestamps_enabled() {
+                    return false;
+                }
+                let explicit_ict = metadata_configuration.iter().find_map(|(k, v)| {
+                    k.eq_ignore_ascii_case("delta.enableInCommitTimestamps")
+                        .then_some(v.trim())
                 });
-                let existing_ts = existing_cfg.iter().find_map(|(k, v)| {
-                    k.eq_ignore_ascii_case("delta.inCommitTimestampEnablementTimestamp")
-                        .then_some(v.as_str())
-                });
-                existing_ver == Some(ver.as_str()) && existing_ts == Some(ts.as_str())
-            }
-            _ => false,
-        };
-        if !allowed_matching_replace {
+                let has_cc_confs = snapshot
+                    .metadata()
+                    .configuration()
+                    .keys()
+                    .any(|k| is_coordinated_commits_property(k));
+                explicit_ict.is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                    || (has_cc_confs
+                        && !explicit_ict.is_some_and(|v| v.eq_ignore_ascii_case("false")))
+            });
+        if let (true, Some(snapshot)) = (ict_remains_enabled, existing_snapshot) {
+            crate::transaction::validate_retained_ict_enablement_properties(
+                snapshot.in_commit_timestamp_enablement(),
+                specified_ict_version.map(|(_, v)| v.as_str()),
+                specified_ict_timestamp.map(|(_, v)| v.as_str()),
+            )
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        } else {
             let key = first_key.clone();
             return plan_err!(
                 "Table property '{key}' is reserved by Delta in-commit timestamps and cannot be specified"
@@ -3635,18 +3622,22 @@ fn delta_replace_configuration(
 }
 
 fn has_uc_managed_delta_contract(existing_config: &HashMap<String, String>) -> bool {
-    [
-        ("delta.columnMapping.mode", "name"),
-        ("delta.enableInCommitTimestamps", "true"),
-        ("delta.enableRowTracking", "true"),
-        ("delta.enableTypeWidening", "true"),
-    ]
-    .iter()
-    .all(|(req_k, req_v)| {
+    let has_prop = |req_k: &str, req_v: &str| {
         existing_config
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case(req_k) && v.trim().eq_ignore_ascii_case(req_v))
-    })
+    };
+    existing_config.keys().any(|k| is_unity_table_id_key(k))
+        && [
+            ("delta.checkpointPolicy", "v2"),
+            ("delta.enableInCommitTimestamps", "true"),
+            ("delta.checkpoint.writeStatsAsStruct", "true"),
+            ("delta.checkpoint.writeStatsAsJson", "true"),
+        ]
+        .iter()
+        .all(|(req_k, req_v)| has_prop(req_k, req_v))
+        && (has_prop("delta.enableDeletionVectors", "true")
+            || has_prop("delta.enableIcebergCompatV2", "true"))
 }
 
 fn normalize_uc_managed_required_property_pairs(properties: &mut [(String, String)]) {

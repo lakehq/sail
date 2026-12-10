@@ -3,13 +3,13 @@
 use std::collections::HashSet;
 
 use datafusion::arrow::datatypes::{FieldRef, Fields, Schema as ArrowSchema};
-pub use sail_common::utils::string::{delta_col_eq, delta_col_key};
+pub(crate) use sail_common::utils::string::{delta_col_eq, delta_col_key};
 
 use crate::spec::{DataType, DeltaError as DeltaTableError, DeltaResult, StructType};
 
 pub mod arrow_conversions;
 pub mod converter;
-pub mod dependent_expressions;
+pub(crate) mod dependent_expressions;
 pub mod manager;
 pub mod mapping;
 pub mod normalize;
@@ -22,29 +22,28 @@ pub use converter::{
     get_physical_arrow_schema as get_physical_schema, logical_to_physical_arrow_paths,
     make_physical_arrow_schema, restore_logical_record_batch,
 };
-pub use dependent_expressions::{DependentMutation, validate_no_dependent_expressions};
+pub(crate) use dependent_expressions::{DependentMutation, validate_no_dependent_expressions};
 pub use manager::{
-    evolve_schema, metadata_for_create_with_struct_type, overwrite_table_schema,
-    protocol_for_create, protocol_for_implicit_metadata_update, protocol_for_metadata,
-    protocol_for_metadata_with_base, schema_has_column_defaults, schema_has_generated_columns,
-    schema_has_identity_columns, strip_implicit_write_column_feature_metadata,
+    evolve_schema, metadata_for_create_with_struct_type, protocol_for_create,
+    protocol_for_metadata, protocol_for_metadata_with_base, schema_has_column_defaults,
+    schema_has_generated_columns, schema_has_identity_columns,
 };
 pub(crate) use manager::{
     inject_default_expressions, inject_generation_expressions, inject_identity_columns,
-    strip_implicit_column_features_arrow_field,
+    overwrite_table_schema, protocol_for_implicit_metadata_update,
+    strip_implicit_column_features_arrow_field, strip_implicit_write_column_feature_metadata,
 };
 pub use mapping::{
     ColumnMappingBase, annotate_new_fields_for_column_mapping, annotate_schema_for_column_mapping,
-    annotate_schema_for_overwrite, assign_column_mapping, column_mapping_metadata_only,
-    column_mapping_mode, compute_max_column_id,
+    assign_column_mapping, column_mapping_metadata_only, column_mapping_mode,
+    compute_max_column_id,
 };
 pub(crate) use mapping::{
     effective_column_mapping_mode, effective_column_mapping_mode_arrow,
     resolve_physical_partition_columns,
 };
-pub use normalize::{
-    normalize_delta_arrow_field, normalize_delta_schema, strip_column_mapping_metadata,
-};
+pub(crate) use normalize::normalize_delta_arrow_field;
+pub use normalize::{normalize_delta_schema, strip_column_mapping_metadata};
 pub use type_widening::{
     add_type_widening_metadata, collect_type_changes, format_type_change_path,
     is_supported_type_change_for_schema_evolution, is_supported_type_change_for_write,
@@ -52,21 +51,20 @@ pub use type_widening::{
     schema_contains_type_widening_metadata, validate_type_widening_metadata,
 };
 
-pub fn find_arrow_field_ignore_case<'a>(
+pub(crate) fn find_arrow_field_ignore_case<'a>(
     fields: &'a Fields,
     name: &str,
 ) -> Option<(usize, &'a FieldRef)> {
     if let Some(exact) = fields.iter().enumerate().find(|(_, f)| f.name() == name) {
         return Some(exact);
     }
-    let key = delta_col_key(name);
     fields
         .iter()
         .enumerate()
-        .find(|(_, f)| delta_col_key(f.name()) == key)
+        .find(|(_, f)| delta_col_eq(f.name(), name))
 }
 
-pub fn validate_no_duplicate_fields_arrow(schema: &ArrowSchema) -> DeltaResult<()> {
+pub(crate) fn validate_no_duplicate_fields_arrow(schema: &ArrowSchema) -> DeltaResult<()> {
     sail_common_datafusion::catalog::delta::validate_no_duplicate_delta_arrow_fields(schema)
         .map_err(|dup_path| {
             DeltaTableError::schema(format!(
@@ -75,7 +73,7 @@ pub fn validate_no_duplicate_fields_arrow(schema: &ArrowSchema) -> DeltaResult<(
         })
 }
 
-pub fn validate_no_duplicate_fields_delta(schema: &StructType) -> DeltaResult<()> {
+pub(crate) fn validate_no_duplicate_fields_delta(schema: &StructType) -> DeltaResult<()> {
     fn check_struct(st: &StructType, prefix: &mut Vec<String>) -> DeltaResult<()> {
         let mut seen = HashSet::new();
         for field in st.fields() {
@@ -124,7 +122,7 @@ pub fn validate_no_duplicate_fields_delta(schema: &StructType) -> DeltaResult<()
     check_struct(schema, &mut prefix)
 }
 
-pub fn validate_unmapped_delta_names(schema: &StructType) -> DeltaResult<()> {
+pub(crate) fn validate_unmapped_delta_names(schema: &StructType) -> DeltaResult<()> {
     const INVALID_CHARS: [char; 11] = [' ', ',', ';', '{', '}', '(', ')', '\n', '\t', '=', '\r'];
 
     fn check_struct(st: &StructType) -> DeltaResult<()> {

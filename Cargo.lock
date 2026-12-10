@@ -7040,7 +7040,6 @@ dependencies = [
  "aws-smithy-types",
  "regex",
  "sail-catalog",
- "sail-common",
  "sail-common-datafusion",
  "tokio",
 ]
@@ -7057,7 +7056,6 @@ dependencies = [
  "futures",
  "libloading",
  "sail-catalog",
- "sail-common",
  "sail-common-datafusion",
  "sail-common-hms",
  "sail-thrift",
@@ -7901,7 +7899,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
- "url",
  "uuid",
 ]
 

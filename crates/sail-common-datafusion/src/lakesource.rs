@@ -588,7 +588,6 @@ pub enum LakeSourceAlterTableOperation {
     AlterColumnDefault {
         column_path: Vec<String>,
         default: Option<String>,
-        case_sensitive: bool,
     },
     /// Adds a CHECK constraint after the caller has validated existing rows.
     AddCheckConstraint {
@@ -609,10 +608,6 @@ pub enum LakeSourceAlterTableOperation {
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
 #[async_trait]
 pub trait LakeSource: DataSource {
-    fn allows_bare_two_part_path_fallback(&self) -> bool {
-        false
-    }
-
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         None
     }
@@ -774,7 +769,6 @@ pub trait LakeSource: DataSource {
             LakeSourceAlterTableOperation::AlterColumnDefault {
                 column_path,
                 default,
-                ..
             } => {
                 self.alter_table_column_default(runtime_env, path, column_path, default)
                     .await

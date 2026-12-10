@@ -332,10 +332,6 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
-    fn allows_bare_two_part_path_fallback(&self) -> bool {
-        true
-    }
-
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         Some(self)
     }
@@ -547,7 +543,6 @@ impl LakeSource for IcebergLakeSource {
                         crate::datasource::type_converter::iceberg_schema_to_arrow(schema)?,
                     )),
                     partition_by: Some(partition_columns_from_table_metadata(&metadata)?),
-                    comment: None,
                     properties: vec![(
                         sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
                             .to_string(),
@@ -632,7 +627,6 @@ impl LakeSource for IcebergLakeSource {
                     .to_string(),
                 metadata_location,
             )],
-            comment: None,
             ..Default::default()
         })
     }

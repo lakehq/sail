@@ -26,7 +26,7 @@ const DELETE_GROUP_SIZE: usize = 1000;
 /// addressed through a host-root path-style HTTP(S) [`ObjectStore`] whose paths start with
 /// `<bucket>/...`.
 #[derive(Clone)]
-pub struct BucketPrefixObjectStore {
+pub(crate) struct BucketPrefixObjectStore {
     bucket: String,
     bucket_path: Path,
     inner: Arc<dyn ObjectStore>,
@@ -34,7 +34,7 @@ pub struct BucketPrefixObjectStore {
 }
 
 impl BucketPrefixObjectStore {
-    pub fn new(
+    pub(crate) fn new(
         bucket: impl Into<String>,
         inner: Arc<dyn ObjectStore>,
         multipart: Option<Arc<dyn MultipartStore>>,
@@ -49,7 +49,7 @@ impl BucketPrefixObjectStore {
         }
     }
 
-    pub fn with_store_pair(
+    pub(crate) fn with_store_pair(
         bucket: impl Into<String>,
         pair: StoreWithMultipart,
     ) -> StoreWithMultipart {
@@ -326,7 +326,7 @@ impl MultipartStore for BucketPrefixObjectStore {
 /// lazily builds and caches per-bucket/container inner cloud stores wrapped in
 /// [`BucketPrefixObjectStore`].
 #[derive(Clone)]
-pub struct PathStyleCloudObjectStore {
+pub(crate) struct PathStyleCloudObjectStore {
     base_url: Url,
     stores: Arc<DashMap<String, StoreWithMultipart>>,
 }
@@ -341,7 +341,7 @@ impl fmt::Debug for PathStyleCloudObjectStore {
 }
 
 impl PathStyleCloudObjectStore {
-    pub fn new(mut base_url: Url) -> Self {
+    pub(crate) fn new(mut base_url: Url) -> Self {
         base_url.set_query(None);
         base_url.set_fragment(None);
         base_url.set_path("/");

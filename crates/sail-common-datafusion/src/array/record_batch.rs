@@ -226,70 +226,6 @@ pub fn cast_record_batch_relaxed_tz(
     }
 }
 
-pub fn cast_record_batch_case_insensitive(
-    batch: &RecordBatch,
-    target: &SchemaRef,
-) -> Result<RecordBatch> {
-    if target.fields().is_empty() {
-        return Ok(RecordBatch::try_new_with_options(
-            target.clone(),
-            vec![],
-            &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
-        )?);
-    }
-    let batch_schema = batch.schema();
-    let batch_fields = batch_schema.fields();
-    let src_keys: Vec<Cow<'_, str>> = batch_fields
-        .iter()
-        .map(|f| borrowed_or_folded_key(f.name(), delta_col_key))
-        .collect();
-    let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
-
-    for field in target.fields() {
-        let target_key = borrowed_or_folded_key(field.name(), delta_col_key);
-        let mut matched: Option<(usize, &FieldRef)> = None;
-        for (idx, (candidate, candidate_key)) in batch_fields.iter().zip(&src_keys).enumerate() {
-            if candidate_key.as_ref() == target_key.as_ref() {
-                if matched.is_some() {
-                    return plan_err!(
-                        "Ambiguous case-insensitive column match for '{}'",
-                        field.name()
-                    );
-                }
-                matched = Some((idx, candidate));
-            }
-        }
-        let Some((idx, src_field)) = matched else {
-            if field.is_nullable() || matches!(field.data_type(), DataType::Null) {
-                cols.push(new_safe_null_array(field, batch.num_rows())?);
-                continue;
-            } else {
-                return Err(DataFusionError::Plan(format!(
-                    "Missing required column '{}' in input batch",
-                    field.name()
-                )));
-            }
-        };
-        let casted = cast_field_recursively(
-            batch.column(idx),
-            Some(src_field.as_ref()),
-            field.as_ref(),
-            StructFieldMatchMode::CaseInsensitiveName,
-        )?;
-        cols.push(casted);
-    }
-
-    if cols.is_empty() {
-        Ok(RecordBatch::try_new_with_options(
-            target.clone(),
-            cols,
-            &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
-        )?)
-    } else {
-        Ok(RecordBatch::try_new(target.clone(), cols)?)
-    }
-}
-
 /// Helper function to handle timezone adjustment for timestamp arrays.
 fn adjust_timestamp_timezone<T>(array: &ArrayRef, target_tz: Option<Arc<str>>) -> Result<ArrayRef>
 where
@@ -2273,19 +2209,6 @@ pub fn cast_field_recursively(
 pub fn cast_array_recursively(src: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
     let target_field = Field::new("", target_type.clone(), true);
     cast_field_recursively(src, None, &target_field, StructFieldMatchMode::ExactName)
-}
-
-pub fn cast_array_case_insensitive_recursively(
-    src: &ArrayRef,
-    target_type: &DataType,
-) -> Result<ArrayRef> {
-    let target_field = Field::new("", target_type.clone(), true);
-    cast_field_recursively(
-        src,
-        None,
-        &target_field,
-        StructFieldMatchMode::CaseInsensitiveName,
-    )
 }
 
 pub fn cast_array_positionally_recursively(

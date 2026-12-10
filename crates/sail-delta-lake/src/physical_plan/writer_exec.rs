@@ -1461,7 +1461,7 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use datafusion::arrow::array::{ArrayRef, Int32Array};
+    use datafusion::arrow::array::{ArrayRef, Int32Array, StructArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatchOptions;
     use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
@@ -1509,7 +1509,7 @@ mod tests {
             field_with_id("rate", PARQUET_FIELD_ID_META_KEY, 1),
             field_with_id("exponent", PARQUET_FIELD_ID_META_KEY, 2),
         ];
-        let details = Arc::new(datafusion::arrow::array::StructArray::new(
+        let details = Arc::new(StructArray::new(
             source_fields.into(),
             vec![
                 Arc::new(Int32Array::from(vec![Some(10)])),
@@ -1551,7 +1551,7 @@ mod tests {
         let details = adapted
             .column(0)
             .as_any()
-            .downcast_ref::<datafusion::arrow::array::StructArray>()
+            .downcast_ref::<StructArray>()
             .unwrap();
 
         assert_eq!(adapted.schema(), final_schema);

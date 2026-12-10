@@ -478,15 +478,11 @@ pub fn alter_column_default(
     columns: &mut [TableColumnStatus],
     path: &[String],
     default: Option<String>,
-    case_sensitive: bool,
 ) -> Result<()> {
     let [name] = path else {
         return plan_err!("ALTER COLUMN DEFAULT only supports top-level columns");
     };
-    let Some(column) = columns
-        .iter_mut()
-        .find(|column| status_names_match(&column.name, name, case_sensitive))
-    else {
+    let Some(column) = columns.iter_mut().find(|column| column.name == *name) else {
         return plan_err!("column '{}' does not exist", path.join("."));
     };
     match &default {
@@ -962,14 +958,14 @@ mod tests {
         }];
         alter_columns(&mut columns, &changes, false)?;
         assert_eq!(columns[0].default.as_deref(), Some("7"));
-        alter_column_default(&mut columns, &["x".into()], Some("9".into()), false)?;
+        alter_column_default(&mut columns, &["x".into()], Some("9".into()))?;
         assert_eq!(
             ColumnFeatures::from_field(&columns[0].field())
                 .current_default()
                 .as_deref(),
             Some("9")
         );
-        alter_column_default(&mut columns, &["x".into()], None, false)?;
+        alter_column_default(&mut columns, &["x".into()], None)?;
         alter_columns(&mut columns, &changes, false)?;
         assert_eq!(columns[0].default, None);
         assert_eq!(

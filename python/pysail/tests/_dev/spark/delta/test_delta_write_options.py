@@ -335,61 +335,52 @@ def test_delta_wire_ordered_boolean_options_and_empty_value(spark, tmp_path):
 
     extra_df = spark.createDataFrame([(2, "b", 99)], "id INT, name STRING, extra INT")
 
-    # Distinct-case keys (`"mergeSchema"` vs `"mergeschema"`) remain distinct in PySpark's client
-    # option dict and travel as two entries on the Spark Connect wire; last entry wins.
-    with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|extra)"):
-        (
-            extra_df.write.format("delta")
-            .mode("append")
-            .option("mergeSchema", "true")
-            .option("mergeschema", "false")
-            .save(str(path))
-        )
+    # Sequential same-key `.option(...)` overwrite and case-insensitive `"mergeschema"` alias
+    # reject schema evolution when resolved to `"false"` and evolve schema when resolved to `"true"`.
+    for writer in (
+        extra_df.write.format("delta").mode("append").option("mergeSchema", "true").option("mergeSchema", "false"),
+        extra_df.write.format("delta").mode("append").option("mergeschema", "false"),
+    ):
+        with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|extra)"):
+            writer.save(str(path))
 
-    # `"false"` followed by `"true"` must resolve to true and evolve the schema.
     (
         extra_df.write.format("delta")
         .mode("append")
         .option("mergeschema", "false")
-        .option("mergeSchema", "true")
+        .option("mergeschema", "true")
         .save(str(path))
     )
     rows = spark.read.format("delta").load(str(path)).orderBy("id").collect()
     assert [(r.id, r.name, r.extra) for r in rows] == [(1, "a", None), (2, "b", 99)]
 
-    # Conflicting `overwriteSchema` wire order with distinct-case keys: `"true"` -> `"false"` rejects
-    # incompatible overwrite, `"false"` -> `"true"` succeeds.
+    # Sequential same-key `overwriteSchema` overwrite and case-insensitive `"overwriteschema"` alias:
+    # `"true"` -> `"false"` rejects incompatible overwrite, `"false"` -> `"true"` succeeds.
     replacement_df = spark.createDataFrame([("only_text",)], "only_col STRING")
-    with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|incompatible)"):
-        (
-            replacement_df.write.format("delta")
-            .mode("overwrite")
-            .option("overwriteSchema", "true")
-            .option("overwriteschema", "false")
-            .save(str(path))
-        )
+    for writer in (
+        replacement_df.write.format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .option("overwriteSchema", "false"),
+        replacement_df.write.format("delta").mode("overwrite").option("overwriteschema", "false"),
+    ):
+        with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|incompatible)"):
+            writer.save(str(path))
     (
         replacement_df.write.format("delta")
         .mode("overwrite")
         .option("overwriteschema", "false")
-        .option("overwriteSchema", "true")
+        .option("overwriteschema", "true")
         .save(str(path))
     )
     assert [r.only_col for r in spark.read.format("delta").load(str(path)).collect()] == ["only_text"]
 
-    # Read-side distinct-case / cross-alias time-travel options preserve wire arrival order (last wins).
-    v2_rows = spark.read.format("delta").option("versionasof", "0").option("versionAsOf", "2").load(str(path)).collect()
+    # Read-side time-travel option aliases (`versionAsOf`, `versionasof`, `version_as_of`) and same-key overwrite.
+    v2_rows = spark.read.format("delta").option("versionAsOf", "0").option("versionAsOf", "2").load(str(path)).collect()
     assert [r.only_col for r in v2_rows] == ["only_text"]
-    v0_rows = spark.read.format("delta").option("versionAsOf", "2").option("versionasof", "0").load(str(path)).collect()
+    v0_rows = spark.read.format("delta").option("versionasof", "0").load(str(path)).collect()
     assert [(r.id, r.name) for r in v0_rows] == [(1, "a")]
-    v1_rows = (
-        spark.read.format("delta")
-        .option("versionAsOf", "2")
-        .option("version_as_of", "1")
-        .load(str(path))
-        .orderBy("id")
-        .collect()
-    )
+    v1_rows = spark.read.format("delta").option("version_as_of", "1").load(str(path)).orderBy("id").collect()
     assert [(r.id, r.name, r.extra) for r in v1_rows] == [(1, "a", None), (2, "b", 99)]
 
     # Non-standard boolean strings `"1"` and `"0"` must be rejected cleanly.
@@ -397,8 +388,8 @@ def test_delta_wire_ordered_boolean_options_and_empty_value(spark, tmp_path):
         with pytest.raises(Exception, match=r"(?i)boolean|invalid option"):
             extra_df.write.format("delta").mode("append").option("mergeSchema", bad_bool).save(str(path))
 
-    # Empty string `""` option value survives wire serialization, and explicit writer
-    # `.option("mergeSchema", "false")` overrides table-level `OPTIONS ('mergeSchema' = 'true')`.
+    # Empty string `""` option values (`empty_tag=""` and `userMetadata=""`) survive wire serialization,
+    # and explicit writer `.option("mergeschema", "false")` overrides table-level `OPTIONS ('mergeSchema' = 'true')`.
     tbl = "delta_empty_option_wire_tbl"
     empty_opt_path = tmp_path / "empty_opt_tbl"
     try:
@@ -408,17 +399,23 @@ def test_delta_wire_ordered_boolean_options_and_empty_value(spark, tmp_path):
             .mode("overwrite")
             .option("path", str(empty_opt_path))
             .option("empty_tag", "")
+            .option("userMetadata", "")
             .option("mergeSchema", "true")
             .saveAsTable(tbl)
         )
         prop_val = spark.sql(f"SHOW TBLPROPERTIES {tbl} ('option.empty_tag')").first().value
         assert prop_val == ""
+        commit0 = [
+            json.loads(line)
+            for line in (empty_opt_path / "_delta_log" / "00000000000000000000.json").read_text().splitlines()
+        ]
+        assert next(a["commitInfo"]["userMetadata"] for a in commit0 if "commitInfo" in a) == ""
         with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|extra)"):
             (
                 spark.createDataFrame([(2, "blocked")], "id INT, extra STRING")
                 .write.format("delta")
                 .mode("append")
-                .option("mergeSchema", "false")
+                .option("mergeschema", "false")
                 .saveAsTable(tbl)
             )
         (
@@ -427,9 +424,9 @@ def test_delta_wire_ordered_boolean_options_and_empty_value(spark, tmp_path):
             .mode("append")
             .saveAsTable(tbl)
         )
-        named_v0 = spark.read.option("versionAsOf", "1").option("versionasof", "0").table(tbl).collect()
+        named_v0 = spark.read.option("versionasof", "0").table(tbl).collect()
         assert [r.id for r in named_v0] == [1]
-        named_v1 = spark.read.option("versionasof", "0").option("versionAsOf", "1").table(tbl).orderBy("id").collect()
+        named_v1 = spark.read.option("versionAsOf", "1").table(tbl).orderBy("id").collect()
         assert [(r.id, r.extra) for r in named_v1] == [(1, None), (3, "evolved")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {tbl}")
@@ -439,14 +436,14 @@ def test_delta_replace_where_case_insensitive_evolved_and_last_wins(spark, tmp_p
     path = tmp_path / "replace_where_ci"
     spark.createDataFrame([(1, "North"), (2, "South")], "Id INT, Region STRING").write.format("delta").save(str(path))
 
-    # Distinct-case `.option("replaceWhere", ...)` and `.option("replacewhere", ...)`: last option
-    # wins (`region = 'South'`) AND `replaceWhere` resolves against mixed-case + `mergeSchema`-evolved columns.
+    # Case-insensitive `.option("replacewhere", ...)` (including sequential same-key overwrite)
+    # resolves against mixed-case + `mergeSchema`-evolved columns.
     (
         spark.createDataFrame([(20, "South", "new_tag")], "id INT, region STRING, ExtraTag STRING")
         .write.format("delta")
         .mode("overwrite")
         .option("mergeSchema", "true")
-        .option("replaceWhere", "region = 'North'")
+        .option("replacewhere", "region = 'North'")
         .option("replacewhere", "region = 'South' AND extratag IS NOT NULL")
         .save(str(path))
     )
@@ -457,14 +454,14 @@ def test_delta_replace_where_case_insensitive_evolved_and_last_wins(spark, tmp_p
         (20, "South", "new_tag"),
     ]
 
-    # Reversed casing order (`"replacewhere"` then `"replaceWhere"`): last option wins, replacing
-    # `(2, 'South', None)` while keeping `(1, 'North', None)` and `(20, 'South', 'new_tag')`.
+    # Uppercase `.option("REPLACEWHERE", ...)` replaces `(2, 'South', None)` while keeping
+    # `(1, 'North', None)` and `(20, 'South', 'new_tag')`.
     (
         spark.createDataFrame([(200, "South", "replaced_tag")], "id INT, region STRING, extratag STRING")
         .write.format("delta")
         .mode("overwrite")
-        .option("replacewhere", "region = 'North'")
-        .option("replaceWhere", "region = 'South' AND (extratag IS NULL OR extratag = 'replaced_tag')")
+        .option("REPLACEWHERE", "region = 'North'")
+        .option("REPLACEWHERE", "region = 'South' AND (extratag IS NULL OR extratag = 'replaced_tag')")
         .save(str(path))
     )
     rows_after = spark.read.format("delta").load(str(path)).orderBy("Id").collect()
@@ -675,7 +672,7 @@ def test_delta_save_and_save_as_table_merge_schema_column_features(spark, tmp_pa
                 .option("mergeSchema", "true")
                 .save(str(path))
             )
-        with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+        with pytest.raises(Exception, match="DELTA_GENERATED_COLUMNS_VALUE_MISMATCH"):
             (
                 spark.createDataFrame([(5, 999, "bad_gen")], "base INT, doubled INT, gen_extra STRING")
                 .write.format("delta")
