@@ -4,6 +4,9 @@ import base64
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -11,12 +14,183 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pandas.testing import assert_frame_equal
+from pyspark.errors import AnalysisException
 from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql.types import TimestampNTZType, TimestampType
 
 from pysail.testing._dev.spark.utils.files import get_data_directory_size
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+from pysail.testing.spark.utils.common import is_jvm_spark, pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
+
+
+@pytest.mark.parametrize("explicit_schema", [False, True])
+@pytest.mark.parametrize(
+    ("missing_name", "mixed"), [("missing.parquet", True), ("missing*.parquet", True), ("missing*.parquet", False)]
+)
+def test_parquet_missing_input(spark, tmp_path, explicit_schema, missing_name, mixed):
+    existing = tmp_path / "valid.parquet"
+    pq.write_table(pa.table({"id": [1]}), existing)
+    missing = tmp_path / missing_name
+    paths = [str(existing), str(missing)] if mixed else [str(missing)]
+    reader = spark.read.schema("id BIGINT") if explicit_schema else spark.read
+    with pytest.raises(AnalysisException, match=r"\[PATH_NOT_FOUND\]") as error:
+        reader.parquet(*paths).collect()
+    assert missing.as_posix() in str(error.value)
+    if pyspark_version() >= (4,):
+        assert error.value.getCondition() == "PATH_NOT_FOUND"
+        assert error.value.getSqlState() == "42K03"
+        assert missing.as_posix() in error.value.getMessageParameters()["path"]
+
+
+def test_parquet_glob_validated_before_filtering(spark, tmp_path):
+    pq.write_table(pa.table({"id": [1]}), tmp_path / "valid.parquet")
+    pattern = str(tmp_path / "{valid,missing}.parquet")
+    assert spark.read.parquet(pattern).collect() == [Row(id=1)]
+
+    reader = spark.read.option("pathGlobFilter", "excluded*")
+    with pytest.raises(AnalysisException, match=r"\[UNABLE_TO_INFER_SCHEMA\]"):
+        reader.parquet(pattern).collect()
+    assert reader.schema("id BIGINT").parquet(pattern).collect() == []
+
+    (tmp_path / "empty-dir").mkdir()
+    assert spark.read.schema("id BIGINT").parquet(str(tmp_path / "empty-*")).collect() == []
+
+
+@pytest.mark.parametrize("explicit_schema", [False, True])
+def test_parquet_recursive_url_glob(spark, tmp_path, explicit_schema):
+    for depth, directory in enumerate([tmp_path, tmp_path / "a", tmp_path / "a/b", tmp_path / "a/b/c"]):
+        directory.mkdir(exist_ok=True)
+        pq.write_table(pa.table({"id": [depth]}), directory / "data.parquet")
+
+    reader = spark.read.schema("id BIGINT") if explicit_schema else spark.read
+    pattern = str(tmp_path / "**" / "*.parquet")
+    expected = [Row(id=1)] if is_jvm_spark() else [Row(id=i) for i in range(4)]
+    # Hadoop globbing consumes one component per wildcard. Sail's default URL
+    # glob matches the relative path, including zero or more directories.
+    assert reader.parquet(pattern).orderBy("id").collect() == expected
+    assert reader.option("recursiveFileLookup", "true").parquet(pattern).collect() == [Row(id=1)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail URL globs match relative paths")
+def test_parquet_recursive_glob_alternatives(spark, tmp_path):
+    nested = tmp_path / "a" / "b"
+    nested.mkdir(parents=True)
+    pq.write_table(pa.table({"id": [1]}), nested / "first.parquet")
+    pq.write_table(pa.table({"id": [2]}), nested / "second.parquet")
+    hidden = nested / "_temporary"
+    hidden.mkdir()
+    pq.write_table(pa.table({"id": [3]}), hidden / "first.parquet")
+    df = spark.read.parquet(str(tmp_path / "{**/first*,**/*.parquet}"))
+    assert df.orderBy("id").collect() == [Row(id=1), Row(id=2)]
+    assert len(df.inputFiles()) == 2
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail URL globs match relative paths")
+def test_parquet_url_glob_file_and_directory_roots(spark, tmp_path):
+    nested = tmp_path / "a" / "b"
+    directory = nested / "table.parquet"
+    directory.mkdir(parents=True)
+    for i, path in enumerate([tmp_path / "top.parquet", nested / "deep.parquet", directory / "part-0"]):
+        pq.write_table(pa.table({"id": [i]}), path)
+    df = spark.read.parquet(str(tmp_path / "*.parquet"))
+    assert df.orderBy("id").collect() == [Row(id=0), Row(id=1), Row(id=2)]
+
+    (nested / "empty-input").mkdir()
+    empty_glob = str(tmp_path / "**/empty-*")
+    assert spark.read.schema("id BIGINT").parquet(empty_glob).collect() == []
+
+
+def test_parquet_glob_overlapping_file_and_directory(spark, tmp_path):
+    directory = tmp_path / "a-dir"
+    directory.mkdir()
+    path = directory / "part.parquet"
+    pq.write_table(pa.table({"id": [1]}), path)
+    glob = str(tmp_path / "{*-dir,*.parquet}")
+    df = spark.read.parquet(glob)
+    assert df.collect() == [Row(id=1)]
+    assert len(df.inputFiles()) == 1
+    assert spark.read.parquet(glob, glob).collect() == [Row(id=1), Row(id=1)]
+    assert spark.read.parquet(str(directory), str(path)).collect() == [Row(id=1), Row(id=1)]
+
+
+def test_parquet_glob_excludes_hidden_directory_ancestors(spark, tmp_path):
+    for i, name in enumerate(["visible.parquet", "_temporary/archive.parquet", ".scratch/archive.parquet"]):
+        directory = tmp_path / name
+        directory.mkdir(parents=True)
+        pq.write_table(pa.table({"id": [i]}), directory / "part-0")
+    df = spark.read.parquet(str(tmp_path / "*.parquet"))
+    assert df.collect() == [Row(id=0)]
+    assert len(df.inputFiles()) == 1
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail URL globs match relative paths inside partition directories")
+def test_parquet_brace_glob_partition_columns(spark, tmp_path):
+    for i, name in enumerate(["part.parquet", "part.pq", "excluded.bin"], start=1):
+        directory = tmp_path / (f"p={i}" if i < 3 else "p=not-an-integer")
+        directory.mkdir()
+        pq.write_table(pa.table({"id": [i]}), directory / name)
+    df = spark.read.parquet(str(tmp_path / "{*.parquet,*.pq}"))
+    assert df.schema.simpleString() == "struct<id:bigint,p:string>"
+    assert df.orderBy("id").collect() == [Row(id=1, p="1"), Row(id=2, p="2")]
+    assert df.where("p = '2'").collect() == [Row(id=2, p="2")]
+    assert len(df.inputFiles()) == 2
+    typed = spark.read.schema("id BIGINT, p INT").parquet(str(tmp_path / "{*.parquet,*.pq}"))
+    assert typed.orderBy("p").collect() == [Row(id=1, p=1), Row(id=2, p=2)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail URL globs discover partitions across ordinary directories")
+def test_parquet_glob_nested_partition_directories(spark, tmp_path):
+    for i, name in enumerate(["left.parquet/p=1/files/q=a%2Fb", "right.parquet/p=2/files/q=c"], start=1):
+        directory = tmp_path / name
+        directory.mkdir(parents=True)
+        pq.write_table(pa.table({"id": [i]}), directory / "part-0")
+
+    glob = str(tmp_path / "*.parquet")
+    df = spark.read.parquet(glob)
+    assert df.orderBy("id").collect() == [Row(id=1, p="1", q="a/b"), Row(id=2, p="2", q="c")]
+    typed = spark.read.schema("id BIGINT, p INT, q STRING").parquet(glob)
+    assert typed.where("p = 1 AND q = 'a/b'").collect() == [Row(id=1, p=1, q="a/b")]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Uses Sail's Hugging Face object store")
+def test_parquet_missing_hugging_face_paths(tmp_path):
+    revision = tmp_path / "api/datasets/test/repo/revision/main"
+    revision.parent.mkdir(parents=True)
+    revision.write_text('{"sha":"main","siblings":[]}', encoding="utf-8")
+
+    handler = partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as hub:
+        thread = Thread(target=hub.serve_forever, daemon=True)
+        thread.start()
+        try:
+            env = {"HF_ENDPOINT": f"http://127.0.0.1:{hub.server_port}", "HF_HOME": str(tmp_path / "cache")}
+            with spark_connect_server(env) as server, spark_session_factory(server.remote) as sessions:
+                reader = sessions.create().read.schema("id BIGINT")
+                for suffix in ["missing", "data/missing*.parquet"]:
+                    path = f"hf://datasets/test/repo/{suffix}"
+                    with pytest.raises(AnalysisException, match=r"\[PATH_NOT_FOUND\]") as error:
+                        reader.parquet(path).collect()
+                    assert path in str(error.value)
+        finally:
+            hub.shutdown()
+            thread.join()
+
+
+def test_parquet_empty_directory_schema(spark, tmp_path):
+    (tmp_path / "_SUCCESS").touch()
+    with pytest.raises(AnalysisException, match=r"\[UNABLE_TO_INFER_SCHEMA\]") as error:
+        spark.read.parquet(str(tmp_path)).collect()
+    if pyspark_version() >= (4,):
+        assert error.value.getCondition() == "UNABLE_TO_INFER_SCHEMA"
+        assert error.value.getSqlState() == "42KD9"
+    if not is_jvm_spark():
+        assert tmp_path.name in str(error.value)
+
+    df = spark.read.schema("id BIGINT").parquet(str(tmp_path))
+    assert df.schema.simpleString() == "struct<id:bigint>"
+    assert df.collect() == []
 
 
 def safe_sort_key(row):

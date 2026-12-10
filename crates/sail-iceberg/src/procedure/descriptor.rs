@@ -271,7 +271,7 @@ impl IcebergProcedureType {
                     LakeProcedureParameter::optional("strategy", string),
                     LakeProcedureParameter::optional("sort_order", string),
                     LakeProcedureParameter::optional("options", string_map),
-                    LakeProcedureParameter::optional("where", string),
+                    LakeProcedureParameter::optional("where", LakeProcedureDataType::SqlPredicate),
                     LakeProcedureParameter::optional("branch", string),
                 ],
                 vec![

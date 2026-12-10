@@ -10,19 +10,19 @@ use datafusion::logical_expr::expr::Sort;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableSource, TableType};
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{Constraints, Result};
-use datafusion_datasource::{ListingTableUrl, TableSchema};
+use datafusion_datasource::TableSchema;
 
 use crate::listing::partition::BasePathPartitions;
 use crate::listing::source::ReadFormat;
 use crate::listing::utils::{SchemaSampling, can_be_evaluated_for_partition_pruning};
-use crate::url::PathGlobFilter;
+use crate::url::{ListingReadPath, PathGlobFilter};
 
 #[derive(Clone, Debug)]
 pub struct ListingTableSourceConfig {
     /// File scan indices in public column order when physical columns overlap partitions.
     pub output_projection: Option<Vec<usize>>,
     pub base_path: Option<Arc<BasePathPartitions>>,
-    pub table_paths: Vec<(ListingTableUrl, Option<Vec<datafusion_common::ScalarValue>>)>,
+    pub table_paths: Vec<(ListingReadPath, Option<Vec<datafusion_common::ScalarValue>>)>,
     pub recursive_file_lookup: bool,
     pub schema: TableSchema,
     pub constraints: Constraints,

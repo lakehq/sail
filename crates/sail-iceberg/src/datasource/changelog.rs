@@ -140,7 +140,9 @@ impl IcebergChangelogScan {
         let table_url = Url::parse(self.base_scan.table_uri())
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         let base_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(base_store, &table_url)?;
+        let store_ctx =
+            StoreContext::new(base_store, &table_url)?.with_session_cache(session, &table_url);
+        let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
         let object_store_url = self.base_scan.object_store_url()?;
         let reader_factory: Arc<dyn ParquetFileReaderFactory> =
             Arc::new(ScopedParquetFileReaderFactory::new(
@@ -351,7 +353,7 @@ impl IcebergChangelogScan {
             let parent_delete_index = match &parent_manifest_list {
                 Some(parent_manifests) => {
                     self.base_scan
-                        .build_delete_file_index(&store_ctx, parent_manifests)
+                        .build_delete_file_index(&store_ctx, parent_manifests, concurrency)
                         .await?
                 }
                 None => DeleteFileIndex::new(),
@@ -380,7 +382,7 @@ impl IcebergChangelogScan {
                 if parent_dropped_manifest {
                     let current_live_files = self
                         .base_scan
-                        .load_data_files_with_seq(&[], &store_ctx, &manifest_list)
+                        .load_data_files_with_seq(&[], &store_ctx, &manifest_list, concurrency)
                         .await?;
                     let current_live_paths: HashSet<String> = current_live_files
                         .into_iter()
@@ -388,7 +390,7 @@ impl IcebergChangelogScan {
                         .collect();
                     let parent_live_files = self
                         .base_scan
-                        .load_data_files_with_seq(&[], &store_ctx, parent_manifests)
+                        .load_data_files_with_seq(&[], &store_ctx, parent_manifests, concurrency)
                         .await?;
                     for file in &parent_live_files {
                         if !current_live_paths.contains(&file.data_file.file_path)
@@ -466,7 +468,12 @@ impl IcebergChangelogScan {
                     Some(files) => files,
                     None => {
                         self.base_scan
-                            .load_data_files_with_seq(&[], &store_ctx, parent_manifests)
+                            .load_data_files_with_seq(
+                                &[],
+                                &store_ctx,
+                                parent_manifests,
+                                concurrency,
+                            )
                             .await?
                     }
                 };

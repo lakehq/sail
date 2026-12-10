@@ -396,6 +396,11 @@ pub enum CommandNode {
         #[serde(flatten)]
         definition: TableDefinition,
     },
+    ConvertToDelta {
+        table: ObjectName,
+        collect_stats: bool,
+        partition_by: Vec<TableColumnDefinition>,
+    },
     CreateTableAsSelect {
         table: ObjectName,
         #[serde(flatten)]

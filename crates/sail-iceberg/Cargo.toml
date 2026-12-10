@@ -19,6 +19,7 @@ sail-common-datafusion = { path = "../sail-common-datafusion" }
 sail-data-source = { path = "../sail-data-source" }
 sail-function = { path = "../sail-function" }
 sail-logical-plan = { path = "../sail-logical-plan" }
+sail-object-store = { path = "../sail-object-store" }
 sail-physical-plan = { path = "../sail-physical-plan" }
 sail-sql-analyzer = { path = "../sail-sql-analyzer" }
 
@@ -40,6 +41,7 @@ serde_json = { workspace = true }
 url = { workspace = true }
 futures = { workspace = true }
 flate2 = { workspace = true }
+moka = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 tokio = { workspace = true }

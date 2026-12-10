@@ -33,7 +33,7 @@ use sail_function::scalar::datetime::utils::parse_time_nanoseconds;
 use sail_sql_analyzer::literal::interval::{IntervalValue, parse_interval_with_qualifier};
 use sail_sql_analyzer::parser::parse_date;
 
-use crate::url::resolve_base_directory_url;
+use crate::url::{ListingReadPath, resolve_base_directory_url};
 
 #[derive(Debug)]
 pub(super) struct BasePathOptions {
@@ -86,7 +86,7 @@ pub(super) fn resolve_base_path(
     ctx: &dyn Session,
     case_sensitive: bool,
     options: &[OptionLayer],
-    urls: &[Vec<ListingTableUrl>],
+    urls: &[Vec<ListingReadPath>],
     path: Option<&str>,
 ) -> Result<BasePathOptions> {
     let roots = if let Some(path) = path {
@@ -95,7 +95,8 @@ pub(super) fn resolve_base_path(
             return plan_err!("Option 'basePath' must be an existing directory: {path}");
         }
         let base = ListingTableUrl::try_new(url, None)?;
-        for url in urls.iter().flatten() {
+        for root in urls.iter().flatten() {
+            let url = &root.url;
             if base.object_store() != url.object_store()
                 || !url.prefix().prefix_matches(base.prefix())
             {
@@ -110,7 +111,8 @@ pub(super) fn resolve_base_path(
         // Spark stops partition discovery at any input directory or parent of an input file.
         urls.iter()
             .flatten()
-            .map(|url| {
+            .map(|root| {
+                let url = &root.url;
                 let path = url.prefix().as_ref();
                 let directory = if url.is_collection() {
                     path
@@ -203,27 +205,36 @@ struct PartitionPath<'a> {
     columns: Vec<(Cow<'a, str>, &'a str)>,
 }
 
+/// Hive columns in a URL glob may be separated by ordinary directory components.
+pub(super) fn url_partition_columns<'a>(
+    root: &ListingTableUrl,
+    file: &'a Path,
+) -> Result<Vec<(Cow<'a, str>, &'a str)>> {
+    let parts = root.strip_prefix(file).ok_or_else(|| {
+        internal_datafusion_err!("file {file} is outside the partition discovery root {root}")
+    })?;
+    let mut directories = parts.collect::<Vec<_>>();
+    directories.pop();
+    let mut columns = Vec::new();
+    for (name, value) in directories
+        .into_iter()
+        .filter_map(|part| part.split_once('='))
+    {
+        if name.is_empty() || value.is_empty() {
+            return plan_err!("Empty partition column name or value in {file}");
+        }
+        columns.push((unescape_path_name(name), value));
+    }
+    Ok(columns)
+}
+
 fn partition_path<'a>(
     root: &ListingTableUrl,
     file: &'a Path,
     options: Option<&BasePathOptions>,
 ) -> Result<Option<PartitionPath<'a>>> {
     let Some(options) = options else {
-        let parts = root.strip_prefix(file).ok_or_else(|| {
-            internal_datafusion_err!("file {file} is outside the partition discovery root {root}")
-        })?;
-        let mut directories = parts.collect::<Vec<_>>();
-        directories.pop();
-        let mut columns = Vec::new();
-        for (name, value) in directories
-            .into_iter()
-            .filter_map(|part| part.split_once('='))
-        {
-            if name.is_empty() || value.is_empty() {
-                return plan_err!("Empty partition column name or value in {file}");
-            }
-            columns.push((unescape_path_name(name), value));
-        }
+        let columns = url_partition_columns(root, file)?;
         return Ok(Some(PartitionPath { base: "", columns }));
     };
 
@@ -787,7 +798,7 @@ fn is_negative_interval_literal(unescaped: &str) -> bool {
     outer_neg ^ inner_neg
 }
 
-pub(super) fn parse_partition_value(
+pub fn parse_partition_value(
     value: &str,
     field: &Field,
     time_zone: Option<&str>,
@@ -1090,15 +1101,15 @@ mod tests {
     #[test]
     fn partition_discovery_keeps_object_stores_apart() -> Result<()> {
         let inputs = [
-            vec![ListingTableUrl::parse("s3://bucket-a/table/")?],
-            vec![ListingTableUrl::parse("s3://bucket-b/table/")?],
+            vec![ListingTableUrl::parse("s3://bucket-a/table/")?.into()],
+            vec![ListingTableUrl::parse("s3://bucket-b/table/")?.into()],
         ];
         let state = SessionContext::new().state();
         let options = resolve_base_path(&state, false, &[], &inputs, None)?;
         let mut discovery = PartitionDiscovery::default();
         let file = Path::from("table/p=1/part.parquet");
         for root in inputs.iter().flatten() {
-            assert!(discovery.observe(root, &file, Some(&options))?);
+            assert!(discovery.observe(&root.url, &file, Some(&options))?);
         }
         assert!(matches!(
             discovery.fields(Some(&options), None),
