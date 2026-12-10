@@ -5,6 +5,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -47,6 +48,7 @@ data:
       predicate: 't . flag = ''orphan'' '
     notMatchedPredicates:
     - actionType: insert
+  readVersion: 1
   timestamp: <timestamp>
 ---
 name: "test_duplicate_source_matches_do_not_duplicate_copied_rows_in_a_targetonly_merge"
@@ -3398,6 +3400,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -3430,6 +3433,7 @@ data:
     notMatchedBySourcePredicates: []
     notMatchedPredicates:
     - actionType: insert
+  readVersion: 1
   timestamp: <timestamp>
 ---
 name: "test_matched_and_targetonly_clauses_use_a_targetpreserving_join"
@@ -3501,6 +3505,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -3537,6 +3542,7 @@ data:
     notMatchedBySourcePredicates: []
     notMatchedPredicates:
     - actionType: insert
+  readVersion: 0
   timestamp: <timestamp>
 ---
 name: "test_matched_insert_and_targetonly_clauses_use_a_full_join"
@@ -3610,6 +3616,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -3652,6 +3659,7 @@ data:
       predicate: 't . flag = ''trim'' '
     notMatchedPredicates:
     - actionType: insert
+  readVersion: 1
   timestamp: <timestamp>
 ---
 name: "test_specific_not_matched_inserts_run_before_the_default_clause"
@@ -3659,6 +3667,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -3700,6 +3709,7 @@ data:
     - actionType: insert
       predicate: 's . id = 3 '
     - actionType: insert
+  readVersion: 1
   timestamp: <timestamp>
 ---
 name: "test_targetonly_updates_append_replacement_rows_and_a_deletion_vector"
@@ -3760,6 +3770,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -3802,4 +3813,5 @@ data:
     notMatchedBySourcePredicates: []
     notMatchedPredicates:
     - actionType: insert
+  readVersion: 1
   timestamp: <timestamp>

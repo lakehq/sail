@@ -202,7 +202,7 @@ mod tests {
     };
     use crate::table::DeltaSnapshot;
     use crate::transaction::conflict_checker::{
-        ConflictChecker, TransactionInfo, WinningCommitSummary,
+        CommitReadScope, PreparedConflictChecker, WinningCommitSummary,
     };
 
     fn clustered_protocol() -> Protocol {
@@ -302,17 +302,14 @@ mod tests {
             CommitAction::Metadata(metadata.clone()),
         ];
         let replace_operation = replace_op(&protocol, &metadata);
-        let replace_txn = TransactionInfo::try_new(
+        let replace_scope = CommitReadScope::infer(&replace_actions, &replace_operation, false);
+        let err = PreparedConflictChecker::new(
             &snapshot,
             &replace_actions,
-            replace_operation.read_whole_table(),
-        )?;
-        let err = ConflictChecker::new(
-            &replace_txn,
-            winning_clustering_update(),
+            &replace_scope,
             Some(&replace_operation),
         )
-        .check_conflicts()
+        .check_winning_commit(&winning_clustering_update())
         .err()
         .ok_or_else(|| DeltaError::generic("expected ConcurrentDomainMetadata error"))?;
         assert!(
@@ -332,17 +329,15 @@ mod tests {
         )?;
         let overwrite_actions = vec![CommitAction::Metadata(drop_region_metadata)];
         let overwrite_operation = insert_overwrite_op();
-        let overwrite_txn = TransactionInfo::try_new(
+        let overwrite_scope =
+            CommitReadScope::infer(&overwrite_actions, &overwrite_operation, false);
+        let err = PreparedConflictChecker::new(
             &snapshot,
             &overwrite_actions,
-            overwrite_operation.read_whole_table(),
-        )?;
-        let err = ConflictChecker::new(
-            &overwrite_txn,
-            winning_clustering_update(),
+            &overwrite_scope,
             Some(&overwrite_operation),
         )
-        .check_conflicts()
+        .check_winning_commit(&winning_clustering_update())
         .err()
         .ok_or_else(|| DeltaError::generic("expected ConcurrentDomainMetadata error"))?;
         assert!(
@@ -362,14 +357,14 @@ mod tests {
             protocol: Box::new(protocol.clone()),
             metadata: Box::new(metadata.clone()),
         };
-        let stripped_create_txn =
-            TransactionInfo::try_new(&snapshot, &[], stripped_create_op.read_whole_table())?;
-        let err = ConflictChecker::new(
-            &stripped_create_txn,
-            winning_clustering_update(),
+        let stripped_create_scope = CommitReadScope::infer(&[], &stripped_create_op, false);
+        let err = PreparedConflictChecker::new(
+            &snapshot,
+            &[],
+            &stripped_create_scope,
             Some(&stripped_create_op),
         )
-        .check_conflicts()
+        .check_winning_commit(&winning_clustering_update())
         .err()
         .ok_or_else(|| DeltaError::generic("expected ConcurrentDomainMetadata error"))?;
         assert!(
@@ -393,17 +388,14 @@ mod tests {
             .into_remove(0),
         )];
         let delete_operation = DeltaOperation::Delete { predicate: None };
-        let delete_txn = TransactionInfo::try_new(
+        let delete_scope = CommitReadScope::infer(&remove_actions, &delete_operation, false);
+        PreparedConflictChecker::new(
             &snapshot,
             &remove_actions,
-            delete_operation.read_whole_table(),
-        )?;
-        ConflictChecker::new(
-            &delete_txn,
-            winning_clustering_update(),
+            &delete_scope,
             Some(&delete_operation),
         )
-        .check_conflicts()
+        .check_winning_commit(&winning_clustering_update())
         .map_err(|err| DeltaError::Transaction(TransactionError::CommitConflict(err)))?;
         Ok(())
     }
@@ -423,18 +415,14 @@ mod tests {
         .await?;
 
         let overwrite_operation = insert_overwrite_op();
-        assert!(!overwrite_operation.read_whole_table());
 
         let overwrite_actions = vec![CommitAction::DomainMetadata(DomainMetadata {
             domain: CLUSTERING_DOMAIN_NAME.to_string(),
             configuration: r#"{"clusteringColumns":[["id"]]}"#.to_string(),
             removed: false,
         })];
-        let overwrite_txn = TransactionInfo::try_new(
-            &snapshot,
-            &overwrite_actions,
-            overwrite_operation.read_whole_table(),
-        )?;
+        let overwrite_scope =
+            CommitReadScope::infer(&overwrite_actions, &overwrite_operation, false);
 
         let concurrent_append = WinningCommitSummary {
             actions: vec![Action::Add(Add {
@@ -450,12 +438,13 @@ mod tests {
             }),
         };
 
-        let err = ConflictChecker::new(
-            &overwrite_txn,
-            concurrent_append,
+        let err = PreparedConflictChecker::new(
+            &snapshot,
+            &overwrite_actions,
+            &overwrite_scope,
             Some(&overwrite_operation),
         )
-        .check_conflicts()
+        .check_winning_commit(&concurrent_append)
         .err()
         .ok_or_else(|| DeltaError::generic("expected ConcurrentAppend error"))?;
         assert!(

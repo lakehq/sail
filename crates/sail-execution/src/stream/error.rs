@@ -7,7 +7,7 @@ use std::{fmt, io};
 
 use arrow_flight::error::FlightError;
 use sail_common_datafusion::error::{
-    CommonErrorCause, PythonErrorCause, RemoteError, StreamAbortedError,
+    CommonErrorCause, PythonErrorCause, ReadPathError, RemoteError, StreamAbortedError,
 };
 use sail_python_udf::error::PyErrExtractor;
 use tonic::{Code, Status};
@@ -189,6 +189,14 @@ fn raw_cause_exceeds(mut cause: &CommonErrorCause, mut limit: usize) -> bool {
             | CommonErrorCause::DeltaTable(x)
             | CommonErrorCause::CommitStateUnknown(x)
             | CommonErrorCause::CommitRequiresReplanning(x) => return x.len() > limit,
+            CommonErrorCause::ReadPath(error) => match error {
+                ReadPathError::PathNotFound(path)
+                | ReadPathError::DeltaTableNotFound(path)
+                | ReadPathError::IcebergTableNotFound(path) => return path.len() > limit,
+                ReadPathError::UnableToInferSchema { format, locations } => {
+                    return format.len().saturating_add(locations.len()) > limit;
+                }
+            },
             CommonErrorCause::Python(PythonErrorCause { summary, traceback }) => {
                 if summary.len() > limit {
                     return true;
@@ -439,6 +447,23 @@ fn truncate_leaf_cause(cause: &CommonErrorCause, budget: usize) -> CommonErrorCa
         CommonErrorCause::CommitRequiresReplanning(x) => {
             CommonErrorCause::CommitRequiresReplanning(truncate(x))
         }
+        CommonErrorCause::ReadPath(error) => CommonErrorCause::ReadPath(match error {
+            ReadPathError::PathNotFound(path) => ReadPathError::PathNotFound(truncate(path)),
+            ReadPathError::DeltaTableNotFound(path) => {
+                ReadPathError::DeltaTableNotFound(truncate(path))
+            }
+            ReadPathError::IcebergTableNotFound(path) => {
+                ReadPathError::IcebergTableNotFound(truncate(path))
+            }
+            ReadPathError::UnableToInferSchema { format, locations } => {
+                let format = truncate_head_tail(format, budget / 4);
+                let locations_budget = budget.saturating_sub(format.len());
+                ReadPathError::UnableToInferSchema {
+                    format,
+                    locations: truncate_head_tail(locations, locations_budget),
+                }
+            }
+        }),
         // Recursive variants are peeled before `truncate_leaf_cause` is called.
         CommonErrorCause::StreamAborted(_) | CommonErrorCause::NonRetryable(_) => {
             CommonErrorCause::StreamAborted(None)

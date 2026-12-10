@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
-import duckdb
 import pytest
 
 from pysail.testing.spark.utils.plan import normalize_plan_text
@@ -13,19 +15,43 @@ from pysail.testing.spark.utils.sql import (
 )
 
 
+def _find_tpcgen_cli() -> str:
+    candidate = Path(sys.executable).parent / ("tpcgen-cli.exe" if sys.platform == "win32" else "tpcgen-cli")
+    if candidate.is_file():
+        return str(candidate)
+    executable = shutil.which("tpcgen-cli")
+    if executable is not None:
+        return executable
+    msg = "tpcgen-cli executable not found"
+    raise FileNotFoundError(msg)
+
+
 @pytest.fixture(scope="module")
-def duck():
-    conn = duckdb.connect()
-    conn.sql("CALL dsdgen(sf = 0.01)")
-    return conn
+def tpcds_dir(tmp_path_factory):
+    output_dir = tmp_path_factory.mktemp("tpcds")
+    subprocess.run(
+        [
+            _find_tpcgen_cli(),
+            "tpcds",
+            "parquet",
+            "-s",
+            "0.01",
+            "--output-dir",
+            str(output_dir),
+            "--quiet",
+        ],
+        check=True,
+    )
+    return output_dir
 
 
 @pytest.fixture(scope="module", autouse=True)
-def data(spark, duck):
-    tables = list(duck.sql("SHOW TABLES").df()["name"])
-    for table in tables:
-        df = duck.sql(f"SELECT * FROM {table}").to_arrow_table().to_pandas()  # noqa: S608
-        spark.createDataFrame(df).createOrReplaceTempView(table)
+def data(spark, tpcds_dir):
+    tables = []
+    for path in sorted(tpcds_dir.glob("*.parquet")):
+        table = path.stem
+        spark.read.parquet(str(path)).createOrReplaceTempView(table)
+        tables.append(table)
     yield
     for table in tables:
         spark.catalog.dropTempView(table)

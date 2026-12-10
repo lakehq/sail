@@ -11,8 +11,7 @@ use super::{
     CheckpointFileSet, complete_checkpoint_file_sets, list_delta_log_entries_from,
     parse_checkpoint_version_from_location, parse_checksum_version_from_location,
     parse_commit_version_from_location, parse_compacted_json_versions_from_location,
-    read_last_checkpoint_hint_from_store, read_last_checkpoint_version_from_store,
-    v2_checkpoint_path_from_hint,
+    read_last_checkpoint_hint_from_store, v2_checkpoint_path_from_hint,
 };
 use crate::delta_log::LogStore;
 use crate::snapshot::{CatalogManagedCommitSet, catalog_managed_commit_path};
@@ -150,8 +149,10 @@ impl<'a> LogSegmentResolver<'a> {
             lookback.max(hint_floor)
         };
 
-        let last_cp_hint_version = read_last_checkpoint_version_from_store(store.clone())
-            .await
+        let last_checkpoint_hint = read_last_checkpoint_hint_from_store(store.clone()).await;
+        let last_cp_hint_version = last_checkpoint_hint
+            .as_ref()
+            .map(|h| h.version)
             .filter(|v| *v >= 0 && *v <= version)
             .map(|v| v.saturating_sub(1).max(0))
             .unwrap_or(0);
@@ -160,7 +161,13 @@ impl<'a> LogSegmentResolver<'a> {
         let (
             (checksum_candidates, checkpoint_candidate, all_commits, all_compactions),
             has_any_log,
-        ) = list_log_files_with_presence(store.clone(), list_offset, version).await?;
+        ) = list_log_files_with_presence_and_hint(
+            store.clone(),
+            list_offset,
+            version,
+            last_checkpoint_hint.as_ref(),
+        )
+        .await?;
 
         let mut older_crc_base: Option<ReplayedTableHeader> = None;
         for (crc_version, meta) in &checksum_candidates {
@@ -318,14 +325,22 @@ impl<'a> LogSegmentResolver<'a> {
         let version = self.target_version;
         let store = self.log_store.object_store(None);
 
-        let last_cp_hint_version = read_last_checkpoint_version_from_store(store.clone())
-            .await
+        let last_checkpoint_hint = read_last_checkpoint_hint_from_store(store.clone()).await;
+        let last_cp_hint_version = last_checkpoint_hint
+            .as_ref()
+            .map(|h| h.version)
             .filter(|v| *v >= 0 && *v <= version)
             .map(|v| v.saturating_sub(1).max(0))
             .unwrap_or(0);
 
         let ((_, checkpoint, all_commits, all_compactions), has_any_log) =
-            list_log_files_with_presence(store.clone(), last_cp_hint_version, version).await?;
+            list_log_files_with_presence_and_hint(
+                store.clone(),
+                last_cp_hint_version,
+                version,
+                last_checkpoint_hint.as_ref(),
+            )
+            .await?;
 
         if !has_any_log {
             return Err(DeltaError::MissingDeltaLog);
@@ -438,28 +453,43 @@ fn validate_and_build_header(
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn list_log_files(
     store: Arc<dyn ObjectStore>,
     list_offset_version: i64,
     max_version: i64,
 ) -> DeltaResult<ListedLogFiles> {
-    list_log_files_with_presence(store, list_offset_version, max_version)
-        .await
-        .map(|(files, _)| files)
+    let hint = read_last_checkpoint_hint_from_store(store.clone()).await;
+    list_log_files_with_hint(store, list_offset_version, max_version, hint.as_ref()).await
 }
 
-async fn list_log_files_with_presence(
+pub(crate) async fn list_log_files_with_hint(
     store: Arc<dyn ObjectStore>,
     list_offset_version: i64,
     max_version: i64,
+    last_checkpoint_hint: Option<&crate::spec::LastCheckpointHint>,
+) -> DeltaResult<ListedLogFiles> {
+    list_log_files_with_presence_and_hint(
+        store,
+        list_offset_version,
+        max_version,
+        last_checkpoint_hint,
+    )
+    .await
+    .map(|(files, _)| files)
+}
+
+async fn list_log_files_with_presence_and_hint(
+    store: Arc<dyn ObjectStore>,
+    list_offset_version: i64,
+    max_version: i64,
+    last_checkpoint_hint: Option<&crate::spec::LastCheckpointHint>,
 ) -> DeltaResult<(ListedLogFiles, bool)> {
-    let last_checkpoint_hint = read_last_checkpoint_hint_from_store(store.clone()).await;
     let entries = list_delta_log_entries_from(store.clone(), list_offset_version).await?;
-    let (files, has_any_log) =
-        classify_log_files(entries, max_version, last_checkpoint_hint.as_ref())?;
+    let (files, has_any_log) = classify_log_files(entries, max_version, last_checkpoint_hint)?;
     if files.1.is_none() && list_offset_version > 0 {
         let entries = list_delta_log_entries_from(store, 0).await?;
-        return classify_log_files(entries, max_version, last_checkpoint_hint.as_ref());
+        return classify_log_files(entries, max_version, last_checkpoint_hint);
     }
     Ok((files, has_any_log))
 }

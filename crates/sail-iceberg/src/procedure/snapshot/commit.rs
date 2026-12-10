@@ -86,6 +86,56 @@ impl From<RewritePositionDeleteFiles> for ProcedureCommitOperation {
     }
 }
 
+pub(crate) async fn load_commit_metadata(
+    ctx: &TaskContext,
+    table_url: &url::Url,
+    table_properties: &[(String, String)],
+    lakehouse_table: Option<&sail_common_datafusion::catalog::LakehouseExecutionContext>,
+) -> Result<(StoreContext, TableMetadata)> {
+    let object_store = ctx
+        .runtime_env()
+        .object_store_registry
+        .get_store(table_url)
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    let store_context =
+        StoreContext::new(object_store.clone(), table_url)?.with_runtime(ctx.try_runtime_handle());
+    let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
+    let catalog_info = match catalog_table.as_ref() {
+        Some(table) => IcebergCatalogCommitCoordinator::load_table_info(ctx, table).await?,
+        None => CatalogTableInfo::default(),
+    };
+    let commit_mode =
+        IcebergCatalogCommitMode::resolve(lakehouse_table, &catalog_info, table_properties)?;
+    let recorded_metadata_location = catalog_info
+        .metadata_location
+        .clone()
+        .or_else(|| metadata_location_from_properties(table_properties));
+    let metadata_location = if commit_mode.uses_catalog_metadata() {
+        resolve_iceberg_metadata_location(
+            lakehouse_table,
+            recorded_metadata_location,
+            catalog_info.is_catalog_managed_iceberg_table
+                || catalog_managed_iceberg_from_properties(table_properties),
+        )?
+    } else {
+        None
+    };
+    let metadata_file = match metadata_location.as_deref() {
+        Some(location) => metadata_location_to_object_path_string(location)?,
+        None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
+    };
+    let bytes = load_registered_metadata(
+        &ctx.runtime_env(),
+        &object_store,
+        metadata_location.as_deref(),
+        &metadata_file,
+    )
+    .await?;
+    let metadata = TableMetadata::from_json(&bytes)
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    Ok((store_context, metadata))
+}
+
 pub(crate) async fn commit_snapshot_operation(
     ctx: &TaskContext,
     table_url: &url::Url,
