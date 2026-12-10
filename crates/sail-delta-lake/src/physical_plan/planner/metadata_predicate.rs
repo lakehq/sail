@@ -11,12 +11,15 @@ use datafusion::common::{
 };
 use datafusion::functions::core::expr_fn::nullif;
 use datafusion::functions::core::getfield::GetFieldFunc;
+use datafusion::functions::expr_fn::isnan;
 use datafusion::logical_expr::expr::{Between, BinaryExpr, Cast, InList};
 use datafusion::logical_expr::utils::{conjunction, disjunction, split_conjunction};
-use datafusion::logical_expr::{Expr, Operator, lit};
+use datafusion::logical_expr::{Expr, Operator, lit, when};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 
+use crate::conversion::scalar::{CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS};
+use crate::datasource::pruning::canonicalize_physical_predicate_floats;
 use crate::datasource::{predicate_uses_struct_value, simplify_expr};
 use crate::physical_plan::DeltaMetadataStatsExec;
 use crate::schema::{logical_to_physical_arrow_paths, make_physical_arrow_schema};
@@ -89,7 +92,23 @@ pub(crate) fn build_metadata_filter(
     let predicate = type_partition_columns(predicate, &partition_columns, logical_schema)?;
     let df_schema = input.schema().to_dfschema()?;
     let physical_expr = simplify_expr(session, &df_schema, predicate)?;
+    let physical_expr = canonicalize_physical_predicate_floats(physical_expr)?;
     Ok(Arc::new(FilterExec::try_new(physical_expr, input)?))
+}
+
+fn wrap_canonical_float_expr(expr: Expr, leaf_type: &ArrowDataType) -> Option<Expr> {
+    let (nan_lit, zero_lit) = match leaf_type {
+        ArrowDataType::Float32 => (lit(f32::from_bits(CANONICAL_F32_NAN_BITS)), lit(0.0_f32)),
+        ArrowDataType::Float64 => (lit(f64::from_bits(CANONICAL_F64_NAN_BITS)), lit(0.0_f64)),
+        _ => return Some(expr),
+    };
+    when(isnan(expr.clone()), nan_lit)
+        .otherwise(Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(expr),
+            Operator::Plus,
+            Box::new(zero_lit),
+        )))
+        .ok()
 }
 
 fn type_partition_columns(
@@ -111,10 +130,10 @@ fn type_partition_columns(
                 .data_type()
                 .clone();
             let value = nullif(expr, lit(""));
-            Ok(Transformed::yes(Expr::Cast(Cast::new(
-                Box::new(value),
-                data_type,
-            ))))
+            let cast_expr = Expr::Cast(Cast::new(Box::new(value), data_type.clone()));
+            let canonical =
+                wrap_canonical_float_expr(cast_expr.clone(), &data_type).unwrap_or(cast_expr);
+            Ok(Transformed::yes(canonical))
         })
         .map(|transformed| transformed.data)
 }

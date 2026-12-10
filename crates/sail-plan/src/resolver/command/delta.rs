@@ -21,6 +21,7 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::schema::rename_schema;
+use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
 use sail_logical_plan::check_constraints::{
@@ -347,6 +348,12 @@ impl PlanResolver<'_> {
             properties: metadata.properties,
             write_options: vec![],
         };
+        if merge_schema && !has_column_expressions && !Self::plan_has_default_column_value(&input)?
+        {
+            return self
+                .apply_delta_check_constraints(input, constraints, state)
+                .await;
+        }
         info.identity_columns_to_track
             .extend(Self::omitted_identity_columns(
                 &input,
@@ -854,6 +861,15 @@ fn delta_constraints_from_schema_and_properties<'a>(
         collect_field_delta_constraints(field, &[], &mut constraints)?;
     }
     constraints.extend(delta_check_constraints_from_properties(properties));
+    constraints.sort_by_key(|c| {
+        let tier = match c.violation {
+            DeltaConstraintViolation::NotNull { .. } => 0u8,
+            DeltaConstraintViolation::Invariant { .. } => 1u8,
+            DeltaConstraintViolation::Check => 2u8,
+            DeltaConstraintViolation::ReplaceWhere => 3u8,
+        };
+        (tier, c.name.to_lowercase())
+    });
     Ok(constraints)
 }
 
@@ -890,7 +906,9 @@ fn collect_field_delta_constraints(
             },
         });
     }
-    if let DataType::Struct(children) = field.data_type() {
+    if !is_variant_storage_field(field)
+        && let DataType::Struct(children) = field.data_type()
+    {
         for child in children {
             collect_field_delta_constraints(child.as_ref(), &path, out)?;
         }

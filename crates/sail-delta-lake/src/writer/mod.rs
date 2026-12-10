@@ -19,9 +19,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{
-    DataType, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
-};
+use datafusion::arrow::datatypes::{DataType, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use datafusion::arrow::record_batch::RecordBatchOptions;
 use datafusion::common::scalar::ScalarValue;
 use indexmap::IndexMap;

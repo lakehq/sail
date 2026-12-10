@@ -1690,9 +1690,6 @@ async fn prepare_create_table_storage_metadata(
     if let Some(partition_by) = metadata.partition_by {
         options.partition_by = partition_by;
     }
-    if let Some(authoritative_comment) = metadata.comment {
-        options.comment = authoritative_comment;
-    }
     if !metadata.properties.is_empty() {
         let authoritative_lower: std::collections::HashSet<String> = metadata
             .properties
@@ -3625,7 +3622,6 @@ mod tests {
                         column: "dt".to_string(),
                         transform: None,
                     }]),
-                    comment: None,
                 }))
             }
         }

@@ -3473,6 +3473,7 @@ def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
 
 def test_v1_missing_delta_log_write_and_replace_paths(
     spark: SparkSession,
+    unity_rest_url: str,
     unity_fault_proxy: UnityFaultProxy,
     unity_storage_root: Path,
     unity_uses_delta_api: bool,  # noqa: FBT001
@@ -3490,7 +3491,9 @@ def test_v1_missing_delta_log_write_and_replace_paths(
             spark.sql(f"CREATE TABLE {tbl} (id INT) USING delta")
             if seed_v1:
                 spark.sql(f"INSERT INTO {tbl} VALUES (1)")
-            loc = _location_to_path(_table_location(spark, tbl))
+            resp = requests.get(f"{unity_rest_url}/tables/{DEFAULT_CATALOG}.{tbl}", timeout=30)
+            resp.raise_for_status()
+            loc = _location_to_path(resp.json()["storage_location"])
             shutil.rmtree(loc / "_delta_log")
             assert not (loc / "_delta_log").exists()
 
@@ -3937,18 +3940,6 @@ def test_preview_fallback_ddl_staging_and_comment_clear_on_v070(
             (1, "ok", None),
             (2, "seven", "added"),
         ]
-
-        unity_fault_proxy.clear_records()
-        spark.sql(f"COMMENT ON TABLE {prev_cat}.db.t_ddl IS NULL")
-        commit_payloads = [
-            json.loads(r.body.decode("utf-8"))
-            for r in unity_fault_proxy.records("main")
-            if r.method == "POST" and urlsplit(r.rel_path).path == "/delta/preview/commits"
-        ]
-        assert commit_payloads, "expected POST /delta/preview/commits for COMMENT ON TABLE IS NULL"
-        assert commit_payloads[-1]["metadata"]["description"] == ""
-        ext_rows = spark.sql(f"DESCRIBE TABLE EXTENDED {prev_cat}.db.t_ddl").collect()
-        assert not any(str(r["col_name"]).strip() == "Comment" for r in ext_rows), ext_rows
 
         # Pre-staging wire-level check on `main` v0.7.0 catalog: `catalogManaged = 'false'`
         # must fail with zero `POST .../staging-tables` requests.

@@ -240,6 +240,19 @@ pub fn canonicalize_uc_contract_property_key(bare: &str) -> Option<&'static str>
     }
 }
 
+pub fn uc_managed_required_property_value(key: &str) -> Option<&'static str> {
+    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
+    let lookup = canonicalize_uc_contract_property_key(bare).unwrap_or(bare);
+    UC_MANAGED_DELTA_REQUIRED_PROPERTIES
+        .iter()
+        .find_map(|&(req_key, required)| req_key.eq_ignore_ascii_case(lookup).then_some(required))
+}
+
+pub fn is_user_forbidden_reserved_delta_property(key: &str) -> bool {
+    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
+    bare.eq_ignore_ascii_case("is_managed_location")
+}
+
 fn unshredded_variant_arrow_type() -> DataType {
     DataType::Struct(
         vec![

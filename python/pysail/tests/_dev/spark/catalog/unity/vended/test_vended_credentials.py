@@ -167,9 +167,14 @@ def test_vended_credentials_are_replaced_before_they_expire(
         assert len(first) == 1
         time.sleep(16)
         deadline = time.monotonic() + 30
+        next_id = 2
         while True:
+            # Write a new version so the read exercises storage even with snapshot and byte-range caches enabled.
+            spark.sql(f"INSERT INTO {table} VALUES ({next_id})")
+            expected = [(i,) for i in range(1, next_id + 1)]
+            next_id += 1
             mark = _mark(vended_storage)
-            assert new_session.sql(f"SELECT * FROM {table}").collect() == [(1,)]
+            assert new_session.sql(f"SELECT * FROM {table} ORDER BY id").collect() == expected
             _, sent = _usage(vended_storage, prefix, mark)
             keys = {x[3] for x in sent}
             # The session keeps the credential that it has until the new one arrives.
@@ -237,9 +242,10 @@ def test_split_rbac_warm_read_survives_declined_explain_insert_and_check_constra
             session.sql(f"INSERT INTO {table} VALUES (-5, 'bad')")
 
         # 3. Subsequent SELECT in the same session still uses the warm vended Read key (0 new READ fetches).
+        spark.sql(f"INSERT INTO {table} VALUES (3, 'c')")
         read_fetches_before = sum(1 for _, op, _ in proxy.snapshot_credential_requests() if op == "READ")
         mark = _mark(vended_storage)
-        assert session.sql(f"SELECT * FROM {table} ORDER BY id").collect() == [(1, "a"), (2, "b")]
+        assert session.sql(f"SELECT * FROM {table} ORDER BY id").collect() == [(1, "a"), (2, "b"), (3, "c")]
         _, sent_after = _usage(vended_storage, prefix, mark)
         assert {x[3] for x in sent_after if x[0] == "GetObject"} == {warm_read_key}
         assert sum(1 for _, op, _ in proxy.snapshot_credential_requests() if op == "READ") == read_fetches_before
@@ -329,9 +335,10 @@ def test_split_rbac_warm_read_preserves_secondary_s3_endpoint_after_write_declin
         with pytest.raises(Exception):  # noqa: B017, PT011
             session.sql(f"INSERT INTO {table} VALUES (3, 'c')")
 
+        spark.sql(f"INSERT INTO {table} VALUES (4, 'd')")
         hits_before_select = len(ambient_proxy.records())
         mark = _mark(vended_storage)
-        assert session.sql(f"SELECT * FROM {table} ORDER BY id").collect() == [(1, "a"), (2, "b")]
+        assert session.sql(f"SELECT * FROM {table} ORDER BY id").collect() == [(1, "a"), (2, "b"), (4, "d")]
         _, sent_after = _usage(vended_storage, prefix, mark)
         assert {x[3] for x in sent_after if x[0] == "GetObject"} == {read_key}
         assert len(ambient_proxy.records()) == hits_before_select

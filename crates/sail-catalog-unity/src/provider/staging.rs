@@ -19,7 +19,7 @@ use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DELTA_UNITY_TABLE_ID_KEY, DeltaCatalogManaged, DeltaCreatedVersion, DeltaProtocolInfo,
     UC_MANAGED_DELTA_REQUIRED_PROPERTIES, canonicalize_uc_contract_property_key,
-    is_unity_table_id_key, unity_table_id_value,
+    is_unity_table_id_key, is_user_forbidden_reserved_delta_property, unity_table_id_value,
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, ExistingCatalogSchema, LakehouseFormat, LakehouseOperation,
@@ -59,6 +59,47 @@ struct DeltaStagedTable {
     required_properties: BTreeMap<String, String>,
     required_protocol: Option<DeltaProtocolInfo>,
     initial_credentials: TableStorageCredentialsUpdate,
+}
+
+fn validate_user_supplied_unity_delta_properties(
+    properties: &[(String, String)],
+    is_managed: bool,
+) -> CatalogResult<()> {
+    for (key, value) in properties {
+        let bare = key.strip_prefix("option.").unwrap_or(key.as_str()).trim();
+        if is_user_forbidden_reserved_delta_property(bare) || is_unity_table_id_key(bare) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Table property `{key}` is reserved by Unity Catalog and cannot be specified"
+            )));
+        }
+        let lower = bare.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "delta.incommittimestampenablementversion"
+                | "delta.incommittimestampenablementtimestamp"
+                | "in_commit_timestamp_enablement_version"
+                | "in_commit_timestamp_enablement_timestamp"
+        ) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Table property `{key}` is reserved by Delta in-commit timestamps and cannot be specified"
+            )));
+        }
+        if is_managed
+            && matches!(
+                lower.as_str(),
+                "delta.feature.catalogmanaged"
+                    | "delta.feature.catalogowned"
+                    | "delta.feature.catalogowned-preview"
+            )
+            && !value.trim().eq_ignore_ascii_case("supported")
+        {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Cannot set managed Delta coordination property `{key}` to `{value}`: \
+                 expected `supported`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl UnityCatalogProvider {
@@ -110,6 +151,12 @@ impl UnityCatalogProvider {
                     .metadata
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str())),
+            )?;
+        }
+        if request.options.format.eq_ignore_ascii_case("delta") {
+            validate_user_supplied_unity_delta_properties(
+                &request.options.properties,
+                !request.options.is_external,
             )?;
         }
         let mut plan = plan_lakehouse_create_from_requirement(
@@ -532,20 +579,16 @@ impl UnityCatalogProvider {
         let effective_bool = |target_key: &str| {
             properties
                 .iter()
-                .filter(|(k, _)| {
+                .rfind(|(k, _)| {
                     !k.starts_with("option.")
                         && canonicalize_uc_contract_property_key(k) == Some(target_key)
                 })
-                .next_back()
                 .or_else(|| {
-                    properties
-                        .iter()
-                        .filter(|(k, _)| {
-                            k.strip_prefix("option.")
-                                .and_then(canonicalize_uc_contract_property_key)
-                                == Some(target_key)
-                        })
-                        .next_back()
+                    properties.iter().rfind(|(k, _)| {
+                        k.strip_prefix("option.")
+                            .and_then(canonicalize_uc_contract_property_key)
+                            == Some(target_key)
+                    })
                 })
                 .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("true"))
         };

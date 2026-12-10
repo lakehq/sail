@@ -94,11 +94,16 @@ fn canonicalize_float_scalar_impl(value: ScalarValue, canonicalize_neg_zero: boo
         })),
         ScalarValue::Dictionary(key_type, inner) => ScalarValue::Dictionary(
             key_type,
-            Box::new(canonicalize_float_scalar_impl(*inner, canonicalize_neg_zero)),
+            Box::new(canonicalize_float_scalar_impl(
+                *inner,
+                canonicalize_neg_zero,
+            )),
         ),
         ScalarValue::Struct(struct_arr) => {
-            let canonical =
-                canonicalize_float_array(Arc::clone(&struct_arr) as ArrayRef, canonicalize_neg_zero);
+            let canonical = canonicalize_float_array(
+                Arc::clone(&struct_arr) as ArrayRef,
+                canonicalize_neg_zero,
+            );
             if let Some(s) = canonical.as_any().downcast_ref::<StructArray>() {
                 ScalarValue::Struct(Arc::new(s.clone()))
             } else {

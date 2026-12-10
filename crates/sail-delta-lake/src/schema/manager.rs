@@ -200,7 +200,7 @@ pub fn evolve_schema(
 pub(crate) fn is_implicit_write_column_feature_key(key: &str) -> bool {
     key == ColumnMetadataKey::GenerationExpression.as_ref()
         || key == ColumnMetadataKey::CurrentDefault.as_ref()
-        || key == ColumnMetadataKey::ExistsDefault.as_ref()
+        || key == "EXISTS_DEFAULT"
         || key == ColumnMetadataKey::TypeChanges.as_ref()
         || key == ColumnMetadataKey::IdentityStart.as_ref()
         || key == ColumnMetadataKey::IdentityStep.as_ref()
@@ -262,7 +262,9 @@ pub(crate) fn protocol_for_implicit_metadata_update(
     let needs_variant = !crate::transaction::PROTOCOL.supports_variant_schema(existing);
     let table_properties = TableProperties::from(metadata.configuration().iter());
     let needs_shredding = table_properties.enable_variant_shredding()
-        && !crate::transaction::PROTOCOL.supports_variant_shredding(existing);
+        && crate::transaction::PROTOCOL
+            .check_can_write_variant_shredding_to_protocol(existing, true)
+            .is_err();
     if !needs_variant && !needs_shredding {
         return Ok((existing.clone(), false));
     }

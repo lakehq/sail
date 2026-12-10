@@ -131,15 +131,10 @@ Feature: Describe tables without the TABLE keyword
       """
       DESCRIBE EXTENDED default.describe_ext_registered
       """
-    Then query result row where "col_name" is "Comment" has "data_type" equal to "initial delta comment"
-    And query result row where "col_name" is "Table Properties" has "data_type" containing "custom.tag=v1"
+    Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.tag=v1"
     Given statement
       """
       ALTER TABLE default.describe_ext_seed ADD COLUMNS (extra BIGINT COMMENT 'added out of band')
-      """
-    Given statement
-      """
-      COMMENT ON TABLE default.describe_ext_seed IS 'updated delta comment'
       """
     Given statement
       """
@@ -158,5 +153,4 @@ Feature: Describe tables without the TABLE keyword
       """
       DESCRIBE EXTENDED default.describe_ext_registered
       """
-    Then query result row where "col_name" is "Comment" has "data_type" equal to "updated delta comment"
-    And query result row where "col_name" is "Table Properties" has "data_type" containing "custom.tag=v2"
+    Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.tag=v2"

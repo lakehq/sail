@@ -834,8 +834,10 @@ fn handle_schema_evolution(
                     .map_err(|e| DataFusionError::External(Box::new(e)))?,
             );
             let current_metadata = snapshot.metadata();
-            let current_kernel = StructType::try_from(snapshot.schema())
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let current_kernel = strip_implicit_write_column_feature_metadata(
+                &StructType::try_from(snapshot.schema())
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            );
             let mode = snapshot.effective_column_mapping_mode();
             let resolved_partitions = crate::schema::manager::canonicalize_partition_columns(
                 &candidate_kernel,

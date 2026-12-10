@@ -360,10 +360,10 @@ impl TryFrom<&ArrowDataType> for DataType {
                     .map_err(|e| ArrowError::from_external_error(Box::new(e)))
             }
             ArrowDataType::Date32 | ArrowDataType::Date64 => Ok(DataType::DATE),
-            ArrowDataType::Timestamp(_, None) => Ok(DataType::TIMESTAMP_NTZ),
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => Ok(DataType::TIMESTAMP_NTZ),
             // Any timezone-aware timestamp maps to Delta TIMESTAMP regardless of the timezone
             // label — the session/display timezone does not affect the logical type.
-            ArrowDataType::Timestamp(_, Some(_)) => Ok(DataType::TIMESTAMP),
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(_)) => Ok(DataType::TIMESTAMP),
             ArrowDataType::Struct(fields) => {
                 if is_marked_variant_storage_type(arrow_datatype) {
                     Ok(DataType::unshredded_variant())

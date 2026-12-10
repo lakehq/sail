@@ -495,7 +495,6 @@ Feature: Unity Catalog table operations
       """
       DESCRIBE TABLE EXTENDED unity_table_test.ext_reg_inferred
       """
-    Then query result row where "col_name" is "Comment" has "data_type" equal to "seeded external delta"
     Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.seed=from_log"
     Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.override=log_wins"
     Given statement template
@@ -513,6 +512,5 @@ Feature: Unity Catalog table operations
       """
       DESCRIBE TABLE EXTENDED unity_table_test.ext_reg_explicit
       """
-    Then query result row where "col_name" is "Comment" has "data_type" equal to "seeded external delta"
     Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.seed=from_log"
     Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.override=log_wins"

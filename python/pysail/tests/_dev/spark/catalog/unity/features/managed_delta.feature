@@ -1152,57 +1152,6 @@ Feature: Unity Catalog managed Delta table operations
       | qty      | int       | item quantity  |
       | total    | int       | computed total |
 
-  Scenario: Managed Delta DESCRIBE and table comments refresh authoritatively on set, empty string, and NULL
-    Given Unity Catalog Delta REST API is available
-    Given statement
-      """
-      CREATE TABLE unity_table_test.managed_delta_comment_refresh_t (
-        id INT COMMENT 'first col'
-      )
-      USING delta
-      COMMENT 'initial comment'
-      """
-    Given statement
-      """
-      ALTER TABLE unity_table_test.managed_delta_comment_refresh_t
-      ADD COLUMNS (extra STRING COMMENT 'added col')
-      """
-    When query
-      """
-      DESCRIBE TABLE unity_table_test.managed_delta_comment_refresh_t
-      """
-    Then query result ordered
-      | col_name | data_type | comment   |
-      | id       | int       | first col |
-      | extra    | string    | added col |
-    Given statement
-      """
-      COMMENT ON TABLE unity_table_test.managed_delta_comment_refresh_t IS 'updated comment'
-      """
-    When query
-      """
-      DESCRIBE TABLE EXTENDED unity_table_test.managed_delta_comment_refresh_t
-      """
-    Then query result row where "col_name" is "Comment" has "data_type" equal to "updated comment"
-    Given statement
-      """
-      COMMENT ON TABLE unity_table_test.managed_delta_comment_refresh_t IS ''
-      """
-    When query
-      """
-      DESCRIBE TABLE EXTENDED unity_table_test.managed_delta_comment_refresh_t
-      """
-    Then query result row where "col_name" is "Comment" has "data_type" equal to ""
-    Given statement
-      """
-      COMMENT ON TABLE unity_table_test.managed_delta_comment_refresh_t IS NULL
-      """
-    When query
-      """
-      DESCRIBE TABLE EXTENDED unity_table_test.managed_delta_comment_refresh_t
-      """
-    Then query result does not have row where "col_name" is "Comment"
-
   Scenario: Managed table creation canonicalizes required properties and rejects reserved or non-Delta requests
     Given Unity Catalog Delta REST API is available
     Given statement

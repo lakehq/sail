@@ -21,8 +21,8 @@ use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, is_unity_table_id_key,
 };
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, LogicalCloudLocation,
-    StorageLocationPrefix, TableColumnStatus, canonical_storage_key, identity_partition_fields,
+    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableColumnStatus,
+    canonical_storage_key, identity_partition_fields,
 };
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -1206,50 +1206,30 @@ where
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum DeltaPinLocation {
-    LogicalCloud(LogicalCloudLocation),
-    Raw {
-        scheme: String,
-        authority: String,
-        path: String,
-        query: Option<String>,
-        fragment: Option<String>,
-    },
-}
-
 /// Key for pinning one Delta Lake table snapshot per statement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DeltaPinKey {
-    location: DeltaPinLocation,
+    scheme: String,
+    authority: String,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
     catalog_managed: bool,
 }
 
 impl DeltaPinKey {
     pub(crate) fn new(table_url: &Url, catalog_managed: bool) -> Self {
-        let location = if table_url.query().is_none()
-            && table_url.fragment().is_none()
-            && let Some(cloud) = StorageLocationPrefix::parse_location(table_url.as_str())
-                .ok()
-                .and_then(|prefix| prefix.to_logical_cloud_location())
-        {
-            DeltaPinLocation::LogicalCloud(cloud)
-        } else {
-            let (scheme, authority) = canonical_storage_key(table_url);
-            let trimmed_path = match table_url.path() {
-                "/" => "/".to_string(),
-                p => p.trim_end_matches('/').to_string(),
-            };
-            DeltaPinLocation::Raw {
-                scheme,
-                authority,
-                path: trimmed_path,
-                query: table_url.query().map(str::to_string),
-                fragment: table_url.fragment().map(str::to_string),
-            }
+        let (scheme, authority) = canonical_storage_key(table_url);
+        let path = match table_url.path() {
+            "/" => "/".to_string(),
+            p => p.trim_end_matches('/').to_string(),
         };
         Self {
-            location,
+            scheme,
+            authority,
+            path,
+            query: table_url.query().map(str::to_string),
+            fragment: table_url.fragment().map(str::to_string),
             catalog_managed,
         }
     }

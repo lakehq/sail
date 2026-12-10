@@ -30,9 +30,6 @@ pub struct LakeSourceMetadata {
     pub properties: Vec<(String, String)>,
     /// Authoritative partitioning when available, including `Some(vec![])` for unpartitioned tables.
     pub partition_by: Option<Vec<CatalogPartitionField>>,
-    /// `None` = keep existing catalog comment; `Some(None)` = table has no comment;
-    /// `Some(Some(s))` = authoritative table comment from storage log (including `Some(Some(""))`).
-    pub comment: Option<Option<String>>,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -165,7 +162,6 @@ pub struct LakeSourceCreateTableResult {
     /// Authoritative schema and partitioning when registering an existing table.
     pub schema: Option<SchemaRef>,
     pub partition_by: Option<Vec<CatalogPartitionField>>,
-    pub comment: Option<Option<String>>,
     /// The first version of the Delta log created for a table that the catalog staged.
     pub created_metadata: Option<DeltaCreatedVersion>,
 }
@@ -190,7 +186,6 @@ pub fn apply_lake_source_metadata_to_table_status(
 ) {
     let TableKind::Table {
         columns,
-        comment,
         partition_by,
         properties,
         ..
@@ -229,9 +224,7 @@ pub fn apply_lake_source_metadata_to_table_status(
         }
     }
     let mut matched_old: HashSet<usize> = HashSet::with_capacity(old_columns.len());
-
-    let has_authoritative_table_comment = metadata.comment.is_some();
-    *columns = metadata
+    let mut refreshed_with_old_idx: Vec<(Option<usize>, TableColumnStatus)> = metadata
         .schema
         .fields()
         .iter()
@@ -273,34 +266,38 @@ pub fn apply_lake_source_metadata_to_table_status(
             let col_comment = features
                 .comment()
                 .or_else(|| field.metadata().get("doc").cloned())
-                .or_else(|| {
-                    if !has_authoritative_table_comment {
-                        existing.and_then(|c| c.comment.clone())
-                    } else {
-                        None
-                    }
-                });
+                .or_else(|| existing.and_then(|c| c.comment.clone()));
             let is_partition = partition_exact.contains(field.name().as_str())
                 || (!case_sensitive && partition_ci.contains(&field.name().to_ascii_lowercase()));
-            TableColumnStatus {
-                metadata: filtered_metadata,
-                name: field.name().clone(),
-                data_type: field.data_type().clone(),
-                nullable: field.is_nullable(),
-                comment: col_comment,
-                default: features.current_default(),
-                generated_always_as: features.generation_expression(),
-                identity: features.identity(),
-                is_partition,
-                is_bucket: existing.is_some_and(|c| c.is_bucket),
-                is_cluster: existing.is_some_and(|c| c.is_cluster),
-            }
+            (
+                matched_idx,
+                TableColumnStatus {
+                    metadata: filtered_metadata,
+                    name: field.name().clone(),
+                    data_type: field.data_type().clone(),
+                    nullable: field.is_nullable(),
+                    comment: col_comment,
+                    default: features.current_default(),
+                    generated_always_as: features.generation_expression(),
+                    identity: features.identity(),
+                    is_partition,
+                    is_bucket: existing.is_some_and(|c| c.is_bucket),
+                    is_cluster: existing.is_some_and(|c| c.is_cluster),
+                },
+            )
         })
         .collect();
 
-    if let Some(authoritative_comment) = metadata.comment {
-        *comment = authoritative_comment;
+    if !old_columns.is_empty()
+        && matched_old.len() == old_columns.len()
+        && refreshed_with_old_idx.len() == old_columns.len()
+    {
+        refreshed_with_old_idx.sort_by_key(|(old_idx, _)| old_idx.unwrap_or(usize::MAX));
     }
+    *columns = refreshed_with_old_idx
+        .into_iter()
+        .map(|(_, col)| col)
+        .collect();
 
     if refresh_properties {
         let authoritative_lower: HashSet<String> = metadata
@@ -455,7 +452,6 @@ pub trait LakeSource: DataSource {
             schema: self.infer_schema(ctx, info).await?,
             properties: vec![],
             partition_by: None,
-            comment: None,
         })
     }
 
