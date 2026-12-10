@@ -2483,10 +2483,24 @@ fn format_show_create_table(
                 ddl.push(')');
             }
             ddl.push('\n');
+            let mut options = std::collections::BTreeMap::new();
+            let mut user_props = std::collections::BTreeMap::new();
+            for (k, v) in properties {
+                if let Some(opt_key) = k.strip_prefix("option.") {
+                    options.insert(opt_key.to_string(), v.clone());
+                } else if !is_internal_show_create_property(k) {
+                    user_props.insert(k.clone(), v.clone());
+                }
+            }
             if as_serde {
                 ddl.push_str(&format!("STORED AS {}\n", format.to_ascii_uppercase()));
             } else {
                 ddl.push_str(&format!("USING {format}\n"));
+            }
+            if !options.is_empty() {
+                ddl.push_str("OPTIONS (\n");
+                ddl.push_str(&format_sql_property_list(&options));
+                ddl.push_str(")\n");
             }
             if !partition_by.is_empty() {
                 let parts = partition_by
@@ -2525,20 +2539,6 @@ fn format_show_create_table(
             }
             if *is_external && let Some(location) = location {
                 ddl.push_str(&format!("LOCATION '{}'\n", escape_sql_string(location)));
-            }
-            let mut options = std::collections::BTreeMap::new();
-            let mut user_props = std::collections::BTreeMap::new();
-            for (k, v) in properties {
-                if let Some(opt_key) = k.strip_prefix("option.") {
-                    options.insert(opt_key.to_string(), v.clone());
-                } else if !is_internal_show_create_property(k) {
-                    user_props.insert(k.clone(), v.clone());
-                }
-            }
-            if !options.is_empty() {
-                ddl.push_str("OPTIONS (\n");
-                ddl.push_str(&format_sql_property_list(&options));
-                ddl.push_str(")\n");
             }
             if !user_props.is_empty() {
                 ddl.push_str("TBLPROPERTIES (\n");

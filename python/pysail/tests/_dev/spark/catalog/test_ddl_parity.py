@@ -1,13 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from pathlib import Path
+# ruff: noqa: S608
+"""SQL DDL parity tests for CREATE TABLE LIKE, SHOW CREATE TABLE, TRUNCATE PARTITION, and DROP PURGE.
+
+Contract references:
+- apache/spark@98bc021: CreateTableLikeExec, ShowCreateTableExec, ShowCreateTableSuiteBase,
+  TruncateTableSuiteBase, DropTableExec
+- delta-io/delta@a81a187: DeltaCreateTableLikeSuite, TruncateTableSuite
+- apache/iceberg@2234c54: TestRestDropPurgeTable
+"""
+
 import re
+from pathlib import Path
 
 import pytest
 
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+
 
 def _escape(path: Path) -> str:
-    return str(path).replace("\\", "\\\\").replace("'", "\\'")
+    return escape_sql_string_literal(str(path))
 
 
 @pytest.fixture
@@ -135,11 +147,11 @@ def test_create_table_like_from_views(spark):
 
 
 def test_create_table_like_errors(spark):
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match=r"(?i)not found|does not exist"):
         spark.sql("CREATE TABLE ddl_like_err LIKE ddl_nonexistent_source_table").collect()
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match=r"(?i)OR REPLACE"):
         spark.sql("CREATE OR REPLACE TABLE ddl_like_err LIKE ddl_nonexistent_source_table").collect()
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match=r"(?i)columns"):
         spark.sql("CREATE TABLE ddl_like_err (a INT) LIKE ddl_nonexistent_source_table").collect()
 
 
@@ -165,6 +177,7 @@ def test_show_create_table_parquet_and_roundtrip(spark, tmp_path):
                 tags ARRAY<STRING>,
                 dt DATE
             ) USING parquet
+            OPTIONS ('compression' = 'snappy')
             PARTITIONED BY (dt)
             COMMENT 'parquet test table'
             TBLPROPERTIES ('custom.key' = 'custom.val')
@@ -179,14 +192,19 @@ def test_show_create_table_parquet_and_roundtrip(spark, tmp_path):
         assert "`amount` DECIMAL(10, 2)" in ddl
         assert "`tags` ARRAY<STRING>" in ddl
         assert "USING parquet" in ddl
+        assert "OPTIONS (" in ddl
+        assert "'compression' = 'snappy'" in ddl
         assert "PARTITIONED BY (`dt`)" in ddl
+        # Match Spark ShowCreateTableExec clause order: USING -> OPTIONS -> PARTITIONED BY -> COMMENT -> TBLPROPERTIES.
+        assert ddl.index("USING parquet") < ddl.index("OPTIONS (") < ddl.index("PARTITIONED BY")
+        assert ddl.index("PARTITIONED BY") < ddl.index("COMMENT 'parquet test table'") < ddl.index("TBLPROPERTIES (")
         assert "COMMENT 'parquet test table'" in ddl
         assert "'custom.key' = 'custom.val'" in ddl
         assert "LOCATION" not in ddl
 
         # Round-trip: execute the returned DDL under a new table name.
         recreated_ddl = re.sub(
-            rf"CREATE TABLE [^\n(]+",
+            r"CREATE TABLE [^\n(]+",
             f"CREATE TABLE {recreated}",
             ddl,
             count=1,
@@ -201,9 +219,7 @@ def test_show_create_table_parquet_and_roundtrip(spark, tmp_path):
         assert "STORED AS PARQUET" in serde_ddl
 
         # External table includes LOCATION.
-        spark.sql(
-            f"CREATE TABLE {ext_tbl} (id INT) USING parquet LOCATION '{_escape(ext_path)}'"
-        )
+        spark.sql(f"CREATE TABLE {ext_tbl} (id INT) USING parquet LOCATION '{_escape(ext_path)}'")
         ext_ddl = spark.sql(f"SHOW CREATE TABLE {ext_tbl}").collect()[0]["createtab_stmt"]
         assert "LOCATION" in ext_ddl
     finally:
@@ -313,6 +329,18 @@ def test_truncate_table_partition_full_and_partial(spark, managed_db, fmt):
         spark.sql(f"TRUNCATE TABLE {tbl} PARTITION (year = 1999)").collect()
         remaining = sorted((r.id, r.year, r.month) for r in spark.table(tbl).collect())
         assert remaining == [(3, 2025, 1), (4, 2025, 2)]
+
+        # Verify Delta / Iceberg transaction logs recorded new commits/metadata on partition truncation.
+        if fmt == "delta":
+            desc = {r.col_name: r.data_type for r in spark.sql(f"DESCRIBE EXTENDED {tbl}").collect()}
+            tbl_dir = Path(desc["Location"].removeprefix("file://"))
+            commits = sorted((tbl_dir / "_delta_log").glob("[0-9]" * 20 + ".json"))
+            assert len(commits) >= 4
+        elif fmt == "iceberg":
+            desc = {r.col_name: r.data_type for r in spark.sql(f"DESCRIBE EXTENDED {tbl}").collect()}
+            tbl_dir = Path(desc["Location"].removeprefix("file://"))
+            meta_files = sorted((tbl_dir / "metadata").glob("*.metadata.json"))
+            assert len(meta_files) >= 4
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {tbl}")
 
@@ -377,10 +405,7 @@ def test_drop_table_purge_managed_and_external(spark, managed_db, tmp_path, fmt)
         # Managed table: PURGE deletes both catalog entry and underlying directory.
         spark.sql(f"CREATE TABLE {managed} (id INT) USING {fmt}")
         spark.sql(f"INSERT INTO {managed} VALUES (1), (2)")
-        desc = {
-            r.col_name: r.data_type
-            for r in spark.sql(f"DESCRIBE EXTENDED {managed}").collect()
-        }
+        desc = {r.col_name: r.data_type for r in spark.sql(f"DESCRIBE EXTENDED {managed}").collect()}
         managed_loc = desc.get("Location")
         assert managed_loc
         managed_dir = Path(managed_loc.removeprefix("file://"))
@@ -391,9 +416,7 @@ def test_drop_table_purge_managed_and_external(spark, managed_db, tmp_path, fmt)
         assert not managed_dir.exists()
 
         # External table: PURGE removes metadata only and preserves external data.
-        spark.sql(
-            f"CREATE TABLE {external} (id INT) USING {fmt} LOCATION '{_escape(ext_path)}'"
-        )
+        spark.sql(f"CREATE TABLE {external} (id INT) USING {fmt} LOCATION '{_escape(ext_path)}'")
         spark.sql(f"INSERT INTO {external} VALUES (10)")
         assert ext_path.exists()
 

@@ -140,18 +140,25 @@ impl PlanResolver<'_> {
         let source_ref: Vec<String> = source.into();
         let source_status = manager.get_table_or_view(&source_ref).await?;
 
-        let (source_columns, source_partition_by, source_format, source_sort_by, source_bucket_by) =
-            match source_status.kind {
-                TableKind::Table {
-                    mut columns,
-                    location: source_location,
-                    format: source_format,
-                    mut partition_by,
-                    sort_by,
-                    bucket_by,
-                    properties: source_properties,
-                    ..
-                } => {
+        let (
+            source_columns,
+            source_constraints,
+            source_partition_by,
+            source_format,
+            source_sort_by,
+            source_bucket_by,
+        ) = match source_status.kind {
+            TableKind::Table {
+                mut columns,
+                constraints: source_constraints,
+                location: source_location,
+                format: source_format,
+                mut partition_by,
+                sort_by,
+                bucket_by,
+                properties: source_properties,
+                ..
+            } => {
                     if columns.is_empty()
                         && is_lakehouse_format(&source_format)
                         && let Some(loc) = source_location
@@ -222,12 +229,19 @@ impl PlanResolver<'_> {
                             })
                             .collect();
                     }
-                    (columns, partition_by, Some(source_format), sort_by, bucket_by)
+                    (
+                        columns,
+                        source_constraints,
+                        partition_by,
+                        Some(source_format),
+                        sort_by,
+                        bucket_by,
+                    )
                 }
                 TableKind::View { columns, .. }
                 | TableKind::TemporaryView { columns, .. }
                 | TableKind::GlobalTemporaryView { columns, .. } => {
-                    (columns, vec![], None, vec![], None)
+                    (columns, vec![], vec![], None, vec![], None)
                 }
             };
 
@@ -275,7 +289,7 @@ impl PlanResolver<'_> {
             options: CreateTableOptions {
                 columns: target_columns,
                 comment,
-                constraints: vec![],
+                constraints: source_constraints,
                 location: Some(location),
                 format,
                 partition_by: source_partition_by,
