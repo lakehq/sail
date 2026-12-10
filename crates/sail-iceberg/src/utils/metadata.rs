@@ -29,3 +29,45 @@ pub async fn metadata_files_for_version(
     }
     Ok(matches)
 }
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{ObjectStoreExt, PutPayload};
+    use url::Url;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn metadata_files_for_version_ignores_nested_staging_files() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let table_url = Url::parse("memory:///warehouse/tbl/").expect("url");
+        let store_ctx = StoreContext::new(store.clone(), &table_url).expect("store ctx");
+        store
+            .put(
+                &Path::from("warehouse/tbl/metadata/v1.metadata.json"),
+                PutPayload::from(Bytes::from_static(b"{}")),
+            )
+            .await
+            .expect("put live");
+        store
+            .put(
+                &Path::from(
+                    "warehouse/tbl/metadata/copy-table-staging-abc/metadata/v1.metadata.json",
+                ),
+                PutPayload::from(Bytes::from_static(b"{}")),
+            )
+            .await
+            .expect("put staged");
+
+        let found = metadata_files_for_version(&store_ctx, 1)
+            .await
+            .expect("list version");
+        assert_eq!(found, vec!["metadata/v1.metadata.json".to_string()]);
+    }
+}

@@ -1163,6 +1163,10 @@ async fn rewrite_manifest_file(
             DataContentType::PositionDeletes => {
                 if let Some(&new_size) = rewritten_delete_file_sizes.get(&source_file_path) {
                     entry.data_file.file_size_in_bytes = new_size;
+                    if entry.data_file.file_format == DataFileFormat::Parquet {
+                        entry.data_file.column_sizes.clear();
+                        entry.data_file.split_offsets.clear();
+                    }
                 }
                 rewrite_path_bounds(&mut entry.data_file, source_prefix, target_prefix)?;
                 if let Some(referenced) = entry.data_file.referenced_data_file.as_mut()
