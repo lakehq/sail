@@ -265,6 +265,7 @@ pub async fn create_delta_source(
     table_url: Url,
     schema: Option<Schema>,
     options: DeltaReadOptions,
+    case_sensitive: bool,
     lakehouse_table: Option<LakehouseExecutionContext>,
     pins: Option<&LakeSnapshotPins>,
 ) -> Result<Arc<dyn datafusion::logical_expr::TableSource>> {
@@ -275,6 +276,7 @@ pub async fn create_delta_source(
         schema,
         options,
         false,
+        case_sensitive,
         lakehouse_table,
         DeltaPinAccess::read_write(pins),
     )
@@ -303,12 +305,20 @@ pub async fn infer_delta_logical_schema(
     table_url: Url,
     schema: Option<Schema>,
     options: DeltaReadOptions,
+    case_sensitive: bool,
     lakehouse_table: Option<LakehouseExecutionContext>,
     pins: Option<&LakeSnapshotPins>,
 ) -> Result<SchemaRef> {
-    let metadata =
-        infer_delta_logical_metadata(ctx, table_url, schema, options, lakehouse_table, pins)
-            .await?;
+    let metadata = infer_delta_logical_metadata(
+        ctx,
+        table_url,
+        schema,
+        options,
+        case_sensitive,
+        lakehouse_table,
+        pins,
+    )
+    .await?;
     Ok(metadata.schema)
 }
 
@@ -318,6 +328,7 @@ pub async fn infer_delta_logical_metadata(
     table_url: Url,
     schema: Option<Schema>,
     options: DeltaReadOptions,
+    case_sensitive: bool,
     lakehouse_table: Option<LakehouseExecutionContext>,
     pins: Option<&LakeSnapshotPins>,
 ) -> Result<LakeSourceMetadata> {
@@ -328,6 +339,7 @@ pub async fn infer_delta_logical_metadata(
         schema,
         options,
         true,
+        case_sensitive,
         lakehouse_table,
         DeltaPinAccess::read_only(pins),
     )
@@ -379,6 +391,7 @@ pub(crate) async fn delta_table_properties(
         None,
         options,
         true,
+        false,
         lakehouse_table,
         DeltaPinAccess::None,
     )
@@ -1205,6 +1218,7 @@ pub(crate) async fn load_delta_read_state(
     schema: Option<Schema>,
     options: DeltaReadOptions,
     metadata_only: bool,
+    case_sensitive: bool,
     lakehouse_table: Option<LakehouseExecutionContext>,
     pin_access: DeltaPinAccess<'_>,
 ) -> Result<(Arc<DeltaSnapshot>, LogStoreRef, DeltaScanConfig)> {
@@ -1320,7 +1334,7 @@ pub(crate) async fn load_delta_read_state(
         schema: match schema {
             Some(ref s) if s.fields().is_empty() => None,
             Some(s) if reads_catalog_table => {
-                let refreshed = refresh_catalog_delta_schema(s, snapshot.schema());
+                let refreshed = refresh_catalog_delta_schema(s, snapshot.schema(), case_sensitive);
                 // The catalog schema does not carry Delta column mapping metadata, but the
                 // physical scan attaches it, so the logical schema must carry it as well.
                 let refreshed =
@@ -1343,21 +1357,75 @@ pub(crate) async fn load_delta_read_state(
     Ok((snapshot, log_store, scan_config))
 }
 
-fn refresh_catalog_delta_schema(catalog_schema: Schema, snapshot_schema: &Schema) -> Schema {
-    let mut fields = catalog_schema.fields().iter().cloned().collect::<Vec<_>>();
-    for snapshot_field in snapshot_schema.fields() {
-        if let Some(index) = fields
-            .iter()
-            .position(|field| field.name().eq_ignore_ascii_case(snapshot_field.name()))
-        {
-            fields[index] = Arc::new(refresh_catalog_delta_field(
-                fields[index].as_ref(),
-                snapshot_field.as_ref(),
-            ));
-        } else {
-            fields.push(snapshot_field.clone());
+fn refresh_catalog_delta_schema(
+    catalog_schema: Schema,
+    snapshot_schema: &Schema,
+    case_sensitive: bool,
+) -> Schema {
+    use sail_common::utils::string::spark_case_insensitive_name_key;
+
+    let mut exact_catalog: HashMap<&str, Vec<usize>> =
+        HashMap::with_capacity(catalog_schema.fields().len());
+    let mut ci_catalog: HashMap<String, Vec<usize>> = if case_sensitive {
+        HashMap::new()
+    } else {
+        HashMap::with_capacity(catalog_schema.fields().len())
+    };
+    for (idx, field) in catalog_schema.fields().iter().enumerate() {
+        exact_catalog
+            .entry(field.name().as_str())
+            .or_default()
+            .push(idx);
+        if !case_sensitive {
+            ci_catalog
+                .entry(spark_case_insensitive_name_key(field.name()))
+                .or_default()
+                .push(idx);
         }
     }
+
+    let mut matched_catalog = vec![false; catalog_schema.fields().len()];
+    let mut refreshed_by_catalog: Vec<Option<Arc<Field>>> =
+        vec![None; catalog_schema.fields().len()];
+    let mut snapshot_order_fields = Vec::with_capacity(snapshot_schema.fields().len());
+    let mut added = false;
+
+    for snapshot_field in snapshot_schema.fields() {
+        let matched_index = exact_catalog
+            .get(snapshot_field.name().as_str())
+            .and_then(|indices| indices.iter().copied().find(|&idx| !matched_catalog[idx]))
+            .or_else(|| {
+                if case_sensitive {
+                    None
+                } else {
+                    ci_catalog
+                        .get(&spark_case_insensitive_name_key(snapshot_field.name()))
+                        .and_then(|indices| {
+                            indices.iter().copied().find(|&idx| !matched_catalog[idx])
+                        })
+                }
+            });
+        let field = if let Some(idx) = matched_index {
+            matched_catalog[idx] = true;
+            let refreshed = Arc::new(refresh_catalog_delta_field(
+                catalog_schema.field(idx),
+                snapshot_field.as_ref(),
+            ));
+            refreshed_by_catalog[idx] = Some(refreshed.clone());
+            refreshed
+        } else {
+            added = true;
+            snapshot_field.clone()
+        };
+        snapshot_order_fields.push(field);
+    }
+
+    let pruned = matched_catalog.iter().any(|&matched| !matched);
+    let fields = if pruned || added {
+        snapshot_order_fields
+    } else {
+        refreshed_by_catalog.into_iter().flatten().collect()
+    };
     Schema::new_with_metadata(fields, catalog_schema.metadata().clone())
 }
 
@@ -1603,7 +1671,7 @@ mod tests {
             Field::new("extra", DataType::Int32, true),
         ]);
 
-        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema);
+        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema, false);
 
         assert_eq!(refreshed.fields().len(), 2);
         assert_eq!(refreshed.field(0).data_type(), &catalog_timestamp);
@@ -1658,7 +1726,10 @@ mod tests {
             let snapshot = schema(nullable, snapshot_timestamp.clone(), "snapshot");
             let expected = schema(nullable, catalog_timestamp.clone(), "catalog");
 
-            assert_eq!(refresh_catalog_delta_schema(catalog, &snapshot), expected);
+            assert_eq!(
+                refresh_catalog_delta_schema(catalog, &snapshot, false),
+                expected
+            );
         }
     }
 
@@ -1685,7 +1756,7 @@ mod tests {
             true,
         )]);
 
-        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema);
+        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema, false);
         assert_eq!(
             refreshed.field(0).data_type(),
             &DataType::Struct(
@@ -1727,7 +1798,7 @@ mod tests {
             ),
         ]);
 
-        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema);
+        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema, false);
         let refreshed = attach_column_mapping_metadata(&refreshed, &snapshot_schema);
 
         assert_eq!(refreshed, snapshot_schema);
@@ -1767,7 +1838,7 @@ mod tests {
         let snapshot_schema =
             Schema::new(vec![Field::new("properties", snapshot_map.clone(), true)]);
 
-        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema);
+        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema, false);
 
         assert_eq!(refreshed.fields().len(), 1);
         assert_eq!(refreshed.field(0).data_type(), &snapshot_map);
@@ -1804,12 +1875,58 @@ mod tests {
             true,
         )]);
 
-        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema);
+        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema, false);
 
         assert_eq!(
             refreshed.field(0).data_type(),
             &map_type("key_value", "key", "value", catalog_timestamp)
         );
+    }
+
+    #[test]
+    fn catalog_schema_refresh_matches_snapshot_order_on_column_insert_or_rename() {
+        let catalog_schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let inserted_first = Schema::new(vec![
+            Field::new("c", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let refreshed =
+            refresh_catalog_delta_schema(catalog_schema.clone(), &inserted_first, false);
+        let names: Vec<&str> = refreshed
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(names, vec!["c", "a", "b"]);
+
+        let renamed_middle = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b_new", DataType::Int32, true),
+        ]);
+        let refreshed_rename =
+            refresh_catalog_delta_schema(catalog_schema.clone(), &renamed_middle, false);
+        let rename_names: Vec<&str> = refreshed_rename
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(rename_names, vec!["a", "b_new"]);
+
+        let case_changed = Schema::new(vec![
+            Field::new("b", DataType::Int32, true),
+            Field::new("A", DataType::Int32, true),
+        ]);
+        let refreshed_cs = refresh_catalog_delta_schema(catalog_schema, &case_changed, true);
+        let cs_names: Vec<&str> = refreshed_cs
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(cs_names, vec!["b", "A"]);
     }
 
     #[test]

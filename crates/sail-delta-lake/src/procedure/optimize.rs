@@ -71,6 +71,7 @@ pub(crate) async fn plan(
         None,
         read_options,
         false,
+        false,
         node.lakehouse_table.clone(),
         DeltaPinAccess::None,
     )

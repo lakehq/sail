@@ -304,6 +304,7 @@ async fn execute(
         None,
         read_options,
         false,
+        false,
         info.lakehouse_table.clone(),
         DeltaPinAccess::None,
     )

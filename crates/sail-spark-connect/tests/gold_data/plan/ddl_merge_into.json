@@ -3455,7 +3455,271 @@
       "input": "MERGE INTO testcat1.ns1.ns2.tbl AS target\nUSING testcat2.ns1.ns2.tbl AS source(c1, c2)\nON target.col1 = source.col1\nWHEN MATCHED AND (target.col2='delete') THEN DELETE\nWHEN MATCHED AND (target.col2='update') THEN UPDATE SET target.col2 = source.col2\nWHEN NOT MATCHED AND (target.col2='insert')\nTHEN INSERT (target.col1, target.col2) values (source.col1, source.col2)",
       "exception": "\n[COLUMN_ALIASES_NOT_ALLOWED] Column aliases are not allowed in MERGE. SQLSTATE: 42601\n== SQL (line 1, position 1) ==\nMERGE INTO testcat1.ns1.ns2.tbl AS target\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nUSING testcat2.ns1.ns2.tbl AS source(c1, c2)\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nON target.col1 = source.col1\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nWHEN MATCHED AND (target.col2='delete') THEN DELETE\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nWHEN MATCHED AND (target.col2='update') THEN UPDATE SET target.col2 = source.col2\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nWHEN NOT MATCHED AND (target.col2='insert')\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nTHEN INSERT (target.col1, target.col2) values (source.col1, source.col2)\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "invalid argument: column aliases are not allowed for source table in MERGE"
+        "success": {
+          "command": {
+            "mergeInto": {
+              "target": [
+                "testcat1",
+                "ns1",
+                "ns2",
+                "tbl"
+              ],
+              "targetAlias": "target",
+              "source": {
+                "query": {
+                  "input": {
+                    "tableAlias": {
+                      "input": {
+                        "read": {
+                          "namedTable": {
+                            "name": [
+                              "testcat2",
+                              "ns1",
+                              "ns2",
+                              "tbl"
+                            ],
+                            "temporal": null,
+                            "sample": null,
+                            "options": []
+                          },
+                          "isStreaming": false
+                        },
+                        "planId": null
+                      },
+                      "name": "source",
+                      "columns": [
+                        "c1",
+                        "c2"
+                      ]
+                    },
+                    "planId": null
+                  },
+                  "alias": "source"
+                }
+              },
+              "onCondition": {
+                "expr": {
+                  "unresolvedFunction": {
+                    "functionName": [
+                      "=="
+                    ],
+                    "arguments": [
+                      {
+                        "unresolvedAttribute": {
+                          "name": [
+                            "target",
+                            "col1"
+                          ],
+                          "planId": null,
+                          "isMetadataColumn": false
+                        }
+                      },
+                      {
+                        "unresolvedAttribute": {
+                          "name": [
+                            "source",
+                            "col1"
+                          ],
+                          "planId": null,
+                          "isMetadataColumn": false
+                        }
+                      }
+                    ],
+                    "namedArguments": [],
+                    "isDistinct": false,
+                    "isUserDefinedFunction": false,
+                    "isInternal": null,
+                    "ignoreNulls": null,
+                    "filter": null,
+                    "orderBy": null
+                  }
+                },
+                "source": "target . col1 = source . col1 "
+              },
+              "clauses": [
+                {
+                  "matched": {
+                    "condition": {
+                      "expr": {
+                        "unresolvedFunction": {
+                          "functionName": [
+                            "=="
+                          ],
+                          "arguments": [
+                            {
+                              "unresolvedAttribute": {
+                                "name": [
+                                  "target",
+                                  "col2"
+                                ],
+                                "planId": null,
+                                "isMetadataColumn": false
+                              }
+                            },
+                            {
+                              "literal": {
+                                "utf8": {
+                                  "value": "delete"
+                                }
+                              }
+                            }
+                          ],
+                          "namedArguments": [],
+                          "isDistinct": false,
+                          "isUserDefinedFunction": false,
+                          "isInternal": null,
+                          "ignoreNulls": null,
+                          "filter": null,
+                          "orderBy": null
+                        }
+                      },
+                      "source": "( target . col2 = 'delete' ) "
+                    },
+                    "action": "delete"
+                  }
+                },
+                {
+                  "matched": {
+                    "condition": {
+                      "expr": {
+                        "unresolvedFunction": {
+                          "functionName": [
+                            "=="
+                          ],
+                          "arguments": [
+                            {
+                              "unresolvedAttribute": {
+                                "name": [
+                                  "target",
+                                  "col2"
+                                ],
+                                "planId": null,
+                                "isMetadataColumn": false
+                              }
+                            },
+                            {
+                              "literal": {
+                                "utf8": {
+                                  "value": "update"
+                                }
+                              }
+                            }
+                          ],
+                          "namedArguments": [],
+                          "isDistinct": false,
+                          "isUserDefinedFunction": false,
+                          "isInternal": null,
+                          "ignoreNulls": null,
+                          "filter": null,
+                          "orderBy": null
+                        }
+                      },
+                      "source": "( target . col2 = 'update' ) "
+                    },
+                    "action": {
+                      "updateSet": [
+                        [
+                          [
+                            "target",
+                            "col2"
+                          ],
+                          {
+                            "unresolvedAttribute": {
+                              "name": [
+                                "source",
+                                "col2"
+                              ],
+                              "planId": null,
+                              "isMetadataColumn": false
+                            }
+                          }
+                        ]
+                      ]
+                    }
+                  }
+                },
+                {
+                  "notMatchedByTarget": {
+                    "condition": {
+                      "expr": {
+                        "unresolvedFunction": {
+                          "functionName": [
+                            "=="
+                          ],
+                          "arguments": [
+                            {
+                              "unresolvedAttribute": {
+                                "name": [
+                                  "target",
+                                  "col2"
+                                ],
+                                "planId": null,
+                                "isMetadataColumn": false
+                              }
+                            },
+                            {
+                              "literal": {
+                                "utf8": {
+                                  "value": "insert"
+                                }
+                              }
+                            }
+                          ],
+                          "namedArguments": [],
+                          "isDistinct": false,
+                          "isUserDefinedFunction": false,
+                          "isInternal": null,
+                          "ignoreNulls": null,
+                          "filter": null,
+                          "orderBy": null
+                        }
+                      },
+                      "source": "( target . col2 = 'insert' ) "
+                    },
+                    "action": {
+                      "insertColumns": {
+                        "columns": [
+                          [
+                            "target",
+                            "col1"
+                          ],
+                          [
+                            "target",
+                            "col2"
+                          ]
+                        ],
+                        "values": [
+                          {
+                            "unresolvedAttribute": {
+                              "name": [
+                                "source",
+                                "col1"
+                              ],
+                              "planId": null,
+                              "isMetadataColumn": false
+                            }
+                          },
+                          {
+                            "unresolvedAttribute": {
+                              "name": [
+                                "source",
+                                "col2"
+                              ],
+                              "planId": null,
+                              "isMetadataColumn": false
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ],
+              "withSchemaEvolution": false
+            },
+            "planId": null
+          }
+        }
       }
     },
     {

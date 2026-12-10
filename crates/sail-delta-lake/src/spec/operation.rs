@@ -416,7 +416,13 @@ impl DeltaOperation {
     }
 
     pub fn changes_data(&self) -> bool {
-        !matches!(self, Self::FileSystemCheck {})
+        !matches!(
+            self,
+            Self::FileSystemCheck {}
+                | Self::Optimize { .. }
+                | Self::VacuumStart { .. }
+                | Self::VacuumEnd {}
+        )
     }
 
     pub fn get_commit_info(&self) -> CommitInfo {
@@ -442,7 +448,6 @@ impl DeltaOperation {
         match self {
             Self::Write { predicate, .. } => predicate.clone(),
             Self::Delete { predicate, .. } => predicate.clone(),
-            Self::Update { predicate, .. } => predicate.clone(),
             Self::Merge { predicate, .. } => predicate.clone(),
             _ => None,
         }
@@ -450,10 +455,21 @@ impl DeltaOperation {
 
     pub fn read_whole_table(&self) -> bool {
         match self {
-            Self::Clone { .. } | Self::Truncate {} | Self::DynamicPartitionOverwrite { .. } => true,
-            // UPDATE predicates are not yet evaluated against concurrent file additions, so
-            // conservatively retain the full read set until predicate conflict checks are wired.
-            Self::Update { .. } => true,
+            Self::Clone { .. }
+            | Self::Truncate {}
+            | Self::Restore { .. }
+            | Self::DynamicPartitionOverwrite { .. }
+            | Self::AddConstraint { .. }
+            | Self::Update { .. }
+            | Self::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            } => true,
+            Self::Write {
+                mode: SaveMode::Overwrite,
+                predicate,
+                ..
+            } if predicate.is_none() => true,
             Self::Delete { predicate } if predicate.is_none() => true,
             Self::Merge { predicate, .. } if predicate.is_none() => true,
             _ => false,
