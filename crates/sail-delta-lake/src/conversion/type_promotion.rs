@@ -7,37 +7,7 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::Result;
 use datafusion_common::DataFusionError;
 use indexmap::IndexMap;
-use parquet_variant_compute::VariantType;
-use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::variant::is_variant_storage_field;
-
-use crate::schema::arrow_conversions::unshredded_variant_arrow_type;
-use crate::schema::{delta_col_eq, delta_col_key, strip_implicit_column_features_arrow_field};
-
-fn unwrap_encoded_delta_field(field: &Field) -> Option<Field> {
-    match field.data_type() {
-        DataType::Dictionary(_, value_type) => {
-            Some(field.clone().with_data_type((**value_type).clone()))
-        }
-        _ => None,
-    }
-}
-
-fn extract_map_kv<'a>(
-    kv_dt: &'a DataType,
-    prefix: &str,
-    field_name: &str,
-) -> Result<(&'a FieldRef, &'a FieldRef)> {
-    if let DataType::Struct(children) = kv_dt
-        && let [key, val] = children.as_ref()
-    {
-        Ok((key, val))
-    } else {
-        Err(DataFusionError::Plan(format!(
-            "{prefix} '{field_name}': {kv_dt:?}"
-        )))
-    }
-}
 
 /// Shared type conversion utilities for Delta Lake operations.
 #[derive(Debug)]
@@ -45,13 +15,6 @@ pub struct DeltaTypeConverter;
 
 impl DeltaTypeConverter {
     pub fn promote_field_types(table_field: &Field, input_field: &Field) -> Result<Field> {
-        if let Some(unwrapped_table) = unwrap_encoded_delta_field(table_field) {
-            return Self::promote_field_types(&unwrapped_table, input_field);
-        }
-        if let Some(unwrapped_input) = unwrap_encoded_delta_field(input_field) {
-            return Self::promote_field_types(table_field, &unwrapped_input);
-        }
-
         let table_type = table_field.data_type();
         let input_type = input_field.data_type();
 
@@ -60,15 +23,6 @@ impl DeltaTypeConverter {
             is_variant_storage_field(input_field),
         ) {
             (true, true) => return Ok(table_field.clone()),
-            (true, false) if matches!(input_type, DataType::Null) => {
-                return Ok(table_field.clone());
-            }
-            (false, true) if matches!(table_type, DataType::Null) => {
-                return Ok(table_field
-                    .clone()
-                    .with_data_type(unshredded_variant_arrow_type())
-                    .with_extension_type(VariantType));
-            }
             (true, false) | (false, true) => {
                 return Err(DataFusionError::Plan(format!(
                     "[DELTA_MERGE_INCOMPATIBLE_DATATYPE] Failed to merge incompatible data types {:?} and {:?} for field '{}'",
@@ -85,60 +39,72 @@ impl DeltaTypeConverter {
         }
 
         let merged_type = match (table_type, input_type) {
-            (DataType::Null, _) => {
-                let cleaned_input =
-                    strip_implicit_column_features_arrow_field(&nullable_query_field(input_field));
-                let mut promoted = table_field
-                    .clone()
-                    .with_data_type(cleaned_input.data_type().clone());
-                let mut meta: Option<std::collections::HashMap<String, String>> = None;
-                for ext_key in ["ARROW:extension:name", "ARROW:extension:metadata"] {
-                    if !promoted.metadata().contains_key(ext_key)
-                        && let Some(ext_val) = cleaned_input.metadata().get(ext_key)
-                    {
-                        meta.get_or_insert_with(|| promoted.metadata().clone().into())
-                            .insert(ext_key.to_string(), ext_val.clone());
-                    }
-                }
-                if let Some(meta) = meta {
-                    promoted = promoted.with_metadata(meta);
-                }
-                return Ok(promoted);
+            (DataType::Dictionary(_, table_value), _) => {
+                let unwrapped_table = table_field.clone().with_data_type((**table_value).clone());
+                return Self::promote_field_types(&unwrapped_table, input_field);
             }
-            (_, DataType::Null) => Some(table_type.clone()),
+            (_, DataType::Dictionary(_, input_value)) => {
+                let unwrapped_input = input_field.clone().with_data_type((**input_value).clone());
+                return Self::promote_field_types(table_field, &unwrapped_input);
+            }
             (DataType::Struct(table_fields), DataType::Struct(input_fields)) => {
                 let mut merged_fields: IndexMap<String, Field> = table_fields
                     .iter()
-                    .map(|f| (delta_col_key(f.name()), f.as_ref().clone()))
+                    .map(|f| (f.name().to_ascii_lowercase(), f.as_ref().clone()))
                     .collect();
                 for inf in input_fields {
-                    let key = delta_col_key(inf.name());
+                    let key = inf.name().to_ascii_lowercase();
                     if let Some(existing) = merged_fields.get(&key).cloned() {
                         let merged_child = Self::promote_field_types(&existing, inf.as_ref())?;
                         merged_fields.insert(key, merged_child);
                     } else {
-                        merged_fields.insert(
-                            key,
-                            strip_implicit_column_features_arrow_field(&nullable_query_field(
-                                inf.as_ref(),
-                            )),
-                        );
+                        merged_fields.insert(key, inf.as_ref().clone());
                     }
                 }
                 let merged_children: Vec<Field> = merged_fields.into_values().collect();
                 Some(DataType::Struct(merged_children.into()))
             }
             (DataType::Map(table_kv, t_sorted), DataType::Map(input_kv, i_sorted)) => {
-                let (t_key, t_val) = extract_map_kv(
-                    table_kv.data_type(),
-                    "Unexpected map child layout for field",
-                    table_field.name(),
-                )?;
-                let (i_key, i_val) = extract_map_kv(
-                    input_kv.data_type(),
-                    "Unexpected map child layout for input field",
-                    table_field.name(),
-                )?;
+                let t_kv_dt = table_kv.data_type();
+                let i_kv_dt = input_kv.data_type();
+                let (t_key, t_val) = match t_kv_dt {
+                    DataType::Struct(children) => match children.as_ref() {
+                        [key, val] => (key, val),
+                        _ => {
+                            return Err(DataFusionError::Plan(format!(
+                                "Unexpected map child layout for field '{}': {:?}",
+                                table_field.name(),
+                                t_kv_dt
+                            )));
+                        }
+                    },
+                    _ => {
+                        return Err(DataFusionError::Plan(format!(
+                            "Unexpected map child layout for field '{}': {:?}",
+                            table_field.name(),
+                            t_kv_dt
+                        )));
+                    }
+                };
+                let (i_key, i_val) = match i_kv_dt {
+                    DataType::Struct(children) => match children.as_ref() {
+                        [key, val] => (key, val),
+                        _ => {
+                            return Err(DataFusionError::Plan(format!(
+                                "Unexpected map child layout for input field '{}': {:?}",
+                                table_field.name(),
+                                i_kv_dt
+                            )));
+                        }
+                    },
+                    _ => {
+                        return Err(DataFusionError::Plan(format!(
+                            "Unexpected map child layout for input field '{}': {:?}",
+                            table_field.name(),
+                            i_kv_dt
+                        )));
+                    }
+                };
                 let merged_key = Self::promote_field_types(t_key, i_key)?;
                 let merged_val = Self::promote_field_types(t_val, i_val)?;
                 let kv_struct = DataType::Struct(vec![merged_key, merged_val].into());
@@ -232,121 +198,12 @@ impl DeltaTypeConverter {
         }
     }
 
-    pub fn validate_field_cast_safety(
-        from_field: &Field,
-        to_field: &Field,
-        field_name: &str,
-    ) -> Result<()> {
-        if let Some(unwrapped) = unwrap_encoded_delta_field(from_field) {
-            return Self::validate_field_cast_safety(&unwrapped, to_field, field_name);
-        }
-        if let Some(unwrapped) = unwrap_encoded_delta_field(to_field) {
-            return Self::validate_field_cast_safety(from_field, &unwrapped, field_name);
-        }
-
-        match (
-            is_variant_storage_field(from_field),
-            is_variant_storage_field(to_field),
-        ) {
-            (true, true) => return Ok(()),
-            (false, true) if matches!(from_field.data_type(), DataType::Null) => return Ok(()),
-            (true, false) | (false, true) => {
-                return Err(DataFusionError::Plan(format!(
-                    "[DELTA_MERGE_INCOMPATIBLE_DATATYPE] Unsafe cast for field '{field_name}': cannot cast between Variant and non-Variant ({} -> {})",
-                    from_field.data_type(),
-                    to_field.data_type()
-                )));
-            }
-            (false, false) => {}
-        }
-
-        let from_type = from_field.data_type();
-        let to_type = to_field.data_type();
-        if from_type == to_type {
-            return Ok(());
-        }
-        if matches!(from_type, DataType::Null) {
-            return Ok(());
-        }
-
-        match (from_type, to_type) {
-            (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
-                for source_child in source_fields {
-                    let Some(target_child) = target_fields
-                        .iter()
-                        .find(|field| delta_col_eq(field.name(), source_child.name()))
-                    else {
-                        return Err(DataFusionError::Plan(format!(
-                            "Unsafe cast for field '{field_name}': source field '{}' is not present in target struct",
-                            source_child.name()
-                        )));
-                    };
-                    Self::validate_field_cast_safety(
-                        source_child.as_ref(),
-                        target_child.as_ref(),
-                        &format!("{field_name}.{}", target_child.name()),
-                    )?;
-                }
-                return Ok(());
-            }
-            (DataType::Map(source_kv, _), DataType::Map(target_kv, _)) => {
-                let (DataType::Struct(source_entries), DataType::Struct(target_entries)) =
-                    (source_kv.data_type(), target_kv.data_type())
-                else {
-                    return Err(DataFusionError::Plan(format!(
-                        "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
-                    )));
-                };
-                let ([source_key, source_val], [target_key, target_val]) =
-                    (source_entries.as_ref(), target_entries.as_ref())
-                else {
-                    return Err(DataFusionError::Plan(format!(
-                        "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
-                    )));
-                };
-                Self::validate_field_cast_safety(
-                    source_key.as_ref(),
-                    target_key.as_ref(),
-                    &format!("{field_name}{{}}.key"),
-                )?;
-                return Self::validate_field_cast_safety(
-                    source_val.as_ref(),
-                    target_val.as_ref(),
-                    &format!("{field_name}{{}}.value"),
-                );
-            }
-            _ => {}
-        }
-
-        if let (Some(from_elem), Some(to_elem)) =
-            (arrow_list_element(from_type), arrow_list_element(to_type))
-        {
-            if let DataType::FixedSizeList(_, to_len) = to_type
-                && !matches!(from_type, DataType::FixedSizeList(_, from_len) if from_len == to_len)
-            {
-                return Err(DataFusionError::Plan(format!(
-                    "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
-                )));
-            }
-            return Self::validate_field_cast_safety(
-                from_elem.as_ref(),
-                to_elem.as_ref(),
-                &format!("{field_name}[]"),
-            );
-        }
-
-        Self::validate_cast_safety(from_type, to_type, field_name)
-    }
-
     pub fn validate_cast_safety(
         from_type: &DataType,
         to_type: &DataType,
         field_name: &str,
     ) -> Result<()> {
         if from_type == to_type {
-            return Ok(());
-        }
-        if matches!(from_type, DataType::Null) {
             return Ok(());
         }
 
@@ -364,16 +221,16 @@ impl DeltaTypeConverter {
                 for source_field in source_fields {
                     let Some(target_field) = target_fields
                         .iter()
-                        .find(|field| delta_col_eq(field.name(), source_field.name()))
+                        .find(|field| field.name().eq_ignore_ascii_case(source_field.name()))
                     else {
                         return Err(DataFusionError::Plan(format!(
                             "Unsafe cast for field '{field_name}': source field '{}' is not present in target struct",
                             source_field.name()
                         )));
                     };
-                    Self::validate_field_cast_safety(
-                        source_field.as_ref(),
-                        target_field.as_ref(),
+                    Self::validate_cast_safety(
+                        source_field.data_type(),
+                        target_field.data_type(),
                         &format!("{field_name}.{}", target_field.name()),
                     )?;
                 }
@@ -394,14 +251,14 @@ impl DeltaTypeConverter {
                         "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
                     )));
                 };
-                Self::validate_field_cast_safety(
-                    source_key.as_ref(),
-                    target_key.as_ref(),
+                Self::validate_cast_safety(
+                    source_key.data_type(),
+                    target_key.data_type(),
                     &format!("{field_name}{{}}.key"),
                 )?;
-                return Self::validate_field_cast_safety(
-                    source_val.as_ref(),
-                    target_val.as_ref(),
+                return Self::validate_cast_safety(
+                    source_val.data_type(),
+                    target_val.data_type(),
                     &format!("{field_name}{{}}.value"),
                 );
             }
@@ -418,9 +275,9 @@ impl DeltaTypeConverter {
                     "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
                 )));
             }
-            return Self::validate_field_cast_safety(
-                from_elem.as_ref(),
-                to_elem.as_ref(),
+            return Self::validate_cast_safety(
+                from_elem.data_type(),
+                to_elem.data_type(),
                 &format!("{field_name}[]"),
             );
         }
@@ -465,21 +322,28 @@ fn is_safe_primitive_cast(from_type: &DataType, to_type: &DataType) -> bool {
         (DataType::Int8, DataType::Int16 | DataType::Int32 | DataType::Int64)
         | (DataType::Int16, DataType::Int32 | DataType::Int64)
         | (DataType::Int32, DataType::Int64) => true,
-        // Lossless unsigned integer widening to wider unsigned or strictly wider signed integers.
+        // Unsigned integer widening and mapping to same-width or wider signed integers
+        // (matching Delta's Arrow unsigned-to-signed logical type mapping).
         (
             DataType::UInt8,
             DataType::UInt16
             | DataType::UInt32
             | DataType::UInt64
+            | DataType::Int8
             | DataType::Int16
             | DataType::Int32
             | DataType::Int64,
         )
         | (
             DataType::UInt16,
-            DataType::UInt32 | DataType::UInt64 | DataType::Int32 | DataType::Int64,
+            DataType::UInt32
+            | DataType::UInt64
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64,
         )
-        | (DataType::UInt32, DataType::UInt64 | DataType::Int64) => true,
+        | (DataType::UInt32, DataType::UInt64 | DataType::Int32 | DataType::Int64)
+        | (DataType::UInt64, DataType::Int64) => true,
         // Exact integer-to-float and float widening.
         (
             DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16,

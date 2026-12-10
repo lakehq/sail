@@ -20,19 +20,14 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{self, StreamExt};
-use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::RegisterStagedDeltaTableRequest;
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::AlterTableOptions;
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCreatedVersion};
-use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, identity_partition_fields,
-};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::schema::nullable_query_schema;
 use url::Url;
 
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
@@ -41,15 +36,12 @@ use crate::delta_log::{LogStoreRef, StorageConfig, get_object_store_from_context
 use crate::physical_plan::action_schema::{ExecCommitMeta, IdentityHighWaterMarks};
 use crate::physical_plan::{COL_ACTION, DeltaCommitContext, decode_actions_and_meta_from_batch};
 use crate::schema::{
-    find_arrow_field_ignore_case, metadata_for_create_with_struct_type, normalize_delta_schema,
-    protocol_for_metadata, validate_no_duplicate_fields_delta, validate_unmapped_delta_names,
+    metadata_for_create_with_struct_type, normalize_delta_schema, protocol_for_metadata,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
-    ColumnMetadataKey, CommitAction, CommitConflictError, DeltaError, DeltaOperation, Metadata,
-    MetadataValue, SaveMode, StructField, StructType, TransactionError, WriteOverwriteScope,
-    update_materialized_row_tracking_column_names, validate_non_empty_physical_write_schema,
-    validate_void_placement,
+    ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata, MetadataValue, SaveMode,
+    StructField, StructType, WriteOverwriteScope, update_materialized_row_tracking_column_names,
 };
 use crate::table::{
     create_delta_table_with_object_store, open_catalog_table, open_table_error,
@@ -452,7 +444,7 @@ impl DeltaCommitExec {
         let snapshot = crate::table::DeltaSnapshot::try_new(
             log_store.as_ref(),
             DeltaSnapshotConfig {
-                require_files: catalog_managed,
+                require_files: false,
                 ..Default::default()
             },
             Some(latest_version),
@@ -750,17 +742,8 @@ impl ExecutionPlan for DeltaCommitExec {
                     .any(|action| matches!(action, CommitAction::Metadata(_)));
                 if !has_protocol || !has_metadata {
                     // Construct minimal protocol/metadata and insert them
-                    let nullable_sink = nullable_query_schema(sink_schema.as_ref());
-                    let normalized_sink = normalize_delta_schema(&Arc::new(nullable_sink));
+                    let normalized_sink = normalize_delta_schema(&sink_schema);
                     let kernel_schema = StructType::try_from(normalized_sink.as_ref())
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    validate_no_duplicate_fields_delta(&kernel_schema)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    validate_void_placement(&kernel_schema)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    validate_non_empty_physical_write_schema(&kernel_schema, &partition_columns)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    validate_unmapped_delta_names(&kernel_schema)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let metadata = metadata_for_create_with_struct_type(
                         kernel_schema,
@@ -860,26 +843,12 @@ impl ExecutionPlan for DeltaCommitExec {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let log_store = table.log_store();
 
-            let uncommitted_file_paths = if !table_exists {
-                collect_uncommitted_data_paths(&final_actions)
-            } else {
-                Vec::new()
-            };
-
             if !table_exists
                 && staged_create.is_none()
                 && matches!(sink_mode, PhysicalSinkMode::IgnoreIfExists)
             {
                 match log_store.get_latest_version(-1).await {
-                    Ok(_) => {
-                        cleanup_uncommitted_data_files(
-                            &object_store,
-                            &table_url,
-                            &uncommitted_file_paths,
-                        )
-                        .await;
-                        return output.empty_batch();
-                    }
+                    Ok(_) => return output.empty_batch(),
                     Err(DeltaError::MissingVersion) => {}
                     Err(err) => return Err(DataFusionError::External(Box::new(err))),
                 }
@@ -960,16 +929,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     .physical_partition_columns()
                     .into_iter()
                     .map(|column| {
-                        let (_, field) = find_arrow_field_ignore_case(
-                            partition_schema.fields(),
-                            &column.logical_name,
-                        )
-                        .ok_or_else(|| {
-                            DataFusionError::Plan(format!(
-                                "Partition column '{}' not found in Delta schema",
-                                column.logical_name
-                            ))
-                        })?;
+                        let field = partition_schema.field_with_name(&column.logical_name)?;
                         Ok((column.physical_name, field.data_type().clone()))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1037,12 +997,6 @@ impl ExecutionPlan for DeltaCommitExec {
             let use_catalog_managed_commit =
                 catalog_managed_table.is_some() && commit_uses_catalog_managed_protocol;
 
-            let committed_new_metadata =
-                final_actions.iter().rev().find_map(|action| match action {
-                    CommitAction::Metadata(metadata) => Some(metadata.clone()),
-                    _ => None,
-                });
-
             let result;
             let finalized_commit = if let Some(table) = catalog_managed_table
                 .as_ref()
@@ -1054,10 +1008,6 @@ impl ExecutionPlan for DeltaCommitExec {
                     )
                 })?;
                 let (reference, final_actions, operation, operation_metrics) = if !table_exists {
-                    let create_save_mode = match &operation {
-                        DeltaOperation::Create { mode, .. } => Some(*mode),
-                        _ => None,
-                    };
                     let (bootstrap_actions, commit_actions) =
                         Self::split_create_actions_for_catalog_managed_commit(final_actions);
                     if commit_actions.is_empty() {
@@ -1068,119 +1018,62 @@ impl ExecutionPlan for DeltaCommitExec {
                             operation_metrics,
                         )
                     } else {
-                        let (bootstrap_reference, check_existing_mode) =
-                            match Self::existing_create_bootstrap_snapshot(
-                                &log_store,
-                                &bootstrap_actions,
-                                true,
-                            )
-                            .await?
-                            {
-                                Some(snapshot) => (snapshot, true),
-                                None => {
-                                    match CommitBuilder::from(
-                                        CommitProperties::default()
-                                            .with_user_metadata(user_metadata.clone()),
-                                    )
-                                    .with_actions(bootstrap_actions.clone())
-                                    .build(None, log_store.clone(), operation)
-                                    .await
-                                    {
-                                        Ok(commit) => {
-                                            let bootstrap_snapshot = match commit.snapshot {
-                                                Some(snapshot) => snapshot,
-                                                None => Arc::new(
-                                                    crate::table::DeltaSnapshot::try_new(
-                                                        log_store.as_ref(),
-                                                        DeltaSnapshotConfig {
-                                                            require_files: false,
-                                                            ..Default::default()
-                                                        },
-                                                        Some(0),
-                                                        None,
-                                                    )
-                                                    .await
-                                                    .map_err(|e| {
-                                                        DataFusionError::External(Box::new(e))
-                                                    })?,
-                                                ),
-                                            };
-                                            (bootstrap_snapshot, false)
-                                        }
-                                        Err(e) => match Self::existing_create_bootstrap_snapshot(
-                                            &log_store,
-                                            &bootstrap_actions,
-                                            true,
+                        match Self::existing_create_bootstrap_snapshot(
+                            &log_store,
+                            &bootstrap_actions,
+                            true,
+                        )
+                        .await?
+                        {
+                            Some(bootstrap_reference) => {
+                                let operation = Self::write_operation_for_sink_mode(
+                                    &partition_columns,
+                                    &sink_mode,
+                                );
+                                (
+                                    Some(bootstrap_reference),
+                                    commit_actions,
+                                    operation,
+                                    operation_metrics,
+                                )
+                            }
+                            _ => {
+                                let bootstrap_commit = CommitBuilder::from(
+                                    CommitProperties::default()
+                                        .with_user_metadata(user_metadata.clone()),
+                                )
+                                .with_actions(bootstrap_actions)
+                                .build(None, log_store.clone(), operation)
+                                .await
+                                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                                let bootstrap_snapshot = match bootstrap_commit.snapshot {
+                                    Some(snapshot) => snapshot,
+                                    None => Arc::new(
+                                        crate::table::DeltaSnapshot::try_new(
+                                            log_store.as_ref(),
+                                            DeltaSnapshotConfig {
+                                                require_files: false,
+                                                ..Default::default()
+                                            },
+                                            Some(0),
+                                            None,
                                         )
-                                        .await?
-                                        {
-                                            Some(snapshot) => (snapshot, true),
-                                            None if matches!(
-                                                e,
-                                                DeltaError::Transaction(
-                                                    TransactionError::CreationIgnored
-                                                )
-                                            ) =>
-                                            {
-                                                cleanup_uncommitted_data_files(
-                                                    &object_store,
-                                                    &table_url,
-                                                    &uncommitted_file_paths,
-                                                )
-                                                .await;
-                                                return output.empty_batch();
-                                            }
-                                            None => {
-                                                return Err(DataFusionError::External(Box::new(e)));
-                                            }
-                                        },
-                                    }
-                                }
-                            };
-                        if check_existing_mode {
-                            let is_empty_v0_placeholder = bootstrap_reference.version() == 0
-                                && bootstrap_reference.adds().is_empty();
-                            if !is_empty_v0_placeholder {
-                                match create_save_mode {
-                                    Some(SaveMode::ErrorIfExists) => {
-                                        return Err(DataFusionError::External(Box::new(
-                                            DeltaError::Transaction(
-                                                TransactionError::TableAlreadyExists(
-                                                    log_store.root_uri(),
-                                                ),
-                                            ),
-                                        )));
-                                    }
-                                    Some(SaveMode::Ignore) => {
-                                        cleanup_uncommitted_data_files(
-                                            &object_store,
-                                            &table_url,
-                                            &uncommitted_file_paths,
-                                        )
-                                        .await;
-                                        return output.empty_batch();
-                                    }
-                                    Some(SaveMode::Overwrite) => {
-                                        return Err(DataFusionError::External(Box::new(
-                                            DeltaError::Transaction(
-                                                TransactionError::CommitConflict(
-                                                    CommitConflictError::MetadataChanged,
-                                                ),
-                                            ),
-                                        )));
-                                    }
-                                    Some(SaveMode::Append) | None => {}
-                                }
+                                        .await
+                                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                                    ),
+                                };
+                                let operation = Self::write_operation_for_sink_mode(
+                                    &partition_columns,
+                                    &sink_mode,
+                                );
+                                (
+                                    Some(bootstrap_snapshot),
+                                    commit_actions,
+                                    operation,
+                                    operation_metrics,
+                                )
                             }
                         }
-                        let operation =
-                            Self::write_operation_for_sink_mode(&partition_columns, &sink_mode);
-                        (
-                            Some(bootstrap_reference),
-                            commit_actions,
-                            operation,
-                            operation_metrics,
-                        )
                     }
                 } else {
                     (
@@ -1202,7 +1095,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     operation_metrics.finalize_for(&operation);
                     result =
                         commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
-                    match CommitBuilder::from(
+                    CommitBuilder::from(
                         CommitProperties::default()
                             .with_operation_metrics(operation_metrics)
                             .with_user_metadata(user_metadata),
@@ -1210,15 +1103,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     .with_actions(final_actions)
                     .build(reference, log_store.clone(), operation)
                     .await
-                    {
-                        Ok(commit) => commit,
-                        Err(DeltaError::Transaction(TransactionError::CreationIgnored))
-                            if !table_exists =>
-                        {
-                            return output.empty_batch();
-                        }
-                        Err(e) => return Err(DataFusionError::External(Box::new(e))),
-                    }
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
                 } else {
                     let reference = reference.ok_or_else(|| {
                         DataFusionError::Internal(
@@ -1263,21 +1148,9 @@ impl ExecutionPlan for DeltaCommitExec {
                     builder = builder.with_read_scope(read_scope);
                 }
                 let pre_commit = builder.build(reference.clone(), log_store.clone(), operation);
-                match pre_commit.await {
-                    Ok(commit) => commit,
-                    Err(DeltaError::Transaction(TransactionError::CreationIgnored))
-                        if !table_exists =>
-                    {
-                        cleanup_uncommitted_data_files(
-                            &object_store,
-                            &table_url,
-                            &uncommitted_file_paths,
-                        )
-                        .await;
-                        return output.empty_batch();
-                    }
-                    Err(e) => return Err(DataFusionError::External(Box::new(e))),
-                }
+                pre_commit
+                    .await
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
             };
             if let Some(staged_create) = &staged_create {
                 Self::register_staged_table(
@@ -1287,60 +1160,6 @@ impl ExecutionPlan for DeltaCommitExec {
                 )
                 .await
                 .map_err(NonRetryableError::wrap)?;
-            } else if let Some(lakehouse_ctx) = lakehouse_table.as_ref()
-                && lakehouse_ctx.commit == CommitAuthority::Filesystem
-                && !lakehouse_ctx.catalog_table.is_empty()
-                && let Some(new_meta) = committed_new_metadata
-                && let Ok(manager) = context.extension::<CatalogManager>()
-            {
-                let kernel_schema = new_meta
-                    .parse_schema()
-                    .map_err(|e| NonRetryableError::wrap(DataFusionError::External(Box::new(e))))?;
-                let raw_logical_schema = datafusion::arrow::datatypes::Schema::try_from(
-                    &kernel_schema,
-                )
-                .map_err(|e| NonRetryableError::wrap(DataFusionError::External(Box::new(e))))?;
-                let clean_schema =
-                    crate::schema::normalize::strip_internal_delta_metadata(&raw_logical_schema);
-                let partition_fields = identity_partition_fields(new_meta.partition_columns());
-                match manager
-                    .alter_table_with_schema(
-                        &lakehouse_ctx.catalog_table,
-                        AlterTableOptions::ReplaceColumns {
-                            fields: clean_schema.fields().clone(),
-                            case_sensitive: true,
-                        },
-                        clean_schema,
-                    )
-                    .await
-                {
-                    Ok(())
-                    | Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) =>
-                        {}
-                    Err(err) => {
-                        return Err(NonRetryableError::wrap(DataFusionError::External(
-                            Box::new(err),
-                        )));
-                    }
-                }
-                match manager
-                    .alter_table(
-                        &lakehouse_ctx.catalog_table,
-                        AlterTableOptions::SetPartitioning {
-                            partition_by: partition_fields,
-                        },
-                    )
-                    .await
-                {
-                    Ok(())
-                    | Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) =>
-                        {}
-                    Err(err) => {
-                        return Err(NonRetryableError::wrap(DataFusionError::External(
-                            Box::new(err),
-                        )));
-                    }
-                }
             }
 
             let retries =
@@ -1370,37 +1189,6 @@ impl ExecutionPlan for DeltaCommitExec {
             self.schema(),
             stream,
         )))
-    }
-}
-
-fn collect_uncommitted_data_paths(actions: &[CommitAction]) -> Vec<String> {
-    actions
-        .iter()
-        .filter_map(|action| match action {
-            CommitAction::Add(add) => Some(add.path.clone()),
-            CommitAction::Cdc(cdc) => Some(cdc.path.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-async fn cleanup_uncommitted_data_files(
-    object_store: &Arc<dyn object_store::ObjectStore>,
-    table_url: &Url,
-    relative_paths: &[String],
-) {
-    use object_store::ObjectStoreExt;
-
-    let Ok(base_path) = object_store::path::Path::from_url_path(table_url.path()) else {
-        return;
-    };
-    for rel in relative_paths {
-        let decoded = percent_encoding::percent_decode_str(rel).decode_utf8_lossy();
-        let mut full_path = base_path.clone();
-        for segment in decoded.split('/').filter(|s| !s.is_empty()) {
-            full_path = full_path.join(segment);
-        }
-        let _ = object_store.delete(&full_path).await;
     }
 }
 

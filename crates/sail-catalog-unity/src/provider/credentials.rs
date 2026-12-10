@@ -9,8 +9,8 @@ use sail_catalog::lakehouse::TableStorageCredentialsRequest;
 use sail_catalog::provider::Namespace;
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::{
-    CloudBackendKind, S3Endpoint, S3EnvironmentEndpoint, StorageAccess, StorageCredential,
-    StorageLocationPrefix, TableStorageCredentials,
+    S3Endpoint, S3EnvironmentEndpoint, StorageAccess, StorageCredential, StorageLocationPrefix,
+    TableStorageCredentials,
 };
 
 use super::delta_api::ResolvedDeltaCommitApi;
@@ -166,10 +166,11 @@ pub(super) fn select_storage_credentials(
             other_prefixes.push(raw_prefix.to_string());
             continue;
         };
-        let Some(length) = normalized_prefix.logical_cloud_cover_depth(target) else {
+        if !normalized_prefix.covers(target) {
             other_prefixes.push(raw_prefix.to_string());
             continue;
-        };
+        }
+        let length = normalized_prefix.decoded_segments().len();
 
         let operation = item.operation.as_deref().map(str::trim);
         let granted_write = operation.is_some_and(|x| x.eq_ignore_ascii_case("READ_WRITE"));
@@ -196,34 +197,8 @@ pub(super) fn select_storage_credentials(
                 .map(str::to_string)
         };
 
-        let backend = target
-            .to_logical_cloud_location()
-            .map(|loc| loc.backend)
-            .or_else(|| match target.scheme() {
-                "s3" => Some(CloudBackendKind::S3),
-                "abfs" | "wasb" | "az" | "adl" => Some(CloudBackendKind::Azure),
-                "gs" => Some(CloudBackendKind::Gcs),
-                "http" | "https" => {
-                    if get_str("azure.sas-token").is_some() {
-                        Some(CloudBackendKind::Azure)
-                    } else if get_str("gcs.oauth-token").is_some() {
-                        Some(CloudBackendKind::Gcs)
-                    } else if get_str("s3.access-key-id").is_some()
-                        || get_str("s3.secret-access-key").is_some()
-                        || get_str("s3.session-token").is_some()
-                        || get_str(S3_ENDPOINT_STORAGE_CREDENTIAL_KEY).is_some()
-                        || config.contains_key(S3_PATH_STYLE_ACCESS_STORAGE_CREDENTIAL_KEY)
-                    {
-                        Some(CloudBackendKind::S3)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            });
-
-        let candidate = match backend {
-            Some(CloudBackendKind::S3) => {
+        let candidate = match target.scheme() {
+            "s3" => {
                 let endpoint_url = get_str(S3_ENDPOINT_STORAGE_CREDENTIAL_KEY);
                 let region = get_str(S3_REGION_STORAGE_CREDENTIAL_KEY);
                 let access_key_id = get_str("s3.access-key-id");
@@ -317,7 +292,7 @@ pub(super) fn select_storage_credentials(
                     })
                 }
             }
-            Some(CloudBackendKind::Azure) => {
+            "abfs" | "wasb" | "az" | "adl" => {
                 let Some(token) = get_str("azure.sas-token") else {
                     continue;
                 };
@@ -331,7 +306,7 @@ pub(super) fn select_storage_credentials(
                     },
                 })
             }
-            Some(CloudBackendKind::Gcs) => {
+            "gs" => {
                 let Some(token) = get_str("gcs.oauth-token") else {
                     continue;
                 };
@@ -345,7 +320,7 @@ pub(super) fn select_storage_credentials(
                     },
                 })
             }
-            None => continue,
+            _ => continue,
         };
 
         let rank = (length, exact, Reverse(item_index));

@@ -29,24 +29,32 @@ use crate::conversion::scalar::{
 };
 use crate::conversion::{ScalarConverter, parse_optional_partition_value};
 use crate::schema::arrow_field_physical_name;
-use crate::spec::statistics::{Stats, is_binary_like_arrow_type};
+use crate::spec::statistics::Stats;
 use crate::spec::{Add, ColumnMappingMode};
 use crate::table::DeltaSnapshot;
 
-pub(crate) fn canonicalize_float_stat_array(array: ArrayRef) -> ArrayRef {
+fn canonicalize_float_array(array: ArrayRef, canonicalize_neg_zero: bool) -> ArrayRef {
     match array.data_type() {
         DataType::Float32 => {
             let Some(values) = array.as_any().downcast_ref::<Float32Array>() else {
                 return array;
             };
-            let canonical: Float32Array = values.unary(canonicalize_f32);
+            let canonical: Float32Array = if canonicalize_neg_zero {
+                values.unary(canonicalize_f32)
+            } else {
+                values.unary(canonicalize_nan_f32)
+            };
             Arc::new(canonical) as ArrayRef
         }
         DataType::Float64 => {
             let Some(values) = array.as_any().downcast_ref::<Float64Array>() else {
                 return array;
             };
-            let canonical: Float64Array = values.unary(canonicalize_f64);
+            let canonical: Float64Array = if canonicalize_neg_zero {
+                values.unary(canonicalize_f64)
+            } else {
+                values.unary(canonicalize_nan_f64)
+            };
             Arc::new(canonical) as ArrayRef
         }
         DataType::Struct(_) => {
@@ -57,7 +65,7 @@ pub(crate) fn canonicalize_float_stat_array(array: ArrayRef) -> ArrayRef {
                 .columns()
                 .iter()
                 .cloned()
-                .map(canonicalize_float_stat_array)
+                .map(|col| canonicalize_float_array(col, canonicalize_neg_zero))
                 .collect::<Vec<_>>();
             StructArray::try_new_with_length(
                 struct_arr.fields().clone(),
@@ -70,6 +78,51 @@ pub(crate) fn canonicalize_float_stat_array(array: ArrayRef) -> ArrayRef {
         }
         _ => array,
     }
+}
+
+fn canonicalize_float_scalar_impl(value: ScalarValue, canonicalize_neg_zero: bool) -> ScalarValue {
+    match value {
+        ScalarValue::Float32(Some(v)) => ScalarValue::Float32(Some(if canonicalize_neg_zero {
+            canonicalize_f32(v)
+        } else {
+            canonicalize_nan_f32(v)
+        })),
+        ScalarValue::Float64(Some(v)) => ScalarValue::Float64(Some(if canonicalize_neg_zero {
+            canonicalize_f64(v)
+        } else {
+            canonicalize_nan_f64(v)
+        })),
+        ScalarValue::Dictionary(key_type, inner) => ScalarValue::Dictionary(
+            key_type,
+            Box::new(canonicalize_float_scalar_impl(*inner, canonicalize_neg_zero)),
+        ),
+        ScalarValue::Struct(struct_arr) => {
+            let canonical =
+                canonicalize_float_array(Arc::clone(&struct_arr) as ArrayRef, canonicalize_neg_zero);
+            if let Some(s) = canonical.as_any().downcast_ref::<StructArray>() {
+                ScalarValue::Struct(Arc::new(s.clone()))
+            } else {
+                ScalarValue::Struct(struct_arr)
+            }
+        }
+        other => other,
+    }
+}
+
+pub(crate) fn canonicalize_float_stat_array(array: ArrayRef) -> ArrayRef {
+    canonicalize_float_array(array, true)
+}
+
+pub(crate) fn canonicalize_float_nan_array(array: ArrayRef) -> ArrayRef {
+    canonicalize_float_array(array, false)
+}
+
+pub(crate) fn canonicalize_float_nan_scalar(value: ScalarValue) -> ScalarValue {
+    canonicalize_float_scalar_impl(value, false)
+}
+
+pub(crate) fn canonicalize_float_scalar(value: ScalarValue) -> ScalarValue {
+    canonicalize_float_scalar_impl(value, true)
 }
 
 fn scalar_contains_float(value: &ScalarValue) -> bool {
@@ -92,83 +145,6 @@ fn arrow_type_contains_float(dt: &DataType) -> bool {
             .any(|field| arrow_type_contains_float(field.data_type())),
         DataType::Dictionary(_, value_type) => arrow_type_contains_float(value_type),
         _ => false,
-    }
-}
-
-pub(crate) fn canonicalize_float_nan_array(array: ArrayRef) -> ArrayRef {
-    match array.data_type() {
-        DataType::Float32 => {
-            let Some(values) = array.as_any().downcast_ref::<Float32Array>() else {
-                return array;
-            };
-            let canonical: Float32Array = values.unary(canonicalize_nan_f32);
-            Arc::new(canonical) as ArrayRef
-        }
-        DataType::Float64 => {
-            let Some(values) = array.as_any().downcast_ref::<Float64Array>() else {
-                return array;
-            };
-            let canonical: Float64Array = values.unary(canonicalize_nan_f64);
-            Arc::new(canonical) as ArrayRef
-        }
-        DataType::Struct(_) => {
-            let Some(struct_arr) = array.as_any().downcast_ref::<StructArray>() else {
-                return array;
-            };
-            let columns = struct_arr
-                .columns()
-                .iter()
-                .cloned()
-                .map(canonicalize_float_nan_array)
-                .collect::<Vec<_>>();
-            StructArray::try_new_with_length(
-                struct_arr.fields().clone(),
-                columns,
-                struct_arr.nulls().cloned(),
-                struct_arr.len(),
-            )
-            .map(|s| Arc::new(s) as ArrayRef)
-            .unwrap_or(array)
-        }
-        _ => array,
-    }
-}
-
-pub(crate) fn canonicalize_float_nan_scalar(value: ScalarValue) -> ScalarValue {
-    match value {
-        ScalarValue::Float32(Some(v)) => ScalarValue::Float32(Some(canonicalize_nan_f32(v))),
-        ScalarValue::Float64(Some(v)) => ScalarValue::Float64(Some(canonicalize_nan_f64(v))),
-        ScalarValue::Dictionary(key_type, inner) => {
-            ScalarValue::Dictionary(key_type, Box::new(canonicalize_float_nan_scalar(*inner)))
-        }
-        ScalarValue::Struct(struct_arr) => {
-            let canonical = canonicalize_float_nan_array(Arc::clone(&struct_arr) as ArrayRef);
-            if let Some(s) = canonical.as_any().downcast_ref::<StructArray>() {
-                ScalarValue::Struct(Arc::new(s.clone()))
-            } else {
-                ScalarValue::Struct(struct_arr)
-            }
-        }
-        other => other,
-    }
-}
-
-pub(crate) fn canonicalize_float_scalar(value: ScalarValue) -> ScalarValue {
-    match value {
-        ScalarValue::Float32(Some(v)) => ScalarValue::Float32(Some(canonicalize_f32(v))),
-        ScalarValue::Float64(Some(v)) => ScalarValue::Float64(Some(canonicalize_f64(v))),
-        ScalarValue::Dictionary(key_type, inner) => {
-            ScalarValue::Dictionary(key_type, Box::new(canonicalize_float_scalar(*inner)))
-        }
-        ScalarValue::Struct(struct_arr) => {
-            let canonical = canonicalize_float_stat_array(Arc::clone(&struct_arr) as ArrayRef);
-            if let Some(s) = canonical.as_any().downcast_ref::<StructArray>() {
-                ScalarValue::Struct(Arc::new(s.clone()))
-            } else {
-                ScalarValue::Struct(struct_arr)
-            }
-        }
-        other => other,
     }
 }
 
@@ -484,9 +460,6 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
         }
 
         let field = self.field_for(column)?;
-        if is_binary_like_arrow_type(field.data_type()) {
-            return None;
-        }
         let storage_name = self.storage_name_for(column)?;
         if self
             .adds
@@ -522,15 +495,26 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             field.data_type(),
             datafusion::arrow::datatypes::DataType::Struct(_)
         ) {
-            return None;
+            let scalars = values.into_iter().map(|value| match value {
+                Some(value) => ScalarConverter::column_value_stat_to_arrow_scalar_value(
+                    value,
+                    field.data_type(),
+                )
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Self::null_scalar(field.data_type())),
+                None => Self::null_scalar(field.data_type()),
+            });
+            ScalarValue::iter_to_array(scalars).ok()
+        } else {
+            let values = values
+                .into_iter()
+                .map(|value| value.and_then(crate::spec::ColumnValueStat::as_value))
+                .collect::<Vec<_>>();
+            ScalarConverter::stat_values_to_array(&values, field.data_type())
+                .ok()
+                .flatten()
         }
-        let values = values
-            .into_iter()
-            .map(|value| value.and_then(crate::spec::ColumnValueStat::as_value))
-            .collect::<Vec<_>>();
-        ScalarConverter::stat_values_to_array(&values, field.data_type())
-            .ok()
-            .flatten()
     }
 
     fn build_count_array(
@@ -792,7 +776,7 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{
-        Array, ArrayRef, StructArray, TimestampMicrosecondArray, UInt64Array,
+        Array, ArrayRef, Int64Array, StructArray, TimestampMicrosecondArray, UInt64Array,
     };
     use datafusion::arrow::buffer::NullBuffer;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -1167,8 +1151,36 @@ mod tests {
             ColumnMappingMode::None,
         )?;
 
-        assert!(stats.min_values(&Column::from_name("payload")).is_none());
-        assert!(stats.max_values(&Column::from_name("payload")).is_none());
+        let min_values = stats
+            .min_values(&Column::from_name("payload"))
+            .ok_or_else(|| DataFusionError::Internal("nested minimum stats".to_string()))?;
+        let min_values = min_values
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| DataFusionError::Internal("nested minimum struct".to_string()))?;
+        let max_values = stats
+            .max_values(&Column::from_name("payload"))
+            .ok_or_else(|| DataFusionError::Internal("nested maximum stats".to_string()))?;
+        let max_values = max_values
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| DataFusionError::Internal("nested maximum struct".to_string()))?;
+        let min_timestamp = min_values
+            .column_by_name("event_time")
+            .and_then(|array| array.as_any().downcast_ref::<TimestampMicrosecondArray>())
+            .ok_or_else(|| DataFusionError::Internal("nested minimum timestamp".to_string()))?;
+        let max_timestamp = max_values
+            .column_by_name("event_time")
+            .and_then(|array| array.as_any().downcast_ref::<TimestampMicrosecondArray>())
+            .ok_or_else(|| DataFusionError::Internal("nested maximum timestamp".to_string()))?;
+        let record_count = max_values
+            .column_by_name("record_count")
+            .and_then(|array| array.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| DataFusionError::Internal("nested integer stats".to_string()))?;
+
+        assert_eq!(min_timestamp.value(0), 10_654_000);
+        assert_eq!(max_timestamp.value(0), 10_655_000);
+        assert_eq!(record_count.value(0), 7);
         Ok(())
     }
 

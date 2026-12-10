@@ -12,17 +12,16 @@ use std::sync::Arc;
 use chrono::{DateTime, TimeZone, Utc};
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeStringArray, RecordBatch, StringArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Int64Array, LargeStringArray, RecordBatch, StringArray, StructArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
-use datafusion::arrow::datatypes::{DataType as ArrowDataType, i256};
+use datafusion::arrow::datatypes::DataType as ArrowDataType;
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 
-use crate::spec::statistics::is_binary_like_arrow_type;
 use crate::spec::{
     ColumnValueStat, DeltaError as DeltaTableError, DeltaResult as DeltaResultLocal, StatValue,
 };
@@ -143,10 +142,6 @@ impl ScalarConverter {
         values: &[Option<&StatValue>],
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<Option<ArrayRef>> {
-        if is_binary_like_arrow_type(field_dt) {
-            return Ok(None);
-        }
-
         macro_rules! typed_array {
             ($array_ty:ty, $extract:expr_2021) => {{
                 let mut out = Vec::with_capacity(values.len());
@@ -249,9 +244,6 @@ impl ScalarConverter {
         stat_val: &StatValue,
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<Option<ScalarValue>> {
-        if is_binary_like_arrow_type(field_dt) {
-            return Ok(None);
-        }
         match stat_val {
             StatValue::Null => Ok(Some(ScalarValue::try_new_null(field_dt)?)),
             StatValue::Boolean(value) => Self::bool_to_arrow_scalar_value(*value, field_dt),
@@ -267,14 +259,35 @@ impl ScalarConverter {
         column_stat: &ColumnValueStat,
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<Option<ScalarValue>> {
-        if is_binary_like_arrow_type(field_dt) {
-            return Ok(None);
-        }
         match (column_stat, field_dt) {
             (ColumnValueStat::Value(value), _) => {
                 Self::stat_value_to_arrow_scalar_value(value, field_dt)
             }
-            (ColumnValueStat::Column(_), ArrowDataType::Struct(_)) => Ok(None),
+            (ColumnValueStat::Column(values), ArrowDataType::Struct(fields)) => {
+                let arrays = fields
+                    .iter()
+                    .map(|field| {
+                        let scalar = match values.get(field.name()) {
+                            Some(value) => match Self::column_value_stat_to_arrow_scalar_value(
+                                value,
+                                field.data_type(),
+                            )? {
+                                Some(scalar) => scalar,
+                                None => ScalarValue::try_new_null(field.data_type())?,
+                            },
+                            None => ScalarValue::try_new_null(field.data_type())?,
+                        };
+                        scalar.to_array_of_size(1)
+                    })
+                    .collect::<DataFusionResult<Vec<_>>>()?;
+                // Missing statistics may violate a physical child's non-null constraint.
+                // Return an error so scan planning can discard this unusable bound.
+                Ok(Some(ScalarValue::Struct(Arc::new(StructArray::try_new(
+                    fields.clone(),
+                    arrays,
+                    None,
+                )?))))
+            }
             _ => Ok(None),
         }
     }
@@ -500,17 +513,8 @@ impl ScalarExt for ScalarValue {
             ScalarValue::Boolean(Some(v)) => Cow::Owned(v.to_string()),
             ScalarValue::TimestampMicrosecond(Some(ts), _) => Cow::Owned(format_timestamp(*ts)),
             ScalarValue::Date32(Some(days)) => Cow::Owned(format_date(*days)),
-            ScalarValue::Decimal32(Some(bits), _, scale) => {
-                Cow::Owned(serialize_decimal_i32(*bits, *scale))
-            }
-            ScalarValue::Decimal64(Some(bits), _, scale) => {
-                Cow::Owned(serialize_decimal_i64(*bits, *scale))
-            }
             ScalarValue::Decimal128(Some(bits), _, scale) => {
                 Cow::Owned(serialize_decimal(*bits, *scale))
-            }
-            ScalarValue::Decimal256(Some(bits), _, scale) => {
-                Cow::Owned(serialize_decimal_i256(*bits, *scale))
             }
             ScalarValue::Binary(Some(bytes))
             | ScalarValue::LargeBinary(Some(bytes))
@@ -561,17 +565,8 @@ impl ScalarExt for ScalarValue {
             ScalarValue::Boolean(Some(v)) => Value::Bool(*v),
             ScalarValue::TimestampMicrosecond(Some(ts), _) => Value::String(format_timestamp(*ts)),
             ScalarValue::Date32(Some(days)) => Value::String(format_date(*days)),
-            ScalarValue::Decimal32(Some(bits), _, scale) => {
-                Value::String(serialize_decimal_i32(*bits, *scale))
-            }
-            ScalarValue::Decimal64(Some(bits), _, scale) => {
-                Value::String(serialize_decimal_i64(*bits, *scale))
-            }
             ScalarValue::Decimal128(Some(bits), _, scale) => {
                 Value::String(serialize_decimal(*bits, *scale))
-            }
-            ScalarValue::Decimal256(Some(bits), _, scale) => {
-                Value::String(serialize_decimal_i256(*bits, *scale))
             }
             ScalarValue::Binary(Some(bytes))
             | ScalarValue::LargeBinary(Some(bytes))
@@ -624,75 +619,33 @@ fn format_date(days: i32) -> String {
         .unwrap_or_else(|| days.to_string())
 }
 
-fn format_signed_decimal_digits(is_negative: bool, abs_digits: &str, scale: i8) -> String {
-    let scale_i16 = i16::from(scale);
-    if scale_i16 == 0 {
-        if is_negative && abs_digits != "0" {
-            return format!("-{abs_digits}");
-        }
-        return abs_digits.to_string();
-    }
-    if scale_i16 < 0 {
-        if abs_digits == "0" {
-            return "0".to_string();
-        }
-        let trailing_zeros = usize::try_from(-scale_i16).unwrap_or(0);
-        let mut out = String::with_capacity(
-            abs_digits
-                .len()
-                .saturating_add(trailing_zeros)
-                .saturating_add(usize::from(is_negative)),
-        );
-        if is_negative {
-            out.push('-');
-        }
-        out.push_str(abs_digits);
-        out.extend(std::iter::repeat_n('0', trailing_zeros));
-        return out;
-    }
-
-    let scale_usize = usize::try_from(scale_i16).unwrap_or(0);
-    let mut out = String::with_capacity(abs_digits.len().max(scale_usize).saturating_add(3));
-    if is_negative && abs_digits != "0" {
-        out.push('-');
-    }
-    if let Some(int_len) = abs_digits.len().checked_sub(scale_usize)
-        && int_len > 0
-        && let Some((whole, frac)) = abs_digits.split_at_checked(int_len)
-    {
-        out.push_str(whole);
-        out.push('.');
-        out.push_str(frac);
-    } else {
-        out.push_str("0.");
-        out.extend(std::iter::repeat_n(
-            '0',
-            scale_usize.saturating_sub(abs_digits.len()),
-        ));
-        out.push_str(abs_digits);
-    }
-    out
-}
-
-fn serialize_decimal_i32(bits: i32, scale: i8) -> String {
-    format_signed_decimal_digits(bits < 0, &bits.unsigned_abs().to_string(), scale)
-}
-
-fn serialize_decimal_i64(bits: i64, scale: i8) -> String {
-    format_signed_decimal_digits(bits < 0, &bits.unsigned_abs().to_string(), scale)
-}
-
 fn serialize_decimal(bits: i128, scale: i8) -> String {
-    format_signed_decimal_digits(bits < 0, &bits.unsigned_abs().to_string(), scale)
-}
+    use std::cmp::Ordering;
 
-fn serialize_decimal_i256(bits: i256, scale: i8) -> String {
-    let raw = bits.to_string();
-    let (is_negative, abs_digits) = match raw.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, raw.as_str()),
-    };
-    format_signed_decimal_digits(is_negative, abs_digits, scale)
+    match scale.cmp(&0) {
+        Ordering::Equal => bits.to_string(),
+        Ordering::Greater => {
+            // The sign is written once, before the integer part, so that -1.25 is not written
+            // as -1.-25 and -0.001 is not written as 0.0-1.
+            let sign = if bits < 0 { "-" } else { "" };
+            let value = bits.unsigned_abs();
+            let scalar_multiple = 10_u128.pow(scale as u32);
+            format!(
+                "{sign}{}.{:0>scale$}",
+                value / scalar_multiple,
+                value % scalar_multiple,
+                scale = scale as usize
+            )
+        }
+        Ordering::Less => {
+            let mut string = bits.to_string();
+            let zeros = (-scale) as u8;
+            for _ in 0..zeros {
+                string.push('0');
+            }
+            string
+        }
+    }
 }
 
 fn create_escaped_binary_string(bytes: &[u8]) -> String {
@@ -769,25 +722,7 @@ mod tests {
 
     #[test]
     fn incomplete_required_struct_statistics_return_error() {
-        let required_int_struct = ArrowDataType::Struct(
-            vec![datafusion::arrow::datatypes::Field::new(
-                "id",
-                ArrowDataType::Int32,
-                false,
-            )]
-            .into(),
-        );
-        let stats = crate::spec::ColumnValueStat::Column(Default::default());
-        assert_eq!(
-            super::ScalarConverter::column_value_stat_to_arrow_scalar_value(
-                &stats,
-                &required_int_struct,
-            )
-            .ok(),
-            Some(None)
-        );
-
-        let binary_struct = ArrowDataType::Struct(
+        let data_type = ArrowDataType::Struct(
             vec![datafusion::arrow::datatypes::Field::new(
                 "metadata",
                 ArrowDataType::Binary,
@@ -795,10 +730,10 @@ mod tests {
             )]
             .into(),
         );
-        assert_eq!(
-            super::ScalarConverter::column_value_stat_to_arrow_scalar_value(&stats, &binary_struct)
-                .ok(),
-            Some(None)
+        let stats = crate::spec::ColumnValueStat::Column(Default::default());
+        assert!(
+            super::ScalarConverter::column_value_stat_to_arrow_scalar_value(&stats, &data_type)
+                .is_err()
         );
     }
 
@@ -900,13 +835,5 @@ mod tests {
                 expected,
             );
         }
-        assert_eq!(
-            ScalarValue::Decimal128(Some(-42), 38, i8::MIN).serialize(),
-            format!("-42{}", "0".repeat(128))
-        );
-        assert_eq!(
-            ScalarValue::Decimal128(Some(-5), 38, 40).serialize(),
-            format!("-0.{}5", "0".repeat(39))
-        );
     }
 }

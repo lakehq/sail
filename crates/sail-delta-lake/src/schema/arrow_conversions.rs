@@ -20,36 +20,10 @@ use sail_common_datafusion::variant::{
     is_marked_variant_storage_type, is_variant_storage_field, variant_metadata_field,
 };
 
-use crate::schema::mapping::is_column_mapping_metadata_key;
 use crate::spec::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, PrimitiveType, StructField,
     StructType,
 };
-
-pub(crate) fn unshredded_variant_arrow_type() -> ArrowDataType {
-    ArrowDataType::Struct(
-        vec![
-            // Keep Variant identity when scalar folding drops parent metadata.
-            variant_metadata_field(ArrowDataType::Binary, false),
-            ArrowField::new("value", ArrowDataType::Binary, false),
-        ]
-        .into(),
-    )
-}
-
-fn contains_void_delta_type(dt: &DataType) -> bool {
-    match dt {
-        DataType::Primitive(PrimitiveType::Void) => true,
-        DataType::Primitive(_) | DataType::Variant(_) => false,
-        DataType::Struct(st) => st
-            .fields()
-            .any(|field| contains_void_delta_type(field.data_type())),
-        DataType::Array(arr) => contains_void_delta_type(arr.element_type()),
-        DataType::Map(map) => {
-            contains_void_delta_type(map.key_type()) || contains_void_delta_type(map.value_type())
-        }
-    }
-}
 
 // ── Delta → Arrow ────────────────────────────────────────────────────────────
 
@@ -90,9 +64,12 @@ impl TryFrom<&StructField> for ArrowField {
             );
         }
 
-        let arrow_dt = ArrowDataType::try_from(f.data_type())?;
-        let nullable = f.is_nullable() || matches!(arrow_dt, ArrowDataType::Null);
-        Ok(ArrowField::new(f.name(), arrow_dt, nullable).with_metadata(metadata))
+        Ok(ArrowField::new(
+            f.name(),
+            ArrowDataType::try_from(f.data_type())?,
+            f.is_nullable(),
+        )
+        .with_metadata(metadata))
     }
 }
 
@@ -100,8 +77,8 @@ fn is_delta_internal_field_metadata_key(key: &str) -> bool {
     key == SPARK_METADATA_JSON_KEY
         || key == SAIL_SPARK_UDT_METADATA_KEY
         || key == SAIL_SPARK_INTERVAL_METADATA_KEY
-        || key.starts_with("SAIL::spark::")
-        || is_column_mapping_metadata_key(key)
+        || key == ColumnMetadataKey::ColumnMappingId.as_ref()
+        || key == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()
         || key == ColumnMetadataKey::GenerationExpression.as_ref()
         || key == ColumnMetadataKey::CurrentDefault.as_ref()
         || key == ColumnMetadataKey::IdentityStart.as_ref()
@@ -109,8 +86,8 @@ fn is_delta_internal_field_metadata_key(key: &str) -> bool {
         || key == ColumnMetadataKey::IdentityHighWaterMark.as_ref()
         || key == ColumnMetadataKey::IdentityAllowExplicitInsert.as_ref()
         || key == ColumnMetadataKey::TypeChanges.as_ref()
-        || key == "delta.isInternalColumn"
-        || key == "delta.metadataSpec"
+        || key == ColumnMetadataKey::Invariants.as_ref()
+        || key == ColumnMetadataKey::ParquetFieldId.as_ref()
 }
 
 fn metadata_value_to_json(value: &MetadataValue) -> serde_json::Value {
@@ -125,11 +102,6 @@ fn metadata_value_to_json(value: &MetadataValue) -> serde_json::Value {
 impl TryFrom<&ArrayType> for ArrowField {
     type Error = ArrowError;
     fn try_from(a: &ArrayType) -> Result<Self, ArrowError> {
-        if contains_void_delta_type(a.element_type()) {
-            return Err(ArrowError::SchemaError(
-                "[DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE] NullType (VOID) is not supported inside Array".to_string(),
-            ));
-        }
         ArrowField::try_from(&StructField::new(
             "element",
             a.element_type().clone(),
@@ -141,11 +113,6 @@ impl TryFrom<&ArrayType> for ArrowField {
 impl TryFrom<&MapType> for ArrowField {
     type Error = ArrowError;
     fn try_from(m: &MapType) -> Result<Self, ArrowError> {
-        if contains_void_delta_type(m.key_type()) || contains_void_delta_type(m.value_type()) {
-            return Err(ArrowError::SchemaError(
-                "[DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE] NullType (VOID) is not supported inside Map".to_string(),
-            ));
-        }
         let key_field = ArrowField::try_from(&StructField::not_null("key", m.key_type().clone()))?;
         let value_field = ArrowField::try_from(&StructField::new(
             "value",
@@ -182,7 +149,6 @@ impl TryFrom<&DataType> for ArrowDataType {
                     Ok(Self::Timestamp(TimeUnit::Microsecond, Some("UTC".into())))
                 }
                 PrimitiveType::TimestampNtz => Ok(Self::Timestamp(TimeUnit::Microsecond, None)),
-                PrimitiveType::Void => Ok(Self::Null),
             },
             DataType::Struct(s) => Ok(Self::Struct(
                 s.fields()
@@ -197,7 +163,14 @@ impl TryFrom<&DataType> for ArrowDataType {
             )),
             DataType::Variant(_) => {
                 if *t == DataType::unshredded_variant() {
-                    Ok(unshredded_variant_arrow_type())
+                    Ok(Self::Struct(
+                        vec![
+                            // Keep Variant identity when scalar folding drops parent metadata.
+                            variant_metadata_field(ArrowDataType::Binary, false),
+                            ArrowField::new("value", ArrowDataType::Binary, false),
+                        ]
+                        .into(),
+                    ))
                 } else {
                     Err(ArrowError::SchemaError(
                         "Incorrect Variant Schema: only unshredded variant is supported"
@@ -231,23 +204,12 @@ impl TryFrom<ArrowSchemaRef> for StructType {
     }
 }
 
-fn unwrap_encoded_arrow_field(field: &ArrowField) -> std::borrow::Cow<'_, ArrowField> {
-    match field.data_type() {
-        ArrowDataType::Dictionary(_, value_type) => std::borrow::Cow::Owned(
-            unwrap_encoded_arrow_field(&field.clone().with_data_type((**value_type).clone()))
-                .into_owned(),
-        ),
-        _ => std::borrow::Cow::Borrowed(field),
-    }
-}
-
 impl TryFrom<&ArrowField> for StructField {
     type Error = ArrowError;
     fn try_from(arrow_field: &ArrowField) -> Result<Self, ArrowError> {
-        let unwrapped_field = unwrap_encoded_arrow_field(arrow_field);
-        let is_variant = is_variant_storage_field(unwrapped_field.as_ref());
+        let is_variant = is_variant_storage_field(arrow_field);
         let data_type = if is_variant {
-            if !is_unshredded_variant_arrow_type(unwrapped_field.data_type()) {
+            if !is_unshredded_variant_arrow_type(arrow_field.data_type()) {
                 return Err(ArrowError::SchemaError(format!(
                     "Invalid Variant data type for Delta Lake: {}",
                     arrow_field.data_type()
@@ -255,7 +217,7 @@ impl TryFrom<&ArrowField> for StructField {
             }
             DataType::unshredded_variant()
         } else {
-            DataType::try_from(unwrapped_field.data_type())?
+            DataType::try_from(arrow_field.data_type())?
         };
         let mut metadata = HashMap::new();
         if let Some(spark_json) = arrow_field.metadata().get(SPARK_METADATA_JSON_KEY) {
@@ -371,17 +333,13 @@ impl TryFrom<&ArrowDataType> for DataType {
     type Error = ArrowError;
     fn try_from(arrow_datatype: &ArrowDataType) -> Result<Self, ArrowError> {
         match arrow_datatype {
-            ArrowDataType::Null => Ok(DataType::VOID),
             ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View => {
                 Ok(DataType::STRING)
             }
-            ArrowDataType::UInt64 => {
-                DataType::decimal(20, 0).map_err(|e| ArrowError::from_external_error(Box::new(e)))
-            }
-            ArrowDataType::Int64 | ArrowDataType::UInt32 => Ok(DataType::LONG),
-            ArrowDataType::Int32 | ArrowDataType::UInt16 => Ok(DataType::INTEGER),
-            ArrowDataType::Int16 | ArrowDataType::UInt8 => Ok(DataType::SHORT),
-            ArrowDataType::Int8 => Ok(DataType::BYTE),
+            ArrowDataType::Int64 | ArrowDataType::UInt64 => Ok(DataType::LONG),
+            ArrowDataType::Int32 | ArrowDataType::UInt32 => Ok(DataType::INTEGER),
+            ArrowDataType::Int16 | ArrowDataType::UInt16 => Ok(DataType::SHORT),
+            ArrowDataType::Int8 | ArrowDataType::UInt8 => Ok(DataType::BYTE),
             ArrowDataType::Float32 => Ok(DataType::FLOAT),
             ArrowDataType::Float64 => Ok(DataType::DOUBLE),
             ArrowDataType::Boolean => Ok(DataType::BOOLEAN),
@@ -422,15 +380,11 @@ impl TryFrom<&ArrowDataType> for DataType {
             | ArrowDataType::ListView(field)
             | ArrowDataType::LargeList(field)
             | ArrowDataType::LargeListView(field)
-            | ArrowDataType::FixedSizeList(field, _) => {
-                let elem_type = StructField::try_from(field.as_ref())?.data_type;
-                if contains_void_delta_type(&elem_type) {
-                    return Err(ArrowError::SchemaError(
-                        "[DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE] NullType (VOID) is not supported inside Array".to_string(),
-                    ));
-                }
-                Ok(ArrayType::new(elem_type, field.is_nullable()).into())
-            }
+            | ArrowDataType::FixedSizeList(field, _) => Ok(ArrayType::new(
+                StructField::try_from(field.as_ref())?.data_type,
+                field.is_nullable(),
+            )
+            .into()),
             ArrowDataType::Map(field, _) => {
                 let ArrowDataType::Struct(struct_fields) = field.data_type() else {
                     return Err(ArrowError::SchemaError(
@@ -445,11 +399,6 @@ impl TryFrom<&ArrowDataType> for DataType {
                 };
                 let key_type = StructField::try_from(key_field.as_ref())?.data_type;
                 let value_type = StructField::try_from(value_field.as_ref())?.data_type;
-                if contains_void_delta_type(&key_type) || contains_void_delta_type(&value_type) {
-                    return Err(ArrowError::SchemaError(
-                        "[DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE] NullType (VOID) is not supported inside Map".to_string(),
-                    ));
-                }
                 Ok(MapType::new(key_type, value_type, value_field.is_nullable()).into())
             }
             ArrowDataType::Dictionary(_, value_type) => {

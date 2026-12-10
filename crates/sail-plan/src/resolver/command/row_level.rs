@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::Arc;
 
 use datafusion_common::{DataFusionError, TableReference};
@@ -13,91 +12,30 @@ use sail_common_datafusion::catalog::{LakehouseOperation, MetadataPointerAuthori
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, RowLevelTarget, SourceInfo,
 };
+use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakerelation::{LakeRelationResolution, LakeRelationWrite};
-use url::Url;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
-pub(in crate::resolver) fn is_sql_path_identifier(candidate: &str) -> bool {
-    Path::new(candidate).is_absolute()
-        || candidate.contains(":/")
-        || candidate.starts_with("./")
-        || candidate.starts_with("../")
-        || candidate.contains(['/', '\\'])
-        || Url::parse(candidate).is_ok_and(|u| !u.cannot_be_a_base() && u.scheme().len() > 1)
-}
-
-fn is_missing_lake_path_std_error(
-    mut err: &(dyn std::error::Error + 'static),
-    depth: usize,
-) -> bool {
-    use datafusion_common::arrow::error::ArrowError;
-    use sail_common_datafusion::error::{NonRetryableError, ReadPathError};
-
-    for _ in 0..depth {
-        if let Some(read_err) = err.downcast_ref::<ReadPathError>() {
-            return matches!(
-                read_err,
+pub(super) fn is_missing_lake_path_error(err: &DataFusionError) -> bool {
+    match err.find_root() {
+        DataFusionError::External(e) => e.downcast_ref::<ReadPathError>().is_some_and(|e| {
+            matches!(
+                e,
                 ReadPathError::PathNotFound(_)
                     | ReadPathError::DeltaTableNotFound(_)
                     | ReadPathError::IcebergTableNotFound(_)
-            );
+            )
+        }),
+        DataFusionError::ObjectStore(e) => {
+            matches!(e.as_ref(), object_store::Error::NotFound { .. })
         }
-        if let Some(os_err) = err.downcast_ref::<object_store::Error>() {
-            return matches!(os_err, object_store::Error::NotFound { .. });
-        }
-        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-            return io_err.kind() == std::io::ErrorKind::NotFound;
-        }
-        if let Some(df_err) = err.downcast_ref::<DataFusionError>() {
-            return is_missing_lake_path_df_error(df_err, depth.saturating_sub(1));
-        }
-        if let Some(arrow_err) = err.downcast_ref::<ArrowError>() {
-            return match arrow_err {
-                ArrowError::ExternalError(ext) => {
-                    is_missing_lake_path_std_error(ext.as_ref(), depth.saturating_sub(1))
-                }
-                ArrowError::IoError(_, io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
-                _ => false,
-            };
-        }
-        if let Some(nr) = err.downcast_ref::<NonRetryableError>() {
-            return is_missing_lake_path_std_error(nr.0.as_ref(), depth.saturating_sub(1));
-        }
-        let Some(source) = err.source() else {
-            return false;
-        };
-        err = source;
-    }
-    false
-}
-
-fn is_missing_lake_path_df_error(err: &DataFusionError, depth: usize) -> bool {
-    if depth == 0 {
-        return false;
-    }
-    match err {
-        DataFusionError::ObjectStore(os_err) => {
-            matches!(os_err.as_ref(), object_store::Error::NotFound { .. })
-        }
-        DataFusionError::IoError(io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
-        DataFusionError::External(ext) => is_missing_lake_path_std_error(ext.as_ref(), depth),
-        DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => {
-            is_missing_lake_path_df_error(inner, depth - 1)
-        }
-        DataFusionError::Shared(inner) => is_missing_lake_path_df_error(inner, depth - 1),
-        DataFusionError::ArrowError(arrow_err, _) => {
-            is_missing_lake_path_std_error(arrow_err.as_ref(), depth)
-        }
+        DataFusionError::IoError(e) => e.kind() == std::io::ErrorKind::NotFound,
         _ => false,
     }
-}
-
-pub(in crate::resolver) fn is_missing_lake_path_datafusion_error(err: &DataFusionError) -> bool {
-    is_missing_lake_path_df_error(err, 16)
 }
 
 impl PlanResolver<'_> {
@@ -145,62 +83,46 @@ impl PlanResolver<'_> {
         )?))
     }
 
-    async fn resolve_direct_lake_path_row_level_target(
-        &self,
-        table: &spec::ObjectName,
-        state: &mut PlanResolverState,
-    ) -> PlanResult<Option<RowLevelTarget>> {
-        let [format, path] = table.parts() else {
-            return Ok(None);
-        };
-        if !is_sql_path_identifier(path.as_ref()) {
-            return Ok(None);
-        }
-        let format = format.as_ref().to_ascii_lowercase();
-        let registry = self.ctx.extension::<DataSourceRegistry>()?;
-        let Ok(lake_source) = registry.get_lake_source(&format) else {
-            return Ok(None);
-        };
-        let location = path.as_ref().to_string();
-        let metadata = lake_source
-            .infer_metadata(
-                &self.ctx.state(),
-                SourceInfo {
-                    paths: vec![location.clone()],
-                    lakehouse_table: None,
-                    schema: None,
-                    constraints: Default::default(),
-                    partition_by: vec![],
-                    bucket_by: None,
-                    sort_order: vec![],
-                    options: vec![],
-                    read_case_sensitive: self.config.case_sensitive,
-                    snapshot_pins: state.existing_lake_snapshot_pins(),
-                },
-            )
-            .await?;
-        Ok(Some(RowLevelTarget {
-            table_name: table.clone().into(),
-            format,
-            location,
-            partition_by: metadata
-                .partition_by
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| f.column)
-                .collect(),
-            options: vec![OptionLayer::TablePropertyList {
-                items: metadata.properties,
-            }],
-            lakehouse_table: None,
-        }))
-    }
-
     pub(super) async fn resolve_row_level_target(
         &self,
         table: &spec::ObjectName,
         state: &mut PlanResolverState,
     ) -> PlanResult<RowLevelTarget> {
+        if let [format, path] = table.parts() {
+            let format = format.as_ref().to_ascii_lowercase();
+            let registry = self.ctx.extension::<DataSourceRegistry>()?;
+            if let Ok(lake_source) = registry.get_lake_source(&format) {
+                let location = path.as_ref().to_string();
+                let metadata = lake_source
+                    .infer_metadata(
+                        &self.ctx.state(),
+                        SourceInfo {
+                            paths: vec![location.clone()],
+                            lakehouse_table: None,
+                            schema: None,
+                            constraints: Default::default(),
+                            partition_by: vec![],
+                            bucket_by: None,
+                            sort_order: vec![],
+                            options: vec![],
+                            read_case_sensitive: self.config.case_sensitive,
+                            snapshot_pins: state.existing_lake_snapshot_pins(),
+                        },
+                    )
+                    .await?;
+                return Ok(RowLevelTarget {
+                    table_name: table.clone().into(),
+                    format,
+                    location,
+                    partition_by: vec![],
+                    options: vec![OptionLayer::TablePropertyList {
+                        items: metadata.properties,
+                    }],
+                    lakehouse_table: None,
+                });
+            }
+        }
+
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
         let table_name: Vec<String> = table.clone().into();
         // The target shares the catalog lookup of its scan and of the other reads in the
@@ -228,63 +150,21 @@ impl PlanResolver<'_> {
                         CatalogError::NotFound(_, _)
                         | CatalogError::NotSupported(_)
                         | CatalogError::InvalidArgument(_),
-                    ) => {
-                        if let Some(target) = self
-                            .resolve_direct_lake_path_row_level_target(table, state)
-                            .await?
-                        {
-                            return Ok(target);
-                        }
-                        return Err(error.into());
-                    }
-                    Err(base_error) => {
-                        if let Some(target) = self
-                            .resolve_direct_lake_path_row_level_target(table, state)
-                            .await?
-                        {
-                            return Ok(target);
-                        }
-                        return Err(base_error.into());
-                    }
+                    ) => return Err(error.into()),
+                    Err(base_error) => return Err(base_error.into()),
                 };
                 let TableKind::Table { format, .. } = &base_lookup.0.kind else {
-                    if let Some(target) = self
-                        .resolve_direct_lake_path_row_level_target(table, state)
-                        .await?
-                    {
-                        return Ok(target);
-                    }
                     return Err(error.into());
                 };
                 let registry = self.ctx.extension::<DataSourceRegistry>()?;
                 let Some(lake_source) = registry.get_lake_source_if_supported(format)? else {
-                    if let Some(target) = self
-                        .resolve_direct_lake_path_row_level_target(table, state)
-                        .await?
-                    {
-                        return Ok(target);
-                    }
                     return Err(error.into());
                 };
                 let Some(relation_provider) = lake_source.relation_provider() else {
-                    if let Some(target) = self
-                        .resolve_direct_lake_path_row_level_target(table, state)
-                        .await?
-                    {
-                        return Ok(target);
-                    }
                     return Err(error.into());
                 };
                 match relation_provider.resolve_relation(candidate_name) {
-                    LakeRelationResolution::Unrecognized => {
-                        if let Some(target) = self
-                            .resolve_direct_lake_path_row_level_target(table, state)
-                            .await?
-                        {
-                            return Ok(target);
-                        }
-                        return Err(error.into());
-                    }
+                    LakeRelationResolution::Unrecognized => return Err(error.into()),
                     LakeRelationResolution::Unsupported { reason } => {
                         return Err(PlanError::unsupported(reason));
                     }
@@ -298,15 +178,7 @@ impl PlanResolver<'_> {
                     },
                 }
             }
-            Err(error) => {
-                if let Some(target) = self
-                    .resolve_direct_lake_path_row_level_target(table, state)
-                    .await?
-                {
-                    return Ok(target);
-                }
-                return Err(error.into());
-            }
+            Err(error) => return Err(error.into()),
         };
         let (status, resolved) = lookup.as_ref();
         match &status.kind {
@@ -379,7 +251,7 @@ impl PlanResolver<'_> {
                                 });
                             (merged_props, part_cols)
                         }
-                        Err(err) if is_missing_lake_path_datafusion_error(&err) => (
+                        Err(err) if is_missing_lake_path_error(&err) => (
                             properties.clone(),
                             partition_by.iter().map(|f| f.column.clone()).collect(),
                         ),

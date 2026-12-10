@@ -10,7 +10,7 @@ use datafusion_common::{Result as DataFusionResult, plan_datafusion_err};
 use object_store::ObjectStore;
 use object_store::multipart::MultipartStore;
 use sail_common_datafusion::catalog::{
-    StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_key,
+    StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_scheme,
 };
 use url::Url;
 
@@ -37,8 +37,9 @@ pub(super) struct StoreMap {
 
 impl StoreMap {
     pub(super) fn get_by_url(&self, location: &Url) -> Option<&Arc<PrefixRoutingObjectStore>> {
-        let (scheme, authority) = canonical_storage_key(location);
-        self.by_scheme.get(scheme.as_str())?.get(authority.as_str())
+        let scheme = canonical_storage_scheme(location.scheme());
+        let authority = location.authority();
+        self.by_scheme.get(scheme.as_ref())?.get(authority)
     }
 
     pub(super) fn get(&self, key: &StoreKey) -> Option<&Arc<PrefixRoutingObjectStore>> {
@@ -308,27 +309,11 @@ impl BuiltDriverRoute {
 
 struct SplitNotIssuedOverlay<'a> {
     owner: &'a TableOwnerKey,
-    targets: &'a [StorageRouteTarget],
+    session_key: &'a SessionRouteKey,
+    target: &'a StorageRouteTarget,
     incoming_access: StorageAccess,
     reason: &'a str,
     ttl: Option<Duration>,
-}
-
-fn dedup_targets(targets: Vec<StorageRouteTarget>) -> Vec<StorageRouteTarget> {
-    let mut deduped = Vec::with_capacity(targets.len());
-    let mut place_indices: HashMap<CanonicalPlace, usize> = HashMap::new();
-    for target in targets {
-        let place = target.canonical_place();
-        if let Some(&idx) = place_indices.get(&place) {
-            if let Some(slot) = deduped.get_mut(idx) {
-                *slot = target;
-            }
-        } else {
-            place_indices.insert(place, deduped.len());
-            deduped.push(target);
-        }
-    }
-    deduped
 }
 
 fn validate_initial_credential(credential: &StorageCredential) -> DataFusionResult<()> {
@@ -595,53 +580,40 @@ impl VendedObjectStores {
         self.install_entries(owner, prepared, None)
     }
 
-    pub(super) fn install_all_read_with_write_not_issued_impl(
+    pub(super) fn install_read_with_write_not_issued_impl(
         &self,
         owner: &TableOwnerKey,
-        mut read_entries: Vec<ScopedRouteInstall>,
+        mut read_entry: ScopedRouteInstall,
         write_reason: String,
         ttl: Option<Duration>,
     ) -> DataFusionResult<u64> {
-        if read_entries.is_empty() {
-            return Ok(self.owner_generation(owner).unwrap_or(0));
-        }
-        for read_entry in &mut read_entries {
-            match &mut read_entry.kind {
-                ScopedRouteInstallKind::Vended { initial, .. } => {
-                    initial.access = StorageAccess::Read;
-                }
-                ScopedRouteInstallKind::DefaultStore => {
-                    return Err(plan_datafusion_err!(
-                        "cannot install a default-store shadow route with a write-not-issued overlay"
-                    ));
-                }
+        match &mut read_entry.kind {
+            ScopedRouteInstallKind::Vended { initial, .. } => {
+                initial.access = StorageAccess::Read;
+            }
+            ScopedRouteInstallKind::DefaultStore => {
+                return Err(plan_datafusion_err!(
+                    "cannot install a default-store shadow route with a write-not-issued overlay"
+                ));
             }
         }
-        let prepared = prepare_install_entries(read_entries)?;
+        let prepared = prepare_install_entries(vec![read_entry])?;
         self.install_entries(owner, prepared, Some((write_reason, ttl)))
     }
 
-    pub(super) fn install_all_split_not_issued_impl(
+    pub(super) fn install_split_not_issued_impl(
         &self,
         owner: &TableOwnerKey,
-        targets: Vec<StorageRouteTarget>,
+        target: StorageRouteTarget,
         read_reason: String,
         read_ttl: Option<Duration>,
         write_reason: String,
         write_ttl: Option<Duration>,
     ) -> DataFusionResult<u64> {
-        if targets.is_empty() {
-            return Ok(self.owner_generation(owner).unwrap_or(0));
-        }
-        let targets = dedup_targets(targets);
         let mut session_guard = self.session();
         let mut stores = write_unpoisoned(&self.stores);
         let mut pending = PendingRoutingStores::new();
-        let mut resolved = Vec::with_capacity(targets.len());
-        for target in targets {
-            let routing_store = pending.resolve(self, &stores, &target)?;
-            resolved.push((target, routing_store));
-        }
+        let routing_store = pending.resolve(self, &stores, &target)?;
 
         let mut session = PolicyTransitionGuard::enter(&self.policy_version, &mut session_guard);
         pending.commit(self, &mut stores);
@@ -658,45 +630,44 @@ impl VendedObjectStores {
             write_ttl,
             Some(self.policy_change_callback()),
         ));
-        let mut session_routes = Vec::with_capacity(resolved.len());
-        for (target, routing_store) in resolved {
-            routing_store.set_route(
-                target.prefix.clone(),
-                owner.clone(),
-                ReadRouteSpec::NotIssued(Arc::clone(&read_state)),
-                WriteRouteSpec::NotIssued(Arc::clone(&write_state)),
-            );
-            session_routes.push(SessionRoute {
+        routing_store.set_route(
+            target.prefix.clone(),
+            owner.clone(),
+            ReadRouteSpec::NotIssued(Arc::clone(&read_state)),
+            WriteRouteSpec::NotIssued(Arc::clone(&write_state)),
+        );
+        Self::record_owner_routes_locked(
+            &mut session,
+            &self.routes_version,
+            owner,
+            vec![SessionRoute {
                 target,
                 version: 0,
                 kind: SessionRouteKind::SplitNotIssued {
                     read: NotIssuedEntry {
-                        state: Arc::clone(&read_state),
+                        state: read_state,
                         version: 0,
                     },
                     write: NotIssuedEntry {
-                        state: Arc::clone(&write_state),
+                        state: write_state,
                         version: 0,
                     },
                 },
-            });
-        }
-        Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, session_routes);
+            }],
+        );
         Ok(session.bump_owner_generation(owner))
     }
 
-    pub(super) fn install_all_not_issued_impl(
+    pub(super) fn install_not_issued_impl(
         &self,
         owner: &TableOwnerKey,
-        targets: Vec<StorageRouteTarget>,
+        target: StorageRouteTarget,
         access: StorageAccess,
         reason: String,
         ttl: Option<Duration>,
     ) -> DataFusionResult<u64> {
-        if targets.is_empty() {
-            return Ok(self.owner_generation(owner).unwrap_or(0));
-        }
-        let targets = dedup_targets(targets);
+        let place = target.canonical_place();
+        let session_key = (owner.clone(), place.clone());
         let mut session_guard = self.session();
         let mut stores = write_unpoisoned(&self.stores);
         let had_storage_changed = lock_unpoisoned(&self.storage_changed).contains(owner);
@@ -704,8 +675,7 @@ impl VendedObjectStores {
         if !had_storage_changed {
             match access {
                 StorageAccess::ReadWrite => {
-                    let matches_existing_vended = targets.iter().any(|target| {
-                        let place = target.canonical_place();
+                    let matches_existing_vended =
                         session_guard
                             .routes
                             .iter()
@@ -722,8 +692,7 @@ impl VendedObjectStores {
                                                 || target
                                                     .prefix
                                                     .prefix_matches(&route.target.prefix))))
-                            })
-                    });
+                            });
                     if matches_existing_vended {
                         // Overlay `Write` `NotIssued` onto all active vended routes of `owner`,
                         // sharing one `NotIssuedState` without touching warm vended `Read` stores.
@@ -780,7 +749,8 @@ impl VendedObjectStores {
                         &stores,
                         SplitNotIssuedOverlay {
                             owner,
-                            targets: &targets,
+                            session_key: &session_key,
+                            target: &target,
                             incoming_access: StorageAccess::ReadWrite,
                             reason: &reason,
                             ttl,
@@ -795,7 +765,8 @@ impl VendedObjectStores {
                         &stores,
                         SplitNotIssuedOverlay {
                             owner,
-                            targets: &targets,
+                            session_key: &session_key,
+                            target: &target,
                             incoming_access: StorageAccess::Read,
                             reason: &reason,
                             ttl,
@@ -810,11 +781,7 @@ impl VendedObjectStores {
         // Cold route, stale single-direction `NotIssued`, moved location, `storage_changed`,
         // or a `Read` decline superseding an existing vended route.
         let mut pending = PendingRoutingStores::new();
-        let mut resolved = Vec::with_capacity(targets.len());
-        for target in targets {
-            let routing_store = pending.resolve(self, &stores, &target)?;
-            resolved.push((target, routing_store));
-        }
+        let routing_store = pending.resolve(self, &stores, &target)?;
 
         let mut session = PolicyTransitionGuard::enter(&self.policy_version, &mut session_guard);
         pending.commit(self, &mut stores);
@@ -826,27 +793,25 @@ impl VendedObjectStores {
             ttl,
             Some(self.policy_change_callback()),
         ));
-        let mut session_routes = Vec::with_capacity(resolved.len());
-        for (target, routing_store) in resolved {
-            routing_store.set_route(
-                target.prefix.clone(),
-                owner.clone(),
-                ReadRouteSpec::NotIssued(Arc::clone(&state)),
-                WriteRouteSpec::NotIssued(Arc::clone(&state)),
-            );
-            session_routes.push(SessionRoute {
+        routing_store.set_route(
+            target.prefix.clone(),
+            owner.clone(),
+            ReadRouteSpec::NotIssued(Arc::clone(&state)),
+            WriteRouteSpec::NotIssued(Arc::clone(&state)),
+        );
+        Self::record_owner_routes_locked(
+            &mut session,
+            &self.routes_version,
+            owner,
+            vec![SessionRoute {
                 target,
                 version: 0,
                 kind: SessionRouteKind::NotIssued {
                     access,
-                    entry: NotIssuedEntry {
-                        state: Arc::clone(&state),
-                        version: 0,
-                    },
+                    entry: NotIssuedEntry { state, version: 0 },
                 },
-            });
-        }
-        Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, session_routes);
+            }],
+        );
         Ok(session.bump_owner_generation(owner))
     }
 
@@ -1292,99 +1257,78 @@ impl VendedObjectStores {
     ) -> Option<u64> {
         let SplitNotIssuedOverlay {
             owner,
-            targets,
+            session_key,
+            target,
             incoming_access,
             reason,
             ttl,
         } = overlay;
-        if targets.is_empty() {
-            return None;
-        }
-        let existing_owner_count = session_guard
-            .routes
-            .keys()
-            .filter(|(route_owner, _)| route_owner == owner)
-            .count();
-        if existing_owner_count != targets.len() {
-            return None;
-        }
-        let mut prepared_targets = Vec::with_capacity(targets.len());
-        for target in targets {
-            let session_key = (owner.clone(), target.canonical_place());
-            let preserved = session_guard.routes.get(&session_key).and_then(|route| {
-                let entry = match (&route.kind, incoming_access) {
-                    (
-                        SessionRouteKind::NotIssued {
-                            access: StorageAccess::Read,
-                            entry,
-                        },
-                        StorageAccess::ReadWrite,
-                    )
-                    | (
-                        SessionRouteKind::SplitNotIssued { read: entry, .. },
-                        StorageAccess::ReadWrite,
-                    )
-                    | (
-                        SessionRouteKind::NotIssued {
-                            access: StorageAccess::ReadWrite,
-                            entry,
-                        },
-                        StorageAccess::Read,
-                    )
-                    | (
-                        SessionRouteKind::SplitNotIssued { write: entry, .. },
-                        StorageAccess::Read,
-                    ) => Some(entry),
-                    _ => None,
-                }?;
-                entry.state.is_active().then(|| entry.clone())
-            })?;
-            let store = stores.get_by_url(&target.store_url)?;
-            prepared_targets.push((session_key, target, preserved, store));
-        }
-
+        let preserved = session_guard.routes.get(session_key).and_then(|route| {
+            let entry = match (&route.kind, incoming_access) {
+                (
+                    SessionRouteKind::NotIssued {
+                        access: StorageAccess::Read,
+                        entry,
+                    },
+                    StorageAccess::ReadWrite,
+                )
+                | (
+                    SessionRouteKind::SplitNotIssued { read: entry, .. },
+                    StorageAccess::ReadWrite,
+                )
+                | (
+                    SessionRouteKind::NotIssued {
+                        access: StorageAccess::ReadWrite,
+                        entry,
+                    },
+                    StorageAccess::Read,
+                )
+                | (SessionRouteKind::SplitNotIssued { write: entry, .. }, StorageAccess::Read) => {
+                    Some(entry)
+                }
+                _ => None,
+            }?;
+            entry.state.is_active().then(|| entry.clone())
+        })?;
+        let store = stores.get_by_url(&target.store_url)?;
         let mut session = PolicyTransitionGuard::enter(&self.policy_version, session_guard);
         let new_state = Arc::new(NotIssuedState::new(
             reason.to_string(),
             ttl,
             Some(self.policy_change_callback()),
         ));
-        for (_, target, _, store) in &prepared_targets {
-            let updated = match incoming_access {
-                StorageAccess::ReadWrite => store.update_write_side(
-                    &target.prefix,
-                    owner,
-                    WriteRouteSpec::NotIssued(Arc::clone(&new_state)),
-                ),
-                StorageAccess::Read => store.update_read_side(
-                    &target.prefix,
-                    owner,
-                    ReadRouteSpec::NotIssued(Arc::clone(&new_state)),
-                ),
-            };
-            if !updated {
-                return None;
-            }
+        let updated = match incoming_access {
+            StorageAccess::ReadWrite => store.update_write_side(
+                &target.prefix,
+                owner,
+                WriteRouteSpec::NotIssued(Arc::clone(&new_state)),
+            ),
+            StorageAccess::Read => store.update_read_side(
+                &target.prefix,
+                owner,
+                ReadRouteSpec::NotIssued(Arc::clone(&new_state)),
+            ),
+        };
+        if !updated {
+            return None;
         }
         let next_version = session.version.saturating_add(1);
-        for (session_key, _, preserved, _) in prepared_targets {
-            let route = session.routes.get_mut(&session_key)?;
-            let new_entry = NotIssuedEntry {
-                state: Arc::clone(&new_state),
-                version: next_version,
-            };
-            route.kind = match incoming_access {
-                StorageAccess::ReadWrite => SessionRouteKind::SplitNotIssued {
-                    read: preserved,
-                    write: new_entry,
-                },
-                StorageAccess::Read => SessionRouteKind::SplitNotIssued {
-                    read: new_entry,
-                    write: preserved,
-                },
-            };
-            route.version = next_version;
-        }
+        let route = session.routes.get_mut(session_key)?;
+        let new_entry = NotIssuedEntry {
+            state: new_state,
+            version: next_version,
+        };
+        route.kind = match incoming_access {
+            StorageAccess::ReadWrite => SessionRouteKind::SplitNotIssued {
+                read: preserved,
+                write: new_entry,
+            },
+            StorageAccess::Read => SessionRouteKind::SplitNotIssued {
+                read: new_entry,
+                write: preserved,
+            },
+        };
+        route.version = next_version;
         session.version = next_version;
         session.snapshot = None;
         self.routes_version.store(next_version, Ordering::Release);

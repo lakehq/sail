@@ -121,8 +121,26 @@ pub(crate) fn create_add(
     file_metadata: &ParquetMetaData,
     selection: &StatsSelection<'_>,
     repeated_null_counts: &HashMap<ColumnName, u64>,
+) -> Result<Add, DeltaTableError> {
+    create_add_with_float_bounds(
+        partition_values,
+        path,
+        size,
+        file_metadata,
+        selection,
+        repeated_null_counts,
+        &HashMap::new(),
+    )
+}
+
+pub(crate) fn create_add_with_float_bounds(
+    partition_values: &IndexMap<String, ScalarValue>,
+    path: String,
+    size: i64,
+    file_metadata: &ParquetMetaData,
+    selection: &StatsSelection<'_>,
+    repeated_null_counts: &HashMap<ColumnName, u64>,
     float_bounds: &HashMap<ColumnName, FloatStatBounds>,
-    void_null_paths: &[ColumnName],
 ) -> Result<Add, DeltaTableError> {
     let stats = stats_from_file_metadata(
         partition_values,
@@ -130,7 +148,6 @@ pub(crate) fn create_add(
         selection,
         repeated_null_counts,
         float_bounds,
-        void_null_paths,
     )?;
     let stats_string = stats
         .to_json_string()
@@ -177,7 +194,6 @@ fn stats_from_file_metadata(
     selection: &StatsSelection<'_>,
     repeated_null_counts: &HashMap<ColumnName, u64>,
     float_bounds: &HashMap<ColumnName, FloatStatBounds>,
-    void_null_paths: &[ColumnName],
 ) -> Result<Stats, DeltaTableError> {
     let schema_descriptor = file_metadata.file_metadata().schema_descr();
     let row_group_metadata: Vec<RowGroupMetaData> = file_metadata.row_groups().to_vec();
@@ -190,7 +206,6 @@ fn stats_from_file_metadata(
         selection,
         repeated_null_counts,
         float_bounds,
-        void_null_paths,
     )
 }
 
@@ -202,7 +217,6 @@ fn stats_from_metadata(
     selection: &StatsSelection<'_>,
     repeated_null_counts: &HashMap<ColumnName, u64>,
     float_bounds: &HashMap<ColumnName, FloatStatBounds>,
-    void_null_paths: &[ColumnName],
 ) -> Result<Stats, DeltaTableError> {
     let stats_excluded_columns = selection.stats_excluded_columns;
     let mut min_values: HashMap<String, ColumnValueStat> = HashMap::new();
@@ -316,34 +330,6 @@ fn stats_from_metadata(
         };
         for idx in 0..limit {
             handle_column(idx, true)?;
-        }
-    }
-
-    for void_path in void_null_paths {
-        let Some(top_level) = void_path.path().first() else {
-            continue;
-        };
-        if partition_values.contains_key(top_level) || stats_excluded_columns.contains(top_level) {
-            continue;
-        }
-        let include = if let Some(selected_cols) = selection.selected_stats_columns {
-            selected_cols.iter().any(|col| {
-                !col.is_repeated_container
-                    && physical_path_eq(void_path.path(), col.physical_path.path())
-            })
-        } else if let Some(stats_cols) = selection.stats_columns {
-            !stats_cols.is_empty()
-                && stats_cols.iter().any(|configured| {
-                    column_path_starts_with(void_path.path(), configured.path(), true)
-                })
-        } else {
-            match selection.num_indexed_cols.limit() {
-                None => true,
-                Some(limit) => usize::try_from(limit).is_ok_and(|limit| limit > num_columns),
-            }
-        };
-        if include {
-            insert_count_stat(&mut null_count, void_path.path(), num_rows)?;
         }
     }
 
@@ -869,58 +855,28 @@ impl TryFrom<StatsScalar> for StatValue {
     }
 }
 
-fn stats_scalar_min(lhs: StatsScalar, rhs: StatsScalar) -> StatsScalar {
+fn stats_scalar_extreme(lhs: StatsScalar, rhs: StatsScalar, is_min: bool) -> StatsScalar {
     match (&lhs, &rhs) {
         (StatsScalar::Float32(l), StatsScalar::Float32(r)) => {
-            let l = canonicalize_nan_f32(*l);
-            let r = canonicalize_nan_f32(*r);
-            if l.total_cmp(&r).is_le() {
-                StatsScalar::Float32(l)
+            let (l, r) = (canonicalize_nan_f32(*l), canonicalize_nan_f32(*r));
+            let take_lhs = if is_min {
+                l.total_cmp(&r).is_le()
             } else {
-                StatsScalar::Float32(r)
-            }
+                l.total_cmp(&r).is_ge()
+            };
+            StatsScalar::Float32(if take_lhs { l } else { r })
         }
         (StatsScalar::Float64(l), StatsScalar::Float64(r)) => {
-            let l = canonicalize_nan_f64(*l);
-            let r = canonicalize_nan_f64(*r);
-            if l.total_cmp(&r).is_le() {
-                StatsScalar::Float64(l)
+            let (l, r) = (canonicalize_nan_f64(*l), canonicalize_nan_f64(*r));
+            let take_lhs = if is_min {
+                l.total_cmp(&r).is_le()
             } else {
-                StatsScalar::Float64(r)
-            }
+                l.total_cmp(&r).is_ge()
+            };
+            StatsScalar::Float64(if take_lhs { l } else { r })
         }
         _ => {
-            if lhs < rhs {
-                lhs
-            } else {
-                rhs
-            }
-        }
-    }
-}
-
-fn stats_scalar_max(lhs: StatsScalar, rhs: StatsScalar) -> StatsScalar {
-    match (&lhs, &rhs) {
-        (StatsScalar::Float32(l), StatsScalar::Float32(r)) => {
-            let l = canonicalize_nan_f32(*l);
-            let r = canonicalize_nan_f32(*r);
-            if l.total_cmp(&r).is_ge() {
-                StatsScalar::Float32(l)
-            } else {
-                StatsScalar::Float32(r)
-            }
-        }
-        (StatsScalar::Float64(l), StatsScalar::Float64(r)) => {
-            let l = canonicalize_nan_f64(*l);
-            let r = canonicalize_nan_f64(*r);
-            if l.total_cmp(&r).is_ge() {
-                StatsScalar::Float64(l)
-            } else {
-                StatsScalar::Float64(r)
-            }
-        }
-        _ => {
-            if lhs > rhs {
+            if (is_min && lhs < rhs) || (!is_min && lhs > rhs) {
                 lhs
             } else {
                 rhs
@@ -984,12 +940,12 @@ impl AddAssign for AggregatedStats {
             self.max = None;
         } else {
             self.min = match (self.min.take(), rhs.min) {
-                (Some(lhs), Some(rhs)) => Some(stats_scalar_min(lhs, rhs)),
+                (Some(lhs), Some(rhs)) => Some(stats_scalar_extreme(lhs, rhs, true)),
                 (Some(x), None) | (None, Some(x)) => Some(x),
                 (None, None) => None,
             };
             self.max = match (self.max.take(), rhs.max) {
-                (Some(lhs), Some(rhs)) => Some(stats_scalar_max(lhs, rhs)),
+                (Some(lhs), Some(rhs)) => Some(stats_scalar_extreme(lhs, rhs, false)),
                 (Some(x), None) | (None, Some(x)) => Some(x),
                 (None, None) => None,
             };

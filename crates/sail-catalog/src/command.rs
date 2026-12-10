@@ -498,7 +498,7 @@ impl CatalogCommand {
                         comment: options.comment,
                         partition_by: options.partition_by,
                         cluster_by: options.cluster_by,
-                        properties: plan.properties,
+                        properties: options.properties,
                         replace: true,
                         lakehouse_table: Some(plan.execution),
                         delta_create: Some(DeltaCreateOptions {
@@ -604,9 +604,6 @@ impl CatalogCommand {
                 else {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
-                let is_write_precondition = options.is_write_precondition;
-                let original_columns = options.columns.clone();
-                let original_cluster_by = options.cluster_by.clone();
                 let (status, initial_credentials) = if let Some(create_commit) = created_metadata {
                     let staging_table_id = create_plan
                         .staged
@@ -667,18 +664,6 @@ impl CatalogCommand {
                     initial_credentials,
                 )
                 .await?;
-                if !existed_before && !is_write_precondition {
-                    prepare_created_table_storage_metadata(
-                        ctx,
-                        manager,
-                        &table,
-                        &status,
-                        &create_plan,
-                        &original_columns,
-                        original_cluster_by,
-                    )
-                    .await?;
-                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CloneTable {
@@ -1696,40 +1681,10 @@ async fn prepare_create_table_storage_metadata(
     let metadata = materialize_lake_source_create_metadata(ctx, &options.format, info).await?;
     let created_metadata = metadata.created_metadata;
     if let Some(schema) = metadata.schema {
-        use sail_common::utils::string::spark_case_insensitive_name_key;
-        let declared_columns = std::mem::take(&mut options.columns);
-        let mut declared_by_lower: std::collections::HashMap<String, &CreateTableColumnOptions> =
-            std::collections::HashMap::with_capacity(declared_columns.len());
-        for col in &declared_columns {
-            declared_by_lower
-                .entry(spark_case_insensitive_name_key(&col.name))
-                .or_insert(col);
-        }
         options.columns = schema
             .fields()
             .iter()
-            .map(|field| {
-                let mut col = CreateTableColumnOptions::from(field.as_ref());
-                if !sail_common_datafusion::variant::is_variant_storage_field(field.as_ref()) {
-                    let declared = declared_columns
-                        .iter()
-                        .find(|c| c.name == *field.name())
-                        .or_else(|| {
-                            declared_by_lower
-                                .get(&spark_case_insensitive_name_key(field.name()))
-                                .copied()
-                        });
-                    if let Some(declared) = declared {
-                        col.data_type =
-                            sail_common_datafusion::lakesource::preserve_declared_timestamp_timezone(
-                                &declared.data_type,
-                                &col.data_type,
-                                false,
-                            );
-                    }
-                }
-                col
-            })
+            .map(|field| CreateTableColumnOptions::from(field.as_ref()))
             .collect();
     }
     if let Some(partition_by) = metadata.partition_by {
@@ -1762,92 +1717,6 @@ async fn prepare_create_table_storage_metadata(
         created_metadata,
         cleanup_guard,
     }))
-}
-
-async fn prepare_created_table_storage_metadata(
-    ctx: &TaskContext,
-    manager: &CatalogManager,
-    table: &[String],
-    status: &sail_common_datafusion::catalog::TableStatus,
-    create_plan: &LakehouseCreatePlan,
-    original_columns: &[CreateTableColumnOptions],
-    original_cluster_by: Option<Vec<Vec<String>>>,
-) -> CatalogResult<()> {
-    let LakehouseCreateMaterialization::AfterCatalogLakeSource { mode, .. } =
-        &create_plan.materialization
-    else {
-        return Ok(());
-    };
-    let sail_common_datafusion::catalog::TableKind::Table {
-        columns,
-        comment,
-        location: Some(location),
-        format,
-        partition_by,
-        properties,
-        is_external,
-        ..
-    } = &status.kind
-    else {
-        return Ok(());
-    };
-
-    if matches!(
-        *mode,
-        crate::provider::LakeSourceCreateMetadataMode::PathManaged
-    ) && *is_external
-    {
-        return Ok(());
-    }
-    let lakehouse_table = match *mode {
-        crate::provider::LakeSourceCreateMetadataMode::PathManaged => None,
-        crate::provider::LakeSourceCreateMetadataMode::CatalogCoordinated => {
-            let resolved = manager
-                .resolve_lakehouse_table_status(
-                    table,
-                    status,
-                    sail_common_datafusion::catalog::LakehouseOperation::Create,
-                )
-                .await?;
-            install_table_storage_credentials(
-                ctx,
-                table,
-                &resolved,
-                resolved.initial_credentials.clone(),
-            )
-            .await?;
-            Some(resolved.execution)
-        }
-    };
-
-    let columns = if !original_columns.is_empty() {
-        original_columns
-            .iter()
-            .map(LakeSourceCreateTableColumn::from)
-            .collect()
-    } else {
-        columns
-            .iter()
-            .map(LakeSourceCreateTableColumn::from)
-            .collect()
-    };
-    materialize_lake_source_create_metadata(
-        ctx,
-        format,
-        LakeSourceCreateTableInfo {
-            path: location.clone(),
-            columns,
-            comment: comment.clone(),
-            partition_by: partition_by.clone(),
-            cluster_by: original_cluster_by,
-            properties: properties.clone(),
-            replace: false,
-            lakehouse_table,
-            delta_create: None,
-        },
-    )
-    .await
-    .map(|_| ())
 }
 
 async fn hydrate_lakehouse_table_metadata(

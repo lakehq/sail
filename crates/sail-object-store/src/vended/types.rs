@@ -41,9 +41,9 @@ impl TableOwnerKey {
             (
                 namespace
                     .into_iter()
-                    .map(|segment| segment.as_ref().to_lowercase())
+                    .map(|segment| segment.as_ref().to_ascii_lowercase())
                     .collect(),
-                table.as_ref().to_lowercase(),
+                table.as_ref().to_ascii_lowercase(),
             )
         } else {
             (
@@ -107,7 +107,7 @@ impl TableOwnerKey {
             .zip(namespace.iter())
             .all(|(lhs, rhs)| {
                 if case_insensitive {
-                    lhs.to_lowercase() == rhs.to_lowercase()
+                    lhs.eq_ignore_ascii_case(rhs)
                 } else {
                     lhs == rhs
                 }

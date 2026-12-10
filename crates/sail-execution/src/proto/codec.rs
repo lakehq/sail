@@ -109,9 +109,7 @@ use prost::Message;
 use sail_cache::scope::ScopedParquetFileReaderFactory;
 use sail_catalog_system::physical_plan::SystemTableExec;
 use sail_common::spec::SparkIntervalMetadata;
-use sail_common_datafusion::array::record_batch::{
-    StructFieldMatchMode, WriteContainerAlignUdf, read_record_batches, write_record_batches,
-};
+use sail_common_datafusion::array::record_batch::{read_record_batches, write_record_batches};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, PartitionTransform,
 };
@@ -4818,17 +4816,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let target_type = self.try_decode_data_type(&target_type)?;
                 return Ok(Arc::new(ScalarUDF::from(StructRename::new(target_type))));
             }
-            UdfKind::WriteContainerAlign(r#gen::WriteContainerAlignUdf {
-                target,
-                mode,
-                session_timezone,
-            }) => {
-                return Ok(Arc::new(ScalarUDF::from(WriteContainerAlignUdf::new(
-                    try_decode_field_ref(&target)?,
-                    StructFieldMatchMode::from_proto_u32(mode)?,
-                    session_timezone.map(Arc::from),
-                ))));
-            }
         };
         match name {
             "array_element" => Ok(Arc::new(ScalarUDF::from(ArrayElement::new()))),
@@ -5483,12 +5470,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type })
-        } else if let Some(func) = node.inner().downcast_ref::<WriteContainerAlignUdf>() {
-            UdfKind::WriteContainerAlign(r#gen::WriteContainerAlignUdf {
-                target: try_encode_field_ref(func.target())?,
-                mode: func.mode().to_proto_u32(),
-                session_timezone: func.session_timezone().map(|s| s.to_string()),
-            })
         } else {
             return Ok(());
         };

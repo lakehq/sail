@@ -1,29 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::datatypes::{
-    DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, Field, Fields, IntervalUnit, Schema,
+    DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, Field, Fields, IntervalUnit,
     TimeUnit,
 };
 use sail_catalog::error::{CatalogError, CatalogResult};
-use sail_catalog::provider::CreateTableColumnOptions;
 use sail_common::spec::{
     self, SAIL_LIST_FIELD_NAME, SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME,
     SAIL_MAP_VALUE_FIELD_NAME, SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY,
     SPARK_METADATA_JSON_KEY, SparkIntervalMetadata,
 };
-use sail_common::utils::string::delta_col_key;
-use sail_common_datafusion::catalog::CatalogPartitionField;
-use sail_common_datafusion::catalog::delta::{
-    normalize_delta_arrow_field, validate_no_duplicate_delta_arrow_fields,
-};
+use sail_common_datafusion::catalog::delta::normalize_delta_arrow_field;
 use sail_common_datafusion::variant::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
     VARIANT_METADATA_FIELD_NAME, VARIANT_VALUE_FIELD_NAME, VariantType, is_binary_variant_field,
-    is_marked_variant_storage_type, is_variant_storage_field,
-    with_variant_extension_if_marked_storage,
+    is_marked_variant_storage_type, with_variant_extension_if_marked_storage,
 };
 
 use crate::r#gen;
@@ -148,170 +142,6 @@ pub(crate) fn normalize_unity_delta_column_type(
             .collect::<HashMap<_, _>>(),
     );
     normalize_delta_arrow_field(&field).data_type().clone()
-}
-
-fn reject_delta_unsupported_types(data_type: &DataType, is_variant: bool) -> CatalogResult<()> {
-    if is_variant {
-        return Ok(());
-    }
-    match data_type {
-        DataType::Null => Err(CatalogError::NotSupported(
-            "VOID (NullType) columns are not supported in Unity Catalog Delta tables".to_string(),
-        )),
-        DataType::Interval(_) | DataType::Duration(_) => Err(CatalogError::NotSupported(format!(
-            "{data_type:?} type is not supported in Unity Catalog Delta tables"
-        ))),
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::Map(field, _) => reject_delta_unsupported_types(
-            field.data_type(),
-            is_variant_storage_field(field.as_ref()),
-        ),
-        DataType::Dictionary(_, value) => reject_delta_unsupported_types(value.as_ref(), false),
-        DataType::Struct(fields) => {
-            for field in fields.iter() {
-                reject_delta_unsupported_types(
-                    field.data_type(),
-                    is_variant_storage_field(field.as_ref()),
-                )?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn validate_non_empty_physical_delta_type(
-    data_type: &DataType,
-    is_variant: bool,
-) -> CatalogResult<()> {
-    if is_variant {
-        return Ok(());
-    }
-    match data_type {
-        DataType::Struct(fields) => {
-            if fields.is_empty() {
-                return Err(CatalogError::InvalidArgument(
-                    "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] Cannot write Delta table with an empty \
-                     struct"
-                        .to_string(),
-                ));
-            }
-            for field in fields.iter() {
-                validate_non_empty_physical_delta_type(
-                    field.data_type(),
-                    is_variant_storage_field(field.as_ref()),
-                )?;
-            }
-            Ok(())
-        }
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field) => validate_non_empty_physical_delta_type(
-            field.data_type(),
-            is_variant_storage_field(field.as_ref()),
-        ),
-        DataType::Dictionary(_, value) => {
-            validate_non_empty_physical_delta_type(value.as_ref(), false)
-        }
-        DataType::Map(entries, _) => {
-            if let DataType::Struct(fields) = entries.data_type() {
-                if fields.is_empty() {
-                    return Err(CatalogError::InvalidArgument(
-                        "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] Cannot write Delta table with an empty \
-                         struct"
-                            .to_string(),
-                    ));
-                }
-                for field in fields.iter() {
-                    validate_non_empty_physical_delta_type(
-                        field.data_type(),
-                        is_variant_storage_field(field.as_ref()),
-                    )?;
-                }
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Validates a Unity Catalog Delta table schema upfront before allocating staging tables
-/// or writing data files.
-pub(crate) fn validate_unity_delta_schema(
-    columns: &[CreateTableColumnOptions],
-    partition_by: &[CatalogPartitionField],
-    is_write_precondition: bool,
-) -> CatalogResult<()> {
-    let partition_keys: HashSet<String> = partition_by
-        .iter()
-        .map(|p| delta_col_key(p.column.trim()))
-        .collect();
-    let mut normalized_fields = Vec::with_capacity(columns.len());
-    let mut non_partition_physical_cols = 0usize;
-
-    for column in columns {
-        let raw_field = Field::new(&column.name, column.data_type.clone(), column.nullable)
-            .with_metadata(
-                column
-                    .metadata
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect::<HashMap<_, _>>(),
-            );
-        let normalized_field = normalize_delta_arrow_field(&raw_field);
-        normalized_fields.push(normalized_field);
-    }
-
-    if let Err(dup_col) =
-        validate_no_duplicate_delta_arrow_fields(&Schema::new(normalized_fields.clone()))
-    {
-        return Err(CatalogError::InvalidArgument(format!(
-            "[DELTA_DUPLICATE_COLUMNS_FOUND] Found duplicate column(s): {dup_col}"
-        )));
-    }
-
-    for normalized_field in &normalized_fields {
-        let normalized_dt = normalized_field.data_type();
-        let top_is_variant = is_variant_type_with_metadata(
-            normalized_dt,
-            normalized_field
-                .metadata()
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-        );
-        reject_delta_unsupported_types(normalized_dt, top_is_variant)?;
-        validate_unity_column_type(
-            normalized_dt,
-            normalized_field
-                .metadata()
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-        )?;
-
-        let is_partition = partition_keys.contains(&delta_col_key(normalized_field.name().trim()));
-        if is_write_precondition {
-            validate_non_empty_physical_delta_type(normalized_dt, top_is_variant)?;
-            if !is_partition {
-                non_partition_physical_cols = non_partition_physical_cols.saturating_add(1);
-            }
-        }
-    }
-
-    if is_write_precondition && !columns.is_empty() && non_partition_physical_cols == 0 {
-        return Err(CatalogError::InvalidArgument(
-            "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] Cannot write Delta table with no non-partition \
-             physical data columns"
-                .to_string(),
-        ));
-    }
-
-    Ok(())
 }
 
 fn is_arrow_extension_metadata_key(key: &str) -> bool {

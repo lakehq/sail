@@ -1,25 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields,
-};
 use indexmap::IndexSet;
-use sail_common::spec::SPARK_METADATA_JSON_KEY;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::CatalogTableColumnIdentity;
-use sail_common_datafusion::variant::is_variant_storage_field;
 
-use super::delta_col_eq;
-use super::mapping::{
-    annotate_new_fields_for_column_mapping, annotate_schema_for_overwrite, compute_max_column_id,
-};
+use super::mapping::{annotate_new_fields_for_column_mapping, compute_max_column_id};
 use crate::spec::{
     ArrayType, CheckpointPolicy, ColumnMappingMode, ColumnMetadataKey, DataType,
-    DeltaError as DeltaTableError, DeltaResult, MapType, Metadata, MetadataValue, PrimitiveType,
-    Protocol, StructField, StructType, TableFeature, TableProperties, contains_timestampntz,
+    DeltaError as DeltaTableError, DeltaResult, MapType, Metadata, MetadataValue, Protocol,
+    StructField, StructType, TableFeature, TableProperties, contains_timestampntz,
     contains_variant,
 };
 
@@ -74,7 +65,7 @@ fn inject_string_column_metadata(
     let fields = schema.into_fields().map(|field| {
         let Some((_, expr)) = expressions
             .iter()
-            .find(|(k, _)| delta_col_eq(k, &field.name))
+            .find(|(k, _)| k.eq_ignore_ascii_case(&field.name))
         else {
             return field;
         };
@@ -133,7 +124,7 @@ pub(crate) fn inject_identity_columns(
     let fields = schema.into_fields().map(|field| {
         if let Some((_, identity)) = identity_columns
             .iter()
-            .find(|(k, _)| delta_col_eq(k, &field.name))
+            .find(|(k, _)| k.eq_ignore_ascii_case(&field.name))
         {
             let StructField {
                 name,
@@ -218,81 +209,6 @@ pub(crate) fn is_implicit_write_column_feature_key(key: &str) -> bool {
         || key.starts_with("delta.identity.")
 }
 
-pub(crate) fn strip_implicit_column_features_arrow_field(field: &ArrowField) -> ArrowField {
-    fn strip_data_type(data_type: &ArrowDataType) -> ArrowDataType {
-        match data_type {
-            ArrowDataType::Struct(fields) => ArrowDataType::Struct(
-                fields
-                    .iter()
-                    .map(|f| Arc::new(strip_implicit_column_features_arrow_field(f.as_ref())))
-                    .collect::<ArrowFields>(),
-            ),
-            ArrowDataType::List(elem) => ArrowDataType::List(Arc::new(
-                strip_implicit_column_features_arrow_field(elem.as_ref()),
-            )),
-            ArrowDataType::LargeList(elem) => ArrowDataType::LargeList(Arc::new(
-                strip_implicit_column_features_arrow_field(elem.as_ref()),
-            )),
-            ArrowDataType::ListView(elem) => ArrowDataType::ListView(Arc::new(
-                strip_implicit_column_features_arrow_field(elem.as_ref()),
-            )),
-            ArrowDataType::LargeListView(elem) => ArrowDataType::LargeListView(Arc::new(
-                strip_implicit_column_features_arrow_field(elem.as_ref()),
-            )),
-            ArrowDataType::FixedSizeList(elem, len) => ArrowDataType::FixedSizeList(
-                Arc::new(strip_implicit_column_features_arrow_field(elem.as_ref())),
-                *len,
-            ),
-            ArrowDataType::Map(entries, sorted) => ArrowDataType::Map(
-                Arc::new(strip_implicit_column_features_arrow_field(entries.as_ref())),
-                *sorted,
-            ),
-            ArrowDataType::Dictionary(key, val) => {
-                ArrowDataType::Dictionary(key.clone(), Box::new(strip_data_type(val)))
-            }
-            other => other.clone(),
-        }
-    }
-
-    let cleaned_type = if is_variant_storage_field(field) {
-        field.data_type().clone()
-    } else {
-        strip_data_type(field.data_type())
-    };
-    let mut cleaned = if &cleaned_type != field.data_type() {
-        field.clone().with_data_type(cleaned_type)
-    } else {
-        field.clone()
-    };
-    if !cleaned.metadata().is_empty() {
-        let mut meta = cleaned.metadata().clone();
-        let prev_len = meta.len();
-        meta.retain(|k, _| !is_implicit_write_column_feature_key(k));
-        let mut changed = meta.len() != prev_len;
-        if let Some(spark_json) = meta.get(SPARK_METADATA_JSON_KEY)
-            && let Ok(serde_json::Value::Object(mut obj)) =
-                serde_json::from_str::<serde_json::Value>(spark_json)
-        {
-            let obj_len = obj.len();
-            obj.retain(|k, _| !is_implicit_write_column_feature_key(k));
-            if obj.len() != obj_len {
-                changed = true;
-                if obj.is_empty() {
-                    meta.remove(SPARK_METADATA_JSON_KEY);
-                } else if let Ok(serialized) =
-                    serde_json::to_string(&serde_json::Value::Object(obj))
-                {
-                    meta.insert(SPARK_METADATA_JSON_KEY.to_string(), serialized);
-                }
-            }
-        }
-        if changed {
-            cleaned = cleaned.with_metadata(meta);
-        }
-    }
-    cleaned
-}
-
 /// Strip DDL-only column feature metadata (`delta.generationExpression`, `CURRENT_DEFAULT`,
 /// `EXISTS_DEFAULT`, `delta.identity.*`, `delta.typeChanges`) from an implicit query-derived
 /// write or `overwriteSchema = true` schema while preserving `"delta.invariants"`, `"comment"`,
@@ -329,37 +245,6 @@ pub(crate) fn strip_implicit_write_column_feature_metadata(schema: &StructType) 
     }
 
     StructType::new_unchecked(schema.fields().map(strip_field))
-}
-
-/// Replace table schema for `overwriteSchema = true`, stripping implicit DDL column features,
-/// reusing column-mapping `(id, physicalName)` only for unchanged-type fields while keeping
-/// `maxColumnId` monotonic and `metadata.configuration()` (`delta.constraints.*`) intact.
-pub(crate) fn overwrite_table_schema(
-    existing: &StructType,
-    candidate: &StructType,
-    metadata: &Metadata,
-    mode: ColumnMappingMode,
-) -> DeltaResult<(StructType, Metadata)> {
-    let cleaned = strip_implicit_write_column_feature_metadata(candidate);
-    if matches!(mode, ColumnMappingMode::Name | ColumnMappingMode::Id) {
-        let base_max = metadata
-            .configuration()
-            .get("delta.columnMapping.maxColumnId")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
-            .max(compute_max_column_id(existing));
-        let (annotated, last_id) = annotate_schema_for_overwrite(existing, &cleaned, base_max + 1);
-        let new_max = base_max.max(last_id);
-        let meta_with_schema = metadata.clone().with_schema(&annotated)?;
-        let meta_with_max = meta_with_schema.add_config_key(
-            "delta.columnMapping.maxColumnId".to_string(),
-            new_max.to_string(),
-        );
-        Ok((annotated, meta_with_max))
-    } else {
-        let meta = metadata.clone().with_schema(&cleaned)?;
-        Ok((cleaned, meta))
-    }
 }
 
 /// Auto-upgrade protocol during implicit write metadata updates (`mergeSchema = true` /
@@ -442,12 +327,6 @@ pub(crate) fn canonicalize_partition_columns(
         if matches!(field.data_type(), DataType::Variant(_)) {
             return Err(DeltaTableError::schema(format!(
                 "VARIANT column `{}` cannot be used as a partition column",
-                field.name()
-            )));
-        }
-        if matches!(field.data_type(), DataType::Primitive(PrimitiveType::Void)) {
-            return Err(DeltaTableError::schema(format!(
-                "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] VOID column `{}` cannot be used as a partition column",
                 field.name()
             )));
         }

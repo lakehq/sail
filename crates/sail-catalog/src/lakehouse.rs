@@ -186,9 +186,6 @@ pub enum LakehouseCreateMaterialization {
         mode: LakeSourceCreateMetadataMode,
         context: Option<Box<LakehouseExecutionContext>>,
     },
-    AfterCatalogLakeSource {
-        mode: LakeSourceCreateMetadataMode,
-    },
     CatalogNative {
         payload: serde_json::Value,
     },
@@ -353,7 +350,6 @@ pub struct DeltaInPlaceReplaceRequest {
 pub struct DeltaInPlaceReplacePlan {
     pub location: String,
     pub execution: LakehouseExecutionContext,
-    pub properties: Vec<(String, String)>,
     pub existing_catalog_schema: Option<ExistingCatalogSchema>,
     pub initial_credentials: TableStorageCredentialsUpdate,
 }

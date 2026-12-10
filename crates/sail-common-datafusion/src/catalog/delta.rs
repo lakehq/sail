@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use parquet_variant_compute::VariantType;
-use sail_common::utils::string::delta_col_key;
 use serde::{Deserialize, Serialize};
 
 use super::managed;
 use crate::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
 use crate::uuid::is_uuid_field;
-use crate::variant::{
-    is_marked_variant_storage_type, is_variant_storage_field, variant_metadata_field,
-};
+use crate::variant::{is_variant_storage_field, variant_metadata_field};
 
 pub const DELTA_TABLE_TYPE_VALUE: &str = "delta";
 pub const DELTA_UNITY_TABLE_ID_KEY: &str = "io.unitycatalog.tableId";
@@ -243,32 +240,6 @@ pub fn canonicalize_uc_contract_property_key(bare: &str) -> Option<&'static str>
     }
 }
 
-pub fn uc_managed_required_property_value(key: &str) -> Option<&'static str> {
-    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
-    let lookup = canonicalize_uc_contract_property_key(bare).unwrap_or(bare);
-    UC_MANAGED_DELTA_REQUIRED_PROPERTIES
-        .iter()
-        .find_map(|&(req_key, required)| req_key.eq_ignore_ascii_case(lookup).then_some(required))
-}
-
-pub fn is_user_forbidden_reserved_delta_property(key: &str) -> bool {
-    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
-    bare.eq_ignore_ascii_case("is_managed_location")
-}
-
-pub fn is_ict_enablement_system_key(key: &str) -> bool {
-    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
-    matches!(
-        bare.to_ascii_lowercase().as_str(),
-        "delta.incommittimestampenablementversion"
-            | "in_commit_timestamp_enablement_version"
-            | "incommittimestampenablementversion"
-            | "delta.incommittimestampenablementtimestamp"
-            | "in_commit_timestamp_enablement_timestamp"
-            | "incommittimestampenablementtimestamp"
-    )
-}
-
 fn unshredded_variant_arrow_type() -> DataType {
     DataType::Struct(
         vec![
@@ -364,98 +335,6 @@ pub fn normalize_delta_arrow_schema(schema: &SchemaRef) -> SchemaRef {
     } else {
         Arc::clone(schema)
     }
-}
-
-/// Shared `delta_col_key` recursive duplicate-field detector across Struct/List*/Map/Dictionary/REE,
-/// skipping internal Variant storage structs (`is_marked_variant_storage_type` / `is_variant_storage_field`).
-/// Returns `Err(qualified_duplicate_col_name)` on collision.
-pub fn validate_no_duplicate_delta_arrow_fields(schema: &Schema) -> Result<(), String> {
-    fn check_fields(fields: &Fields, prefix: &mut Vec<String>) -> Result<(), String> {
-        let mut seen = HashSet::with_capacity(fields.len());
-        for field in fields {
-            let key = delta_col_key(field.name());
-            if !seen.insert(key) {
-                let dup_path = if prefix.is_empty() {
-                    field.name().clone()
-                } else {
-                    format!("{}.{}", prefix.join("."), field.name())
-                };
-                return Err(dup_path);
-            }
-            check_field(field.as_ref(), prefix)?;
-        }
-        Ok(())
-    }
-
-    fn check_field(field: &Field, prefix: &mut Vec<String>) -> Result<(), String> {
-        if is_variant_storage_field(field) {
-            return Ok(());
-        }
-        prefix.push(field.name().clone());
-        let res = check_data_type(field.data_type(), prefix);
-        prefix.pop();
-        res
-    }
-
-    fn check_data_type(dt: &DataType, prefix: &mut Vec<String>) -> Result<(), String> {
-        if is_marked_variant_storage_type(dt) {
-            return Ok(());
-        }
-        match dt {
-            DataType::Struct(children) => check_fields(children, prefix),
-            DataType::List(elem)
-            | DataType::LargeList(elem)
-            | DataType::FixedSizeList(elem, _)
-            | DataType::ListView(elem)
-            | DataType::LargeListView(elem) => {
-                if !is_variant_storage_field(elem.as_ref()) {
-                    prefix.push("element".to_string());
-                    let res = check_data_type(elem.data_type(), prefix);
-                    prefix.pop();
-                    res?;
-                }
-                Ok(())
-            }
-            DataType::Map(entries, _) => {
-                if let DataType::Struct(kv) = entries.data_type()
-                    && let [k, v] = kv.as_ref()
-                {
-                    if !is_variant_storage_field(k.as_ref()) {
-                        prefix.push("key".to_string());
-                        let res = check_data_type(k.data_type(), prefix);
-                        prefix.pop();
-                        res?;
-                    }
-                    if !is_variant_storage_field(v.as_ref()) {
-                        prefix.push("value".to_string());
-                        let res = check_data_type(v.data_type(), prefix);
-                        prefix.pop();
-                        res?;
-                    }
-                }
-                Ok(())
-            }
-            DataType::Dictionary(_, val) => check_data_type(val, prefix),
-            DataType::RunEndEncoded(_, val) => {
-                if !is_variant_storage_field(val.as_ref()) {
-                    check_data_type(val.data_type(), prefix)?;
-                }
-                Ok(())
-            }
-            DataType::Union(union_fields, _) => {
-                for (_, child) in union_fields.iter() {
-                    if !is_variant_storage_field(child.as_ref()) {
-                        check_data_type(child.data_type(), prefix)?;
-                    }
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    let mut prefix = Vec::new();
-    check_fields(schema.fields(), &mut prefix)
 }
 
 #[cfg(test)]

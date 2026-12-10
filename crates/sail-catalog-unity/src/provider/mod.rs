@@ -41,10 +41,9 @@ use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeatures};
 use tokio::sync::OnceCell;
 
 use self::delta_api::{DeltaCommitApi, ProbedTable, ResolvedDeltaCommitApi};
-use self::staging::validate_user_supplied_unity_delta_properties;
 use crate::data_type::{
     contains_variant_type, field_to_unity_column_type, normalize_unity_delta_column_type,
-    unity_type_to_data_type_with_metadata, validate_unity_delta_schema,
+    unity_type_to_data_type_with_metadata,
 };
 use crate::r#gen::ApiClient;
 use crate::{delta_gen, r#gen};
@@ -92,8 +91,6 @@ impl PageTokens {
 }
 
 /// Provider for Unity Catalog.
-type LocationNormalizer = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-
 pub struct UnityCatalogProvider {
     name: String,
     options: UnityCatalogOptions,
@@ -104,7 +101,7 @@ pub struct UnityCatalogProvider {
     fixed_delta_commit_api: Option<DeltaCommitApi>,
     /// Optional location normalizer applied to catalog-reported storage locations and
     /// internal location comparisons (e.g. OneLake `https://onelake.dfs...` -> `abfss://...`).
-    location_normalizer: Option<LocationNormalizer>,
+    location_normalizer: Option<fn(&str) -> Option<String>>,
     /// Per-catalog single-flight discovery cells for the Delta commit API (lowercased keys).
     delta_commit_apis: Mutex<HashMap<String, Arc<OnceCell<DeltaCommitApi>>>>,
 }
@@ -118,7 +115,6 @@ pub struct UnityCatalogOptions {
     /// or `None` for [`crate::config::UNITY_USER_AGENT`].
     pub user_agent: Option<String>,
     pub vended_credentials: bool,
-    pub allow_http_url: bool,
 }
 
 impl std::fmt::Debug for UnityCatalogOptions {
@@ -129,35 +125,12 @@ impl std::fmt::Debug for UnityCatalogOptions {
             .field("credentials", &REDACTED)
             .field("user_agent", &self.user_agent)
             .field("vended_credentials", &self.vended_credentials)
-            .field("allow_http_url", &self.allow_http_url)
             .finish()
     }
 }
 
 impl UnityCatalogProvider {
     pub fn new(name: String, options: UnityCatalogOptions) -> CatalogResult<Self> {
-        let parsed_uri = reqwest::Url::parse(&options.uri).map_err(|e| {
-            CatalogError::InvalidArgument(format!(
-                "Invalid Unity Catalog URI `{}`: {e}",
-                sanitize_url(&options.uri)
-            ))
-        })?;
-        match parsed_uri.scheme() {
-            "https" => {}
-            "http" if options.allow_http_url => {}
-            "http" => {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "HTTP Unity Catalog URI `{}` is not allowed unless `allow_http_url` is enabled",
-                    sanitize_url(&options.uri)
-                )));
-            }
-            other => {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "Unsupported Unity Catalog URI scheme `{other}` in `{}`",
-                    sanitize_url(&options.uri)
-                )));
-            }
-        }
         let http_client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
@@ -187,16 +160,13 @@ impl UnityCatalogProvider {
 
     /// Configures a location normalizer applied uniformly to storage locations returned
     /// by Unity Catalog and compared internally (such as OneLake `https://` -> `abfss://`).
-    pub fn with_location_normalizer(
-        mut self,
-        normalizer: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
-    ) -> Self {
-        self.location_normalizer = Some(Arc::new(normalizer));
+    pub fn with_location_normalizer(mut self, normalizer: fn(&str) -> Option<String>) -> Self {
+        self.location_normalizer = Some(normalizer);
         self
     }
 
     pub(super) fn normalize_location(&self, location: String) -> String {
-        match self.location_normalizer.as_ref() {
+        match self.location_normalizer {
             Some(normalizer) => normalizer(&location).unwrap_or(location),
             None => location,
         }
@@ -589,16 +559,6 @@ impl CatalogProvider for UnityCatalogProvider {
         }
     }
 
-    fn canonical_list_databases_prefix(&self, prefix: Option<&Namespace>) -> Option<Namespace> {
-        match prefix {
-            None => Some(Namespace {
-                head: Arc::from(self.options.default_catalog.as_str()),
-                tail: vec![],
-            }),
-            Some(ns) => Some(ns.clone()),
-        }
-    }
-
     fn case_insensitive_identifiers(&self) -> bool {
         true
     }
@@ -824,12 +784,6 @@ impl CatalogProvider for UnityCatalogProvider {
 
         let data_source_format = parse_data_source_format(&format)?;
         let is_delta = format.eq_ignore_ascii_case("delta");
-        if !is_external {
-            validate_user_supplied_unity_delta_properties(&properties, true)?;
-        }
-        if is_delta {
-            validate_unity_delta_schema(&columns, &partition_by, is_write_precondition)?;
-        }
 
         let effective_column_types: Vec<DataType> = columns
             .iter()
@@ -879,7 +833,7 @@ impl CatalogProvider for UnityCatalogProvider {
                 })?;
                 let partition_index = partition_by
                     .iter()
-                    .position(|p| p.column.trim().to_lowercase() == col.name.trim().to_lowercase())
+                    .position(|p| p.column.trim().eq_ignore_ascii_case(col.name.trim()))
                     .map(|i| {
                         i32::try_from(i).map_err(|_| {
                             CatalogError::InvalidArgument(format!(
@@ -1231,32 +1185,10 @@ impl CatalogProvider for UnityCatalogProvider {
         &self,
         options: &CreateTableOptions,
     ) -> CatalogResult<CreateTableMetadataRequirement> {
-        if options.format.eq_ignore_ascii_case("iceberg") {
-            return Err(CatalogError::NotSupported(
-                "Native Iceberg table DDL requires an Iceberg REST catalog; the Unity Catalog table API does not support it".to_string(),
-            ));
-        }
-
         if options.mode.is_replace() && !options.format.eq_ignore_ascii_case("delta") {
             return Err(CatalogError::NotSupported(
                 "Unity Catalog supports REPLACE for Delta tables only".to_string(),
             ));
-        }
-
-        if !options.is_external && !options.format.eq_ignore_ascii_case("delta") {
-            return Err(CatalogError::NotSupported(format!(
-                "Unity Catalog supports managed tables only for Delta format, got `{}`",
-                options.format
-            )));
-        }
-
-        for (key, _) in &options.properties {
-            let bare = key.strip_prefix("option.").unwrap_or(key.as_str());
-            if bare.eq_ignore_ascii_case("is_managed_location") {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "Table property `{key}` is reserved by Unity Catalog and cannot be specified"
-                )));
-            }
         }
 
         if !options.sort_by.is_empty() {
@@ -1287,6 +1219,11 @@ impl CatalogProvider for UnityCatalogProvider {
             ));
         }
 
+        if options.format.eq_ignore_ascii_case("iceberg") {
+            return Err(CatalogError::NotSupported(
+                "Native Iceberg table DDL requires an Iceberg REST catalog; the Unity Catalog table API does not support it".to_string(),
+            ));
+        }
         if options.is_external
             && !options.is_write_precondition
             && options.format.eq_ignore_ascii_case("delta")

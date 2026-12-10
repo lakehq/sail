@@ -19,7 +19,7 @@ use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DELTA_UNITY_TABLE_ID_KEY, DeltaCatalogManaged, DeltaCreatedVersion, DeltaProtocolInfo,
     UC_MANAGED_DELTA_REQUIRED_PROPERTIES, canonicalize_uc_contract_property_key,
-    is_ict_enablement_system_key, is_unity_table_id_key, is_user_forbidden_reserved_delta_property,
+    is_unity_table_id_key, unity_table_id_value,
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, ExistingCatalogSchema, LakehouseFormat, LakehouseOperation,
@@ -37,196 +37,9 @@ use super::{
     UnityCatalogProvider, ensure_table_access, is_already_exists_error, legacy_error_code,
     request_error,
 };
-use crate::data_type::{validate_unity_column_type, validate_unity_delta_schema};
+use crate::data_type::validate_unity_column_type;
 use crate::legacy_commit::{DeltaStructSchema, preview_table_columns};
 use crate::{delta_gen, r#gen};
-
-fn resolve_effective_uc_contract_properties(
-    properties: &[(String, String)],
-    existing_properties: Option<&[(String, String)]>,
-) -> (HashMap<&'static str, String>, bool) {
-    let mut effective: HashMap<&'static str, String> = HashMap::new();
-    for (key, value) in properties {
-        if let Some(opt_key) = key.strip_prefix("option.")
-            && let Some(canonical) = canonicalize_uc_contract_property_key(opt_key)
-        {
-            effective.insert(canonical, value.clone());
-        }
-    }
-    for (key, value) in properties {
-        if !key.starts_with("option.")
-            && let Some(canonical) = canonicalize_uc_contract_property_key(key)
-        {
-            effective.insert(canonical, value.clone());
-        }
-    }
-    let iceberg_compat_v2 = match effective.get("delta.enableIcebergCompatV2") {
-        Some(val) => val.trim().eq_ignore_ascii_case("true"),
-        None => existing_properties.is_some_and(|existing| {
-            existing.iter().any(|(k, v)| {
-                canonicalize_uc_contract_property_key(k) == Some("delta.enableIcebergCompatV2")
-                    && v.trim().eq_ignore_ascii_case("true")
-            })
-        }),
-    };
-    (effective, iceberg_compat_v2)
-}
-
-/// Validates user-supplied properties on Unity Catalog Delta `CREATE` / `REPLACE` before any
-/// staging table is allocated or storage files are written.
-pub(super) fn validate_user_supplied_unity_delta_properties(
-    properties: &[(String, String)],
-    is_managed_or_catalog_managed: bool,
-) -> CatalogResult<()> {
-    for (key, value) in properties {
-        let bare = key.strip_prefix("option.").unwrap_or(key.as_str()).trim();
-        if is_user_forbidden_reserved_delta_property(bare) || is_unity_table_id_key(bare) {
-            return Err(CatalogError::InvalidArgument(format!(
-                "Table property `{key}` is reserved by Unity Catalog and cannot be specified"
-            )));
-        }
-        if is_ict_enablement_system_key(bare) {
-            return Err(CatalogError::InvalidArgument(format!(
-                "Table property `{key}` is reserved by Delta in-commit timestamps and cannot be specified"
-            )));
-        }
-        if is_managed_or_catalog_managed {
-            let lower = bare.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "delta.feature.catalogmanaged"
-                    | "delta.feature.catalogowned"
-                    | "delta.feature.catalogowned-preview"
-            ) && !value.trim().eq_ignore_ascii_case("supported")
-            {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "Cannot set managed Delta coordination property `{key}` to `{value}`: \
-                     expected `supported`"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Resolves effective `UcManagedDeltaContract` properties across `OPTIONS` (`option.*` aliases)
-/// and `TBLPROPERTIES` (`TBLPROPERTIES > OPTIONS`, last-wins within each layer), validates all
-/// 5 contract keys before `POST .../staging-tables`, and returns canonicalized properties plus
-/// `iceberg_compat_v2` status.
-fn validate_and_canonicalize_uc_v1_managed_properties(
-    properties: Vec<(String, String)>,
-    existing_properties: Option<&[(String, String)]>,
-) -> CatalogResult<(Vec<(String, String)>, bool)> {
-    let (effective, iceberg_compat_v2) =
-        resolve_effective_uc_contract_properties(&properties, existing_properties);
-
-    for (canonical_key, required) in UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
-        if canonical_key == "delta.enableDeletionVectors" && iceberg_compat_v2 {
-            continue;
-        }
-        if let Some(actual) = effective.get(canonical_key)
-            && !actual.trim().eq_ignore_ascii_case(required)
-        {
-            return Err(CatalogError::InvalidArgument(format!(
-                "The catalog requires the table property {canonical_key}={required} \
-                 for catalog-managed Delta tables, but it is set to {actual}"
-            )));
-        }
-    }
-
-    // Rewrite any user-supplied contract keys (and drop overridden `option.*` aliases for
-    // contract keys) so downstream `sail-delta-lake` sees exact lowercase `"true"` / `"v2"`.
-    let mut out = Vec::with_capacity(properties.len());
-    for (key, value) in properties {
-        let bare = key.strip_prefix("option.").unwrap_or(key.as_str());
-        if let Some(canonical) = canonicalize_uc_contract_property_key(bare) {
-            if canonical == "delta.enableIcebergCompatV2"
-                || (canonical == "delta.enableDeletionVectors" && iceberg_compat_v2)
-            {
-                let lower_val = value.trim().to_ascii_lowercase();
-                let next_val = if matches!(lower_val.as_str(), "true" | "false") {
-                    lower_val
-                } else {
-                    value
-                };
-                let next_key = if key.starts_with("option.") {
-                    format!("option.{canonical}")
-                } else {
-                    canonical.to_string()
-                };
-                out.push((next_key, next_val));
-                continue;
-            }
-            // Active contract key: drop `option.*` / duplicate aliases; we emit the single
-            // canonical lowercase pair below if it was present in `effective`.
-            continue;
-        }
-        out.push((key, value));
-    }
-    for (canonical_key, required) in UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
-        if canonical_key == "delta.enableDeletionVectors" && iceberg_compat_v2 {
-            continue;
-        }
-        if effective.contains_key(canonical_key) {
-            out.push((canonical_key.to_string(), required.to_string()));
-        }
-    }
-
-    Ok((out, iceberg_compat_v2))
-}
-
-/// Enforces the Preview existing-key lock on coordinated Unity Catalog Delta tables:
-/// any `UcManagedDeltaContract` key that is already present on `existing_properties` with its
-/// required value cannot be overridden to a conflicting value during `REPLACE` (rejecting upfront
-/// before RTAS writes Parquet files), and canonicalizes matching locked contract values so
-/// downstream `sail-delta-lake` sees exact lowercase `"true"` / `"v2"`.
-fn validate_existing_locked_uc_contract_properties(
-    properties: Vec<(String, String)>,
-    existing_properties: &[(String, String)],
-) -> CatalogResult<Vec<(String, String)>> {
-    let (effective, iceberg_compat_v2) =
-        resolve_effective_uc_contract_properties(&properties, Some(existing_properties));
-    let mut locked_keys: HashMap<&'static str, &'static str> = HashMap::new();
-    for (canonical_key, required) in UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
-        if canonical_key == "delta.enableDeletionVectors" && iceberg_compat_v2 {
-            continue;
-        }
-        let locked_on_existing = existing_properties.iter().any(|(k, v)| {
-            canonicalize_uc_contract_property_key(k) == Some(canonical_key)
-                && v.trim().eq_ignore_ascii_case(required)
-        });
-        if locked_on_existing {
-            if let Some(actual) = effective.get(canonical_key)
-                && !actual.trim().eq_ignore_ascii_case(required)
-            {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "The catalog requires the table property {canonical_key}={required} \
-                     for catalog-managed Delta tables, but it is set to {actual}"
-                )));
-            }
-            locked_keys.insert(canonical_key, required);
-        }
-    }
-    if locked_keys.is_empty() {
-        return Ok(properties);
-    }
-    let mut out = Vec::with_capacity(properties.len());
-    for (key, value) in properties {
-        let bare = key.strip_prefix("option.").unwrap_or(key.as_str());
-        if let Some(canonical) = canonicalize_uc_contract_property_key(bare)
-            && locked_keys.contains_key(canonical)
-        {
-            continue;
-        }
-        out.push((key, value));
-    }
-    for (canonical_key, required) in UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
-        if locked_keys.contains_key(canonical_key) && effective.contains_key(canonical_key) {
-            out.push((canonical_key.to_string(), required.to_string()));
-        }
-    }
-    Ok(out)
-}
 
 /// Target table metadata passed when converting a Delta REST API create/load response
 /// into a [`TableStatus`].
@@ -286,31 +99,18 @@ impl UnityCatalogProvider {
                 quote_names_if_needed(&[&catalog_name, &schema_name, table]),
             ));
         }
-        // Validate column types and user-supplied properties upfront before allocating any
-        // staging table or writing storage files so unsupported Arrow types or contract
-        // violations are rejected identically across V1, Preview staged creates, and
-        // non-staged creates without leaving orphaned staging directories or registrations.
-        let is_delta = request.options.format.eq_ignore_ascii_case("delta");
-        if is_delta {
-            validate_user_supplied_unity_delta_properties(
-                &request.options.properties,
-                !request.options.is_external,
+        // Validate column types upfront before allocating any staging table or writing
+        // storage files so unsupported Arrow types are rejected identically across V1,
+        // Preview staged creates, and non-staged creates without leaving orphaned staging
+        // directories or catalog registrations.
+        for column in &request.options.columns {
+            validate_unity_column_type(
+                &column.data_type,
+                column
+                    .metadata
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
             )?;
-            validate_unity_delta_schema(
-                &request.options.columns,
-                &request.options.partition_by,
-                request.options.is_write_precondition,
-            )?;
-        } else {
-            for column in &request.options.columns {
-                validate_unity_column_type(
-                    &column.data_type,
-                    column
-                        .metadata
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.as_str())),
-                )?;
-            }
         }
         let mut plan = plan_lakehouse_create_from_requirement(
             self.get_name(),
@@ -319,17 +119,12 @@ impl UnityCatalogProvider {
             requirement,
             &self.lakehouse_capabilities(),
         );
-        if is_delta && !request.options.is_external {
+        if request.options.format.eq_ignore_ascii_case("delta") && !request.options.is_external {
             let ignore_if_exists = request.options.mode.ignore_if_exists();
             let is_write_precondition = request.options.is_write_precondition;
             if let ResolvedDeltaCommitApi::V1 { .. } =
                 self.resolve_delta_commit_api(&catalog_name, None).await?
             {
-                let (validated_properties, iceberg_compat_v2) =
-                    validate_and_canonicalize_uc_v1_managed_properties(
-                        request.options.properties,
-                        None,
-                    )?;
                 let Some(DeltaStagedTable {
                     table_id,
                     location,
@@ -342,8 +137,7 @@ impl UnityCatalogProvider {
                         &catalog_name,
                         &schema_name,
                         table,
-                        validated_properties,
-                        iceberg_compat_v2,
+                        request.options.properties,
                     )
                     .await?
                 else {
@@ -457,11 +251,15 @@ impl UnityCatalogProvider {
             ));
         }
         self.create_table_metadata_requirement(&definition)?;
-        validate_unity_delta_schema(
-            &definition.columns,
-            &definition.partition_by,
-            definition.is_write_precondition,
-        )?;
+        for column in &definition.columns {
+            validate_unity_column_type(
+                &column.data_type,
+                column
+                    .metadata
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )?;
+        }
 
         let (existing_status, existing_execution, initial_credentials) = match existing {
             Some(ExistingDeltaReplaceTarget { status, execution }) => {
@@ -555,34 +353,27 @@ impl UnityCatalogProvider {
                 .as_ref()
                 .is_some_and(|state| state.catalog_managed == DeltaCatalogManaged::Yes);
 
-        let has_coordinated_table_id = existing_execution.commit
-            == CommitAuthority::DeltaRatifiedCommit
-            && (is_catalog_managed
-                || existing_properties
-                    .iter()
-                    .any(|(k, _)| is_unity_table_id_key(k)));
-        validate_user_supplied_unity_delta_properties(
-            &definition.properties,
-            has_coordinated_table_id,
-        )?;
-        let validated_properties = if has_coordinated_table_id {
-            let (catalog_name, _) = self.get_catalog_and_schema_name(database)?;
-            match self.resolve_delta_commit_api(&catalog_name, None).await? {
-                ResolvedDeltaCommitApi::V1 { .. } if is_catalog_managed => {
-                    let (props, _) = validate_and_canonicalize_uc_v1_managed_properties(
-                        definition.properties,
-                        Some(existing_properties),
-                    )?;
-                    props
-                }
-                _ => validate_existing_locked_uc_contract_properties(
-                    definition.properties,
-                    existing_properties,
-                )?,
-            }
-        } else {
-            definition.properties
-        };
+        let existing_table_id = existing_status
+            .catalog_metadata_value("table_id")
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                unity_table_id_value(
+                    existing_properties
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str())),
+                )
+            });
+        if is_catalog_managed
+            && let Some(expected_id) = existing_table_id
+            && let Some((key, _)) = definition
+                .properties
+                .iter()
+                .find(|(k, v)| is_unity_table_id_key(k) && !v.eq_ignore_ascii_case(expected_id))
+        {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unity Catalog cannot change table property {key} during REPLACE"
+            )));
+        }
 
         let existing_catalog_schema = (!existing_columns.is_empty()
             || !existing_partition_by.is_empty())
@@ -610,7 +401,6 @@ impl UnityCatalogProvider {
         Ok(Some(DeltaInPlaceReplacePlan {
             location: existing_location,
             execution,
-            properties: validated_properties,
             existing_catalog_schema,
             initial_credentials,
         }))
@@ -678,7 +468,6 @@ impl UnityCatalogProvider {
         schema_name: &str,
         table: &str,
         properties: Vec<(String, String)>,
-        iceberg_compat_v2: bool,
     ) -> CatalogResult<Option<DeltaStagedTable>> {
         let request = delta_gen::DeltaCreateStagingTableRequest {
             name: table.to_string(),
@@ -740,6 +529,29 @@ impl UnityCatalogProvider {
                     .map(|value| (key, value))
             })
             .collect();
+        let effective_bool = |target_key: &str| {
+            properties
+                .iter()
+                .filter(|(k, _)| {
+                    !k.starts_with("option.")
+                        && canonicalize_uc_contract_property_key(k) == Some(target_key)
+                })
+                .next_back()
+                .or_else(|| {
+                    properties
+                        .iter()
+                        .filter(|(k, _)| {
+                            k.strip_prefix("option.")
+                                .and_then(canonicalize_uc_contract_property_key)
+                                == Some(target_key)
+                        })
+                        .next_back()
+                })
+                .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("true"))
+        };
+        let iceberg_compat_v2 = effective_bool("delta.enableIcebergCompatV2");
+        let explicit_dv_enabled = effective_bool("delta.enableDeletionVectors");
+        let strip_dv_from_required_protocol = iceberg_compat_v2 && !explicit_dv_enabled;
         for (canonical_key, required) in UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
             if canonical_key == "delta.enableDeletionVectors" && iceberg_compat_v2 {
                 required_properties.retain(|k, _| !k.eq_ignore_ascii_case(canonical_key));
@@ -780,11 +592,6 @@ impl UnityCatalogProvider {
                 }
             }
         };
-        let explicit_dv_enabled = resolve_effective_uc_contract_properties(&properties, None)
-            .0
-            .get("delta.enableDeletionVectors")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
-        let strip_dv_from_required_protocol = iceberg_compat_v2 && !explicit_dv_enabled;
         properties.push((DELTA_UNITY_TABLE_ID_KEY.to_string(), table_id.clone()));
         let required_protocol = required_protocol.map(|protocol| {
             let filter_features = |features: Option<Vec<String>>| -> Option<Vec<String>> {
