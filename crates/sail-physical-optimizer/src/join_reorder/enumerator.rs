@@ -1648,7 +1648,18 @@ mod tests {
             vec![],
         ))?;
 
-        let mut enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
+        let mut enumerator = PlanEnumerator::new(
+            graph,
+            JoinReorderOptions {
+                emit_threshold: 1,
+                ..JoinReorderOptions::default()
+            },
+        );
+        let solved = enumerator.solve_with_status()?;
+        assert!(
+            solved.plan.is_none(),
+            "forced emit_threshold=1 should trigger greedy fallback"
+        );
         let plan = enumerator.solve_greedy()?;
         assert_eq!(plan.join_set, JoinSet::from_iter([0, 1, 2])?);
         Ok(())

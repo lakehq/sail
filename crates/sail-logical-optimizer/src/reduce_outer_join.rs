@@ -94,9 +94,10 @@ fn rewrite_with_rejected(
                 transformed,
             ))
         }
-        LogicalPlan::Sort(_)
-        | LogicalPlan::Repartition(_)
-        | LogicalPlan::Distinct(Distinct::All(_)) => {
+        LogicalPlan::Sort(ref sort) if sort.fetch.is_none() => {
+            plan.map_children(|child| rewrite_with_rejected(child, rejected))
+        }
+        LogicalPlan::Repartition(_) | LogicalPlan::Distinct(Distinct::All(_)) => {
             plan.map_children(|child| rewrite_with_rejected(child, rejected))
         }
         LogicalPlan::Join(mut join) => {
@@ -772,6 +773,34 @@ mod tests {
             panic!("expected Join");
         };
         assert_eq!(anti.join_type, JoinType::LeftAnti);
+        Ok(())
+    }
+
+    #[test]
+    fn do_not_reduce_outer_join_through_bounded_sort() -> Result<()> {
+        use datafusion_expr::logical_plan::Sort;
+
+        let s = test_scan("s", vec![Field::new("k", DataType::Int32, true)]);
+        let r = test_scan("r", vec![Field::new("k", DataType::Int32, true)]);
+        let d = test_scan("d", vec![Field::new("k", DataType::Int32, true)]);
+
+        let left_join = LogicalPlanBuilder::from(s)
+            .join(r, JoinType::Left, (vec!["s.k"], vec!["r.k"]), None)?
+            .build()?;
+        let bounded_sort = LogicalPlan::Sort(Sort {
+            expr: vec![col("s.k").sort(true, true)],
+            input: Arc::new(left_join),
+            fetch: Some(1),
+        });
+        let plan = LogicalPlanBuilder::from(bounded_sort)
+            .join(d, JoinType::Inner, (vec!["r.k"], vec!["d.k"]), None)?
+            .build()?;
+
+        let result = ReduceOuterJoin.rewrite(plan, &OptimizerContext::new())?;
+        assert!(
+            !result.transformed,
+            "bounded Sort (with fetch) must act as a null-rejection barrier"
+        );
         Ok(())
     }
 }
