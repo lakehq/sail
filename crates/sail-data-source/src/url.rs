@@ -843,6 +843,21 @@ impl ListingReadPath {
         !self.alternatives.is_empty()
     }
 
+    pub(crate) fn alternative_count(&self) -> usize {
+        self.alternatives.len()
+    }
+
+    pub(crate) fn alternative_matches(
+        &self,
+        index: usize,
+        path: &ObjectPath,
+        ignore_subdirectory: bool,
+    ) -> bool {
+        self.alternatives
+            .get(index)
+            .is_some_and(|url| matches_url_input(url, path, ignore_subdirectory))
+    }
+
     pub(crate) fn selects(&self, path: &ObjectPath, ignore_subdirectory: bool) -> bool {
         if self.alternatives.is_empty() {
             self.url.contains(path, ignore_subdirectory)

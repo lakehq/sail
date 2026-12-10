@@ -364,6 +364,10 @@ pub(super) async fn sample_listing_files<'a>(
     const SAMPLE_SIZE: usize = 10;
     let merge = matches!(sampling, SchemaSampling::MergeParquet { .. });
     let all_files = merge || sampling == SchemaSampling::MultilineCsv;
+    let ignore_subdirectory = ctx
+        .config_options()
+        .execution
+        .listing_table_ignore_subdirectory;
     let directory_order =
         sampling == SchemaSampling::MultilineCsv && uses_directory_listing(ctx, inputs)?;
     let mut discovery = PartitionDiscovery::default();
@@ -384,6 +388,9 @@ pub(super) async fn sample_listing_files<'a>(
         'roots: for root in roots {
             let url = &root.url;
             let start = objects.len();
+            let mut alt_counts =
+                (base_path.is_none() && !all_files && root.alternative_count() > 1)
+                    .then(|| vec![0usize; root.alternative_count()]);
             let mut files = if registered {
                 list_partition_files(url, store.as_ref(), None).await?
             } else {
@@ -444,10 +451,33 @@ pub(super) async fn sample_listing_files<'a>(
                 if direct_input && (all_files || direct.len() < SAMPLE_SIZE) {
                     direct.push(file.clone());
                 }
-                if (partitioned || all_files) && (all_files || objects.len() < SAMPLE_SIZE) {
+                let sample_file = if all_files {
+                    true
+                } else if let Some(counts) = alt_counts.as_mut() {
+                    let mut needed = false;
+                    for (index, count) in counts.iter_mut().enumerate() {
+                        if *count < SAMPLE_SIZE
+                            && root.alternative_matches(index, &file.location, ignore_subdirectory)
+                        {
+                            *count += 1;
+                            needed = true;
+                        }
+                    }
+                    needed
+                } else {
+                    objects.len() < SAMPLE_SIZE
+                };
+                if (partitioned || all_files) && sample_file {
                     objects.push(file);
                 }
-                if base_path.is_none() && !all_files && objects.len() == SAMPLE_SIZE {
+                if base_path.is_none()
+                    && !all_files
+                    && alt_counts
+                        .as_ref()
+                        .map_or(objects.len() == SAMPLE_SIZE, |counts| {
+                            counts.iter().all(|&count| count >= SAMPLE_SIZE)
+                        })
+                {
                     break 'roots;
                 }
             }
@@ -1781,6 +1811,60 @@ mod tests {
         assert_eq!(samples[0].objects.len(), 1);
         assert_eq!(samples[1].objects.len(), 1);
         assert!(discovery.fields(None, None)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn merged_brace_alternatives_preserve_per_alternative_sampling() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        for index in 0..12 {
+            store
+                .put(
+                    &Path::from(format!("table/a-{index:02}.parquet")),
+                    PutPayload::from_static(b"1"),
+                )
+                .await?;
+        }
+        store
+            .put(
+                &Path::from("table/b-00.parquet"),
+                PutPayload::from_static(b"1"),
+            )
+            .await?;
+
+        let ctx = SessionContext::new();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        ctx.runtime_env()
+            .register_object_store(root.get_url(), store);
+
+        let inputs = crate::url::resolve_read_urls(
+            &ctx.state(),
+            vec!["memory://bucket/table/{a*.parquet,b*.parquet}".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].len(), 1);
+        let (samples, _) = sample_listing_files(
+            &ctx.state(),
+            &inputs,
+            None,
+            false,
+            None,
+            false,
+            false,
+            SchemaSampling::SampleParquet,
+        )
+        .await?;
+        assert_eq!(samples.len(), 1);
+        let sampled_paths: Vec<_> = samples[0]
+            .objects
+            .iter()
+            .map(|o| o.location.as_ref())
+            .collect();
+        assert_eq!(sampled_paths.len(), 11);
+        assert!(sampled_paths.contains(&"table/b-00.parquet"));
         Ok(())
     }
 }
