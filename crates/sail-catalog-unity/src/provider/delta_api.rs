@@ -375,6 +375,17 @@ impl UnityCatalogProvider {
         }
     }
 
+    /// Returns `true` when the catalog is already known to expose the Delta REST API (`v1`).
+    pub(super) fn is_delta_v1_latched(&self, catalog_name: &str) -> bool {
+        if let Some(api) = self.fixed_delta_commit_api {
+            return api == DeltaCommitApi::V1;
+        }
+        self.delta_commit_api_cell(catalog_name)
+            .ok()
+            .and_then(|cell| cell.get().copied())
+            == Some(DeltaCommitApi::V1)
+    }
+
     /// Resolves the Delta commit API for `catalog_name` using per-catalog single-flight
     /// caching (`OnceCell`), never latching transient, auth, or unprobed errors.
     ///
@@ -583,11 +594,12 @@ impl UnityCatalogProvider {
     /// errors (`400`, `404`, `501`, auth, transient) are surfaced rather than swallowed,
     /// except for `400 UnsupportedTableFormatException` which explicitly signals that the
     /// table format is not served by the Delta REST API.
-    pub(super) async fn get_delta_catalog_state(
+    pub(super) async fn get_delta_catalog_state_with_probed(
         &self,
         database: &Namespace,
         table: &str,
         resolved: &LakehouseResolvedTable,
+        prefetched_table: Option<ProbedTable>,
     ) -> CatalogResult<DeltaCatalogState> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
         let from_properties = |registered_before_log| {
@@ -606,12 +618,17 @@ impl UnityCatalogProvider {
                 registered_before_log,
             }
         };
-        let ResolvedDeltaCommitApi::V1 { probed_table } = self
-            .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
-            .await?
-        else {
-            // The legacy API registers a table before version 0 of the table is written.
-            return Ok(from_properties(true));
+        let probed_table = if prefetched_table.is_some() {
+            prefetched_table
+        } else {
+            let ResolvedDeltaCommitApi::V1 { probed_table } = self
+                .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
+                .await?
+            else {
+                // The legacy API registers a table before version 0 of the table is written.
+                return Ok(from_properties(true));
+            };
+            probed_table
         };
         let result = self
             .load_table_or_probed(probed_table, &catalog_name, &schema_name, table)

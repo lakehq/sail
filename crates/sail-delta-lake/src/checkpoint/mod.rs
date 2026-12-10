@@ -14,7 +14,7 @@ use datafusion::arrow::datatypes::{DataType as ArrowDataType, FieldRef, TimeUnit
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::datasource::physical_plan::parquet::Int96Coercer;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::buffered::BufWriter;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
@@ -34,8 +34,8 @@ use crate::checkpoint::action_fields::{
 };
 use crate::delta_log::segment_files::ReplayedTableHeader;
 use crate::delta_log::{
-    CheckpointFileSet, LogStore, get_actions, list_log_files,
-    parse_checkpoint_version_from_location, read_last_checkpoint_version_from_store,
+    CheckpointFileSet, LogStore, get_actions, list_log_files_with_hint,
+    parse_checkpoint_version_from_location, read_last_checkpoint_hint_from_store,
     resolve_commit_timestamp_from_actions,
 };
 pub(crate) use crate::delta_log::{
@@ -547,12 +547,19 @@ impl<'a> CheckpointManager<'a> {
         }
 
         let store = self.log_store.object_store(Some(self.operation_id));
-        let offset_version = read_last_checkpoint_version_from_store(store.clone()).await;
-        let offset_version = offset_version
+        let last_checkpoint_hint = read_last_checkpoint_hint_from_store(store.clone()).await;
+        let offset_version = last_checkpoint_hint
+            .as_ref()
+            .map(|h| h.version)
             .map(|v| v.min(version).saturating_sub(1))
             .unwrap_or(0);
-        let (_, checkpoint, commit_entries, _) =
-            list_log_files(store.clone(), offset_version, version).await?;
+        let (_, checkpoint, commit_entries, _) = list_log_files_with_hint(
+            store.clone(),
+            offset_version,
+            version,
+            last_checkpoint_hint.as_ref(),
+        )
+        .await?;
 
         let mut state = ReconciledCheckpointState::default();
         let start_commit_version = if let Some(checkpoint) = checkpoint {
@@ -828,6 +835,8 @@ pub(crate) async fn replay_commit_actions(
     .await
 }
 
+const COMMIT_FETCH_CONCURRENCY: usize = 16;
+
 async fn replay_commit_actions_for_state<S: ReplayActionState>(
     state: &mut S,
     root_store: Arc<dyn ObjectStore>,
@@ -841,7 +850,7 @@ async fn replay_commit_actions_for_state<S: ReplayActionState>(
     }
 
     let mut expected_version = start_version;
-    let mut commit_timestamps = BTreeMap::new();
+    let mut selected: Vec<(i64, &ObjectMeta)> = Vec::new();
     for (version, meta) in commit_entries {
         if *version < start_version || *version > end_version {
             continue;
@@ -851,19 +860,7 @@ async fn replay_commit_actions_for_state<S: ReplayActionState>(
                 "Missing commit file while {context}: expected version {expected_version}, found {version}"
             )));
         }
-        let bytes = root_store.get(&meta.location).await?.bytes().await?;
-        let actions = get_actions(*version, &bytes)?;
-        let commit_timestamp = resolve_commit_timestamp_from_actions(
-            *version,
-            meta,
-            state.protocol(),
-            state.metadata(),
-            &actions,
-        )?;
-        for action in actions {
-            state.apply_replay_action(action);
-        }
-        commit_timestamps.insert(*version, commit_timestamp);
+        selected.push((*version, meta));
         expected_version = expected_version.saturating_add(1);
     }
 
@@ -872,6 +869,37 @@ async fn replay_commit_actions_for_state<S: ReplayActionState>(
             "Missing commit file while {context}: expected final version {end_version}, replay reached {}",
             expected_version.saturating_sub(1)
         )));
+    }
+
+    let mut commit_timestamps = BTreeMap::new();
+    let fetch_locations: Vec<object_store::path::Path> = selected
+        .iter()
+        .map(|(_, meta)| meta.location.clone())
+        .collect();
+    let mut fetched = futures::stream::iter(fetch_locations.into_iter().enumerate())
+        .map(|(idx, location)| {
+            let store = Arc::clone(&root_store);
+            async move {
+                let bytes = store.get(&location).await?.bytes().await?;
+                Ok::<_, DeltaTableError>((idx, bytes))
+            }
+        })
+        .buffered(COMMIT_FETCH_CONCURRENCY);
+
+    while let Some((idx, bytes)) = fetched.try_next().await? {
+        let (version, meta) = selected[idx];
+        let actions = get_actions(version, &bytes)?;
+        let commit_timestamp = resolve_commit_timestamp_from_actions(
+            version,
+            meta,
+            state.protocol(),
+            state.metadata(),
+            &actions,
+        )?;
+        for action in actions {
+            state.apply_replay_action(action);
+        }
+        commit_timestamps.insert(version, commit_timestamp);
     }
     Ok(commit_timestamps)
 }
@@ -1246,10 +1274,27 @@ async fn replay_commit_actions_with_compactions_for_state<S: ReplayActionState>(
     );
 
     let mut commit_timestamps = BTreeMap::new();
-    for entry in &replay_sequence {
-        match entry {
+    let fetch_locations: Vec<object_store::path::Path> = replay_sequence
+        .iter()
+        .map(|entry| match entry {
+            ReplayEntry::Commit(_, meta) | ReplayEntry::Compaction(_, meta) => {
+                meta.location.clone()
+            }
+        })
+        .collect();
+    let mut fetched = futures::stream::iter(fetch_locations.into_iter().enumerate())
+        .map(|(idx, location)| {
+            let store = Arc::clone(&root_store);
+            async move {
+                let bytes = store.get(&location).await?.bytes().await?;
+                Ok::<_, DeltaTableError>((idx, bytes))
+            }
+        })
+        .buffered(COMMIT_FETCH_CONCURRENCY);
+
+    while let Some((idx, bytes)) = fetched.try_next().await? {
+        match &replay_sequence[idx] {
             ReplayEntry::Commit(version, meta) => {
-                let bytes = root_store.get(&meta.location).await?.bytes().await?;
                 let actions = get_actions(*version, &bytes)?;
                 let commit_timestamp = resolve_commit_timestamp_from_actions(
                     *version,
@@ -1263,8 +1308,7 @@ async fn replay_commit_actions_with_compactions_for_state<S: ReplayActionState>(
                 }
                 commit_timestamps.insert(*version, commit_timestamp);
             }
-            ReplayEntry::Compaction(end, meta) => {
-                let bytes = root_store.get(&meta.location).await?.bytes().await?;
+            ReplayEntry::Compaction(end, _meta) => {
                 // Compacted JSON files use the same ndjson format as regular commits.
                 // Use end_version for the "version" parameter in error messages.
                 let actions = get_actions(*end, &bytes)?;

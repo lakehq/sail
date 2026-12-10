@@ -55,17 +55,43 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::path::{Path, PathPart};
 use object_store::{ObjectMeta, ObjectStore};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::scan::ParquetMetadataFetcher;
 use sail_object_store::{ColdReadRouteToken, RouteReadToken, VendedObjectStores};
 pub use sail_object_store::{RouteCachePolicy, RouteCacheScope};
 use url::Url;
 
 use crate::file_listing_cache::MokaFileListingCache;
+use crate::file_range_cache::{FileRangeCacheKey, MokaFileRangeCache};
 
 /// Session or task context used to compute cache isolation scopes.
 pub trait CacheScopeContext {
     fn cache_session_id(&self) -> Cow<'_, str>;
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>>;
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        None
+    }
+}
+
+/// Adapter allowing any [`SessionExtensionAccessor`] to participate in cache scoping.
+pub struct SessionExtensionCacheScope<'a, C: SessionExtensionAccessor + ?Sized>(pub &'a C);
+
+impl<C: SessionExtensionAccessor + ?Sized> CacheScopeContext for SessionExtensionCacheScope<'_, C> {
+    fn cache_session_id(&self) -> Cow<'_, str> {
+        Cow::Owned(format!("env:{:p}", Arc::as_ptr(&self.0.runtime_env())))
+    }
+
+    fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
+        self.0
+            .session_config()
+            .get_extension::<VendedObjectStores>()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.0
+            .session_config()
+            .get_extension::<MokaFileRangeCache>()
+    }
 }
 
 impl CacheScopeContext for dyn Session + '_ {
@@ -75,6 +101,10 @@ impl CacheScopeContext for dyn Session + '_ {
 
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         self.config().get_extension::<VendedObjectStores>()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.config().get_extension::<MokaFileRangeCache>()
     }
 }
 
@@ -86,6 +116,10 @@ impl CacheScopeContext for SessionState {
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         self.config().get_extension::<VendedObjectStores>()
     }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.config().get_extension::<MokaFileRangeCache>()
+    }
 }
 
 impl CacheScopeContext for TaskContext {
@@ -95,6 +129,10 @@ impl CacheScopeContext for TaskContext {
 
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         self.session_config().get_extension::<VendedObjectStores>()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.session_config().get_extension::<MokaFileRangeCache>()
     }
 }
 
@@ -106,6 +144,10 @@ impl<T: CacheScopeContext + ?Sized> CacheScopeContext for &T {
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         (**self).vended_object_stores()
     }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        (**self).file_range_cache()
+    }
 }
 
 impl<T: CacheScopeContext + ?Sized> CacheScopeContext for Arc<T> {
@@ -115,6 +157,10 @@ impl<T: CacheScopeContext + ?Sized> CacheScopeContext for Arc<T> {
 
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         (**self).vended_object_stores()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        (**self).file_range_cache()
     }
 }
 
@@ -844,6 +890,32 @@ pub fn vended_table_cache_scope_with_version(
     vended_table_cache_scope_for_stores(vended.as_deref(), table_url)
 }
 
+/// Returns `(policy_version, RouteCachePolicy, Option<Path>)` for a table root URL in `ctx`,
+/// decoding the URL path via [`Path::from_url_path`] and sampling the subtree/listing-aware
+/// vended route policy so descendant route changes cannot reuse stale table-level cache entries.
+pub fn try_scoped_table_path_with_policy<C: CacheScopeContext + ?Sized>(
+    object_store_url: &ObjectStoreUrl,
+    ctx: &C,
+    table_url: &Url,
+) -> (u64, RouteCachePolicy, Option<Path>) {
+    let vended = ctx.vended_object_stores();
+    let (policy_version, policy) =
+        vended_table_cache_scope_for_stores(vended.as_deref(), table_url);
+    // Bypass table-level caching for ephemeral `memory:` stores so global caches can never
+    // reuse entries if a dropped runtime's address or session state is recycled.
+    if table_url.scheme().eq_ignore_ascii_case("memory")
+        || object_store_url.as_str().starts_with("memory://")
+    {
+        return (policy_version, RouteCachePolicy::Bypass, None);
+    }
+    let Ok(decoded_path) = Path::from_url_path(table_url.path()) else {
+        return (policy_version, RouteCachePolicy::Bypass, None);
+    };
+    let scoped = resolve_cache_scope(object_store_url, ctx, &policy)
+        .map(|scope| prefixed(PathPart::from(scope.as_ref()), &decoded_path));
+    (policy_version, policy, scoped)
+}
+
 /// Pre-encoded object-store cache scope shared by Parquet metadata helpers.
 #[derive(Clone)]
 struct FileMetadataScope {
@@ -1039,6 +1111,7 @@ pub struct ScopedParquetFileReaderFactory {
     inner: DefaultParquetFileReaderFactory,
     scope: FileMetadataScope,
     metadata_cache: Arc<FileMetadataCache>,
+    range_cache: Option<Arc<MokaFileRangeCache>>,
 }
 
 impl ScopedParquetFileReaderFactory {
@@ -1050,11 +1123,13 @@ impl ScopedParquetFileReaderFactory {
     ) -> Self {
         let inner = DefaultParquetFileReaderFactory::new(Arc::clone(&store));
         let scope = FileMetadataScope::new(object_store_url, ctx);
+        let range_cache = ctx.file_range_cache();
         Self {
             store,
             inner,
             scope,
             metadata_cache,
+            range_cache,
         }
     }
 }
@@ -1081,6 +1156,7 @@ impl ParquetFileReaderFactory for ScopedParquetFileReaderFactory {
             metadata_size_hint,
             scope: self.scope.clone(),
             metadata_cache: Arc::clone(&self.metadata_cache),
+            range_cache: self.range_cache.clone(),
         }))
     }
 }
@@ -1092,18 +1168,145 @@ struct ScopedParquetFileReader {
     metadata_size_hint: Option<usize>,
     scope: FileMetadataScope,
     metadata_cache: Arc<FileMetadataCache>,
+    range_cache: Option<Arc<MokaFileRangeCache>>,
+}
+
+fn should_bypass_range_cache(url: &ObjectStoreUrl) -> bool {
+    let url = url.as_str();
+    url.starts_with("memory://") || url.starts_with("file://")
 }
 
 impl AsyncFileReader for ScopedParquetFileReader {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
-        self.inner.get_bytes(range)
+        async move {
+            let Some(cache) = self.range_cache.as_ref() else {
+                return self.inner.get_bytes(range).await;
+            };
+            if should_bypass_range_cache(&self.scope.object_store_url) {
+                return self.inner.get_bytes(range).await;
+            }
+            let (pre_version, pre_policy, pre_cold) =
+                self.scope.sample_read_snapshot(&self.object_meta.location);
+            let pre_scoped_key = self
+                .scope
+                .scoped_key_for_policy(&pre_policy, &self.object_meta.location);
+            if let Some(scoped_key) = pre_scoped_key.as_ref() {
+                let key = FileRangeCacheKey::new(scoped_key, &self.object_meta, &range);
+                if let Some(bytes) = cache.get(&key) {
+                    return Ok(bytes);
+                }
+            }
+            let bytes = self.inner.get_bytes(range.clone()).await?;
+            if pre_scoped_key.is_some() || pre_cold.is_some() {
+                let (post_version, post_policy, _) =
+                    self.scope.sample_read_snapshot(&self.object_meta.location);
+                if can_cache_after_read_fetch(
+                    pre_version,
+                    &pre_policy,
+                    pre_cold,
+                    post_version,
+                    &post_policy,
+                ) && let Some(scoped_key) = pre_scoped_key.or_else(|| {
+                    self.scope
+                        .scoped_key_for_policy(&post_policy, &self.object_meta.location)
+                }) {
+                    let key = FileRangeCacheKey::new(&scoped_key, &self.object_meta, &range);
+                    cache.insert(key, bytes.clone());
+                }
+            }
+            Ok(bytes)
+        }
+        .boxed()
     }
 
     fn get_byte_ranges(
         &mut self,
         ranges: Vec<Range<u64>>,
     ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
-        self.inner.get_byte_ranges(ranges)
+        async move {
+            let Some(cache) = self.range_cache.as_ref() else {
+                return self.inner.get_byte_ranges(ranges).await;
+            };
+            if ranges.is_empty() || should_bypass_range_cache(&self.scope.object_store_url) {
+                return self.inner.get_byte_ranges(ranges).await;
+            }
+            let (pre_version, pre_policy, pre_cold) =
+                self.scope.sample_read_snapshot(&self.object_meta.location);
+            let pre_scoped_key = self
+                .scope
+                .scoped_key_for_policy(&pre_policy, &self.object_meta.location);
+            if pre_scoped_key.is_none() && pre_cold.is_none() {
+                return self.inner.get_byte_ranges(ranges).await;
+            }
+
+            let mut results: Vec<Option<Bytes>> = vec![None; ranges.len()];
+            let mut missing_indices: Vec<usize> = Vec::new();
+            let mut missing_ranges: Vec<Range<u64>> = Vec::new();
+
+            if let Some(scoped_key) = pre_scoped_key.as_ref() {
+                for (idx, range) in ranges.iter().enumerate() {
+                    let key = FileRangeCacheKey::new(scoped_key, &self.object_meta, range);
+                    if let Some(bytes) = cache.get(&key) {
+                        results[idx] = Some(bytes);
+                    } else {
+                        missing_indices.push(idx);
+                        missing_ranges.push(range.clone());
+                    }
+                }
+            } else {
+                for (idx, range) in ranges.iter().enumerate() {
+                    missing_indices.push(idx);
+                    missing_ranges.push(range.clone());
+                }
+            }
+
+            if !missing_ranges.is_empty() {
+                let had_cache_hits = missing_ranges.len() < ranges.len();
+                let fetched = self.inner.get_byte_ranges(missing_ranges.clone()).await?;
+                let (post_version, post_policy, _) =
+                    self.scope.sample_read_snapshot(&self.object_meta.location);
+                let policy_valid = can_cache_after_read_fetch(
+                    pre_version,
+                    &pre_policy,
+                    pre_cold,
+                    post_version,
+                    &post_policy,
+                );
+                if !policy_valid && had_cache_hits {
+                    // The read route changed while fetching missing ranges; discard hits from the
+                    // previous route and refetch the entire batch consistently.
+                    return self.inner.get_byte_ranges(ranges).await;
+                }
+                let cache_scoped_key = if policy_valid {
+                    pre_scoped_key.or_else(|| {
+                        self.scope
+                            .scoped_key_for_policy(&post_policy, &self.object_meta.location)
+                    })
+                } else {
+                    None
+                };
+
+                for ((idx, range), bytes) in
+                    missing_indices.into_iter().zip(missing_ranges).zip(fetched)
+                {
+                    if let Some(scoped_key) = cache_scoped_key.as_ref() {
+                        let key = FileRangeCacheKey::new(scoped_key, &self.object_meta, &range);
+                        cache.insert(key, bytes.clone());
+                    }
+                    results[idx] = Some(bytes);
+                }
+            }
+
+            results
+                .into_iter()
+                .map(|entry| {
+                    entry.ok_or_else(|| {
+                        ParquetError::General("Missing cached byte range entry".to_string())
+                    })
+                })
+                .collect()
+        }
+        .boxed()
     }
 
     fn get_metadata<'a>(
@@ -2181,5 +2384,382 @@ mod tests {
             invalidation_scope_key("abfs://cont@workspace.z28.dfs.fabric.microsoft.com/"),
             invalidation_scope_key("az://cont@workspace.z28.blob.fabric.microsoft.com/")
         );
+    }
+
+    #[test]
+    fn scoped_file_range_cache_hits_misses_metadata_and_route_rotation() -> Result<()> {
+        futures::executor::block_on(async {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            use datafusion::execution::cache::cache_manager::{CacheManager, CacheManagerConfig};
+            use datafusion::execution::object_store::DefaultObjectStoreRegistry;
+            use object_store::memory::InMemory;
+            use object_store::{
+                GetOptions, GetResult, ListResult, ObjectStoreExt, PutOptions, PutPayload,
+                PutResult,
+            };
+
+            #[derive(Debug)]
+            struct CountingRangeStore {
+                inner: Arc<InMemory>,
+                get_calls: Arc<AtomicUsize>,
+            }
+
+            impl std::fmt::Display for CountingRangeStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("CountingRangeStore")
+                }
+            }
+
+            #[async_trait::async_trait]
+            impl ObjectStore for CountingRangeStore {
+                async fn put_opts(
+                    &self,
+                    location: &Path,
+                    payload: PutPayload,
+                    opts: PutOptions,
+                ) -> object_store::Result<PutResult> {
+                    self.inner.put_opts(location, payload, opts).await
+                }
+
+                async fn put_multipart_opts(
+                    &self,
+                    location: &Path,
+                    opts: object_store::PutMultipartOptions,
+                ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                    self.inner.put_multipart_opts(location, opts).await
+                }
+
+                async fn get_opts(
+                    &self,
+                    location: &Path,
+                    options: GetOptions,
+                ) -> object_store::Result<GetResult> {
+                    self.get_calls.fetch_add(1, Ordering::SeqCst);
+                    self.inner.get_opts(location, options).await
+                }
+
+                fn delete_stream(
+                    &self,
+                    locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<Path>>
+                {
+                    self.inner.delete_stream(locations)
+                }
+
+                fn list(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>>
+                {
+                    self.inner.list(prefix)
+                }
+
+                async fn list_with_delimiter(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> object_store::Result<ListResult> {
+                    self.inner.list_with_delimiter(prefix).await
+                }
+
+                async fn copy_opts(
+                    &self,
+                    from: &Path,
+                    to: &Path,
+                    options: object_store::CopyOptions,
+                ) -> object_store::Result<()> {
+                    self.inner.copy_opts(from, to, options).await
+                }
+            }
+
+            struct RotatingStore {
+                inner: Arc<dyn ObjectStore>,
+                rotate: Arc<dyn Fn() + Send + Sync>,
+            }
+
+            impl std::fmt::Debug for RotatingStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.debug_struct("RotatingStore").finish()
+                }
+            }
+
+            impl std::fmt::Display for RotatingStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("RotatingStore")
+                }
+            }
+
+            #[async_trait::async_trait]
+            impl ObjectStore for RotatingStore {
+                async fn put_opts(
+                    &self,
+                    location: &Path,
+                    payload: PutPayload,
+                    opts: PutOptions,
+                ) -> object_store::Result<PutResult> {
+                    self.inner.put_opts(location, payload, opts).await
+                }
+
+                async fn put_multipart_opts(
+                    &self,
+                    location: &Path,
+                    opts: object_store::PutMultipartOptions,
+                ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                    self.inner.put_multipart_opts(location, opts).await
+                }
+
+                async fn get_opts(
+                    &self,
+                    location: &Path,
+                    options: GetOptions,
+                ) -> object_store::Result<GetResult> {
+                    let res = self.inner.get_opts(location, options).await;
+                    (self.rotate)();
+                    res
+                }
+
+                fn delete_stream(
+                    &self,
+                    locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<Path>>
+                {
+                    self.inner.delete_stream(locations)
+                }
+
+                fn list(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>>
+                {
+                    self.inner.list(prefix)
+                }
+
+                async fn list_with_delimiter(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> object_store::Result<ListResult> {
+                    self.inner.list_with_delimiter(prefix).await
+                }
+
+                async fn copy_opts(
+                    &self,
+                    from: &Path,
+                    to: &Path,
+                    options: object_store::CopyOptions,
+                ) -> object_store::Result<()> {
+                    self.inner.copy_opts(from, to, options).await
+                }
+            }
+
+            struct RangeScope {
+                session_id: String,
+                vended: Option<Arc<VendedObjectStores>>,
+                range_cache: Arc<MokaFileRangeCache>,
+            }
+
+            impl CacheScopeContext for RangeScope {
+                fn cache_session_id(&self) -> Cow<'_, str> {
+                    Cow::Borrowed(&self.session_id)
+                }
+
+                fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
+                    self.vended.clone()
+                }
+
+                fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+                    Some(Arc::clone(&self.range_cache))
+                }
+            }
+
+            let inner = Arc::new(InMemory::new());
+            let file_path = Path::from("warehouse/t1/part-0.parquet");
+            inner
+                .put(&file_path, Bytes::from_static(b"0123456789abcdef").into())
+                .await?;
+            let meta = inner.head(&file_path).await?;
+            let get_calls = Arc::new(AtomicUsize::new(0));
+            let store: Arc<dyn ObjectStore> = Arc::new(CountingRangeStore {
+                inner: Arc::clone(&inner),
+                get_calls: Arc::clone(&get_calls),
+            });
+
+            let url = ObjectStoreUrl::parse("s3://range-test-bucket/")?;
+            let range_cache = Arc::new(MokaFileRangeCache::new(
+                Some(1800),
+                Some(1024 * 1024),
+                Some(1024 * 1024),
+            ));
+            let metadata_cache =
+                CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+            let scope = RangeScope {
+                session_id: "sess-1".to_string(),
+                vended: None,
+                range_cache: Arc::clone(&range_cache),
+            };
+            let factory = ScopedParquetFileReaderFactory::new(
+                Arc::clone(&store),
+                &url,
+                &scope,
+                Arc::clone(&metadata_cache),
+            );
+            let metrics = ExecutionPlanMetricsSet::new();
+
+            // 1. Repeated single-range get_bytes hits cache.
+            let mut reader =
+                factory.create_reader(0, PartitionedFile::from(meta.clone()), None, &metrics)?;
+            assert_eq!(reader.get_bytes(0..4).await?, Bytes::from_static(b"0123"));
+            assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(reader.get_bytes(0..4).await?, Bytes::from_static(b"0123"));
+            assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+
+            // 2. Mixed hit/miss batch preserves order and fetches only missing ranges.
+            let batch = reader
+                .get_byte_ranges(vec![0..4, 8..12, 0..4, 4..8])
+                .await?;
+            assert_eq!(
+                batch,
+                vec![
+                    Bytes::from_static(b"0123"),
+                    Bytes::from_static(b"89ab"),
+                    Bytes::from_static(b"0123"),
+                    Bytes::from_static(b"4567"),
+                ]
+            );
+            let calls_after_mixed = get_calls.load(Ordering::SeqCst);
+            assert!(calls_after_mixed >= 2);
+            let batch2 = reader
+                .get_byte_ranges(vec![0..4, 8..12, 0..4, 4..8])
+                .await?;
+            assert_eq!(batch2, batch);
+            assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_mixed);
+
+            // 3. Changed object metadata prevents reuse.
+            let mut changed_meta = meta.clone();
+            changed_meta.e_tag = Some("new-etag".to_string());
+            let mut changed_reader =
+                factory.create_reader(0, PartitionedFile::from(changed_meta), None, &metrics)?;
+            assert_eq!(
+                changed_reader.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_mixed + 1);
+
+            // 4. Route rotation during a miss discards earlier hits and refetches the full batch.
+            let registry = Arc::new(DefaultObjectStoreRegistry::new());
+            registry.register_store(url.as_ref(), Arc::new(InMemory::new()));
+            let store_v1 = Arc::new(InMemory::new());
+            store_v1
+                .put(&file_path, Bytes::from_static(b"AAAA_BBBB_CCCC_D").into())
+                .await?;
+            let store_v2 = Arc::new(InMemory::new());
+            store_v2
+                .put(&file_path, Bytes::from_static(b"1111_2222_3333_4").into())
+                .await?;
+            let vended_meta = store_v1.head(&file_path).await?;
+            let route_stores = Arc::new(std::sync::Mutex::new(vec![
+                Arc::clone(&store_v1),
+                Arc::clone(&store_v2),
+            ]));
+            let factory_fn: VendedStoreFactory = Arc::new(move |_| {
+                let mut guard = route_stores.lock().unwrap_or_else(|e| e.into_inner());
+                let next = if guard.len() > 1 {
+                    guard.remove(0)
+                } else {
+                    Arc::clone(&guard[0])
+                };
+                Ok(next as Arc<dyn ObjectStore>)
+            });
+            let vended = Arc::new(VendedObjectStores::with_factory(
+                VendedRegistryTarget::Generic(Arc::clone(&registry) as Arc<dyn ObjectStoreRegistry>),
+                factory_fn,
+            ));
+            let owner = test_owner();
+            let route_url = Url::parse("s3://range-test-bucket/warehouse/t1/")
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let (cred_v1, fetch_v1) = s3_creds_and_fetch("k1", "s1", "http://ep1.test", None);
+            vended.install_all(
+                &owner,
+                vec![ScopedRouteInstall::new(
+                    StorageRouteTarget::from_url(&route_url)?,
+                    cred_v1,
+                    fetch_v1,
+                )],
+            )?;
+
+            let routing_store = registry.get_store(url.as_ref())?;
+            let vended_scope = RangeScope {
+                session_id: "sess-vended".to_string(),
+                vended: Some(Arc::clone(&vended)),
+                range_cache: Arc::clone(&range_cache),
+            };
+            let vended_factory = ScopedParquetFileReaderFactory::new(
+                Arc::clone(&routing_store),
+                &url,
+                &vended_scope,
+                Arc::clone(&metadata_cache),
+            );
+            let mut vended_reader = vended_factory.create_reader(
+                0,
+                PartitionedFile::from(vended_meta.clone()),
+                None,
+                &metrics,
+            )?;
+            assert_eq!(
+                vended_reader.get_bytes(0..4).await?,
+                Bytes::from_static(b"AAAA")
+            );
+
+            let vended_for_hook = Arc::clone(&vended);
+            let owner_for_hook = owner.clone();
+            let route_url_for_hook = route_url.clone();
+            let rotated = Arc::new(AtomicBool::new(false));
+            let rotating_store: Arc<dyn ObjectStore> = Arc::new(RotatingStore {
+                inner: Arc::clone(&routing_store),
+                rotate: Arc::new(move || {
+                    if !rotated.swap(true, Ordering::SeqCst) {
+                        let (cred_v2, fetch_v2) =
+                            s3_creds_and_fetch("k2", "s2", "http://ep2.test", None);
+                        if let Ok(target) = StorageRouteTarget::from_url(&route_url_for_hook) {
+                            let _ = vended_for_hook.install_all(
+                                &owner_for_hook,
+                                vec![ScopedRouteInstall::new(target, cred_v2, fetch_v2)],
+                            );
+                        }
+                    }
+                }),
+            });
+            let rotating_factory = ScopedParquetFileReaderFactory::new(
+                rotating_store,
+                &url,
+                &vended_scope,
+                Arc::clone(&metadata_cache),
+            );
+            let mut rotating_reader = rotating_factory.create_reader(
+                0,
+                PartitionedFile::from(vended_meta),
+                None,
+                &metrics,
+            )?;
+            let rotated_batch = rotating_reader.get_byte_ranges(vec![0..4, 5..9]).await?;
+            assert_eq!(
+                rotated_batch,
+                vec![Bytes::from_static(b"1111"), Bytes::from_static(b"2222")]
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn file_range_cache_bypasses_local_and_memory_stores() -> Result<()> {
+        assert!(should_bypass_range_cache(&ObjectStoreUrl::parse(
+            "file:///"
+        )?));
+        assert!(should_bypass_range_cache(&ObjectStoreUrl::parse(
+            "memory:///"
+        )?));
+        assert!(!should_bypass_range_cache(&ObjectStoreUrl::parse(
+            "s3://bucket/"
+        )?));
+        Ok(())
     }
 }
