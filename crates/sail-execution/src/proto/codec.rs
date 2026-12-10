@@ -2494,6 +2494,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 table_url,
                 iceberg_schema_json,
                 input_file_projection,
+                include_positional_deletes_json,
+                include_equality_deletes_json,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -2505,6 +2507,28 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     serde_json::from_str(&equality_deletes_json).map_err(|e| {
                         plan_datafusion_err!("failed to decode equality delete descriptors: {e}")
                     })?;
+                let include_positional_deletes: Vec<
+                    sail_iceberg::spec::delete_index::PositionDeleteFile,
+                > = if include_positional_deletes_json.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&include_positional_deletes_json).map_err(|e| {
+                        plan_datafusion_err!(
+                            "failed to decode include positional delete descriptors: {e}"
+                        )
+                    })?
+                };
+                let include_equality_deletes: Vec<
+                    sail_iceberg::spec::delete_index::EqualityDeleteFile,
+                > = if include_equality_deletes_json.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&include_equality_deletes_json).map_err(|e| {
+                        plan_datafusion_err!(
+                            "failed to decode include equality delete descriptors: {e}"
+                        )
+                    })?
+                };
                 let iceberg_schema: sail_iceberg::spec::Schema =
                     serde_json::from_str(&iceberg_schema_json).map_err(|e| {
                         plan_datafusion_err!("failed to decode Iceberg schema: {e}")
@@ -2524,6 +2548,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         table_url,
                         iceberg_schema,
                     )
+                    .with_include_deletes(include_positional_deletes, include_equality_deletes)
                     .with_input_file_projection(input_file_projection)?,
                 ))
             }
@@ -4134,6 +4159,28 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 delete_apply.input_file_projection(),
                 proto_converter,
             )?;
+            let include_positional_deletes_json = if delete_apply
+                .include_positional_deletes()
+                .is_empty()
+            {
+                String::new()
+            } else {
+                serde_json::to_string(delete_apply.include_positional_deletes()).map_err(|e| {
+                    plan_datafusion_err!(
+                        "failed to encode include positional delete descriptors: {e}"
+                    )
+                })?
+            };
+            let include_equality_deletes_json =
+                if delete_apply.include_equality_deletes().is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(delete_apply.include_equality_deletes()).map_err(|e| {
+                        plan_datafusion_err!(
+                            "failed to encode include equality delete descriptors: {e}"
+                        )
+                    })?
+                };
             NodeKind::IcebergDeleteApply(r#gen::IcebergDeleteApplyExecNode {
                 input,
                 data_file_path: delete_apply.data_file_path().to_string(),
@@ -4142,6 +4189,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 table_url: delete_apply.table_url().to_string(),
                 iceberg_schema_json,
                 input_file_projection,
+                include_positional_deletes_json,
+                include_equality_deletes_json,
             })
         } else if node.is::<UnsupportedIcebergRowScanExec>() {
             NodeKind::UnsupportedIcebergRowScanSchema(try_encode_schema(node.schema().as_ref())?)

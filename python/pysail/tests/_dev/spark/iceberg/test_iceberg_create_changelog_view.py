@@ -1,0 +1,587 @@
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+
+
+def _snapshots(spark, table_name):
+    return spark.sql(
+        f"SELECT snapshot_id, committed_at, operation FROM {table_name}.snapshots ORDER BY committed_at ASC"  # noqa: S608
+    ).collect()
+
+
+@pytest.fixture
+def local_cluster_spark():
+    with (
+        spark_connect_server(envs={"SAIL_MODE": "local-cluster"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        yield sessions.create()
+
+
+def test_create_changelog_view_basic_inserts_and_snapshot_range(spark, tmp_path):
+    table_name = "changelog_basic_inserts"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, name STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        # Empty table produces an empty changelog view with the expected schema.
+        res = spark.sql(f"CALL system.create_changelog_view('{table_name}')").collect()
+        assert [row.changelog_view for row in res] == [f"{table_name}_changes"]
+        empty_df = spark.table(f"{table_name}_changes")
+        assert empty_df.columns == ["id", "name", "_change_type", "_change_ordinal", "_commit_snapshot_id"]
+        assert empty_df.collect() == []
+
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b')")  # noqa: S608
+        spark.sql(f"INSERT INTO {table_name} VALUES (3, 'c')")  # noqa: S608
+        spark.sql(f"INSERT INTO {table_name} VALUES (4, 'd')")  # noqa: S608
+
+        snaps = _snapshots(spark, table_name)
+        assert len(snaps) == 3
+        s1, s2, s3 = [s.snapshot_id for s in snaps]
+
+        # Full history (default view name replaces previous temp view).
+        res = spark.sql(f"CALL system.create_changelog_view(table => '{table_name}')").collect()
+        assert [row.changelog_view for row in res] == [f"{table_name}_changes"]
+        rows = spark.sql(
+            f"SELECT id, name, _change_type, _change_ordinal, _commit_snapshot_id "  # noqa: S608
+            f"FROM {table_name}_changes ORDER BY _change_ordinal, id"
+        ).collect()
+        assert [(r.id, r.name, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+            (1, "a", "INSERT", 0, s1),
+            (2, "b", "INSERT", 0, s1),
+            (3, "c", "INSERT", 1, s2),
+            (4, "d", "INSERT", 2, s3),
+        ]
+
+        # Explicit snapshot range: start-snapshot-id is exclusive, end-snapshot-id is inclusive.
+        res = spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'range_changes',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}')
+            )
+            """
+        ).collect()
+        assert [row.changelog_view for row in res] == ["range_changes"]
+        rows = spark.sql(
+            "SELECT id, name, _change_type, _change_ordinal, _commit_snapshot_id FROM range_changes ORDER BY id"
+        ).collect()
+        assert [(r.id, r.name, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+            (3, "c", "INSERT", 0, s2),
+        ]
+
+        # start-snapshot-id == end-snapshot-id produces an empty range.
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'same_snap_changes',
+              options => map('start-snapshot-id', '{s2}', 'end-snapshot-id', '{s2}')
+            )
+            """
+        ).collect()
+        assert spark.table("same_snap_changes").collect() == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_cow_carryovers_and_compute_updates(spark, tmp_path):
+    table_name = "changelog_cow_updates"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        TBLPROPERTIES (
+          'write.delete.mode' = 'copy-on-write',
+          'write.update.mode' = 'copy-on-write'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b'), (3, 'c')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # COW update rewrites the data file: rows 1 and 3 are carryovers, row 2 changes 'b' -> 'b2'.
+        spark.sql(f"UPDATE {table_name} SET val = 'b2' WHERE id = 2")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # COW delete removes row 1; rows 2 and 3 are carryovers.
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 1")  # noqa: S608
+        s3 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # Default (remove_carryovers=true, compute_updates=false):
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'cow_no_carryovers',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s3}')
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
+            "FROM cow_no_carryovers ORDER BY _change_ordinal, _change_type, id"
+        ).collect()
+        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+            (2, "b", "DELETE", 0, s2),
+            (2, "b2", "INSERT", 0, s2),
+            (1, "a", "DELETE", 1, s3),
+        ]
+
+        # remove_carryovers=false exposes carry-over rows in the COW update snapshot.
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'cow_with_carryovers',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+              remove_carryovers => false
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type FROM cow_with_carryovers ORDER BY id, _change_type"
+        ).collect()
+        assert [(r.id, r.val, r._change_type) for r in rows] == [
+            (1, "a", "DELETE"),
+            (1, "a", "INSERT"),
+            (2, "b", "DELETE"),
+            (2, "b2", "INSERT"),
+            (3, "c", "DELETE"),
+            (3, "c", "INSERT"),
+        ]
+
+        # compute_updates=true with explicit identifier_columns:
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'cow_updates',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s3}'),
+              compute_updates => true,
+              identifier_columns => array('id')
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
+            "FROM cow_updates ORDER BY _change_ordinal, _change_type, id"
+        ).collect()
+        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+            (2, "b2", "UPDATE_AFTER", 0, s2),
+            (2, "b", "UPDATE_BEFORE", 0, s2),
+            (1, "a", "DELETE", 1, s3),
+        ]
+
+        # Passing identifier_columns without compute_updates defaults compute_updates to true.
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'cow_implicit_updates',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+              identifier_columns => array('id')
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type FROM cow_implicit_updates ORDER BY _change_type"
+        ).collect()
+        assert [(r.id, r.val, r._change_type) for r in rows] == [
+            (2, "b2", "UPDATE_AFTER"),
+            (2, "b", "UPDATE_BEFORE"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_net_changes(spark, tmp_path):
+    table_name = "changelog_net_changes"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # S2: insert 3, update 1 ('a' -> 'a2')
+        spark.sql(f"INSERT INTO {table_name} VALUES (3, 'c')")  # noqa: S608
+        spark.sql(f"UPDATE {table_name} SET val = 'a2' WHERE id = 1")  # noqa: S608
+        # S4: update 1 ('a2' -> 'a3'), delete 3 (inserted in S2 -> cancels out!)
+        spark.sql(f"UPDATE {table_name} SET val = 'a3' WHERE id = 1")  # noqa: S608
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 3")  # noqa: S608
+        # S6: update 2 ('b' -> 'b2') then revert back to 'b' (cancels out!)
+        spark.sql(f"UPDATE {table_name} SET val = 'b2' WHERE id = 2")  # noqa: S608
+        spark.sql(f"UPDATE {table_name} SET val = 'b' WHERE id = 2")  # noqa: S608
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'net_view',
+              options => map('start-snapshot-id', '{s1}'),
+              net_changes => true
+            )
+            """
+        ).collect()
+        df = spark.table("net_view")
+        assert df.columns == ["id", "val", "_change_type"]
+        rows = df.orderBy("id", "_change_type").collect()
+        assert [(r.id, r.val, r._change_type) for r in rows] == [
+            (1, "a", "DELETE"),
+            (1, "a3", "INSERT"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_mor_deletes_and_updates(spark, tmp_path):
+    table_name = "changelog_mor"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        TBLPROPERTIES (
+          'write.delete.mode' = 'merge-on-read',
+          'write.update.mode' = 'merge-on-read'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # First MOR delete: delete row 1
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 1")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # Second MOR delete on the SAME data file: delete row 2 (must NOT re-emit row 1!)
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 2")  # noqa: S608
+        s3 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # MOR update: update row 3 ('c' -> 'c2')
+        spark.sql(f"UPDATE {table_name} SET val = 'c2' WHERE id = 3")  # noqa: S608
+        s4 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'mor_changes',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s4}'),
+              compute_updates => true,
+              identifier_columns => array('id')
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
+            "FROM mor_changes ORDER BY _change_ordinal, _change_type, id"
+        ).collect()
+        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+            (1, "a", "DELETE", 0, s2),
+            (2, "b", "DELETE", 1, s3),
+            (3, "c2", "UPDATE_AFTER", 2, s4),
+            (3, "c", "UPDATE_BEFORE", 2, s4),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_skips_replace_snapshots(spark, tmp_path):
+    table_name = "changelog_skip_replace"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        spark.sql(f"INSERT INTO {table_name} VALUES (2, 'b')")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # Compact files (produces a 'replace' snapshot)
+        spark.sql(
+            f"CALL system.rewrite_data_files(table => '{table_name}', options => map('rewrite-all', 'true'))"
+        ).collect()
+        assert _snapshots(spark, table_name)[-1].operation == "replace"
+
+        spark.sql(f"INSERT INTO {table_name} VALUES (3, 'c')")  # noqa: S608
+        s4 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'skip_replace_view'
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
+            "FROM skip_replace_view ORDER BY _change_ordinal, id"
+        ).collect()
+        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+            (1, "a", "INSERT", 0, s1),
+            (2, "b", "INSERT", 1, s2),
+            (3, "c", "INSERT", 2, s4),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_timestamp_options(spark, tmp_path):
+    table_name = "changelog_timestamps"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1)")  # noqa: S608
+        spark.sql(f"INSERT INTO {table_name} VALUES (2)")  # noqa: S608
+        spark.sql(f"INSERT INTO {table_name} VALUES (3)")  # noqa: S608
+
+        snaps = _snapshots(spark, table_name)
+        t2_ms = int(snaps[1].committed_at.timestamp() * 1000)
+        t3_ms = int(snaps[2].committed_at.timestamp() * 1000)
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'ts_view',
+              options => map('start-timestamp', '{t2_ms}', 'end-timestamp', '{t3_ms}')
+            )
+            """
+        ).collect()
+        rows = spark.sql("SELECT id, _change_type FROM ts_view ORDER BY id").collect()
+        ids = [r.id for r in rows]
+        assert 2 in ids
+        assert 3 in ids
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_validation_errors(spark, tmp_path):
+    table_name = "changelog_validation"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        spark.sql(f"INSERT INTO {table_name} VALUES (2, 'b')")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        with pytest.raises(Exception, match="Not support net changes with update images"):
+            spark.sql(
+                f"CALL system.create_changelog_view(table => '{table_name}', compute_updates => true, net_changes => true)"
+            ).collect()
+
+        with pytest.raises(Exception, match="no identifier columns"):
+            spark.sql(
+                f"CALL system.create_changelog_view(table => '{table_name}', compute_updates => true)"
+            ).collect()
+
+        with pytest.raises(Exception, match="does not exist in table schema"):
+            spark.sql(
+                f"CALL system.create_changelog_view(table => '{table_name}', identifier_columns => array('missing_col'))"
+            ).collect()
+
+        with pytest.raises(Exception, match="not an ancestor"):
+            spark.sql(
+                f"CALL system.create_changelog_view(table => '{table_name}', options => map('start-snapshot-id', '{s2}', 'end-snapshot-id', '{s1}'))"
+            ).collect()
+
+        with pytest.raises(Exception, match="Cannot find snapshot"):
+            spark.sql(
+                f"CALL system.create_changelog_view(table => '{table_name}', options => map('start-snapshot-id', '999999999'))"
+            ).collect()
+
+        with pytest.raises(Exception, match="Cannot specify both 'start-snapshot-id' and 'start-timestamp'"):
+            spark.sql(
+                f"CALL system.create_changelog_view(table => '{table_name}', options => map('start-snapshot-id', '{s1}', 'start-timestamp', '1000'))"
+            ).collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_local_cluster(local_cluster_spark, tmp_path):
+    spark = local_cluster_spark
+    table_name = "changelog_distributed"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        TBLPROPERTIES (
+          'write.delete.mode' = 'merge-on-read',
+          'write.update.mode' = 'merge-on-read'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        spark.sql(f"UPDATE {table_name} SET val = 'b2' WHERE id = 2")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        res = spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'dist_changes',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+              compute_updates => true,
+              identifier_columns => array('id')
+            )
+            """
+        ).collect()
+        assert [row.changelog_view for row in res] == ["dist_changes"]
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
+            "FROM dist_changes ORDER BY _change_type"
+        ).collect()
+        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+            (2, "b2", "UPDATE_AFTER", 0, s2),
+            (2, "b", "UPDATE_BEFORE", 0, s2),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_table_identifier_fields_and_nulls(spark, tmp_path):
+    table_name = "changelog_table_ident_nulls"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT NOT NULL, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        spark.sql(f"ALTER TABLE {table_name} SET IDENTIFIER FIELDS id")
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, NULL), (2, NULL)")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # Update row 1 from NULL -> 'x'; row 2 (2, NULL) is a carry-over with NULL value.
+        spark.sql(f"UPDATE {table_name} SET val = 'x' WHERE id = 1")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # compute_updates=true without identifier_columns falls back to table identifier fields.
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'ident_fallback_view',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+              compute_updates => true
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
+            "FROM ident_fallback_view ORDER BY _change_type"
+        ).collect()
+        assert [(r.id, r.val, r._change_type, r._change_ordinal, r._commit_snapshot_id) for r in rows] == [
+            (1, "x", "UPDATE_AFTER", 0, s2),
+            (1, None, "UPDATE_BEFORE", 0, s2),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_mor_then_cow_and_schema_evolution(spark, tmp_path):
+    table_name = "changelog_mor_cow_schema_evo"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b'), (3, 'c')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # S2: MOR delete row 1
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 1")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # Switch to COW delete and delete row 2; row 1 was already deleted in S2 so S3 must only emit row 2.
+        spark.sql(f"ALTER TABLE {table_name} SET TBLPROPERTIES ('write.delete.mode' = 'copy-on-write')")
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 2")  # noqa: S608
+        s3 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # Evolve schema and insert row 4.
+        spark.sql(f"ALTER TABLE {table_name} ADD COLUMN extra INT")
+        spark.sql(f"INSERT INTO {table_name} VALUES (4, 'd', 42)")  # noqa: S608
+        s4 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'evo_view'
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, extra, _change_type, _change_ordinal, _commit_snapshot_id "
+            "FROM evo_view ORDER BY _change_ordinal, id"
+        ).collect()
+        assert [
+            (r.id, r.val, r.extra, r._change_type, r._change_ordinal, r._commit_snapshot_id)
+            for r in rows
+        ] == [
+            (1, "a", None, "INSERT", 0, s1),
+            (2, "b", None, "INSERT", 0, s1),
+            (3, "c", None, "INSERT", 0, s1),
+            (1, "a", None, "DELETE", 1, s2),
+            (2, "b", None, "DELETE", 2, s3),
+            (4, "d", 42, "INSERT", 3, s4),
+        ]
+
+        # Projection and filter queries over the changelog view.
+        agg = spark.sql(
+            "SELECT _change_type, count(*) AS cnt FROM evo_view GROUP BY _change_type ORDER BY _change_type"
+        ).collect()
+        assert [(r._change_type, r.cnt) for r in agg] == [("DELETE", 2), ("INSERT", 4)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")

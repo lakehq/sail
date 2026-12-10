@@ -422,6 +422,28 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::CreateChangelogView => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("changelog_view", string),
+                    LakeProcedureParameter::optional("options", string_map),
+                    LakeProcedureParameter::optional(
+                        "compute_updates",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "remove_carryovers",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "identifier_columns",
+                        LakeProcedureDataType::StringArray,
+                    ),
+                    LakeProcedureParameter::optional("net_changes", LakeProcedureDataType::Boolean),
+                ],
+                vec![LakeProcedureField::new("changelog_view", string, false)],
+                LakeProcedureAccess::MetadataRead,
+            ),
             _ => return None,
         };
         Some(LakeProcedure {

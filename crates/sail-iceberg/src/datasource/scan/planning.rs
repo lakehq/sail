@@ -161,7 +161,7 @@ impl IcebergScan {
 
     /// Load live data files from manifests, preserving per-file data sequence numbers and the
     /// IDs of the snapshots that added them.
-    pub(super) async fn load_data_files_with_seq(
+    pub(crate) async fn load_data_files_with_seq(
         &self,
         filters: &[Expr],
         store_ctx: &StoreContext,
@@ -277,7 +277,7 @@ impl IcebergScan {
         Ok(out)
     }
 
-    pub(super) async fn build_delete_file_index(
+    pub(crate) async fn build_delete_file_index(
         &self,
         store_ctx: &StoreContext,
         manifest_list: &ManifestList,
