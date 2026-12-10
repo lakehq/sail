@@ -913,6 +913,7 @@ mod tests {
             partition_by: vec![],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode,
             properties: vec![],
             is_external: false,

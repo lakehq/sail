@@ -12,6 +12,9 @@ use sail_common_datafusion::datasource::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::clustering::{
+    ClusteringMetadata, protocol_with_clustering, resolve_and_validate_clustering_columns,
+};
 use crate::conversion::DeltaTypeConverter;
 use crate::delta_log::LogStore;
 use crate::lake_source::{DeltaTableDefinitionInput, build_delta_table_definition};
@@ -82,6 +85,8 @@ pub struct DeltaCommitContext {
     pub identity_columns_to_track: Vec<String>,
     #[serde(default)]
     pub identity_writer_partitions: Option<usize>,
+    #[serde(default)]
+    pub domain_metadata_actions: Vec<DomainMetadata>,
     /// Whether the statement read its own target table at the current snapshot.
     #[serde(default)]
     pub reads_target_table: bool,
@@ -94,6 +99,7 @@ impl DeltaCommitContext {
             identity_columns_to_track: Vec::new(),
             identity_writer_partitions: None,
             transaction: None,
+            domain_metadata_actions: Vec::new(),
             reads_target_table: false,
         }
     }
@@ -125,6 +131,7 @@ impl DeltaWriteContext {
         metadata: &Metadata,
         schema: &StructType,
         operation: &DeltaOperation,
+        allow_enable_clustering: bool,
     ) -> Result<()> {
         crate::transaction::PROTOCOL
             .can_write_to_protocol(protocol)
@@ -133,7 +140,7 @@ impl DeltaWriteContext {
             read_snapshot.map(|snapshot| snapshot.protocol()),
             protocol,
             Some(metadata),
-            operation.is_table_replace(),
+            operation.is_table_replace() || allow_enable_clustering,
         )
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
         crate::transaction::row_tracking::validate_row_tracking(
@@ -162,6 +169,7 @@ impl DeltaWriteContext {
             snapshot.metadata(),
             &target_schema,
             operation,
+            false,
         )
     }
 
@@ -255,6 +263,7 @@ pub fn prepare_delta_write_context(
             &options.target_nullability,
         )));
     let mut initial_actions: Vec<Action> = Vec::new();
+    let mut domain_metadata_actions: Vec<DomainMetadata> = Vec::new();
     let mut schema_actions: Vec<Action> = Vec::new();
     let planned_operation = operation_for_sink_mode(table_url, partition_columns, sink_mode);
     let is_table_replace = table_definition_replace.is_some();
@@ -269,15 +278,29 @@ pub fn prepare_delta_write_context(
         if !table_exists && let Some((protocol, metadata)) = create_actions {
             let final_schema = normalize_delta_schema(&input_schema);
             let effective_mode = column_mapping_mode(metadata.configuration());
+            let parsed_schema = metadata
+                .parse_schema()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let annotated_schema_opt = if !matches!(effective_mode, ColumnMappingMode::None) {
-                Some(
-                    metadata
-                        .parse_schema()
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
-                )
+                Some(parsed_schema.clone())
             } else {
                 None
             };
+            if let Some(requested_cluster_by) = &options.cluster_by {
+                let physical_cols = resolve_and_validate_clustering_columns(
+                    &parsed_schema,
+                    effective_mode,
+                    partition_columns,
+                    requested_cluster_by,
+                    false,
+                )
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+                domain_metadata_actions.push(
+                    ClusteringMetadata::new(physical_cols)
+                        .to_domain_metadata()
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                );
+            }
             initial_actions.push(Action::Protocol(protocol.clone()));
             initial_actions.push(Action::Metadata(metadata.clone()));
             let op = Some(DeltaOperation::Create {
@@ -306,6 +329,7 @@ pub fn prepare_delta_write_context(
             let built = build_delta_table_definition(DeltaTableDefinitionInput {
                 kernel_schema,
                 partition_columns: partition_columns.to_vec(),
+                cluster_by: options.cluster_by.as_deref(),
                 configuration: metadata_configuration.clone(),
                 comment: table_definition_replace.and_then(|r| r.comment.clone()),
                 existing_snapshot: existing_snapshot.map(|snapshot| snapshot.as_ref()),
@@ -321,6 +345,9 @@ pub fn prepare_delta_write_context(
             } else {
                 initial_actions.push(Action::Protocol(built.protocol.clone()));
                 initial_actions.push(Action::Metadata(metadata.clone()));
+            }
+            if let Some(dm) = built.clustering_domain_metadata {
+                domain_metadata_actions.push(dm);
             }
             let op = Some(DeltaOperation::Create {
                 mode: if is_table_replace {
@@ -368,6 +395,44 @@ pub fn prepare_delta_write_context(
                 );
             }
             schema_actions = metadata.into_iter().map(Action::Metadata).collect();
+            if matches!(sink_mode, PhysicalSinkMode::Overwrite)
+                && let Some(requested_cluster_by) = &options.cluster_by
+            {
+                let target_schema = if let Some(Action::Metadata(meta)) = schema_actions.first() {
+                    meta.parse_schema()
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?
+                } else {
+                    StructType::try_from(snapshot.schema())
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?
+                };
+                let physical_cols = resolve_and_validate_clustering_columns(
+                    &target_schema,
+                    snapshot.effective_column_mapping_mode(),
+                    partition_columns,
+                    requested_cluster_by,
+                    false,
+                )
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+                let desired_protocol = protocol_with_clustering(snapshot.protocol());
+                let (merged_protocol, upgraded) = crate::lake_source::merge_protocol_for_upgrade(
+                    snapshot.protocol(),
+                    &desired_protocol,
+                );
+                if upgraded {
+                    schema_actions.push(Action::Protocol(merged_protocol));
+                }
+                let domain_metadata = ClusteringMetadata::new(physical_cols)
+                    .to_domain_metadata()
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                domain_metadata_actions.push(domain_metadata);
+            } else if let Some(requested_cluster_by) = &options.cluster_by {
+                crate::clustering::validate_existing_table_clustering(
+                    snapshot,
+                    requested_cluster_by,
+                    false,
+                )
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            }
             (
                 normalize_delta_schema(&schema),
                 snapshot.effective_column_mapping_mode(),
@@ -414,9 +479,10 @@ pub fn prepare_delta_write_context(
 
     let final_schema = StructType::try_from(final_schema.as_ref())
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let commit_context = table_snapshot
+    let mut commit_context = table_snapshot
         .map(|snapshot| DeltaCommitContext::from_snapshot(snapshot.as_ref()))
         .unwrap_or_default();
+    commit_context.domain_metadata_actions = domain_metadata_actions;
 
     let context = DeltaWriteContext {
         commit_context,
@@ -438,12 +504,18 @@ pub fn prepare_delta_write_context(
         let effective_schema = metadata
             .parse_schema()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let has_explicit_clustering = context
+            .commit_context
+            .domain_metadata_actions
+            .iter()
+            .any(|dm| dm.domain == crate::clustering::CLUSTERING_DOMAIN_NAME);
         DeltaWriteContext::validate_write_target(
             table_snapshot,
             protocol,
             metadata,
             &effective_schema,
             operation,
+            has_explicit_clustering,
         )?;
     }
 

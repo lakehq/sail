@@ -76,7 +76,7 @@ impl PlanResolver<'_> {
             || !definition.partition_by.is_empty()
             || !definition.sort_by.is_empty()
             || definition.bucket_by.is_some()
-            || !definition.cluster_by.is_empty()
+            || definition.cluster_by.is_some()
             || !definition.options.is_empty()
             || !definition.properties.is_empty()
         {
@@ -194,9 +194,6 @@ impl PlanResolver<'_> {
         let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
         if row_format.is_some() {
             return Err(PlanError::todo("ROW FORMAT in CREATE TABLE statement"));
-        }
-        if !cluster_by.is_empty() {
-            return Err(PlanError::todo("CLUSTER BY in CREATE TABLE statement"));
         }
         let mut columns = self.resolve_table_columns(columns, state)?;
         let constraints = self.resolve_table_constraints(constraints)?;
@@ -379,6 +376,28 @@ impl PlanResolver<'_> {
         }
         let sort_by = self.resolve_catalog_table_sort(sort_by)?;
         let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by)?;
+        let cluster_by = cluster_by.map(|cols| {
+            cols.into_iter()
+                .map(Vec::<String>::from)
+                .collect::<Vec<_>>()
+        });
+        if cluster_by.is_some() {
+            if !partition_by.is_empty() {
+                return Err(PlanError::invalid(
+                    "Cannot specify both PARTITIONED BY and CLUSTER BY in CREATE TABLE",
+                ));
+            }
+            if bucket_by.is_some() {
+                return Err(PlanError::invalid(
+                    "Cannot specify both CLUSTERED BY and CLUSTER BY in CREATE TABLE",
+                ));
+            }
+            if !format.eq_ignore_ascii_case("delta") {
+                return Err(PlanError::unsupported(
+                    "CLUSTER BY is only supported for Delta Lake tables",
+                ));
+            }
+        }
         let properties = properties
             .into_iter()
             .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
@@ -395,6 +414,7 @@ impl PlanResolver<'_> {
                 partition_by,
                 sort_by,
                 bucket_by,
+                cluster_by,
                 mode,
                 properties,
                 is_external,
@@ -433,11 +453,6 @@ impl PlanResolver<'_> {
         if row_format.is_some() {
             return Err(PlanError::todo(
                 "ROW FORMAT in CREATE TABLE AS SELECT statement",
-            ));
-        }
-        if !cluster_by.is_empty() {
-            return Err(PlanError::todo(
-                "CLUSTER BY in CREATE TABLE AS SELECT statement",
             ));
         }
         if !sort_by.is_empty() {
@@ -543,6 +558,7 @@ impl PlanResolver<'_> {
             .with_mode(write_mode)
             .with_format(format)
             .with_partition_by(partition_by)
+            .with_cluster_by(cluster_by)
             .with_table_properties(properties)
             .with_table_comment(comment)
             .with_table_is_external(is_external || is_delta_path)
@@ -949,6 +965,10 @@ impl PlanResolver<'_> {
                     "ALTER TABLE ADD CONSTRAINT is only supported for Delta Lake tables",
                 ));
             }
+            spec::AlterTableOperation::ClusterBy { columns } => AlterTableOptions::ClusterBy {
+                columns: columns.into_iter().map(Vec::<String>::from).collect(),
+                case_sensitive: self.config.case_sensitive,
+            },
             spec::AlterTableOperation::Unknown => {
                 return Err(PlanError::todo("unsupported ALTER TABLE operation"));
             }

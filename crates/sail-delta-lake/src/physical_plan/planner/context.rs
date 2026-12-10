@@ -55,6 +55,7 @@ pub struct DeltaPlannerConfig {
     pub identity_columns_to_track: Vec<String>,
     pub table_snapshot: Option<Arc<DeltaSnapshot>>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub cluster_by: Option<Vec<Vec<String>>>,
     /// Table definition replacement for `REPLACE TABLE ... AS SELECT`,
     /// `CREATE OR REPLACE TABLE ... AS SELECT`, and DataFrameWriterV2 `replace` / `createOrReplace`.
     pub table_definition_replace: Option<TableDefinitionReplace>,
@@ -91,6 +92,7 @@ impl DeltaPlannerConfig {
             identity_columns_to_track: Vec::new(),
             table_snapshot: None,
             lakehouse_table: None,
+            cluster_by: None,
             table_definition_replace: None,
             create_actions: None,
             staged_create: None,
@@ -100,6 +102,11 @@ impl DeltaPlannerConfig {
 
     pub fn with_output(mut self, output: CommandOutput) -> Self {
         self.output = output;
+        self
+    }
+
+    pub fn with_cluster_by(mut self, cluster_by: Option<Vec<Vec<String>>>) -> Self {
+        self.cluster_by = cluster_by;
         self
     }
 
@@ -320,7 +327,8 @@ impl<'a> PlannerContext<'a> {
             .with_generation_expressions(self.generation_expressions().clone())
             .with_default_expressions(self.default_expressions().clone())
             .with_target_nullability(self.target_nullability().clone())
-            .with_identity_columns(self.identity_columns().clone());
+            .with_identity_columns(self.identity_columns().clone())
+            .with_cluster_by(self.config.cluster_by.clone());
         options.change_data_row_tags = change_data_row_tags;
         if self.config.table_definition_replace.is_some() && options.overwrite_schema == Some(false)
         {
@@ -350,14 +358,21 @@ impl<'a> PlannerContext<'a> {
             crate::transaction::PROTOCOL
                 .can_write_to_protocol(protocol)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let has_explicit_clustering = context
+                .commit_context
+                .domain_metadata_actions
+                .iter()
+                .any(|dm| dm.domain == crate::clustering::CLUSTERING_DOMAIN_NAME);
+            let allow_enable_clustering = has_explicit_clustering
+                || context
+                    .operation
+                    .as_ref()
+                    .is_some_and(crate::spec::DeltaOperation::is_table_replace);
             crate::transaction::clustering::validate_clustering_write_target(
                 self.table_snapshot().map(|snapshot| snapshot.protocol()),
                 protocol,
                 effective_metadata,
-                context
-                    .operation
-                    .as_ref()
-                    .is_some_and(crate::spec::DeltaOperation::is_table_replace),
+                allow_enable_clustering,
             )
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         }

@@ -236,6 +236,7 @@ pub(crate) async fn convert_to_delta(
                 location: Some(location.clone()),
                 format: "delta".into(),
                 partition_by: catalog_partition_by.clone(),
+                cluster_by: None,
                 sort_by: vec![],
                 bucket_by: None,
                 mode: CreateTableMode::Replace,

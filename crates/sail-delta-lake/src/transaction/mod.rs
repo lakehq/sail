@@ -473,6 +473,7 @@ impl OperationMetrics {
             | DeltaOperation::RenameColumn { .. }
             | DeltaOperation::ReplaceColumns { .. }
             | DeltaOperation::AlterColumn { .. }
+            | DeltaOperation::ClusterBy { .. }
             | DeltaOperation::Optimize { .. }
             | DeltaOperation::VacuumStart { .. }
             | DeltaOperation::VacuumEnd {} => {}
@@ -3947,6 +3948,7 @@ mod tests {
                     log_store.clone(),
                     DeltaOperation::Optimize {
                         predicate: Some("part = 'a'".to_string()),
+                        cluster_by: vec![],
                     },
                 )
                 .into_prepared_commit_future()

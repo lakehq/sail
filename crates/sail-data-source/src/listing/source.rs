@@ -518,6 +518,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             partition_by,
             bucket_by,
             sort_order,
+            cluster_by: _,
             options,
             lakehouse_table,
             sql_insert: _,

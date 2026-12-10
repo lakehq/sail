@@ -1448,6 +1448,7 @@ mod tests {
                     partition_by: vec![],
                     sort_by: vec![],
                     bucket_by: None,
+                    cluster_by: None,
                     mode: CreateTableMode::default(),
                     is_external: false,
                     is_write_precondition: false,
