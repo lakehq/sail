@@ -85,7 +85,7 @@ def _wait_for_sail_hms(remote: str, timeout: float) -> None:
 
 
 @pytest.fixture(
-    scope="session",
+    scope="module",
     params=_HMS_VERSIONS,
     ids=[spec.label for spec in _HMS_VERSIONS],
 )
@@ -122,7 +122,7 @@ def hms_version_target(
         )
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def hms_version_remote(hms_version_target: HmsVersionTarget) -> Generator[str, None, None]:
     """Start a Sail server wired with both auto-detected and version-pinned HMS catalogs."""
     endpoint = hms_version_target.endpoint

@@ -151,12 +151,32 @@ pub(crate) async fn resolve_default_catalog(
         }
     }
 
-    if let Ok(MaybeException::Ok(databases)) = client.get_all_databases().await
-        && let Some(first_db) = databases.into_iter().next()
-        && let Ok(MaybeException::Ok(db)) = client.get_database(first_db).await
-        && let Some(catalog) = db.catalog_name.filter(|c| !c.is_empty())
-    {
-        return Ok(Some(catalog));
+    let databases = match client.get_all_databases().await {
+        Ok(MaybeException::Ok(databases)) => databases,
+        Ok(MaybeException::Exception(_)) => return Ok(Some(DEFAULT_HMS_CATALOG.to_string())),
+        Err(err) => {
+            return Err(hms_client_error(
+                "Failed to resolve HMS default catalog via get_all_databases",
+                err,
+            ));
+        }
+    };
+
+    if let Some(first_db) = databases.into_iter().next() {
+        match client.get_database(first_db).await {
+            Ok(MaybeException::Ok(db)) => {
+                if let Some(catalog) = db.catalog_name.filter(|c| !c.is_empty()) {
+                    return Ok(Some(catalog));
+                }
+            }
+            Ok(MaybeException::Exception(_)) => {}
+            Err(err) => {
+                return Err(hms_client_error(
+                    "Failed to resolve HMS default catalog via fallback get_database",
+                    err,
+                ));
+            }
+        }
     }
 
     Ok(Some(DEFAULT_HMS_CATALOG.to_string()))
