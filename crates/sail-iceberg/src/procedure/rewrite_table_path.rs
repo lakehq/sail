@@ -113,7 +113,9 @@ impl RewriteTablePathArgs {
         if target_prefix.is_empty() {
             return plan_err!("Target prefix('{target_prefix}') cannot be empty.");
         }
-        if source_prefix == target_prefix {
+        if maybe_append_file_separator(&source_prefix)
+            == maybe_append_file_separator(&target_prefix)
+        {
             return plan_err!(
                 "Source prefix cannot be the same as target prefix ({source_prefix})"
             );
@@ -508,7 +510,7 @@ pub(super) async fn execute(
             csv.push_str(&format_csv_field(target));
             csv.push('\n');
         }
-        write_object_bytes(ctx, &store, &file_list_path, csv.into_bytes()).await?;
+        write_staging_object_bytes(ctx, &store, &file_list_path, csv.into_bytes()).await?;
         file_list_path
     } else {
         NOT_APPLICABLE.to_string()
@@ -585,6 +587,32 @@ async fn resolve_io(
     }
 }
 
+async fn resolve_staging_io(
+    ctx: &TaskContext,
+    table_store: &StoreContext,
+    location: &str,
+) -> Result<(Arc<dyn ObjectStore>, ObjectPath)> {
+    if let Some(url) = crate::utils::parse_absolute_url(location) {
+        let store = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&url)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let path = if url.scheme() == "file" {
+            let file = url
+                .to_file_path()
+                .map_err(|()| DataFusionError::Plan(format!("Invalid staging file URI {url}")))?;
+            ObjectPath::from_absolute_path(file)?
+        } else {
+            table_store.resolve_to_absolute_path(location)?
+        };
+        Ok((store, path))
+    } else {
+        let (store, path) = table_store.resolve(location)?;
+        Ok((store.clone(), path))
+    }
+}
+
 async fn same_object_location(
     ctx: &TaskContext,
     table_store: &StoreContext,
@@ -594,7 +622,7 @@ async fn same_object_location(
     if left == right {
         return Ok(true);
     }
-    let Ok((left_store, left_path)) = resolve_io(ctx, table_store, left).await else {
+    let Ok((left_store, left_path)) = resolve_staging_io(ctx, table_store, left).await else {
         return Ok(false);
     };
     let Ok((right_store, right_path)) = resolve_io(ctx, table_store, right).await else {
@@ -652,13 +680,13 @@ async fn read_object_bytes_bounded(
         .map_err(|error| DataFusionError::External(Box::new(error)))
 }
 
-async fn write_object_bytes(
+async fn write_staging_object_bytes(
     ctx: &TaskContext,
     table_store: &StoreContext,
     location: &str,
     bytes: Vec<u8>,
 ) -> Result<()> {
-    let (store, path) = resolve_io(ctx, table_store, location).await?;
+    let (store, path) = resolve_staging_io(ctx, table_store, location).await?;
     store
         .put(&path, PutPayload::from(Bytes::from(bytes)))
         .await
@@ -673,10 +701,10 @@ async fn write_staged_object_bytes(
     staged_location: &str,
     bytes: Vec<u8>,
 ) -> Result<()> {
-    if same_object_location(ctx, table_store, source_location, staged_location).await? {
+    if same_object_location(ctx, table_store, staged_location, source_location).await? {
         return plan_err!("Staging location cannot overwrite source file {source_location}");
     }
-    write_object_bytes(ctx, table_store, staged_location, bytes).await
+    write_staging_object_bytes(ctx, table_store, staged_location, bytes).await
 }
 
 async fn read_table_metadata(
@@ -1308,7 +1336,12 @@ fn rewrite_parquet_position_delete_bytes(
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
 
     let output_schema = Arc::new(position_delete_arrow_schema());
-    let mut writer: Option<ArrowWriter<Vec<u8>>> = None;
+    let mut arrow_writer = ArrowWriter::try_new(
+        Vec::new(),
+        Arc::clone(&output_schema),
+        Some(WriterProperties::builder().build()),
+    )
+    .map_err(|error| DataFusionError::External(Box::new(error)))?;
 
     for batch in reader {
         let batch = batch.map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -1381,17 +1414,6 @@ fn rewrite_parquet_position_delete_bytes(
                 Arc::new(Int64Array::from(positions)),
             ],
         )?;
-        let arrow_writer = match writer.as_mut() {
-            Some(writer) => writer,
-            None => writer.insert(
-                ArrowWriter::try_new(
-                    Vec::new(),
-                    Arc::clone(&output_schema),
-                    Some(WriterProperties::builder().build()),
-                )
-                .map_err(|error| DataFusionError::External(Box::new(error)))?,
-            ),
-        };
         arrow_writer
             .write(&out_batch)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -1404,18 +1426,13 @@ fn rewrite_parquet_position_delete_bytes(
         }
     }
 
-    match writer {
-        Some(arrow_writer) => {
-            let out = arrow_writer
-                .into_inner()
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
-            if out.len() > max_output_bytes {
-                return exec_err!("Delete file output byte limit exceeded");
-            }
-            Ok(out)
-        }
-        None => Ok(Vec::new()),
+    let out = arrow_writer
+        .into_inner()
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    if out.len() > max_output_bytes {
+        return exec_err!("Delete file output byte limit exceeded");
     }
+    Ok(out)
 }
 
 fn extract_string_value<'a>(
@@ -1729,5 +1746,30 @@ mod tests {
         assert_eq!(paths.value(1), "file:///dst/tbl/data/00001.parquet");
         assert_eq!(positions.value(0), 1);
         assert_eq!(positions.value(1), 5);
+    }
+
+    #[test]
+    fn parquet_position_delete_rewrite_preserves_valid_empty_parquet() {
+        let schema = Arc::new(position_delete_arrow_schema());
+        let mut buf = Vec::new();
+        {
+            let writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), None).expect("writer");
+            writer.close().expect("close");
+        }
+        let rewritten = rewrite_parquet_position_delete_bytes(
+            &Bytes::from(buf),
+            "file:///src/tbl/data/empty_del.parquet",
+            "file:///src/tbl",
+            "file:///dst/tbl",
+            MAX_OUTPUT_BYTES,
+        )
+        .expect("rewrite empty");
+        assert!(!rewritten.is_empty());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(rewritten))
+            .expect("valid parquet footer")
+            .build()
+            .expect("reader");
+        let total_rows: usize = reader.map(|b| b.expect("batch").num_rows()).sum();
+        assert_eq!(total_rows, 0);
     }
 }

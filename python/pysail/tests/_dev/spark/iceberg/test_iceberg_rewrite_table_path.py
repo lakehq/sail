@@ -38,7 +38,7 @@ def test_rewrite_table_path_full_copy_and_register(spark, tmp_path):
     dst_name = "rtp_dst_full"
     src_path = tmp_path / "src_warehouse" / src_name
     dst_path = tmp_path / "dst_warehouse" / dst_name
-    staging_path = tmp_path / "staging_full"
+    staging_path = tmp_path / "staging full dir"
 
     src_uri = src_path.as_uri()
     dst_uri = dst_path.as_uri()
@@ -378,6 +378,10 @@ def test_rewrite_table_path_validation_errors(spark, tmp_path):
             ),
             (
                 f"CALL system.rewrite_table_path('{name}', '{escape_sql_string_literal(src_uri)}', '{escape_sql_string_literal(src_uri)}')",
+                "Source prefix cannot be the same as target prefix",
+            ),
+            (
+                f"CALL system.rewrite_table_path('{name}', '{escape_sql_string_literal(src_uri)}', '{escape_sql_string_literal(src_uri)}/')",
                 "Source prefix cannot be the same as target prefix",
             ),
             (
