@@ -312,7 +312,7 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             .get_option(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)
             .map(|x| x.to_string())
         {
-            output.session_timezone = Arc::from(value);
+            output = output.with_session_timezone(&value);
         }
 
         if let Some(value) = config

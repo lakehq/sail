@@ -5,7 +5,7 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use sail_common_datafusion::utils::datetime::arrow_timezone_label;
+use sail_common_datafusion::utils::datetime::{arrow_timezone_label, resolve_spark_timezone};
 use sail_python_udf::config::PySparkUdfConfig;
 
 use crate::error::PlanResult;
@@ -32,8 +32,11 @@ pub enum MapKeyDedupPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 pub struct PlanConfig {
-    /// The time zone of the session.
+    /// The time zone of the session, resolved as Spark resolves the zone id, so that `IST` is
+    /// `Asia/Kolkata`. Set it with [`PlanConfig::with_session_timezone`].
     pub session_timezone: Arc<str>,
+    /// The time zone id of the session as it was set, which `current_timezone()` returns.
+    pub session_timezone_id: Arc<str>,
     /// Format-specific runtime settings forwarded to lakehouse procedure planning.
     pub lakehouse_options: Vec<(String, String)>,
     /// The locale of the session.
@@ -97,6 +100,13 @@ impl PlanConfig {
         })
     }
 
+    /// Sets the session time zone id and the zone it resolves to.
+    pub fn with_session_timezone(mut self, id: &str) -> Self {
+        self.session_timezone = Arc::from(resolve_spark_timezone(id).as_ref());
+        self.session_timezone_id = Arc::from(id);
+        self
+    }
+
     /// The time zone label of the TIMESTAMP values that Sail creates in the session time zone.
     /// The session time zone is spelled as Spark accepts it, which Arrow may not parse.
     pub fn session_timezone_label(&self) -> Arc<str> {
@@ -113,6 +123,7 @@ impl Default for PlanConfig {
     fn default() -> Self {
         Self {
             session_timezone: Arc::from("UTC"),
+            session_timezone_id: Arc::from("UTC"),
             lakehouse_options: vec![],
             session_locale: Arc::from("en-US"),
             default_timestamp_type: DefaultTimestampType::TimestampLtz,
