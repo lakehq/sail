@@ -47,7 +47,7 @@ const RESULT_LOCATION: &str = "file-list";
 const NOT_APPLICABLE: &str = "N/A";
 
 const OBJECT_STORE_PATH_PROPERTY: &str = "write.object-storage.path";
-const WRITE_FOLDER_STORAGE_LOCATION_PROPERTY: &str = "write.folder-storage.location";
+const WRITE_FOLDER_STORAGE_LOCATION_PROPERTY: &str = "write.folder-storage.path";
 const WRITE_DATA_LOCATION_PROPERTY: &str = "write.data.path";
 const WRITE_METADATA_LOCATION_PROPERTY: &str = "write.metadata.path";
 
