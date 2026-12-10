@@ -269,8 +269,6 @@ def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str
             return stg_loc.rstrip("/")
 
         loc_abfss = _seed_azure(cat_main, "t_abfss", {"id": [20], "val": ["abfss"]})
-        loc_az_alias_canonical = _seed_azure(cat_main, "t_az_alias", {"id": [25], "val": ["az_scheme"]})
-        loc_az_alias = loc_az_alias_canonical.replace("abfss://", "az://", 1)
         loc_wasbs_canonical = _seed_azure(cat_wasb, "t_wasbs", {"id": [22], "val": ["wasbs"]})
         loc_wasbs_alias = loc_wasbs_canonical.replace(
             f"abfss://wasbcont@{dfs_host}/", f"wasbs://wasbcont@{blob_host}/", 1
@@ -280,8 +278,6 @@ def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str
         azurite.put_blob("azcont", f"{db}/unvended.json", b'{"id": 1}\n')
 
         def _table_tx(path: str, data: dict[str, Any]) -> dict[str, Any]:
-            if path.endswith((".t_az_alias", "/t_az_alias")):
-                return rewrite_table_location(data, loc_az_alias)
             if path.endswith((".t_wasbs", "/t_wasbs")):
                 return rewrite_table_location(data, loc_wasbs_alias)
             return data
@@ -292,16 +288,6 @@ def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str
                 creds = [
                     {
                         "prefix": loc_abfss.replace("abfss://", "abfs://", 1),
-                        "operation": effective_op,
-                        "expiration-time-ms": future_ms(),
-                        "config": {"azure.sas-token": azcont_sas},
-                    }
-                ]
-                return 200, json.dumps({"storage-credentials": creds}).encode("utf-8")
-            if "/t_az_alias/" in path:
-                creds = [
-                    {
-                        "prefix": loc_az_alias_canonical,
                         "operation": effective_op,
                         "expiration-time-ms": future_ms(),
                         "config": {"azure.sas-token": azcont_sas},
@@ -387,184 +373,10 @@ def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str
                 Row(id=21, val="az_written"),
             ]
 
-            # 2. az:// and wasbs:// aliases match abfss:// and wasb:// vended SAS credentials!
-            assert session.sql(f"SELECT id, val FROM az_main.{db}.t_az_alias").collect() == [
-                Row(id=25, val="az_scheme")
-            ]
+            # 2. wasbs:// alias matches wasb:// prefix with leading-`?` genuine Azurite SAS!
             assert session.sql(f"SELECT id, val FROM az_wasb.{db}.t_wasbs").collect() == [Row(id=22, val="wasbs")]
 
             # 3. Azure container-case isolation: uppercase prefix fails closed; lowercase wins over decoy.
             with pytest.raises(Exception, match=r"(?i)does not cover|403|401|forbidden|credential|missing|auth"):
                 session.sql(f"SELECT * FROM az_lower.{db}.t_case_fail").collect()
             assert session.sql(f"SELECT id, val FROM az_lower.{db}.t_case_ok").collect() == [Row(id=24, val="ok")]
-
-
-def test_unity_vended_path_style_https_gcs_and_azure_cross_scheme(multicloud_unity_url: str):
-    """Verify path-style HTTPS cloud URLs, cross-scheme logical_cloud_cover_depth specificity,
-    and BucketPrefixObjectStore multi-commit list_with_offset for GCS and Azure Blob."""
-    suffix = uuid.uuid4().hex[:6]
-    cat_gcs = f"gcs_https_{suffix}"
-    cat_az = f"az_https_{suffix}"
-    db = f"https_{suffix}"
-    dfs_host = f"{AZURITE_ACCOUNT}.dfs.core.windows.net"
-    blob_host = f"{AZURITE_ACCOUNT}.blob.core.windows.net"
-
-    create_unity_catalog(multicloud_unity_url, cat_gcs, "gs://uc-gcs-bucket/root")
-    create_unity_catalog(multicloud_unity_url, cat_az, f"abfss://azcont@{dfs_host}/root")
-    create_unity_schema(multicloud_unity_url, db, catalog=cat_gcs)
-    create_unity_schema(multicloud_unity_url, db, catalog=cat_az)
-
-    with (
-        fake_gcs_service(buckets=("uc-gcs-bucket",)) as gcs,
-        gcs_bearer_proxy(gcs.host_endpoint, valid_tokens={_GCS_VALID_TOKEN}) as gcs_proxy,
-        azurite_service(containers=("azcont",)) as azurite,
-    ):
-        azcont_sas = azurite.generate_container_sas("azcont", permissions="racwdl")
-
-        # 1. Seed path-style HTTPS GCS table (`https://storage.googleapis.com/uc-gcs-bucket/...`).
-        tid_gcs, stg_gcs = stage_unity_table(multicloud_unity_url, db, "t_gcs_https", catalog=cat_gcs)
-        bkt_gcs, rel_gcs = parse_bucket_prefix(stg_gcs)
-        upload_files(
-            lambda k, b: gcs.put_object(bkt_gcs, k, b),
-            rel_gcs,
-            build_delta_v0_files(
-                catalog_managed=False, initial_rows={"id": [1], "val": ["g0"]}, data_schema=SCHEMA_ID_VAL
-            ),
-        )
-        finalize_unity_managed_delta_table(multicloud_unity_url, db, "t_gcs_https", tid_gcs, stg_gcs, catalog=cat_gcs)
-        loc_gcs_https = f"https://storage.googleapis.com/{bkt_gcs}/{rel_gcs.strip('/')}"
-
-        # 2. Seed path-style HTTPS Azure Blob table (`https://<acct>.blob.core.windows.net/azcont/...`).
-        tid_az, stg_az = stage_unity_table(multicloud_unity_url, db, "t_az_https", catalog=cat_az)
-        cont_az, rel_az = parse_bucket_prefix(stg_az)
-        upload_files(
-            lambda k, b: azurite.put_blob(cont_az, k, b),
-            rel_az,
-            build_delta_v0_files(
-                catalog_managed=False, initial_rows={"id": [10], "val": ["a0"]}, data_schema=SCHEMA_ID_VAL
-            ),
-        )
-        finalize_unity_managed_delta_table(multicloud_unity_url, db, "t_az_https", tid_az, stg_az, catalog=cat_az)
-        loc_az_https = f"https://{blob_host}/{cont_az}/{rel_az.strip('/')}"
-
-        def _table_tx(path: str, data: dict[str, Any]) -> dict[str, Any]:
-            if path.endswith((".t_gcs_https", "/t_gcs_https")):
-                return rewrite_table_location(data, loc_gcs_https)
-            if path.endswith((".t_az_https", "/t_az_https")):
-                return rewrite_table_location(data, loc_az_https)
-            return data
-
-        def _cred_tx(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
-            effective_op = op or "READ"
-            if "/t_gcs_https/" in path:
-                # Shallower HTTPS bucket-root decoy must lose to deeper `gs://` prefix via logical_cloud_cover_depth.
-                creds = [
-                    {
-                        "prefix": f"https://storage.googleapis.com/{bkt_gcs}",
-                        "operation": effective_op,
-                        "expiration-time-ms": future_ms(),
-                        "config": {"gcs.oauth-token": "INVALID-SHALLOW-DECOY"},
-                    },
-                    {
-                        "prefix": f"gs://{bkt_gcs}/root",
-                        "operation": effective_op,
-                        "expiration-time-ms": future_ms(),
-                        "config": {"gcs.oauth-token": _GCS_VALID_TOKEN},
-                    },
-                ]
-                return 200, json.dumps({"storage-credentials": creds}).encode("utf-8")
-            if "/t_az_https/" in path:
-                # Cross-scheme `abfss://azcont@ACCT.dfs.../root` covers `https://acct.blob.../azcont/root/...`
-                # and beats shallower `https://acct.blob.../azcont` decoy.
-                creds = [
-                    {
-                        "prefix": f"https://{blob_host}/{cont_az}",
-                        "operation": effective_op,
-                        "expiration-time-ms": future_ms(),
-                        "config": {
-                            "azure.sas-token": "sv=2021-08-06&sr=c&sp=rl&se=2099-01-01T00:00:00Z&sig=INVALID%3D"
-                        },
-                    },
-                    {
-                        "prefix": f"abfss://{cont_az}@{AZURITE_ACCOUNT.upper()}.dfs.core.windows.net/root",
-                        "operation": effective_op,
-                        "expiration-time-ms": future_ms(),
-                        "config": {"azure.sas-token": azcont_sas},
-                    },
-                ]
-                return 200, json.dumps({"storage-credentials": creds}).encode("utf-8")
-            return status, body
-
-        with (
-            unity_rbac_proxy(
-                multicloud_unity_url,
-                table_response_transform=_table_tx,
-                credentials_response_transform=_cred_tx,
-            ) as proxy,
-            unity_vended_server(
-                proxy.unity_url,
-                mode="local",
-                extra_catalogs=[
-                    f'{{name="gcs_https", type="unity", uri="{proxy.unity_url}", '
-                    f'default_catalog="{cat_gcs}", vended_credentials=true}}',
-                    f'{{name="az_https", type="unity", uri="{proxy.unity_url}", '
-                    f'default_catalog="{cat_az}", vended_credentials=true}}',
-                ],
-                extra_envs={
-                    "GOOGLE_BASE_URL": gcs_proxy.endpoint,
-                    "AZURE_STORAGE_ENDPOINT": azurite.host_endpoint,
-                    "AZURE_ALLOW_HTTP": "true",
-                },
-            ) as remote_https,
-            spark_session_factory(remote_https) as sessions,
-        ):
-            session = sessions.create()
-
-            # Path-style HTTPS GCS: read + 2 sequential commits exercise BucketPrefixObjectStore::list_with_offset!
-            assert session.sql(f"SELECT id, val FROM gcs_https.{db}.t_gcs_https").collect() == [Row(id=1, val="g0")]
-            session.sql(f"INSERT INTO gcs_https.{db}.t_gcs_https VALUES (2, 'g1')")
-            session.sql(f"INSERT INTO gcs_https.{db}.t_gcs_https VALUES (3, 'g2')")
-            assert session.sql(f"SELECT id, val FROM gcs_https.{db}.t_gcs_https ORDER BY id").collect() == [
-                Row(id=1, val="g0"),
-                Row(id=2, val="g1"),
-                Row(id=3, val="g2"),
-            ]
-
-            # Path-style HTTPS Azure Blob covered by uppercase `@ACCT.dfs...` `abfss://` prefix:
-            # read, sequential writes, cross-scheme self-reading append (`isBlindAppend: false`),
-            # and `DELETE` + `VACUUM` single-blob SAS deletion through `BucketPrefixObjectStore::delete_stream`!
-            rel_az_clean = rel_az.strip("/")
-            v0_raw = azurite.get_blob(cont_az, f"{rel_az_clean}/_delta_log/00000000000000000000.json")
-            assert v0_raw is not None
-            v0_add_path = next(
-                json.loads(line)["add"]["path"]
-                for line in v0_raw.decode("utf-8").splitlines()
-                if "add" in json.loads(line)
-            )
-            assert azurite.get_blob(cont_az, f"{rel_az_clean}/{v0_add_path}") is not None
-
-            assert session.sql(f"SELECT id, val FROM az_https.{db}.t_az_https").collect() == [Row(id=10, val="a0")]
-            session.sql(f"INSERT INTO az_https.{db}.t_az_https VALUES (11, 'a1')")
-            session.sql(f"INSERT INTO az_https.{db}.t_az_https VALUES (12, 'a2')")
-            session.sql(
-                f"INSERT INTO az_https.{db}.t_az_https "
-                f"SELECT id + 100, val FROM delta.`abfss://{cont_az}@{dfs_host}/{rel_az_clean}` WHERE id = 10"
-            )
-            v3_raw = azurite.get_blob(cont_az, f"{rel_az_clean}/_delta_log/00000000000000000003.json")
-            assert v3_raw is not None
-            v3_ci = next(
-                json.loads(line)["commitInfo"]
-                for line in v3_raw.decode("utf-8").splitlines()
-                if "commitInfo" in json.loads(line)
-            )
-            assert v3_ci["isBlindAppend"] is False
-
-            session.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = false")
-            session.sql(f"DELETE FROM az_https.{db}.t_az_https WHERE id = 10")
-            session.sql(f"VACUUM az_https.{db}.t_az_https RETAIN 0 HOURS")
-            assert azurite.get_blob(cont_az, f"{rel_az_clean}/{v0_add_path}") is None
-            assert session.sql(f"SELECT id, val FROM az_https.{db}.t_az_https ORDER BY id").collect() == [
-                Row(id=11, val="a1"),
-                Row(id=12, val="a2"),
-                Row(id=110, val="a0"),
-            ]

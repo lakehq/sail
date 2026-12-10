@@ -1322,15 +1322,14 @@ def test_cold_shallow_clone_fetches_vended_read_credentials_for_non_cm_managed_d
         spark.sql(f"DROP SCHEMA IF EXISTS {db} CASCADE")
 
 
-def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_purpose(
+def test_s3_path_style_access_and_s3a_pin_coherence(
     sail_mode: SailMode,
     vended_storage: VendedStorage,
     vended_unity_url: str,
 ):
-    """Verify path-style `https://s3.<region>.amazonaws.com/unity/...` vended store wrapping across
-    driver & worker (`sail_mode`), `s3://` <-> `s3a://` store/pin coherence, `s3.path-style-access`
-    bool/string parsing (including without `s3.endpoint`), and `READ_WRITE` credential purpose on writes."""
-    db = f"s3_https_{uuid.uuid4().hex[:8]}"
+    """Verify `s3://` <-> `s3a://` store/pin coherence and `s3.path-style-access`
+    bool/string parsing (including without `s3.endpoint`)."""
+    db = f"s3_psa_{uuid.uuid4().hex[:8]}"
     create_unity_schema(vended_unity_url, db)
     s3_admin = vended_storage.client("s3")
 
@@ -1344,33 +1343,11 @@ def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_
         finalize_unity_managed_delta_table(vended_unity_url, db, tname, tid, stg_loc)
         return stg_loc.rstrip("/"), rel.strip("/")
 
-    _, rel_https = _seed_table("t_https", 100)
-    _, rel_ds = _seed_table("t_dualstack", 150)
     loc_ps_true_b, _ = _seed_table("t_ps_true_bool", 201)
     loc_ps_true_s, _ = _seed_table("t_ps_true_str", 202)
     loc_ps_false_b, _ = _seed_table("t_ps_false_bool", 203)
     loc_ps_false_no_ep, _ = _seed_table("t_ps_false_no_ep", 204)
 
-    loc_https = f"https://s3.{REGION}.amazonaws.com/unity/{rel_https}"
-    loc_ds = f"https://s3.dualstack.{REGION}.amazonaws.com/unity/{rel_ds}"
-    sts_https = assume_silo_role(
-        vended_storage.endpoint,
-        "unity",
-        rel_https,
-        writable=True,
-        admin_user=STORE_USER,
-        admin_password=STORE_PASSWORD,
-        region=REGION,
-    )
-    sts_ds = assume_silo_role(
-        vended_storage.endpoint,
-        "unity",
-        rel_ds,
-        writable=True,
-        admin_user=STORE_USER,
-        admin_password=STORE_PASSWORD,
-        region=REGION,
-    )
     sts_bucket_ro = assume_silo_role(
         vended_storage.endpoint,
         "unity",
@@ -1381,59 +1358,8 @@ def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_
         region=REGION,
     )
 
-    def _table_tx(path: str, data: dict[str, Any]) -> dict[str, Any]:
-        if path.endswith((".t_https", "/t_https")):
-            return rewrite_table_location(data, loc_https)
-        if path.endswith((".t_dualstack", "/t_dualstack")):
-            return rewrite_table_location(data, loc_ds)
-        return data
-
     def _cred_tx(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
         eff_op = op or "READ"
-        if "/t_https/" in path:
-            # Cross-scheme `s3a://unity/<rel_https>` covers `https://s3.<region>.amazonaws.com/unity/<rel_https>`
-            # and wins over shallower `s3://unity/` decoy via logical_cloud_cover_depth.
-            payload = {
-                "storage-credentials": [
-                    _s3_cred_entry(
-                        "s3://unity",
-                        access_key_id="INVALID-SHALLOW-DECOY",
-                        secret_access_key="invalid",
-                        session_token="invalid",
-                        endpoint=vended_storage.endpoint,
-                        region=REGION,
-                        operation=eff_op,
-                        expiration_time_ms=future_ms(),
-                    ),
-                    _s3_cred_entry(
-                        f"s3a://unity/{rel_https}",
-                        access_key_id=sts_https["access_key_id"],
-                        secret_access_key=sts_https["secret_access_key"],
-                        session_token=sts_https["session_token"],
-                        endpoint=vended_storage.endpoint,
-                        region=REGION,
-                        operation=eff_op,
-                        expiration_time_ms=sts_https["expiration_ms"],
-                    ),
-                ]
-            }
-            return 200, json.dumps(payload).encode("utf-8")
-        if "/t_dualstack/" in path:
-            payload = {
-                "storage-credentials": [
-                    _s3_cred_entry(
-                        f"s3://unity/{rel_ds}",
-                        access_key_id=sts_ds["access_key_id"],
-                        secret_access_key=sts_ds["secret_access_key"],
-                        session_token=sts_ds["session_token"],
-                        endpoint=vended_storage.endpoint,
-                        region=REGION,
-                        operation=eff_op,
-                        expiration_time_ms=sts_ds["expiration_ms"],
-                    )
-                ]
-            }
-            return 200, json.dumps(payload).encode("utf-8")
         if "/t_ps_true_bool/" in path:
             payload = {
                 "storage-credentials": [
@@ -1509,68 +1435,19 @@ def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_
     with (
         unity_rbac_proxy(
             vended_unity_url,
-            table_response_transform=_table_tx,
             credentials_response_transform=_cred_tx,
         ) as proxy,
         unity_vended_server(
             proxy.unity_url,
             mode=sail_mode,
             aws_endpoint="http://s3-env-vh.invalid:9000",
-        ) as remote_s3_https,
-        spark_session_factory(remote_s3_https) as sessions,
+        ) as remote_s3_psa,
+        spark_session_factory(remote_s3_psa) as sessions,
     ):
         session = sessions.create()
         proxy.clear_requests()
 
-        # 1. Cold INSERT on `t_https` requests `READ_WRITE` credentials and commits through
-        #    `BucketPrefixObjectStore` on both driver and worker (`sail_mode`).
-        session.sql(f"INSERT INTO {db}.t_https VALUES (101, 'w1')").collect()
-        cred_ops = [
-            op for path, op, status in proxy.snapshot_credential_requests() if "/t_https/" in path and status == 200
-        ]
-        assert "READ_WRITE" in cred_ops, cred_ops
-        session.sql(f"INSERT INTO {db}.t_https VALUES (102, 'w2')").collect()
-        assert session.sql(f"SELECT id, val FROM {db}.t_https ORDER BY id").collect() == [
-            (100, "t_https"),
-            (101, "w1"),
-            (102, "w2"),
-        ]
-        https_joined = session.sql(
-            f"SELECT a.id, b.val FROM delta.`{loc_https}` a JOIN {db}.t_https b ON a.id = b.id ORDER BY a.id"
-        ).collect()
-        assert [tuple(r) for r in https_joined] == [(100, "t_https"), (101, "w1"), (102, "w2")]
-
-        # Single-statement cross-scheme self-reading append (`https://s3...` catalog table reading `s3a://`)
-        # shares the pinned Delta snapshot and records `isBlindAppend: false` in `commitInfo`.
-        session.sql(
-            f"INSERT INTO {db}.t_https SELECT id + 1000, val FROM delta.`s3a://unity/{rel_https}` WHERE id = 100"
-        ).collect()
-        v3_body = (
-            s3_admin.get_object(Bucket="unity", Key=f"{rel_https}/_delta_log/00000000000000000003.json")["Body"]
-            .read()
-            .decode("utf-8")
-        )
-        v3_commit_info = next(
-            json.loads(line)["commitInfo"] for line in v3_body.splitlines() if "commitInfo" in json.loads(line)
-        )
-        assert v3_commit_info["isBlindAppend"] is False
-        assert session.sql(f"SELECT id, val FROM {db}.t_https ORDER BY id").collect() == [
-            (100, "t_https"),
-            (101, "w1"),
-            (102, "w2"),
-            (1100, "t_https"),
-        ]
-
-        # 5-label AWS path-style dualstack HTTPS URL (`https://s3.dualstack.<region>.amazonaws.com/unity/...`)
-        # routes to bucket `unity` instead of matching the 5-label S3 Express wildcard.
-        assert session.sql(f"SELECT id, val FROM {db}.t_dualstack").collect() == [(150, "t_dualstack")]
-        session.sql(f"INSERT INTO {db}.t_dualstack VALUES (151, 'ds_ok')").collect()
-        assert session.sql(f"SELECT id, val FROM {db}.t_dualstack ORDER BY id").collect() == [
-            (150, "t_dualstack"),
-            (151, "ds_ok"),
-        ]
-
-        # 2. `s3.path-style-access` = True / "true" succeeds against path-style Silo endpoint, and
+        # 1. `s3.path-style-access` = True / "true" succeeds against path-style Silo endpoint, and
         #    `s3://` and `s3a://` paths to that same Delta table share the vended route & snapshot pin!
         assert session.sql(f"SELECT id, val FROM {db}.t_ps_true_bool").collect() == [(201, "t_ps_true_bool")]
         assert session.sql(f"SELECT id, val FROM {db}.t_ps_true_str").collect() == [(202, "t_ps_true_str")]
@@ -1581,7 +1458,7 @@ def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_
         ).collect()
         assert [tuple(r) for r in joined] == [(201, "t_ps_true_bool")]
 
-        # 3. `s3.path-style-access` = False / "false" (with or without `s3.endpoint`) activates
+        # 2. `s3.path-style-access` = False / "false" (with or without `s3.endpoint`) activates
         #    virtual-hosted `{bucket}.{domain}` addressing!
         with pytest.raises(Exception, match=r"(?i)unity\.s3-vh\.invalid"):
             session.sql(f"SELECT id, val FROM {db}.t_ps_false_bool").collect()

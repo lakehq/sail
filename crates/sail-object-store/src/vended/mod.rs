@@ -298,20 +298,7 @@ impl VendedObjectStores {
         reason: String,
         ttl: Option<Duration>,
     ) -> DataFusionResult<u64> {
-        self.install_all_not_issued(owner, vec![target], access, reason, ttl)
-    }
-
-    /// Atomically keeps accessing all `targets` with the object store of the environment
-    /// for `access` after the catalog refused or failed to issue credentials for `owner`.
-    pub fn install_all_not_issued(
-        &self,
-        owner: &TableOwnerKey,
-        targets: Vec<StorageRouteTarget>,
-        access: StorageAccess,
-        reason: String,
-        ttl: Option<Duration>,
-    ) -> DataFusionResult<u64> {
-        self.install_all_not_issued_impl(owner, targets, access, reason, ttl)
+        self.install_not_issued_impl(owner, target, access, reason, ttl)
     }
 
     /// Atomically installs a cold vended `Read` route paired with an ambient `Write`
@@ -323,20 +310,7 @@ impl VendedObjectStores {
         write_reason: String,
         ttl: Option<Duration>,
     ) -> DataFusionResult<u64> {
-        self.install_all_read_with_write_not_issued(owner, vec![read_entry], write_reason, ttl)
-    }
-
-    /// Atomically installs one or more cold vended `Read` routes paired with a shared
-    /// ambient `Write` `NotIssued` overlay and optional negative-cache `ttl` in a single
-    /// version bump.
-    pub fn install_all_read_with_write_not_issued(
-        &self,
-        owner: &TableOwnerKey,
-        read_entries: Vec<ScopedRouteInstall>,
-        write_reason: String,
-        ttl: Option<Duration>,
-    ) -> DataFusionResult<u64> {
-        self.install_all_read_with_write_not_issued_impl(owner, read_entries, write_reason, ttl)
+        self.install_read_with_write_not_issued_impl(owner, read_entry, write_reason, ttl)
     }
 
     /// Atomically installs a split `NotIssued` route with independent `Read` and `Write`
@@ -350,31 +324,9 @@ impl VendedObjectStores {
         write_reason: String,
         write_ttl: Option<Duration>,
     ) -> DataFusionResult<u64> {
-        self.install_all_split_not_issued(
+        self.install_split_not_issued_impl(
             owner,
-            vec![target],
-            read_reason,
-            read_ttl,
-            write_reason,
-            write_ttl,
-        )
-    }
-
-    /// Atomically installs split `NotIssued` routes across all `targets` with shared
-    /// independent `Read` and `Write` reasons and negative-cache TTLs in a single version
-    /// bump.
-    pub fn install_all_split_not_issued(
-        &self,
-        owner: &TableOwnerKey,
-        targets: Vec<StorageRouteTarget>,
-        read_reason: String,
-        read_ttl: Option<Duration>,
-        write_reason: String,
-        write_ttl: Option<Duration>,
-    ) -> DataFusionResult<u64> {
-        self.install_all_split_not_issued_impl(
-            owner,
-            targets,
+            target,
             read_reason,
             read_ttl,
             write_reason,

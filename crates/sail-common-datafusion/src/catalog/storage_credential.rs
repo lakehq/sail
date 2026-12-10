@@ -15,25 +15,6 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CloudBackendKind {
-    S3,
-    Azure,
-    Gcs,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct LogicalCloudLocation {
-    pub backend: CloudBackendKind,
-    /// Lowercased and `.dfs.`-normalized Azure account host (e.g.
-    /// `"acct.dfs.core.windows.net"`), or `None` for standard S3/GCS.
-    pub account_host: Option<String>,
-    /// Case-sensitive S3/GCS bucket or Azure `<Container>`.
-    pub bucket_or_container: String,
-    /// Case-sensitive decoded object-key path segments inside the bucket/container.
-    pub object_segments: Vec<String>,
-}
-
 /// Normalizes equivalent object-store URL schemes ASCII case-insensitively so that
 /// aliases such as `s3a`/`s3n` and `s3`, `abfss` and `abfs`, `wasbs` and `wasb`,
 /// or `gcs` and `gs` share the same canonical scheme.
@@ -56,137 +37,16 @@ pub fn canonical_storage_scheme(scheme: &str) -> Cow<'_, str> {
     }
 }
 
-/// Recognizes standard commercial Azure Storage DNS hosts
-/// (`<account>.blob.core.windows.net` or `<account>.dfs.core.windows.net`),
-/// returning `<account>`.
-fn parse_standard_azure_host(lower_host: &str) -> Option<&str> {
-    let account = lower_host
-        .strip_suffix(".blob.core.windows.net")
-        .or_else(|| lower_host.strip_suffix(".dfs.core.windows.net"))?;
-    (!account.is_empty() && !account.contains('.')).then_some(account)
-}
-
-fn normalize_azure_endpoint_host(lower_host: &str) -> String {
-    match parse_standard_azure_host(lower_host) {
-        Some(account) => format!("{account}.dfs.core.windows.net"),
-        None => lower_host.to_string(),
-    }
-}
-
-/// For `<Container>@<HOST>[:port]`, preserves `<Container>` case verbatim,
-/// lowercases `<HOST>`, and normalizes standard `.blob.core.windows.net` hosts to
-/// `.dfs.core.windows.net`. When `@` is absent, preserves authority case verbatim.
-fn canonical_azure_authority(url: &Url) -> String {
-    let raw_authority = url.authority();
-    if let Some((userinfo, _)) = raw_authority.rsplit_once('@') {
-        let lower_host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        let norm_host = normalize_azure_endpoint_host(&lower_host);
-        if let Some(port) = url.port() {
-            format!("{userinfo}@{norm_host}:{port}")
-        } else {
-            format!("{userinfo}@{norm_host}")
-        }
-    } else {
-        raw_authority.to_string()
-    }
-}
-
-/// Recognizes standard commercial AWS S3 HTTP(S) hosts:
-/// - Path-style (`Some(None)`): `s3.amazonaws.com`, `s3.<region>.amazonaws.com`,
-///   `s3-<region>.amazonaws.com`
-/// - Virtual-hosted (`Some(Some(bucket))`): `<bucket>.s3.amazonaws.com`,
-///   `<bucket>.s3.<region>.amazonaws.com`, `<bucket>.s3-<region>.amazonaws.com`
-fn parse_aws_s3_host(host: &str) -> Option<Option<&str>> {
-    let lower = host.to_ascii_lowercase();
-    let prefix_len = lower.strip_suffix(".amazonaws.com")?.len();
-    let lower_prefix = lower.get(..prefix_len)?;
-    let raw_prefix = host.get(..prefix_len)?;
-
-    let is_s3_service = |service: &str| -> bool {
-        if service == "s3" {
-            return true;
-        }
-        if let Some(region) = service.strip_prefix("s3.") {
-            return !region.is_empty() && !region.contains('.') && region != "s3";
-        }
-        if let Some(region) = service.strip_prefix("s3-") {
-            return !region.is_empty()
-                && !region.contains('.')
-                && region != "fips"
-                && region != "accelerate";
-        }
-        false
-    };
-
-    if is_s3_service(lower_prefix) {
-        return Some(None);
-    }
-    for (idx, _) in lower_prefix.rmatch_indices(".s3") {
-        let bucket = raw_prefix.get(..idx)?;
-        let service = lower_prefix.get(idx.saturating_add(1)..)?;
-        if !bucket.is_empty() && is_s3_service(service) {
-            return Some(Some(bucket));
-        }
-    }
-    None
-}
-
-/// Recognizes standard GCS HTTP(S) hosts:
-/// - Path-style (`Some(None)`): `storage.googleapis.com`
-/// - Virtual-hosted (`Some(Some(bucket))`): `<bucket>.storage.googleapis.com`
-fn parse_gcs_host(host: &str) -> Option<Option<&str>> {
-    let lower = host.to_ascii_lowercase();
-    if lower == "storage.googleapis.com" {
-        return Some(None);
-    }
-    let bucket_len = lower.strip_suffix(".storage.googleapis.com")?.len();
-    let bucket = host.get(..bucket_len)?;
-    (!bucket.is_empty() && !bucket.contains('.')).then_some(Some(bucket))
-}
-
 /// Returns the canonical `(scheme, authority)` key for `url`, normalizing scheme aliases
-/// via [`canonical_storage_scheme`] and Azure `@<HOST>` authorities while preserving
-/// bucket/container case verbatim.
+/// via [`canonical_storage_scheme`] while preserving the exact authority.
+///
+/// Authority case is preserved verbatim so cache keys always match the bucket, container,
+/// or account name passed to the underlying object-store builders (for example S3, GCS,
+/// and Azure).
 pub fn canonical_storage_key(url: &Url) -> (String, String) {
     let scheme = canonical_storage_scheme(url.scheme()).into_owned();
-    let authority = if is_azure_scheme(&scheme) {
-        canonical_azure_authority(url)
-    } else {
-        url.authority().to_string()
-    };
+    let authority = url.authority().to_string();
     (scheme, authority)
-}
-
-/// Recognizes path-style HTTP(S) hosts for commercial AWS S3, GCS, and Azure Blob/DFS.
-pub fn is_path_style_https_cloud_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    parse_standard_azure_host(&lower).is_some()
-        || lower == "storage.googleapis.com"
-        || matches!(parse_aws_s3_host(host), Some(None))
-}
-
-/// Classifies a storage URL into commercial AWS S3, Azure Blob/DFS, or GCS when recognized.
-pub fn classify_cloud_storage_url(url: &Url) -> Option<CloudBackendKind> {
-    let scheme = canonical_storage_scheme(url.scheme());
-    match scheme.as_ref() {
-        "s3" => Some(CloudBackendKind::S3),
-        "abfs" | "wasb" | "az" | "adl" => Some(CloudBackendKind::Azure),
-        "gs" => Some(CloudBackendKind::Gcs),
-        "http" | "https" => {
-            let host = url.host_str()?;
-            let lower = host.to_ascii_lowercase();
-            if parse_standard_azure_host(&lower).is_some() {
-                Some(CloudBackendKind::Azure)
-            } else if parse_gcs_host(host).is_some() {
-                Some(CloudBackendKind::Gcs)
-            } else if parse_aws_s3_host(host).is_some() {
-                Some(CloudBackendKind::S3)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
 }
 
 /// Returns whether `scheme` is a syntactically valid RFC 3986 URI scheme.
@@ -396,21 +256,7 @@ impl StorageLocationPrefix {
             ));
         }
 
-        let (authority, host) = if is_azure_scheme(&scheme) {
-            let auth = canonical_azure_authority(&url);
-            let h = if url.authority().contains('@') {
-                url.host_str()
-                    .map(|h| normalize_azure_endpoint_host(&h.to_ascii_lowercase()))
-            } else {
-                url.host_str().map(str::to_string)
-            };
-            (auth, h)
-        } else {
-            (
-                url.authority().to_string(),
-                url.host_str().map(str::to_string),
-            )
-        };
+        let authority = url.authority().to_string();
         if scheme != "file" && authority.is_empty() {
             return Err("storage location authority must not be empty".to_string());
         }
@@ -427,27 +273,10 @@ impl StorageLocationPrefix {
             return Err("file:// root path is not allowed as a storage prefix".to_string());
         }
 
-        if matches!(scheme.as_str(), "http" | "https") {
-            if classify_cloud_storage_url(&url).is_none() {
-                return Err(
-                    "HTTP(S) storage location must target a recognized cloud object-storage host"
-                        .to_string(),
-                );
-            }
-            if url.host_str().is_some_and(is_path_style_https_cloud_host)
-                && decoded_segments.is_empty()
-            {
-                return Err(
-                    "path-style cloud HTTP(S) storage location must include a bucket or container segment"
-                        .to_string(),
-                );
-            }
-        }
-
         Ok(Self {
             scheme,
             authority,
-            host,
+            host: url.host_str().map(str::to_string),
             username: url.username().to_string(),
             raw_segments,
             decoded_segments,
@@ -558,188 +387,10 @@ impl StorageLocationPrefix {
         &self.decoded_segments
     }
 
-    /// Decoded object-key segments inside the bucket/container (`&self.decoded_segments[1..]` for
-    /// path-style `http[s]` cloud hosts; `&self.decoded_segments[..]` otherwise).
-    pub fn object_segments(&self) -> &[String] {
-        if matches!(self.scheme.as_str(), "http" | "https")
-            && self
-                .host
-                .as_deref()
-                .is_some_and(is_path_style_https_cloud_host)
-        {
-            self.decoded_segments.get(1..).unwrap_or(&[])
-        } else {
-            &self.decoded_segments
-        }
-    }
-
-    /// When `self` was parsed from an `http://` or `https://` commercial cloud storage URL,
-    /// returns the equivalent native cloud URL string (`s3://`, `gs://`, or `abfss://`)
-    /// preserving raw percent-encoded path segments.
-    pub fn companion_native_cloud_location(&self) -> Option<String> {
-        fn format_native_url(
-            scheme: &str,
-            authority: &str,
-            raw_object_segments: &[String],
-        ) -> String {
-            if raw_object_segments.is_empty() {
-                format!("{scheme}://{authority}")
-            } else {
-                format!("{scheme}://{authority}/{}", raw_object_segments.join("/"))
-            }
-        }
-
-        if !matches!(self.scheme.as_str(), "http" | "https") {
-            return None;
-        }
-        let raw_host = self.host.as_deref()?;
-        let lower = raw_host.to_ascii_lowercase();
-        let authority_port = self
-            .authority
-            .rsplit_once('@')
-            .map_or(self.authority.as_str(), |(_, hp)| hp)
-            .rsplit_once(':')
-            .and_then(|(h, p)| (!h.ends_with(']') && !p.contains(']')).then_some(p));
-
-        if parse_standard_azure_host(&lower).is_some() {
-            let (raw_container, rest_raw) = self.raw_segments.split_first()?;
-            let norm_host = normalize_azure_endpoint_host(&lower);
-            let azure_authority = match authority_port {
-                Some(port) => format!("{raw_container}@{norm_host}:{port}"),
-                None => format!("{raw_container}@{norm_host}"),
-            };
-            return Some(format_native_url("abfss", &azure_authority, rest_raw));
-        }
-
-        if authority_port.is_some() {
-            return None;
-        }
-
-        if let Some(bucket_opt) = parse_gcs_host(raw_host) {
-            return match bucket_opt {
-                Some(bucket) => Some(format_native_url("gs", bucket, &self.raw_segments)),
-                None => {
-                    let (raw_bucket, rest_raw) = self.raw_segments.split_first()?;
-                    Some(format_native_url("gs", raw_bucket, rest_raw))
-                }
-            };
-        }
-
-        if let Some(bucket_opt) = parse_aws_s3_host(raw_host) {
-            return match bucket_opt {
-                Some(bucket) => Some(format_native_url("s3", bucket, &self.raw_segments)),
-                None => {
-                    let (raw_bucket, rest_raw) = self.raw_segments.split_first()?;
-                    Some(format_native_url("s3", raw_bucket, rest_raw))
-                }
-            };
-        }
-
-        None
-    }
-
-    /// Logical cloud coordinates when this prefix addresses commercial AWS S3, standard Azure
-    /// Blob/DFS, or GCS (native or `http[s]`).
-    pub fn to_logical_cloud_location(&self) -> Option<LogicalCloudLocation> {
-        let authority_port = self
-            .authority
-            .rsplit_once('@')
-            .map_or(self.authority.as_str(), |(_, hp)| hp)
-            .rsplit_once(':')
-            .and_then(|(h, p)| (!h.ends_with(']') && !p.contains(']')).then_some(p));
-        let with_opt_port = |base: String| -> Option<String> {
-            match authority_port {
-                Some(port) if base.is_empty() => Some(format!(":{port}")),
-                Some(port) => Some(format!("{base}:{port}")),
-                None if base.is_empty() => None,
-                None => Some(base),
-            }
-        };
-
-        match self.scheme.as_str() {
-            "s3" => Some(LogicalCloudLocation {
-                backend: CloudBackendKind::S3,
-                account_host: with_opt_port(String::new()),
-                bucket_or_container: self.host.clone()?,
-                object_segments: self.decoded_segments.clone(),
-            }),
-            "gs" => Some(LogicalCloudLocation {
-                backend: CloudBackendKind::Gcs,
-                account_host: with_opt_port(String::new()),
-                bucket_or_container: self.host.clone()?,
-                object_segments: self.decoded_segments.clone(),
-            }),
-            "abfs" | "wasb" | "az" | "adl" => {
-                if self.authority.contains('@') {
-                    let lower_host = self.host.as_deref()?.to_ascii_lowercase();
-                    let norm_host = normalize_azure_endpoint_host(&lower_host);
-                    Some(LogicalCloudLocation {
-                        backend: CloudBackendKind::Azure,
-                        account_host: with_opt_port(norm_host),
-                        bucket_or_container: self.username.clone(),
-                        object_segments: self.decoded_segments.clone(),
-                    })
-                } else {
-                    Some(LogicalCloudLocation {
-                        backend: CloudBackendKind::Azure,
-                        account_host: None,
-                        bucket_or_container: self.authority.clone(),
-                        object_segments: self.decoded_segments.clone(),
-                    })
-                }
-            }
-            "http" | "https" => {
-                let raw_host = self.host.as_deref()?;
-                let lower = raw_host.to_ascii_lowercase();
-                if parse_standard_azure_host(&lower).is_some() {
-                    let (container, rest) = self.decoded_segments.split_first()?;
-                    let norm_host = normalize_azure_endpoint_host(&lower);
-                    Some(LogicalCloudLocation {
-                        backend: CloudBackendKind::Azure,
-                        account_host: with_opt_port(norm_host),
-                        bucket_or_container: container.clone(),
-                        object_segments: rest.to_vec(),
-                    })
-                } else if let Some(bucket_opt) = parse_gcs_host(raw_host) {
-                    let (bucket_or_container, object_segments) = match bucket_opt {
-                        Some(bucket) => (bucket.to_string(), self.decoded_segments.clone()),
-                        None => {
-                            let (bucket, rest) = self.decoded_segments.split_first()?;
-                            (bucket.clone(), rest.to_vec())
-                        }
-                    };
-                    Some(LogicalCloudLocation {
-                        backend: CloudBackendKind::Gcs,
-                        account_host: with_opt_port(String::new()),
-                        bucket_or_container,
-                        object_segments,
-                    })
-                } else if let Some(bucket_opt) = parse_aws_s3_host(raw_host) {
-                    let (bucket_or_container, object_segments) = match bucket_opt {
-                        Some(bucket) => (bucket.to_string(), self.decoded_segments.clone()),
-                        None => {
-                            let (bucket, rest) = self.decoded_segments.split_first()?;
-                            (bucket.clone(), rest.to_vec())
-                        }
-                    };
-                    Some(LogicalCloudLocation {
-                        backend: CloudBackendKind::S3,
-                        account_host: with_opt_port(String::new()),
-                        bucket_or_container,
-                        object_segments,
-                    })
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
     /// Returns `true` when this prefix refers to a cloud bucket/container root
-    /// with no object-key path segments.
+    /// with no path segments.
     pub fn is_bucket_root(&self) -> bool {
-        self.object_segments().is_empty()
+        self.decoded_segments.is_empty()
     }
 
     /// Returns `true` if `self` covers `other` on a decoded path-segment boundary
@@ -750,31 +401,13 @@ impl StorageLocationPrefix {
             && other.decoded_segments.starts_with(&self.decoded_segments)
     }
 
-    /// Cross-scheme logical cloud prefix check, returning `Some(self.object_segments().len())`
-    /// when `self` covers `other` (either via logical cloud coordinates or same-`(scheme, authority)`
-    /// `self.covers(other)`), or `None` otherwise.
-    pub fn logical_cloud_cover_depth(&self, other: &Self) -> Option<usize> {
-        if let (Some(left), Some(right)) = (
-            self.to_logical_cloud_location(),
-            other.to_logical_cloud_location(),
-        ) {
-            if left.backend == right.backend
-                && left.account_host == right.account_host
-                && left.bucket_or_container == right.bucket_or_container
-                && right.object_segments.starts_with(&left.object_segments)
-            {
-                return Some(left.object_segments.len());
-            }
-            return None;
-        }
-        self.covers(other).then(|| self.object_segments().len())
-    }
-
     /// Returns the parent directory prefix by removing the final path segment, or
-    /// `None` if already at a bucket/container root (or if removing the final segment
-    /// of a `file://` prefix would yield the disallowed root `file:///`).
+    /// `None` if already at a root (or if removing the final segment of a `file://`
+    /// prefix would yield the disallowed root `file:///`).
     pub fn parent_directory(&self) -> Option<Self> {
-        if self.is_bucket_root() || (self.scheme == "file" && self.decoded_segments.len() == 1) {
+        if self.decoded_segments.is_empty()
+            || (self.scheme == "file" && self.decoded_segments.len() == 1)
+        {
             return None;
         }
         let mut parent = self.clone();
@@ -798,24 +431,15 @@ impl StorageLocationPrefix {
 }
 
 /// Returns whether two storage locations (explicit URLs or absolute local paths)
-/// resolve to the exact same canonical or logical cloud location.
+/// resolve to the exact same canonical `(scheme, authority, decoded_segments)`.
 /// Returns `false` if either input is invalid.
 pub fn same_storage_location(left: &str, right: &str) -> bool {
-    let (Ok(left), Ok(right)) = (
-        StorageLocationPrefix::parse_location(left),
-        StorageLocationPrefix::parse_location(right),
-    ) else {
-        return false;
-    };
-    if left == right {
-        return true;
-    }
     matches!(
         (
-            left.to_logical_cloud_location(),
-            right.to_logical_cloud_location(),
+            StorageLocationPrefix::parse_location(left),
+            StorageLocationPrefix::parse_location(right),
         ),
-        (Some(l), Some(r)) if l == r
+        (Ok(left), Ok(right)) if left == right
     )
 }
 
