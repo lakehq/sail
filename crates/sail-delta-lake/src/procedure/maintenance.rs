@@ -28,7 +28,7 @@ use sail_data_source::options::ResolveOptions;
 use sail_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 
 use super::optimize::DeltaOptimizePlan;
-use super::{optimize, vacuum};
+use super::{optimize, restore, vacuum};
 use crate::DeltaLakeSource;
 use crate::catalog::coordinator::DeltaCatalogManagedTable;
 use crate::options::r#gen::DeltaReadOptions;
@@ -128,7 +128,7 @@ impl DeltaMaintenanceExec {
         call.validate()?;
         if !matches!(
             call.invocation.procedure.name.as_str(),
-            "optimize" | "vacuum"
+            "optimize" | "vacuum" | "restore"
         ) {
             return plan_err!("Unknown Delta maintenance operation");
         }
@@ -338,6 +338,9 @@ async fn execute(
         }
         "vacuum" => {
             vacuum::execute(&session, snapshot, log_store, &call.invocation, &options).await
+        }
+        "restore" => {
+            restore::execute(&session, snapshot, log_store, &call.invocation, &options).await
         }
         _ => internal_err!("Unknown Delta maintenance operation"),
     }

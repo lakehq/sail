@@ -14,7 +14,7 @@ use sail_sql_parser::ast::identifier::{Ident, ObjectName};
 use sail_sql_parser::ast::keywords::{Cascade, Overwrite, Restrict};
 use sail_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use sail_sql_parser::ast::operator::{Minus, Plus};
-use sail_sql_parser::ast::query::{IdentList, WhereClause};
+use sail_sql_parser::ast::query::{IdentList, TemporalClause, WhereClause};
 use sail_sql_parser::ast::statement::{
     AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
     AsQueryClause, Assignment, AssignmentList, ClusterBySpec, ColumnAlteration,
@@ -188,6 +188,17 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 arguments.push((key.into(), value));
             }
             delta_table_procedure("vacuum", target, arguments)
+        }
+        Statement::Restore {
+            target, temporal, ..
+        } => {
+            let (key, value) = match temporal {
+                TemporalClause::Version { value, .. } => ("version", from_ast_expression(value)?),
+                TemporalClause::Timestamp { value, .. } => {
+                    ("timestamp", from_ast_expression(value)?)
+                }
+            };
+            delta_table_procedure("restore", target, vec![(key.into(), value)])
         }
         Statement::ConvertToDelta {
             convert: _,

@@ -1,0 +1,423 @@
+# SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: S608
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import timezone
+
+import pytest
+from pyspark.sql import Row
+
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.tests._dev.spark.delta.utils import _commits, _settings, _tree
+
+
+@pytest.fixture
+def restore_table(spark, tmp_path):
+    name = "delta_restore_test"
+    path = tmp_path / "restore_table"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, val STRING) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        yield name, path
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def _read_commit_actions(path, version: int) -> list[dict]:
+    log_file = path / "_delta_log" / f"{version:020d}.json"
+    return [json.loads(line) for line in log_file.read_text().splitlines() if line.strip()]
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSuiteBase.scala#L171-L252
+def test_restore_to_version_basic(spark, restore_table):
+    name, path = restore_table
+    # v1: insert initial rows
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b')").collect()
+    # v2: insert more rows
+    spark.sql(f"INSERT INTO {name} VALUES (3, 'c')").collect()
+    # v3: delete a row
+    spark.sql(f"DELETE FROM {name} WHERE id = 1").collect()
+    # v4: update a row
+    spark.sql(f"UPDATE {name} SET val = 'updated' WHERE id = 2").collect()
+
+    assert spark.table(name).orderBy("id").collect() == [
+        Row(id=2, val="updated"),
+        Row(id=3, val="c"),
+    ]
+
+    # v5: restore to v1
+    metrics_df = spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1")
+    assert [f.name for f in metrics_df.schema.fields] == [
+        "table_size_after_restore",
+        "num_of_files_after_restore",
+        "num_removed_files",
+        "num_restored_files",
+        "removed_files_size",
+        "restored_files_size",
+    ]
+    metrics = metrics_df.first()
+    assert metrics.table_size_after_restore > 0
+    assert metrics.num_of_files_after_restore >= 1
+    assert metrics.num_removed_files >= 1
+    assert metrics.num_restored_files >= 1
+    assert metrics.removed_files_size > 0
+    assert metrics.restored_files_size > 0
+
+    assert spark.table(name).orderBy("id").collect() == [
+        Row(id=1, val="a"),
+        Row(id=2, val="b"),
+    ]
+
+    # Verify raw Delta log commit actions at v5.
+    actions = _read_commit_actions(path, 5)
+    commit_infos = [a["commitInfo"] for a in actions if "commitInfo" in a]
+    assert len(commit_infos) == 1
+    ci = commit_infos[0]
+    assert ci["operation"] == "RESTORE"
+    assert ci["operationParameters"]["version"] == "1"
+    for key in (
+        "tableSizeAfterRestore",
+        "numOfFilesAfterRestore",
+        "numRemovedFiles",
+        "numRestoredFiles",
+        "removedFilesSize",
+        "restoredFilesSize",
+    ):
+        assert isinstance(ci["operationMetrics"][key], str)
+    adds = [a["add"] for a in actions if "add" in a]
+    removes = [a["remove"] for a in actions if "remove" in a]
+    assert len(adds) == metrics.num_restored_files
+    assert len(removes) == metrics.num_removed_files
+    assert all(a["dataChange"] is True for a in adds)
+    assert all(r["dataChange"] is True and r["deletionTimestamp"] is not None for r in removes)
+
+    history = spark.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first()
+    assert history.version == 5
+    assert history.operation == "RESTORE"
+    assert history.operationParameters["version"] == "1"
+
+    # v6: restore after restore (back to v4)
+    metrics_v4 = spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 4").first()
+    assert metrics_v4.num_removed_files >= 1
+    assert metrics_v4.num_restored_files >= 1
+    assert spark.table(name).orderBy("id").collect() == [
+        Row(id=2, val="updated"),
+        Row(id=3, val="c"),
+    ]
+
+
+def test_restore_sql_syntax_variants(spark, restore_table):
+    name, path = restore_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'v1')").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (2, 'v2')").collect()
+
+    # Optional TABLE
+    spark.sql(f"RESTORE {name} TO VERSION AS OF 1").collect()
+    assert spark.table(name).orderBy("id").collect() == [Row(id=1, val="v1")]
+
+    # Optional TO
+    spark.sql(f"RESTORE TABLE {name} VERSION AS OF 2").collect()
+    assert spark.table(name).orderBy("id").collect() == [
+        Row(id=1, val="v1"),
+        Row(id=2, val="v2"),
+    ]
+
+    # Path-based delta.`path`
+    spark.sql(f"RESTORE TABLE delta.`{path}` TO VERSION AS OF 1").collect()
+    assert spark.table(name).orderBy("id").collect() == [Row(id=1, val="v1")]
+
+    # String path without TABLE or TO
+    escaped = escape_sql_string_literal(str(path))
+    spark.sql(f"RESTORE '{escaped}' VERSION AS OF 2").collect()
+    assert spark.table(name).orderBy("id").collect() == [
+        Row(id=1, val="v1"),
+        Row(id=2, val="v2"),
+    ]
+
+
+def test_restore_to_timestamp(spark, restore_table):
+    name, _ = restore_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'first')").collect()
+    v1_ts = spark.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first().timestamp
+    if v1_ts.tzinfo is not None:
+        v1_ts_str = v1_ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    else:
+        v1_ts_str = v1_ts.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    # Ensure the next commit has a strictly later timestamp.
+    time.sleep(1.1)
+    spark.sql(f"INSERT INTO {name} VALUES (2, 'second')").collect()
+    assert spark.table(name).orderBy("id").collect() == [
+        Row(id=1, val="first"),
+        Row(id=2, val="second"),
+    ]
+
+    metrics = spark.sql(f"RESTORE TABLE {name} TO TIMESTAMP AS OF '{v1_ts_str}'").first()
+    assert metrics.num_removed_files >= 1
+    assert spark.table(name).orderBy("id").collect() == [Row(id=1, val="first")]
+
+    history = spark.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first()
+    assert history.operation == "RESTORE"
+    assert "timestamp" in history.operationParameters
+
+
+def test_restore_after_schema_and_property_changes(spark, restore_table):
+    name, _ = restore_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # v1
+    spark.sql(f"ALTER TABLE {name} ADD COLUMNS (extra STRING)").collect()  # v2
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('custom.key' = 'custom.val')").collect()  # v3
+    spark.sql(f"INSERT INTO {name} VALUES (2, 'b', 'x')").collect()  # v4
+
+    assert spark.table(name).columns == ["id", "val", "extra"]
+
+    spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect()
+    assert spark.table(name).columns == ["id", "val"]
+    assert spark.table(name).orderBy("id").collect() == [Row(id=1, val="a")]
+
+    detail = spark.sql(f"DESCRIBE DETAIL {name}").first()
+    assert "custom.key" not in (detail.properties or {})
+
+
+def test_restore_to_current_version_noop(spark, restore_table):
+    name, path = restore_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # v1
+    before_commits = _commits(path)
+
+    metrics = spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").first()
+    assert metrics.num_removed_files == 0
+    assert metrics.num_restored_files == 0
+    assert metrics.removed_files_size == 0
+    assert metrics.restored_files_size == 0
+    assert metrics.num_of_files_after_restore >= 1
+    assert metrics.table_size_after_restore > 0
+    assert _commits(path) == before_commits
+    assert spark.table(name).orderBy("id").collect() == [Row(id=1, val="a")]
+
+
+def test_restore_partitioned_and_append_only_table(spark, tmp_path):
+    name = "delta_restore_part_ao"
+    path = tmp_path / "restore_part_ao"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, part STRING) USING delta "
+        f"PARTITIONED BY (part) "
+        f"TBLPROPERTIES ('delta.appendOnly' = 'true') "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'p1'), (2, 'p2')").collect()  # v1
+        spark.sql(f"INSERT INTO {name} VALUES (3, 'p1'), (4, 'p3')").collect()  # v2
+
+        # RESTORE is permitted on append-only tables.
+        spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect()  # v3
+        assert spark.table(name).orderBy("id").collect() == [
+            Row(id=1, part="p1"),
+            Row(id=2, part="p2"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_restore_preserves_identity_high_water_mark(spark, tmp_path):
+    name = "delta_restore_identity"
+    path = tmp_path / "restore_identity"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT GENERATED ALWAYS AS IDENTITY, val STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {name} (val) VALUES ('a'), ('b')").collect()  # v1: ids 1, 2
+        spark.sql(f"INSERT INTO {name} (val) VALUES ('c'), ('d')").collect()  # v2: ids 3, 4
+        max_before = max(r.id for r in spark.table(name).collect())
+
+        spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect()  # v3
+        spark.sql(f"INSERT INTO {name} (val) VALUES ('e')").collect()  # v4: id must be > max_before
+        rows = spark.table(name).orderBy("id").collect()
+        new_id = next(r.id for r in rows if r.val == "e")
+        assert new_id > max_before
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_restore_with_deletion_vectors(spark, tmp_path):
+    name = "delta_restore_dv"
+    path = tmp_path / "restore_dv"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, val STRING) USING delta "
+        f"TBLPROPERTIES ('delta.enableDeletionVectors' = 'true') "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b'), (3, 'c')").collect()  # v1
+        spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()  # v2 (creates DV)
+        assert spark.table(name).orderBy("id").collect() == [
+            Row(id=1, val="a"),
+            Row(id=3, val="c"),
+        ]
+
+        # Restore to v1 (before DV delete)
+        spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect()
+        assert spark.table(name).orderBy("id").collect() == [
+            Row(id=1, val="a"),
+            Row(id=2, val="b"),
+            Row(id=3, val="c"),
+        ]
+
+        # Restore to v2 (with DV delete)
+        spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 2").collect()
+        assert spark.table(name).orderBy("id").collect() == [
+            Row(id=1, val="a"),
+            Row(id=3, val="c"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSuiteBase.scala#L431-L474
+def test_restore_with_column_mapping_and_cdf(spark, tmp_path):
+    name = "delta_restore_cm_cdf"
+    path = tmp_path / "restore_cm_cdf"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, val STRING) USING delta "
+        f"TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.enableChangeDataFeed' = 'true') "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # v1
+        spark.sql(f"ALTER TABLE {name} RENAME COLUMN val TO label").collect()  # v2
+        spark.sql(f"INSERT INTO {name} VALUES (2, 'b')").collect()  # v3
+
+        spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect()  # v4
+        assert spark.table(name).columns == ["id", "val"]
+        assert spark.table(name).orderBy("id").collect() == [Row(id=1, val="a")]
+
+        # CDF at v4 should show the removed row (id=2) as a delete.
+        cdf = (
+            spark.read.format("delta")
+            .option("readChangeFeed", "true")
+            .option("startingVersion", "4")
+            .option("endingVersion", "4")
+            .load(str(path))
+            .select("id", "_change_type")
+            .collect()
+        )
+        assert cdf == [Row(id=2, _change_type="delete")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L106-L139
+def test_restore_prior_to_column_mapping_upgrade_fails(spark, restore_table):
+    name, path = restore_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # v1 (mode = none)
+    spark.sql(
+        f"ALTER TABLE {name} SET TBLPROPERTIES ("
+        f"'delta.columnMapping.mode' = 'name', "
+        f"'delta.minReaderVersion' = '2', "
+        f"'delta.minWriterVersion' = '5')"
+    ).collect()  # v2 (mode = name)
+    before = _tree(path)
+
+    with pytest.raises(Exception, match="column mapping mode"):
+        spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect()
+    assert _tree(path) == before
+
+
+def test_restore_error_cases(spark, restore_table, tmp_path):
+    name, _ = restore_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # v1
+    spark.sql(f"DELETE FROM {name} WHERE id = 1").collect()  # v2
+
+    # Negative version
+    with pytest.raises(Exception, match="negative version"):
+        spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF -1").collect()
+
+    # Out-of-range version
+    with pytest.raises(Exception, match="latest version"):
+        spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 999").collect()
+
+    # Timestamp before version 0
+    with pytest.raises(Exception, match="No version of the Delta table exists"):
+        spark.sql(f"RESTORE TABLE {name} TO TIMESTAMP AS OF '1970-01-01 00:00:00'").collect()
+
+    # View target
+    spark.sql(f"CREATE OR REPLACE TEMP VIEW v_restore AS SELECT * FROM {name}").collect()
+    with pytest.raises(Exception, match="view"):
+        spark.sql("RESTORE TABLE v_restore TO VERSION AS OF 0").collect()
+
+    # Non-Delta table (Parquet)
+    pq_name = "parquet_not_delta_restore"
+    pq_path = tmp_path / "parquet_table"
+    spark.sql(f"CREATE TABLE {pq_name} (id BIGINT) USING parquet LOCATION '{escape_sql_string_literal(str(pq_path))}'")
+    try:
+        with pytest.raises(Exception, match=r"(?i)(delta|parquet|format|not supported|cannot)"):
+            spark.sql(f"RESTORE TABLE {pq_name} TO VERSION AS OF 0").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {pq_name}")
+
+    # Missing physical files after VACUUM RETAIN 0 HOURS
+    with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+        spark.sql(f"VACUUM {name} RETAIN 0 HOURS").collect()
+
+    with pytest.raises(Exception, match="is missing"):
+        spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect()
+
+
+@pytest.mark.integration
+def test_restore_delta_spark_interoperability(spark, delta_jvm_spark, tmp_path):
+    # Direction 1: Delta-Spark writes -> Sail restores -> Delta-Spark reads & appends -> Sail reads.
+    p1 = tmp_path / "spark_to_sail_restore"
+    delta_jvm_spark.sql(f"CREATE TABLE delta.`{p1}` (id BIGINT, val STRING) USING delta").collect()  # v0
+    delta_jvm_spark.sql(f"INSERT INTO delta.`{p1}` VALUES (1, 'a'), (2, 'b')").collect()  # v1
+    delta_jvm_spark.sql(f"INSERT INTO delta.`{p1}` VALUES (3, 'c')").collect()  # v2
+    delta_jvm_spark.sql(f"DELETE FROM delta.`{p1}` WHERE id = 1").collect()  # v3
+
+    metrics = spark.sql(f"RESTORE TABLE delta.`{p1}` TO VERSION AS OF 1").first()  # v4
+    assert metrics.num_removed_files >= 1
+    assert metrics.num_restored_files >= 1
+
+    # Delta-Spark reads the Sail-restored table and its history.
+    assert delta_jvm_spark.sql(f"SELECT * FROM delta.`{p1}` ORDER BY id").collect() == [
+        Row(id=1, val="a"),
+        Row(id=2, val="b"),
+    ]
+    jvm_hist = delta_jvm_spark.sql(f"DESCRIBE HISTORY delta.`{p1}` LIMIT 1").first()
+    assert jvm_hist.version == 4
+    assert jvm_hist.operation == "RESTORE"
+    assert jvm_hist.operationParameters["version"] == "1"
+    assert jvm_hist.operationMetrics["numRemovedFiles"] == str(metrics.num_removed_files)
+    assert jvm_hist.operationMetrics["numRestoredFiles"] == str(metrics.num_restored_files)
+
+    # Delta-Spark appends after Sail restore; Sail reads the combined result.
+    delta_jvm_spark.sql(f"INSERT INTO delta.`{p1}` VALUES (4, 'd')").collect()  # v5
+    assert spark.read.format("delta").load(str(p1)).orderBy("id").collect() == [
+        Row(id=1, val="a"),
+        Row(id=2, val="b"),
+        Row(id=4, val="d"),
+    ]
+
+    # Direction 2: Sail writes -> Delta-Spark restores -> Sail reads & appends -> Delta-Spark reads.
+    p2 = tmp_path / "sail_to_spark_restore"
+    spark.sql(f"CREATE TABLE delta.`{p2}` (id BIGINT, val STRING) USING delta").collect()  # v0
+    spark.sql(f"INSERT INTO delta.`{p2}` VALUES (10, 'x'), (20, 'y')").collect()  # v1
+    spark.sql(f"UPDATE delta.`{p2}` SET val = 'z' WHERE id = 10").collect()  # v2
+
+    delta_jvm_spark.sql(f"RESTORE TABLE delta.`{p2}` TO VERSION AS OF 1").collect()  # v3
+
+    assert spark.read.format("delta").load(str(p2)).orderBy("id").collect() == [
+        Row(id=10, val="x"),
+        Row(id=20, val="y"),
+    ]
+    sail_hist = spark.sql(f"DESCRIBE HISTORY delta.`{p2}` LIMIT 1").first()
+    assert sail_hist.version == 3
+    assert sail_hist.operation == "RESTORE"
+
+    spark.sql(f"INSERT INTO delta.`{p2}` VALUES (30, 'w')").collect()  # v4
+    assert delta_jvm_spark.sql(f"SELECT * FROM delta.`{p2}` ORDER BY id").collect() == [
+        Row(id=10, val="x"),
+        Row(id=20, val="y"),
+        Row(id=30, val="w"),
+    ]

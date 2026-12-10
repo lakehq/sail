@@ -454,10 +454,6 @@ impl OperationMetrics {
                 self.num_output_bytes = None;
                 self.num_output_files = None;
             }
-            // TODO: Restore should report numRestoredFiles / numRemovedFiles /
-            // restoredFilesSize / removedFilesSize / numOfFilesAfterRestore /
-            // tableSizeAfterRestore. Requires the restore exec to aggregate these
-            // counts from the snapshot diff it produces.
             DeltaOperation::Clone { .. }
             | DeltaOperation::Convert { .. }
             | DeltaOperation::Restore { .. }
