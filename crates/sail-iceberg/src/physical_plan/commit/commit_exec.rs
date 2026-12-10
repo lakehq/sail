@@ -39,8 +39,8 @@ use crate::operations::bootstrap::{
     NewTableMetadataStyle, bootstrap_new_table_with_style, prepare_bootstrap_snapshot,
 };
 use crate::operations::conflict::{
-    CommitRetryPolicy, OverwriteFilter, RowLevelConflictValidation, canonical_partition_key,
-    validate_dynamic_partition_overwrite, validate_predicate_overwrite,
+    CommitRetryPolicy, OverwriteFilter, RowLevelCommitChanges, RowLevelConflictValidation,
+    canonical_partition_key, validate_dynamic_partition_overwrite, validate_predicate_overwrite,
     validate_row_level_conflict,
 };
 use crate::operations::helpers::format_version_for_schema;
@@ -1169,8 +1169,12 @@ impl ExecutionPlan for IcebergCommitExec {
                         &commit_target,
                         starting_snapshot_id,
                         row_level,
-                        &removed_data_file_paths,
-                        &referenced_data_file_paths,
+                        &RowLevelCommitChanges {
+                            snapshot_update_kind,
+                            removed_data_file_paths: &removed_data_file_paths,
+                            referenced_data_file_paths: &referenced_data_file_paths,
+                            added_delete_files: &commit_info.delete_files,
+                        },
                     )
                     .await?;
                 }

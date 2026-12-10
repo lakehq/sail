@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::datasource::predicate::Predicate;
 use crate::io::{StoreContext, load_manifest, load_snapshot_manifest_list};
+use crate::operations::SnapshotUpdateKind;
 use crate::spec::manifest::ManifestStatus;
 use crate::spec::manifest_list::ManifestContentType;
 use crate::spec::transform::Transform;
@@ -607,14 +608,20 @@ where
 /// - Under **serializable** isolation:
 ///   - Performs both checks above, **plus** validates that no intervening snapshot added data
 ///     files that may match `validation.conflict_detection_filter` (`validate_added_data_files`).
+pub(crate) struct RowLevelCommitChanges<'a> {
+    pub snapshot_update_kind: SnapshotUpdateKind,
+    pub removed_data_file_paths: &'a [String],
+    pub referenced_data_file_paths: &'a [String],
+    pub added_delete_files: &'a [DataFile],
+}
+
 pub(crate) async fn validate_row_level_conflict(
     store_ctx: &StoreContext,
     table_meta: &TableMetadata,
     target: &crate::wap::SnapshotCommitTarget,
     starting_snapshot_id: Option<i64>,
     validation: &RowLevelConflictValidation,
-    removed_data_file_paths: &[String],
-    referenced_data_file_paths: &[String],
+    changes: &RowLevelCommitChanges<'_>,
 ) -> Result<()> {
     let isolation_level = validation.resolve_isolation_level(&table_meta.properties)?;
     let intervening = snapshots_since(table_meta, target, starting_snapshot_id)?;
@@ -627,21 +634,48 @@ pub(crate) async fn validate_row_level_conflict(
         .iter()
         .map(|spec| (spec.spec_id(), spec))
         .collect();
-    let touched_data_files: HashSet<&str> = removed_data_file_paths
+    let touched_data_files: HashSet<&str> = changes
+        .removed_data_file_paths
         .iter()
-        .chain(referenced_data_file_paths.iter())
+        .chain(changes.referenced_data_file_paths.iter())
         .map(String::as_str)
         .collect();
 
     validate_deleted_data_files(store_ctx, &intervening, &touched_data_files).await?;
-    validate_no_conflicting_delete_files(
-        store_ctx,
-        &intervening,
-        &partition_specs,
-        &touched_data_files,
-        validation.conflict_detection_filter.as_ref(),
-    )
-    .await?;
+
+    if changes.snapshot_update_kind == SnapshotUpdateKind::RowDelta {
+        // Matches Apache Iceberg SparkPositionDeltaWrite + BaseRowDelta:
+        // - UPDATE/MERGE validate no conflicting delete files matching touched files or filter.
+        // - DELETE only validates concurrently added deletion vectors (v2 position deletes are
+        //   composable across concurrent DELETEs).
+        if matches!(
+            validation.command,
+            RowLevelCommand::Update | RowLevelCommand::Merge
+        ) {
+            validate_no_conflicting_delete_files(
+                store_ctx,
+                &intervening,
+                &partition_specs,
+                &touched_data_files,
+                validation.conflict_detection_filter.as_ref(),
+                true,
+            )
+            .await?;
+        }
+        validate_added_dvs(store_ctx, &intervening, changes.added_delete_files).await?;
+    } else {
+        // Copy-on-Write (BaseOverwriteFiles): validate no new deletes apply to replaced data files.
+        validate_no_conflicting_delete_files(
+            store_ctx,
+            &intervening,
+            &partition_specs,
+            &touched_data_files,
+            validation.conflict_detection_filter.as_ref(),
+            false,
+        )
+        .await?;
+    }
+
     if isolation_level == IsolationLevel::Serializable {
         validate_added_data_files(
             store_ctx,
@@ -710,15 +744,17 @@ pub(crate) async fn validate_deleted_data_files(
 }
 
 /// Validate that no intervening snapshot added delete files (position deletes, deletion vectors,
-/// or equality deletes) affecting any data file removed or referenced by this operation.
+/// or equality deletes) affecting any data file removed or referenced by this operation (and, when
+/// `check_filter_wide` is true for MoR UPDATE/MERGE, matching `conflict_detection_filter`).
 pub(crate) async fn validate_no_conflicting_delete_files(
     store_ctx: &StoreContext,
     intervening: &[&Snapshot],
     partition_specs: &HashMap<i32, &PartitionSpec>,
     touched_data_files: &HashSet<&str>,
     conflict_detection_filter: Option<&Predicate>,
+    check_filter_wide: bool,
 ) -> Result<()> {
-    if touched_data_files.is_empty() {
+    if !check_filter_wide && touched_data_files.is_empty() {
         return Ok(());
     }
     for snapshot in intervening {
@@ -752,11 +788,12 @@ pub(crate) async fn validate_no_conflicting_delete_files(
             for entry in &entries {
                 if entry.snapshot_id == Some(snapshot.snapshot_id)
                     && entry.status == ManifestStatus::Added
-                    && delete_file_conflicts_with_touched(
+                    && delete_file_conflicts(
                         &entry.data_file,
                         touched_data_files,
                         partition_specs,
                         conflict_detection_filter,
+                        check_filter_wide,
                     )
                 {
                     return plan_err!(
@@ -771,17 +808,86 @@ pub(crate) async fn validate_no_conflicting_delete_files(
     Ok(())
 }
 
-fn delete_file_conflicts_with_touched(
+/// Validate that no intervening snapshot added a v3 deletion vector for a data file that this
+/// operation is also adding a deletion vector for (each data file may have at most one live DV).
+pub(crate) async fn validate_added_dvs(
+    store_ctx: &StoreContext,
+    intervening: &[&Snapshot],
+    added_delete_files: &[DataFile],
+) -> Result<()> {
+    let added_dv_targets: HashSet<&str> = added_delete_files
+        .iter()
+        .filter(|file| file.is_deletion_vector())
+        .filter_map(|file| file.referenced_data_file.as_deref())
+        .collect();
+    if added_dv_targets.is_empty() {
+        return Ok(());
+    }
+    for snapshot in intervening {
+        if !matches!(
+            snapshot.summary().operation,
+            Operation::Overwrite | Operation::Delete | Operation::Replace
+        ) {
+            continue;
+        }
+        if snapshot.manifest_list().is_empty() && snapshot.manifests().is_none() {
+            continue;
+        }
+        let manifest_list = load_snapshot_manifest_list(store_ctx, snapshot).await?;
+        for manifest_file in manifest_list.into_entries() {
+            if manifest_file.added_snapshot_id != snapshot.snapshot_id
+                || manifest_file.content != ManifestContentType::Deletes
+            {
+                continue;
+            }
+            if manifest_file.added_files_count == Some(0) {
+                continue;
+            }
+            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+            let format_version = manifest.metadata.format_version;
+            let mut entries: Vec<_> = manifest
+                .entries
+                .into_iter()
+                .map(Arc::unwrap_or_clone)
+                .collect();
+            inherit_manifest_entries(&manifest_file, format_version, &mut entries)?;
+            for entry in &entries {
+                if entry.snapshot_id == Some(snapshot.snapshot_id)
+                    && entry.status == ManifestStatus::Added
+                    && entry.data_file.is_deletion_vector()
+                    && let Some(referenced) = entry.data_file.referenced_data_file.as_deref()
+                    && added_dv_targets.contains(referenced)
+                {
+                    return plan_err!(
+                        "Iceberg commit conflict: found concurrently added deletion vector for '{}' in snapshot {}",
+                        referenced,
+                        snapshot.snapshot_id
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn delete_file_conflicts(
     delete_file: &DataFile,
     touched_data_files: &HashSet<&str>,
     partition_specs: &HashMap<i32, &PartitionSpec>,
     conflict_detection_filter: Option<&Predicate>,
+    check_filter_wide: bool,
 ) -> bool {
     if let Some(referenced) = delete_file.referenced_data_file.as_deref() {
-        return touched_data_files.contains(referenced);
+        if touched_data_files.contains(referenced) {
+            return true;
+        }
+        if !check_filter_wide {
+            return false;
+        }
     }
 
-    if delete_file.content == DataContentType::PositionDeletes
+    if !check_filter_wide
+        && delete_file.content == DataContentType::PositionDeletes
         && let (
             Some(Datum {
                 literal: PrimitiveLiteral::String(lower),
@@ -2911,6 +3017,169 @@ mod tests {
                 format!("{url}data/upd-0.parquet"),
                 format!("{url}data/upd-1.parquet"),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mor_v2_concurrent_deletes_compose_while_v3_dvs_and_mor_updates_conflict() {
+        // 1. V2: Two concurrent MoR DELETEs (position deletes) on the SAME data file succeed
+        //    via rebase (matches Apache Iceberg SparkPositionDeltaWrite).
+        let (url, memory, ctx) = setup_table(
+            "mor_v2_del_compose",
+            partitioned_spec(),
+            vec![(
+                WRITE_DELETE_ISOLATION_LEVEL.to_string(),
+                "snapshot".to_string(),
+            )],
+        )
+        .await;
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![make_data_file(&url, "f1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+        let f1_path = format!("{url}data/f1.parquet");
+
+        run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_scoped_position_delete_file(
+                &url,
+                "del-1.parquet",
+                Some("p1"),
+                Some(f1_path.clone()),
+                None,
+            )],
+            vec![],
+            vec![f1_path.clone()],
+            Some(base_snap),
+            RowLevelConflictValidation::new(
+                RowLevelCommand::Delete,
+                Some(part_eq_predicate("p1")),
+            ),
+        )
+        .await
+        .expect("first v2 MoR delete");
+
+        run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_scoped_position_delete_file(
+                &url,
+                "del-2.parquet",
+                Some("p1"),
+                Some(f1_path.clone()),
+                None,
+            )],
+            vec![],
+            vec![f1_path.clone()],
+            Some(base_snap),
+            RowLevelConflictValidation::new(
+                RowLevelCommand::Delete,
+                Some(part_eq_predicate("p1")),
+            ),
+        )
+        .await
+        .expect("second concurrent v2 MoR delete on same file must compose via rebase");
+
+        // 2. V3: Two concurrent MoR DELETEs adding deletion vectors for the SAME data file
+        //    MUST conflict via validate_added_dvs.
+        let (v3_url, v3_memory, v3_ctx) = setup_table(
+            "mor_v3_dv_conflict",
+            partitioned_spec(),
+            vec![
+                ("format-version".to_string(), "3".to_string()),
+                (
+                    WRITE_DELETE_ISOLATION_LEVEL.to_string(),
+                    "snapshot".to_string(),
+                ),
+            ],
+        )
+        .await;
+        run_commit(
+            &v3_ctx,
+            &v3_url,
+            SnapshotUpdateKind::FastAppend,
+            vec![make_data_file(&v3_url, "f1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed v3");
+        let v3_base_snap = load_latest_meta(&v3_memory, &v3_url)
+            .await
+            .current_snapshot_id;
+        let v3_f1_path = format!("{v3_url}data/f1.parquet");
+
+        let make_dv = |name: &str| {
+            let mut dv = make_scoped_position_delete_file(
+                &v3_url,
+                name,
+                Some("p1"),
+                Some(v3_f1_path.clone()),
+                None,
+            );
+            dv.file_format = DataFileFormat::Puffin;
+            dv.content_offset = Some(4);
+            dv.content_size_in_bytes = Some(64);
+            dv
+        };
+
+        run_row_level_commit(
+            &v3_ctx,
+            &v3_url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_dv("dv-1.puffin")],
+            vec![],
+            vec![v3_f1_path.clone()],
+            Some(v3_base_snap),
+            RowLevelConflictValidation::new(
+                RowLevelCommand::Delete,
+                Some(part_eq_predicate("p1")),
+            ),
+        )
+        .await
+        .expect("first v3 DV delete");
+
+        let err = run_row_level_commit(
+            &v3_ctx,
+            &v3_url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_dv("dv-2.puffin")],
+            vec![],
+            vec![v3_f1_path.clone()],
+            Some(v3_base_snap),
+            RowLevelConflictValidation::new(
+                RowLevelCommand::Delete,
+                Some(part_eq_predicate("p1")),
+            ),
+        )
+        .await
+        .expect_err("concurrent v3 DV for same data file must conflict");
+        assert!(
+            err.to_string()
+                .contains("concurrently added deletion vector"),
+            "got: {err}"
         );
     }
 }
