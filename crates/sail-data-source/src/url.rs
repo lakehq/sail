@@ -1095,13 +1095,7 @@ async fn resolve_url_glob(
         {
             continue;
         }
-        if let Some(root) = roots.iter_mut().find(|r| {
-            if r.url.prefix() == url.prefix() {
-                r.url.is_collection() == url.is_collection()
-            } else {
-                r.url.is_collection() && url.prefix().prefix_matches(r.url.prefix())
-            }
-        }) {
+        if let Some(root) = roots.iter_mut().find(|r| same_partition_root(&r.url, &url)) {
             root.alternatives.push(url);
         } else {
             roots.push(ListingReadPath {
@@ -1111,6 +1105,25 @@ async fn resolve_url_glob(
         }
     }
     Ok(roots)
+}
+
+/// Only merge a descendant alternative under a parent listing root when doing so
+/// does not introduce Hive partition directory segments between the two roots.
+fn same_partition_root(parent: &ListingTableUrl, child: &ListingTableUrl) -> bool {
+    if parent.prefix() == child.prefix() {
+        return parent.is_collection() == child.is_collection();
+    }
+    if !parent.is_collection() {
+        return false;
+    }
+    let Some(parts) = child.prefix().prefix_match(parent.prefix()) else {
+        return false;
+    };
+    let mut dirs = parts.collect::<Vec<_>>();
+    if !child.is_collection() {
+        dirs.pop();
+    }
+    !dirs.into_iter().any(|part| part.as_ref().contains('='))
 }
 
 fn matches_url_input(url: &ListingTableUrl, path: &ObjectPath, ignore_subdirectory: bool) -> bool {
@@ -2282,6 +2295,37 @@ mod tests {
         assert_eq!(overlapping.len(), 1);
         assert_eq!(overlapping[0].len(), 1);
         assert_eq!(overlapping[0][0].alternatives.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_url_glob_preserves_partition_roots_across_brace_alternatives() -> Result<()> {
+        use std::sync::Arc;
+
+        use datafusion::prelude::SessionContext;
+        use object_store::memory::InMemory;
+        use object_store::{ObjectStoreExt, PutPayload};
+
+        let store = Arc::new(InMemory::new());
+        for path in ["table/a.parquet", "table/p=1/part-0.parquet"] {
+            store
+                .put(&ObjectPath::from(path), PutPayload::from_static(b"1"))
+                .await?;
+        }
+        let ctx = SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(&Url::parse("memory://bucket").unwrap(), store);
+
+        let resolved = resolve_read_urls(
+            &ctx.state(),
+            vec!["memory://bucket/table/{a*.parquet,p=1}".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0][0].url.prefix().as_ref(), "table");
+        assert_eq!(resolved[1][0].url.prefix().as_ref(), "table/p=1");
         Ok(())
     }
 }

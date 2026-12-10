@@ -1744,4 +1744,43 @@ mod tests {
         assert_eq!(fresh_scan, vec!["part_tbl/p=1/new.parquet".to_string()]);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn brace_glob_combining_file_glob_and_partition_directory_reads_unpartitioned()
+    -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        for path in ["table/a.parquet", "table/p=1/part-0.parquet"] {
+            store
+                .put(&Path::from(path), PutPayload::from_static(b"1"))
+                .await?;
+        }
+        let ctx = SessionContext::new();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        ctx.runtime_env()
+            .register_object_store(root.get_url(), store);
+
+        let inputs = crate::url::resolve_read_urls(
+            &ctx.state(),
+            vec!["memory://bucket/table/{a*.parquet,p=1}".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        let (samples, discovery) = sample_listing_files(
+            &ctx.state(),
+            &inputs,
+            None,
+            false,
+            None,
+            false,
+            false,
+            SchemaSampling::Sample,
+        )
+        .await?;
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].objects.len(), 1);
+        assert_eq!(samples[1].objects.len(), 1);
+        assert!(discovery.fields(None, None)?.is_empty());
+        Ok(())
+    }
 }
