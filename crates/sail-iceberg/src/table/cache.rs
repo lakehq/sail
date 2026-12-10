@@ -417,7 +417,9 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::spec::{FormatVersion, ManifestContentType, ManifestMetadata, PartitionSpec, Schema};
+    use crate::spec::{
+        FormatVersion, ManifestContentType, ManifestMetadata, PartitionSpec, Schema,
+    };
 
     fn dummy_table_metadata(location: &str) -> TableMetadata {
         serde_json::from_value(serde_json::json!({
@@ -482,8 +484,8 @@ mod tests {
 
         let mem = Url::parse("memory:///table/").expect("url");
         let file = Url::parse("file:///tmp/table/").expect("url");
-        let abfss = Url::parse("abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/t/")
-            .expect("url");
+        let abfss =
+            Url::parse("abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/t/").expect("url");
 
         assert!(IcebergCacheContext::from_session(&state, &mem).is_none());
         assert!(IcebergCacheContext::from_session(&state, &file).is_none());
@@ -498,8 +500,7 @@ mod tests {
         let url = Url::parse("s3://bucket/warehouse/db/t/").expect("url");
         let cache_ctx = IcebergCacheContext::from_session(&state, &url).expect("cache ctx");
 
-        let uuid_loc =
-            "s3://bucket/warehouse/db/t/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let uuid_loc = "s3://bucket/warehouse/db/t/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
         let uuid_path = ObjectPath::from(
             "warehouse/db/t/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
         );
@@ -573,8 +574,8 @@ mod tests {
         let cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(16)));
         let ctx = session_with_cache(cache);
         let state = ctx.state();
-        let url = Url::parse("abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/t/")
-            .expect("url");
+        let url =
+            Url::parse("abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/t/").expect("url");
         let cache_ctx = IcebergCacheContext::from_session(&state, &url).expect("cache ctx");
 
         let ml_path = ObjectPath::from("lh/Tables/t/metadata/snap-1-1-uuid.avro");

@@ -142,10 +142,11 @@ impl Table {
                         &metadata_file,
                     )
                     .await?;
-                    let parsed = Arc::new(TableMetadata::from_json(&metadata_data).map_err(|e| {
-                        log::trace!("Failed to parse table metadata: {:?}", e);
-                        DataFusionError::External(Box::new(e))
-                    })?);
+                    let parsed =
+                        Arc::new(TableMetadata::from_json(&metadata_data).map_err(|e| {
+                            log::trace!("Failed to parse table metadata: {:?}", e);
+                            DataFusionError::External(Box::new(e))
+                        })?);
                     meta_cache.store_table_metadata(guard, Arc::clone(&parsed));
                     Arc::unwrap_or_clone(parsed)
                 }

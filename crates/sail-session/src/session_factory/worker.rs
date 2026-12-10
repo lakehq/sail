@@ -12,10 +12,10 @@ use sail_cache::file_range_cache::MokaFileRangeCache;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
-use sail_iceberg::IcebergMetadataCache;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
 use sail_delta_lake::session_extension::DeltaTableCache;
+use sail_iceberg::IcebergMetadataCache;
 use sail_object_store::{DynamicObjectStoreRegistry, VendedObjectStores, VendedRegistryTarget};
 
 use crate::runtime::{RegisteredSessionRuntime, RuntimeEnvFactory};

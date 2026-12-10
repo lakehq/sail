@@ -185,8 +185,8 @@ impl ExecutionPlan for IcebergManifestScanExec {
                 .object_store_registry
                 .get_store(&table_url_parsed)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let store_ctx =
-                StoreContext::new(object_store, &table_url_parsed)?.with_task_cache(&context, &table_url_parsed);
+            let store_ctx = StoreContext::new(object_store, &table_url_parsed)?
+                .with_task_cache(&context, &table_url_parsed);
 
             let manifest_list = load_snapshot_manifest_list(&store_ctx, &snapshot).await?;
 

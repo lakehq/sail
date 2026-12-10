@@ -1588,8 +1588,7 @@ pub(crate) async fn load_iceberg_read_table(
     {
         return Ok((table, read.options));
     }
-    let table =
-        Table::load_with_session(ctx, read.table_url.clone(), read.metadata_location).await;
+    let table = Table::load_with_session(ctx, read.table_url.clone(), read.metadata_location).await;
     let table = match table {
         Err(error) if path_read && is_missing_table_metadata(&error) => {
             let url =

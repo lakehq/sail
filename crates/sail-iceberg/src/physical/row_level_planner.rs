@@ -41,8 +41,7 @@ pub(crate) async fn plan_iceberg_row_level_write(
             metadata_location_from_options(node.target_options()),
             catalog_managed_iceberg_from_options(node.target_options()),
         )?;
-        let table =
-            Table::load_with_session(session, table_url.clone(), metadata_location).await?;
+        let table = Table::load_with_session(session, table_url.clone(), metadata_location).await?;
         let table_url = table.table_url().clone();
         return plan_metadata_delete(session, node, &table, &table_url)
             .await?
