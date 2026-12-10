@@ -1398,7 +1398,7 @@ pub(crate) async fn load_delta_read_state(
             } else {
                 table_config
             };
-            let mut deltalake_table = open_catalog_table_inner(
+            let mut deltalake_table = match open_catalog_table_inner(
                 &ctx,
                 lakehouse_table.as_ref(),
                 log_store.clone(),
@@ -1407,7 +1407,28 @@ pub(crate) async fn load_delta_read_state(
                 will_pin,
             )
             .await
-            .map_err(open_table_error)?;
+            {
+                Ok(table) => table,
+                Err(err) => {
+                    if !reads_catalog_table {
+                        let time_travel =
+                            options.version_as_of.is_some() || options.timestamp_as_of.is_some();
+                        if matches!(
+                            err,
+                            DeltaTableError::MissingDeltaLog | DeltaTableError::TableNotFound(_)
+                        ) || (time_travel
+                            && matches!(
+                                log_store.get_latest_version(-1).await,
+                                Err(DeltaError::MissingVersion)
+                            ))
+                        {
+                            sail_data_source::ensure_read_path_exists(ctx, &url).await?;
+                            return Err(DeltaTableError::TableNotFound(log_store.root_uri()).into());
+                        }
+                    }
+                    return Err(open_table_error(err));
+                }
+            };
 
             // The table is loaded at the version of the timestamp of the read, which is found
             // from the latest snapshot.

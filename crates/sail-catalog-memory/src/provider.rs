@@ -385,6 +385,22 @@ impl MemoryCatalogProvider {
                             "CHECK constraints are handled by lake sources".to_string(),
                         ))
                     }
+                    AlterTableOptions::ClusterBy {
+                        columns: cluster_cols,
+                        case_sensitive,
+                    } => {
+                        for col in columns.iter_mut() {
+                            col.is_cluster = cluster_cols.iter().any(|path| {
+                                path.len() == 1
+                                    && if case_sensitive {
+                                        col.name == path[0]
+                                    } else {
+                                        col.name.eq_ignore_ascii_case(&path[0])
+                                    }
+                            });
+                        }
+                        Ok(())
+                    }
                 },
                 _ => Err(CatalogError::NotSupported(
                     "ALTER TABLE is not supported for views".to_string(),
@@ -548,6 +564,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             partition_by,
             sort_by,
             bucket_by,
+            cluster_by,
             mode,
             properties,
             is_external,
@@ -603,6 +620,10 @@ impl CatalogProvider for MemoryCatalogProvider {
                 let is_bucket = bucket_by
                     .as_ref()
                     .is_some_and(|b| b.columns.iter().any(|x| x.to_lowercase() == name_lower));
+                let is_cluster = cluster_by.as_ref().is_some_and(|cols| {
+                    cols.iter()
+                        .any(|path| path.len() == 1 && path[0].to_lowercase() == name_lower)
+                });
                 TableColumnStatus {
                     metadata,
                     name,
@@ -614,7 +635,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                     identity,
                     is_partition,
                     is_bucket,
-                    is_cluster: false,
+                    is_cluster,
                 }
             })
             .collect();

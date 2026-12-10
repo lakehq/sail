@@ -74,6 +74,8 @@ pub enum DeltaOperation {
     },
     Optimize {
         predicate: Option<String>,
+        #[serde(default)]
+        cluster_by: Vec<String>,
     },
     VacuumStart {
         retention_check_enabled: bool,
@@ -161,6 +163,11 @@ pub enum DeltaOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         position: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
+    ClusterBy {
+        old_clustering_columns: Vec<String>,
+        new_clustering_columns: Vec<String>,
+    },
 }
 
 impl DeltaOperation {
@@ -191,6 +198,7 @@ impl DeltaOperation {
             Self::DropConstraint { .. } => "DROP CONSTRAINT",
             Self::UnsetTableProperties { .. } => "UNSET TBLPROPERTIES",
             Self::AlterColumn { .. } => "CHANGE COLUMN",
+            Self::ClusterBy { .. } => "CLUSTER BY",
         }
     }
 
@@ -224,14 +232,17 @@ impl DeltaOperation {
                 insert_opt(&mut parameters, "sourceVersion", Some(source_version));
                 insert_opt(&mut parameters, "isShallow", Some(is_shallow));
             }
-            Self::Optimize { predicate } => {
+            Self::Optimize {
+                predicate,
+                cluster_by,
+            } => {
                 insert_json(
                     &mut parameters,
                     "predicate",
                     &predicate.iter().collect::<Vec<_>>(),
                 )?;
                 insert_json(&mut parameters, "zOrderBy", &Vec::<String>::new())?;
-                insert_json(&mut parameters, "clusterBy", &Vec::<String>::new())?;
+                insert_json(&mut parameters, "clusterBy", cluster_by)?;
                 insert_opt(&mut parameters, "auto", Some(false));
             }
             Self::VacuumStart {
@@ -351,6 +362,21 @@ impl DeltaOperation {
                 insert_json(&mut parameters, "column", column)?;
                 insert_opt(&mut parameters, "position", position.as_deref());
             }
+            Self::ClusterBy {
+                old_clustering_columns,
+                new_clustering_columns,
+            } => {
+                insert_json(
+                    &mut parameters,
+                    "oldClusteringColumns",
+                    old_clustering_columns,
+                )?;
+                insert_json(
+                    &mut parameters,
+                    "newClusteringColumns",
+                    new_clustering_columns,
+                )?;
+            }
         }
 
         Ok(parameters)
@@ -390,7 +416,13 @@ impl DeltaOperation {
     }
 
     pub fn changes_data(&self) -> bool {
-        !matches!(self, Self::FileSystemCheck {})
+        !matches!(
+            self,
+            Self::FileSystemCheck {}
+                | Self::Optimize { .. }
+                | Self::VacuumStart { .. }
+                | Self::VacuumEnd {}
+        )
     }
 
     pub fn get_commit_info(&self) -> CommitInfo {
@@ -416,7 +448,6 @@ impl DeltaOperation {
         match self {
             Self::Write { predicate, .. } => predicate.clone(),
             Self::Delete { predicate, .. } => predicate.clone(),
-            Self::Update { predicate, .. } => predicate.clone(),
             Self::Merge { predicate, .. } => predicate.clone(),
             _ => None,
         }
@@ -424,10 +455,21 @@ impl DeltaOperation {
 
     pub fn read_whole_table(&self) -> bool {
         match self {
-            Self::Clone { .. } | Self::Truncate {} | Self::DynamicPartitionOverwrite { .. } => true,
-            // UPDATE predicates are not yet evaluated against concurrent file additions, so
-            // conservatively retain the full read set until predicate conflict checks are wired.
-            Self::Update { .. } => true,
+            Self::Clone { .. }
+            | Self::Truncate {}
+            | Self::Restore { .. }
+            | Self::DynamicPartitionOverwrite { .. }
+            | Self::AddConstraint { .. }
+            | Self::Update { .. }
+            | Self::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            } => true,
+            Self::Write {
+                mode: SaveMode::Overwrite,
+                predicate,
+                ..
+            } if predicate.is_none() => true,
             Self::Delete { predicate } if predicate.is_none() => true,
             Self::Merge { predicate, .. } if predicate.is_none() => true,
             _ => false,

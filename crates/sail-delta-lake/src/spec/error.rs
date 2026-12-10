@@ -137,6 +137,9 @@ pub enum DeltaError {
     #[error("No table version found.")]
     MissingVersion,
 
+    #[error("Delta table `{0}` doesn't exist.")]
+    TableNotFound(String),
+
     #[error("No commit files found in _delta_log")]
     MissingDeltaLog,
 
@@ -226,10 +229,6 @@ impl DeltaError {
         Self::Schema(msg.to_string())
     }
 
-    pub fn invalid_table_location(location: impl ToString) -> Self {
-        Self::InvalidTableLocation(location.to_string())
-    }
-
     pub fn missing_column(name: impl ToString) -> Self {
         Self::MissingColumn(name.to_string())
     }
@@ -268,6 +267,9 @@ impl From<DeltaError> for DataFusionError {
             ),
             DeltaError::InvalidUrl(err) => {
                 DataFusionError::Configuration(format!("Invalid Delta URL: {err}"))
+            }
+            DeltaError::TableNotFound(path) => {
+                sail_common_datafusion::error::ReadPathError::DeltaTableNotFound(path).into()
             }
             DeltaError::InvalidTableLocation(location) => {
                 DataFusionError::Configuration(format!("Invalid table location: {location}"))

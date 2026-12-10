@@ -140,7 +140,7 @@ def test_concurrent_identity_merge_rejects_stale_allocation(remote, tmp_path, me
                     winner.result(timeout=90)
                 finally:
                     release_second.set()
-                with pytest.raises(PySparkException, match=r"^Failed to commit transaction: 0$"):
+                with pytest.raises(PySparkException, match=r"Metadata changed since last commit"):
                     loser.result(timeout=90)
 
             assert {writer for writer, _ in arrivals} == {1, 2}

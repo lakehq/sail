@@ -11,6 +11,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+use sail_common_datafusion::error::ReadPathError;
 use url::Url;
 
 const METADATA_COMPRESSION_PROPERTY: &str = "write.metadata.compression-codec";
@@ -222,15 +223,17 @@ pub(crate) async fn load_metadata_file_bytes(
     let metadata_data = object_store
         .get(&metadata_path)
         .await
-        .map_err(|e| match e {
-            object_store::Error::NotFound { .. } => DataFusionError::ObjectStore(Box::new(e)),
-            other => DataFusionError::External(Box::new(other)),
-        })?
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
         .bytes()
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     decode_metadata_file(metadata_location, &metadata_data)
         .map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
+pub(crate) fn is_missing_table_metadata(error: &DataFusionError) -> bool {
+    matches!(error, DataFusionError::External(cause)
+        if matches!(cause.downcast_ref::<ReadPathError>(), Some(ReadPathError::IcebergTableNotFound(_))))
 }
 
 pub async fn find_latest_metadata_file(
@@ -239,11 +242,7 @@ pub async fn find_latest_metadata_file(
 ) -> Result<String> {
     latest_metadata_file(object_store, table_url)
         .await?
-        .ok_or_else(|| {
-            sail_common_datafusion::error::MissingLakeTableLocationError::into_datafusion_error(
-                format!("No metadata files found in table location: {table_url}"),
-            )
-        })
+        .ok_or_else(|| ReadPathError::IcebergTableNotFound(table_url.to_string()).into())
 }
 
 pub(crate) async fn latest_metadata_file(

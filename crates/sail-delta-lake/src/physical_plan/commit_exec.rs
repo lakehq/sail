@@ -17,7 +17,7 @@ use datafusion::physical_plan::{
     PlanProperties, SendableRecordBatchStream,
 };
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{self, StreamExt};
 use sail_catalog::error::CatalogError;
@@ -55,7 +55,10 @@ use crate::table::{
     create_delta_table_with_object_store, open_catalog_table, open_table_error,
     resolved_delta_catalog_context,
 };
-use crate::transaction::{CommitBuilder, CommitProperties, FinalizedCommit, OperationMetrics};
+use crate::transaction::{
+    CommitBuilder, CommitProperties, CommitReadScope, FinalizedCommit, OperationMetrics,
+    extract_add_partition_key,
+};
 
 const METRIC_NUM_COMMIT_RETRIES: &str = "num_commit_retries";
 const METRIC_CHECKPOINT_CREATED: &str = "checkpoint_created";
@@ -334,7 +337,6 @@ impl DeltaCommitExec {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(())
     }
-
     async fn load_reference_snapshot(
         context: &Arc<TaskContext>,
         lakehouse_table: Option<&LakehouseExecutionContext>,
@@ -642,9 +644,9 @@ impl ExecutionPlan for DeltaCommitExec {
                             ))
                         })?;
                         match ca {
-                            CommitAction::Protocol(_) | CommitAction::Metadata(_) => {
-                                initial_actions.push(ca)
-                            }
+                            CommitAction::Protocol(_)
+                            | CommitAction::Metadata(_)
+                            | CommitAction::DomainMetadata(_) => initial_actions.push(ca),
                             _ => actions.push(ca),
                         }
                     }
@@ -686,6 +688,9 @@ impl ExecutionPlan for DeltaCommitExec {
 
             // Prepend initial actions
             let mut final_actions = initial_actions;
+            for dm in &commit_context.domain_metadata_actions {
+                final_actions.push(CommitAction::DomainMetadata(dm.clone()));
+            }
             final_actions.extend(actions);
             if let Some(mut txn) = commit_context.transaction.clone() {
                 txn.last_updated = Some(Utc::now().timestamp_millis());
@@ -840,7 +845,9 @@ impl ExecutionPlan for DeltaCommitExec {
             let needs_full_snapshot = final_actions
                 .iter()
                 .any(|action| matches!(action, CommitAction::Remove(_)))
+                || matches!(sink_mode, PhysicalSinkMode::OverwritePartitions)
                 || operation.read_whole_table()
+                || operation.read_predicate().is_some()
                 || operation.is_table_replace()
                 || operation.is_unconditional_overwrite();
 
@@ -935,6 +942,7 @@ impl ExecutionPlan for DeltaCommitExec {
                 None
             };
 
+            let mut explicit_read_scope: Option<CommitReadScope> = None;
             if matches!(sink_mode, PhysicalSinkMode::OverwritePartitions)
                 && let Some(snapshot) = &reference
             {
@@ -965,33 +973,20 @@ impl ExecutionPlan for DeltaCommitExec {
                         Ok((column.physical_name, field.data_type().clone()))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let partition_key = |add: &crate::spec::Add| -> Result<Vec<ScalarValue>> {
-                    partition_fields
-                        .iter()
-                        .map(|(name, data_type)| {
-                            crate::conversion::parse_optional_partition_value(
-                                add.partition_values
-                                    .get(name)
-                                    .and_then(|value| value.as_deref()),
-                                data_type,
-                            )
-                            // ScalarValue compares float bits, while Spark equates signed zeros.
-                            .map(crate::datasource::pruning::canonicalize_float_scalar)
-                            .map_err(|error| DataFusionError::External(Box::new(error)))
-                        })
-                        .collect()
-                };
                 let partitions = final_actions
                     .iter()
                     .filter_map(|action| match action {
-                        CommitAction::Add(add) => Some(partition_key(add)),
+                        CommitAction::Add(add) => {
+                            Some(extract_add_partition_key(add, &partition_fields))
+                        }
                         _ => None,
                     })
                     .collect::<Result<std::collections::HashSet<_>>>()?;
                 let removed = snapshot.adds().iter().try_fold(
                     Vec::new(),
                     |mut removed, add| -> Result<_> {
-                        if partitions.contains(&partition_key(add)?) {
+                        if partitions.contains(&extract_add_partition_key(add, &partition_fields)?)
+                        {
                             removed.push(add.clone());
                         }
                         Ok(removed)
@@ -1002,6 +997,15 @@ impl ExecutionPlan for DeltaCommitExec {
                         .into_iter()
                         .map(CommitAction::Remove),
                 );
+                let has_metadata_action = final_actions
+                    .iter()
+                    .any(|action| matches!(action, CommitAction::Metadata(_)));
+                if !partitions.is_empty()
+                    && !commit_context.reads_target_table
+                    && !has_metadata_action
+                {
+                    explicit_read_scope = Some(CommitReadScope::PartitionKeys(partitions));
+                }
             }
 
             if table_exists {
@@ -1235,7 +1239,8 @@ impl ExecutionPlan for DeltaCommitExec {
                                 CommitProperties::default()
                                     .with_operation_metrics(operation_metrics)
                                     .with_user_metadata(user_metadata)
-                                    .with_reads_target_table(commit_context.reads_target_table),
+                                    .with_reads_target_table(commit_context.reads_target_table)
+                                    .with_read_scope(explicit_read_scope),
                             )
                             .await?;
                     FinalizedCommit {
@@ -1247,14 +1252,17 @@ impl ExecutionPlan for DeltaCommitExec {
             } else {
                 operation_metrics.finalize_for(&operation);
                 result = commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
-                let pre_commit = CommitBuilder::from(
+                let mut builder = CommitBuilder::from(
                     CommitProperties::default()
                         .with_operation_metrics(operation_metrics)
                         .with_user_metadata(user_metadata)
                         .with_reads_target_table(commit_context.reads_target_table),
                 )
-                .with_actions(final_actions)
-                .build(reference.clone(), log_store.clone(), operation);
+                .with_actions(final_actions);
+                if let Some(read_scope) = explicit_read_scope {
+                    builder = builder.with_read_scope(read_scope);
+                }
+                let pre_commit = builder.build(reference.clone(), log_store.clone(), operation);
                 match pre_commit.await {
                     Ok(commit) => commit,
                     Err(DeltaError::Transaction(TransactionError::CreationIgnored))

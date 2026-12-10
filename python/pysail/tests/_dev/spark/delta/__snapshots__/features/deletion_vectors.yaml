@@ -5,6 +5,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: DELETE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -19,6 +20,7 @@ data:
     scanTimeMs: <time_ms>
   operationParameters:
     predicate: 'id = 2 '
+  readVersion: 0
   timestamp: <timestamp>
 ---
 name: "test_explain_codegen_filtered_dv_scan_retains_estimated_statistics"

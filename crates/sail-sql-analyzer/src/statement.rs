@@ -17,19 +17,19 @@ use sail_sql_parser::ast::operator::{Minus, Plus};
 use sail_sql_parser::ast::query::{IdentList, WhereClause};
 use sail_sql_parser::ast::statement::{
     AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
-    AsQueryClause, Assignment, AssignmentList, ColumnAlteration, ColumnAlterationList,
-    ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList, ColumnDefinitionOption,
-    ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue, CreateDatabaseClause,
-    CreateTableClause, CreateViewClause, CreateViewDefinition, DeleteTableAlias,
-    DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertDirectoryDestination,
-    MergeMatchClause, MergeMatchedAction, MergeNotMatchedBySourceAction,
-    MergeNotMatchedByTargetAction, MergeSource, PartitionByItem, PartitionByList, PartitionClause,
-    PartitionValue, PartitionValueList, PropertyKey, PropertyKeyList, PropertyKeyValue,
-    PropertyList, PropertyValue, RowFormat, RowFormatDelimitedClause, SetClause,
-    SetPropertyKeyValue, ShowFunctionScope, ShowFunctionsClause, ShowFunctionsPattern, SortColumn,
-    SortColumnClause, SortColumnList, Statement, TableColumnIdentityOption,
-    TableColumnIdentityOptions, TimeZoneValue, UpdateTableAlias, ViewColumn, ViewColumnList,
-    ViewUsingClause,
+    AsQueryClause, Assignment, AssignmentList, ClusterBySpec, ColumnAlteration,
+    ColumnAlterationList, ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList,
+    ColumnDefinitionOption, ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue,
+    CreateDatabaseClause, CreateTableClause, CreateViewClause, CreateViewDefinition,
+    DeleteTableAlias, DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat,
+    InsertDirectoryDestination, MergeMatchClause, MergeMatchedAction,
+    MergeNotMatchedBySourceAction, MergeNotMatchedByTargetAction, MergeSource, PartitionByItem,
+    PartitionByList, PartitionClause, PartitionValue, PartitionValueList, PropertyKey,
+    PropertyKeyList, PropertyKeyValue, PropertyList, PropertyValue, RowFormat,
+    RowFormatDelimitedClause, SetClause, SetPropertyKeyValue, ShowFunctionScope,
+    ShowFunctionsClause, ShowFunctionsPattern, SortColumn, SortColumnClause, SortColumnList,
+    Statement, TableColumnIdentityOption, TableColumnIdentityOptions, TimeZoneValue,
+    UpdateTableAlias, ViewColumn, ViewColumnList, ViewUsingClause,
 };
 use sail_sql_parser::tree::TreeText;
 
@@ -1604,10 +1604,13 @@ fn from_ast_table_definition(
         (vec![], None)
     };
     let cluster_by = cluster_by
-        .into_iter()
-        .flatten()
-        .map(from_ast_object_name)
-        .collect::<SqlResult<Vec<_>>>()?;
+        .map(|columns| {
+            columns
+                .into_iter()
+                .map(from_ast_object_name)
+                .collect::<SqlResult<Vec<_>>>()
+        })
+        .transpose()?;
     let options = options.map(from_ast_property_list).transpose()?;
     let properties = properties.map(from_ast_property_list).transpose()?;
     let columns = from_ast_table_columns(columns)?;
@@ -2110,8 +2113,11 @@ impl TryFrom<Vec<CreateTableClause>> for CreateTableClauses {
                         return Err(SqlError::invalid("duplicate CLUSTERED BY clause"));
                     }
                 }
-                CreateTableClause::ClusterBy(_, _, _, cluster_by, _) => {
-                    let cluster_by = cluster_by.into_items().collect();
+                CreateTableClause::ClusterBy(_, _, spec) => {
+                    let cluster_by = match spec {
+                        ClusterBySpec::None(_) => vec![],
+                        ClusterBySpec::Columns { columns, .. } => columns.into_items().collect(),
+                    };
                     if output.cluster_by.replace(cluster_by).is_some() {
                         return Err(SqlError::invalid("duplicate CLUSTER BY clause"));
                     }
@@ -2811,6 +2817,16 @@ fn from_ast_alter_table_operation(
             Ok(spec::AlterTableOperation::RenameTable {
                 name: from_ast_object_name(name)?,
             })
+        }
+        AlterTableOperation::ClusterBy { spec, .. } => {
+            let columns = match spec {
+                ClusterBySpec::None(_) => vec![],
+                ClusterBySpec::Columns { columns, .. } => columns
+                    .into_items()
+                    .map(from_ast_object_name)
+                    .collect::<SqlResult<Vec<_>>>()?,
+            };
+            Ok(spec::AlterTableOperation::ClusterBy { columns })
         }
         AlterTableOperation::SetLocation {
             partition, value, ..

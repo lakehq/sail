@@ -118,6 +118,7 @@ pub struct LakeSourceCreateTableInfo {
     pub columns: Vec<LakeSourceCreateTableColumn>,
     pub comment: Option<String>,
     pub partition_by: Vec<CatalogPartitionField>,
+    pub cluster_by: Option<Vec<Vec<String>>>,
     pub properties: Vec<(String, String)>,
     pub replace: bool,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
@@ -598,6 +599,11 @@ pub enum LakeSourceAlterTableOperation {
         name: String,
         if_exists: bool,
     },
+    /// Sets or clears Liquid Clustering columns (`ALTER TABLE ... CLUSTER BY (...)` / `NONE`).
+    ClusterBy {
+        columns: Vec<Vec<String>>,
+        case_sensitive: bool,
+    },
 }
 
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
@@ -777,6 +783,12 @@ pub trait LakeSource: DataSource {
             | LakeSourceAlterTableOperation::DropCheckConstraint { .. } => {
                 not_impl_err!(
                     "CHECK constraint alteration not supported for lake source '{}'",
+                    self.name()
+                )
+            }
+            LakeSourceAlterTableOperation::ClusterBy { .. } => {
+                not_impl_err!(
+                    "CLUSTER BY alteration not supported for lake source '{}'",
                     self.name()
                 )
             }

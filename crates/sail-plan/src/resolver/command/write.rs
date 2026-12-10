@@ -313,7 +313,7 @@ pub(super) struct WritePlanBuilder {
     insert_partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
     bucket_by: Option<spec::SaveBucketBy>,
     sort_by: Vec<spec::SortOrder>,
-    cluster_by: Vec<spec::ObjectName>,
+    cluster_by: Option<Vec<spec::ObjectName>>,
     options: Vec<Vec<(String, String)>>,
     table_properties: Vec<(String, String)>,
     use_table_property_location: bool,
@@ -334,7 +334,7 @@ impl WritePlanBuilder {
             insert_partition: vec![],
             bucket_by: None,
             sort_by: vec![],
-            cluster_by: vec![],
+            cluster_by: None,
             options: vec![],
             table_properties: vec![],
             use_table_property_location: false,
@@ -398,7 +398,7 @@ impl WritePlanBuilder {
         self
     }
 
-    pub fn with_cluster_by(mut self, cluster_by: Vec<spec::ObjectName>) -> Self {
+    pub fn with_cluster_by(mut self, cluster_by: Option<Vec<spec::ObjectName>>) -> Self {
         self.cluster_by = cluster_by;
         self
     }
@@ -482,8 +482,22 @@ impl PlanResolver<'_> {
         let Some(target) = target else {
             return Err(PlanError::internal("target is required for write builder"));
         };
-        if !cluster_by.is_empty() {
-            return Err(PlanError::todo("CLUSTER BY for write"));
+        let cluster_by = cluster_by.map(|cols| {
+            cols.into_iter()
+                .map(Vec::<String>::from)
+                .collect::<Vec<_>>()
+        });
+        if cluster_by.is_some() {
+            if !partition_by.is_empty() {
+                return Err(PlanError::invalid(
+                    "Cannot specify both PARTITIONED BY and CLUSTER BY",
+                ));
+            }
+            if bucket_by.is_some() {
+                return Err(PlanError::invalid(
+                    "Cannot specify both CLUSTERED BY and CLUSTER BY",
+                ));
+            }
         }
         let input_schema = input.schema().inner().clone();
         let is_data_source_target = matches!(target, WriteTarget::DataSource);
@@ -506,6 +520,7 @@ impl PlanResolver<'_> {
                 .resolve_sort_orders(sort_by.clone(), true, input.schema(), state)
                 .await?,
             bucket_by: self.resolve_write_bucket_by(bucket_by.clone())?,
+            cluster_by: cluster_by.clone(),
             options: options
                 .into_iter()
                 .map(|items| OptionLayer::OptionList { items })
@@ -1251,6 +1266,7 @@ impl PlanResolver<'_> {
                         partition_by,
                         sort_by,
                         bucket_by,
+                        cluster_by: cluster_by.clone(),
                         mode: create_mode,
                         properties,
                         is_external: table_is_external || write_options_had_location,
@@ -1739,6 +1755,11 @@ impl PlanResolver<'_> {
                 );
             }
         }
+        if sink_info.cluster_by.is_some() && !write_format.eq_ignore_ascii_case("delta") {
+            return Err(PlanError::unsupported(
+                "CLUSTER BY is only supported for Delta Lake tables",
+            ));
+        }
         sink_info.input = input;
         sink_info.snapshot_pins = state.existing_lake_snapshot_pins();
         if let Some(catalog_table) = target_catalog_table
@@ -1998,8 +2019,20 @@ impl PlanResolver<'_> {
     pub(super) fn resolve_write_cluster_by_columns(
         &self,
         cluster_by: Vec<spec::Identifier>,
-    ) -> PlanResult<Vec<spec::ObjectName>> {
-        Ok(cluster_by.into_iter().map(spec::ObjectName::bare).collect())
+    ) -> PlanResult<Option<Vec<spec::ObjectName>>> {
+        if cluster_by.is_empty() {
+            Ok(None)
+        } else {
+            let names = cluster_by
+                .into_iter()
+                .map(|ident| {
+                    let raw: String = ident.into();
+                    let ast = sail_sql_analyzer::parser::parse_object_name(&raw)?;
+                    Ok(sail_sql_analyzer::expression::from_ast_object_name(ast)?)
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+            Ok(Some(names))
+        }
     }
 
     pub(super) async fn resolve_write_input(
@@ -2132,6 +2165,7 @@ impl PlanResolver<'_> {
             partition_by: sink_info.partition_by.clone(),
             sort_by: resolved.info.sort_by.clone(),
             bucket_by: resolved.info.bucket_by.clone(),
+            cluster_by: sink_info.cluster_by.clone(),
             mode: CreateTableMode::CreateOrReplace,
             properties: option_properties,
             is_external: existing_is_external,
