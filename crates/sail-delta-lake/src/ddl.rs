@@ -52,6 +52,10 @@ pub(crate) async fn alter_clustering(
     )
     .map_err(|e| DataFusionError::Plan(e.to_string()))?;
 
+    if columns.is_empty() && !crate::clustering::is_liquid_clustered(&snapshot) {
+        return Ok(false);
+    }
+
     if !physical_cols.is_empty() {
         validate_existing_file_stats_for_clustering(&snapshot, &columns, &physical_cols)?;
     }
@@ -1039,4 +1043,106 @@ fn preserve_type_metadata(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used)]
+
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use datafusion::prelude::SessionContext;
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+    use url::Url;
+
+    use super::*;
+    use crate::spec::{DataType, Metadata, Protocol, SaveMode, StructField, StructType};
+
+    async fn create_memory_delta_table(
+        store: Arc<dyn ObjectStore>,
+        url: &Url,
+        partition_columns: Vec<String>,
+    ) -> Result<()> {
+        let log_store = create_logstore_with_object_store(store, url.clone(), Default::default())?;
+        let protocol = Protocol::new(1, 2, None, None);
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([
+                StructField::nullable("id", DataType::LONG),
+                StructField::nullable("p", DataType::STRING),
+            ])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            partition_columns,
+            0,
+            HashMap::new(),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store,
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_clustering_none_on_non_clustered_table_is_noop() -> Result<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url = Url::parse("memory:///unclustered/").unwrap();
+        create_memory_delta_table(store.clone(), &url, vec![]).await?;
+
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory:///").unwrap(), store.clone());
+        let task_ctx = session.task_ctx();
+
+        let changed = alter_clustering(&task_ctx, url.as_str(), None, vec![], false).await?;
+        assert!(!changed);
+
+        let log_store = create_logstore_with_object_store(store, url, Default::default())?;
+        let snapshot = DeltaSnapshot::try_new(
+            log_store.as_ref(),
+            DeltaSnapshotConfig::default(),
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert_eq!(snapshot.version(), 0);
+        assert_eq!(snapshot.protocol().min_writer_version(), 2);
+        assert!(!crate::clustering::is_liquid_clustered(&snapshot));
+        assert!(snapshot.domain_metadata().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_clustering_none_on_partitioned_table_fails() -> Result<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url = Url::parse("memory:///partitioned/").unwrap();
+        create_memory_delta_table(store.clone(), &url, vec!["p".to_string()]).await?;
+
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory:///").unwrap(), store);
+        let task_ctx = session.task_ctx();
+
+        let err = alter_clustering(&task_ctx, url.as_str(), None, vec![], false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("partitioned"));
+        Ok(())
+    }
 }

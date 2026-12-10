@@ -38,8 +38,8 @@ use crate::schema::normalize::normalize_delta_schema;
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::utils::encode_path;
 use crate::spec::{
-    Add, ColumnMappingMode, CommitAction, DataSkippingNumIndexedCols, DeltaOperation, StructType,
-    TableProperties, canonicalize_and_validate_table_properties,
+    Add, ColumnMappingMode, ColumnName, CommitAction, DataSkippingNumIndexedCols, DeltaOperation,
+    StructType, TableProperties, canonicalize_and_validate_table_properties,
 };
 use crate::table::{
     create_logstore_with_object_store, open_table_with_object_store_and_table_config,
@@ -530,16 +530,16 @@ fn build_final_arrow_schema(
 fn build_add_action(
     file: &LoadedParquetFile,
     collect_stats: bool,
+    num_indexed_cols: DataSkippingNumIndexedCols,
+    stats_columns: &Option<Vec<ColumnName>>,
     stats_excluded_columns: &HashSet<String>,
 ) -> Result<Add> {
     let modification_time = file.meta.last_modified.timestamp_millis();
     let size = file.meta.size as i64;
     if collect_stats {
         let selection = StatsSelection {
-            num_indexed_cols: DataSkippingNumIndexedCols::NumColumns(
-                DataSkippingNumIndexedCols::DEFAULT_NUM_COLUMNS,
-            ),
-            stats_columns: &None,
+            num_indexed_cols,
+            stats_columns,
             selected_stats_columns: None,
             stats_excluded_columns,
         };
@@ -804,6 +804,10 @@ pub(crate) async fn prepare(
         metadata = metadata.with_description(Some(comment));
     }
     let protocol = crate::schema::protocol_for_metadata(&metadata).map_err(external)?;
+    let metadata = crate::schema::manager::strip_protocol_properties(metadata);
+    let table_properties = TableProperties::from(metadata.configuration().iter());
+    let num_indexed_cols = table_properties.data_skipping_num_indexed_cols();
+    let stats_columns = table_properties.data_skipping_stats_columns;
 
     let result_metadata = LakeSourceMetadata {
         schema: normalized_schema,
@@ -824,6 +828,8 @@ pub(crate) async fn prepare(
         actions.push(CommitAction::Add(build_add_action(
             file,
             info.collect_stats,
+            num_indexed_cols,
+            &stats_columns,
             &stats_excluded_columns,
         )?));
     }
@@ -895,4 +901,179 @@ pub(crate) async fn prepare(
             }
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used)]
+
+    use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+    use datafusion::prelude::SessionContext;
+    use object_store::memory::InMemory;
+    use object_store::{ObjectStore, ObjectStoreExt};
+    use parquet::arrow::ArrowWriter;
+
+    use super::*;
+    use crate::snapshot::DeltaSnapshot;
+
+    fn write_sample_parquet_bytes() -> Vec<u8> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+            Field::new("c", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 10])),
+                Arc::new(Int64Array::from(vec![20, 30])),
+                Arc::new(StringArray::from(vec!["x", "z"])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        buf
+    }
+
+    #[tokio::test]
+    async fn convert_strips_protocol_properties_and_respects_stats_config() -> Result<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let parquet_bytes = write_sample_parquet_bytes();
+
+        // Case 1: delta.dataSkippingNumIndexedCols + protocol directives
+        store
+            .put(
+                &Path::from("conv_num/part-0.parquet"),
+                parquet_bytes.clone().into(),
+            )
+            .await?;
+
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory:///").unwrap(), store.clone());
+        let task_ctx = session.task_ctx();
+
+        let prepared = prepare(
+            &task_ctx,
+            LakeSourceConvertToDeltaInfo {
+                path: "memory:///conv_num".to_string(),
+                partition_columns: vec![],
+                table_columns: None,
+                properties: vec![
+                    ("delta.minReaderVersion".to_string(), "1".to_string()),
+                    ("delta.minWriterVersion".to_string(), "7".to_string()),
+                    (
+                        "delta.feature.domainMetadata".to_string(),
+                        "supported".to_string(),
+                    ),
+                    (
+                        "delta.dataSkippingNumIndexedCols".to_string(),
+                        "1".to_string(),
+                    ),
+                ],
+                comment: None,
+                collect_stats: true,
+            },
+        )
+        .await?;
+        for (k, _) in &prepared.metadata.properties {
+            assert!(
+                !k.eq_ignore_ascii_case("delta.minReaderVersion")
+                    && !k.eq_ignore_ascii_case("delta.minWriterVersion")
+                    && !k.to_ascii_lowercase().starts_with("delta.feature."),
+                "protocol property leaked into result metadata: {k}"
+            );
+        }
+        prepared.publish.await?;
+
+        let url = Url::parse("memory:///conv_num/").unwrap();
+        let log_store = create_logstore_with_object_store(store.clone(), url, Default::default())?;
+        let snapshot = DeltaSnapshot::try_new(
+            log_store.as_ref(),
+            DeltaSnapshotConfig::default(),
+            None,
+            None,
+        )
+        .await
+        .map_err(external)?;
+        assert_eq!(snapshot.protocol().min_writer_version(), 7);
+        assert!(
+            snapshot
+                .protocol()
+                .has_writer_feature(&crate::spec::TableFeature::DomainMetadata)
+        );
+        for k in snapshot.metadata().configuration().keys() {
+            assert!(
+                !k.eq_ignore_ascii_case("delta.minReaderVersion")
+                    && !k.eq_ignore_ascii_case("delta.minWriterVersion")
+                    && !k.to_ascii_lowercase().starts_with("delta.feature."),
+                "protocol property leaked into committed metadata.configuration: {k}"
+            );
+        }
+        assert_eq!(
+            snapshot
+                .metadata()
+                .configuration()
+                .get("delta.dataSkippingNumIndexedCols")
+                .map(String::as_str),
+            Some("1")
+        );
+        let add = &snapshot.adds()[0];
+        let stats: serde_json::Value = serde_json::from_str(add.stats.as_deref().unwrap()).unwrap();
+        let min_values = stats["minValues"].as_object().unwrap();
+        assert!(min_values.contains_key("a"));
+        assert!(!min_values.contains_key("b"));
+        assert!(!min_values.contains_key("c"));
+
+        // Case 2: delta.dataSkippingStatsColumns overrides numIndexedCols
+        store
+            .put(
+                &Path::from("conv_cols/part-0.parquet"),
+                parquet_bytes.into(),
+            )
+            .await?;
+        let prepared2 = prepare(
+            &task_ctx,
+            LakeSourceConvertToDeltaInfo {
+                path: "memory:///conv_cols".to_string(),
+                partition_columns: vec![],
+                table_columns: None,
+                properties: vec![
+                    (
+                        "delta.dataSkippingNumIndexedCols".to_string(),
+                        "1".to_string(),
+                    ),
+                    (
+                        "delta.dataSkippingStatsColumns".to_string(),
+                        "b".to_string(),
+                    ),
+                ],
+                comment: None,
+                collect_stats: true,
+            },
+        )
+        .await?;
+        prepared2.publish.await?;
+
+        let url2 = Url::parse("memory:///conv_cols/").unwrap();
+        let log_store2 = create_logstore_with_object_store(store, url2, Default::default())?;
+        let snapshot2 = DeltaSnapshot::try_new(
+            log_store2.as_ref(),
+            DeltaSnapshotConfig::default(),
+            None,
+            None,
+        )
+        .await
+        .map_err(external)?;
+        let add2 = &snapshot2.adds()[0];
+        let stats2: serde_json::Value =
+            serde_json::from_str(add2.stats.as_deref().unwrap()).unwrap();
+        let min_values2 = stats2["minValues"].as_object().unwrap();
+        assert!(!min_values2.contains_key("a"));
+        assert!(min_values2.contains_key("b"));
+        assert!(!min_values2.contains_key("c"));
+        Ok(())
+    }
 }

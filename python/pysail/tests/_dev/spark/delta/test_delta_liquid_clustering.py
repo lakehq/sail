@@ -399,3 +399,88 @@ def test_common_prefix_string_clustering_layout(spark, tmp_path, request):
     ranges.sort()
     for (_, prev_max), (next_min, _) in itertools.pairwise(ranges):
         assert prev_max <= next_min
+
+
+def test_alter_table_cluster_by_none_on_non_clustered_table_is_noop(spark, tmp_path, request):
+    path = tmp_path / "cluster_by_none_noop"
+    name = "lc_cluster_by_none_noop"
+    spark.sql(
+        f"CREATE TABLE {name} (a INT, b STRING) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'x')").collect()
+
+    commits_before = sorted(_commits(path).keys())
+    detail_before = spark.sql(f"DESCRIBE DETAIL {name}").first()
+    assert detail_before.minWriterVersion < 7
+    assert "clustering" not in detail_before.tableFeatures
+
+    # CLUSTER BY NONE on a non-clustered table must be a no-op (no new commit or protocol upgrade).
+    spark.sql(f"ALTER TABLE {name} CLUSTER BY NONE").collect()
+
+    commits_after = sorted(_commits(path).keys())
+    detail_after = spark.sql(f"DESCRIBE DETAIL {name}").first()
+    assert commits_after == commits_before
+    assert detail_after.minWriterVersion == detail_before.minWriterVersion
+    assert "clustering" not in detail_after.tableFeatures
+    assert "domainMetadata" not in detail_after.tableFeatures
+    assert "delta.clustering" not in _domain_metadata(path)
+    history_ops = [row.operation for row in spark.sql(f"DESCRIBE HISTORY {name}").collect()]
+    assert "CLUSTER BY" not in history_ops
+
+    # Partitioned tables still reject ALTER TABLE ... CLUSTER BY NONE.
+    part_name = "lc_cluster_by_none_part"
+    spark.sql(
+        f"CREATE TABLE {part_name} (id INT, p STRING) USING delta PARTITIONED BY (p) "
+        f"LOCATION '{escape_sql_string_literal(str(tmp_path / 'cluster_by_none_part'))}'"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {part_name}").collect())
+    with pytest.raises(Exception, match=r"(?i)partitioned"):
+        spark.sql(f"ALTER TABLE {part_name} CLUSTER BY NONE").collect()
+
+
+def test_incremental_optimize_includes_pre_rename_zcube(spark, tmp_path, request):
+    path = tmp_path / "rename_zcube"
+    name = "lc_rename_zcube"
+    spark.sql(
+        f"CREATE TABLE {name} (a INT, payload STRING) USING delta "
+        f"CLUSTER BY (a) LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ('delta.columnMapping.mode' = 'name')"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
+
+    spark.sql(f"INSERT INTO {name} VALUES (10, 'r1'), (20, 'r2')").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (5, 'r3'), (15, 'r4')").collect()
+
+    metrics1 = spark.sql(f"OPTIMIZE {name}").first().metrics
+    assert metrics1.numFilesRemoved == 2
+    assert metrics1.numFilesAdded == 1
+
+    pre_rename_files = _active_files(path)
+    assert len(pre_rename_files) == 1
+    zorder_before = json.loads(pre_rename_files[0].tags["ZCUBE_ZORDER_BY"])
+    assert len(zorder_before) == 1
+    assert zorder_before != ["a"]
+
+    # Rename the clustering column, insert a new unclustered batch, and run incremental OPTIMIZE.
+    spark.sql(f"ALTER TABLE {name} RENAME COLUMN a TO b").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'r5'), (25, 'r6')").collect()
+
+    metrics2 = spark.sql(f"OPTIMIZE {name}").first().metrics
+    assert metrics2.numFilesRemoved == 2
+    assert metrics2.numFilesAdded == 1
+    assert metrics2.clusteringStats is not None
+    assert metrics2.clusteringStats.inputZCubeFiles.numFiles == 1
+    assert metrics2.clusteringStats.inputOtherFiles.numFiles == 1
+
+    post_rename_files = _active_files(path)
+    assert len(post_rename_files) == 1
+    assert json.loads(post_rename_files[0].tags["ZCUBE_ZORDER_BY"]) == zorder_before
+    assert spark.table(name).orderBy("b").collect() == [
+        Row(b=1, payload="r5"),
+        Row(b=5, payload="r3"),
+        Row(b=10, payload="r1"),
+        Row(b=15, payload="r4"),
+        Row(b=20, payload="r2"),
+        Row(b=25, payload="r6"),
+    ]
