@@ -43,7 +43,10 @@ use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
+use sail_common_datafusion::variant::{
+    is_marked_variant_storage_type, is_variant_storage_field,
+    with_variant_extension_if_marked_storage,
+};
 use sail_data_source::options::ResolveOptions;
 use sail_data_source::resolve_table_url;
 use sail_logical_plan::check_constraints::apply_delta_check_constraint_filter;
@@ -3153,18 +3156,21 @@ fn required_property_value_matches(value: &str, required: &str) -> bool {
             && value.eq_ignore_ascii_case(required))
 }
 
+fn delta_create_table_fields_match(existing: &Field, declared: &Field, check_name: bool) -> bool {
+    (!check_name || existing.name() == declared.name())
+        && existing.is_nullable() == declared.is_nullable()
+        && is_variant_storage_field(existing) == is_variant_storage_field(declared)
+        && delta_create_table_data_types_match(existing.data_type(), declared.data_type())
+}
+
 fn delta_create_table_data_types_match(existing: &ArrowDataType, declared: &ArrowDataType) -> bool {
     match (existing, declared) {
         (ArrowDataType::Struct(existing_fields), ArrowDataType::Struct(declared_fields)) => {
-            existing_fields.len() == declared_fields.len()
+            is_marked_variant_storage_type(existing) == is_marked_variant_storage_type(declared)
+                && existing_fields.len() == declared_fields.len()
                 && existing_fields.iter().zip(declared_fields.iter()).all(
                     |(existing_field, declared_field)| {
-                        existing_field.name() == declared_field.name()
-                            && existing_field.is_nullable() == declared_field.is_nullable()
-                            && delta_create_table_data_types_match(
-                                existing_field.data_type(),
-                                declared_field.data_type(),
-                            )
+                        delta_create_table_fields_match(existing_field, declared_field, true)
                     },
                 )
         }
@@ -3174,23 +3180,13 @@ fn delta_create_table_data_types_match(existing: &ArrowDataType, declared: &Arro
         | (
             ArrowDataType::LargeListView(existing_item),
             ArrowDataType::LargeListView(declared_item),
-        ) => {
-            existing_item.is_nullable() == declared_item.is_nullable()
-                && delta_create_table_data_types_match(
-                    existing_item.data_type(),
-                    declared_item.data_type(),
-                )
-        }
+        ) => delta_create_table_fields_match(existing_item, declared_item, false),
         (
             ArrowDataType::FixedSizeList(existing_item, existing_size),
             ArrowDataType::FixedSizeList(declared_item, declared_size),
         ) => {
             existing_size == declared_size
-                && existing_item.is_nullable() == declared_item.is_nullable()
-                && delta_create_table_data_types_match(
-                    existing_item.data_type(),
-                    declared_item.data_type(),
-                )
+                && delta_create_table_fields_match(existing_item, declared_item, false)
         }
         (
             ArrowDataType::Map(existing_entries, existing_sorted),
@@ -3202,15 +3198,11 @@ fn delta_create_table_data_types_match(existing: &ArrowDataType, declared: &Arro
                     (ArrowDataType::Struct(existing_kv), ArrowDataType::Struct(declared_kv))
                         if existing_kv.len() == 2 && declared_kv.len() == 2 =>
                     {
-                        existing_kv[0].is_nullable() == declared_kv[0].is_nullable()
-                            && delta_create_table_data_types_match(
-                                existing_kv[0].data_type(),
-                                declared_kv[0].data_type(),
-                            )
-                            && existing_kv[1].is_nullable() == declared_kv[1].is_nullable()
-                            && delta_create_table_data_types_match(
-                                existing_kv[1].data_type(),
-                                declared_kv[1].data_type(),
+                        delta_create_table_fields_match(&existing_kv[0], &declared_kv[0], false)
+                            && delta_create_table_fields_match(
+                                &existing_kv[1],
+                                &declared_kv[1],
+                                false,
                             )
                     }
                     _ => delta_create_table_data_types_match(
@@ -3243,13 +3235,7 @@ fn validate_existing_delta_create_table_schema(
         );
     }
     for (existing_field, declared_field) in existing_fields.iter().zip(declared_fields.iter()) {
-        if existing_field.name() != declared_field.name()
-            || !delta_create_table_data_types_match(
-                existing_field.data_type(),
-                declared_field.data_type(),
-            )
-            || existing_field.is_nullable() != declared_field.is_nullable()
-        {
+        if !delta_create_table_fields_match(existing_field, declared_field, true) {
             return plan_err!(
                 "Delta table already exists at {path} with a different schema for field '{}': \
                  existing {:?} nullable={}, declared {:?} nullable={}",
@@ -4185,6 +4171,87 @@ mod tests {
             validate_existing_delta_create_table_schema(
                 &existing_struct,
                 &renamed_struct_field,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_existing_delta_create_table_schema_distinguishes_variant_from_struct() {
+        let variant_type = ArrowDataType::Struct(
+            vec![
+                sail_common_datafusion::variant::variant_metadata_field(
+                    ArrowDataType::Binary,
+                    false,
+                ),
+                Field::new("value", ArrowDataType::Binary, false),
+            ]
+            .into(),
+        );
+        let plain_struct_type = ArrowDataType::Struct(
+            vec![
+                Field::new("metadata", ArrowDataType::Binary, false),
+                Field::new("value", ArrowDataType::Binary, false),
+            ]
+            .into(),
+        );
+
+        let existing_variant = Schema::new(vec![with_variant_extension_if_marked_storage(
+            Field::new("v", variant_type.clone(), true),
+        )]);
+        let declared_variant = Schema::new(vec![with_variant_extension_if_marked_storage(
+            Field::new("v", variant_type.clone(), true),
+        )]);
+        let declared_plain_struct =
+            Schema::new(vec![Field::new("v", plain_struct_type.clone(), true)]);
+
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_variant,
+                &declared_variant,
+                "/tmp/t"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_variant,
+                &declared_plain_struct,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+
+        // Nested VARIANT inside a MAP must also not match a plain struct with the same fields.
+        let existing_map_variant = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("key_value", ArrowDataType::Utf8, variant_type.clone(), true),
+            true,
+        )]);
+        let declared_map_variant = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("entries", ArrowDataType::Utf8, variant_type, true),
+            true,
+        )]);
+        let declared_map_struct = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("entries", ArrowDataType::Utf8, plain_struct_type, true),
+            true,
+        )]);
+
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_map_variant,
+                &declared_map_variant,
+                "/tmp/t"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_map_variant,
+                &declared_map_struct,
                 "/tmp/t"
             )
             .is_err()

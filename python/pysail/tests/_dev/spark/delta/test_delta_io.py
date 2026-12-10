@@ -232,7 +232,7 @@ def test_delta_io_create_table_if_not_exists_on_existing_location_with_map_colum
               named_struct('k', 'sv'),
               'x'
             )
-            """
+            """  # noqa: S608
         )
 
         # Re-register the existing Delta location under a table name not in the catalog.
@@ -243,7 +243,7 @@ def test_delta_io_create_table_if_not_exists_on_existing_location_with_map_colum
             LOCATION '{escaped_path}'
             """
         )
-        rows = spark.sql(f"SELECT m, nested_m, arr_m, s, a FROM {reregistered_name}").collect()
+        rows = spark.sql(f"SELECT m, nested_m, arr_m, s, a FROM {reregistered_name}").collect()  # noqa: S608
         assert rows == [
             Row(
                 m={"k": "v"},
