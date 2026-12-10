@@ -1030,6 +1030,7 @@ pub enum CatalogType {
     HiveMetastore {
         name: String,
         uris: Vec<String>,
+        version: Option<String>,
         thrift_transport: Option<String>,
         auth: Option<String>,
         kerberos_service_principal: Option<String>,

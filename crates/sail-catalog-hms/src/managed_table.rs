@@ -19,6 +19,7 @@ use sail_thrift::MaybeException;
 
 use crate::convert::{build_columns, is_iceberg_table_parameters, is_view_table};
 use crate::provider::{HmsCatalogProvider, apply_alter_table_options};
+use crate::version;
 
 const HMS_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 const HMS_LOCK_CHECK_INTERVAL: Duration = Duration::from_millis(200);
@@ -67,13 +68,14 @@ pub(crate) async fn alter_table_with_lock(
     table_name: &str,
     options: Vec<AlterTableOptions>,
 ) -> CatalogResult<()> {
-    let (_, client) = provider.current_client().await?;
-    let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let (_, session) = provider.current_client().await?;
+    let lock_id = acquire_table_lock(&session.client, db_name, table_name).await?;
     // TODO: Distinguish HMS lock/heartbeat/alter failures that make commit
     // state unknown from ordinary conflicts or external errors.
     let result = async {
-        let mut hms_table = HmsCatalogProvider::get_table_with_client(
-            &client,
+        let mut hms_table = version::get_table(
+            session.version,
+            &session.client,
             db_name,
             table_name,
             "Failed to fetch HMS table for locked alter",
@@ -82,10 +84,17 @@ pub(crate) async fn alter_table_with_lock(
         for options in options {
             apply_alter_table_options(&mut hms_table, db_name, table_name, options)?;
         }
-        HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
+        version::alter_table(
+            session.version,
+            &session.client,
+            db_name,
+            table_name,
+            hms_table,
+        )
+        .await
     }
     .await;
-    let unlock_result = release_table_lock(&client, db_name, table_name, lock_id).await;
+    let unlock_result = release_table_lock(&session.client, db_name, table_name, lock_id).await;
     match (result, unlock_result) {
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => Err(error),
@@ -118,12 +127,13 @@ pub(crate) async fn replace_table_with_lock(
         location,
         properties,
     } = replacement;
-    let (_, client) = provider.current_client().await?;
-    let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let (_, session) = provider.current_client().await?;
+    let lock_id = acquire_table_lock(&session.client, db_name, table_name).await?;
     let mut alter_attempted = false;
     let result = async {
-        let mut hms_table = match HmsCatalogProvider::get_table_with_client(
-            &client,
+        let mut hms_table = match version::get_table(
+            session.version,
+            &session.client,
             db_name,
             table_name,
             "Failed to fetch HMS table for locked replacement",
@@ -170,10 +180,17 @@ pub(crate) async fn replace_table_with_lock(
         parameters.insert("EXTERNAL".to_string(), "TRUE".to_string());
         hms_table.parameters = Some(parameters);
         alter_attempted = true;
-        HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
+        version::alter_table(
+            session.version,
+            &session.client,
+            db_name,
+            table_name,
+            hms_table,
+        )
+        .await
     }
     .await;
-    let _ = release_table_lock(&client, db_name, table_name, lock_id).await;
+    let _ = release_table_lock(&session.client, db_name, table_name, lock_id).await;
     match result {
         Ok(()) => Ok(()),
         Err(error) if !alter_attempted => Err(error),

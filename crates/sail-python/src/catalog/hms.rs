@@ -20,6 +20,7 @@ impl PyHmsCatalogProvider {
         name,
         uris,
         *,
+        version=None,
         thrift_transport=None,
         auth=None,
         kerberos_service_principal=None,
@@ -30,6 +31,7 @@ impl PyHmsCatalogProvider {
         py: Python<'_>,
         name: String,
         uris: Vec<String>,
+        version: Option<String>,
         thrift_transport: Option<String>,
         auth: Option<String>,
         kerberos_service_principal: Option<String>,
@@ -43,6 +45,7 @@ impl PyHmsCatalogProvider {
                     name,
                     HmsCatalogConfig {
                         uris,
+                        version,
                         thrift_transport,
                         auth,
                         kerberos_service_principal,

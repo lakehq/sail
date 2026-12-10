@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![expect(clippy::unwrap_used)]
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use sail_catalog::error::{CatalogError, CatalogObject};
+use sail_common_hms::hms::{
+    Database, GetCatalogsResponse, GetTableResult, GetTablesResult, Table,
+    ThriftHiveMetastoreClient,
+};
+use sail_thrift::transport::{read_message, write_message};
+use sail_thrift::{Client, Connector, ReadHalf, Transport, WriteHalf};
+use thrift::protocol::{
+    TBinaryInputProtocol, TBinaryOutputProtocol, TFieldIdentifier, TInputProtocol,
+    TMessageIdentifier, TMessageType, TOutputProtocol, TSerializable, TStructIdentifier, TType,
+};
+use thrift::{ApplicationError, ApplicationErrorKind};
+use tokio::io::{BufReader, DuplexStream};
+use tokio::sync::{Mutex, mpsc};
+
+use super::{
+    HmsProtocolVersion, HmsVersionConfig, alter_table, create_table, detect_version, drop_database,
+    get_database, get_table, get_tables_by_name,
+};
+
+struct TestConnector {
+    peers: mpsc::UnboundedSender<DuplexStream>,
+}
+
+#[async_trait::async_trait]
+impl Connector for TestConnector {
+    async fn connect(&self) -> std::io::Result<(ReadHalf, WriteHalf)> {
+        let (client, peer) = tokio::io::duplex(16 * 1024);
+        self.peers
+            .send(peer)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let (reader, writer) = tokio::io::split(client);
+        Ok((Box::new(reader), Box::new(writer)))
+    }
+}
+
+fn mock_client() -> (ThriftHiveMetastoreClient, mpsc::UnboundedReceiver<DuplexStream>) {
+    let (peers, receiver) = mpsc::unbounded_channel();
+    (
+        ThriftHiveMetastoreClient(Client::new(TestConnector { peers }, Transport::Buffered)),
+        receiver,
+    )
+}
+
+fn encode_ok_reply(
+    method: &str,
+    sequence: i32,
+    write_success: impl FnOnce(&mut dyn TOutputProtocol) -> thrift::Result<()>,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut p = TBinaryOutputProtocol::new(&mut bytes, true);
+    p.write_message_begin(&TMessageIdentifier::new(
+        method,
+        TMessageType::Reply,
+        sequence,
+    ))
+    .unwrap();
+    p.write_struct_begin(&TStructIdentifier::new("result"))
+        .unwrap();
+    write_success(&mut p).unwrap();
+    p.write_field_stop().unwrap();
+    p.write_struct_end().unwrap();
+    p.write_message_end().unwrap();
+    bytes
+}
+
+fn encode_unknown_method(method: &str, sequence: i32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut p = TBinaryOutputProtocol::new(&mut bytes, true);
+    p.write_message_begin(&TMessageIdentifier::new(
+        method,
+        TMessageType::Exception,
+        sequence,
+    ))
+    .unwrap();
+    let error = ApplicationError::new(
+        ApplicationErrorKind::UnknownMethod,
+        format!("Invalid method name: '{method}'"),
+    );
+    thrift::Error::write_application_error_to_out_protocol(&error, &mut p).unwrap();
+    p.write_message_end().unwrap();
+    bytes
+}
+
+fn spawn_mock_server(
+    mut peers: mpsc::UnboundedReceiver<DuplexStream>,
+    supported_version: HmsProtocolVersion,
+    seen_methods: Arc<Mutex<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(peer) = peers.recv().await {
+            let seen = seen_methods.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = tokio::io::split(peer);
+                let mut reader = BufReader::new(reader);
+                while let Ok(request) = read_message(&mut reader, Transport::Buffered).await {
+                    let mut protocol = TBinaryInputProtocol::new(Cursor::new(&request), true);
+                    let header = protocol.read_message_begin().unwrap();
+                    protocol.skip(TType::Struct).unwrap();
+                    protocol.read_message_end().unwrap();
+
+                    seen.lock().await.push(header.name.clone());
+
+                    let reply = match (supported_version, header.name.as_str()) {
+                        (HmsProtocolVersion::V4, "get_database_req")
+                        | (HmsProtocolVersion::V2 | HmsProtocolVersion::V3, "get_database") => {
+                            let db = Database {
+                                name: Some("default".to_string()),
+                                ..Default::default()
+                            };
+                            encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "success",
+                                    TType::Struct,
+                                    0,
+                                ))?;
+                                db.write_to_out_protocol(p)?;
+                                p.write_field_end()
+                            })
+                        }
+                        (HmsProtocolVersion::V3 | HmsProtocolVersion::V4, "get_catalogs") => {
+                            let resp = GetCatalogsResponse {
+                                names: Some(vec!["hive".to_string()]),
+                            };
+                            encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "success",
+                                    TType::Struct,
+                                    0,
+                                ))?;
+                                resp.write_to_out_protocol(p)?;
+                                p.write_field_end()
+                            })
+                        }
+                        (HmsProtocolVersion::V4, "drop_database_req")
+                        | (HmsProtocolVersion::V2 | HmsProtocolVersion::V3, "drop_database") => {
+                            encode_ok_reply(&header.name, header.sequence_number, |_| Ok(()))
+                        }
+                        (HmsProtocolVersion::V2, "get_table") => {
+                            let tbl = Table {
+                                db_name: Some("default".to_string()),
+                                table_name: Some("orders".to_string()),
+                                ..Default::default()
+                            };
+                            encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "success",
+                                    TType::Struct,
+                                    0,
+                                ))?;
+                                tbl.write_to_out_protocol(p)?;
+                                p.write_field_end()
+                            })
+                        }
+                        (HmsProtocolVersion::V3 | HmsProtocolVersion::V4, "get_table_req") => {
+                            let result = GetTableResult {
+                                table: Table {
+                                    db_name: Some("default".to_string()),
+                                    table_name: Some("orders".to_string()),
+                                    id: (supported_version == HmsProtocolVersion::V4).then_some(42),
+                                    ..Default::default()
+                                },
+                            };
+                            encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "success",
+                                    TType::Struct,
+                                    0,
+                                ))?;
+                                result.write_to_out_protocol(p)?;
+                                p.write_field_end()
+                            })
+                        }
+                        (HmsProtocolVersion::V2, "get_table_objects_by_name") => {
+                            let tbl = Table {
+                                db_name: Some("default".to_string()),
+                                table_name: Some("orders".to_string()),
+                                ..Default::default()
+                            };
+                            encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "success",
+                                    TType::List,
+                                    0,
+                                ))?;
+                                p.write_list_begin(&thrift::protocol::TListIdentifier::new(
+                                    TType::Struct,
+                                    1,
+                                ))?;
+                                tbl.write_to_out_protocol(p)?;
+                                p.write_list_end()?;
+                                p.write_field_end()
+                            })
+                        }
+                        (
+                            HmsProtocolVersion::V3 | HmsProtocolVersion::V4,
+                            "get_table_objects_by_name_req",
+                        ) => {
+                            let result = GetTablesResult {
+                                tables: vec![Table {
+                                    db_name: Some("default".to_string()),
+                                    table_name: Some("orders".to_string()),
+                                    ..Default::default()
+                                }],
+                            };
+                            encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "success",
+                                    TType::Struct,
+                                    0,
+                                ))?;
+                                result.write_to_out_protocol(p)?;
+                                p.write_field_end()
+                            })
+                        }
+                        (HmsProtocolVersion::V4, "create_table_req")
+                        | (HmsProtocolVersion::V2 | HmsProtocolVersion::V3, "create_table") => {
+                            encode_ok_reply(&header.name, header.sequence_number, |_| Ok(()))
+                        }
+                        (HmsProtocolVersion::V4, "alter_table_req") => {
+                            encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "success",
+                                    TType::Struct,
+                                    0,
+                                ))?;
+                                p.write_struct_begin(&TStructIdentifier::new(
+                                    "AlterTableResponse",
+                                ))?;
+                                p.write_field_stop()?;
+                                p.write_struct_end()?;
+                                p.write_field_end()
+                            })
+                        }
+                        (HmsProtocolVersion::V2 | HmsProtocolVersion::V3, "alter_table") => {
+                            encode_ok_reply(&header.name, header.sequence_number, |_| Ok(()))
+                        }
+                        _ => encode_unknown_method(&header.name, header.sequence_number),
+                    };
+
+                    if write_message(&mut writer, Transport::Buffered, &reply)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    })
+}
+
+#[test]
+fn test_parse_hms_version_config() {
+    assert_eq!(
+        HmsVersionConfig::from_config(None).unwrap(),
+        HmsVersionConfig::Auto
+    );
+    assert_eq!(
+        HmsVersionConfig::from_config(Some("")).unwrap(),
+        HmsVersionConfig::Auto
+    );
+    assert_eq!(
+        HmsVersionConfig::from_config(Some("auto")).unwrap(),
+        HmsVersionConfig::Auto
+    );
+    assert_eq!(
+        HmsVersionConfig::from_config(Some("AUTO")).unwrap(),
+        HmsVersionConfig::Auto
+    );
+
+    for raw in ["2", "2.x", "2.3", "2.3.10", "v2", "hms2", "hive2", "hive-2.3"] {
+        assert_eq!(
+            HmsVersionConfig::from_config(Some(raw)).unwrap(),
+            HmsVersionConfig::Pinned(HmsProtocolVersion::V2),
+            "expected V2 for '{raw}'"
+        );
+    }
+    for raw in ["3", "3.x", "3.1", "3.1.3", "v3", "hms3", "hive3", "hive-3.1"] {
+        assert_eq!(
+            HmsVersionConfig::from_config(Some(raw)).unwrap(),
+            HmsVersionConfig::Pinned(HmsProtocolVersion::V3),
+            "expected V3 for '{raw}'"
+        );
+    }
+    for raw in [
+        "4", "4.x", "4.0", "4.0.0", "4.0.1", "4.1.0", "4.2.1", "v4", "hms4", "hive4",
+    ] {
+        assert_eq!(
+            HmsVersionConfig::from_config(Some(raw)).unwrap(),
+            HmsVersionConfig::Pinned(HmsProtocolVersion::V4),
+            "expected V4 for '{raw}'"
+        );
+    }
+
+    for invalid in ["1", "5", "invalid", "3.1.beta", "2."] {
+        let error = HmsVersionConfig::from_config(Some(invalid)).unwrap_err();
+        assert!(
+            matches!(error, CatalogError::InvalidArgument(_)),
+            "expected InvalidArgument for '{invalid}', got {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_detect_version_routes_v2_v3_v4() {
+    for expected in [
+        HmsProtocolVersion::V2,
+        HmsProtocolVersion::V3,
+        HmsProtocolVersion::V4,
+    ] {
+        let (client, peers) = mock_client();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = spawn_mock_server(peers, expected, seen.clone());
+
+        let detected = detect_version(&client).await.unwrap();
+        assert_eq!(detected, expected);
+
+        let methods = seen.lock().await.clone();
+        match expected {
+            HmsProtocolVersion::V4 => assert_eq!(methods, vec!["get_database_req"]),
+            HmsProtocolVersion::V3 => assert_eq!(methods, vec!["get_database_req", "get_catalogs"]),
+            HmsProtocolVersion::V2 => assert_eq!(methods, vec!["get_database_req", "get_catalogs"]),
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_version_routing_selects_expected_rpcs() {
+    for (version, expected_methods) in [
+        (
+            HmsProtocolVersion::V2,
+            vec![
+                "get_database",
+                "get_table",
+                "get_table_objects_by_name",
+                "create_table",
+                "alter_table",
+                "drop_database",
+            ],
+        ),
+        (
+            HmsProtocolVersion::V3,
+            vec![
+                "get_database",
+                "get_table_req",
+                "get_table_objects_by_name_req",
+                "create_table",
+                "alter_table",
+                "drop_database",
+            ],
+        ),
+        (
+            HmsProtocolVersion::V4,
+            vec![
+                "get_database_req",
+                "get_table_req",
+                "get_table_objects_by_name_req",
+                "create_table_req",
+                "alter_table_req",
+                "drop_database_req",
+            ],
+        ),
+    ] {
+        let (client, peers) = mock_client();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = spawn_mock_server(peers, version, seen.clone());
+
+        let db = get_database(version, &client, "default").await.unwrap();
+        assert_eq!(db.name.as_deref(), Some("default"));
+
+        let table = get_table(version, &client, "default", "orders", "fetch")
+            .await
+            .unwrap();
+        assert_eq!(table.table_name.as_deref(), Some("orders"));
+
+        let empty = get_tables_by_name(version, &client, "default", vec![])
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        let tables = get_tables_by_name(version, &client, "default", vec!["orders".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(tables.len(), 1);
+
+        create_table(
+            version,
+            &client,
+            "default",
+            "orders",
+            table.clone(),
+            CatalogObject::Table,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+
+        alter_table(version, &client, "default", "orders", table)
+            .await
+            .unwrap();
+
+        drop_database(version, &client, "default", false, false, false, 0)
+            .await
+            .unwrap();
+
+        let methods = seen.lock().await.clone();
+        assert_eq!(methods, expected_methods, "mismatch for HMS {version}");
+        server.abort();
+    }
+}
