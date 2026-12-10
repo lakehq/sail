@@ -233,6 +233,7 @@ impl GraphBuilder {
                         | JoinType::LeftAnti
                         | JoinType::RightAnti
                 )
+                && !Self::join_has_volatile_expr(join_plan)?
             {
                 trace!(
                     "Visiting hash join ({:?}): {}",
@@ -320,6 +321,24 @@ impl GraphBuilder {
     fn visit_boundary_or_leaf(&mut self, plan: Arc<dyn ExecutionPlan>) -> Result<ColumnMap> {
         // Boundary nodes are treated as single relations in the query graph.
         self.create_relation_node(plan)
+    }
+
+    fn expr_is_volatile(expr: &Arc<dyn PhysicalExpr>) -> Result<bool> {
+        expr.exists(|node| Ok(node.is_volatile_node()))
+    }
+
+    fn join_has_volatile_expr(join_plan: &HashJoinExec) -> Result<bool> {
+        for (left_on, right_on) in join_plan.on() {
+            if Self::expr_is_volatile(left_on)? || Self::expr_is_volatile(right_on)? {
+                return Ok(true);
+            }
+        }
+        if let Some(filter) = join_plan.filter()
+            && Self::expr_is_volatile(filter.expression())?
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Visits the non-preserved side of a one-sided non-inner join (`Left`/`Right`/`Semi`/`Anti`)
@@ -3864,6 +3883,82 @@ mod tests {
             "dec_big_sel={dec_big_sel}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_builder_skips_join_with_volatile_filter() -> Result<()> {
+        use datafusion::common::JoinSide;
+        use datafusion::physical_plan::joins::PartitionMode;
+        use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
+        use datafusion_expr::{ColumnarValue, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+        use datafusion_physical_expr::ScalarFunctionExpr;
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct VolatileBoolUdf {
+            signature: Signature,
+        }
+
+        impl ScalarUDFImpl for VolatileBoolUdf {
+            fn name(&self) -> &str {
+                "test_volatile_bool"
+            }
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Boolean)
+            }
+            fn invoke_with_args(
+                &self,
+                _args: datafusion_expr::ScalarFunctionArgs,
+            ) -> Result<ColumnarValue> {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let left = Arc::new(EmptyExec::new(schema.clone())) as Arc<dyn ExecutionPlan>;
+        let right = Arc::new(EmptyExec::new(schema.clone())) as Arc<dyn ExecutionPlan>;
+        let udf = Arc::new(ScalarUDF::new_from_impl(VolatileBoolUdf {
+            signature: Signature::exact(vec![DataType::Int32], Volatility::Volatile),
+        }));
+        let volatile_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "test_volatile_bool",
+            udf,
+            vec![Arc::new(Column::new("k", 0))],
+            Arc::new(Field::new("out", DataType::Boolean, true)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+        let filter = JoinFilter::new(
+            volatile_expr,
+            vec![ColumnIndex {
+                index: 0,
+                side: JoinSide::Left,
+            }],
+            schema.clone(),
+        );
+
+        let join = Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            vec![(
+                Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+                Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+            )],
+            Some(filter),
+            &JoinType::Left,
+            None,
+            PartitionMode::CollectLeft,
+            datafusion::common::NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let mut builder = GraphBuilder::new(JoinReorderOptions::default());
+        assert!(
+            builder.build(join)?.is_none(),
+            "Join with volatile filter must be treated as a reorder boundary"
+        );
         Ok(())
     }
 }

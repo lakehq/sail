@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::JoinType;
 use log::{trace, warn};
 
 use crate::join_reorder::JoinReorderOptions;
@@ -691,14 +692,41 @@ impl PlanEnumerator {
                 .ok_or_else(|| DataFusionError::Internal("Single relation not found".to_string()));
         }
 
-        // Start from the largest base relation (typically fact table in star/snowflake schemas).
+        // Collect relations encapsulated as non-preserved leaves of non-inner edges.
+        // Starting greedy enumeration from a non-preserved leaf fails whenever its preserved
+        // endpoint spans multiple relations (no single-relation extension is legal).
+        let mut non_preserved_leaves = JoinSet::new();
+        for edge in &self.query_graph.edges {
+            match edge.join_type {
+                JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => {
+                    non_preserved_leaves |= edge.right_endpoint;
+                }
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
+                    non_preserved_leaves |= edge.left_endpoint;
+                }
+                _ => {}
+            }
+        }
+
+        // Start from the largest core (non-encapsulated) base relation (typically fact table in
+        // star/snowflake schemas), falling back to all relations if every relation is marked.
         let start_relation = self
             .query_graph
             .relations
             .iter()
+            .filter(|relation| {
+                JoinSet::new_singleton(relation.relation_id)
+                    .is_ok_and(|s| non_preserved_leaves.is_disjoint(&s))
+            })
             .max_by(|left, right| {
                 left.initial_cardinality
                     .total_cmp(&right.initial_cardinality)
+            })
+            .or_else(|| {
+                self.query_graph.relations.iter().max_by(|left, right| {
+                    left.initial_cardinality
+                        .total_cmp(&right.initial_cardinality)
+                })
             })
             .map(|relation| relation.relation_id)
             .ok_or_else(|| {
@@ -1582,6 +1610,47 @@ mod tests {
                 "Q85 must filter web_sales by date_dim first ({ws_rows} rows)"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_solve_greedy_skips_non_preserved_leaf_as_start_relation() -> Result<()> {
+        // (A (10 rows) INNER JOIN B (10 rows)) LEFT JOIN C (10000 rows) ON {A, B} = {C}
+        // C is the largest relation, but starting greedy from non-preserved leaf C cannot
+        // legally extend by A or B individually. Greedy must start from a core relation instead.
+        let mut graph = QueryGraph::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        for (id, rows) in [(0usize, 10.0), (1, 10.0), (2, 10_000.0)] {
+            let plan = Arc::new(EmptyExec::new(schema.clone()));
+            graph.add_relation(RelationNode::new(
+                plan,
+                id,
+                rows,
+                rows,
+                Statistics::new_unknown(&schema),
+            ));
+        }
+
+        let dummy_filter =
+            Arc::new(Column::new("c", 0)) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            dummy_filter.clone(),
+            JoinType::Inner,
+            vec![],
+        ))?;
+        graph.add_edge(JoinEdge::new(
+            JoinSet::from_iter([0, 1])?,
+            JoinSet::new_singleton(2)?,
+            dummy_filter,
+            JoinType::Left,
+            vec![],
+        ))?;
+
+        let mut enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
+        let plan = enumerator.solve_greedy()?;
+        assert_eq!(plan.join_set, JoinSet::from_iter([0, 1, 2])?);
         Ok(())
     }
 }

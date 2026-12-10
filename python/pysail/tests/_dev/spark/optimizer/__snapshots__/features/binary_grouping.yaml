@@ -116,6 +116,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after reduce_outer_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -123,6 +126,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after rewrite_outer_join_to_anti:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_aggregate_distinct:
@@ -236,6 +242,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after reduce_outer_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -243,6 +252,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after rewrite_outer_join_to_anti:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_aggregate_distinct:
