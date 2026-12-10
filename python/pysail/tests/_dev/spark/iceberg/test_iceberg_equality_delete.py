@@ -1023,17 +1023,22 @@ def test_iceberg_v2_mor_delete_partition_transforms_and_bounds(spark, tmp_path):
             df = entry.data_file
             assert df.content == DataFileContent.POSITION_DELETES
             assert not df.equality_ids
-            assert 2147483546 in (df.lower_bounds or {})
-            assert 2147483546 in (df.upper_bounds or {})
-            assert 2147483545 in (df.lower_bounds or {})
-            assert 2147483545 in (df.upper_bounds or {})
+            assert 2147483546 not in (df.value_counts or {})
+            assert 2147483545 not in (df.value_counts or {})
             rows = pq.read_table(_local_table_path(df.file_path)).to_pylist()
-            paths = sorted(r["file_path"] for r in rows)
+            distinct_paths = {r["file_path"] for r in rows}
             positions = [r["pos"] for r in rows]
-            assert df.lower_bounds[2147483546].decode() == paths[0]
-            assert df.upper_bounds[2147483546].decode() == paths[-1]
-            assert int.from_bytes(df.lower_bounds[2147483545], "little", signed=True) == min(positions)
-            assert int.from_bytes(df.upper_bounds[2147483545], "little", signed=True) == max(positions)
+            if len(distinct_paths) == 1:
+                only_path = next(iter(distinct_paths))
+                assert df.lower_bounds[2147483546].decode() == only_path
+                assert df.upper_bounds[2147483546].decode() == only_path
+                assert int.from_bytes(df.lower_bounds[2147483545], "little", signed=True) == min(positions)
+                assert int.from_bytes(df.upper_bounds[2147483545], "little", signed=True) == max(positions)
+            else:
+                assert 2147483546 not in (df.lower_bounds or {})
+                assert 2147483546 not in (df.upper_bounds or {})
+                assert 2147483545 not in (df.lower_bounds or {})
+                assert 2147483545 not in (df.upper_bounds or {})
 
         assert sorted(
             StaticTable.from_metadata(_latest_metadata_path(path).as_uri(), properties=pyiceberg_file_io_properties())
@@ -1071,28 +1076,40 @@ def test_iceberg_v2_mor_delete_sequential_granularity_and_dml_interactions(spark
         spark.sql(f"""
             INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES
               (1L, 'p1', CAST(1.25 AS FLOAT), array('a'), map('k', 1)),
-              (2L, 'p1', CAST(2.50 AS FLOAT), array('b'), map('k', 2)),
+              (2L, 'p1', CAST(2.50 AS FLOAT), array('b'), map('k', 2))
+        """)  # noqa: S608
+        spark.sql(f"""
+            INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES
               (3L, 'p1', CAST(3.75 AS FLOAT), array('c'), map('k', 3)),
               (4L, 'p2', CAST(4.00 AS FLOAT), array('d'), map('k', 4)),
               (5L, 'p2', CAST(5.25 AS FLOAT), array('e'), map('k', 5))
         """)  # noqa: S608
 
-        # Consecutive MOR deletes on the same data file in partition p1
-        spark.sql(f"DELETE FROM {name} WHERE id = 1").collect()  # noqa: S608
-        spark.sql(f"DELETE FROM {name} WHERE id = 3").collect()  # noqa: S608
+        # Delete rows from both data files in partition p1 in a single MOR DELETE
+        spark.sql(f"DELETE FROM {name} WHERE id IN (1, 3)").collect()  # noqa: S608
 
         entries = _current_delete_entries(path)
-        assert len(entries) == 2
-        for entry in entries:
-            df = entry.data_file
-            assert df.content == DataFileContent.POSITION_DELETES
-            assert df.partition == Record("p1")
-            if granularity == "file":
-                assert getattr(df, "referenced_data_file", None) is not None
-            else:
-                assert getattr(df, "referenced_data_file", None) is None
+        assert all(entry.data_file.content == DataFileContent.POSITION_DELETES for entry in entries)
+        assert all(entry.data_file.partition == Record("p1") for entry in entries)
+        if granularity == "file":
+            assert len(entries) == 2
+            referenced_paths = set()
+            for entry in entries:
+                df = entry.data_file
+                lower = df.lower_bounds[2147483546].decode()
+                upper = df.upper_bounds[2147483546].decode()
+                assert lower == upper
+                referenced_paths.add(lower)
+            assert len(referenced_paths) == 2
+        else:
+            assert len(entries) == 1
+            df = entries[0].data_file
+            assert 2147483546 not in (df.lower_bounds or {})
+            assert 2147483546 not in (df.upper_bounds or {})
 
-        assert sorted(row.id for row in spark.table(name).collect()) == [2, 4, 5]
+        # Second consecutive MOR DELETE on an already-deleted data file in partition p1
+        spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()  # noqa: S608
+        assert sorted(row.id for row in spark.table(name).collect()) == [4, 5]
 
         # Follow-up INSERT, UPDATE, and COW DELETE after MOR deletes
         spark.sql(f"""
@@ -1106,12 +1123,12 @@ def test_iceberg_v2_mor_delete_sequential_granularity_and_dml_interactions(spark
             (row.id, row.part, round(row.score, 2))
             for row in spark.sql(f"SELECT id, part, score FROM {name} ORDER BY id").collect()  # noqa: S608
         ]
-        assert rows == [(2, "p1", 2.5), (4, "p2", 9.5), (6, "p1", 6.5)]
+        assert rows == [(4, "p2", 9.5), (6, "p1", 6.5)]
         assert sorted(
             StaticTable.from_metadata(_latest_metadata_path(path).as_uri(), properties=pyiceberg_file_io_properties())
             .scan()
             .to_arrow()["id"]
             .to_pylist()
-        ) == [2, 4, 6]
+        ) == [4, 6]
     finally:
         _drop_table(spark, name)

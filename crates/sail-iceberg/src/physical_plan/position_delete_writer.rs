@@ -384,44 +384,37 @@ async fn write_position_delete_file(
     delete_file.referenced_data_file = referenced_data_file.map(str::to_string);
     delete_file.sort_order_id = None;
     delete_file.equality_ids.clear();
-    if let (Some(min_path), Some(max_path)) = (
-        positions_by_file.keys().next(),
-        positions_by_file.keys().next_back(),
-    ) {
-        delete_file.lower_bounds.insert(
-            DELETE_FILE_PATH_ID,
-            Datum::new(
-                PrimitiveType::String,
-                PrimitiveLiteral::String(min_path.clone()),
-            ),
-        );
-        delete_file.upper_bounds.insert(
-            DELETE_FILE_PATH_ID,
-            Datum::new(
-                PrimitiveType::String,
-                PrimitiveLiteral::String(max_path.clone()),
-            ),
-        );
-    }
-    if let (Some(min_pos), Some(max_pos)) = (
-        positions_by_file
-            .values()
-            .filter_map(RoaringTreemap::min)
-            .min(),
-        positions_by_file
-            .values()
-            .filter_map(RoaringTreemap::max)
-            .max(),
-    ) && let (Ok(min_pos), Ok(max_pos)) = (i64::try_from(min_pos), i64::try_from(max_pos))
+    delete_file.value_counts.remove(&DELETE_FILE_PATH_ID);
+    delete_file.value_counts.remove(&DELETE_FILE_POS_ID);
+    delete_file.null_value_counts.remove(&DELETE_FILE_PATH_ID);
+    delete_file.null_value_counts.remove(&DELETE_FILE_POS_ID);
+    // Match Apache Iceberg's PositionDeleteWriter: retain file_path/pos bounds only
+    // when a position delete file references a single data file.
+    if positions_by_file.len() == 1
+        && let Some((only_path, positions)) = positions_by_file.iter().next()
     {
-        delete_file.lower_bounds.insert(
-            DELETE_FILE_POS_ID,
-            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(min_pos)),
+        let path_datum = Datum::new(
+            PrimitiveType::String,
+            PrimitiveLiteral::String(only_path.clone()),
         );
-        delete_file.upper_bounds.insert(
-            DELETE_FILE_POS_ID,
-            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(max_pos)),
-        );
+        delete_file
+            .lower_bounds
+            .insert(DELETE_FILE_PATH_ID, path_datum.clone());
+        delete_file
+            .upper_bounds
+            .insert(DELETE_FILE_PATH_ID, path_datum);
+        if let (Some(min_pos), Some(max_pos)) = (positions.min(), positions.max())
+            && let (Ok(min_pos), Ok(max_pos)) = (i64::try_from(min_pos), i64::try_from(max_pos))
+        {
+            delete_file.lower_bounds.insert(
+                DELETE_FILE_POS_ID,
+                Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(min_pos)),
+            );
+            delete_file.upper_bounds.insert(
+                DELETE_FILE_POS_ID,
+                Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(max_pos)),
+            );
+        }
     }
     Ok(delete_file)
 }
@@ -723,28 +716,15 @@ mod tests {
         assert_eq!(file_a.referenced_data_file, None);
         assert_eq!(file_a.record_count, 3);
         assert!(file_a.equality_ids.is_empty());
-        assert_eq!(
-            file_a.lower_bounds.get(&DELETE_FILE_PATH_ID),
-            Some(&Datum::new(
-                PrimitiveType::String,
-                PrimitiveLiteral::String(f1.to_string()),
-            ))
-        );
-        assert_eq!(
-            file_a.upper_bounds.get(&DELETE_FILE_PATH_ID),
-            Some(&Datum::new(
-                PrimitiveType::String,
-                PrimitiveLiteral::String(f2.to_string()),
-            ))
-        );
-        assert_eq!(
-            file_a.lower_bounds.get(&DELETE_FILE_POS_ID),
-            Some(&Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(1)))
-        );
-        assert_eq!(
-            file_a.upper_bounds.get(&DELETE_FILE_POS_ID),
-            Some(&Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(9)))
-        );
+        // Multi-file partition-scoped delete file omits file_path/pos counts and bounds.
+        assert!(!file_a.value_counts.contains_key(&DELETE_FILE_PATH_ID));
+        assert!(!file_a.value_counts.contains_key(&DELETE_FILE_POS_ID));
+        assert!(!file_a.null_value_counts.contains_key(&DELETE_FILE_PATH_ID));
+        assert!(!file_a.null_value_counts.contains_key(&DELETE_FILE_POS_ID));
+        assert!(!file_a.lower_bounds.contains_key(&DELETE_FILE_PATH_ID));
+        assert!(!file_a.upper_bounds.contains_key(&DELETE_FILE_PATH_ID));
+        assert!(!file_a.lower_bounds.contains_key(&DELETE_FILE_POS_ID));
+        assert!(!file_a.upper_bounds.contains_key(&DELETE_FILE_POS_ID));
 
         let file_b = files
             .iter()
@@ -752,6 +732,9 @@ mod tests {
             .expect("delete file for partition B");
         assert_eq!(file_b.referenced_data_file, None);
         assert_eq!(file_b.record_count, 1);
+        // Single-file delete file omits counts but retains exact file_path/pos bounds.
+        assert!(!file_b.value_counts.contains_key(&DELETE_FILE_PATH_ID));
+        assert!(!file_b.value_counts.contains_key(&DELETE_FILE_POS_ID));
         assert_eq!(
             file_b.lower_bounds.get(&DELETE_FILE_PATH_ID),
             Some(&Datum::new(
@@ -765,6 +748,14 @@ mod tests {
                 PrimitiveType::String,
                 PrimitiveLiteral::String(f3.to_string()),
             ))
+        );
+        assert_eq!(
+            file_b.lower_bounds.get(&DELETE_FILE_POS_ID),
+            Some(&Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(2)))
+        );
+        assert_eq!(
+            file_b.upper_bounds.get(&DELETE_FILE_POS_ID),
+            Some(&Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(2)))
         );
 
         // Verify positions load back correctly for each data file
