@@ -32,7 +32,8 @@ use crate::spec::delete_index::{
     DeleteFileIndex, DeleteFileRef, EqualityDeleteFile, PositionDeleteFile,
 };
 use crate::spec::{
-    DataFile, DataFileFormat, ManifestContentType, ManifestStatus, Snapshot, TableMetadata,
+    DataFile, DataFileFormat, ManifestContentType, ManifestStatus, Operation, Snapshot,
+    TableMetadata,
 };
 use crate::utils::get_object_store_from_session;
 
@@ -325,7 +326,13 @@ impl IcebergChangelogScan {
                 }
             }
 
-            let needs_parent_index = !deleted_data_files.is_empty() || !new_delete_index.is_empty();
+            let operation = &entry.snapshot.summary().operation;
+            let may_drop_parent_manifests =
+                matches!(operation, Operation::Overwrite | Operation::Delete)
+                    && entry.snapshot.parent_snapshot_id().is_some();
+            let needs_parent_index = !deleted_data_files.is_empty()
+                || !new_delete_index.is_empty()
+                || may_drop_parent_manifests;
             let parent_manifest_list = if needs_parent_index {
                 match (&entry.parent_snapshot, entry.snapshot.parent_snapshot_id()) {
                     (Some(parent), _) => {
@@ -350,10 +357,53 @@ impl IcebergChangelogScan {
                 None => DeleteFileIndex::new(),
             };
 
-            let deleted_paths: HashSet<String> = deleted_data_files
+            let mut deleted_paths: HashSet<String> = deleted_data_files
                 .iter()
                 .map(|file| file.data_file.file_path.clone())
                 .collect();
+
+            // Full overwrites (e.g. INSERT OVERWRITE) can drop parent data manifests without
+            // emitting ManifestStatus::Deleted entries. Compare parent live files against
+            // current live files whenever a parent data manifest was not carried over verbatim.
+            let mut cached_parent_live_files: Option<Vec<ManifestDataFile>> = None;
+            if may_drop_parent_manifests && let Some(parent_manifests) = &parent_manifest_list {
+                let current_manifest_paths: HashSet<&str> = manifest_list
+                    .entries()
+                    .iter()
+                    .filter(|m| m.content == ManifestContentType::Data)
+                    .map(|m| m.manifest_path.as_str())
+                    .collect();
+                let parent_dropped_manifest = parent_manifests.entries().iter().any(|m| {
+                    m.content == ManifestContentType::Data
+                        && !current_manifest_paths.contains(m.manifest_path.as_str())
+                });
+                if parent_dropped_manifest {
+                    let current_live_files = self
+                        .base_scan
+                        .load_data_files_with_seq(&[], &store_ctx, &manifest_list)
+                        .await?;
+                    let current_live_paths: HashSet<String> = current_live_files
+                        .into_iter()
+                        .map(|file| file.data_file.file_path)
+                        .collect();
+                    let parent_live_files = self
+                        .base_scan
+                        .load_data_files_with_seq(&[], &store_ctx, parent_manifests)
+                        .await?;
+                    for file in &parent_live_files {
+                        if !current_live_paths.contains(&file.data_file.file_path)
+                            && deleted_paths.insert(file.data_file.file_path.clone())
+                        {
+                            deleted_data_files.push(ManifestDataFile {
+                                data_file: file.data_file.clone(),
+                                data_sequence_number: file.data_sequence_number,
+                                added_snapshot_id: file.added_snapshot_id,
+                            });
+                        }
+                    }
+                    cached_parent_live_files = Some(parent_live_files);
+                }
+            }
 
             // 2. Deleted data files -> DELETE (with parent snapshot's prior deletes applied)
             if !deleted_data_files.is_empty() {
@@ -412,10 +462,14 @@ impl IcebergChangelogScan {
             if !new_delete_index.is_empty()
                 && let Some(parent_manifests) = &parent_manifest_list
             {
-                let parent_live_files = self
-                    .base_scan
-                    .load_data_files_with_seq(&[], &store_ctx, parent_manifests)
-                    .await?;
+                let parent_live_files = match cached_parent_live_files {
+                    Some(files) => files,
+                    None => {
+                        self.base_scan
+                            .load_data_files_with_seq(&[], &store_ctx, parent_manifests)
+                            .await?
+                    }
+                };
                 for file in parent_live_files {
                     if deleted_paths.contains(&file.data_file.file_path) {
                         continue;

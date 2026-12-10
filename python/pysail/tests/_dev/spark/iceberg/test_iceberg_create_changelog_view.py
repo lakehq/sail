@@ -770,3 +770,64 @@ def test_create_changelog_view_rejects_expired_parent_snapshot(spark, tmp_path):
             spark.table("expired_parent_view").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_full_insert_overwrite(spark, tmp_path):
+    table_name = "changelog_full_overwrite"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # Full INSERT OVERWRITE replaces the entire table (drops parent manifests).
+        spark.sql(f"INSERT OVERWRITE {table_name} VALUES (2, 'b2'), (3, 'c')")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'overwrite_changes',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+              compute_updates => true,
+              identifier_columns => array('id')
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id "
+            "FROM overwrite_changes ORDER BY id, _change_type"
+        ).collect()
+        assert [tuple(r) for r in rows] == [
+            (1, "a", "DELETE", 0, s2),
+            (2, "b2", "UPDATE_AFTER", 0, s2),
+            (2, "b", "UPDATE_BEFORE", 0, s2),
+            (3, "c", "INSERT", 0, s2),
+        ]
+
+        # Net changes across full history (s1 -> s2) cancels row 1 and emits final state only.
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'overwrite_net_changes',
+              net_changes => true
+            )
+            """
+        ).collect()
+        net_rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id FROM overwrite_net_changes ORDER BY id"
+        ).collect()
+        assert [tuple(r) for r in net_rows] == [
+            (2, "b2", "INSERT", 1, s2),
+            (3, "c", "INSERT", 1, s2),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")

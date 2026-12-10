@@ -158,6 +158,8 @@ pub(super) async fn execute(
         return plan_err!("Not support net changes with update images");
     }
 
+    crate::lake_source::validate_iceberg_read_lakehouse_context(table.lakehouse_table())?;
+
     let metadata = load_current_metadata(
         ctx,
         table_url,
@@ -237,34 +239,29 @@ fn resolve_identifier_columns(
     explicit: Option<&[String]>,
 ) -> Result<Vec<Vec<String>>> {
     if let Some(explicit) = explicit {
-        let mut seen = HashSet::with_capacity(explicit.len());
+        let mut seen: HashSet<Vec<String>> = HashSet::with_capacity(explicit.len());
         let mut resolved = Vec::with_capacity(explicit.len());
         for name in explicit {
-            let path = resolve_field_path_by_name(schema.fields(), name).ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "Identifier column '{name}' does not exist in table schema"
-                ))
-            })?;
-            let key: Vec<String> = path.iter().map(|part| part.to_ascii_lowercase()).collect();
-            if seen.insert(key) {
+            let path = resolve_field_path_by_name(schema.fields(), name)?;
+            if seen.insert(path.clone()) {
                 resolved.push(path);
             }
         }
         return Ok(resolved);
     }
 
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<i32> = HashSet::new();
     let mut resolved = Vec::new();
     for field_id in schema.identifier_field_ids() {
+        if !seen.insert(field_id) {
+            continue;
+        }
         let Some(path) = resolve_field_path_by_id(schema.fields(), field_id) else {
             return plan_err!(
                 "Table identifier field ID {field_id} does not exist in current schema"
             );
         };
-        let key: Vec<String> = path.iter().map(|part| part.to_ascii_lowercase()).collect();
-        if seen.insert(key) {
-            resolved.push(path);
-        }
+        resolved.push(path);
     }
     Ok(resolved)
 }
@@ -286,13 +283,44 @@ fn resolve_field_path_by_id(fields: &[NestedFieldRef], target_id: i32) -> Option
     None
 }
 
-fn resolve_field_path_by_name(fields: &[NestedFieldRef], name: &str) -> Option<Vec<String>> {
-    // First check exact match at this level (handles column names containing dots).
-    if let Some(field) = fields
+fn match_field_at_level<'a>(
+    fields: &'a [NestedFieldRef],
+    segment: &str,
+    full_name: &str,
+) -> Result<Option<&'a NestedFieldRef>> {
+    if let Some(exact) = fields.iter().find(|field| field.name == segment) {
+        return Ok(Some(exact));
+    }
+    let mut matches = fields
         .iter()
-        .find(|field| field.name.eq_ignore_ascii_case(name))
-    {
-        return Some(vec![field.name.clone()]);
+        .filter(|field| field.name.eq_ignore_ascii_case(segment));
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return plan_err!(
+            "Ambiguous identifier column '{full_name}': multiple fields match '{segment}' case-insensitively"
+        );
+    }
+    Ok(Some(first))
+}
+
+fn resolve_field_path_by_name(fields: &[NestedFieldRef], name: &str) -> Result<Vec<String>> {
+    resolve_field_path_by_name_inner(fields, name, name)?.ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "Identifier column '{name}' does not exist in table schema"
+        ))
+    })
+}
+
+fn resolve_field_path_by_name_inner(
+    fields: &[NestedFieldRef],
+    name: &str,
+    full_name: &str,
+) -> Result<Option<Vec<String>>> {
+    // Prefer a direct field match at this level (handles exact names and names containing dots).
+    if let Some(field) = match_field_at_level(fields, name, full_name)? {
+        return Ok(Some(vec![field.name.clone()]));
     }
     // Otherwise split on '.' and traverse nested structs.
     for (idx, ch) in name.char_indices() {
@@ -304,19 +332,18 @@ fn resolve_field_path_by_name(fields: &[NestedFieldRef], name: &str) -> Option<V
         if rest.is_empty() {
             continue;
         }
-        if let Some(field) = fields
-            .iter()
-            .find(|field| field.name.eq_ignore_ascii_case(prefix))
+        if let Some(field) = match_field_at_level(fields, prefix, full_name)?
             && let Type::Struct(struct_type) = field.field_type.as_ref()
-            && let Some(mut nested) = resolve_field_path_by_name(struct_type.fields(), rest)
+            && let Some(mut nested) =
+                resolve_field_path_by_name_inner(struct_type.fields(), rest, full_name)?
         {
             let mut path = Vec::with_capacity(nested.len() + 1);
             path.push(field.name.clone());
             path.append(&mut nested);
-            return Some(path);
+            return Ok(Some(path));
         }
     }
-    None
+    Ok(None)
 }
 
 fn identifier_path_expr(plan: &LogicalPlan, path: &[String]) -> Result<Expr> {
