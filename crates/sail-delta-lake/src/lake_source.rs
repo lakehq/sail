@@ -15,6 +15,7 @@ use datafusion_expr::expr::Sort;
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
+use sail_common::geoarrow::extension::GeoArrowWkbType;
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::{
@@ -3163,13 +3164,37 @@ fn delta_create_table_field_logical_type_metadata_match(
 ) -> bool {
     let existing_meta = existing.metadata();
     let declared_meta = declared.metadata();
-    existing.extension_type_name() == declared.extension_type_name()
-        && existing_meta
-            .get(EXTENSION_TYPE_METADATA_KEY)
-            .filter(|v| !v.is_empty())
-            == declared_meta
-                .get(EXTENSION_TYPE_METADATA_KEY)
-                .filter(|v| !v.is_empty())
+    let extension_matches = match (
+        existing.extension_type_name(),
+        declared.extension_type_name(),
+    ) {
+        (Some(GeoArrowWkbType::NAME), Some(GeoArrowWkbType::NAME)) => {
+            match (
+                existing.try_extension_type::<GeoArrowWkbType>(),
+                declared.try_extension_type::<GeoArrowWkbType>(),
+            ) {
+                (Ok(existing_geo), Ok(declared_geo)) => existing_geo == declared_geo,
+                _ => {
+                    existing_meta
+                        .get(EXTENSION_TYPE_METADATA_KEY)
+                        .filter(|v| !v.is_empty())
+                        == declared_meta
+                            .get(EXTENSION_TYPE_METADATA_KEY)
+                            .filter(|v| !v.is_empty())
+                }
+            }
+        }
+        (existing_name, declared_name) => {
+            existing_name == declared_name
+                && existing_meta
+                    .get(EXTENSION_TYPE_METADATA_KEY)
+                    .filter(|v| !v.is_empty())
+                    == declared_meta
+                        .get(EXTENSION_TYPE_METADATA_KEY)
+                        .filter(|v| !v.is_empty())
+        }
+    };
+    extension_matches
         && existing_meta.get(SAIL_SPARK_UDT_METADATA_KEY)
             == declared_meta.get(SAIL_SPARK_UDT_METADATA_KEY)
         && existing_meta.get(SAIL_SPARK_INTERVAL_METADATA_KEY)
@@ -4339,6 +4364,23 @@ mod tests {
             ArrowDataType::Struct(vec![geography_field].into()),
             true,
         )]);
+
+        // Top-level geoarrow.wkb with absent metadata matches declared GEOMETRY(ANY) with "{}".
+        let existing_top_level_geom_no_meta = Schema::new(vec![
+            Field::new("g", ArrowDataType::Binary, true).with_metadata(HashMap::from([(
+                "ARROW:extension:name".to_string(),
+                GeoArrowWkbType::NAME.to_string(),
+            )])),
+        ]);
+        let declared_top_level_geom_empty_json = Schema::new(vec![geometry_field.clone()]);
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_top_level_geom_no_meta,
+                &declared_top_level_geom_empty_json,
+                "/tmp/t"
+            )
+            .is_ok()
+        );
 
         // Matching extension metadata succeeds even when non-type metadata differs.
         assert!(
