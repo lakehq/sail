@@ -235,31 +235,7 @@ impl TableKind {
                 columns,
                 partition_by,
                 ..
-            } if !partition_by.is_empty() => {
-                let mut ordered = Vec::with_capacity(partition_by.len());
-                for part in partition_by {
-                    let part_lower = part.column.to_lowercase();
-                    if let Some(col) = columns
-                        .iter()
-                        .find(|c| c.name == part.column)
-                        .or_else(|| columns.iter().find(|c| c.name.to_lowercase() == part_lower))
-                        && !ordered
-                            .iter()
-                            .any(|existing: &&TableColumnStatus| std::ptr::eq(*existing, col))
-                    {
-                        ordered.push(col);
-                    }
-                }
-                for col in columns.iter().filter(|c| c.is_partition) {
-                    if !ordered
-                        .iter()
-                        .any(|existing: &&TableColumnStatus| std::ptr::eq(*existing, col))
-                    {
-                        ordered.push(col);
-                    }
-                }
-                ordered
-            }
+            } if !partition_by.is_empty() => columns.iter().filter(|c| c.is_partition).collect(),
             _ => vec![],
         }
     }
@@ -390,6 +366,7 @@ impl TableColumnStatus {
             let builder = ColumnFeaturesBuilder::new().with_generation_expression(expr.clone());
             metadata.extend(builder.build());
         }
+        metadata.remove(ColumnFeatureKey::CurrentDefault.as_str());
         if let Some(expr) = &self.default {
             let builder = ColumnFeaturesBuilder::new().with_current_default(expr.clone());
             metadata.extend(builder.build());
@@ -410,35 +387,16 @@ impl TableColumnStatus {
     }
 }
 
-fn status_names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
-    left == right
-        || (!case_sensitive
-            && sail_common::utils::string::spark_case_insensitive_name_eq(left, right))
-}
-
 pub fn alter_column_type(
     columns: &mut [TableColumnStatus],
     path: &[String],
     data_type: DataType,
     metadata: Vec<(String, String)>,
 ) -> Result<()> {
-    alter_column_type_with_case_sensitivity(columns, path, data_type, metadata, true)
-}
-
-pub fn alter_column_type_with_case_sensitivity(
-    columns: &mut [TableColumnStatus],
-    path: &[String],
-    data_type: DataType,
-    metadata: Vec<(String, String)>,
-    case_sensitive: bool,
-) -> Result<()> {
     let Some((name, nested_path)) = path.split_first() else {
         return plan_err!("ALTER COLUMN TYPE requires a column name");
     };
-    let Some(column) = columns
-        .iter_mut()
-        .find(|column| status_names_match(&column.name, name, case_sensitive))
-    else {
+    let Some(column) = columns.iter_mut().find(|column| column.name == *name) else {
         return plan_err!("column '{}' does not exist", path.join("."));
     };
     if nested_path.is_empty() {
@@ -457,19 +415,8 @@ pub fn alter_column_type_with_case_sensitivity(
         }
         column.metadata.extend(metadata);
     } else {
-        if crate::variant::is_variant_storage_field(&column.field()) {
-            return plan_err!(
-                "cannot resolve ALTER COLUMN TYPE path segment '{}' through VARIANT",
-                nested_path.join(".")
-            );
-        }
-        column.data_type = alter_nested_data_type_with_case_sensitivity(
-            &column.data_type,
-            nested_path,
-            data_type,
-            &metadata,
-            case_sensitive,
-        )?;
+        column.data_type =
+            alter_nested_data_type(&column.data_type, nested_path, data_type, &metadata)?;
     }
     Ok(())
 }
@@ -485,56 +432,17 @@ pub fn alter_column_default(
     let Some(column) = columns.iter_mut().find(|column| column.name == *name) else {
         return plan_err!("column '{}' does not exist", path.join("."));
     };
-    match &default {
-        Some(expr) => {
-            column.metadata.insert(
-                ColumnFeatureKey::CurrentDefault.as_str().to_string(),
-                expr.clone(),
-            );
-        }
-        None => {
-            column
-                .metadata
-                .remove(ColumnFeatureKey::CurrentDefault.as_str());
-        }
-    }
-    column
-        .metadata
-        .remove(ColumnFeatureKey::CurrentDefaultValue.as_str());
     column.default = default;
     Ok(())
 }
 
-#[cfg(test)]
 fn alter_type_field(
     field: &Field,
     path: &[String],
     data_type: DataType,
     metadata: &[(String, String)],
 ) -> Result<Field> {
-    alter_type_field_with_case_sensitivity(field, path, data_type, metadata, true)
-}
-
-fn alter_type_field_with_case_sensitivity(
-    field: &Field,
-    path: &[String],
-    data_type: DataType,
-    metadata: &[(String, String)],
-    case_sensitive: bool,
-) -> Result<Field> {
-    if !path.is_empty() && crate::variant::is_variant_storage_field(field) {
-        return plan_err!(
-            "cannot resolve ALTER COLUMN TYPE path segment '{}' through VARIANT",
-            path.join(".")
-        );
-    }
-    let data_type = alter_nested_data_type_with_case_sensitivity(
-        field.data_type(),
-        path,
-        data_type,
-        metadata,
-        case_sensitive,
-    )?;
+    let data_type = alter_nested_data_type(field.data_type(), path, data_type, metadata)?;
     let mut field = field.clone().with_data_type(data_type);
     if path.is_empty() {
         // Type markers come from the target, not the old storage-compatible type.
@@ -551,22 +459,11 @@ fn alter_type_field_with_case_sensitivity(
     Ok(field)
 }
 
-#[cfg(test)]
 fn alter_nested_data_type(
     current: &DataType,
     path: &[String],
     data_type: DataType,
     metadata: &[(String, String)],
-) -> Result<DataType> {
-    alter_nested_data_type_with_case_sensitivity(current, path, data_type, metadata, true)
-}
-
-fn alter_nested_data_type_with_case_sensitivity(
-    current: &DataType,
-    path: &[String],
-    data_type: DataType,
-    metadata: &[(String, String)],
-    case_sensitive: bool,
 ) -> Result<DataType> {
     let Some((name, nested_path)) = path.split_first() else {
         return Ok(data_type);
@@ -577,14 +474,13 @@ fn alter_nested_data_type_with_case_sensitivity(
             let fields = fields
                 .iter()
                 .map(|field| {
-                    if status_names_match(field.name(), name, case_sensitive) {
+                    if field.name() == name {
                         found = true;
-                        Ok(Arc::new(alter_type_field_with_case_sensitivity(
+                        Ok(Arc::new(alter_type_field(
                             field,
                             nested_path,
                             data_type.clone(),
                             metadata,
-                            case_sensitive,
                         )?))
                     } else {
                         Ok(Arc::clone(field))
@@ -596,102 +492,42 @@ fn alter_nested_data_type_with_case_sensitivity(
             }
             Ok(DataType::Struct(Fields::from(fields)))
         }
-        DataType::List(field) if status_names_match(name, "element", case_sensitive) => Ok(
-            DataType::List(Arc::new(alter_type_field_with_case_sensitivity(
-                field,
-                nested_path,
-                data_type,
-                metadata,
-                case_sensitive,
-            )?)),
-        ),
-        DataType::LargeList(field) if status_names_match(name, "element", case_sensitive) => Ok(
-            DataType::LargeList(Arc::new(alter_type_field_with_case_sensitivity(
-                field,
-                nested_path,
-                data_type,
-                metadata,
-                case_sensitive,
-            )?)),
-        ),
-        DataType::FixedSizeList(field, size)
-            if status_names_match(name, "element", case_sensitive) =>
-        {
-            Ok(DataType::FixedSizeList(
-                Arc::new(alter_type_field_with_case_sensitivity(
-                    field,
-                    nested_path,
-                    data_type,
-                    metadata,
-                    case_sensitive,
-                )?),
-                *size,
-            ))
-        }
-        DataType::ListView(field) if status_names_match(name, "element", case_sensitive) => Ok(
-            DataType::ListView(Arc::new(alter_type_field_with_case_sensitivity(
-                field,
-                nested_path,
-                data_type,
-                metadata,
-                case_sensitive,
-            )?)),
-        ),
-        DataType::LargeListView(field) if status_names_match(name, "element", case_sensitive) => {
-            Ok(DataType::LargeListView(Arc::new(
-                alter_type_field_with_case_sensitivity(
-                    field,
-                    nested_path,
-                    data_type,
-                    metadata,
-                    case_sensitive,
-                )?,
-            )))
-        }
+        DataType::List(field) if name == "element" => Ok(DataType::List(Arc::new(
+            alter_type_field(field, nested_path, data_type, metadata)?,
+        ))),
+        DataType::LargeList(field) if name == "element" => Ok(DataType::LargeList(Arc::new(
+            alter_type_field(field, nested_path, data_type, metadata)?,
+        ))),
         DataType::Map(field, sorted) => {
             let DataType::Struct(entries) = field.data_type() else {
                 return plan_err!("map field must contain key/value entries");
             };
-            let [key_entry, val_entry] = entries.as_ref() else {
-                return plan_err!("map field must contain key/value entries");
-            };
-            let (new_key, new_val) = if status_names_match(name, "key", case_sensitive)
-                || status_names_match(key_entry.name(), name, case_sensitive)
-            {
-                (
-                    Arc::new(alter_type_field_with_case_sensitivity(
-                        key_entry,
+            let mut fields = Vec::with_capacity(entries.len());
+            let mut found = false;
+            for entry in entries {
+                if entry.name() == name {
+                    found = true;
+                    fields.push(Arc::new(alter_type_field(
+                        entry,
                         nested_path,
-                        data_type,
+                        data_type.clone(),
                         metadata,
-                        case_sensitive,
-                    )?),
-                    Arc::clone(val_entry),
-                )
-            } else if status_names_match(name, "value", case_sensitive)
-                || status_names_match(val_entry.name(), name, case_sensitive)
-            {
-                (
-                    Arc::clone(key_entry),
-                    Arc::new(alter_type_field_with_case_sensitivity(
-                        val_entry,
-                        nested_path,
-                        data_type,
-                        metadata,
-                        case_sensitive,
-                    )?),
-                )
-            } else {
+                    )?));
+                } else {
+                    fields.push(Arc::clone(entry));
+                }
+            }
+            if !found {
                 return plan_err!(
                     "expected 'key' or 'value' for map column path, found '{}'",
                     name
                 );
-            };
+            }
             Ok(DataType::Map(
                 Arc::new(
                     Field::new(
                         field.name().clone(),
-                        DataType::Struct(Fields::from(vec![new_key, new_val])),
+                        DataType::Struct(Fields::from(fields)),
                         false,
                     )
                     .with_metadata(field.metadata().clone()),
@@ -743,15 +579,7 @@ pub fn replace_columns(
         .iter()
         .map(|field| {
             let features = crate::column_features::ColumnFeatures::from_field(field);
-            let previous = columns
-                .iter()
-                .find(|column| column.name == *field.name())
-                .or_else(|| {
-                    let lower = field.name().to_lowercase();
-                    columns
-                        .iter()
-                        .find(|column| column.name.to_lowercase() == lower)
-                });
+            let previous = columns.iter().find(|column| column.name == *field.name());
             TableColumnStatus {
                 metadata: field
                     .metadata()
@@ -944,7 +772,7 @@ mod tests {
             ),
             (
                 ColumnFeatureKey::CurrentDefaultValue.as_str().to_owned(),
-                typed_default,
+                typed_default.clone(),
             ),
             ("custom".to_owned(), "retained".to_owned()),
         ]);
@@ -971,6 +799,10 @@ mod tests {
         assert_eq!(
             columns[0].field().metadata(),
             &arrow_schema::Metadata::new()
+                .with(
+                    ColumnFeatureKey::CurrentDefaultValue.as_str(),
+                    typed_default
+                )
                 .with("custom", "retained")
                 .with("comment", "updated")
         );

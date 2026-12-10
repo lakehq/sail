@@ -347,15 +347,18 @@ fn create_column_mapping(
             None => {
                 let default_value = if let Some(value) = field_default(logical_field)? {
                     Some(value)
-                } else if logical_field.is_nullable()
-                    || matches!(logical_field.data_type(), DataType::Null)
-                {
+                } else if logical_field.is_nullable() {
                     Some(
                         ScalarValue::try_from(logical_field.data_type())
                             .unwrap_or(ScalarValue::Null),
                     )
-                } else {
+                } else if matching == StructFieldMatching::FieldId {
                     None
+                } else {
+                    Some(
+                        ScalarValue::new_zero(logical_field.data_type())
+                            .unwrap_or(ScalarValue::Null),
+                    )
                 };
                 column_mapping.push(ColumnMapping::Missing(default_value));
             }
@@ -799,9 +802,7 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
                     Ok(Transformed::yes(Arc::new(Literal::new(
                         default_value.clone(),
                     ))))
-                } else if logical_field.is_nullable()
-                    || matches!(logical_field.data_type(), DataType::Null)
-                {
+                } else if logical_field.is_nullable() {
                     let null_value = ScalarValue::Null.cast_to(logical_field.data_type())?;
                     Ok(Transformed::yes(Arc::new(Literal::new(null_value))))
                 } else {
@@ -1553,11 +1554,15 @@ fn validate_struct_compatibility_with_variant(
 fn map_entry_index(
     source_fields: &Fields,
     target_index: usize,
-    _target_field: &Field,
-    _cast_mode: SchemaEvolutionCastMode,
+    target_field: &Field,
+    cast_mode: SchemaEvolutionCastMode,
 ) -> Option<usize> {
-    // Arrow's Map logical type defines entries positionally: child 0 is key, child 1 is value.
-    (target_index < source_fields.len()).then_some(target_index)
+    if cast_mode == SchemaEvolutionCastMode::Parquet {
+        // Legacy Parquet maps identify the key and value by their position.
+        (target_index < source_fields.len()).then_some(target_index)
+    } else {
+        source_fields.find(target_field.name()).map(|(i, _)| i)
+    }
 }
 
 fn validate_map_entries_compatibility(
@@ -2705,7 +2710,7 @@ fn cast_array_with_schema_evolution_inner(
     }
 }
 
-pub(crate) fn prepare_list_values_and_offsets<O: OffsetSizeTrait>(
+fn prepare_list_values_and_offsets<O: OffsetSizeTrait>(
     offsets: &OffsetBuffer<O>,
     values: &ArrayRef,
     effective_nulls: Option<&NullBuffer>,
@@ -3194,7 +3199,7 @@ fn rebase_list_view_offsets_and_sizes<O: OffsetSizeTrait>(
     )
 }
 
-pub(crate) fn prepare_list_view_values_and_offsets<O: OffsetSizeTrait>(
+fn prepare_list_view_values_and_offsets<O: OffsetSizeTrait>(
     offsets: &ScalarBuffer<O>,
     sizes: &ScalarBuffer<O>,
     values: &ArrayRef,
@@ -3643,7 +3648,7 @@ fn dictionary_active_mask<K: ArrowDictionaryKeyType>(
     NullBuffer::from(used)
 }
 
-pub(crate) fn dictionary_active_mask_dynamic(
+fn dictionary_active_mask_dynamic(
     source: &dyn Array,
     parent_nulls: Option<&NullBuffer>,
 ) -> Result<NullBuffer> {
@@ -3666,7 +3671,7 @@ fn fill_null_keys_with_zero<T: ArrowPrimitiveType>(keys: &PrimitiveArray<T>) -> 
     ))
 }
 
-pub(crate) fn fill_null_dictionary_keys_with_zero(keys: &dyn Array) -> Result<ArrayRef> {
+fn fill_null_dictionary_keys_with_zero(keys: &dyn Array) -> Result<ArrayRef> {
     downcast_integer_array! {
         keys => Ok(fill_null_keys_with_zero(keys)),
         other => exec_err!("Unsupported dictionary key type: {other}"),

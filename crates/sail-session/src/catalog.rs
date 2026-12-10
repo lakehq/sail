@@ -101,17 +101,23 @@ pub fn create_catalog_manager(
                             .unwrap_or_else(|| "execute-api".to_string()),
                     });
 
-                    wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
-                        IcebergRestCatalogProvider::new(
-                            name.to_string(),
-                            IcebergRestCatalogOptions {
-                                credentials,
-                                properties,
-                                sigv4,
-                                vended_credentials: *vended_credentials,
-                            },
-                        )
-                    })
+                    wrap_remote_catalog_provider(
+                        name,
+                        cache,
+                        &cache_manager,
+                        &runtime,
+                        || {
+                            IcebergRestCatalogProvider::new(
+                                name.to_string(),
+                                IcebergRestCatalogOptions {
+                                    credentials,
+                                    properties,
+                                    sigv4,
+                                    vended_credentials: *vended_credentials,
+                                },
+                            )
+                        },
+                    )
                 }
                 CatalogType::Unity {
                     name,
@@ -121,30 +127,37 @@ pub fn create_catalog_manager(
                     user_agent,
                     vended_credentials,
                     cache,
-                } => wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
-                    let options = user_agent.as_ref().map(|user_agent| {
-                        HashMap::from([("user_agent".to_string(), user_agent.clone())])
-                    });
-                    let config = UnityCatalogConfig::new(uri.clone(), token, options)?;
-                    let credentials = config
-                        .get_credential_provider()
-                        .map(|credentials| Arc::new(credentials) as Arc<dyn CatalogCredentials>)
-                        .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials));
-                    let default_catalog = default_catalog
-                        .clone()
-                        .unwrap_or_else(|| "unity".to_string());
-                    UnityCatalogProvider::new(
-                        name.to_string(),
-                        UnityCatalogOptions {
-                            default_catalog,
-                            uri: config.uri,
-                            credentials,
-                            user_agent: config.user_agent,
-                            vended_credentials: *vended_credentials,
-                            allow_http_url: config.allow_http_url,
-                        },
-                    )
-                }),
+                } => wrap_remote_catalog_provider(
+                    name,
+                    cache,
+                    &cache_manager,
+                    &runtime,
+                    || {
+                        let options = user_agent.as_ref().map(|user_agent| {
+                            HashMap::from([("user_agent".to_string(), user_agent.clone())])
+                        });
+                        let config = UnityCatalogConfig::new(uri.clone(), token, options)?;
+                        let credentials = config
+                            .get_credential_provider()
+                            .map(|credentials| {
+                                Arc::new(credentials) as Arc<dyn CatalogCredentials>
+                            })
+                            .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials));
+                        let default_catalog = default_catalog
+                            .clone()
+                            .unwrap_or_else(|| "unity".to_string());
+                        UnityCatalogProvider::new(
+                            name.to_string(),
+                            UnityCatalogOptions {
+                                default_catalog,
+                                uri: config.uri,
+                                credentials,
+                                user_agent: config.user_agent,
+                                vended_credentials: *vended_credentials,
+                            },
+                        )
+                    },
+                ),
                 CatalogType::OneLake {
                     name,
                     url,
@@ -153,20 +166,47 @@ pub fn create_catalog_manager(
                     vended_credentials,
                     cache,
                 } => {
+                    // Parse URL format:
+                    //   - `workspace/item.type`: friendly names (e.g. "duckrun/data.lakehouse")
+                    //   - `workspaceId/itemId`: GUIDs (e.g. "8f.../3a...").
+                    // GUID form is required when the workspace has friendly-name support disabled,
+                    // because the data/metadata paths are then GUID-addressed at the storage layer.
+                    let (workspace, item) = url.split_once('/').ok_or_else(|| {
+                        plan_datafusion_err!(
+                            "Invalid OneLake URL format: expected 'workspace/item.type' or 'workspaceId/itemId', got '{}'",
+                            url
+                        )
+                    })?;
+
+                    // Friendly form: ("data.Lakehouse" -> name="data", type=Some("Lakehouse"))
+                    // GUID form: ("data" -> name="data", type=None)
+                    let (item_name, item_type) = match item.split_once('.') {
+                        Some((name, item_type)) => (name, Some(item_type.to_string())),
+                        None => (item, None),
+                    };
+
                     let token = bearer_token.as_ref().map(|t| t.expose_secret().to_string());
                     let api = match api {
                         OneLakeApi::Delta => OneLakeApiKind::Delta,
                         OneLakeApi::Iceberg => OneLakeApiKind::Iceberg,
                     };
-                    wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
-                        OneLakeCatalogProvider::from_url(
-                            name.clone(),
-                            url,
-                            api,
-                            token,
-                            *vended_credentials,
-                        )
-                    })
+                    wrap_remote_catalog_provider(
+                        name,
+                        cache,
+                        &cache_manager,
+                        &runtime,
+                        || {
+                            OneLakeCatalogProvider::new(
+                                name.clone(),
+                                workspace.to_string(),
+                                item_name.to_string(),
+                                item_type,
+                                api,
+                                token.clone(),
+                                *vended_credentials,
+                            )
+                        },
+                    )
                 }
                 CatalogType::Glue {
                     name,

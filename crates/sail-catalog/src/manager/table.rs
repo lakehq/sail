@@ -79,8 +79,7 @@ impl CatalogManager {
             .is_some_and(|current| Arc::ptr_eq(current, provider)))
     }
 
-    /// Resolves a two-part `delta.<path>` reference to a direct storage path when `<path>` is an
-    /// explicit path/URI and no catalog table or view with that two-part name exists.
+    /// In the delta namespace, an unqualified file name can also be a table name.
     pub async fn delta_table_path<'a, T: AsRef<str>>(
         &self,
         name: &'a [T],
@@ -100,17 +99,20 @@ impl CatalogManager {
             return Ok(None);
         }
         let path = path.as_ref();
-        let is_explicit_path = std::path::Path::new(path).is_absolute()
+        if std::path::Path::new(path).is_absolute()
             || path.contains(":/")
             || path.starts_with("./")
             || path.starts_with("../")
-            || path.contains(['/', '\\']);
-        if !is_explicit_path {
-            return Ok(None);
+        {
+            return Ok(Some(path));
         }
-        match self.get_table_or_view(name).await {
+        match self
+            .get_database_by_qualifier(std::slice::from_ref(format))
+            .await
+        {
             Ok(_) => Ok(None),
-            Err(_) => Ok(Some(path)),
+            Err(CatalogError::NotFound(_, _)) => Ok(Some(path)),
+            Err(error) => Err(error),
         }
     }
 

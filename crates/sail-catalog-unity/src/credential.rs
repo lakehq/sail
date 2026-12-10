@@ -264,33 +264,20 @@ impl Debug for WorkspaceOAuthProvider {
 impl WorkspaceOAuthProvider {
     /// Creates a provider for the workspace of the given URL.
     ///
-    /// Strips any trailing `/api/2.1/unity-catalog` (or `/oidc/v1/token`) suffix while
-    /// preserving any reverse-proxy subpath prefix on the workspace URL.
+    /// The token endpoint is at the root of the workspace host, so the path of the URL
+    /// (e.g. `/api/2.1/unity-catalog`) is ignored.
     pub fn new(
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
         workspace_url: impl Into<String>,
     ) -> Self {
-        const OIDC_TOKEN_PATH: &str = "/oidc/v1/token";
         let workspace_url = workspace_url.into();
-        let trimmed = workspace_url.trim().trim_end_matches('/');
-        let workspace_base = match reqwest::Url::parse(trimmed) {
-            Ok(url) if url.has_host() => {
-                let path = url.path().trim_end_matches('/');
-                let prefix = path
-                    .strip_suffix(crate::provider::WORKSPACE_API_PATH)
-                    .or_else(|| path.strip_suffix(OIDC_TOKEN_PATH))
-                    .unwrap_or(path);
-                format!("{}{prefix}", url.origin().ascii_serialization())
-            }
-            _ => trimmed
-                .strip_suffix(crate::provider::WORKSPACE_API_PATH)
-                .or_else(|| trimmed.strip_suffix(OIDC_TOKEN_PATH))
-                .unwrap_or(trimmed)
-                .to_string(),
+        let workspace_host = match reqwest::Url::parse(&workspace_url) {
+            Ok(url) if url.has_host() => url.origin().ascii_serialization(),
+            _ => workspace_url.trim_end_matches('/').to_string(),
         };
         Self {
-            token_url: format!("{workspace_base}{OIDC_TOKEN_PATH}"),
+            token_url: format!("{workspace_host}/oidc/v1/token"),
             client_id: client_id.into(),
             client_secret: client_secret.into(),
         }
@@ -359,7 +346,6 @@ impl ClientSecretOAuthProvider {
         let authority_host = authority_host
             .map(|h| h.into())
             .unwrap_or_else(|| authority_hosts::AZURE_PUBLIC_CLOUD.to_owned());
-        let authority_host = authority_host.trim().trim_end_matches('/');
 
         Self {
             token_url: format!(
@@ -546,7 +532,6 @@ impl WorkloadIdentityOAuthProvider {
     ) -> Self {
         let authority_host =
             authority_host.unwrap_or_else(|| authority_hosts::AZURE_PUBLIC_CLOUD.to_owned());
-        let authority_host = authority_host.trim().trim_end_matches('/');
 
         Self {
             token_url: format!("{authority_host}/{}/oauth2/v2.0/token", tenant_id.as_ref()),

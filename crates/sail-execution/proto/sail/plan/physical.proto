@@ -351,7 +351,6 @@ message ExtendedScalarUdf {
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
-    WriteContainerAlignUdf write_container_align = 47;
   }
 }
 
@@ -567,12 +566,6 @@ message SparkIntervalUdf {
 message UuidCastUdf {
   bytes target = 1;
   bool safe = 2;
-}
-
-message WriteContainerAlignUdf {
-  bytes target = 1;
-  uint32 mode = 2;
-  optional string session_timezone = 3;
 }
 
 message SparkStructRenameUdf {

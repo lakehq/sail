@@ -2,71 +2,19 @@
 
 use std::sync::Arc;
 
-use arrow::array::{
-    ArrayRef, FixedSizeListArray, LargeListArray, LargeListViewArray, ListArray, ListViewArray,
-    MapArray, StructArray,
-};
+use arrow::array::{ArrayRef, AsArray};
 use arrow::datatypes::DataType;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion_common::{Result, ScalarValue};
 
-/// Extract a scalar without rebuilding container child fields and losing their metadata
-/// or invalidating non-null child buffers on 1-row scalar nulls.
+/// Extract a scalar without rebuilding list child fields and losing their metadata.
 pub fn scalar_from_array(array: &ArrayRef, index: usize) -> Result<ScalarValue> {
-    if index >= array.len() {
-        return exec_err!(
-            "scalar_from_array index {index} out of bounds for array of length {}",
-            array.len()
-        );
-    }
     Ok(match array.data_type() {
-        DataType::List(_) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<ListArray>()
-                .ok_or_else(|| exec_datafusion_err!("expected ListArray"))?;
-            ScalarValue::List(Arc::new(arr.slice(index, 1)))
-        }
+        DataType::List(_) => ScalarValue::List(Arc::new(array.as_list::<i32>().slice(index, 1))),
         DataType::LargeList(_) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<LargeListArray>()
-                .ok_or_else(|| exec_datafusion_err!("expected LargeListArray"))?;
-            ScalarValue::LargeList(Arc::new(arr.slice(index, 1)))
+            ScalarValue::LargeList(Arc::new(array.as_list::<i64>().slice(index, 1)))
         }
         DataType::FixedSizeList(_, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<FixedSizeListArray>()
-                .ok_or_else(|| exec_datafusion_err!("expected FixedSizeListArray"))?;
-            ScalarValue::FixedSizeList(Arc::new(arr.slice(index, 1)))
-        }
-        DataType::ListView(_) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<ListViewArray>()
-                .ok_or_else(|| exec_datafusion_err!("expected ListViewArray"))?;
-            ScalarValue::ListView(Arc::new(arr.slice(index, 1)))
-        }
-        DataType::LargeListView(_) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<LargeListViewArray>()
-                .ok_or_else(|| exec_datafusion_err!("expected LargeListViewArray"))?;
-            ScalarValue::LargeListView(Arc::new(arr.slice(index, 1)))
-        }
-        DataType::Struct(_) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| exec_datafusion_err!("expected StructArray"))?;
-            ScalarValue::Struct(Arc::new(arr.slice(index, 1)))
-        }
-        DataType::Map(_, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<MapArray>()
-                .ok_or_else(|| exec_datafusion_err!("expected MapArray"))?;
-            ScalarValue::Map(Arc::new(arr.slice(index, 1)))
+            ScalarValue::FixedSizeList(Arc::new(array.as_fixed_size_list().slice(index, 1)))
         }
         _ => ScalarValue::try_from_array(array, index)?,
     })

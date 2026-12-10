@@ -4,17 +4,12 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayData, ArrayRef, AsArray, BooleanArray, FixedSizeBinaryArray,
-    FixedSizeBinaryBuilder, GenericListViewArray, OffsetSizeTrait, PrimitiveArray, make_array,
-    new_empty_array, new_null_array,
+    Array, ArrayRef, AsArray, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder,
+    make_array, new_null_array,
 };
-use arrow::buffer::NullBuffer;
 use arrow::compute::{CastOptions, cast, cast_with_options};
-use arrow::datatypes::{
-    DataType, Field, FieldRef, Int16Type, Int32Type, Int64Type, RunEndIndexType,
-};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType, Uuid};
-use arrow_select::take::take;
 use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
 use datafusion_common::{Result, exec_err};
 use datafusion_expr::{
@@ -35,13 +30,7 @@ pub fn contains_uuid(field: &Field) -> bool {
             DataType::List(field)
             | DataType::LargeList(field)
             | DataType::FixedSizeList(field, _)
-            | DataType::ListView(field)
-            | DataType::LargeListView(field)
-            | DataType::Map(field, _)
-            | DataType::RunEndEncoded(_, field) => contains_uuid(field),
-            DataType::Dictionary(_, value_type) => {
-                contains_uuid(&field.clone().with_data_type(value_type.as_ref().clone()))
-            }
+            | DataType::Map(field, _) => contains_uuid(field),
             _ => false,
         }
 }
@@ -87,76 +76,17 @@ pub fn uuid_input_field(source: &Field, target: &Field) -> Field {
                     .into(),
             )
         }
-        (
-            DataType::List(source),
-            DataType::List(target)
-            | DataType::LargeList(target)
-            | DataType::FixedSizeList(target, _)
-            | DataType::ListView(target)
-            | DataType::LargeListView(target),
-        ) => DataType::List(Arc::new(uuid_input_field(source, target))),
-        (
-            DataType::LargeList(source),
-            DataType::List(target)
-            | DataType::LargeList(target)
-            | DataType::FixedSizeList(target, _)
-            | DataType::ListView(target)
-            | DataType::LargeListView(target),
-        ) => DataType::LargeList(Arc::new(uuid_input_field(source, target))),
-        (
-            DataType::FixedSizeList(source, size),
-            DataType::List(target)
-            | DataType::LargeList(target)
-            | DataType::FixedSizeList(target, _)
-            | DataType::ListView(target)
-            | DataType::LargeListView(target),
-        ) => DataType::FixedSizeList(Arc::new(uuid_input_field(source, target)), *size),
-        (
-            DataType::ListView(source),
-            DataType::List(target)
-            | DataType::LargeList(target)
-            | DataType::FixedSizeList(target, _)
-            | DataType::ListView(target)
-            | DataType::LargeListView(target),
-        ) => DataType::ListView(Arc::new(uuid_input_field(source, target))),
-        (
-            DataType::LargeListView(source),
-            DataType::List(target)
-            | DataType::LargeList(target)
-            | DataType::FixedSizeList(target, _)
-            | DataType::ListView(target)
-            | DataType::LargeListView(target),
-        ) => DataType::LargeListView(Arc::new(uuid_input_field(source, target))),
+        (DataType::List(source), DataType::List(target) | DataType::LargeList(target)) => {
+            DataType::List(Arc::new(uuid_input_field(source, target)))
+        }
+        (DataType::LargeList(source), DataType::List(target) | DataType::LargeList(target)) => {
+            DataType::LargeList(Arc::new(uuid_input_field(source, target)))
+        }
+        (DataType::FixedSizeList(source, size), DataType::FixedSizeList(target, _)) => {
+            DataType::FixedSizeList(Arc::new(uuid_input_field(source, target)), *size)
+        }
         (DataType::Map(source, sorted), DataType::Map(target, _)) => {
             DataType::Map(Arc::new(uuid_input_field(source, target)), *sorted)
-        }
-        (DataType::Dictionary(key_type, source_val), target_dt) => {
-            let inner_target;
-            let effective_target = if let DataType::Dictionary(_, target_val) = target_dt {
-                inner_target = target.clone().with_data_type(target_val.as_ref().clone());
-                &inner_target
-            } else {
-                target
-            };
-            let source_val_field = source.clone().with_data_type(source_val.as_ref().clone());
-            let mapped = uuid_input_field(&source_val_field, effective_target);
-            if is_uuid_field(&mapped) {
-                return mapped;
-            }
-            DataType::Dictionary(key_type.clone(), Box::new(mapped.data_type().clone()))
-        }
-        (DataType::RunEndEncoded(run_ends, source_val), target_dt) => {
-            let inner_target;
-            let effective_target = if let DataType::RunEndEncoded(_, target_val) = target_dt {
-                inner_target = target_val.as_ref().clone();
-                &inner_target
-            } else {
-                target
-            };
-            DataType::RunEndEncoded(
-                run_ends.clone(),
-                Arc::new(uuid_input_field(source_val, effective_target)),
-            )
         }
         _ => source.data_type().clone(),
     };
@@ -174,18 +104,12 @@ fn uuid_cast_field(source: &Field, target: &Field, safe: bool) -> Result<Field> 
     }
 }
 
-fn is_infallible_uuid_source_type(dt: &DataType) -> bool {
-    match dt {
-        DataType::Null | DataType::FixedSizeBinary(16) => true,
-        DataType::Dictionary(_, val) => is_infallible_uuid_source_type(val),
-        DataType::RunEndEncoded(_, val) => is_infallible_uuid_source_type(val.data_type()),
-        _ => false,
-    }
-}
-
 fn nullable_uuid_field(source: &Field, field: &Field) -> Result<Field> {
     if is_uuid_field(field) {
-        let fallible = !is_infallible_uuid_source_type(source.data_type());
+        let fallible = !matches!(
+            source.data_type(),
+            DataType::Null | DataType::FixedSizeBinary(16)
+        );
         return Ok(field.clone().with_nullable(field.is_nullable() || fallible));
     }
     let data_type = match (source.data_type(), field.data_type()) {
@@ -206,28 +130,10 @@ fn nullable_uuid_field(source: &Field, field: &Field) -> Result<Field> {
         (DataType::FixedSizeList(source, _), DataType::FixedSizeList(field, size)) => {
             DataType::FixedSizeList(Arc::new(nullable_uuid_field(source, field)?), *size)
         }
-        (DataType::ListView(source), DataType::ListView(field)) => {
-            DataType::ListView(Arc::new(nullable_uuid_field(source, field)?))
-        }
-        (DataType::LargeListView(source), DataType::LargeListView(field)) => {
-            DataType::LargeListView(Arc::new(nullable_uuid_field(source, field)?))
-        }
-        (DataType::Dictionary(_, source_val), DataType::Dictionary(key_type, field_val)) => {
-            let src_f = source.clone().with_data_type(source_val.as_ref().clone());
-            let dst_f = field.clone().with_data_type(field_val.as_ref().clone());
-            let updated = nullable_uuid_field(&src_f, &dst_f)?;
-            DataType::Dictionary(key_type.clone(), Box::new(updated.data_type().clone()))
-        }
-        (DataType::RunEndEncoded(_, source_val), DataType::RunEndEncoded(run_ends, field_val)) => {
-            DataType::RunEndEncoded(
-                run_ends.clone(),
-                Arc::new(nullable_uuid_field(source_val, field_val)?),
-            )
-        }
         (DataType::Map(source, _), DataType::Map(entries, sorted)) => {
             let entries = nullable_uuid_field(source, entries)?;
             if let DataType::Struct(fields) = entries.data_type()
-                && fields.first().is_some_and(|k| k.is_nullable())
+                && fields[0].is_nullable()
             {
                 // Like Spark TRY_CAST, do not allow a fallible conversion to
                 // introduce null map keys. Map entries themselves stay non-null.
@@ -296,11 +202,6 @@ impl ScalarUDFImpl for UuidCast {
         let [source] = args.args.as_slice() else {
             return exec_err!("uuid_cast expects one argument");
         };
-        if args.number_rows == 0 {
-            return Ok(ColumnarValue::Array(new_empty_array(
-                args.return_field.data_type(),
-            )));
-        }
         let scalar = matches!(source, ColumnarValue::Scalar(_));
         let array = source.to_array(if scalar { 1 } else { args.number_rows })?;
         let output = convert_uuid_array(&array, &self.target, self.safe)?;
@@ -336,8 +237,8 @@ fn parse_values<'a>(values: impl Iterator<Item = Option<&'a str>>, safe: bool) -
     Ok(Arc::new(builder.finish()))
 }
 
-pub(crate) fn convert_uuid_leaf(array: &ArrayRef, safe: bool) -> Result<ArrayRef> {
-    if array.data_type() == &DataType::Null || array.logical_null_count() == array.len() {
+fn convert_uuid_leaf(array: &ArrayRef, safe: bool) -> Result<ArrayRef> {
+    if array.data_type() == &DataType::Null || array.null_count() == array.len() {
         return Ok(new_null_array(&DataType::FixedSizeBinary(16), array.len()));
     }
     match array.data_type() {
@@ -355,116 +256,14 @@ pub(crate) fn convert_uuid_leaf(array: &ArrayRef, safe: bool) -> Result<ArrayRef
             )?)
         }
         DataType::BinaryView => convert_uuid_leaf(&cast(array, &DataType::Binary)?, safe),
-        DataType::Dictionary(_, _) => {
-            let dict = array.as_any_dictionary();
-            let active_mask =
-                crate::schema_evolution::dictionary_active_mask_dynamic(array.as_ref(), None)?;
-            let values_visible: Vec<bool> = (0..dict.values().len())
-                .map(|i| active_mask.is_valid(i))
-                .collect();
-            let leaf_field =
-                Field::new("", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid);
-            let converted_vals =
-                convert_visible_uuid_array(dict.values(), &leaf_field, safe, &values_visible)?;
-            Ok(take(converted_vals.as_ref(), dict.keys(), None)?)
-        }
-        DataType::RunEndEncoded(_, _) => {
-            let unpacked =
-                cast(array, &DataType::Utf8).or_else(|_| cast(array, &DataType::Binary))?;
-            convert_uuid_leaf(&unpacked, safe)
-        }
         other => exec_err!("Cannot convert {other} to UUID"),
     }
 }
 
-pub(crate) fn convert_uuid_array(array: &ArrayRef, target: &Field, safe: bool) -> Result<ArrayRef> {
-    convert_uuid_array_with_nulls(array, target, safe, None)
-}
-
-pub(crate) fn convert_uuid_array_with_nulls(
-    array: &ArrayRef,
-    target: &Field,
-    safe: bool,
-    parent_nulls: Option<&NullBuffer>,
-) -> Result<ArrayRef> {
+fn convert_uuid_array(array: &ArrayRef, target: &Field, safe: bool) -> Result<ArrayRef> {
     let source = Field::new("", array.data_type().clone(), true);
     let output = uuid_cast_field(&source, target, safe)?;
-    let visible: Vec<bool> = (0..array.len())
-        .map(|i| parent_nulls.is_none_or(|n| n.is_valid(i)))
-        .collect();
-    convert_visible_uuid_array(array, &output, safe, &visible)
-}
-
-fn convert_visible_run_end_uuid<K: RunEndIndexType>(
-    array: &ArrayRef,
-    target_run_ends: &FieldRef,
-    target_values: &FieldRef,
-    safe: bool,
-    visible: &[bool],
-) -> Result<ArrayRef> {
-    let run_array = array.as_run::<K>();
-    let values_slice = run_array.values_slice();
-    let run_ends = run_array.run_ends();
-    let mut run_visible = vec![false; values_slice.len()];
-    let mut prev_end = 0usize;
-    for (run_idx, end_val) in run_ends.sliced_values().enumerate() {
-        let end = arrow::datatypes::ArrowNativeType::as_usize(end_val);
-        let has_visible = visible
-            .get(prev_end..end)
-            .is_some_and(|slice| slice.iter().any(|v| *v));
-        if has_visible && let Some(slot) = run_visible.get_mut(run_idx) {
-            *slot = true;
-        }
-        prev_end = end;
-    }
-    let converted_values =
-        convert_visible_uuid_array(&values_slice, target_values.as_ref(), safe, &run_visible)?;
-    let raw_run_ends: ArrayRef = if run_ends.offset() == 0 && run_ends.len() == run_ends.max_value()
-    {
-        Arc::new(PrimitiveArray::<K>::new(run_ends.inner().clone(), None))
-    } else {
-        Arc::new(PrimitiveArray::<K>::from_iter_values(
-            run_ends.sliced_values(),
-        ))
-    };
-    let target_dt = DataType::RunEndEncoded(Arc::clone(target_run_ends), Arc::clone(target_values));
-    let data = ArrayData::builder(target_dt)
-        .len(array.len())
-        .child_data(vec![raw_run_ends.to_data(), converted_values.to_data()])
-        .build()?;
-    Ok(make_array(data))
-}
-
-fn visible_list_view_ranges<O: OffsetSizeTrait>(
-    visible: &[bool],
-    lv: &GenericListViewArray<O>,
-    child_len: usize,
-) -> Result<Vec<bool>> {
-    let mut children = vec![false; child_len];
-    let offsets = lv.value_offsets();
-    let sizes = lv.value_sizes();
-    for (i, is_vis) in visible.iter().copied().enumerate() {
-        if !is_vis {
-            continue;
-        }
-        let Some(off) = offsets.get(i).and_then(|o| o.to_usize()) else {
-            return exec_err!("Invalid ListView offset at row {i}");
-        };
-        let Some(sz) = sizes.get(i).and_then(|s| s.to_usize()) else {
-            return exec_err!("Invalid ListView size at row {i}");
-        };
-        if sz == 0 {
-            continue;
-        }
-        let Some(end) = off.checked_add(sz) else {
-            return exec_err!("ListView offset + size overflow at row {i}");
-        };
-        let Some(slice) = children.get_mut(off..end) else {
-            return exec_err!("ListView range {off}..{end} exceeds child length {child_len}");
-        };
-        slice.fill(true);
-    }
-    Ok(children)
+    convert_visible_uuid_array(array, &output, safe, &vec![true; array.len()])
 }
 
 fn convert_visible_uuid_array(
@@ -474,45 +273,6 @@ fn convert_visible_uuid_array(
     visible: &[bool],
 ) -> Result<ArrayRef> {
     if is_uuid_field(output) {
-        if let DataType::Dictionary(_, _) = array.data_type() {
-            let dict = array.as_any_dictionary();
-            let mask = NullBuffer::from(visible);
-            let active_mask = crate::schema_evolution::dictionary_active_mask_dynamic(
-                array.as_ref(),
-                Some(&mask),
-            )?;
-            let values_visible: Vec<bool> = (0..dict.values().len())
-                .map(|i| active_mask.is_valid(i))
-                .collect();
-            let converted_vals =
-                convert_visible_uuid_array(dict.values(), output, safe, &values_visible)?;
-            if dict.keys().null_count() == dict.keys().len() && !dict.keys().is_empty() {
-                return Ok(new_null_array(
-                    &DataType::FixedSizeBinary(16),
-                    dict.keys().len(),
-                ));
-            }
-            let hidden = BooleanArray::from(visible.iter().map(|v| !v).collect::<Vec<_>>());
-            if visible.iter().all(|v| *v) {
-                return Ok(take(converted_vals.as_ref(), dict.keys(), None)?);
-            }
-            let masked_keys = arrow::compute::nullif(dict.keys(), &hidden)?;
-            let taken = take(converted_vals.as_ref(), masked_keys.as_ref(), None)?;
-            return Ok(arrow::compute::kernels::zip::zip(
-                &hidden,
-                &FixedSizeBinaryArray::new_scalar([0; 16]),
-                &taken.as_ref(),
-            )?);
-        }
-        if let DataType::RunEndEncoded(sr, _) = array.data_type() {
-            let ree_target = Field::new(
-                "",
-                DataType::RunEndEncoded(sr.clone(), Arc::new(output.clone())),
-                output.is_nullable(),
-            );
-            let converted_ree = convert_visible_uuid_array(array, &ree_target, safe, visible)?;
-            return Ok(cast(&converted_ree, &DataType::FixedSizeBinary(16))?);
-        }
         if visible.iter().all(|visible| *visible) {
             return convert_uuid_leaf(array, safe);
         }
@@ -531,70 +291,15 @@ fn convert_visible_uuid_array(
     if array.data_type() == &DataType::Null {
         return Ok(new_null_array(output.data_type(), array.len()));
     }
-    if let (DataType::Dictionary(_, _), DataType::Dictionary(_, target_val)) =
-        (array.data_type(), output.data_type())
-    {
-        let dict = array.as_any_dictionary();
-        let mask = NullBuffer::from(visible);
-        let active_mask =
-            crate::schema_evolution::dictionary_active_mask_dynamic(array.as_ref(), Some(&mask))?;
-        let values_visible: Vec<bool> = (0..dict.values().len())
-            .map(|i| active_mask.is_valid(i))
-            .collect();
-        let val_output = output.clone().with_data_type(target_val.as_ref().clone());
-        let converted_values =
-            convert_visible_uuid_array(dict.values(), &val_output, safe, &values_visible)?;
-        return Ok(dict.with_values(converted_values));
-    }
-    if let (
-        DataType::RunEndEncoded(sr, _),
-        DataType::RunEndEncoded(target_run_ends, target_values),
-    ) = (array.data_type(), output.data_type())
-    {
-        return match sr.data_type() {
-            DataType::Int16 => convert_visible_run_end_uuid::<Int16Type>(
-                array,
-                target_run_ends,
-                target_values,
-                safe,
-                visible,
-            ),
-            DataType::Int32 => convert_visible_run_end_uuid::<Int32Type>(
-                array,
-                target_run_ends,
-                target_values,
-                safe,
-                visible,
-            ),
-            DataType::Int64 => convert_visible_run_end_uuid::<Int64Type>(
-                array,
-                target_run_ends,
-                target_values,
-                safe,
-                visible,
-            ),
-            other => exec_err!("Unsupported RunEndEncoded index type for UUID conversion: {other}"),
-        };
-    }
     let fields: Vec<FieldRef> = match output.data_type() {
         DataType::Struct(fields) => fields.iter().cloned().collect(),
         DataType::List(field)
         | DataType::LargeList(field)
         | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
         | DataType::Map(field, _) => vec![field.clone()],
         _ => return Ok(array.clone()),
     };
     let data = array.to_data();
-    let Some(first_child) = data.child_data().first() else {
-        return Ok(make_array(
-            data.into_builder()
-                .data_type(output.data_type().clone())
-                .build()?,
-        ));
-    };
-    let first_child_len = first_child.len();
     let visible = visible
         .iter()
         .enumerate()
@@ -609,8 +314,8 @@ fn convert_visible_uuid_array(
                 .value_offsets()
                 .iter()
                 .map(|x| *x as usize),
-            first_child_len,
-        )?,
+            data.child_data()[0].len(),
+        ),
         DataType::LargeList(_) => visible_child_ranges(
             &visible,
             array
@@ -618,34 +323,19 @@ fn convert_visible_uuid_array(
                 .value_offsets()
                 .iter()
                 .map(|x| *x as usize),
-            first_child_len,
-        )?,
-        DataType::ListView(_) => {
-            visible_list_view_ranges(&visible, array.as_list_view::<i32>(), first_child_len)?
-        }
-        DataType::LargeListView(_) => {
-            visible_list_view_ranges(&visible, array.as_list_view::<i64>(), first_child_len)?
-        }
+            data.child_data()[0].len(),
+        ),
         DataType::Map(_, _) => visible_child_ranges(
             &visible,
             array.as_map().value_offsets().iter().map(|x| *x as usize),
-            first_child_len,
-        )?,
-        DataType::FixedSizeList(_, size) => {
-            let stride = usize::try_from(*size).unwrap_or(0);
-            visible_child_ranges(
-                &visible,
-                (0..=array.len()).map(|i| i.saturating_mul(stride)),
-                first_child_len,
-            )?
-        }
-        _ => {
-            return exec_err!(
-                "unsupported nested UUID storage transition: {} -> {}",
-                array.data_type(),
-                output.data_type()
-            );
-        }
+            data.child_data()[0].len(),
+        ),
+        DataType::FixedSizeList(_, size) => visible_child_ranges(
+            &visible,
+            (0..=array.len()).map(|i| i * *size as usize),
+            data.child_data()[0].len(),
+        ),
+        _ => unreachable!("nested UUID storage"),
     };
     let children = data
         .child_data()
@@ -668,21 +358,16 @@ fn visible_child_ranges(
     visible: &[bool],
     mut offsets: impl Iterator<Item = usize>,
     child_len: usize,
-) -> Result<Vec<bool>> {
+) -> Vec<bool> {
     let mut children = vec![false; child_len];
     let mut start = offsets.next().unwrap_or(0);
     for (visible, end) in visible.iter().zip(offsets) {
         if *visible {
-            let Some(slice) = children.get_mut(start..end) else {
-                return exec_err!(
-                    "UUID child offset range {start}..{end} out of bounds for length {child_len}"
-                );
-            };
-            slice.fill(true);
+            children[start..end].fill(true);
         }
         start = end;
     }
-    Ok(children)
+    children
 }
 
 #[cfg(test)]

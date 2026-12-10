@@ -7,13 +7,10 @@ pub use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
 use datafusion::arrow::array::{
-    Array, ArrayData, ArrayRef, AsArray, FixedSizeListArray, LargeListArray, LargeListViewArray,
-    ListArray, ListViewArray, MapArray, PrimitiveArray, RecordBatch, RecordBatchOptions,
-    StructArray, make_array,
+    Array, ArrayRef, LargeListArray, ListArray, MapArray, RecordBatch, StructArray,
 };
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, Fields, Int16Type, Int32Type, Int64Type, RunEndIndexType, Schema,
-    SchemaRef, TimeUnit,
+    DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit,
 };
 use parquet_variant::Variant;
 pub use parquet_variant_compute::VariantType;
@@ -138,15 +135,6 @@ pub fn unshred_shredded_variants_for_write(
     for (index, source_field) in schema.fields().iter().enumerate() {
         let target_field = target_schema
             .field_with_name(source_field.name())
-            .ok()
-            .or_else(|| {
-                let lower = source_field.name().to_lowercase();
-                target_schema
-                    .fields()
-                    .iter()
-                    .find(|f| f.name().to_lowercase() == lower)
-                    .map(AsRef::as_ref)
-            })
             .unwrap_or(source_field.as_ref());
         let (field, column, field_changed) =
             unshred_array_for_write(batch.column(index), source_field, target_field)?;
@@ -160,16 +148,7 @@ pub fn unshred_shredded_variants_for_write(
     }
 
     let normalized_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
-    if columns.is_empty() {
-        RecordBatch::try_new_with_options(
-            normalized_schema,
-            columns,
-            &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
-        )
-        .map_err(|e| e.to_string())
-    } else {
-        RecordBatch::try_new(normalized_schema, columns).map_err(|e| e.to_string())
-    }
+    RecordBatch::try_new(normalized_schema, columns).map_err(|e| e.to_string())
 }
 
 pub fn is_variant_arrow_field(field: &Field) -> bool {
@@ -262,47 +241,12 @@ pub fn is_binary_variant_field(field: &Field) -> bool {
     )
 }
 
-fn unshred_run_end_encoded_for_write<K: RunEndIndexType>(
-    source: &ArrayRef,
-    source_field: &FieldRef,
-    source_run_ends: &FieldRef,
-    source_values: &FieldRef,
-    target_value_field: &Field,
-) -> Result<(FieldRef, ArrayRef, bool), String> {
-    let run_array = source.as_run::<K>();
-    let values_slice = run_array.values_slice();
-    let (new_values_field, new_values, changed) =
-        unshred_array_for_write(&values_slice, source_values, target_value_field)?;
-    if !changed {
-        return Ok((source_field.clone(), source.clone(), false));
-    }
-    let run_ends = run_array.run_ends();
-    let run_ends_array: ArrayRef =
-        if run_ends.offset() == 0 && run_ends.len() == run_ends.max_value() {
-            Arc::new(PrimitiveArray::<K>::new(run_ends.inner().clone(), None))
-        } else {
-            Arc::new(PrimitiveArray::<K>::from_iter_values(
-                run_ends.sliced_values(),
-            ))
-        };
-    let new_dt = DataType::RunEndEncoded(source_run_ends.clone(), new_values_field);
-    let data = ArrayData::builder(new_dt.clone())
-        .len(source.len())
-        .child_data(vec![run_ends_array.to_data(), new_values.to_data()])
-        .build()
-        .map_err(|e| e.to_string())?;
-    let array = make_array(data);
-    let field = Arc::new(source_field.as_ref().clone().with_data_type(new_dt));
-    Ok((field, array, true))
-}
-
 fn unshred_array_for_write(
     source: &ArrayRef,
     source_field: &FieldRef,
     target_field: &Field,
 ) -> Result<(FieldRef, ArrayRef, bool), String> {
-    if is_variant_storage_field(target_field)
-        && is_shredded_variant_storage_type(source.data_type())
+    if is_variant_arrow_field(target_field) && is_shredded_variant_storage_type(source.data_type())
     {
         let variant = VariantArray::try_new(source.as_ref()).map_err(|e| {
             format!(
@@ -326,10 +270,6 @@ fn unshred_array_for_write(
         return Ok((field, unshredded, true));
     }
 
-    if is_variant_storage_field(source_field) || is_variant_storage_field(target_field) {
-        return Ok((source_field.clone(), source.clone(), false));
-    }
-
     match (source.data_type(), target_field.data_type()) {
         (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
             let Some(source_struct) = source.as_any().downcast_ref::<StructArray>() else {
@@ -343,16 +283,10 @@ fn unshred_array_for_write(
             let mut changed = false;
 
             for (index, child_field) in source_fields.iter().enumerate() {
-                let target_child = target_fields
+                if let Some(target_child) = target_fields
                     .iter()
                     .find(|field| field.name() == child_field.name())
-                    .or_else(|| {
-                        let lower = child_field.name().to_lowercase();
-                        target_fields
-                            .iter()
-                            .find(|field| field.name().to_lowercase() == lower)
-                    });
-                if let Some(target_child) = target_child {
+                {
                     let (field, column, child_changed) = unshred_array_for_write(
                         source_struct.column(index),
                         child_field,
@@ -373,13 +307,8 @@ fn unshred_array_for_write(
 
             let fields = Fields::from(fields);
             let array = Arc::new(
-                StructArray::try_new_with_length(
-                    fields,
-                    columns,
-                    source_struct.nulls().cloned(),
-                    source_struct.len(),
-                )
-                .map_err(|e| e.to_string())?,
+                StructArray::try_new(fields, columns, source_struct.nulls().cloned())
+                    .map_err(|e| e.to_string())?,
             ) as ArrayRef;
             let field = Arc::new(
                 source_field
@@ -389,19 +318,16 @@ fn unshred_array_for_write(
             );
             Ok((field, array, true))
         }
-        (
-            DataType::List(source_element),
-            DataType::List(target_element)
-            | DataType::LargeList(target_element)
-            | DataType::FixedSizeList(target_element, _)
-            | DataType::ListView(target_element)
-            | DataType::LargeListView(target_element),
-        ) => {
+        (DataType::List(_), DataType::List(target_element)) => {
             let Some(source_list) = source.as_any().downcast_ref::<ListArray>() else {
                 return Err(format!(
                     "variant write alignment expected list array for '{}'",
                     source_field.name()
                 ));
+            };
+            let source_element = match source.data_type() {
+                DataType::List(source_element) => source_element,
+                _ => unreachable!(),
             };
             let (element_field, values, changed) =
                 unshred_array_for_write(source_list.values(), source_element, target_element)?;
@@ -426,19 +352,16 @@ fn unshred_array_for_write(
             );
             Ok((field, array, true))
         }
-        (
-            DataType::LargeList(source_element),
-            DataType::LargeList(target_element)
-            | DataType::List(target_element)
-            | DataType::FixedSizeList(target_element, _)
-            | DataType::ListView(target_element)
-            | DataType::LargeListView(target_element),
-        ) => {
+        (DataType::LargeList(_), DataType::LargeList(target_element)) => {
             let Some(source_list) = source.as_any().downcast_ref::<LargeListArray>() else {
                 return Err(format!(
                     "variant write alignment expected large list array for '{}'",
                     source_field.name()
                 ));
+            };
+            let source_element = match source.data_type() {
+                DataType::LargeList(source_element) => source_element,
+                _ => unreachable!(),
             };
             let (element_field, values, changed) =
                 unshred_array_for_write(source_list.values(), source_element, target_element)?;
@@ -463,168 +386,34 @@ fn unshred_array_for_write(
             );
             Ok((field, array, true))
         }
-        (
-            DataType::FixedSizeList(source_element, size),
-            DataType::FixedSizeList(target_element, _)
-            | DataType::List(target_element)
-            | DataType::LargeList(target_element)
-            | DataType::ListView(target_element)
-            | DataType::LargeListView(target_element),
-        ) => {
-            let Some(source_fsl) = source.as_any().downcast_ref::<FixedSizeListArray>() else {
-                return Err(format!(
-                    "variant write alignment expected fixed-size list array for '{}'",
-                    source_field.name()
-                ));
-            };
-            let (element_field, values, changed) =
-                unshred_array_for_write(source_fsl.values(), source_element, target_element)?;
-            if !changed {
-                return Ok((source_field.clone(), source.clone(), false));
-            }
-
-            let array = Arc::new(
-                FixedSizeListArray::try_new_with_length(
-                    element_field,
-                    *size,
-                    values,
-                    source_fsl.nulls().cloned(),
-                    source_fsl.len(),
-                )
-                .map_err(|e| e.to_string())?,
-            ) as ArrayRef;
-            let field = Arc::new(
-                source_field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(array.data_type().clone()),
-            );
-            Ok((field, array, true))
-        }
-        (
-            DataType::ListView(source_element),
-            DataType::ListView(target_element)
-            | DataType::List(target_element)
-            | DataType::LargeList(target_element)
-            | DataType::FixedSizeList(target_element, _)
-            | DataType::LargeListView(target_element),
-        ) => {
-            let Some(source_lv) = source.as_any().downcast_ref::<ListViewArray>() else {
-                return Err(format!(
-                    "variant write alignment expected list view array for '{}'",
-                    source_field.name()
-                ));
-            };
-            let (element_field, values, changed) =
-                unshred_array_for_write(source_lv.values(), source_element, target_element)?;
-            if !changed {
-                return Ok((source_field.clone(), source.clone(), false));
-            }
-
-            let array = Arc::new(
-                ListViewArray::try_new(
-                    element_field,
-                    source_lv.offsets().clone(),
-                    source_lv.sizes().clone(),
-                    values,
-                    source_lv.nulls().cloned(),
-                )
-                .map_err(|e| e.to_string())?,
-            ) as ArrayRef;
-            let field = Arc::new(
-                source_field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(array.data_type().clone()),
-            );
-            Ok((field, array, true))
-        }
-        (
-            DataType::LargeListView(source_element),
-            DataType::LargeListView(target_element)
-            | DataType::List(target_element)
-            | DataType::LargeList(target_element)
-            | DataType::FixedSizeList(target_element, _)
-            | DataType::ListView(target_element),
-        ) => {
-            let Some(source_lv) = source.as_any().downcast_ref::<LargeListViewArray>() else {
-                return Err(format!(
-                    "variant write alignment expected large list view array for '{}'",
-                    source_field.name()
-                ));
-            };
-            let (element_field, values, changed) =
-                unshred_array_for_write(source_lv.values(), source_element, target_element)?;
-            if !changed {
-                return Ok((source_field.clone(), source.clone(), false));
-            }
-
-            let array = Arc::new(
-                LargeListViewArray::try_new(
-                    element_field,
-                    source_lv.offsets().clone(),
-                    source_lv.sizes().clone(),
-                    values,
-                    source_lv.nulls().cloned(),
-                )
-                .map_err(|e| e.to_string())?,
-            ) as ArrayRef;
-            let field = Arc::new(
-                source_field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(array.data_type().clone()),
-            );
-            Ok((field, array, true))
-        }
-        (DataType::Map(source_entries, source_sorted), DataType::Map(target_entries, _)) => {
+        (DataType::Map(_, source_sorted), DataType::Map(target_entries, _)) => {
             let Some(source_map) = source.as_any().downcast_ref::<MapArray>() else {
                 return Err(format!(
                     "variant write alignment expected map array for '{}'",
                     source_field.name()
                 ));
             };
-            let (DataType::Struct(src_kv), DataType::Struct(dst_kv)) =
-                (source_entries.data_type(), target_entries.data_type())
-            else {
-                return Err(format!(
-                    "variant write alignment map entries for '{}' must be struct",
-                    source_field.name()
-                ));
+            let source_entries = match source.data_type() {
+                DataType::Map(source_entries, _) => source_entries,
+                _ => unreachable!(),
             };
-            let ([sk, sv], [tk, tv]) = (src_kv.as_ref(), dst_kv.as_ref()) else {
-                return Err(format!(
-                    "variant write alignment map entries for '{}' must have 2 fields",
-                    source_field.name()
-                ));
-            };
-            if source_map.entries().num_columns() != 2 {
-                return Err(format!(
-                    "variant write alignment map entries array for '{}' must have 2 columns",
-                    source_field.name()
-                ));
-            }
-            let (new_kf, new_k, key_changed) =
-                unshred_array_for_write(source_map.entries().column(0), sk, tk)?;
-            let (new_vf, new_v, val_changed) =
-                unshred_array_for_write(source_map.entries().column(1), sv, tv)?;
-            if !key_changed && !val_changed {
+            let entries = Arc::new(source_map.entries().clone()) as ArrayRef;
+            let (entries_field, entries, changed) =
+                unshred_array_for_write(&entries, source_entries, target_entries)?;
+            if !changed {
                 return Ok((source_field.clone(), source.clone(), false));
             }
 
-            let entries = StructArray::try_new_with_length(
-                Fields::from(vec![new_kf, new_vf]),
-                vec![new_k, new_v],
-                source_map.entries().nulls().cloned(),
-                source_map.entries().len(),
-            )
-            .map_err(|e| e.to_string())?;
-            let entries_field = Arc::new(
-                source_entries
-                    .as_ref()
-                    .clone()
-                    .with_data_type(entries.data_type().clone()),
-            );
+            let entries = entries
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    format!(
+                        "variant write alignment map entries for '{}' must be struct",
+                        source_field.name()
+                    )
+                })?
+                .clone();
             let array = Arc::new(
                 MapArray::try_new(
                     entries_field,
@@ -642,73 +431,6 @@ fn unshred_array_for_write(
                     .with_data_type(array.data_type().clone()),
             );
             Ok((field, array, true))
-        }
-        (DataType::Dictionary(_, source_val), target_dt) => {
-            let dict = source.as_any_dictionary();
-            let source_val_field = Arc::new(
-                source_field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(source_val.as_ref().clone()),
-            );
-            let inner_target;
-            let effective_target = if let DataType::Dictionary(_, target_val) = target_dt {
-                inner_target = target_field
-                    .clone()
-                    .with_data_type(target_val.as_ref().clone());
-                &inner_target
-            } else {
-                target_field
-            };
-            let (_, new_values, changed) =
-                unshred_array_for_write(dict.values(), &source_val_field, effective_target)?;
-            if !changed {
-                return Ok((source_field.clone(), source.clone(), false));
-            }
-            let array = dict.with_values(new_values);
-            let field = Arc::new(
-                source_field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(array.data_type().clone()),
-            );
-            Ok((field, array, true))
-        }
-        (DataType::RunEndEncoded(source_run_ends, source_values), target_dt) => {
-            let inner_target;
-            let effective_target = if let DataType::RunEndEncoded(_, target_values) = target_dt {
-                inner_target = target_values.as_ref().clone();
-                &inner_target
-            } else {
-                target_field
-            };
-            match source_run_ends.data_type() {
-                DataType::Int16 => unshred_run_end_encoded_for_write::<Int16Type>(
-                    source,
-                    source_field,
-                    source_run_ends,
-                    source_values,
-                    effective_target,
-                ),
-                DataType::Int32 => unshred_run_end_encoded_for_write::<Int32Type>(
-                    source,
-                    source_field,
-                    source_run_ends,
-                    source_values,
-                    effective_target,
-                ),
-                DataType::Int64 => unshred_run_end_encoded_for_write::<Int64Type>(
-                    source,
-                    source_field,
-                    source_run_ends,
-                    source_values,
-                    effective_target,
-                ),
-                other => Err(format!(
-                    "variant write alignment unsupported RunEndEncoded index type '{other}' for '{}'",
-                    source_field.name()
-                )),
-            }
         }
         _ => Ok((source_field.clone(), source.clone(), false)),
     }

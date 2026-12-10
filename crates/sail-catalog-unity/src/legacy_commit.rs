@@ -34,7 +34,6 @@ pub(crate) struct DeltaStructField {
 /// Validated Delta log data type.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DeltaType {
-    Void,
     String,
     Long,
     Integer,
@@ -193,7 +192,7 @@ impl DeltaStructSchema {
                 })?;
                 let partition_index = partition_columns
                     .iter()
-                    .position(|column| column.to_lowercase() == field.name.to_lowercase())
+                    .position(|column| column.eq_ignore_ascii_case(&field.name))
                     .map(|idx| {
                         i32::try_from(idx).map_err(|_| {
                             CatalogError::InvalidArgument(format!(
@@ -255,7 +254,6 @@ impl DeltaType {
     /// Encodes this type for the Unity Catalog Delta REST API (`v1`).
     pub(crate) fn to_delta_wire_json(&self) -> serde_json::Value {
         match self {
-            Self::Void => serde_json::Value::String("void".to_string()),
             Self::String => serde_json::Value::String("string".to_string()),
             Self::Long => serde_json::Value::String("long".to_string()),
             Self::Integer => serde_json::Value::String("integer".to_string()),
@@ -299,7 +297,6 @@ impl DeltaType {
         encode_variant_as_struct: bool,
     ) -> CatalogResult<serde_json::Value> {
         match self {
-            Self::Void => Ok(serde_json::Value::String("void".to_string())),
             Self::String => Ok(serde_json::Value::String("string".to_string())),
             Self::Long => Ok(serde_json::Value::String("long".to_string())),
             Self::Integer => Ok(serde_json::Value::String("integer".to_string())),
@@ -366,7 +363,6 @@ impl DeltaType {
             })
         };
         match self {
-            Self::Void => named("void", r#gen::ColumnTypeName::Null),
             Self::String => named("string", r#gen::ColumnTypeName::String),
             Self::Long => named("long", r#gen::ColumnTypeName::Long),
             Self::Integer => named("int", r#gen::ColumnTypeName::Int),
@@ -442,7 +438,7 @@ fn build_struct_schema(fields: Vec<RawField>) -> CatalogResult<DeltaStructSchema
     let mut names = HashSet::with_capacity(fields.len());
     let mut out = Vec::with_capacity(fields.len());
     for field in fields {
-        if !names.insert(field.name.to_lowercase()) {
+        if !names.insert(field.name.to_ascii_lowercase()) {
             return Err(CatalogError::InvalidArgument(format!(
                 "duplicate Delta field name: {}",
                 field.name
@@ -461,23 +457,6 @@ fn build_struct_schema(fields: Vec<RawField>) -> CatalogResult<DeltaStructSchema
     Ok(DeltaStructSchema { fields: out })
 }
 
-fn contains_void_type(delta_type: &DeltaType) -> bool {
-    match delta_type {
-        DeltaType::Void => true,
-        DeltaType::Array { element_type, .. } => contains_void_type(element_type),
-        DeltaType::Map {
-            key_type,
-            value_type,
-            ..
-        } => contains_void_type(key_type) || contains_void_type(value_type),
-        DeltaType::Struct(schema) => schema
-            .fields
-            .iter()
-            .any(|field| contains_void_type(&field.data_type)),
-        _ => false,
-    }
-}
-
 fn build_delta_type(raw: RawDeltaType) -> CatalogResult<DeltaType> {
     match raw {
         RawDeltaType::Primitive(name) => parse_primitive(&name),
@@ -488,47 +467,25 @@ fn build_delta_type(raw: RawDeltaType) -> CatalogResult<DeltaType> {
             RawComplexType::Array {
                 element_type,
                 contains_null,
-            } => {
-                let element_type = build_delta_type(*element_type)?;
-                if contains_void_type(&element_type) {
-                    return Err(CatalogError::InvalidArgument(
-                        "[DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE] Delta array cannot \
-                         contain void type"
-                            .to_string(),
-                    ));
-                }
-                Ok(DeltaType::Array {
-                    element_type: Box::new(element_type),
-                    contains_null,
-                })
-            }
+            } => Ok(DeltaType::Array {
+                element_type: Box::new(build_delta_type(*element_type)?),
+                contains_null,
+            }),
             RawComplexType::Map {
                 key_type,
                 value_type,
                 value_contains_null,
-            } => {
-                let key_type = build_delta_type(*key_type)?;
-                let value_type = build_delta_type(*value_type)?;
-                if contains_void_type(&key_type) || contains_void_type(&value_type) {
-                    return Err(CatalogError::InvalidArgument(
-                        "[DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE] Delta map cannot \
-                         contain void type"
-                            .to_string(),
-                    ));
-                }
-                Ok(DeltaType::Map {
-                    key_type: Box::new(key_type),
-                    value_type: Box::new(value_type),
-                    value_contains_null,
-                })
-            }
+            } => Ok(DeltaType::Map {
+                key_type: Box::new(build_delta_type(*key_type)?),
+                value_type: Box::new(build_delta_type(*value_type)?),
+                value_contains_null,
+            }),
         },
     }
 }
 
 fn parse_primitive(name: &str) -> CatalogResult<DeltaType> {
     match name {
-        "void" => Ok(DeltaType::Void),
         "string" => Ok(DeltaType::String),
         "long" => Ok(DeltaType::Long),
         "integer" => Ok(DeltaType::Integer),
@@ -567,17 +524,11 @@ fn decimal_type(name: &str) -> Option<(u8, u8)> {
 /// the comment, and the properties of the table.
 pub(crate) fn legacy_commit_metadata(
     metadata: &DeltaMetadataInfo,
-    base_metadata: Option<&DeltaMetadataInfo>,
 ) -> CatalogResult<r#gen::DeltaMetadata> {
     let schema = DeltaStructSchema::parse(&metadata.schema_string)?;
-    let columns = schema.to_column_infos(&metadata.partition_columns, true)?;
-    let description = match &metadata.description {
-        Some(desc) => Some(desc.clone()),
-        None if base_metadata.is_some_and(|base| base.description.is_some()) => Some(String::new()),
-        None => None,
-    };
+    let columns = schema.to_column_infos(&metadata.partition_columns, false)?;
     Ok(r#gen::DeltaMetadata {
-        description,
+        description: metadata.description.clone(),
         schema: Some(Box::new(r#gen::ColumnInfos {
             columns: Some(columns),
         })),
@@ -674,7 +625,7 @@ mod tests {
                 "missing field `metadata`",
             ),
         ] {
-            let result = legacy_commit_metadata(&metadata, None);
+            let result = legacy_commit_metadata(&metadata);
             assert!(
                 matches!(&result, Err(CatalogError::InvalidArgument(error)) if error.contains(expected)),
                 "{result:?}"
@@ -682,16 +633,9 @@ mod tests {
         }
 
         let variant_meta = field(serde_json::json!("variant"), serde_json::json!({}));
-        assert!(legacy_commit_metadata(&variant_meta, None).is_ok());
-        let void_meta = field(serde_json::json!("void"), serde_json::json!({}));
-        assert!(legacy_commit_metadata(&void_meta, None).is_ok());
-        let invalid_void_array = field(
-            serde_json::json!({"type": "array", "elementType": "void", "containsNull": true}),
-            serde_json::json!({}),
-        );
         assert!(matches!(
-            legacy_commit_metadata(&invalid_void_array, None),
-            Err(CatalogError::InvalidArgument(_))
+            legacy_commit_metadata(&variant_meta),
+            Err(CatalogError::NotSupported(_))
         ));
     }
 }

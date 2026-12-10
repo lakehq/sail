@@ -44,7 +44,6 @@ pub(super) fn options_from_config(
         credentials,
         user_agent: config.user_agent,
         vended_credentials: false,
-        allow_http_url: config.allow_http_url,
     }
 }
 
@@ -55,7 +54,6 @@ pub(super) fn empty_options(default_catalog: impl Into<String>) -> UnityCatalogO
         credentials: Arc::new(EmptyCatalogCredentials),
         user_agent: None,
         vended_credentials: false,
-        allow_http_url: true,
     }
 }
 

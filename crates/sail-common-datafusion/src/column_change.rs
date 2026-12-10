@@ -25,14 +25,6 @@ pub fn alter_schema(
 
 /// Build the target schema for REPLACE COLUMNS without applying ADD COLUMN restrictions.
 pub fn replacement_schema(columns: &[ColumnChange<DataType>]) -> Result<Schema> {
-    replacement_schema_with_case_sensitivity(columns, false)
-}
-
-/// Build the target schema for REPLACE COLUMNS respecting `case_sensitive` for duplicate checks.
-pub fn replacement_schema_with_case_sensitivity(
-    columns: &[ColumnChange<DataType>],
-    case_sensitive: bool,
-) -> Result<Schema> {
     let mut fields = Vec::new();
     for column in columns {
         let ColumnChange::Add {
@@ -67,7 +59,7 @@ pub fn replacement_schema_with_case_sensitivity(
     if fields.is_empty() {
         return plan_err!("Cannot replace a table schema with no columns");
     }
-    validate_field_names(&fields, case_sensitive)?;
+    validate_field_names(&fields, false)?;
     Ok(Schema::new(fields))
 }
 
@@ -82,9 +74,7 @@ pub fn validate_field_names(fields: &[FieldRef], case_sensitive: bool) -> Result
         if !names.insert(name) {
             return plan_err!("Column '{}' already exists", field.name());
         }
-        if !crate::variant::is_variant_storage_field(field) {
-            validate_type(field.data_type(), case_sensitive)?;
-        }
+        validate_type(field.data_type(), case_sensitive)?;
     }
     Ok(())
 }
@@ -92,28 +82,15 @@ pub fn validate_field_names(fields: &[FieldRef], case_sensitive: bool) -> Result
 fn validate_type(ty: &DataType, case_sensitive: bool) -> Result<()> {
     match ty {
         DataType::Struct(fields) => validate_field_names(fields, case_sensitive),
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field) => {
-            if crate::variant::is_variant_storage_field(field) {
-                Ok(())
-            } else {
-                validate_type(field.data_type(), case_sensitive)
-            }
+        DataType::List(field) | DataType::LargeList(field) | DataType::Map(field, _) => {
+            validate_type(field.data_type(), case_sensitive)
         }
-        DataType::Map(field, _) => validate_type(field.data_type(), case_sensitive),
         _ => Ok(()),
     }
 }
 
 fn names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
-    if case_sensitive {
-        left == right
-    } else {
-        left.to_lowercase() == right.to_lowercase()
-    }
+    left == right || (!case_sensitive && left.eq_ignore_ascii_case(right))
 }
 
 fn index(fields: &[FieldRef], name: &str, case_sensitive: bool) -> Option<usize> {
@@ -205,20 +182,8 @@ fn alter_fields(
     let i =
         found.ok_or_else(|| plan_datafusion_err!("Column '{}' does not exist", path.join(".")))?;
     if !rest.is_empty() {
-        let current = fields
-            .get(i)
-            .ok_or_else(|| plan_datafusion_err!("Column '{}' does not exist", path.join(".")))?;
-        if crate::variant::is_variant_storage_field(current) {
-            return plan_err!(
-                "Column path '{}' does not identify a struct field",
-                rest.join(".")
-            );
-        }
-        let ty = alter_nested(current.data_type(), rest, change, case_sensitive)?;
-        let updated = Arc::new(current.as_ref().clone().with_data_type(ty));
-        if let Some(slot) = fields.get_mut(i) {
-            *slot = updated;
-        }
+        let ty = alter_nested(fields[i].data_type(), rest, change, case_sensitive)?;
+        fields[i] = Arc::new(fields[i].as_ref().clone().with_data_type(ty));
         return Ok(());
     }
     match change {
@@ -229,34 +194,26 @@ fn alter_fields(
             if index(fields, name, case_sensitive).is_some_and(|other| other != i) {
                 return plan_err!("Column '{name}' already exists");
             }
-            if let Some(slot) = fields.get_mut(i) {
-                *slot = Arc::new(slot.as_ref().clone().with_name(name));
-            }
+            fields[i] = Arc::new(fields[i].as_ref().clone().with_name(name));
         }
         ColumnChange::Comment { comment, .. } => {
-            if let Some(slot) = fields.get_mut(i) {
-                let field = Arc::make_mut(slot);
-                // Iceberg also stores column documentation under "doc".
-                field.metadata_mut().remove("doc");
-                if let Some(comment) = comment {
-                    field.metadata_mut().insert("comment", comment.clone());
-                } else {
-                    field.metadata_mut().remove("comment");
-                }
+            let field = Arc::make_mut(&mut fields[i]);
+            // Iceberg also stores column documentation under "doc".
+            field.metadata_mut().remove("doc");
+            if let Some(comment) = comment {
+                field.metadata_mut().insert("comment", comment.clone());
+            } else {
+                field.metadata_mut().remove("comment");
             }
         }
         ColumnChange::Nullability { nullable, .. } => {
-            if let Some(slot) = fields.get_mut(i) {
-                if !nullable && slot.is_nullable() {
-                    return plan_err!("Cannot tighten nullability of an existing column");
-                }
-                *slot = Arc::new(slot.as_ref().clone().with_nullable(*nullable));
+            if !nullable && fields[i].is_nullable() {
+                return plan_err!("Cannot tighten nullability of an existing column");
             }
+            fields[i] = Arc::new(fields[i].as_ref().clone().with_nullable(*nullable));
         }
         ColumnChange::Position { position, .. } => move_field(fields, i, position, case_sensitive)?,
-        ColumnChange::Add { .. } => {
-            return plan_err!("Unexpected top-level ADD COLUMN path state");
-        }
+        ColumnChange::Add { .. } => unreachable!(),
     }
     if fields.is_empty() {
         return plan_err!("Cannot drop all fields from a struct");
@@ -270,75 +227,35 @@ fn alter_nested(
     change: &ColumnChange<DataType>,
     case_sensitive: bool,
 ) -> Result<DataType> {
-    let Some((head, _)) = path.split_first() else {
-        return plan_err!("Column name must not be empty");
-    };
     match ty {
         DataType::Struct(fields) => {
             let mut fields = fields.to_vec();
             alter_fields(&mut fields, path, change, case_sensitive)?;
             Ok(DataType::Struct(fields.into()))
         }
-        DataType::List(element) if names_match(head, "element", case_sensitive) => {
-            let element = alter_collection_field(element, path, change, case_sensitive)?;
-            Ok(DataType::List(element))
-        }
-        DataType::LargeList(element) if names_match(head, "element", case_sensitive) => {
-            let element = alter_collection_field(element, path, change, case_sensitive)?;
-            Ok(DataType::LargeList(element))
-        }
-        DataType::FixedSizeList(element, size) if names_match(head, "element", case_sensitive) => {
-            let element = alter_collection_field(element, path, change, case_sensitive)?;
-            Ok(DataType::FixedSizeList(element, *size))
-        }
-        DataType::ListView(element) if names_match(head, "element", case_sensitive) => {
-            let element = alter_collection_field(element, path, change, case_sensitive)?;
-            Ok(DataType::ListView(element))
-        }
-        DataType::LargeListView(element) if names_match(head, "element", case_sensitive) => {
-            let element = alter_collection_field(element, path, change, case_sensitive)?;
-            Ok(DataType::LargeListView(element))
-        }
-        DataType::Map(entries, sorted) if names_match(head, "value", case_sensitive) => {
-            let DataType::Struct(fields) = entries.data_type() else {
-                return plan_err!("Invalid map entries");
-            };
-            let [key_field, value_field] = fields.as_ref() else {
-                return plan_err!("Invalid map entries");
-            };
-            let updated_value = alter_collection_field(value_field, path, change, case_sensitive)?;
-            Ok(DataType::Map(
-                Arc::new(
-                    entries
-                        .as_ref()
-                        .clone()
-                        .with_data_type(DataType::Struct(Fields::from(vec![
-                            key_field.clone(),
-                            updated_value,
-                        ]))),
-                ),
-                *sorted,
-            ))
-        }
-        DataType::Map(entries, sorted)
-            if names_match(head, "key", case_sensitive) && path.len() > 1 =>
+        DataType::List(element) | DataType::LargeList(element)
+            if names_match(&path[0], "element", case_sensitive) =>
         {
+            let is_large = matches!(ty, DataType::LargeList(_));
+            let element = alter_collection_field(element, path, change, case_sensitive)?;
+            Ok(if is_large {
+                DataType::LargeList(element)
+            } else {
+                DataType::List(element)
+            })
+        }
+        DataType::Map(entries, sorted) if names_match(&path[0], "value", case_sensitive) => {
             let DataType::Struct(fields) = entries.data_type() else {
                 return plan_err!("Invalid map entries");
             };
-            let [key_field, value_field] = fields.as_ref() else {
-                return plan_err!("Invalid map entries");
-            };
-            let updated_key = alter_collection_field(key_field, path, change, case_sensitive)?;
+            let mut fields = fields.to_vec();
+            fields[1] = alter_collection_field(&fields[1], path, change, case_sensitive)?;
             Ok(DataType::Map(
                 Arc::new(
                     entries
                         .as_ref()
                         .clone()
-                        .with_data_type(DataType::Struct(Fields::from(vec![
-                            updated_key,
-                            value_field.clone(),
-                        ]))),
+                        .with_data_type(DataType::Struct(Fields::from(fields))),
                 ),
                 *sorted,
             ))
@@ -356,17 +273,8 @@ fn alter_collection_field(
     change: &ColumnChange<DataType>,
     case_sensitive: bool,
 ) -> Result<FieldRef> {
-    let Some((head, rest)) = path.split_first() else {
-        return plan_err!("Column name must not be empty");
-    };
-    if !rest.is_empty() {
-        if crate::variant::is_variant_storage_field(field) {
-            return plan_err!(
-                "Column path '{}' does not identify a struct field",
-                rest.join(".")
-            );
-        }
-        let ty = alter_nested(field.data_type(), rest, change, case_sensitive)?;
+    if path.len() > 1 {
+        let ty = alter_nested(field.data_type(), &path[1..], change, case_sensitive)?;
         return Ok(Arc::new(field.as_ref().clone().with_data_type(ty)));
     }
     if !matches!(
@@ -375,12 +283,9 @@ fn alter_collection_field(
     ) {
         return plan_err!("Cannot add, drop, rename or reorder a collection element");
     }
-    let mut fields = vec![Arc::new(field.as_ref().clone().with_name(head))];
+    let mut fields = vec![Arc::new(field.as_ref().clone().with_name(&path[0]))];
     alter_fields(&mut fields, path, change, case_sensitive)?;
-    let updated = fields
-        .first()
-        .ok_or_else(|| plan_datafusion_err!("Collection element missing after alteration"))?;
-    Ok(Arc::new(updated.as_ref().clone().with_name(field.name())))
+    Ok(Arc::new(fields[0].as_ref().clone().with_name(field.name())))
 }
 
 #[cfg(test)]
