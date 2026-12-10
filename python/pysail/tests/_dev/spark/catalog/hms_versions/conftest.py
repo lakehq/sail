@@ -84,6 +84,17 @@ def _wait_for_sail_hms(remote: str, timeout: float) -> None:
     raise TimeoutError(msg)
 
 
+def _umask_core_site_xml() -> str:
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+  <property>
+    <name>fs.permissions.umask-mode</name>
+    <value>000</value>
+  </property>
+</configuration>
+"""
+
+
 @pytest.fixture(
     scope="module",
     params=_HMS_VERSIONS,
@@ -98,6 +109,8 @@ def hms_version_target(
     spec: HmsVersionSpec = request.param
     warehouse_dir = tmp_path_factory.mktemp(f"hms_warehouse_{spec.label}")
     os.chmod(warehouse_dir, 0o1777)  # noqa: S103
+    core_site = tmp_path_factory.mktemp(f"hms_conf_{spec.label}") / "core-site.xml"
+    core_site.write_text(_umask_core_site_xml(), encoding="utf-8")
 
     container = (
         DockerContainer(spec.image)
@@ -105,13 +118,14 @@ def hms_version_target(
         .with_exposed_ports(_HMS_METASTORE_PORT)
         .with_env("SERVICE_NAME", "metastore")
         .with_env("VERBOSE", "true")
+        .with_env("HADOOP_CONF_DIR", "/opt/hadoop/etc/hadoop")
         .with_env(
             "SERVICE_OPTS",
             f"-Dhive.metastore.warehouse.dir={warehouse_dir.as_uri()} "
-            "-Dfs.permissions.umask-mode=000 "
             "-Dhive.metastore.disallow.incompatible.col.type.changes=false",
         )
         .with_volume_mapping(warehouse_dir, str(warehouse_dir), mode="rw")
+        .with_volume_mapping(core_site, "/opt/hadoop/etc/hadoop/core-site.xml", mode="ro")
     )
     with container:
         port = int(container.get_exposed_port(_HMS_METASTORE_PORT))
