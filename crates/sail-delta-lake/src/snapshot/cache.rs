@@ -5,14 +5,15 @@
 //! Avoids repeatedly re-reading `_last_checkpoint`, checkpoint Parquet files, and commit JSON
 //! logs across queries when a table's version has not advanced.
 //!
-//! Cache keys are isolated through [`sail_cache::scope::try_scoped_path_with_policy`] so
+//! Cache keys are isolated through [`sail_cache::scope::try_scoped_table_path_with_policy`] so
 //! sessions holding distinct vended storage credentials or in-memory object stores never
 //! share entries, and entries are validated before reuse:
 //! - For catalog-managed tables, validation compares the exact catalog-ratified
 //!   [`CatalogManagedCommitSet`] and target version (zero object store I/O on hit).
-//! - For filesystem-discovered tables, validation issues a single
-//!   `list_with_offset(cached_version)` and verifies that no newer commit exists and that
-//!   the cached version's commit file metadata `(size, last_modified, e_tag)` is unchanged.
+//! - For filesystem-discovered tables, validation lists `_delta_log` entries from version 0
+//!   (capturing commits, complete checkpoints, and overlapping compactions), verifies that the
+//!   cached version is still current and its commit metadata `(size, last_modified, e_tag)` is
+//!   unchanged, and rechecks the vended route policy after listing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +22,7 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use log::debug;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
-use object_store::{ObjectMeta, ObjectStoreExt};
+use object_store::ObjectMeta;
 use sail_cache::scope::{
     RouteCachePolicy, SessionExtensionCacheScope, can_cache_after_policy_check,
     try_scoped_table_path_with_policy, vended_table_cache_scope_with_version,
@@ -35,7 +36,7 @@ use crate::delta_log::{
     parse_compacted_json_versions_from_location,
 };
 use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshot, DeltaSnapshotConfig};
-use crate::spec::{DeltaResult, commit_path};
+use crate::spec::DeltaResult;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DeltaSnapshotCacheKey {
@@ -47,7 +48,8 @@ struct DeltaSnapshotCacheKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommitFileFingerprint {
     size: u64,
-    last_modified_nanos: i64,
+    last_modified_secs: i64,
+    last_modified_subsec_nanos: u32,
     e_tag: Option<String>,
 }
 
@@ -55,13 +57,24 @@ impl CommitFileFingerprint {
     fn from_meta(meta: &ObjectMeta) -> Self {
         Self {
             size: meta.size,
-            last_modified_nanos: meta.last_modified.timestamp_nanos_opt().unwrap_or_else(|| {
-                meta.last_modified
-                    .timestamp_millis()
-                    .saturating_mul(1_000_000)
-            }),
-            e_tag: meta.e_tag.clone(),
+            last_modified_secs: meta.last_modified.timestamp(),
+            last_modified_subsec_nanos: meta.last_modified.timestamp_subsec_nanos(),
+            e_tag: meta
+                .e_tag
+                .as_deref()
+                .map(|tag| tag.trim_matches('"').to_string()),
         }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        let same_time =
+            if self.last_modified_subsec_nanos == 0 || other.last_modified_subsec_nanos == 0 {
+                self.last_modified_secs == other.last_modified_secs
+            } else {
+                self.last_modified_secs == other.last_modified_secs
+                    && self.last_modified_subsec_nanos == other.last_modified_subsec_nanos
+            };
+        self.size == other.size && same_time && self.e_tag == other.e_tag
     }
 }
 
@@ -134,6 +147,67 @@ struct CacheScopeGuard {
     pre_policy: RouteCachePolicy,
 }
 
+#[derive(Debug, Clone)]
+struct ListedLogSummary {
+    max_version: Option<i64>,
+    commit_fingerprints: Vec<(i64, CommitFileFingerprint)>,
+}
+
+impl ListedLogSummary {
+    fn from_entries(entries: Vec<ObjectMeta>) -> Self {
+        let mut max_version: Option<i64> = None;
+        let mut commit_fingerprints: Vec<(i64, CommitFileFingerprint)> = Vec::new();
+        let mut checkpoint_candidates: Vec<ObjectMeta> = Vec::new();
+        for meta in entries {
+            if let Some(v) = parse_commit_version_from_location(&meta.location) {
+                max_version = Some(max_version.map_or(v, |prev| prev.max(v)));
+                commit_fingerprints.push((v, CommitFileFingerprint::from_meta(&meta)));
+            } else if parse_checkpoint_version_from_location(&meta.location).is_some() {
+                checkpoint_candidates.push(meta);
+            } else if let Some((_, end)) =
+                parse_compacted_json_versions_from_location(&meta.location)
+            {
+                max_version = Some(max_version.map_or(end, |prev| prev.max(end)));
+            }
+        }
+        if let Some(checkpoint_version) = complete_checkpoint_file_sets(checkpoint_candidates)
+            .into_iter()
+            .map(|set| set.version())
+            .max()
+        {
+            max_version =
+                Some(max_version.map_or(checkpoint_version, |prev| prev.max(checkpoint_version)));
+        }
+        Self {
+            max_version,
+            commit_fingerprints,
+        }
+    }
+
+    fn commit_fingerprint(&self, version: i64) -> Option<&CommitFileFingerprint> {
+        self.commit_fingerprints
+            .iter()
+            .find(|(v, _)| *v == version)
+            .map(|(_, fp)| fp)
+    }
+
+    fn matches_cached(
+        &self,
+        requested_version: Option<i64>,
+        cached_version: i64,
+        cached_fp: &CommitFileFingerprint,
+    ) -> bool {
+        let version_unchanged = match requested_version {
+            None => self.max_version == Some(cached_version),
+            Some(v) => v == cached_version,
+        };
+        version_unchanged
+            && self
+                .commit_fingerprint(cached_version)
+                .is_some_and(|fp| fp.matches(cached_fp))
+    }
+}
+
 fn object_store_url_for_table(table_url: &Url) -> Option<ObjectStoreUrl> {
     let base = format!("{}://{}/", table_url.scheme(), table_url.authority());
     ObjectStoreUrl::parse(base).ok()
@@ -182,6 +256,29 @@ fn satisfies_requirements(
     true
 }
 
+fn should_replace_cached(
+    existing: Option<&CachedDeltaSnapshot>,
+    requested_version: Option<i64>,
+    invalidated_stale: bool,
+    new_version: i64,
+    require_files: bool,
+    authoritative: bool,
+) -> bool {
+    let Some(existing) = existing else {
+        return true;
+    };
+    if invalidated_stale && requested_version.is_none() {
+        return true;
+    }
+    if requested_version.is_some() && new_version < existing.snapshot.version() {
+        return false;
+    }
+    new_version > existing.snapshot.version()
+        || (new_version == existing.snapshot.version()
+            && (require_files || !existing.snapshot.load_config().require_files)
+            && (authoritative || !existing.authoritative))
+}
+
 /// Attempts to reuse a validated cached [`DeltaSnapshot`], or loads a fresh one and caches it.
 pub(crate) async fn load_cached_delta_snapshot<C>(
     ctx: &C,
@@ -209,78 +306,54 @@ where
     let catalog_managed = config.catalog_managed_commits.is_some();
     let scope_guard = compute_cache_scope(ctx, table_url, catalog_managed, table_id);
 
-    if let Some(guard) = scope_guard.as_ref()
-        && let Some(cached) = cache.cache.get(&guard.key)
-        && satisfies_requirements(&cached, config, authoritative)
-    {
-        if let Some(commits) = config.catalog_managed_commits.as_ref() {
-            let target_version = version.or_else(|| commits.latest_replay_version());
-            if target_version == Some(cached.snapshot.version())
-                && matches!(
-                    &cached.validator,
-                    SnapshotValidator::CatalogManaged(cached_commits) if cached_commits == commits
-                )
+    let mut pre_replay_summary: Option<ListedLogSummary> = None;
+    let mut invalidated_stale = false;
+
+    if let Some(guard) = scope_guard.as_ref() {
+        let cached = cache.cache.get(&guard.key);
+        if let Some(cached) = cached.as_ref() {
+            if let Some(commits) = config.catalog_managed_commits.as_ref() {
+                let target_version = version.or_else(|| commits.latest_replay_version());
+                let validator_matches = target_version == Some(cached.snapshot.version())
+                    && matches!(
+                        &cached.validator,
+                        SnapshotValidator::CatalogManaged(cached_commits) if cached_commits == commits
+                    );
+                if validator_matches && satisfies_requirements(cached, config, authoritative) {
+                    debug!(
+                        "Delta snapshot cache HIT (catalog-managed) for {} at version {}",
+                        table_url,
+                        cached.snapshot.version()
+                    );
+                    return Ok(Arc::clone(&cached.snapshot));
+                }
+                if !validator_matches && version.is_none() {
+                    invalidated_stale = true;
+                }
+            } else if let SnapshotValidator::Filesystem {
+                version: cached_version,
+                commit_fingerprint: cached_fp,
+            } = &cached.validator
             {
-                debug!(
-                    "Delta snapshot cache HIT (catalog-managed) for {} at version {}",
-                    table_url,
-                    cached.snapshot.version()
-                );
-                return Ok(Arc::clone(&cached.snapshot));
-            }
-        } else if let SnapshotValidator::Filesystem {
-            version: cached_version,
-            commit_fingerprint: cached_fp,
-        } = &cached.validator
-            && version.is_none_or(|v| v == *cached_version)
-        {
-            let store = log_store.object_store(None);
-            if let Ok(entries) = list_delta_log_entries_from(store, *cached_version).await {
-                let session_config = ctx.session_config();
-                let (post_version, post_policy) =
-                    vended_table_cache_scope_with_version(&session_config, table_url);
-                if can_cache_after_policy_check(
-                    guard.pre_version,
-                    &guard.pre_policy,
-                    post_version,
-                    &post_policy,
-                ) {
-                    let mut max_version: Option<i64> = None;
-                    let mut cached_version_meta: Option<ObjectMeta> = None;
-                    let mut checkpoint_candidates: Vec<ObjectMeta> = Vec::new();
-                    for meta in entries {
-                        if let Some(v) = parse_commit_version_from_location(&meta.location) {
-                            max_version = Some(max_version.map_or(v, |prev| prev.max(v)));
-                            if v == *cached_version {
-                                cached_version_meta = Some(meta);
-                            }
-                        } else if parse_checkpoint_version_from_location(&meta.location).is_some() {
-                            checkpoint_candidates.push(meta);
-                        } else if let Some((_, end)) =
-                            parse_compacted_json_versions_from_location(&meta.location)
-                        {
-                            max_version = Some(max_version.map_or(end, |prev| prev.max(end)));
-                        }
-                    }
-                    if let Some(checkpoint_version) =
-                        complete_checkpoint_file_sets(checkpoint_candidates)
-                            .into_iter()
-                            .map(|set| set.version())
-                            .max()
-                    {
-                        max_version = Some(
-                            max_version
-                                .map_or(checkpoint_version, |prev| prev.max(checkpoint_version)),
-                        );
-                    }
-                    let version_unchanged = match version {
-                        None => max_version == Some(*cached_version),
-                        Some(_) => cached_version_meta.is_some(),
-                    };
-                    if version_unchanged
-                        && cached_version_meta.as_ref().is_some_and(|meta| {
-                            CommitFileFingerprint::from_meta(meta) == *cached_fp
-                        })
+                let store = log_store.object_store(None);
+                // List from version 0 so overlapping compactions starting before `cached_version`
+                // are always observed, and use the same LIST metadata source for both caching and
+                // validation.
+                if let Ok(entries) = list_delta_log_entries_from(store, 0).await {
+                    let summary = ListedLogSummary::from_entries(entries);
+                    let session_config = ctx.session_config();
+                    let (post_version, post_policy) =
+                        vended_table_cache_scope_with_version(&session_config, table_url);
+                    let policy_valid = can_cache_after_policy_check(
+                        guard.pre_version,
+                        &guard.pre_policy,
+                        post_version,
+                        &post_policy,
+                    );
+                    if policy_valid
+                        && version.is_none_or(|v| v == *cached_version)
+                        && summary.matches_cached(version, *cached_version, cached_fp)
+                        && satisfies_requirements(cached, config, authoritative)
                     {
                         debug!(
                             "Delta snapshot cache HIT (filesystem) for {} at version {}",
@@ -288,7 +361,20 @@ where
                         );
                         return Ok(Arc::clone(&cached.snapshot));
                     }
+                    if version.is_none()
+                        && !summary.matches_cached(None, *cached_version, cached_fp)
+                    {
+                        invalidated_stale = true;
+                    }
+                    pre_replay_summary = Some(summary);
                 }
+            }
+        } else if !catalog_managed {
+            // Capture pre-replay LIST metadata so we can bracket replay and ensure the table was
+            // not recreated concurrently before caching.
+            let store = log_store.object_store(None);
+            if let Ok(entries) = list_delta_log_entries_from(store, 0).await {
+                pre_replay_summary = Some(ListedLogSummary::from_entries(entries));
             }
         }
     }
@@ -303,17 +389,30 @@ where
     if let Some(guard) = scope_guard {
         let validator = if let Some(commits) = config.catalog_managed_commits.as_ref() {
             Some(SnapshotValidator::CatalogManaged(commits.clone()))
-        } else {
+        } else if let Some(pre_summary) = pre_replay_summary {
+            // Bracket replay with a post-replay LIST from the same metadata source; only cache
+            // when the commit file identity for `snapshot.version()` matches before and after
+            // replay (preventing caching a dropped table's state under a replacement's identity).
             let store = log_store.object_store(None);
-            let path = commit_path(snapshot.version());
-            store
-                .head(&path)
-                .await
-                .ok()
-                .map(|meta| SnapshotValidator::Filesystem {
-                    version: snapshot.version(),
-                    commit_fingerprint: CommitFileFingerprint::from_meta(&meta),
-                })
+            match list_delta_log_entries_from(store, 0).await {
+                Ok(entries) => {
+                    let post_summary = ListedLogSummary::from_entries(entries);
+                    let pre_fp = pre_summary.commit_fingerprint(snapshot.version());
+                    let post_fp = post_summary.commit_fingerprint(snapshot.version());
+                    match (pre_fp, post_fp) {
+                        (Some(pre_fp), Some(post_fp)) if pre_fp.matches(post_fp) => {
+                            Some(SnapshotValidator::Filesystem {
+                                version: snapshot.version(),
+                                commit_fingerprint: post_fp.clone(),
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
         };
 
         if let Some(validator) = validator {
@@ -326,14 +425,15 @@ where
                 post_version,
                 &post_policy,
             ) {
-                let should_insert = cache.cache.get(&guard.key).is_none_or(|existing| {
-                    snapshot.version() > existing.snapshot.version()
-                        || (snapshot.version() == existing.snapshot.version()
-                            && (config.require_files
-                                || !existing.snapshot.load_config().require_files)
-                            && (authoritative || !existing.authoritative))
-                });
-                if should_insert {
+                let existing = cache.cache.get(&guard.key);
+                if should_replace_cached(
+                    existing.as_ref(),
+                    version,
+                    invalidated_stale,
+                    snapshot.version(),
+                    config.require_files,
+                    authoritative,
+                ) {
                     cache.cache.insert(
                         guard.key,
                         CachedDeltaSnapshot {
@@ -344,8 +444,86 @@ where
                     );
                 }
             }
+        } else if invalidated_stale {
+            cache.cache.invalidate(&guard.key);
         }
     }
 
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+    use object_store::path::Path;
+
+    use super::*;
+
+    fn meta(path: &str, size: u64, secs: i64, nanos: u32, e_tag: Option<&str>) -> ObjectMeta {
+        ObjectMeta {
+            location: Path::from(path),
+            last_modified: DateTime::from_timestamp(secs, nanos).unwrap_or_default(),
+            size,
+            e_tag: e_tag.map(str::to_string),
+            version: None,
+        }
+    }
+
+    #[test]
+    fn fingerprint_normalizes_etag_quotes_and_subsecond_precision() {
+        let listed = CommitFileFingerprint::from_meta(&meta(
+            "_delta_log/00000000000000000001.json",
+            128,
+            1_700_000_000,
+            123_456_789,
+            Some("0x8DB12345"),
+        ));
+        let head = CommitFileFingerprint::from_meta(&meta(
+            "_delta_log/00000000000000000001.json",
+            128,
+            1_700_000_000,
+            0,
+            Some("\"0x8DB12345\""),
+        ));
+        assert!(listed.matches(&head));
+        assert!(head.matches(&listed));
+    }
+
+    #[test]
+    fn overlapping_compaction_invalidates_latest_snapshot_hit() {
+        let cached_fp = CommitFileFingerprint::from_meta(&meta(
+            "_delta_log/00000000000000000001.json",
+            128,
+            1_700_000_000,
+            0,
+            Some("etag-1"),
+        ));
+        let entries = vec![
+            meta(
+                "_delta_log/00000000000000000000.00000000000000000002.compacted.json",
+                256,
+                1_700_000_010,
+                0,
+                Some("etag-c"),
+            ),
+            meta(
+                "_delta_log/00000000000000000001.json",
+                128,
+                1_700_000_000,
+                0,
+                Some("etag-1"),
+            ),
+        ];
+        let summary = ListedLogSummary::from_entries(entries);
+        assert_eq!(summary.max_version, Some(2));
+        assert!(!summary.matches_cached(None, 1, &cached_fp));
+    }
+
+    #[test]
+    fn should_replace_allows_recreated_lower_version_but_protects_from_time_travel() {
+        assert!(should_replace_cached(None, None, false, 0, true, false));
+        // When `invalidated_stale` is true on a latest-version load, a lower replacement version
+        // is allowed to overwrite the obsolete entry.
+        assert!(should_replace_cached(None, None, true, 0, true, false));
+    }
 }

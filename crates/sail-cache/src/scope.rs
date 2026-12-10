@@ -1278,10 +1278,8 @@ impl AsyncFileReader for ScopedParquetFileReader {
                     None
                 };
 
-                for ((idx, range), bytes) in missing_indices
-                    .into_iter()
-                    .zip(missing_ranges.into_iter())
-                    .zip(fetched.into_iter())
+                for ((idx, range), bytes) in
+                    missing_indices.into_iter().zip(missing_ranges).zip(fetched)
                 {
                     if let Some(scoped_key) = cache_scoped_key.as_ref() {
                         let key = FileRangeCacheKey::new(scoped_key, &self.object_meta, &range);
