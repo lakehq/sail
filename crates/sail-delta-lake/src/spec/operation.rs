@@ -81,6 +81,8 @@ pub enum DeltaOperation {
     Optimize {
         predicate: Option<String>,
         #[serde(default)]
+        z_order_by: Vec<String>,
+        #[serde(default)]
         cluster_by: Vec<String>,
     },
     VacuumStart {
@@ -250,6 +252,7 @@ impl DeltaOperation {
             }
             Self::Optimize {
                 predicate,
+                z_order_by,
                 cluster_by,
             } => {
                 insert_json(
@@ -257,7 +260,7 @@ impl DeltaOperation {
                     "predicate",
                     &predicate.iter().collect::<Vec<_>>(),
                 )?;
-                insert_json(&mut parameters, "zOrderBy", &Vec::<String>::new())?;
+                insert_json(&mut parameters, "zOrderBy", z_order_by)?;
                 insert_json(&mut parameters, "clusterBy", cluster_by)?;
                 insert_opt(&mut parameters, "auto", Some(false));
             }

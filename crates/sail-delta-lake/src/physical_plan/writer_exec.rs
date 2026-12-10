@@ -659,7 +659,30 @@ impl DeltaWriterExec {
             } else {
                 writer_schema
             };
-            let stats_excluded_columns = variant_top_level_columns(&writer_schema);
+            let mut stats_excluded_columns = variant_top_level_columns(&writer_schema);
+            let writer_schema = if let Some((row_id_col, commit_ver_col)) =
+                &options.materialized_row_tracking_columns
+            {
+                let mut fields = writer_schema.fields().iter().cloned().collect::<Vec<_>>();
+                fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
+                    row_id_col,
+                    DataType::Int64,
+                    true,
+                )));
+                fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
+                    commit_ver_col,
+                    DataType::Int64,
+                    true,
+                )));
+                stats_excluded_columns.insert(row_id_col.clone());
+                stats_excluded_columns.insert(commit_ver_col.clone());
+                Arc::new(Schema::new_with_metadata(
+                    fields,
+                    writer_schema.metadata().clone(),
+                ))
+            } else {
+                writer_schema
+            };
             let variant_shredding =
                 Self::variant_shredding_config(&write_context, !stats_excluded_columns.is_empty())?;
             let physical_partition_columns = write_context.physical_partition_columns.clone();
@@ -796,6 +819,26 @@ impl DeltaWriterExec {
                 .map(|schema| {
                     if options.change_data {
                         change_data_schema(&schema)
+                    } else {
+                        schema
+                    }
+                })
+                .map(|schema| {
+                    if let Some((row_id_col, commit_ver_col)) =
+                        &options.materialized_row_tracking_columns
+                    {
+                        let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+                        fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
+                            row_id_col,
+                            DataType::Int64,
+                            true,
+                        )));
+                        fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
+                            commit_ver_col,
+                            DataType::Int64,
+                            true,
+                        )));
+                        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
                     } else {
                         schema
                     }

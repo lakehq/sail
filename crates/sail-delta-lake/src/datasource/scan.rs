@@ -47,6 +47,11 @@ use crate::spec::utils::decode_path;
 use crate::spec::{Add, ColumnMappingMode};
 use crate::table::DeltaSnapshot;
 
+pub(crate) const ROW_TRACKING_BASE_ROW_ID_COLUMN: &str = "__sail_delta_rt_base_row_id";
+pub(crate) const ROW_TRACKING_DEFAULT_COMMIT_VERSION_COLUMN: &str =
+    "__sail_delta_rt_default_commit_version";
+pub(crate) const ROW_TRACKING_ROW_INDEX_COLUMN: &str = "__sail_delta_rt_row_index";
+
 /// Parameters for building file scan configuration
 pub struct FileScanParams<'a> {
     pub projection: Option<&'a Vec<usize>>,
@@ -107,8 +112,14 @@ pub(crate) fn file_scan_logical_names(
     if let Some(commit_timestamp_column_name) = &scan_config.commit_timestamp_column_name {
         names.push(commit_timestamp_column_name.clone());
     }
+    if scan_config.row_tracking_columns.is_some() {
+        names.push(ROW_TRACKING_BASE_ROW_ID_COLUMN.to_string());
+        names.push(ROW_TRACKING_DEFAULT_COMMIT_VERSION_COLUMN.to_string());
+    }
     if let Some(row_index_column_name) = &scan_config.row_index_column_name {
         names.push(row_index_column_name.clone());
+    } else if scan_config.row_tracking_columns.is_some() {
+        names.push(ROW_TRACKING_ROW_INDEX_COLUMN.to_string());
     }
     names
 }
@@ -310,6 +321,16 @@ pub async fn build_file_scan_config(
                     action.commit_timestamp,
                 ));
         }
+        if config.row_tracking_columns.is_some() {
+            part.partition_values
+                .push(datafusion::common::scalar::ScalarValue::Int64(
+                    action.base_row_id,
+                ));
+            part.partition_values
+                .push(datafusion::common::scalar::ScalarValue::Int64(
+                    action.default_row_commit_version,
+                ));
+        }
 
         file_groups
             .entry(part.partition_values.clone())
@@ -377,6 +398,18 @@ pub async fn build_file_scan_config(
             true,
         )));
     }
+    if config.row_tracking_columns.is_some() {
+        table_partition_cols_schema.push(Arc::new(Field::new(
+            ROW_TRACKING_BASE_ROW_ID_COLUMN,
+            ArrowDataType::Int64,
+            true,
+        )));
+        table_partition_cols_schema.push(Arc::new(Field::new(
+            ROW_TRACKING_DEFAULT_COMMIT_VERSION_COLUMN,
+            ArrowDataType::Int64,
+            true,
+        )));
+    }
 
     // Configure Parquet source with pushdown filter.
     let parquet_options = TableParquetOptions {
@@ -389,6 +422,9 @@ pub async fn build_file_scan_config(
         .with_table_partition_cols(table_partition_cols_schema)
         .build();
     let mut row_index_name = config.row_index_column_name.clone();
+    if row_index_name.is_none() && config.row_tracking_columns.is_some() {
+        row_index_name = Some(ROW_TRACKING_ROW_INDEX_COLUMN.to_string());
+    }
     if row_index_name.is_none() && has_deletion_vectors {
         let mut name = "__sail_delta_physical_row_index".to_string();
         while table_schema.table_schema().field_with_name(&name).is_ok() {

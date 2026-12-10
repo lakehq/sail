@@ -3948,6 +3948,7 @@ mod tests {
                     log_store.clone(),
                     DeltaOperation::Optimize {
                         predicate: Some("part = 'a'".to_string()),
+                        z_order_by: vec![],
                         cluster_by: vec![],
                     },
                 )

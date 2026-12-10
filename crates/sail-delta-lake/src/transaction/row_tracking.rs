@@ -214,7 +214,11 @@ pub(super) fn assign_row_tracking(
                 .any(|action| matches!(action, CommitAction::Remove(_)))
             && !(operation.is_table_replace()
                 || operation.is_unconditional_overwrite()
-                || matches!(operation, DeltaOperation::DynamicPartitionOverwrite { .. }));
+                || matches!(
+                    operation,
+                    DeltaOperation::DynamicPartitionOverwrite { .. }
+                        | DeltaOperation::Optimize { .. }
+                ));
         if let Some(info) = actions.iter_mut().find_map(|action| match action {
             CommitAction::CommitInfo(info) => Some(info),
             _ => None,
@@ -453,6 +457,36 @@ mod tests {
             &DeltaOperation::Update { predicate: None },
         )?;
         assert_eq!(preserved_tag(&actions).as_deref(), Some("false"));
+        Ok(())
+    }
+
+    #[test]
+    fn optimize_marks_row_tracking_as_preserved() -> DeltaResult<()> {
+        let protocol = row_tracking_protocol();
+        let metadata = test_metadata(&[
+            (ENABLE_ROW_TRACKING_KEY, "true"),
+            (MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, "_rid"),
+            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY, "_rcv"),
+        ])?;
+        let mut actions = vec![
+            CommitAction::CommitInfo(CommitInfo::default()),
+            CommitAction::Remove(add_file("old1.parquet", 3).into_remove(0)),
+            CommitAction::Remove(add_file("old2.parquet", 2).into_remove(0)),
+            CommitAction::Add(add_file("compacted.parquet", 5)),
+        ];
+        assign_row_tracking(
+            &mut actions,
+            None,
+            &protocol,
+            &metadata,
+            3,
+            &DeltaOperation::Optimize {
+                predicate: None,
+                z_order_by: vec!["id".to_string()],
+                cluster_by: vec![],
+            },
+        )?;
+        assert_eq!(preserved_tag(&actions).as_deref(), Some("true"));
         Ok(())
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod hilbert;
+pub mod zorder;
 
 use datafusion::arrow::datatypes::DataType;
 use sail_common::utils::string::spark_case_insensitive_name_eq;

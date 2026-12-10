@@ -42,6 +42,10 @@ pub struct DeltaWriterExecOptions {
     pub clustering_zorder_by: Option<String>,
     #[serde(default)]
     pub enforce_v1_required_properties: bool,
+    /// Materialized row tracking column names `(row_id_col, row_commit_version_col)` to write
+    /// into output Parquet files (excluded from Delta data-skipping stats).
+    #[serde(default)]
+    pub materialized_row_tracking_columns: Option<(String, String)>,
 }
 
 impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
@@ -64,6 +68,7 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             clustering_provider: None,
             clustering_zorder_by: None,
             enforce_v1_required_properties: false,
+            materialized_row_tracking_columns: None,
         }
     }
 }

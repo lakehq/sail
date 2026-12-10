@@ -1428,3 +1428,173 @@ def test_dataframe_writer_v2_replace_preserves_properties_and_overwrite_schema_f
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
         spark.sql(f"DROP TABLE IF EXISTS {fresh_name}").collect()
+
+
+def _effective_row_tracking_from_parquet(path: Path) -> dict[int, tuple[int, int]]:
+    """Computes `{id: (row_id, row_commit_version)}` directly from the active Parquet files and
+    Delta log `Add` actions (without Deletion Vectors), verifying materialized columns are
+    excluded from `Add.stats`."""
+    config = _effective(path, "metaData")["configuration"]
+    row_id_col = config[_ROW_ID_COLUMN]
+    commit_ver_col = config[_ROW_COMMIT_VERSION_COLUMN]
+    state = _row_tracking_state(path)
+    result: dict[int, tuple[int, int]] = {}
+    for rel_path, add in state["active"].items():
+        stats = json.loads(add["stats"])
+        for stat_bucket in ("minValues", "maxValues", "nullCount"):
+            bucket = stats.get(stat_bucket) or {}
+            assert row_id_col not in bucket, (rel_path, stat_bucket, bucket)
+            assert commit_ver_col not in bucket, (rel_path, stat_bucket, bucket)
+        table = pq.read_table(path / rel_path)
+        names = set(table.schema.names)
+        # Find the physical column name for `id` (may be mapped in name/id mode).
+        schema_fields = json.loads(_effective(path, "metaData")["schemaString"])["fields"]
+        id_field = next(f for f in schema_fields if f["name"] == "id")
+        id_phys = id_field.get("metadata", {}).get("delta.columnMapping.physicalName", "id")
+        ids = table.column(id_phys).to_pylist()
+        mat_row_ids = table.column(row_id_col).to_pylist() if row_id_col in names else [None] * len(ids)
+        mat_commit_vers = table.column(commit_ver_col).to_pylist() if commit_ver_col in names else [None] * len(ids)
+        for row_idx, row_key in enumerate(ids):
+            rid = mat_row_ids[row_idx] if mat_row_ids[row_idx] is not None else add["baseRowId"] + row_idx
+            rcv = mat_commit_vers[row_idx] if mat_commit_vers[row_idx] is not None else add["defaultRowCommitVersion"]
+            assert row_key not in result, f"duplicate id {row_key}"
+            result[row_key] = (rid, rcv)
+    return result
+
+
+@pytest.mark.parametrize("zorder", [False, True], ids=["compact", "zorder"])
+@pytest.mark.parametrize("mapping", ["none", "name", "id"])
+def test_row_tracking_optimize_preserves_row_ids_and_commit_versions(spark, tmp_path, zorder, mapping):
+    name = _table_name(f"row_tracking_opt_{mapping}_{int(zorder)}")
+    path = tmp_path / f"rt_opt_{mapping}_{int(zorder)}"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, value STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.columnMapping.mode' = '{mapping}')"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (10, 'z'), (20, 'y')").collect()
+        spark.sql(f"INSERT INTO {name} VALUES (5, 'b'), (15, 'm')").collect()
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()
+
+        before_rt = _effective_row_tracking_from_parquet(path)
+        assert len(before_rt) == 5
+        assert {k: v[1] for k, v in before_rt.items()} == {10: 1, 20: 1, 5: 2, 15: 2, 1: 3}
+
+        opt_sql = f"OPTIMIZE {name} ZORDER BY (value, id)" if zorder else f"OPTIMIZE {name}"
+        metrics = spark.sql(opt_sql).first().metrics
+        assert metrics.numFilesRemoved == 3
+        assert metrics.numFilesAdded == 1
+
+        state = _row_tracking_state(path)
+        opt_version = max(_commits(path))
+        assert state["preserved"][opt_version] == "true"
+
+        after_rt = _effective_row_tracking_from_parquet(path)
+        assert after_rt == before_rt
+        assert spark.table(name).orderBy("id").collect() == [
+            Row(id=1, value="a"),
+            Row(id=5, value="b"),
+            Row(id=10, value="z"),
+            Row(id=15, value="m"),
+            Row(id=20, value="y"),
+        ]
+
+        # Insert another file and run OPTIMIZE a second time to verify already-materialized rows
+        # keep their original row IDs and commit versions across chained OPTIMIZE rewrites.
+        spark.sql(f"INSERT INTO {name} VALUES (30, 'c')").collect()
+        before_second = _effective_row_tracking_from_parquet(path)
+        assert {k: before_second[k] for k in before_rt} == before_rt
+        assert before_second[30][1] == opt_version + 1
+
+        metrics2 = spark.sql(opt_sql).first().metrics
+        assert metrics2.numFilesRemoved == 2
+        assert metrics2.numFilesAdded == 1
+
+        state2 = _row_tracking_state(path)
+        opt2_version = max(_commits(path))
+        assert state2["preserved"][opt2_version] == "true"
+        assert _effective_row_tracking_from_parquet(path) == before_second
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+@pytest.mark.parametrize("zorder", [False, True], ids=["compact", "zorder"])
+def test_row_tracking_optimize_with_deletion_vectors_preserves_row_ids(spark, tmp_path, zorder):
+    name = _table_name(f"row_tracking_dv_opt_{int(zorder)}")
+    path = tmp_path / f"rt_dv_opt_{int(zorder)}"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, value STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, {_DELETION_VECTORS})"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b'), (3, 'c')").collect()
+        spark.sql(f"INSERT INTO {name} VALUES (4, 'd'), (5, 'e')").collect()
+        before_delete = _effective_row_tracking_from_parquet(path)
+
+        # Delete row id=2 using a Deletion Vector (keeps original file with DV).
+        spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()
+        expected_surviving = {k: v for k, v in before_delete.items() if k != 2}
+
+        opt_sql = f"OPTIMIZE {name} ZORDER BY (value, id)" if zorder else f"OPTIMIZE {name}"
+        metrics = spark.sql(opt_sql).first().metrics
+        assert metrics.numFilesRemoved == 2
+        assert metrics.numFilesAdded == 1
+        assert metrics.deletionVectorStats.numDeletionVectorsRemoved == 1
+        assert metrics.deletionVectorStats.numDeletionVectorRowsRemoved == 1
+
+        state = _row_tracking_state(path)
+        opt_version = max(_commits(path))
+        assert state["preserved"][opt_version] == "true"
+        assert _effective_row_tracking_from_parquet(path) == expected_surviving
+        assert spark.table(name).orderBy("id").collect() == [
+            Row(id=1, value="a"),
+            Row(id=3, value="c"),
+            Row(id=4, value="d"),
+            Row(id=5, value="e"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/v4.0.0/spark/src/test/scala/org/apache/spark/sql/delta/rowid/RowTrackingCompactionSuite.scala#L134-L219
+@pytest.mark.integration
+@pytest.mark.parametrize("zorder", [False, True], ids=["compact", "zorder"])
+def test_row_tracking_optimize_delta_spark_interop(spark, delta_jvm_spark: SparkSession, tmp_path, zorder):
+    path = tmp_path / f"rt_opt_interop_{int(zorder)}"
+    jvm_table = f"delta.`{escape_sql_identifier(str(path))}`"
+    delta_jvm_spark.sql(
+        f"CREATE TABLE {jvm_table} (id BIGINT, value STRING) USING DELTA "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, {_DELETION_VECTORS})"
+    )
+    delta_jvm_spark.sql(f"INSERT INTO {jvm_table} VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    delta_jvm_spark.sql(f"INSERT INTO {jvm_table} VALUES (4, 'd'), (5, 'e')")
+    # Trigger Delta Spark materialized row tracking + DV before Sail runs OPTIMIZE.
+    delta_jvm_spark.sql(f"UPDATE {jvm_table} SET value = 'x' WHERE id = 1")
+    delta_jvm_spark.sql(f"DELETE FROM {jvm_table} WHERE id = 2")
+    before = _jvm_row_tracking(delta_jvm_spark, path)
+
+    name = _table_name(f"row_tracking_opt_interop_{int(zorder)}")
+    spark.sql(f"CREATE TABLE {name} USING delta LOCATION '{escape_sql_string_literal(str(path))}'").collect()
+    try:
+        opt_sql = f"OPTIMIZE {name} ZORDER BY (value, id)" if zorder else f"OPTIMIZE {name}"
+        metrics = spark.sql(opt_sql).first().metrics
+        assert metrics.numFilesRemoved >= 2
+        assert metrics.numFilesAdded == 1
+
+        state = _row_tracking_state(path)
+        opt_version = max(_commits(path))
+        assert state["preserved"][opt_version] == "true"
+
+        # Delta Spark must observe identical _metadata.row_id and _metadata.row_commit_version.
+        after = _jvm_row_tracking(delta_jvm_spark, path)
+        assert after == before
+
+        # Delta Spark continues writing after Sail's OPTIMIZE.
+        delta_jvm_spark.sql(f"INSERT INTO {jvm_table} VALUES (6, 'f')")
+        after_insert = _jvm_row_tracking(delta_jvm_spark, path)
+        assert after_insert[:-1] == before
+        assert after_insert[-1].row_id == state["high_water_mark"] + 1
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()

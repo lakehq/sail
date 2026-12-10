@@ -235,6 +235,7 @@ impl DeltaScanConfigBuilder {
             commit_timestamp_column_name,
             delta_log_replay_strategy: self.delta_log_replay_strategy,
             metadata_aggregate: None,
+            row_tracking_columns: None,
         })
     }
 }
@@ -263,6 +264,9 @@ pub struct DeltaScanConfig {
     pub delta_log_replay_strategy: DeltaLogReplayStrategy,
     /// Emit file-level group values and row-count weights for metadata aggregation.
     pub metadata_aggregate: Option<DeltaMetadataAggregateConfig>,
+    /// Materialize stable row tracking columns `(row_id_col, row_commit_version_col)` during scan.
+    #[serde(default)]
+    pub row_tracking_columns: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
