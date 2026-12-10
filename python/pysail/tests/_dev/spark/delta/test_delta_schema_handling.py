@@ -1212,7 +1212,7 @@ def test_delta_replace_where_from_json_map_columns(spark, tmp_path):
                 SELECT from_json(raw, '{schema_ddl}') AS p
                 FROM VALUES {values} AS t(raw)
             )
-            """
+            """  # noqa: S608
         )
 
     initial_df = from_json_df(
@@ -1297,4 +1297,45 @@ def test_delta_replace_where_from_json_map_columns(spark, tmp_path):
         (1, {"k": "new1"}, {"outer": {"inner": "new1"}}, [{"a": "new1"}], "2026-12-02"),
         (2, {"k": None}, {"outer": {"inner": None}}, [{"a": None}], "2026-12-02"),
         (3, {"k": "new3"}, {"outer": {"inner": "new3"}}, [{"a": "new3"}, {"b": "extra"}], "2026-12-03"),
+    ]
+
+
+@pytest.mark.parametrize("session_timezone", ["America/Los_Angeles"], indirect=True)
+def test_delta_replace_where_preserves_session_timezone_for_timestamp_cast(spark, tmp_path, session_timezone):
+    """replaceWhere casting NTZ -> UTC TIMESTAMP respects the active session timezone."""
+    _ = session_timezone
+    delta_path = tmp_path / "delta_replace_where_ntz_to_ltz_tz"
+
+    base_schema = StructType(
+        [
+            StructField("id", IntegerType(), True),
+            StructField("event_time", TimestampType(), True),
+        ]
+    )
+    base_data = [
+        Row(id=1, event_time=datetime(2024, 1, 15, 12, 0, tzinfo=timezone.utc)),
+        Row(id=2, event_time=datetime(2024, 1, 15, 15, 0, tzinfo=timezone.utc)),
+    ]
+    spark.createDataFrame(base_data, schema=base_schema).write.format("delta").mode("overwrite").save(str(delta_path))
+
+    ntz_schema = StructType(
+        [
+            StructField("id", IntegerType(), True),
+            StructField("event_time", TimestampNTZType(), True),
+        ]
+    )
+    # 2024-01-15 10:00:00 in America/Los_Angeles (UTC-8) == 2024-01-15 18:00:00 UTC.
+    ntz_wall_clock = datetime(2024, 1, 15, 10, 0)  # noqa: DTZ001
+    (
+        spark.createDataFrame([Row(id=1, event_time=ntz_wall_clock)], schema=ntz_schema)
+        .write.format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", "id = 1")
+        .save(str(delta_path))
+    )
+
+    result_df = spark.read.format("delta").load(str(delta_path)).orderBy("id")
+    assert [(row.id, _as_utc(row.event_time)) for row in result_df.collect()] == [
+        (1, datetime(2024, 1, 15, 18, 0, tzinfo=timezone.utc)),
+        (2, datetime(2024, 1, 15, 15, 0, tzinfo=timezone.utc)),
     ]

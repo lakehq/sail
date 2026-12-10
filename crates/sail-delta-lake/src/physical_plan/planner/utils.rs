@@ -352,10 +352,45 @@ pub fn build_standard_write_layers(
     ))
 }
 
+fn cast_expr_for_union(
+    expr: Arc<dyn PhysicalExpr>,
+    from_type: &DataType,
+    to_type: &DataType,
+    session_timezone: Option<&str>,
+) -> Arc<dyn PhysicalExpr> {
+    if from_type == to_type {
+        return expr;
+    }
+
+    match (from_type, to_type, session_timezone) {
+        (
+            DataType::Timestamp(unit_from, None),
+            DataType::Timestamp(_, Some(_)),
+            Some(session_tz),
+        )
+        | (
+            DataType::Timestamp(unit_from, Some(_)),
+            DataType::Timestamp(_, None),
+            Some(session_tz),
+        ) => {
+            let session_type = DataType::Timestamp(*unit_from, Some(Arc::<str>::from(session_tz)));
+            let session_aligned =
+                Arc::new(CastExpr::new(expr, session_type.clone(), None)) as Arc<dyn PhysicalExpr>;
+            if session_type == *to_type {
+                session_aligned
+            } else {
+                Arc::new(CastExpr::new(session_aligned, to_type.clone(), None))
+            }
+        }
+        _ => Arc::new(CastExpr::new(expr, to_type.clone(), None)),
+    }
+}
+
 pub fn align_schemas_for_union(
     new_data_plan: Arc<dyn ExecutionPlan>,
     old_data_plan: Arc<dyn ExecutionPlan>,
     target_schema: &Schema,
+    session_timezone: Option<&str>,
 ) -> Result<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
     let new_schema = new_data_plan.schema();
     let old_schema = old_data_plan.schema();
@@ -389,19 +424,17 @@ pub fn align_schemas_for_union(
             .unwrap_or_else(|_| field.data_type());
 
         let new_col = Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>;
-        let new_expr = if field.data_type() != target_type {
-            Arc::new(CastExpr::new(new_col, target_type.clone(), None)) as Arc<dyn PhysicalExpr>
-        } else {
-            new_col
-        };
+        let new_expr =
+            cast_expr_for_union(new_col, field.data_type(), target_type, session_timezone);
         new_projections.push((new_expr, field.name().clone()));
 
         let old_col = Arc::new(Column::new(field.name(), old_idx)) as Arc<dyn PhysicalExpr>;
-        let old_expr = if old_field.data_type() != target_type {
-            Arc::new(CastExpr::new(old_col, target_type.clone(), None)) as Arc<dyn PhysicalExpr>
-        } else {
-            old_col
-        };
+        let old_expr = cast_expr_for_union(
+            old_col,
+            old_field.data_type(),
+            target_type,
+            session_timezone,
+        );
         old_projections.push((old_expr, field.name().clone()));
     }
 
@@ -1167,7 +1200,7 @@ mod tests {
                 .unwrap();
 
         let (aligned_new, aligned_old) =
-            align_schemas_for_union(new_plan, old_plan, target_schema.as_ref()).unwrap();
+            align_schemas_for_union(new_plan, old_plan, target_schema.as_ref(), None).unwrap();
         let union_plan: Arc<dyn ExecutionPlan> =
             UnionExec::try_new(vec![aligned_new, aligned_old]).unwrap();
 
@@ -1178,5 +1211,101 @@ mod tests {
             .unwrap();
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn align_schemas_for_union_preserves_session_timezone_for_timestamp_casts() {
+        use datafusion::arrow::array::{RecordBatch, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::TimeUnit;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::collect;
+
+        // 2024-01-15 10:00:00 in America/Los_Angeles (UTC-8) == 2024-01-15 18:00:00 UTC.
+        let local_10_00_us: i64 = 1_705_312_800_000_000;
+        let utc_18_00_us: i64 = 1_705_341_600_000_000;
+
+        let ntz_type = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let la_type = DataType::Timestamp(
+            TimeUnit::Microsecond,
+            Some(Arc::from("America/Los_Angeles")),
+        );
+        let utc_type = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
+
+        let new_schema = Arc::new(Schema::new(vec![
+            Field::new("ts_from_ntz", ntz_type, true),
+            Field::new("ts_from_la", la_type, true),
+        ]));
+        let new_batch = RecordBatch::try_new(
+            new_schema.clone(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![local_10_00_us])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![utc_18_00_us])
+                        .with_timezone("America/Los_Angeles"),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("ts_from_ntz", utc_type.clone(), true),
+            Field::new("ts_from_la", utc_type, true),
+        ]));
+        let old_batch = RecordBatch::try_new(
+            target_schema.clone(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![utc_18_00_us]).with_timezone("UTC")),
+                Arc::new(TimestampMicrosecondArray::from(vec![utc_18_00_us]).with_timezone("UTC")),
+            ],
+        )
+        .unwrap();
+
+        let new_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![new_batch]], new_schema, None).unwrap();
+        let old_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![old_batch]], target_schema.clone(), None)
+                .unwrap();
+
+        let (aligned_new, aligned_old) = align_schemas_for_union(
+            new_plan,
+            old_plan,
+            target_schema.as_ref(),
+            Some("America/Los_Angeles"),
+        )
+        .unwrap();
+        let union_plan: Arc<dyn ExecutionPlan> =
+            UnionExec::try_new(vec![aligned_new, aligned_old]).unwrap();
+
+        let batches = collect(union_plan, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let from_ntz_values: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let from_la_values: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+
+        assert_eq!(from_ntz_values, vec![utc_18_00_us, utc_18_00_us]);
+        assert_eq!(from_la_values, vec![utc_18_00_us, utc_18_00_us]);
     }
 }

@@ -203,9 +203,21 @@ async fn build_overwrite_if_plan(
         single_stream_cdf,
     )?;
     let target_schema = write_context.final_schema_ref()?;
+    let session_timezone = ctx
+        .session()
+        .config()
+        .options()
+        .execution
+        .time_zone
+        .as_ref()
+        .map(|tz| tz.as_str());
 
-    let (aligned_new, aligned_old) =
-        align_schemas_for_union(Arc::clone(&input), old_data_plan, target_schema.as_ref())?;
+    let (aligned_new, aligned_old) = align_schemas_for_union(
+        Arc::clone(&input),
+        old_data_plan,
+        target_schema.as_ref(),
+        session_timezone,
+    )?;
     let union_plan = if single_stream_cdf {
         use sail_common_datafusion::datasource::RowLevelOperationType;
 
@@ -221,8 +233,12 @@ async fn build_overwrite_if_plan(
             table_schema.clone(),
         )
         .await?;
-        let (_, deleted) =
-            align_schemas_for_union(aligned_new.clone(), deleted, target_schema.as_ref())?;
+        let (_, deleted) = align_schemas_for_union(
+            aligned_new.clone(),
+            deleted,
+            target_schema.as_ref(),
+            session_timezone,
+        )?;
         UnionExec::try_new(vec![
             tag_row_operation(aligned_new, RowLevelOperationType::Insert)?,
             tag_row_operation(aligned_old, RowLevelOperationType::Copy)?,
@@ -250,7 +266,7 @@ async fn build_overwrite_if_plan(
         let inserted = datafusion::physical_plan::execution_plan::reset_plan_states(input.clone())?;
         let inserted = super::change_data::tag_change_rows(inserted, &input_schema, "insert")?;
         let (inserted, deleted) =
-            align_schemas_for_union(inserted, deleted, target_schema.as_ref())?;
+            align_schemas_for_union(inserted, deleted, target_schema.as_ref(), session_timezone)?;
         let changes = UnionExec::try_new(vec![inserted, deleted])?;
         Some(super::change_data::build_change_data_writer(
             ctx,
