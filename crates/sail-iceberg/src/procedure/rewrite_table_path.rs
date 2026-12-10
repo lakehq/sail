@@ -214,8 +214,32 @@ pub(super) async fn execute(
         }
     };
 
+    if same_staging_and_source(
+        ctx,
+        &store,
+        table_url,
+        &args.target_prefix,
+        "",
+        &args.source_prefix,
+    )
+    .await?
+    {
+        return plan_err!(
+            "Source prefix cannot be the same as target prefix ({})",
+            args.source_prefix
+        );
+    }
+
     if staging_dir == maybe_append_file_separator(&args.source_prefix)
-        || same_staging_and_source(ctx, &store, &staging_dir, "", &args.source_prefix).await?
+        || same_staging_and_source(
+            ctx,
+            &store,
+            table_url,
+            &staging_dir,
+            "",
+            &args.source_prefix,
+        )
+        .await?
     {
         return plan_err!(
             "Staging location cannot be the same as source prefix ({})",
@@ -263,6 +287,7 @@ pub(super) async fn execute(
     rewrite_version_files(
         ctx,
         &store,
+        table_url,
         &end_metadata,
         &end_version_path,
         start_version_path.as_deref(),
@@ -368,6 +393,7 @@ pub(super) async fn execute(
         let rewritten_size = rewrite_position_delete_file(
             ctx,
             &store,
+            table_url,
             delete_file,
             &args.source_prefix,
             &args.target_prefix,
@@ -396,6 +422,7 @@ pub(super) async fn execute(
                 let rewritten_size = rewrite_position_delete_file(
                     ctx,
                     &store,
+                    table_url,
                     &entry.data_file,
                     &args.source_prefix,
                     &args.target_prefix,
@@ -418,6 +445,7 @@ pub(super) async fn execute(
         let (rewritten_len, entries) = rewrite_manifest_file(
             ctx,
             &store,
+            table_url,
             mf,
             start_sequence_number,
             &start_snapshot_ids,
@@ -441,6 +469,7 @@ pub(super) async fn execute(
         let (rewritten_len, entries) = rewrite_manifest_file(
             ctx,
             &store,
+            table_url,
             mf,
             start_sequence_number,
             &start_snapshot_ids,
@@ -491,6 +520,7 @@ pub(super) async fn execute(
         rewrite_manifest_list_file(
             ctx,
             &store,
+            table_url,
             snapshot,
             &end_metadata,
             entries,
@@ -524,8 +554,15 @@ pub(super) async fn execute(
             csv.push_str(&format_csv_field(target));
             csv.push('\n');
         }
-        write_staging_relative_bytes(ctx, &store, &staging_dir, RESULT_LOCATION, csv.into_bytes())
-            .await?;
+        write_staging_relative_bytes(
+            ctx,
+            &store,
+            table_url,
+            &staging_dir,
+            RESULT_LOCATION,
+            csv.into_bytes(),
+        )
+        .await?;
         file_list_path
     } else {
         NOT_APPLICABLE.to_string()
@@ -605,6 +642,7 @@ async fn resolve_io(
 fn resolve_staging_root(
     ctx: &TaskContext,
     table_store: &StoreContext,
+    table_url: &Url,
     staging_dir: &str,
 ) -> Result<(Arc<dyn ObjectStore>, ObjectPath, Option<std::path::PathBuf>)> {
     if let Some(url) = crate::utils::parse_absolute_url(staging_dir) {
@@ -624,11 +662,10 @@ fn resolve_staging_root(
             Ok((store, base_path, None))
         }
     } else {
-        let (store, base_path) = table_store.resolve(staging_dir)?;
-        let local_root = std::path::Path::new(staging_dir)
-            .is_absolute()
-            .then(|| std::path::PathBuf::from(staging_dir));
-        Ok((store.clone(), base_path, local_root))
+        let base_path = table_store.resolve_to_absolute_path(staging_dir)?;
+        let local_root = (table_url.scheme() == "file")
+            .then(|| std::path::PathBuf::from(FILE_SEPARATOR).join(base_path.as_ref()));
+        Ok((table_store.base.clone(), base_path, local_root))
     }
 }
 
@@ -680,11 +717,13 @@ fn canonicalize_existing_prefix(path: &std::path::Path) -> std::io::Result<std::
 async fn same_staging_and_source(
     ctx: &TaskContext,
     table_store: &StoreContext,
+    table_url: &Url,
     staging_dir: &str,
     relative: &str,
     source_location: &str,
 ) -> Result<bool> {
-    let Ok((stg_store, stg_base, stg_local)) = resolve_staging_root(ctx, table_store, staging_dir)
+    let Ok((stg_store, stg_base, stg_local)) =
+        resolve_staging_root(ctx, table_store, table_url, staging_dir)
     else {
         return Ok(false);
     };
@@ -764,11 +803,12 @@ async fn read_object_bytes_bounded(
 async fn write_staging_relative_bytes(
     ctx: &TaskContext,
     table_store: &StoreContext,
+    table_url: &Url,
     staging_dir: &str,
     relative: &str,
     bytes: Vec<u8>,
 ) -> Result<()> {
-    let (store, base_path, _) = resolve_staging_root(ctx, table_store, staging_dir)?;
+    let (store, base_path, _) = resolve_staging_root(ctx, table_store, table_url, staging_dir)?;
     let path = append_literal_object_relative(&base_path, relative)?;
     store
         .put(&path, PutPayload::from(Bytes::from(bytes)))
@@ -780,16 +820,26 @@ async fn write_staging_relative_bytes(
 async fn write_staged_object_bytes(
     ctx: &TaskContext,
     table_store: &StoreContext,
+    table_url: &Url,
     source_location: &str,
     source_prefix: &str,
     staging_dir: &str,
     bytes: Vec<u8>,
 ) -> Result<()> {
     let relative = relativize(source_location, source_prefix)?;
-    if same_staging_and_source(ctx, table_store, staging_dir, &relative, source_location).await? {
+    if same_staging_and_source(
+        ctx,
+        table_store,
+        table_url,
+        staging_dir,
+        &relative,
+        source_location,
+    )
+    .await?
+    {
         return plan_err!("Staging location cannot overwrite source file {source_location}");
     }
-    write_staging_relative_bytes(ctx, table_store, staging_dir, &relative, bytes).await
+    write_staging_relative_bytes(ctx, table_store, table_url, staging_dir, &relative, bytes).await
 }
 
 async fn read_table_metadata(
@@ -852,6 +902,7 @@ fn collect_metadata_statistics_paths(metadata: &TableMetadata, out: &mut BTreeSe
 async fn rewrite_version_files(
     ctx: &TaskContext,
     store: &StoreContext,
+    table_url: &Url,
     end_metadata: &TableMetadata,
     end_version_path: &str,
     start_version_path: Option<&str>,
@@ -865,6 +916,7 @@ async fn rewrite_version_files(
     rewrite_version_file(
         ctx,
         store,
+        table_url,
         end_metadata,
         end_version_path,
         source_prefix,
@@ -891,6 +943,7 @@ async fn rewrite_version_files(
         rewrite_version_file(
             ctx,
             store,
+            table_url,
             &metadata,
             &version_path,
             source_prefix,
@@ -904,9 +957,11 @@ async fn rewrite_version_files(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn rewrite_version_file(
     ctx: &TaskContext,
     store: &StoreContext,
+    table_url: &Url,
     metadata: &TableMetadata,
     version_file_path: &str,
     source_prefix: &str,
@@ -924,6 +979,7 @@ async fn rewrite_version_file(
     write_staged_object_bytes(
         ctx,
         store,
+        table_url,
         version_file_path,
         source_prefix,
         staging_dir,
@@ -1051,6 +1107,7 @@ fn entry_committed_after(
 async fn rewrite_manifest_file(
     ctx: &TaskContext,
     store: &StoreContext,
+    table_url: &Url,
     descriptor: &ManifestFile,
     start_sequence_number: i64,
     start_snapshot_ids: &HashSet<i64>,
@@ -1140,6 +1197,7 @@ async fn rewrite_manifest_file(
         write_staged_object_bytes(
             ctx,
             store,
+            table_url,
             &descriptor.manifest_path,
             source_prefix,
             staging_dir,
@@ -1172,6 +1230,8 @@ fn rewrite_path_bounds(
                 POS_DELETE_FILE_PATH_FIELD_ID,
                 Datum::new(PrimitiveType::String, PrimitiveLiteral::String(rewritten)),
             );
+        } else {
+            bounds.remove(&POS_DELETE_FILE_PATH_FIELD_ID);
         }
     }
     Ok(())
@@ -1181,6 +1241,7 @@ fn rewrite_path_bounds(
 async fn rewrite_manifest_list_file(
     ctx: &TaskContext,
     store: &StoreContext,
+    table_url: &Url,
     snapshot: &Snapshot,
     end_metadata: &TableMetadata,
     manifests: &[ManifestFile],
@@ -1238,6 +1299,7 @@ async fn rewrite_manifest_list_file(
     write_staged_object_bytes(
         ctx,
         store,
+        table_url,
         &snapshot.manifest_list,
         source_prefix,
         staging_dir,
@@ -1251,9 +1313,11 @@ async fn rewrite_manifest_list_file(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn rewrite_position_delete_file(
     ctx: &TaskContext,
     store: &StoreContext,
+    table_url: &Url,
     delete_file: &DataFile,
     source_prefix: &str,
     target_prefix: &str,
@@ -1294,6 +1358,7 @@ async fn rewrite_position_delete_file(
         write_staged_object_bytes(
             ctx,
             store,
+            table_url,
             path,
             source_prefix,
             staging_dir,

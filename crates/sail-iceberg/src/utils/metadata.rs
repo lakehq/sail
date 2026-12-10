@@ -12,12 +12,18 @@ pub async fn metadata_files_for_version(
     store_ctx: &StoreContext,
     version: i32,
 ) -> Result<Vec<String>> {
-    let prefix = object_store::path::Path::from("metadata/");
+    let prefix = object_store::path::Path::from("metadata");
     let mut stream = store_ctx.prefixed.list(Some(&prefix));
     let mut matches = Vec::new();
     while let Some(meta) = stream.next().await {
         let meta = meta.map_err(|e| DataFusionError::External(Box::new(e)))?;
-        if metadata_file_version_from_path(meta.location.as_ref()) == Some(version) {
+        let Some(mut parts) = meta.location.prefix_match(&prefix) else {
+            continue;
+        };
+        let (Some(part), None) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if metadata_file_version_from_path(part.as_ref()) == Some(version) {
             matches.push(meta.location.to_string());
         }
     }
