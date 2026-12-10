@@ -1376,18 +1376,22 @@ mod tests {
             JoinSelection::new().optimize(plan, &ConfigOptions::default())
         }
 
-        fn collect_sorted_rows(batches: &[RecordBatch]) -> Vec<Vec<Option<i32>>> {
+        fn collect_sorted_rows(batches: &[RecordBatch]) -> Result<Vec<Vec<Option<i32>>>> {
             let mut rows = Vec::new();
             for batch in batches {
-                let cols: Vec<&Int32Array> = (0..batch.num_columns())
+                let cols = (0..batch.num_columns())
                     .map(|c| {
                         batch
                             .column(c)
                             .as_any()
                             .downcast_ref::<Int32Array>()
-                            .expect("Int32Array column")
+                            .ok_or_else(|| {
+                                datafusion::common::DataFusionError::Internal(format!(
+                                    "expected Int32Array at column {c}"
+                                ))
+                            })
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 for r in 0..batch.num_rows() {
                     let row = cols
                         .iter()
@@ -1397,7 +1401,7 @@ mod tests {
                 }
             }
             rows.sort();
-            rows
+            Ok(rows)
         }
 
         // R (non-preserved): duplicate keys (1, 1), NULL key, and values that partially satisfy
@@ -1545,7 +1549,7 @@ mod tests {
 
             let expected_batches =
                 collect(Arc::clone(&root), Arc::new(TaskContext::default())).await?;
-            let expected_rows = collect_sorted_rows(&expected_batches);
+            let expected_rows = collect_sorted_rows(&expected_batches)?;
             assert!(
                 !expected_rows.is_empty(),
                 "{join_type:?}: expected non-empty result"
@@ -1553,7 +1557,13 @@ mod tests {
 
             // 1. Dynamic programming enumeration
             let dp_reorder = JoinReorder::default();
-            let dp_plan = dp_reorder.find_and_optimize_regions(Arc::clone(&root))?;
+            let dp_plan = dp_reorder
+                .try_optimize_region(Arc::clone(&root), &InlinedWalks::default())?
+                .ok_or_else(|| {
+                    datafusion::common::DataFusionError::Internal(format!(
+                        "{join_type:?}: expected DP optimization to reconstruct a plan"
+                    ))
+                })?;
             let dp_outcomes = dp_reorder.take_recorded_outcomes();
             assert!(
                 dp_outcomes
@@ -1567,7 +1577,7 @@ mod tests {
             )
             .await?;
             assert_eq!(
-                collect_sorted_rows(&dp_batches),
+                collect_sorted_rows(&dp_batches)?,
                 expected_rows,
                 "{join_type:?}: DP reordered result mismatch"
             );
@@ -1577,7 +1587,13 @@ mod tests {
                 emit_threshold: 1,
                 ..JoinReorderOptions::default()
             });
-            let greedy_plan = greedy_reorder.find_and_optimize_regions(Arc::clone(&root))?;
+            let greedy_plan = greedy_reorder
+                .try_optimize_region(Arc::clone(&root), &InlinedWalks::default())?
+                .ok_or_else(|| {
+                    datafusion::common::DataFusionError::Internal(format!(
+                        "{join_type:?}: expected greedy optimization to reconstruct a plan"
+                    ))
+                })?;
             let greedy_outcomes = greedy_reorder.take_recorded_outcomes();
             assert!(
                 greedy_outcomes
@@ -1591,7 +1607,7 @@ mod tests {
             )
             .await?;
             assert_eq!(
-                collect_sorted_rows(&greedy_batches),
+                collect_sorted_rows(&greedy_batches)?,
                 expected_rows,
                 "{join_type:?}: greedy reordered result mismatch"
             );
