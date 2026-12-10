@@ -32,10 +32,11 @@ impl FileRangeCacheKey {
         Self {
             scoped_path: scoped_path.clone(),
             file_size: meta.size,
-            last_modified_nanos: meta
-                .last_modified
-                .timestamp_nanos_opt()
-                .unwrap_or_else(|| meta.last_modified.timestamp_millis().saturating_mul(1_000_000)),
+            last_modified_nanos: meta.last_modified.timestamp_nanos_opt().unwrap_or_else(|| {
+                meta.last_modified
+                    .timestamp_millis()
+                    .saturating_mul(1_000_000)
+            }),
             e_tag: meta.e_tag.clone(),
             start: range.start,
             end: range.end,
@@ -91,10 +92,7 @@ impl MokaFileRangeCache {
     }
 
     pub(crate) fn insert(&self, key: FileRangeCacheKey, bytes: Bytes) {
-        if self
-            .max_entry_size
-            .is_none_or(|limit| bytes.len() <= limit)
-        {
+        if self.max_entry_size.is_none_or(|limit| bytes.len() <= limit) {
             self.cache.insert(key, bytes);
         }
     }

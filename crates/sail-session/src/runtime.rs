@@ -307,9 +307,7 @@ impl RuntimeEnvFactory {
                 debug!("Using global Delta snapshot cache");
                 Some(
                     self.global_delta_snapshot_cache
-                        .get_or_insert_with(|| {
-                            Arc::new(DeltaSnapshotCache::new(ttl, max_entries))
-                        })
+                        .get_or_insert_with(|| Arc::new(DeltaSnapshotCache::new(ttl, max_entries)))
                         .clone(),
                 )
             }

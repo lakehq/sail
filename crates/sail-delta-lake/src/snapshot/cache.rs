@@ -21,17 +21,18 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use log::debug;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
-use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStoreExt};
 use sail_cache::scope::{
     RouteCachePolicy, SessionExtensionCacheScope, can_cache_after_policy_check,
-    read_route_cache_policy_with_version, try_scoped_path_with_policy,
+    try_scoped_table_path_with_policy, vended_table_cache_scope_with_version,
 };
 use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 use url::Url;
 
 use crate::delta_log::{
-    LogStoreRef, list_delta_log_entries_from, parse_commit_version_from_location,
+    LogStoreRef, complete_checkpoint_file_sets, list_delta_log_entries_from,
+    parse_checkpoint_version_from_location, parse_commit_version_from_location,
+    parse_compacted_json_versions_from_location,
 };
 use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshot, DeltaSnapshotConfig};
 use crate::spec::{DeltaResult, commit_path};
@@ -54,10 +55,11 @@ impl CommitFileFingerprint {
     fn from_meta(meta: &ObjectMeta) -> Self {
         Self {
             size: meta.size,
-            last_modified_nanos: meta
-                .last_modified
-                .timestamp_nanos_opt()
-                .unwrap_or_else(|| meta.last_modified.timestamp_millis().saturating_mul(1_000_000)),
+            last_modified_nanos: meta.last_modified.timestamp_nanos_opt().unwrap_or_else(|| {
+                meta.last_modified
+                    .timestamp_millis()
+                    .saturating_mul(1_000_000)
+            }),
             e_tag: meta.e_tag.clone(),
         }
     }
@@ -128,8 +130,6 @@ impl DeltaSnapshotCache {
 
 struct CacheScopeGuard {
     key: DeltaSnapshotCacheKey,
-    object_store_url: ObjectStoreUrl,
-    raw_path: Path,
     pre_version: u64,
     pre_policy: RouteCachePolicy,
 }
@@ -149,10 +149,9 @@ where
     C: SessionExtensionAccessor + ?Sized,
 {
     let object_store_url = object_store_url_for_table(table_url)?;
-    let raw_path = Path::from(table_url.path().trim_start_matches('/'));
     let scope_ctx = SessionExtensionCacheScope(ctx);
     let (pre_version, pre_policy, scoped_path) =
-        try_scoped_path_with_policy(&object_store_url, &scope_ctx, &raw_path);
+        try_scoped_table_path_with_policy(&object_store_url, &scope_ctx, table_url);
     let scoped_path = scoped_path?;
     Some(CacheScopeGuard {
         key: DeltaSnapshotCacheKey {
@@ -160,8 +159,6 @@ where
             catalog_managed,
             table_id: table_id.map(str::to_string),
         },
-        object_store_url,
-        raw_path,
         pre_version,
         pre_policy,
     })
@@ -239,31 +236,58 @@ where
         {
             let store = log_store.object_store(None);
             if let Ok(entries) = list_delta_log_entries_from(store, *cached_version).await {
-                let mut max_commit_version: Option<i64> = None;
-                let mut cached_version_meta: Option<ObjectMeta> = None;
-                for meta in entries {
-                    if let Some(v) = parse_commit_version_from_location(&meta.location) {
-                        max_commit_version =
-                            Some(max_commit_version.map_or(v, |prev| prev.max(v)));
-                        if v == *cached_version {
-                            cached_version_meta = Some(meta);
+                let session_config = ctx.session_config();
+                let (post_version, post_policy) =
+                    vended_table_cache_scope_with_version(&session_config, table_url);
+                if can_cache_after_policy_check(
+                    guard.pre_version,
+                    &guard.pre_policy,
+                    post_version,
+                    &post_policy,
+                ) {
+                    let mut max_version: Option<i64> = None;
+                    let mut cached_version_meta: Option<ObjectMeta> = None;
+                    let mut checkpoint_candidates: Vec<ObjectMeta> = Vec::new();
+                    for meta in entries {
+                        if let Some(v) = parse_commit_version_from_location(&meta.location) {
+                            max_version = Some(max_version.map_or(v, |prev| prev.max(v)));
+                            if v == *cached_version {
+                                cached_version_meta = Some(meta);
+                            }
+                        } else if parse_checkpoint_version_from_location(&meta.location).is_some() {
+                            checkpoint_candidates.push(meta);
+                        } else if let Some((_, end)) =
+                            parse_compacted_json_versions_from_location(&meta.location)
+                        {
+                            max_version = Some(max_version.map_or(end, |prev| prev.max(end)));
                         }
                     }
-                }
-                let version_unchanged = match version {
-                    None => max_commit_version == Some(*cached_version),
-                    Some(_) => cached_version_meta.is_some(),
-                };
-                if version_unchanged
-                    && cached_version_meta
-                        .as_ref()
-                        .is_some_and(|meta| CommitFileFingerprint::from_meta(meta) == *cached_fp)
-                {
-                    debug!(
-                        "Delta snapshot cache HIT (filesystem) for {} at version {}",
-                        table_url, cached_version
-                    );
-                    return Ok(Arc::clone(&cached.snapshot));
+                    if let Some(checkpoint_version) =
+                        complete_checkpoint_file_sets(checkpoint_candidates)
+                            .into_iter()
+                            .map(|set| set.version())
+                            .max()
+                    {
+                        max_version = Some(
+                            max_version
+                                .map_or(checkpoint_version, |prev| prev.max(checkpoint_version)),
+                        );
+                    }
+                    let version_unchanged = match version {
+                        None => max_version == Some(*cached_version),
+                        Some(_) => cached_version_meta.is_some(),
+                    };
+                    if version_unchanged
+                        && cached_version_meta.as_ref().is_some_and(|meta| {
+                            CommitFileFingerprint::from_meta(meta) == *cached_fp
+                        })
+                    {
+                        debug!(
+                            "Delta snapshot cache HIT (filesystem) for {} at version {}",
+                            table_url, cached_version
+                        );
+                        return Ok(Arc::clone(&cached.snapshot));
+                    }
                 }
             }
         }
@@ -293,12 +317,9 @@ where
         };
 
         if let Some(validator) = validator {
-            let scope_ctx = SessionExtensionCacheScope(ctx);
-            let (post_version, post_policy) = read_route_cache_policy_with_version(
-                &guard.object_store_url,
-                &scope_ctx,
-                &guard.raw_path,
-            );
+            let session_config = ctx.session_config();
+            let (post_version, post_policy) =
+                vended_table_cache_scope_with_version(&session_config, table_url);
             if can_cache_after_policy_check(
                 guard.pre_version,
                 &guard.pre_policy,

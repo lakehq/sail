@@ -890,6 +890,25 @@ pub fn vended_table_cache_scope_with_version(
     vended_table_cache_scope_for_stores(vended.as_deref(), table_url)
 }
 
+/// Returns `(policy_version, RouteCachePolicy, Option<Path>)` for a table root URL in `ctx`,
+/// decoding the URL path via [`Path::from_url_path`] and sampling the subtree/listing-aware
+/// vended route policy so descendant route changes cannot reuse stale table-level cache entries.
+pub fn try_scoped_table_path_with_policy<C: CacheScopeContext + ?Sized>(
+    object_store_url: &ObjectStoreUrl,
+    ctx: &C,
+    table_url: &Url,
+) -> (u64, RouteCachePolicy, Option<Path>) {
+    let vended = ctx.vended_object_stores();
+    let (policy_version, policy) =
+        vended_table_cache_scope_for_stores(vended.as_deref(), table_url);
+    let Ok(decoded_path) = Path::from_url_path(table_url.path()) else {
+        return (policy_version, RouteCachePolicy::Bypass, None);
+    };
+    let scoped = resolve_cache_scope(object_store_url, ctx, &policy)
+        .map(|scope| prefixed(PathPart::from(scope.as_ref()), &decoded_path));
+    (policy_version, policy, scoped)
+}
+
 /// Pre-encoded object-store cache scope shared by Parquet metadata helpers.
 #[derive(Clone)]
 struct FileMetadataScope {
@@ -1151,7 +1170,12 @@ impl AsyncFileReader for ScopedParquetFileReader {
             let Some(cache) = self.range_cache.as_ref() else {
                 return self.inner.get_bytes(range).await;
             };
-            if self.scope.object_store_url.as_str().starts_with("memory://") {
+            if self
+                .scope
+                .object_store_url
+                .as_str()
+                .starts_with("memory://")
+            {
                 return self.inner.get_bytes(range).await;
             }
             let (pre_version, pre_policy, pre_cold) =
@@ -1196,7 +1220,13 @@ impl AsyncFileReader for ScopedParquetFileReader {
             let Some(cache) = self.range_cache.as_ref() else {
                 return self.inner.get_byte_ranges(ranges).await;
             };
-            if ranges.is_empty() || self.scope.object_store_url.as_str().starts_with("memory://") {
+            if ranges.is_empty()
+                || self
+                    .scope
+                    .object_store_url
+                    .as_str()
+                    .starts_with("memory://")
+            {
                 return self.inner.get_byte_ranges(ranges).await;
             }
             let (pre_version, pre_policy, pre_cold) =

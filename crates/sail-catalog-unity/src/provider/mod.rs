@@ -1082,14 +1082,38 @@ impl CatalogProvider for UnityCatalogProvider {
         if let Ok((catalog_name, schema_name)) = self.get_catalog_and_schema_name(database)
             && self.is_delta_v1_latched(&catalog_name)
         {
-            let load_fut = self.send_delta_with_resends(|client| {
+            let mut get_fut = std::pin::pin!(self.get_table(database, table));
+            let mut load_fut = std::pin::pin!(self.send_delta_with_resends(|client| {
                 let catalog_name = catalog_name.clone();
                 let schema_name = schema_name.clone();
                 let table = table.to_string();
                 async move { client.load_table(catalog_name, schema_name, table).await }
-            });
-            let (status_res, load_res) = tokio::join!(self.get_table(database, table), load_fut);
-            let status = status_res?;
+            }));
+            let mut prefetched_res = None;
+            let status = loop {
+                tokio::select! {
+                    res = &mut get_fut => break res?,
+                    res = &mut load_fut, if prefetched_res.is_none() => {
+                        prefetched_res = Some(res);
+                    }
+                }
+            };
+            ensure_table_access(&status)?;
+            let preview = resolve_lakehouse_table_status(
+                self.get_name(),
+                request.catalog_table.clone(),
+                &status,
+                request.operation,
+                &self.lakehouse_capabilities(),
+            );
+            if preview.execution.commit != CommitAuthority::DeltaRatifiedCommit {
+                // Drop `load_fut` immediately without awaiting it for non-Delta or external tables.
+                return Ok((status, preview));
+            }
+            let load_res = match prefetched_res {
+                Some(res) => res,
+                None => load_fut.await,
+            };
             let prefetched = match load_res {
                 Ok(Ok(response)) => Some(ProbedTable::Response(Box::new(response.inner))),
                 Ok(Err(err)) => Some(ProbedTable::Error(Box::new(err))),
