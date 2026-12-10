@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: S608
 
+import csv
 import json
 import shutil
 from pathlib import Path
@@ -15,15 +16,16 @@ from pysail.tests._dev.spark.iceberg.utils import _local_file_path
 def _execute_copy_plan(file_list_location: str) -> list[tuple[str, str]]:
     file_list_path = _local_file_path(file_list_location)
     pairs = []
-    for line in file_list_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        source, target = line.split(",", 1)
-        src_path = _local_file_path(source)
-        dst_path = _local_file_path(target)
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_path, dst_path)
-        pairs.append((source, target))
+    with file_list_path.open("r", encoding="utf-8", newline="") as handle:
+        for row in csv.reader(handle):
+            if not row:
+                continue
+            source, target = row
+            src_path = _local_file_path(source)
+            dst_path = _local_file_path(target)
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_path, dst_path)
+            pairs.append((source, target))
     return pairs
 
 
@@ -162,7 +164,7 @@ def test_rewrite_table_path_incremental_start_and_end_version(spark, tmp_path):
     src_name = "rtp_src_inc"
     dst_name = "rtp_dst_inc"
     src_path = tmp_path / "src_inc" / src_name
-    dst_path = tmp_path / "dst_inc" / dst_name
+    dst_path = tmp_path / "dst_inc_longer_target_prefix" / dst_name
     src_uri = src_path.as_uri()
     dst_uri = dst_path.as_uri()
 
@@ -237,6 +239,8 @@ def test_rewrite_table_path_incremental_start_and_end_version(spark, tmp_path):
         )
         rows = sorted(r.id for r in spark.sql(f"SELECT id FROM {dst_name}").collect())
         assert rows == [1, 2, 3]
+        for manifest in spark.table(f"{dst_name}.manifests").collect():
+            assert manifest.length == _local_file_path(manifest.path).stat().st_size
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
         spark.sql(f"DROP TABLE IF EXISTS {src_name}")
@@ -319,7 +323,8 @@ def test_rewrite_table_path_with_statistics(spark, tmp_path):
     )
     try:
         spark.sql(f"INSERT INTO {name} VALUES (1, 10), (2, 20)")
-        table_stat = spark.sql(f"CALL system.compute_table_stats('{name}')").first().statistics_file
+        table_stat_1 = spark.sql(f"CALL system.compute_table_stats('{name}')").first().statistics_file
+        table_stat_2 = spark.sql(f"CALL system.compute_table_stats('{name}')").first().statistics_file
         part_stat = spark.sql(f"CALL system.compute_partition_stats('{name}')").first().partition_statistics_file
 
         row = spark.sql(
@@ -335,7 +340,8 @@ def test_rewrite_table_path_with_statistics(spark, tmp_path):
         assert row is not None
         pairs = _execute_copy_plan(row.file_list_location)
         sources = {src for src, _ in pairs}
-        assert table_stat in sources
+        assert table_stat_1 in sources
+        assert table_stat_2 in sources
         assert part_stat in sources
 
         target_meta = json.loads((dst_path / "metadata" / row.latest_version).read_text(encoding="utf-8"))
@@ -385,6 +391,10 @@ def test_rewrite_table_path_validation_errors(spark, tmp_path):
             (
                 f"CALL system.rewrite_table_path(table => '{name}', source_prefix => '{escape_sql_string_literal(src_uri)}', target_prefix => '{escape_sql_string_literal(dst_uri)}', staging_location => '')",
                 "Staging location.*cannot be empty",
+            ),
+            (
+                f"CALL system.rewrite_table_path(table => '{name}', source_prefix => '{escape_sql_string_literal(src_uri)}', target_prefix => '{escape_sql_string_literal(dst_uri)}', staging_location => '{escape_sql_string_literal(src_uri)}')",
+                "Staging location cannot be the same as source prefix",
             ),
             (
                 f"CALL system.rewrite_table_path('{name}', 'file:///wrong/prefix', '{escape_sql_string_literal(dst_uri)}')",

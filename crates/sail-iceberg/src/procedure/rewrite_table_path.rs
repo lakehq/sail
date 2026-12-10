@@ -20,7 +20,10 @@ use url::Url;
 use uuid::Uuid;
 
 use super::arguments::{optional_bool, optional_string, required_string};
-use super::manifest::{MAX_ENTRIES, MAX_INPUT_BYTES, read_all_entries};
+use super::manifest::{
+    MAX_ENTRIES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, missing_counts, populate_counts,
+    read_all_entries,
+};
 use super::table::ProcedureTable;
 use crate::catalog_support::commit::{CatalogTableInfo, IcebergCatalogCommitCoordinator};
 use crate::io::puffin::{PUFFIN_MAGIC, append_puffin_footer};
@@ -31,9 +34,9 @@ use crate::lake_source::{
 };
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::{
-    DataContentType, DataFile, DataFileFormat, Datum, ManifestContentType, ManifestEntry,
-    ManifestFile, ManifestStatus, ManifestWriter, PrimitiveLiteral, PrimitiveType, Snapshot,
-    TableMetadata,
+    DataContentType, DataFile, DataFileFormat, Datum, FormatVersion, ManifestContentType,
+    ManifestEntry, ManifestFile, ManifestStatus, ManifestWriter, PrimitiveLiteral, PrimitiveType,
+    Snapshot, TableMetadata,
 };
 use crate::table::metadata_loader::{
     decode_metadata_file, encode_metadata_file, table_metadata_location,
@@ -51,12 +54,45 @@ const WRITE_METADATA_LOCATION_PROPERTY: &str = "write.metadata.path";
 const POS_DELETE_FILE_PATH_COL: &str = "file_path";
 const POS_DELETE_POS_COL: &str = "pos";
 const POS_DELETE_ROW_COL: &str = "row";
+// Reserved Iceberg metadata field IDs: file_path = i32::MAX - 101, pos = i32::MAX - 102,
+// row = i32::MAX - 103.
 const POS_DELETE_FILE_PATH_FIELD_ID: i32 = 2147483546;
 const POS_DELETE_FILE_PATH_FIELD_ID_STR: &str = "2147483546";
-const POS_DELETE_POS_FIELD_ID_STR: &str = "2147483547";
-const POS_DELETE_ROW_FIELD_ID_STR: &str = "2147483548";
+const POS_DELETE_POS_FIELD_ID_STR: &str = "2147483545";
+const POS_DELETE_ROW_FIELD_ID_STR: &str = "2147483544";
 
 const PUFFIN_FLAG_FOOTER_COMPRESSED: u32 = 1;
+
+struct PayloadBudget {
+    remaining_input_bytes: u64,
+    max_output_bytes: usize,
+}
+
+impl PayloadBudget {
+    fn new(max_input_bytes: u64, max_output_bytes: usize) -> Self {
+        Self {
+            remaining_input_bytes: max_input_bytes,
+            max_output_bytes,
+        }
+    }
+
+    fn consume_input(&mut self, bytes: u64) -> Result<()> {
+        self.remaining_input_bytes =
+            self.remaining_input_bytes
+                .checked_sub(bytes)
+                .ok_or_else(|| {
+                    DataFusionError::Execution("Delete file input byte limit exceeded".into())
+                })?;
+        Ok(())
+    }
+
+    fn check_output(&self, bytes: usize) -> Result<()> {
+        if bytes > self.max_output_bytes {
+            return exec_err!("Delete file output byte limit exceeded");
+        }
+        Ok(())
+    }
+}
 
 struct RewriteTablePathArgs {
     source_prefix: String,
@@ -176,6 +212,15 @@ pub(super) async fn execute(
         }
     };
 
+    if staging_dir == maybe_append_file_separator(&args.source_prefix)
+        || same_object_location(ctx, &store, &staging_dir, &args.source_prefix).await?
+    {
+        return plan_err!(
+            "Staging location cannot be the same as source prefix ({})",
+            args.source_prefix
+        );
+    }
+
     let start_metadata = match &start_version_path {
         Some(path) => Some(read_table_metadata(ctx, &store, path).await?),
         None => None,
@@ -196,8 +241,9 @@ pub(super) async fn execute(
     }
 
     let mut copy_plan: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut rewritten_statistics_paths: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Rebuild version files to staging.
+    // 1. Rebuild version files to staging and collect statistics paths from all rewritten versions.
     rewrite_version_files(
         ctx,
         &store,
@@ -208,6 +254,7 @@ pub(super) async fn execute(
         &args.target_prefix,
         &staging_dir,
         &mut copy_plan,
+        &mut rewritten_statistics_paths,
     )
     .await?;
 
@@ -231,10 +278,12 @@ pub(super) async fn execute(
         .filter(|snapshot| !start_snapshot_ids.contains(&snapshot.snapshot_id))
         .collect();
 
-    // 2. Read manifest lists of all valid snapshots and collect manifests to rewrite.
+    // 2. Read manifest lists of all valid snapshots and partition into newly rewritten vs reused.
     let mut read_budget = ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES);
+    let mut payload_budget = PayloadBudget::new(MAX_INPUT_BYTES, MAX_OUTPUT_BYTES);
     let mut snapshot_manifests: HashMap<i64, Vec<ManifestFile>> = HashMap::new();
     let mut manifests_to_rewrite: BTreeMap<String, ManifestFile> = BTreeMap::new();
+    let mut reused_manifests: BTreeMap<String, ManifestFile> = BTreeMap::new();
 
     for snapshot in &valid_snapshots {
         if snapshot.manifest_list.is_empty() && snapshot.manifests.is_none() {
@@ -248,12 +297,19 @@ pub(super) async fn execute(
                 manifests_to_rewrite
                     .entry(mf.manifest_path.clone())
                     .or_insert_with(|| mf.clone());
+            } else {
+                reused_manifests
+                    .entry(mf.manifest_path.clone())
+                    .or_insert_with(|| mf.clone());
             }
         }
         snapshot_manifests.insert(snapshot.snapshot_id, entries);
     }
+    for path in manifests_to_rewrite.keys() {
+        reused_manifests.remove(path);
+    }
 
-    // 3. Collect distinct position delete files from delete manifests and rewrite them to staging.
+    // 3. Collect distinct position delete files from newly rewritten delete manifests and rewrite them to staging.
     let mut delete_files_by_identity: HashMap<(String, Option<i64>, Option<i64>), DataFile> =
         HashMap::new();
     for mf in manifests_to_rewrite.values() {
@@ -300,16 +356,50 @@ pub(super) async fn execute(
             &args.source_prefix,
             &args.target_prefix,
             &staging_dir,
+            true,
+            &mut payload_budget,
         )
         .await?;
         rewritten_delete_file_sizes.insert(source_path, rewritten_size);
     }
 
-    // 4. Rebuild manifest files to staging.
-    let mut rewritten_manifest_lengths: HashMap<String, i64> =
-        HashMap::with_capacity(manifests_to_rewrite.len());
+    // Also measure rewritten delete file sizes for reused delete manifests (without staging them)
+    // so reused manifest lengths match the previously rewritten target files.
+    for mf in reused_manifests.values() {
+        if mf.content != ManifestContentType::Deletes {
+            continue;
+        }
+        let (_, entries) = read_all_entries(&store, mf, &mut read_budget).await?;
+        for entry in entries {
+            if matches!(
+                entry.status,
+                ManifestStatus::Added | ManifestStatus::Existing
+            ) && entry.data_file.content == DataContentType::PositionDeletes
+                && !rewritten_delete_file_sizes.contains_key(&entry.data_file.file_path)
+            {
+                let rewritten_size = rewrite_position_delete_file(
+                    ctx,
+                    &store,
+                    &entry.data_file,
+                    &args.source_prefix,
+                    &args.target_prefix,
+                    &staging_dir,
+                    false,
+                    &mut payload_budget,
+                )
+                .await?;
+                rewritten_delete_file_sizes.insert(entry.data_file.file_path, rewritten_size);
+            }
+        }
+    }
+
+    // 4. Rebuild manifest files to staging (and compute rewritten lengths/counts for reused manifests).
+    let mut manifest_lengths: HashMap<String, i64> =
+        HashMap::with_capacity(manifests_to_rewrite.len() + reused_manifests.len());
+    let mut manifest_entries_for_counts: HashMap<String, Vec<ManifestEntry>> = HashMap::new();
+
     for mf in manifests_to_rewrite.values() {
-        let rewritten_len = rewrite_manifest_file(
+        let (rewritten_len, entries) = rewrite_manifest_file(
             ctx,
             &store,
             mf,
@@ -319,15 +409,44 @@ pub(super) async fn execute(
             &args.target_prefix,
             &staging_dir,
             &rewritten_delete_file_sizes,
+            true,
             &mut read_budget,
             &mut copy_plan,
         )
         .await?;
-        rewritten_manifest_lengths.insert(mf.manifest_path.clone(), rewritten_len);
+        manifest_lengths.insert(mf.manifest_path.clone(), rewritten_len);
+        if end_metadata.format_version >= FormatVersion::V2 && missing_counts(mf) {
+            manifest_entries_for_counts.insert(mf.manifest_path.clone(), entries);
+        }
+    }
+
+    for mf in reused_manifests.values() {
+        let mut ignored_copy_plan = BTreeSet::new();
+        let (rewritten_len, entries) = rewrite_manifest_file(
+            ctx,
+            &store,
+            mf,
+            start_sequence_number,
+            &start_snapshot_ids,
+            &args.source_prefix,
+            &args.target_prefix,
+            &staging_dir,
+            &rewritten_delete_file_sizes,
+            false,
+            &mut read_budget,
+            &mut ignored_copy_plan,
+        )
+        .await?;
+        manifest_lengths.insert(mf.manifest_path.clone(), rewritten_len);
+        if end_metadata.format_version >= FormatVersion::V2 && missing_counts(mf) {
+            manifest_entries_for_counts.insert(mf.manifest_path.clone(), entries);
+        }
     }
 
     let rewritten_manifest_file_paths_count = i32::try_from(manifests_to_rewrite.len())
         .map_err(|_| DataFusionError::Execution("Rewritten manifest file count overflow".into()))?;
+    let rewritten_manifest_paths: HashSet<&str> =
+        manifests_to_rewrite.keys().map(String::as_str).collect();
 
     // 5. Rebuild manifest-list files to staging.
     for snapshot in &valid_snapshots {
@@ -340,7 +459,7 @@ pub(super) async fn execute(
                             args.source_prefix
                         );
                     }
-                    if rewritten_manifest_lengths.contains_key(path) {
+                    if rewritten_manifest_paths.contains(path.as_str()) {
                         copy_plan.insert((
                             staging_path(path, &args.source_prefix, &staging_dir)?,
                             new_path(path, &args.source_prefix, &args.target_prefix)?,
@@ -359,7 +478,9 @@ pub(super) async fn execute(
             snapshot,
             &end_metadata,
             entries,
-            &rewritten_manifest_lengths,
+            &manifest_lengths,
+            &rewritten_manifest_paths,
+            &manifest_entries_for_counts,
             &args.source_prefix,
             &args.target_prefix,
             &staging_dir,
@@ -368,10 +489,10 @@ pub(super) async fn execute(
         .await?;
     }
 
-    // 6. Add statistics files copy plan for end version (excluding those already in start version).
+    // 6. Add statistics files copy plan for every rewritten version (excluding those in start version).
     add_statistics_copy_plan(
         start_metadata.as_ref(),
-        &end_metadata,
+        &rewritten_statistics_paths,
         &args.source_prefix,
         &args.target_prefix,
         &mut copy_plan,
@@ -382,9 +503,9 @@ pub(super) async fn execute(
         let file_list_path = format!("{staging_dir}{RESULT_LOCATION}");
         let mut csv = String::new();
         for (source, target) in &copy_plan {
-            csv.push_str(source);
+            csv.push_str(&format_csv_field(source));
             csv.push(',');
-            csv.push_str(target);
+            csv.push_str(&format_csv_field(target));
             csv.push('\n');
         }
         write_object_bytes(ctx, &store, &file_list_path, csv.into_bytes()).await?;
@@ -464,6 +585,24 @@ async fn resolve_io(
     }
 }
 
+async fn same_object_location(
+    ctx: &TaskContext,
+    table_store: &StoreContext,
+    left: &str,
+    right: &str,
+) -> Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    let Ok((left_store, left_path)) = resolve_io(ctx, table_store, left).await else {
+        return Ok(false);
+    };
+    let Ok((right_store, right_path)) = resolve_io(ctx, table_store, right).await else {
+        return Ok(false);
+    };
+    Ok(Arc::ptr_eq(&left_store, &right_store) && left_path == right_path)
+}
+
 async fn object_exists(
     ctx: &TaskContext,
     table_store: &StoreContext,
@@ -495,6 +634,24 @@ async fn read_object_bytes(
         .map_err(|error| DataFusionError::External(Box::new(error)))
 }
 
+async fn read_object_bytes_bounded(
+    ctx: &TaskContext,
+    table_store: &StoreContext,
+    location: &str,
+    budget: &mut PayloadBudget,
+) -> Result<Bytes> {
+    let (store, path) = resolve_io(ctx, table_store, location).await?;
+    let result = store
+        .get(&path)
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    budget.consume_input(result.meta.size)?;
+    result
+        .bytes()
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))
+}
+
 async fn write_object_bytes(
     ctx: &TaskContext,
     table_store: &StoreContext,
@@ -507,6 +664,19 @@ async fn write_object_bytes(
         .await
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     Ok(())
+}
+
+async fn write_staged_object_bytes(
+    ctx: &TaskContext,
+    table_store: &StoreContext,
+    source_location: &str,
+    staged_location: &str,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    if same_object_location(ctx, table_store, source_location, staged_location).await? {
+        return plan_err!("Staging location cannot overwrite source file {source_location}");
+    }
+    write_object_bytes(ctx, table_store, staged_location, bytes).await
 }
 
 async fn read_table_metadata(
@@ -556,6 +726,15 @@ fn metadata_directory(current_metadata_location: &str) -> Result<String> {
     Ok(dir.to_string())
 }
 
+fn collect_metadata_statistics_paths(metadata: &TableMetadata, out: &mut BTreeSet<String>) {
+    for stat in &metadata.statistics {
+        out.insert(stat.statistics_path.clone());
+    }
+    for stat in &metadata.partition_statistics {
+        out.insert(stat.statistics_path.clone());
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn rewrite_version_files(
     ctx: &TaskContext,
@@ -567,7 +746,9 @@ async fn rewrite_version_files(
     target_prefix: &str,
     staging_dir: &str,
     copy_plan: &mut BTreeSet<(String, String)>,
+    statistics_paths: &mut BTreeSet<String>,
 ) -> Result<()> {
+    collect_metadata_statistics_paths(end_metadata, statistics_paths);
     rewrite_version_file(
         ctx,
         store,
@@ -593,6 +774,7 @@ async fn rewrite_version_files(
 
     for version_path in previous_paths {
         let metadata = read_table_metadata(ctx, store, &version_path).await?;
+        collect_metadata_statistics_paths(&metadata, statistics_paths);
         rewrite_version_file(
             ctx,
             store,
@@ -626,7 +808,7 @@ async fn rewrite_version_file(
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let encoded = encode_metadata_file(&staged, &json)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    write_object_bytes(ctx, store, &staged, encoded).await?;
+    write_staged_object_bytes(ctx, store, version_file_path, &staged, encoded).await?;
     copy_plan.insert((
         staged,
         new_path(version_file_path, source_prefix, target_prefix)?,
@@ -685,7 +867,7 @@ fn replace_metadata_paths(
 
 fn add_statistics_copy_plan(
     start_metadata: Option<&TableMetadata>,
-    end_metadata: &TableMetadata,
+    rewritten_statistics_paths: &BTreeSet<String>,
     source_prefix: &str,
     target_prefix: &str,
     copy_plan: &mut BTreeSet<(String, String)>,
@@ -706,19 +888,11 @@ fn add_statistics_copy_plan(
         })
         .unwrap_or_default();
 
-    for stat in &end_metadata.statistics {
-        if !start_stat_paths.contains(stat.statistics_path.as_str()) {
+    for stat_path in rewritten_statistics_paths {
+        if !start_stat_paths.contains(stat_path.as_str()) {
             copy_plan.insert((
-                stat.statistics_path.clone(),
-                new_path(&stat.statistics_path, source_prefix, target_prefix)?,
-            ));
-        }
-    }
-    for stat in &end_metadata.partition_statistics {
-        if !start_stat_paths.contains(stat.statistics_path.as_str()) {
-            copy_plan.insert((
-                stat.statistics_path.clone(),
-                new_path(&stat.statistics_path, source_prefix, target_prefix)?,
+                stat_path.clone(),
+                new_path(stat_path, source_prefix, target_prefix)?,
             ));
         }
     }
@@ -763,15 +937,17 @@ async fn rewrite_manifest_file(
     target_prefix: &str,
     staging_dir: &str,
     rewritten_delete_file_sizes: &HashMap<String, u64>,
+    stage_output: bool,
     read_budget: &mut ManifestReadBudget,
     copy_plan: &mut BTreeSet<(String, String)>,
-) -> Result<i64> {
+) -> Result<(i64, Vec<ManifestEntry>)> {
     let (manifest_metadata, entries) = read_all_entries(store, descriptor, read_budget).await?;
     let mut writer = ManifestWriter::new(
         Some(descriptor.added_snapshot_id),
         descriptor.key_metadata.clone(),
         manifest_metadata,
     );
+    let mut rewritten_entries = Vec::with_capacity(entries.len());
 
     for mut entry in entries {
         let source_file_path = entry.data_file.file_path.clone();
@@ -796,8 +972,9 @@ async fn rewrite_manifest_file(
             entry.status,
             ManifestStatus::Added | ManifestStatus::Existing
         );
-        let in_copy_plan =
-            is_live && entry_committed_after(&entry, start_sequence_number, start_snapshot_ids);
+        let in_copy_plan = stage_output
+            && is_live
+            && entry_committed_after(&entry, start_sequence_number, start_snapshot_ids);
 
         match entry.data_file.content {
             DataContentType::Data => {
@@ -829,17 +1006,28 @@ async fn rewrite_manifest_file(
             }
         }
 
+        rewritten_entries.push(entry.clone());
         writer.add_entry(entry);
     }
 
     let bytes = writer
-        .to_avro_bytes_v2()
+        .to_avro_bytes_with_limit(MAX_OUTPUT_BYTES)
         .map_err(DataFusionError::Execution)?;
     let rewritten_len = i64::try_from(bytes.len())
         .map_err(|_| DataFusionError::Execution("Rewritten manifest size overflow".into()))?;
-    let staged_manifest_path = staging_path(&descriptor.manifest_path, source_prefix, staging_dir)?;
-    write_object_bytes(ctx, store, &staged_manifest_path, bytes).await?;
-    Ok(rewritten_len)
+    if stage_output {
+        let staged_manifest_path =
+            staging_path(&descriptor.manifest_path, source_prefix, staging_dir)?;
+        write_staged_object_bytes(
+            ctx,
+            store,
+            &descriptor.manifest_path,
+            &staged_manifest_path,
+            bytes,
+        )
+        .await?;
+    }
+    Ok((rewritten_len, rewritten_entries))
 }
 
 fn rewrite_path_bounds(
@@ -876,7 +1064,9 @@ async fn rewrite_manifest_list_file(
     snapshot: &Snapshot,
     end_metadata: &TableMetadata,
     manifests: &[ManifestFile],
-    rewritten_manifest_lengths: &HashMap<String, i64>,
+    manifest_lengths: &HashMap<String, i64>,
+    rewritten_manifest_paths: &HashSet<&str>,
+    manifest_entries_for_counts: &HashMap<String, Vec<ManifestEntry>>,
     source_prefix: &str,
     target_prefix: &str,
     staging_dir: &str,
@@ -893,8 +1083,16 @@ async fn rewrite_manifest_list_file(
         let target_mf_path = new_path(&mf.manifest_path, source_prefix, target_prefix)?;
         let mut new_mf = mf.clone();
         new_mf.manifest_path = target_mf_path.clone();
-        if let Some(&new_length) = rewritten_manifest_lengths.get(&mf.manifest_path) {
+        if let Some(&new_length) = manifest_lengths.get(&mf.manifest_path) {
             new_mf.manifest_length = new_length;
+        }
+        if end_metadata.format_version >= FormatVersion::V2
+            && missing_counts(&new_mf)
+            && let Some(entries) = manifest_entries_for_counts.get(&mf.manifest_path)
+        {
+            populate_counts(&mut new_mf, entries)?;
+        }
+        if rewritten_manifest_paths.contains(mf.manifest_path.as_str()) {
             copy_plan.insert((
                 staging_path(&mf.manifest_path, source_prefix, staging_dir)?,
                 target_mf_path,
@@ -904,17 +1102,20 @@ async fn rewrite_manifest_list_file(
     }
 
     let bytes = writer
-        .to_bytes_with_context(ManifestListWriteContext {
-            version: end_metadata.format_version,
-            snapshot_id: snapshot.snapshot_id,
-            parent_snapshot_id: snapshot.parent_snapshot_id,
-            sequence_number: snapshot.sequence_number,
-            first_row_id: snapshot.first_row_id,
-        })
+        .to_bytes_with_context_and_limit(
+            ManifestListWriteContext {
+                version: end_metadata.format_version,
+                snapshot_id: snapshot.snapshot_id,
+                parent_snapshot_id: snapshot.parent_snapshot_id,
+                sequence_number: snapshot.sequence_number,
+                first_row_id: snapshot.first_row_id,
+            },
+            MAX_OUTPUT_BYTES,
+        )
         .map_err(DataFusionError::Execution)?;
 
     let staged_ml_path = staging_path(&snapshot.manifest_list, source_prefix, staging_dir)?;
-    write_object_bytes(ctx, store, &staged_ml_path, bytes).await?;
+    write_staged_object_bytes(ctx, store, &snapshot.manifest_list, &staged_ml_path, bytes).await?;
     copy_plan.insert((
         staged_ml_path,
         new_path(&snapshot.manifest_list, source_prefix, target_prefix)?,
@@ -929,21 +1130,29 @@ async fn rewrite_position_delete_file(
     source_prefix: &str,
     target_prefix: &str,
     staging_dir: &str,
+    stage_output: bool,
+    payload_budget: &mut PayloadBudget,
 ) -> Result<u64> {
     let path = &delete_file.file_path;
     if !path.starts_with(source_prefix) {
         return plan_err!("Expected delete file {path} to start with prefix: {source_prefix}");
     }
-    let staged_path = staging_path(path, source_prefix, staging_dir)?;
-    let raw_bytes = read_object_bytes(ctx, store, path).await?;
+    let raw_bytes = read_object_bytes_bounded(ctx, store, path, payload_budget).await?;
 
     let rewritten_bytes = match delete_file.file_format {
-        DataFileFormat::Puffin => {
-            rewrite_puffin_dv_bytes(&raw_bytes, source_prefix, target_prefix)?
-        }
-        DataFileFormat::Parquet => {
-            rewrite_parquet_position_delete_bytes(&raw_bytes, path, source_prefix, target_prefix)?
-        }
+        DataFileFormat::Puffin => rewrite_puffin_dv_bytes(
+            &raw_bytes,
+            source_prefix,
+            target_prefix,
+            payload_budget.max_output_bytes,
+        )?,
+        DataFileFormat::Parquet => rewrite_parquet_position_delete_bytes(
+            &raw_bytes,
+            path,
+            source_prefix,
+            target_prefix,
+            payload_budget.max_output_bytes,
+        )?,
         other => {
             return not_impl_err!(
                 "rewrite_table_path does not support {other:?} position delete files"
@@ -951,8 +1160,12 @@ async fn rewrite_position_delete_file(
         }
     };
 
+    payload_budget.check_output(rewritten_bytes.len())?;
     let rewritten_len = rewritten_bytes.len() as u64;
-    write_object_bytes(ctx, store, &staged_path, rewritten_bytes).await?;
+    if stage_output {
+        let staged_path = staging_path(path, source_prefix, staging_dir)?;
+        write_staged_object_bytes(ctx, store, path, &staged_path, rewritten_bytes).await?;
+    }
     Ok(rewritten_len)
 }
 
@@ -960,6 +1173,7 @@ fn rewrite_puffin_dv_bytes(
     bytes: &[u8],
     source_prefix: &str,
     target_prefix: &str,
+    max_output_bytes: usize,
 ) -> Result<Vec<u8>> {
     if bytes.len() < 20 || &bytes[..4] != PUFFIN_MAGIC || &bytes[bytes.len() - 4..] != PUFFIN_MAGIC
     {
@@ -1020,7 +1234,14 @@ fn rewrite_puffin_dv_bytes(
         }
     }
 
-    let mut out = Vec::with_capacity(bytes.len() + 64);
+    if footer_magic_start > max_output_bytes {
+        return exec_err!("Delete file output byte limit exceeded");
+    }
+    let mut out = Vec::with_capacity(
+        footer_magic_start
+            .saturating_add(footer_size)
+            .saturating_add(64),
+    );
     out.extend_from_slice(&bytes[..footer_magic_start]);
     if let Some(object) = footer.as_object()
         && object.len() == 1
@@ -1037,6 +1258,9 @@ fn rewrite_puffin_dv_bytes(
         out.extend_from_slice(&new_footer_size.to_le_bytes());
         out.extend_from_slice(&[0; 4]);
         out.extend_from_slice(PUFFIN_MAGIC);
+    }
+    if out.len() > max_output_bytes {
+        return exec_err!("Delete file output byte limit exceeded");
     }
     Ok(out)
 }
@@ -1076,6 +1300,7 @@ fn rewrite_parquet_position_delete_bytes(
     delete_file_path: &str,
     source_prefix: &str,
     target_prefix: &str,
+    max_output_bytes: usize,
 ) -> Result<Vec<u8>> {
     let reader = ParquetRecordBatchReaderBuilder::try_new(raw_bytes.clone())
         .map_err(|error| DataFusionError::External(Box::new(error)))?
@@ -1170,12 +1395,25 @@ fn rewrite_parquet_position_delete_bytes(
         arrow_writer
             .write(&out_batch)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if arrow_writer
+            .bytes_written()
+            .saturating_add(arrow_writer.in_progress_size())
+            > max_output_bytes
+        {
+            return exec_err!("Delete file output byte limit exceeded");
+        }
     }
 
     match writer {
-        Some(arrow_writer) => arrow_writer
-            .into_inner()
-            .map_err(|error| DataFusionError::External(Box::new(error))),
+        Some(arrow_writer) => {
+            let out = arrow_writer
+                .into_inner()
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            if out.len() > max_output_bytes {
+                return exec_err!("Delete file output byte limit exceeded");
+            }
+            Ok(out)
+        }
         None => Ok(Vec::new()),
     }
 }
@@ -1200,6 +1438,23 @@ fn extract_string_value<'a>(
     exec_err!(
         "Position-delete file {delete_file_path} '{POS_DELETE_FILE_PATH_COL}' column must be string"
     )
+}
+
+fn format_csv_field(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        let mut escaped = String::with_capacity(field.len() + 2);
+        escaped.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                escaped.push('"');
+            }
+            escaped.push(ch);
+        }
+        escaped.push('"');
+        escaped
+    } else {
+        field.to_string()
+    }
 }
 
 pub(super) fn maybe_append_file_separator(path: &str) -> String {
@@ -1310,7 +1565,44 @@ mod tests {
     }
 
     #[test]
-    fn puffin_dv_rewrite_updates_referenced_data_file_and_preserves_blobs() {
+    fn csv_field_escaping_handles_commas_and_quotes() {
+        assert_eq!(
+            format_csv_field("s3://bucket/table/data/a.parquet"),
+            "s3://bucket/table/data/a.parquet"
+        );
+        assert_eq!(
+            format_csv_field("s3://bucket/src,warehouse/table/data/a.parquet"),
+            "\"s3://bucket/src,warehouse/table/data/a.parquet\""
+        );
+        assert_eq!(
+            format_csv_field("s3://bucket/a\"b/c.parquet"),
+            "\"s3://bucket/a\"\"b/c.parquet\""
+        );
+    }
+
+    #[test]
+    fn position_delete_schema_uses_reserved_iceberg_field_ids() {
+        let schema = position_delete_arrow_schema();
+        assert_eq!(
+            schema
+                .field(0)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("2147483546")
+        );
+        assert_eq!(
+            schema
+                .field(1)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("2147483545")
+        );
+    }
+
+    #[test]
+    fn puffin_dv_rewrite_updates_referenced_data_file_and_enforces_budget() {
         let mut original = PUFFIN_MAGIC.to_vec();
         let blob_payload = b"dummy-roaring-bitmap-payload";
         let offset = original.len();
@@ -1332,9 +1624,18 @@ mod tests {
         )
         .expect("append footer");
 
-        let rewritten =
-            rewrite_puffin_dv_bytes(&original, "file:///src/tbl", "file:///dst/new_tbl")
-                .expect("rewrite puffin");
+        assert!(
+            rewrite_puffin_dv_bytes(&original, "file:///src/tbl", "file:///dst/new_tbl", 16)
+                .is_err()
+        );
+
+        let rewritten = rewrite_puffin_dv_bytes(
+            &original,
+            "file:///src/tbl",
+            "file:///dst/new_tbl",
+            MAX_OUTPUT_BYTES,
+        )
+        .expect("rewrite puffin");
         assert_eq!(&rewritten[..4], PUFFIN_MAGIC);
         assert_eq!(&rewritten[rewritten.len() - 4..], PUFFIN_MAGIC);
         assert_eq!(
@@ -1378,12 +1679,25 @@ mod tests {
             writer.write(&batch).expect("write");
             writer.close().expect("close");
         }
+        let raw_bytes = Bytes::from(buf);
+
+        assert!(
+            rewrite_parquet_position_delete_bytes(
+                &raw_bytes,
+                "file:///src/tbl/data/del.parquet",
+                "file:///src/tbl",
+                "file:///dst/tbl",
+                16,
+            )
+            .is_err()
+        );
 
         let rewritten = rewrite_parquet_position_delete_bytes(
-            &Bytes::from(buf),
+            &raw_bytes,
             "file:///src/tbl/data/del.parquet",
             "file:///src/tbl",
             "file:///dst/tbl",
+            MAX_OUTPUT_BYTES,
         )
         .expect("rewrite");
         let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(rewritten))
@@ -1392,6 +1706,15 @@ mod tests {
             .expect("reader");
         let batches: Vec<RecordBatch> = reader.map(|b| b.expect("batch")).collect();
         assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .schema()
+                .field(1)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("2147483545")
+        );
         let paths = batches[0]
             .column(0)
             .as_any()
