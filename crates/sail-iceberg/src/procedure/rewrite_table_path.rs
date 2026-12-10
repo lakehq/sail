@@ -353,6 +353,7 @@ pub(super) async fn execute(
     // 3. Collect distinct position delete files from newly rewritten delete manifests and rewrite them to staging.
     let mut delete_files_by_identity: HashMap<(String, Option<i64>, Option<i64>), DataFile> =
         HashMap::new();
+    let mut uncopied_delete_files_for_sizing: HashMap<String, DataFile> = HashMap::new();
     for mf in manifests_to_rewrite.values() {
         if mf.content != ManifestContentType::Deletes {
             continue;
@@ -364,14 +365,20 @@ pub(super) async fn execute(
                 ManifestStatus::Added | ManifestStatus::Existing
             ) && entry.data_file.content == DataContentType::PositionDeletes
             {
-                let key = (
-                    entry.data_file.file_path.clone(),
-                    entry.data_file.content_offset,
-                    entry.data_file.content_size_in_bytes,
-                );
-                delete_files_by_identity
-                    .entry(key)
-                    .or_insert(entry.data_file);
+                if entry_committed_after(&entry, start_sequence_number, &start_snapshot_ids) {
+                    let key = (
+                        entry.data_file.file_path.clone(),
+                        entry.data_file.content_offset,
+                        entry.data_file.content_size_in_bytes,
+                    );
+                    delete_files_by_identity
+                        .entry(key)
+                        .or_insert(entry.data_file);
+                } else {
+                    uncopied_delete_files_for_sizing
+                        .entry(entry.data_file.file_path.clone())
+                        .or_insert(entry.data_file);
+                }
             }
         }
     }
@@ -399,6 +406,28 @@ pub(super) async fn execute(
             &args.target_prefix,
             &staging_dir,
             true,
+            &mut payload_budget,
+        )
+        .await?;
+        rewritten_delete_file_sizes.insert(source_path, rewritten_size);
+    }
+
+    // Also measure rewritten delete file sizes for pre-start_version position delete entries
+    // in newly rewritten delete manifests (without staging them) so rewritten manifest lengths
+    // and file_size_in_bytes match the previously rewritten target files.
+    for (source_path, delete_file) in uncopied_delete_files_for_sizing {
+        if rewritten_delete_file_sizes.contains_key(&source_path) {
+            continue;
+        }
+        let rewritten_size = rewrite_position_delete_file(
+            ctx,
+            &store,
+            table_url,
+            &delete_file,
+            &args.source_prefix,
+            &args.target_prefix,
+            &staging_dir,
+            false,
             &mut payload_budget,
         )
         .await?;
@@ -1168,10 +1197,8 @@ async fn rewrite_manifest_file(
                         entry.data_file.split_offsets.clear();
                     }
                 }
-                rewrite_path_bounds(&mut entry.data_file, source_prefix, target_prefix)?;
-                if let Some(referenced) = entry.data_file.referenced_data_file.as_mut()
-                    && referenced.starts_with(source_prefix)
-                {
+                rewrite_path_bounds(&mut entry.data_file, source_prefix, target_prefix);
+                if let Some(referenced) = entry.data_file.referenced_data_file.as_mut() {
                     *referenced = new_path(referenced, source_prefix, target_prefix)?;
                 }
                 if in_copy_plan {
@@ -1212,11 +1239,7 @@ async fn rewrite_manifest_file(
     Ok((rewritten_len, rewritten_entries))
 }
 
-fn rewrite_path_bounds(
-    data_file: &mut DataFile,
-    source_prefix: &str,
-    target_prefix: &str,
-) -> Result<()> {
+fn rewrite_path_bounds(data_file: &mut DataFile, source_prefix: &str, target_prefix: &str) {
     for bounds in [&mut data_file.lower_bounds, &mut data_file.upper_bounds] {
         let Some(datum) = bounds.get(&POS_DELETE_FILE_PATH_FIELD_ID) else {
             continue;
@@ -1226,19 +1249,19 @@ fn rewrite_path_bounds(
             PrimitiveLiteral::Binary(bytes) => std::str::from_utf8(bytes).ok(),
             _ => None,
         };
-        if let Some(old_path) = bound_str
-            && old_path.starts_with(source_prefix)
-        {
-            let rewritten = new_path(old_path, source_prefix, target_prefix)?;
-            bounds.insert(
-                POS_DELETE_FILE_PATH_FIELD_ID,
-                Datum::new(PrimitiveType::String, PrimitiveLiteral::String(rewritten)),
-            );
-        } else {
-            bounds.remove(&POS_DELETE_FILE_PATH_FIELD_ID);
+        match bound_str.map(|old_path| relativize(old_path, source_prefix)) {
+            Some(Ok(rel)) => {
+                let rewritten = combine_paths(target_prefix, &rel);
+                bounds.insert(
+                    POS_DELETE_FILE_PATH_FIELD_ID,
+                    Datum::new(PrimitiveType::String, PrimitiveLiteral::String(rewritten)),
+                );
+            }
+            _ => {
+                bounds.remove(&POS_DELETE_FILE_PATH_FIELD_ID);
+            }
         }
     }
-    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1428,7 +1451,6 @@ fn rewrite_puffin_dv_bytes(
             && let Some(referenced) = properties
                 .get("referenced-data-file")
                 .and_then(serde_json::Value::as_str)
-            && referenced.starts_with(source_prefix)
         {
             let rewritten = new_path(referenced, source_prefix, target_prefix)?;
             properties.insert(
@@ -1955,5 +1977,106 @@ mod tests {
         let full =
             append_literal_object_relative(&base, "data/p=a%2Fb/del.parquet").expect("append");
         assert_eq!(full.as_ref(), "tmp/staging dir/data/p=a%2Fb/del.parquet");
+    }
+
+    #[test]
+    fn rewrite_path_bounds_drops_truncated_and_out_of_prefix_bounds() {
+        let mut df = DataFile {
+            content: DataContentType::PositionDeletes,
+            file_path: "file:///tmp/tbl/data/del.parquet".to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition: Vec::new(),
+            record_count: 1,
+            file_size_in_bytes: 100,
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::new(),
+            null_value_counts: HashMap::new(),
+            nan_value_counts: HashMap::new(),
+            lower_bounds: HashMap::from([(
+                POS_DELETE_FILE_PATH_FIELD_ID,
+                Datum::new(
+                    PrimitiveType::String,
+                    PrimitiveLiteral::String("file:///tmp/tbl/data/00000.parquet".to_string()),
+                ),
+            )]),
+            upper_bounds: HashMap::from([(
+                POS_DELETE_FILE_PATH_FIELD_ID,
+                Datum::new(
+                    PrimitiveType::String,
+                    PrimitiveLiteral::String("file:///tmp/tbl0".to_string()),
+                ),
+            )]),
+            block_size_in_bytes: None,
+            key_metadata: None,
+            split_offsets: Vec::new(),
+            equality_ids: Vec::new(),
+            sort_order_id: None,
+            first_row_id: None,
+            partition_spec_id: 0,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        };
+
+        rewrite_path_bounds(&mut df, "file:///tmp/tbl", "file:///dst/tbl");
+
+        assert_eq!(
+            df.lower_bounds.get(&POS_DELETE_FILE_PATH_FIELD_ID),
+            Some(&Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String("file:///dst/tbl/data/00000.parquet".to_string()),
+            ))
+        );
+        assert!(
+            !df.upper_bounds.contains_key(&POS_DELETE_FILE_PATH_FIELD_ID),
+            "Spark truncate(16) upper bound must be removed instead of failing"
+        );
+
+        // Out-of-prefix lower bound is also removed rather than left stale.
+        df.lower_bounds.insert(
+            POS_DELETE_FILE_PATH_FIELD_ID,
+            Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String("file:///other/data/00000.parquet".to_string()),
+            ),
+        );
+        rewrite_path_bounds(&mut df, "file:///tmp/tbl", "file:///dst/tbl");
+        assert!(!df.lower_bounds.contains_key(&POS_DELETE_FILE_PATH_FIELD_ID));
+    }
+
+    #[test]
+    fn puffin_dv_rewrite_rejects_out_of_prefix_referenced_data_file() {
+        let mut original = PUFFIN_MAGIC.to_vec();
+        let blob_payload = b"dummy-roaring-bitmap-payload";
+        let offset = original.len();
+        original.extend_from_slice(blob_payload);
+        append_puffin_footer(
+            &mut original,
+            vec![serde_json::json!({
+                "type": "deletion-vector-v1",
+                "fields": [2147483645],
+                "snapshot-id": 1,
+                "sequence-number": 1,
+                "offset": offset,
+                "length": blob_payload.len(),
+                "properties": {
+                    "referenced-data-file": "file:///other/tbl/data/00000.parquet",
+                    "cardinality": "1",
+                }
+            })],
+        )
+        .expect("append footer");
+
+        let err = rewrite_puffin_dv_bytes(
+            &original,
+            "file:///src/tbl",
+            "file:///dst/new_tbl",
+            MAX_OUTPUT_BYTES,
+        )
+        .expect_err("out-of-prefix referenced-data-file must fail loudly");
+        assert!(
+            err.to_string().contains("does not start with"),
+            "unexpected error: {err}"
+        );
     }
 }

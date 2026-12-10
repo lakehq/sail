@@ -429,3 +429,138 @@ def test_rewrite_table_path_validation_errors(spark, tmp_path):
         assert _metadata_files(src_path)[-1].read_text(encoding="utf-8") == original_meta_text
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_rewrite_table_path_incremental_existing_delete_files_not_overcounted(spark, tmp_path):
+    src_name = "rtp_src_inc_del"
+    dst_name = "rtp_dst_inc_del"
+    src_path = tmp_path / "src_inc_del" / src_name
+    dst_path = tmp_path / "dst_inc_del" / dst_name
+    stage1_path = tmp_path / "stage_inc_del_1"
+    stage2_path = tmp_path / "stage_inc_del_2"
+
+    src_uri = src_path.as_uri()
+    dst_uri = dst_path.as_uri()
+    stage1_uri = stage1_path.as_uri()
+    stage2_uri = stage2_path.as_uri()
+
+    spark.sql(
+        f"""
+        CREATE TABLE {src_name} (id BIGINT, val STRING)
+        USING iceberg
+        LOCATION '{escape_sql_string_literal(src_uri)}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'merge-on-read',
+            'write.delete.granularity' = 'partition'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {src_name} SELECT /*+ COALESCE(1) */ id, concat('v', id) FROM range(1, 7)")
+        spark.sql(f"DELETE FROM {src_name} WHERE id = 1")
+        v_start = _metadata_files(src_path)[-1].name
+
+        # Full copy up to v_start first.
+        row1 = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{src_name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}',
+                staging_location => '{escape_sql_string_literal(stage1_uri)}'
+            )
+            """
+        ).first()
+        assert row1 is not None
+        assert row1.rewritten_delete_file_paths_count == 1
+        _execute_copy_plan(row1.file_list_location)
+
+        # Delete another row after v_start and rewrite manifests so the pre-start_version delete file
+        # is carried over as Existing in a newly committed delete manifest alongside the new delete file.
+        spark.sql(f"DELETE FROM {src_name} WHERE id = 2")
+        spark.sql(f"CALL system.rewrite_manifests('{src_name}')").collect()
+
+        row2 = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{src_name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}',
+                start_version => '{v_start}',
+                staging_location => '{escape_sql_string_literal(stage2_uri)}'
+            )
+            """
+        ).first()
+        assert row2 is not None
+        # Only the post-start_version delete file should be staged and counted, not the Existing pre-start_version one.
+        assert row2.rewritten_delete_file_paths_count == 1
+        staged_deletes = list((stage2_path / "data").glob("*.parquet"))
+        assert len(staged_deletes) == 1
+        _execute_copy_plan(row2.file_list_location)
+
+        target_meta = dst_path / "metadata" / row2.latest_version
+        spark.sql(
+            f"CALL system.register_table('{dst_name}', '{escape_sql_string_literal(target_meta.as_uri())}')"
+        ).collect()
+        assert [r.id for r in spark.table(dst_name).orderBy("id").collect()] == [3, 4, 5, 6]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+def test_rewrite_table_path_missing_historical_metadata_log_file(spark, tmp_path):
+    name = "rtp_missing_hist_meta"
+    src_path = tmp_path / "src_hist" / name
+    dst_path = tmp_path / "dst_hist" / name
+    stage_path = tmp_path / "stage_hist"
+    src_uri = src_path.as_uri()
+    dst_uri = dst_path.as_uri()
+    stage_uri = stage_path.as_uri()
+
+    spark.sql(
+        f"""
+        CREATE TABLE {name} (id BIGINT)
+        USING iceberg
+        LOCATION '{escape_sql_string_literal(src_uri)}'
+        """
+    )
+    try:
+        v0 = _metadata_files(src_path)[-1]
+        spark.sql(f"INSERT INTO {name} VALUES (1)")
+        v1 = _metadata_files(src_path)[-1]
+        spark.sql(f"INSERT INTO {name} VALUES (2)")
+
+        # Remove the oldest historical metadata JSON file while it is still listed in metadata_log.
+        v0.unlink()
+
+        # Matching Apache Iceberg RewriteTablePathSparkAction, full rewrite fails when a referenced
+        # metadata_log version file is missing on disk.
+        with pytest.raises(Exception, match="Version file .* doesn't exist"):
+            spark.sql(
+                f"""
+                CALL system.rewrite_table_path(
+                    table => '{name}',
+                    source_prefix => '{escape_sql_string_literal(src_uri)}',
+                    target_prefix => '{escape_sql_string_literal(dst_uri)}',
+                    staging_location => '{escape_sql_string_literal(stage_uri)}'
+                )
+                """
+            ).collect()
+
+        # Incremental rewrite starting at v1 stops before reaching the deleted v0 file and succeeds.
+        row = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}',
+                start_version => '{v1.name}',
+                staging_location => '{escape_sql_string_literal(stage_uri)}'
+            )
+            """
+        ).first()
+        assert row is not None
+        assert row.latest_version == _metadata_files(src_path)[-1].name
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")

@@ -919,6 +919,10 @@ def test_rewrite_data_files_options_delete_thresholds_group_limits_and_sequence(
         assert [r.id for r in spark.table(table).orderBy("id").collect()] == [3, 4, 5, 6, 7, 8, 9, 100, 101, 102]
 
         # Invalid option values are rejected cleanly.
+        with pytest.raises(Exception, match="delete-file-threshold"):
+            spark.sql(
+                f"CALL system.rewrite_data_files('{table}', options => map('delete-file-threshold', '0'))"
+            ).collect()
         with pytest.raises(Exception, match="delete-ratio-threshold"):
             spark.sql(
                 f"CALL system.rewrite_data_files('{table}', options => map('delete-ratio-threshold', '1.5'))"

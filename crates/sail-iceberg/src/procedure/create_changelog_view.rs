@@ -626,10 +626,13 @@ fn apply_compute_updates(
     let del_count_col = all_cols[orig_len + 1].clone();
 
     let ambiguous_update = Expr::Column(del_count_col.clone())
-        .gt(lit(1i64))
-        .or(Expr::Column(del_count_col.clone())
-            .gt(lit(0i64))
-            .and(Expr::Column(ins_count_col.clone()).gt(lit(1i64))));
+        .gt(lit(0i64))
+        .and(Expr::Column(ins_count_col.clone()).gt(lit(0i64)))
+        .and(
+            Expr::Column(del_count_col.clone())
+                .gt(lit(1i64))
+                .or(Expr::Column(ins_count_col.clone()).gt(lit(1i64))),
+        );
     let raise_ambiguous = cast(
         ScalarUDF::from(RaiseError::new()).call(vec![lit(
             "Cannot compute updates because there are multiple rows with the same identifier in the same snapshot",
