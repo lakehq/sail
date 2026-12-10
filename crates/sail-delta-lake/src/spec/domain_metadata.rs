@@ -395,10 +395,13 @@ pub fn effective_clustering_columns_for_write(
     }) else {
         return Ok(EffectiveClusteringColumns::ResetEmpty);
     };
+    let existing_columns = clustering_columns(existing.protocol, existing.domain_metadata)?;
     if operation.is_table_replace() {
+        if existing_columns.is_empty() {
+            return Ok(EffectiveClusteringColumns::Keep(Vec::new()));
+        }
         return Ok(EffectiveClusteringColumns::ResetEmpty);
     }
-    let existing_columns = clustering_columns(existing.protocol, existing.domain_metadata)?;
     if existing_columns.is_empty() || !schema_updated {
         return Ok(EffectiveClusteringColumns::Keep(existing_columns));
     }
