@@ -39,7 +39,10 @@ use crate::listing::partition::{
 };
 use crate::listing::partition_write::append_partition_directory;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
-use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
+use crate::listing::utils::{
+    SchemaSampling, rewrite_unsupported_fields, rewrite_unsupported_fields_preserving_views,
+    sample_listing_files,
+};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 use crate::url::{
     PathGlobFilter, resolve_catalog_read_urls, resolve_catalog_writer_url,
@@ -84,6 +87,11 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
         _case_sensitive: bool,
     ) -> Result<SchemaSampling> {
         Ok(SchemaSampling::Sample)
+    }
+
+    /// Whether inferred `Utf8View` / `BinaryView` columns should be preserved.
+    fn preserve_view_types(&self) -> bool {
+        false
     }
 
     /// Per-file column identity used to calculate and cache statistics.
@@ -347,7 +355,12 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 let schema = read_format
                     .infer_schema(ctx, &sampled_files, compression)
                     .await?;
-                (rewrite_unsupported_fields(schema), None)
+                let schema = if read_format.preserve_view_types() {
+                    rewrite_unsupported_fields_preserving_views(schema)
+                } else {
+                    rewrite_unsupported_fields(schema)
+                };
+                (schema, None)
             }
         };
 

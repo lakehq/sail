@@ -17,6 +17,7 @@ pub mod quote;
 pub mod randstr;
 pub mod regexp_extract_all;
 pub mod regexp_instr;
+pub mod regexp_replace;
 pub mod replace;
 pub mod rtrim;
 pub mod sentences;

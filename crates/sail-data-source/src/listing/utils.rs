@@ -54,6 +54,17 @@ pub fn rewrite_unsupported_fields(schema: Arc<Schema>) -> Arc<Schema> {
     Arc::new(normalize_unsupported_fields(
         &schema,
         NanosecondTimestamps::Report,
+        false,
+    ))
+}
+
+/// Like [`rewrite_unsupported_fields`], but preserves `Utf8View` and `BinaryView`
+/// when the format explicitly requested view types (e.g. `parquet.schema_force_view_types`).
+pub fn rewrite_unsupported_fields_preserving_views(schema: Arc<Schema>) -> Arc<Schema> {
+    Arc::new(normalize_unsupported_fields(
+        &schema,
+        NanosecondTimestamps::Report,
+        true,
     ))
 }
 
@@ -85,7 +96,7 @@ pub fn try_merge_normalized_with_matching(
 ) -> Result<Schema> {
     let mut normalized = schemas
         .into_iter()
-        .map(|schema| normalize_unsupported_fields(&schema, nanoseconds));
+        .map(|schema| normalize_unsupported_fields(&schema, nanoseconds, false));
     if matching == StructFieldMatching::Name {
         return Ok(Schema::try_merge(normalized)?);
     }
@@ -253,7 +264,11 @@ fn align_data_type_for_merge(
     })
 }
 
-fn normalize_unsupported_fields(schema: &Schema, nanoseconds: NanosecondTimestamps) -> Schema {
+fn normalize_unsupported_fields(
+    schema: &Schema,
+    nanoseconds: NanosecondTimestamps,
+    preserve_views: bool,
+) -> Schema {
     // TODO: Apply Spark-compatible type normalization recursively inside structs, lists, and
     // maps. Only top-level fields are normalized today, so nested millisecond timestamps remain
     // unsupported even though Spark accepts them (SPARK recurses through nested timestamp leaves).
@@ -262,11 +277,16 @@ fn normalize_unsupported_fields(schema: &Schema, nanoseconds: NanosecondTimestam
         .iter()
         .map(|field| match field.data_type() {
             // Spark has neither Utf8View nor BinaryView, so coerce view types to their plain
-            // counterparts. This also lets a directory that mixes a view file with a plain one
-            // (e.g. a raw write followed by an INSERT) merge, since `Schema::try_merge` rejects
-            // Utf8View-vs-Utf8 and BinaryView-vs-Binary.
-            DataType::Utf8View => field.as_ref().clone().with_data_type(DataType::Utf8),
-            DataType::BinaryView => field.as_ref().clone().with_data_type(DataType::Binary),
+            // counterparts unless the format explicitly opted into view types (e.g. Parquet
+            // `schema_force_view_types`). This also lets a directory that mixes a view file
+            // with a plain one merge, since `Schema::try_merge` rejects Utf8View-vs-Utf8 and
+            // BinaryView-vs-Binary.
+            DataType::Utf8View if !preserve_views => {
+                field.as_ref().clone().with_data_type(DataType::Utf8)
+            }
+            DataType::BinaryView if !preserve_views => {
+                field.as_ref().clone().with_data_type(DataType::Binary)
+            }
             // Spark timestamps are microseconds, so second and millisecond timestamps are
             // widened here; the conversion would otherwise reject them even though the
             // widening is lossless.
