@@ -287,6 +287,9 @@ fn compute_cache_scope<C>(
 where
     C: SessionExtensionAccessor + ?Sized,
 {
+    if table_url.scheme().eq_ignore_ascii_case("memory") {
+        return None;
+    }
     let object_store_url = object_store_url_for_table(table_url)?;
     let scope_ctx = SessionExtensionCacheScope(ctx);
     let (pre_version, pre_policy, scoped_path) =
@@ -378,7 +381,10 @@ where
         .catalog_managed_commits
         .as_ref()
         .and_then(|commits| version.or_else(|| commits.latest_replay_version()));
-    let needs_storage_validation = !catalog_managed || catalog_target_version.is_none();
+    // Catalog-only reuse requires both a catalog-reported target version and a stable catalog
+    // `table_id` so recreating a table at the same URL with an empty commit set cannot collide.
+    let catalog_only_validation_allowed = table_id.is_some() && catalog_target_version.is_some();
+    let needs_storage_validation = !catalog_managed || !catalog_only_validation_allowed;
     let scope_guard = compute_cache_scope(
         ctx,
         table_url,
@@ -394,6 +400,7 @@ where
         let cached = cache.cache.get(&guard.key);
         if let Some(cached) = cached.as_ref() {
             if let Some(commits) = config.catalog_managed_commits.as_ref()
+                && catalog_only_validation_allowed
                 && let Some(target_version) = catalog_target_version
             {
                 let validator_matches = target_version == cached.snapshot.version()
@@ -482,7 +489,7 @@ where
 
     if let Some(guard) = scope_guard {
         let validator = if let Some(commits) = config.catalog_managed_commits.as_ref()
-            && catalog_target_version.is_some()
+            && catalog_only_validation_allowed
         {
             Some(SnapshotValidator::CatalogManaged(commits.clone()))
         } else if let Some(pre_summary) = pre_replay_summary {
@@ -1057,6 +1064,115 @@ mod tests {
                 .await?;
         assert_eq!(s5.version(), 0);
         assert_eq!(json_gets.load(Ordering::SeqCst), gets_no_ver);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn load_cached_delta_snapshot_bypasses_memory_and_validates_missing_table_id()
+    -> DeltaResult<()> {
+        let shared_cache = Arc::new(DeltaSnapshotCache::new(Some(1800), Some(64)));
+        let ctx = TestCtx {
+            config: SessionConfig::new().with_extension(Arc::clone(&shared_cache)),
+            runtime: Arc::new(RuntimeEnv::default()),
+        };
+
+        // 1. `memory://` URLs bypass snapshot caching completely.
+        let mem_inner = Arc::new(InMemory::new());
+        let mem_gets = Arc::new(AtomicUsize::new(0));
+        let mem_store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+            inner: Arc::clone(&mem_inner),
+            json_gets: Arc::clone(&mem_gets),
+        });
+        let mem_url = Url::parse("memory:///mem-tbl/")
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let mem_log_store = default_logstore(
+            Arc::clone(&mem_store),
+            Arc::clone(&mem_store),
+            &mem_url,
+            &StorageConfig,
+        );
+        mem_inner
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("mem-v0").into(),
+            )
+            .await?;
+        let cm_empty_cfg = DeltaSnapshotConfig {
+            catalog_managed_commits: Some(CatalogManagedCommitSet {
+                latest_table_version: 0,
+                commits: vec![],
+            }),
+            ..Default::default()
+        };
+        load_cached_delta_snapshot(
+            &ctx,
+            &mem_log_store,
+            &cm_empty_cfg,
+            Some(0),
+            false,
+            Some("tid"),
+        )
+        .await?;
+        let gets_after_first = mem_gets.load(Ordering::SeqCst);
+        load_cached_delta_snapshot(
+            &ctx,
+            &mem_log_store,
+            &cm_empty_cfg,
+            Some(0),
+            false,
+            Some("tid"),
+        )
+        .await?;
+        assert!(mem_gets.load(Ordering::SeqCst) > gets_after_first);
+
+        // 2. Catalog-managed snapshot without a stable `table_id` validates against storage,
+        // so recreating the table at the same URL with an empty commit set invalidates the cache.
+        let s3_inner = Arc::new(InMemory::new());
+        let s3_gets = Arc::new(AtomicUsize::new(0));
+        let s3_store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+            inner: Arc::clone(&s3_inner),
+            json_gets: Arc::clone(&s3_gets),
+        });
+        let s3_url = Url::parse("s3://no-id-bucket/recreated/")
+            .map_err(|e| crate::spec::DeltaError::generic(e.to_string()))?;
+        let s3_log_store = default_logstore(
+            Arc::clone(&s3_store),
+            Arc::clone(&s3_store),
+            &s3_url,
+            &StorageConfig,
+        );
+        s3_inner
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("first-table").into(),
+            )
+            .await?;
+        let first =
+            load_cached_delta_snapshot(&ctx, &s3_log_store, &cm_empty_cfg, Some(0), false, None)
+                .await?;
+        assert_eq!(first.metadata().id(), "first-table");
+        let gets_first = s3_gets.load(Ordering::SeqCst);
+
+        // Unchanged storage hits cache with 0 JSON reads.
+        let hit =
+            load_cached_delta_snapshot(&ctx, &s3_log_store, &cm_empty_cfg, Some(0), false, None)
+                .await?;
+        assert_eq!(hit.metadata().id(), "first-table");
+        assert_eq!(s3_gets.load(Ordering::SeqCst), gets_first);
+
+        // Recreate table at version 0 with a different metadata ID -> storage validation detects it.
+        s3_inner
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                commit_v0_json("recreated-table-new-id").into(),
+            )
+            .await?;
+        let recreated =
+            load_cached_delta_snapshot(&ctx, &s3_log_store, &cm_empty_cfg, Some(0), false, None)
+                .await?;
+        assert_eq!(recreated.metadata().id(), "recreated-table-new-id");
+        assert!(s3_gets.load(Ordering::SeqCst) > gets_first);
 
         Ok(())
     }

@@ -901,6 +901,13 @@ pub fn try_scoped_table_path_with_policy<C: CacheScopeContext + ?Sized>(
     let vended = ctx.vended_object_stores();
     let (policy_version, policy) =
         vended_table_cache_scope_for_stores(vended.as_deref(), table_url);
+    // Bypass table-level caching for ephemeral `memory:` stores so global caches can never
+    // reuse entries if a dropped runtime's address or session state is recycled.
+    if table_url.scheme().eq_ignore_ascii_case("memory")
+        || object_store_url.as_str().starts_with("memory://")
+    {
+        return (policy_version, RouteCachePolicy::Bypass, None);
+    }
     let Ok(decoded_path) = Path::from_url_path(table_url.path()) else {
         return (policy_version, RouteCachePolicy::Bypass, None);
     };
