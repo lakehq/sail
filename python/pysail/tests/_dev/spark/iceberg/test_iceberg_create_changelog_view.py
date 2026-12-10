@@ -383,6 +383,18 @@ def test_create_changelog_view_timestamp_options(spark, tmp_path):
         ids = [r.id for r in rows]
         assert 2 in ids
         assert 3 in ids
+
+        # Date-only YYYY-MM-DD timestamp option parses as midnight UTC.
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'date_only_ts_view',
+              options => map('start-timestamp', '2000-01-01')
+            )
+            """
+        ).collect()
+        assert [r.id for r in spark.sql("SELECT id FROM date_only_ts_view ORDER BY id").collect()] == [1, 2, 3]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
@@ -829,5 +841,41 @@ def test_create_changelog_view_full_insert_overwrite(spark, tmp_path):
             (2, "b2", "INSERT", 1, s2),
             (3, "c", "INSERT", 1, s2),
         ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_net_changes_partial_duplicate_cancellation(spark, tmp_path):
+    table_name = "changelog_net_partial_dup"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        # Insert duplicate (1, 'a') across two separate snapshots, then delete only one copy.
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a')")  # noqa: S608
+        # Overwrite with a single copy so 1 of the 2 identical rows is net-deleted.
+        spark.sql(f"INSERT OVERWRITE {table_name} VALUES (1, 'a')")  # noqa: S608
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'partial_dup_net_view',
+              net_changes => true
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id FROM partial_dup_net_view"
+        ).collect()
+        # Net count is 1 INSERT, retaining the earliest surviving change metadata (ordinal 0, s1).
+        assert [tuple(r) for r in rows] == [(1, "a", "INSERT", 0, s1)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")

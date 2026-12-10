@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{DateTime, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference, plan_err};
@@ -106,11 +106,15 @@ fn parse_timestamp_millis(key: &str, value: &str) -> Result<i64> {
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d",
     ] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
             return Ok(dt.and_utc().timestamp_millis());
         }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        && let Some(dt) = date.and_hms_opt(0, 0, 0)
+    {
+        return Ok(dt.and_utc().timestamp_millis());
     }
     plan_err!("Invalid '{key}' timestamp option value '{value}'")
 }
@@ -684,11 +688,12 @@ fn apply_net_changes(plan: LogicalPlan, data_column_names: &[String]) -> Result<
 
     let ins_count = full_partition_sum(is_insert, partition_by.clone());
     let del_count = full_partition_sum(is_delete, partition_by);
-    // Order ascending so earlier cancelled pairs get lower row numbers and the surviving
-    // row retains the latest change's _change_ordinal and _commit_snapshot_id.
+    // Order descending so later cancelled rows get lower row numbers and the surviving
+    // row retains the earliest change's _change_ordinal and _commit_snapshot_id, matching
+    // Iceberg's RemoveNetCarryoverIterator.
     let rn = partition_row_number(
         rn_partition_by,
-        vec![Expr::Column(change_ordinal_col).sort(true, false)],
+        vec![Expr::Column(change_ordinal_col).sort(false, false)],
     );
 
     let windowed = LogicalPlanBuilder::from(plan)
