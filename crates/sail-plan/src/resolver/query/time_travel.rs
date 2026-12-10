@@ -38,6 +38,28 @@ impl PlanResolver<'_> {
         }
     }
 
+    pub(in super::super) async fn resolve_delta_time_travel_target(
+        &self,
+        temporal: Option<spec::TableTemporal>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(Option<i64>, Option<String>)> {
+        let Some(temporal) = temporal else {
+            return Ok((None, None));
+        };
+        match temporal {
+            spec::TableTemporal::Version { value } => {
+                let version = self
+                    .evaluate_time_travel_version_i64(value, "version", state)
+                    .await?;
+                Ok((Some(version), None))
+            }
+            spec::TableTemporal::Timestamp { value } => {
+                let timestamp = self.evaluate_time_travel_timestamp(value, state).await?;
+                Ok((None, Some(timestamp)))
+            }
+        }
+    }
+
     async fn resolve_delta_time_travel_options(
         &self,
         temporal: spec::TableTemporal,

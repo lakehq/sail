@@ -115,11 +115,15 @@ impl Metadata {
     }
 
     pub(crate) fn for_clone(&self, target: Option<&Self>) -> Self {
+        let mut configuration = self.configuration.clone();
+        configuration.remove("delta.inCommitTimestampEnablementVersion");
+        configuration.remove("delta.inCommitTimestampEnablementTimestamp");
         Self {
             id: target.map_or_else(|| uuid::Uuid::new_v4().to_string(), |m| m.id.clone()),
             name: target.and_then(|m| m.name.clone()),
             description: target.and_then(|m| m.description.clone()),
             created_time: Some(chrono::Utc::now().timestamp_millis()),
+            configuration,
             ..self.clone()
         }
     }

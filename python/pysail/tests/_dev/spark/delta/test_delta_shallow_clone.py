@@ -141,8 +141,6 @@ def test_shallow_clone_rejections_preserve_destination(spark, tmp_path):
     _append(spark, source_path, [(1, "source")])
     _create_delta_table(spark, destination_path, "id BIGINT, p STRING")
     _append(spark, destination_path, [(2, "destination")])
-    advanced = _identifier(tmp_path / "mapped")
-    _create_delta_table(spark, tmp_path / "mapped", "id BIGINT", "TBLPROPERTIES ('delta.columnMapping.mode'='name')")
     parquet_path = tmp_path / "parquet"
     spark.range(1).write.parquet(str(parquet_path))
     before = _logs(destination_path)
@@ -150,15 +148,11 @@ def test_shallow_clone_rejections_preserve_destination(spark, tmp_path):
     for sql in [
         f"CREATE TABLE {destination} SHALLOW CLONE {source}",
         f"CREATE OR REPLACE TABLE {destination} SHALLOW CLONE {_identifier(tmp_path / 'missing')}",
-        f"CREATE OR REPLACE TABLE {destination} SHALLOW CLONE {advanced}",
         f"CREATE OR REPLACE TABLE {destination} SHALLOW CLONE parquet.`{escape_sql_identifier(str(parquet_path))}`",
-        f"CREATE OR REPLACE TABLE {destination} SHALLOW CLONE {source} TBLPROPERTIES ('delta.enableDeletionVectors'='true')",
         f"CREATE OR REPLACE TABLE {source} SHALLOW CLONE {source}",
         f"CREATE OR REPLACE TABLE {source} SHALLOW CLONE {_identifier(source_path / '..' / 'source')}",
         f"CREATE TABLE {_identifier(parquet_path)} SHALLOW CLONE {source}",
         f"REPLACE TABLE {_identifier(tmp_path / 'absent')} SHALLOW CLONE {source}",
-        f"CREATE TABLE {_identifier(tmp_path / 'deep')} DEEP CLONE {source}",
-        f"CREATE TABLE {_identifier(tmp_path / 'historical')} SHALLOW CLONE {source} VERSION AS OF 0",
     ]:
         with pytest.raises(PySparkException):
             spark.sql(sql).collect()

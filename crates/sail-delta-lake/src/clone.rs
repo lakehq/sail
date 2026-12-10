@@ -9,16 +9,25 @@ use object_store::path::Path;
 use sail_common::spec::CreateTableMode;
 use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
 use sail_common_datafusion::catalog::identity_partition_fields;
-use sail_common_datafusion::lakesource::{CloneMetrics, LakeSourceClone, LakeSourceMetadata};
+use sail_common_datafusion::lakesource::{
+    CloneMetrics, LakeSourceClone, LakeSourceCloneOptions, LakeSourceMetadata,
+};
 use sail_data_source::{canonical_local_path, resolve_table_url};
 use url::Url;
 
 use crate::DeltaTableError;
+use crate::deletion_vector::resolve_dv_absolute_path;
+use crate::schema::column_mapping_mode;
+use crate::schema::manager::{protocol_for_existing_table, strip_protocol_properties};
 use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
 use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
-use crate::spec::{CommitAction, DeltaOperation};
+use crate::spec::{
+    CLUSTERING_DOMAIN_NAME, CommitAction, DeletionVectorDescriptor, DeltaOperation, StorageType,
+    canonicalize_and_validate_table_properties, update_materialized_row_tracking_column_names,
+};
 use crate::table::{
-    create_logstore_with_object_store, open_table_with_object_store_and_table_config,
+    create_logstore_with_object_store, load_table_as_of_timestamp,
+    open_table_with_object_store_and_table_config,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
@@ -62,34 +71,105 @@ fn table_url(path: &str) -> Result<Url> {
 }
 
 fn validate_snapshot(snapshot: &DeltaSnapshot) -> Result<()> {
-    let protocol = snapshot.protocol();
-    if protocol.min_reader_version() > 1
-        || protocol.min_writer_version() > 2
-        || protocol.reader_features().is_some()
-        || protocol.writer_features().is_some()
+    if snapshot.protocol().is_catalog_managed()
+        || snapshot
+            .metadata()
+            .configuration()
+            .keys()
+            .any(|key| is_delta_coordinated_property(key))
     {
-        return not_impl_err!(
-            "SHALLOW CLONE currently supports Delta reader version 1 and writer versions 1-2 without table features"
-        );
-    }
-    if snapshot.metadata().configuration().keys().any(|key| {
-        is_delta_coordinated_property(key) || key.to_ascii_lowercase().starts_with("delta.feature.")
-    }) {
-        return not_impl_err!(
-            "SHALLOW CLONE of catalog-coordinated or feature-enabled Delta tables"
-        );
-    }
-    if snapshot.adds().iter().any(|add| {
-        add.deletion_vector.is_some()
-            || add.base_row_id.is_some()
-            || add.default_row_commit_version.is_some()
-            || add.clustering_provider.is_some()
-    }) {
-        return not_impl_err!(
-            "SHALLOW CLONE does not support deletion vectors, row tracking or clustering"
-        );
+        return not_impl_err!("CLONE of catalog-coordinated Delta tables");
     }
     Ok(())
+}
+
+fn format_delta_absolute_url(url: &Url) -> String {
+    if url.scheme() == "file" && url.host_str().is_none() {
+        format!("file:{}", url.path())
+    } else {
+        url.to_string()
+    }
+}
+
+fn resolve_shallow_dv(
+    source_url: &Url,
+    destination_url: &Url,
+    destination_root: &Path,
+    dv: &DeletionVectorDescriptor,
+) -> Result<DeletionVectorDescriptor> {
+    match dv.storage_type {
+        StorageType::Inline => Ok(dv.clone()),
+        StorageType::UuidRelativePath | StorageType::AbsolutePath => {
+            let dv_url = resolve_dv_absolute_path(source_url, dv)
+                .map_err(external)?
+                .ok_or_else(|| DataFusionError::Plan("missing deletion vector path".into()))?;
+            if dv_url.scheme() != destination_url.scheme()
+                || dv_url.authority() != destination_url.authority()
+            {
+                return not_impl_err!(
+                    "SHALLOW CLONE across object-store authorities is not supported"
+                );
+            }
+            let physical = if dv_url.scheme() == "file" {
+                Some(
+                    Url::from_file_path(canonical_local_path(&dv_url)?)
+                        .map_err(|_| DataFusionError::Plan("invalid local Delta path".into()))?,
+                )
+            } else {
+                None
+            };
+            for url in std::iter::once(&dv_url).chain(&physical) {
+                if Path::from_url_path(url.path())?.prefix_matches(destination_root) {
+                    return plan_err!(
+                        "SHALLOW CLONE cannot reference deletion vector files inside its destination"
+                    );
+                }
+            }
+            let final_url = physical.unwrap_or(dv_url);
+            Ok(DeletionVectorDescriptor {
+                storage_type: StorageType::AbsolutePath,
+                path_or_inline_dv: format_delta_absolute_url(&final_url),
+                offset: dv.offset,
+                size_in_bytes: dv.size_in_bytes,
+                cardinality: dv.cardinality,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DvIdentity {
+    storage: String,
+    offset: Option<i32>,
+    size_in_bytes: i32,
+    cardinality: i64,
+}
+
+fn dv_identity(root: &Url, dv: Option<&DeletionVectorDescriptor>) -> Result<Option<DvIdentity>> {
+    let Some(dv) = dv else {
+        return Ok(None);
+    };
+    let storage = match dv.storage_type {
+        StorageType::Inline => format!("i:{}", dv.path_or_inline_dv),
+        StorageType::UuidRelativePath | StorageType::AbsolutePath => {
+            let url = resolve_dv_absolute_path(root, dv)
+                .map_err(external)?
+                .ok_or_else(|| DataFusionError::Plan("missing deletion vector path".into()))?;
+            let url = if url.scheme() == "file" {
+                Url::from_file_path(canonical_local_path(&url)?)
+                    .map_err(|_| DataFusionError::Plan("invalid local Delta path".into()))?
+            } else {
+                url
+            };
+            format!("p:{url}")
+        }
+    };
+    Ok(Some(DvIdentity {
+        storage,
+        offset: dv.offset,
+        size_in_bytes: dv.size_in_bytes,
+        cardinality: dv.cardinality,
+    }))
 }
 
 pub(crate) async fn prepare(
@@ -97,7 +177,16 @@ pub(crate) async fn prepare(
     source: futures::future::BoxFuture<'_, Result<String>>,
     destination: &str,
     mode: CreateTableMode,
+    options: LakeSourceCloneOptions,
 ) -> Result<LakeSourceClone> {
+    if options
+        .properties
+        .iter()
+        .any(|(key, _)| is_delta_coordinated_property(key))
+    {
+        return not_impl_err!("SHALLOW CLONE of catalog-coordinated Delta tables");
+    }
+
     let destination_url = table_url(destination)?;
     let destination_root = Path::from_url_path(destination_url.path())?;
     let runtime = ctx.runtime_env();
@@ -162,6 +251,7 @@ pub(crate) async fn prepare(
             return plan_err!("SHALLOW CLONE destination is not empty and is not a Delta table");
         }
     }
+
     let source_url = table_url(&source.await?)?;
     if source_url.scheme() != destination_url.scheme()
         || source_url.authority() != destination_url.authority()
@@ -181,22 +271,76 @@ pub(crate) async fn prepare(
         .object_store_registry
         .get_store(&source_url)
         .map_err(external)?;
-    let source_table = open_table_with_object_store_and_table_config(
+    let mut source_table = open_table_with_object_store_and_table_config(
         source_url.clone(),
         source_store,
         Default::default(),
         DeltaSnapshotConfig::default(),
     )
     .await?;
+    if let Some(version) = options.version_as_of {
+        source_table.load_version(version).await?;
+    } else if let Some(timestamp) = options.timestamp_as_of.as_deref() {
+        load_table_as_of_timestamp(&mut source_table, timestamp, true).await?;
+    }
     let source = source_table.snapshot()?;
     validate_snapshot(source)?;
-    let metadata = source
+
+    let mut metadata = source
         .metadata()
         .for_clone(old.as_deref().map(DeltaSnapshot::metadata));
-    let protocol = old
+    let has_property_overrides = !options.properties.is_empty();
+    if has_property_overrides {
+        let overrides =
+            canonicalize_and_validate_table_properties(options.properties).map_err(external)?;
+        let mut configuration = metadata.configuration().clone();
+        for (key, value) in overrides {
+            configuration.insert(key, value);
+        }
+        metadata = metadata.with_configuration(configuration);
+    }
+
+    let source_cm = column_mapping_mode(source.metadata().configuration());
+    let target_cm = column_mapping_mode(metadata.configuration());
+    if source_cm != target_cm {
+        return plan_err!(
+            "Changing column mapping mode from '{source_cm:?}' to '{target_cm:?}' during SHALLOW CLONE is not supported"
+        );
+    }
+    if let Some(old_snapshot) = &old {
+        let old_cm = column_mapping_mode(old_snapshot.metadata().configuration());
+        if old_cm != target_cm {
+            return plan_err!(
+                "Changing column mapping mode from '{old_cm:?}' to '{target_cm:?}' during SHALLOW CLONE is not supported"
+            );
+        }
+    }
+
+    let base_protocol = old
         .as_ref()
         .map(|old| old.protocol().merge_upgrade_requirements(source.protocol()))
         .unwrap_or_else(|| source.protocol().clone());
+    let protocol = if has_property_overrides {
+        let (upgraded, _) =
+            protocol_for_existing_table(&base_protocol, &metadata).map_err(external)?;
+        metadata = strip_protocol_properties(metadata);
+        upgraded
+    } else {
+        base_protocol
+    };
+
+    if protocol.supports_writer_feature(&crate::spec::TableFeature::RowTracking) {
+        let mut configuration = metadata.configuration().clone();
+        configuration.remove(crate::spec::MATERIALIZED_ROW_ID_COLUMN_NAME_KEY);
+        configuration.remove(crate::spec::MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY);
+        update_materialized_row_tracking_column_names(
+            &protocol,
+            old.as_ref().map(|s| s.metadata().configuration()),
+            &mut configuration,
+        );
+        metadata = metadata.with_configuration(configuration);
+    }
+
     let result_metadata = LakeSourceMetadata {
         schema: source.logical_arrow_schema()?,
         properties: metadata
@@ -206,25 +350,37 @@ pub(crate) async fn prepare(
             .collect(),
         partition_by: Some(identity_partition_fields(metadata.partition_columns())),
     };
+
     let mut actions = vec![
         CommitAction::Protocol(protocol),
         CommitAction::Metadata(metadata),
     ];
-    // Match physical files across equivalent URI spellings, retaining the destination's
-    // log path for metadata updates. Delta reconciles actions by the stored path and DV.
+
+    if let Some(domain) = source.domain_metadata().get(CLUSTERING_DOMAIN_NAME) {
+        actions.push(CommitAction::DomainMetadata(domain.clone()));
+    }
+
+    let mut metrics = CloneMetrics::default();
+    let removed_at = chrono::Utc::now().timestamp_millis();
+
+    // Match physical files across equivalent URI spellings and DV identities, retaining the
+    // destination's log path for metadata updates. Delta reconciles actions by (path, DV).
     let mut remaining = HashMap::new();
     for add in old.iter().flat_map(|s| s.adds()) {
         let url = data_file_url(&destination_url, &add.path)?;
-        if remaining.insert(url, add).is_some() {
+        let dv_id = dv_identity(&destination_url, add.deletion_vector.as_ref())?;
+        if remaining.insert((url, dv_id), add).is_some() {
             return plan_err!(
                 "SHALLOW CLONE destination has multiple entries for the same data file"
             );
         }
     }
-    let mut metrics = CloneMetrics::default();
     let mut seen = HashSet::new();
     for add in source.adds() {
         let mut add = add.clone();
+        // Row IDs and commit versions belong to the destination log.
+        add.base_row_id = None;
+        add.default_row_commit_version = None;
         let absolute = data_file_url(&source_url, &add.path)?;
         // Check both the stored location and the physical location behind local symlinks.
         let physical = if absolute.scheme() == "file" {
@@ -241,13 +397,25 @@ pub(crate) async fn prepare(
             }
         }
         let absolute = physical.unwrap_or(absolute);
-        if !seen.insert(absolute.clone()) {
+        if let Some(dv) = &add.deletion_vector {
+            add.deletion_vector = Some(resolve_shallow_dv(
+                &source_url,
+                &destination_url,
+                &destination_root,
+                dv,
+            )?);
+        }
+        let dv_id = dv_identity(&destination_url, add.deletion_vector.as_ref())?;
+        let key = (absolute.clone(), dv_id);
+        if !seen.insert(key.clone()) {
             return plan_err!("SHALLOW CLONE source has multiple entries for the same data file");
         }
         metrics.source_num_of_files += 1;
         metrics.source_table_size += add.size;
-        if let Some(previous) = remaining.remove(&absolute) {
+        if let Some(previous) = remaining.remove(&key) {
             add.path.clone_from(&previous.path);
+            add.base_row_id = previous.base_row_id;
+            add.default_row_commit_version = previous.default_row_commit_version;
             add.commit_version = previous.commit_version;
             add.commit_timestamp = previous.commit_timestamp;
             add.data_change = previous.data_change;
@@ -256,12 +424,11 @@ pub(crate) async fn prepare(
             }
             add.data_change = add.partition_values != previous.partition_values;
         } else {
-            add.path = absolute.to_string();
+            add.path = format_delta_absolute_url(&absolute);
             add.data_change = true;
         }
         actions.push(CommitAction::Add(add));
     }
-    let removed_at = chrono::Utc::now().timestamp_millis();
     for removed in remaining.into_values() {
         metrics.num_removed_files += 1;
         metrics.removed_files_size += removed.size;

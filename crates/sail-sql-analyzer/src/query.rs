@@ -607,7 +607,7 @@ fn from_ast_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan> {
     }
 }
 
-fn from_ast_temporal(temporal: TemporalClause) -> SqlResult<spec::TableTemporal> {
+pub(crate) fn from_ast_temporal(temporal: TemporalClause) -> SqlResult<spec::TableTemporal> {
     match temporal {
         TemporalClause::Version {
             r#for: _,

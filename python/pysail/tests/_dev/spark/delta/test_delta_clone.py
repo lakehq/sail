@@ -1,0 +1,333 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ruff: noqa: S608
+from __future__ import annotations
+
+import datetime
+import json
+import time
+import uuid
+
+import pytest
+from pyspark.errors import PySparkException
+
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
+
+
+def _identifier(path):
+    return f"delta.`{escape_sql_identifier(str(path))}`"
+
+
+def _actions(path):
+    return [
+        json.loads(line)
+        for log in sorted((path / "_delta_log").glob("*.json"))
+        for line in log.read_text().splitlines()
+    ]
+
+
+def _dv_files(path):
+    return {p for p in path.rglob("deletion_vector_*.bin") if "_delta_log" not in p.parts}
+
+
+def test_clone_with_deletion_vectors(spark, tmp_path):
+    src_name = f"dv_src_{uuid.uuid4().hex}"
+    dst_name = f"dv_dst_{uuid.uuid4().hex}"
+    src_path = tmp_path / "dv_src"
+    dst_path = tmp_path / "dv_dst"
+    src_loc = escape_sql_string_literal(str(src_path))
+    dst_loc = escape_sql_string_literal(str(dst_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {src_name} (id BIGINT, val STRING) USING DELTA "
+            f"LOCATION '{src_loc}' TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+        )
+        spark.sql(f"INSERT INTO {src_name} VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')")
+        spark.sql(f"DELETE FROM {src_name} WHERE id = 2")
+        assert len(_dv_files(src_path)) >= 1
+
+        spark.sql(f"CREATE TABLE {dst_name} SHALLOW CLONE {src_name} LOCATION '{dst_loc}'")
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {dst_name} ORDER BY id").collect()] == [
+            (1, "a"),
+            (3, "c"),
+            (4, "d"),
+        ]
+
+        # Mutate the clone with another DV delete; source must stay untouched.
+        spark.sql(f"DELETE FROM {dst_name} WHERE id = 3")
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {dst_name} ORDER BY id").collect()] == [
+            (1, "a"),
+            (4, "d"),
+        ]
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {src_name} ORDER BY id").collect()] == [
+            (1, "a"),
+            (3, "c"),
+            (4, "d"),
+        ]
+
+        # Refresh destination via REPLACE TABLE after another source DV delete.
+        spark.sql(f"DELETE FROM {src_name} WHERE id = 4")
+        spark.sql(f"REPLACE TABLE {dst_name} SHALLOW CLONE {src_name} LOCATION '{dst_loc}'")
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {dst_name} ORDER BY id").collect()] == [
+            (1, "a"),
+            (3, "c"),
+        ]
+
+        # Shallow clone references source DV via absolute path; VACUUM on clone must not corrupt source.
+        spark.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = false")
+        spark.sql(f"VACUUM {dst_name} RETAIN 0 HOURS")
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {src_name} ORDER BY id").collect()] == [
+            (1, "a"),
+            (3, "c"),
+        ]
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {dst_name} ORDER BY id").collect()] == [
+            (1, "a"),
+            (3, "c"),
+        ]
+    finally:
+        spark.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = true")
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+@pytest.mark.parametrize("mapping_mode", ["name", "id"])
+def test_clone_with_column_mapping(spark, tmp_path, mapping_mode):
+    src_name = f"cm_src_{uuid.uuid4().hex}"
+    dst_name = f"cm_dst_{uuid.uuid4().hex}"
+    src_path = tmp_path / f"src_{mapping_mode}"
+    dst_path = tmp_path / f"dst_{mapping_mode}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {src_name} (id BIGINT, old_name STRING, dropped INT) USING DELTA "
+            f"LOCATION '{escape_sql_string_literal(str(src_path))}' "
+            f"TBLPROPERTIES ('delta.columnMapping.mode' = '{mapping_mode}')"
+        )
+        spark.sql(f"INSERT INTO {src_name} VALUES (1, 'one', 10), (2, 'two', 20)")
+        spark.sql(f"ALTER TABLE {src_name} RENAME COLUMN old_name TO new_name")
+        spark.sql(f"ALTER TABLE {src_name} DROP COLUMN dropped")
+        spark.sql(f"INSERT INTO {src_name} VALUES (3, 'three')")
+
+        spark.sql(
+            f"CREATE TABLE {dst_name} SHALLOW CLONE {src_name} LOCATION '{escape_sql_string_literal(str(dst_path))}'"
+        )
+        assert [tuple(r) for r in spark.sql(f"SELECT id, new_name FROM {dst_name} ORDER BY id").collect()] == [
+            (1, "one"),
+            (2, "two"),
+            (3, "three"),
+        ]
+        props = {r.key: r.value for r in spark.sql(f"SHOW TBLPROPERTIES {dst_name}").collect()}
+        assert props["delta.columnMapping.mode"] == mapping_mode
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+def test_clone_with_row_tracking_and_cdf(spark, tmp_path):
+    src_name = f"rt_src_{uuid.uuid4().hex}"
+    dst_name = f"rt_dst_{uuid.uuid4().hex}"
+    src_path = tmp_path / "rt_src"
+    dst_path = tmp_path / "rt_dst"
+    try:
+        spark.sql(
+            f"CREATE TABLE {src_name} (id BIGINT, val STRING) USING DELTA "
+            f"LOCATION '{escape_sql_string_literal(str(src_path))}' "
+            f"TBLPROPERTIES ('delta.enableRowTracking' = 'true', 'delta.enableChangeDataFeed' = 'true')"
+        )
+        spark.sql(f"INSERT INTO {src_name} VALUES (1, 'a'), (2, 'b')")
+        spark.sql(f"INSERT INTO {src_name} VALUES (3, 'c')")
+        spark.sql(
+            f"CREATE TABLE {dst_name} SHALLOW CLONE {src_name} LOCATION '{escape_sql_string_literal(str(dst_path))}'"
+        )
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {dst_name} ORDER BY id").collect()] == [
+            (1, "a"),
+            (2, "b"),
+            (3, "c"),
+        ]
+        dst_adds = [a["add"] for a in _actions(dst_path) if "add" in a]
+        dst_row_meta = sorted((a["baseRowId"], a["defaultRowCommitVersion"]) for a in dst_adds)
+        assert dst_row_meta and all(version == 0 for _, version in dst_row_meta)
+        dst_hwm = max(
+            json.loads(a["domainMetadata"]["configuration"])["rowIdHighWaterMark"]
+            for a in _actions(dst_path)
+            if "domainMetadata" in a and a["domainMetadata"]["domain"] == "delta.rowTracking"
+        )
+        assert dst_hwm == 2
+
+        props = {r.key: r.value for r in spark.sql(f"SHOW TBLPROPERTIES {dst_name}").collect()}
+        assert props["delta.enableRowTracking"] == "true"
+        assert props["delta.enableChangeDataFeed"] == "true"
+
+        # Subsequent inserts into the clone must get fresh, non-colliding row IDs above the cloned HWM.
+        spark.sql(f"INSERT INTO {dst_name} VALUES (4, 'd')")
+        all_dst_adds = [a["add"] for a in _actions(dst_path) if "add" in a]
+        new_add = all_dst_adds[-1]
+        assert new_add["baseRowId"] > dst_hwm
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {dst_name} ORDER BY id").collect()] == [
+            (1, "a"),
+            (2, "b"),
+            (3, "c"),
+            (4, "d"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+def test_clone_with_liquid_clustering_and_modern_features(spark, tmp_path):
+    src_name = f"lc_src_{uuid.uuid4().hex}"
+    dst_name = f"lc_dst_{uuid.uuid4().hex}"
+    src_path = tmp_path / "lc_src"
+    dst_path = tmp_path / "lc_dst"
+    try:
+        spark.sql(
+            f"CREATE TABLE {src_name} ("
+            f"id BIGINT, "
+            f"ts TIMESTAMP_NTZ, "
+            f"val STRING DEFAULT 'def'"
+            f") USING DELTA "
+            f"CLUSTER BY (id) "
+            f"LOCATION '{escape_sql_string_literal(str(src_path))}' "
+            f"TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')"
+        )
+        spark.sql(f"ALTER TABLE {src_name} ADD CONSTRAINT positive_id CHECK (id > 0)")
+        spark.sql(f"INSERT INTO {src_name} (id, ts) VALUES (1, TIMESTAMP_NTZ '2024-06-01 12:00:00')")
+
+        spark.sql(
+            f"CREATE TABLE {dst_name} SHALLOW CLONE {src_name} LOCATION '{escape_sql_string_literal(str(dst_path))}'"
+        )
+        rows = [tuple(r) for r in spark.sql(f"SELECT id, ts, val FROM {dst_name}").collect()]
+        assert rows == [(1, datetime.datetime(2024, 6, 1, 12, 0, 0), "def")]  # noqa: DTZ001
+
+        # Clustering domain metadata and check constraint must be preserved on the clone.
+        assert any(
+            "domainMetadata" in a and a["domainMetadata"]["domain"] == "delta.clustering" for a in _actions(dst_path)
+        )
+        with pytest.raises(PySparkException):
+            spark.sql(f"INSERT INTO {dst_name} (id, ts) VALUES (-5, TIMESTAMP_NTZ '2024-06-01 12:00:00')").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+def test_clone_version_as_of_and_timestamp_as_of(spark, tmp_path):
+    src_name = f"tt_src_{uuid.uuid4().hex}"
+    src_path = tmp_path / "tt_src"
+    dst_v0 = tmp_path / "dst_v0"
+    dst_v1 = tmp_path / "dst_v1"
+    dst_ts = tmp_path / "dst_ts"
+    dst_path_src = tmp_path / "dst_path_src"
+    try:
+        spark.sql(
+            f"CREATE TABLE {src_name} (id BIGINT) USING DELTA LOCATION '{escape_sql_string_literal(str(src_path))}'"
+        )
+        spark.sql(f"INSERT INTO {src_name} VALUES (1), (2)")
+        time.sleep(1.1)
+        ts_after_v1 = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        time.sleep(1.1)
+        spark.sql(f"INSERT INTO {src_name} VALUES (3), (4)")
+
+        # VERSION AS OF 0 (empty table)
+        spark.sql(f"CREATE TABLE {_identifier(dst_v0)} SHALLOW CLONE {src_name} VERSION AS OF 0")
+        assert [r.id for r in spark.sql(f"SELECT id FROM {_identifier(dst_v0)}").collect()] == []
+
+        # VERSION AS OF 1 (catalog table source)
+        spark.sql(f"CREATE TABLE {_identifier(dst_v1)} SHALLOW CLONE {src_name} VERSION AS OF 1")
+        assert [r.id for r in spark.sql(f"SELECT id FROM {_identifier(dst_v1)} ORDER BY id").collect()] == [1, 2]
+
+        # VERSION AS OF 1 (path-based delta.`...` source)
+        spark.sql(f"CREATE TABLE {_identifier(dst_path_src)} SHALLOW CLONE {_identifier(src_path)} VERSION AS OF 1")
+        assert [r.id for r in spark.sql(f"SELECT id FROM {_identifier(dst_path_src)} ORDER BY id").collect()] == [1, 2]
+
+        # TIMESTAMP AS OF
+        spark.sql(f"CREATE TABLE {_identifier(dst_ts)} SHALLOW CLONE {src_name} TIMESTAMP AS OF '{ts_after_v1}'")
+        assert [r.id for r in spark.sql(f"SELECT id FROM {_identifier(dst_ts)} ORDER BY id").collect()] == [1, 2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+def test_clone_tblproperties_overrides(spark, tmp_path):
+    src_name = f"prop_src_{uuid.uuid4().hex}"
+    dst_name = f"prop_dst_{uuid.uuid4().hex}"
+    src_path = tmp_path / "prop_src"
+    dst_path = tmp_path / "prop_dst"
+    try:
+        spark.sql(
+            f"CREATE TABLE {src_name} (id BIGINT) USING DELTA "
+            f"LOCATION '{escape_sql_string_literal(str(src_path))}' "
+            f"TBLPROPERTIES ('custom.a' = '1', 'custom.b' = '2')"
+        )
+        spark.sql(f"INSERT INTO {src_name} VALUES (10)")
+
+        spark.sql(
+            f"CREATE TABLE {dst_name} SHALLOW CLONE {src_name} "
+            f"TBLPROPERTIES ('custom.b' = 'override', 'custom.c' = '3', 'delta.enableChangeDataFeed' = 'true') "
+            f"LOCATION '{escape_sql_string_literal(str(dst_path))}'"
+        )
+        props = {r.key: r.value for r in spark.sql(f"SHOW TBLPROPERTIES {dst_name}").collect()}
+        assert props["custom.a"] == "1"
+        assert props["custom.b"] == "override"
+        assert props["custom.c"] == "3"
+        assert props["delta.enableChangeDataFeed"] == "true"
+        assert [r.id for r in spark.sql(f"SELECT id FROM {dst_name}").collect()] == [10]
+
+        # Switching column mapping mode via TBLPROPERTIES override during CLONE must be rejected.
+        bad_dst = _identifier(tmp_path / "bad_cm")
+        with pytest.raises(PySparkException, match="column mapping mode"):
+            spark.sql(
+                f"CREATE TABLE {bad_dst} SHALLOW CLONE {src_name} TBLPROPERTIES ('delta.columnMapping.mode' = 'name')"
+            ).collect()
+        assert not (tmp_path / "bad_cm").exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
+@pytest.mark.integration
+def test_clone_modern_features_delta_spark_interoperability(spark, delta_jvm_spark, tmp_path):
+    # Spark+Delta-Spark creates a modern v3/v7 table with DV, column mapping, CDF, and row tracking.
+    spark_src_path = tmp_path / "spark_src"
+    sail_clone_path = tmp_path / "sail_clone"
+    sail_clone_v1_path = tmp_path / "sail_clone_v1"
+    spark_src = _identifier(spark_src_path)
+    sail_clone = _identifier(sail_clone_path)
+    sail_clone_v1 = _identifier(sail_clone_v1_path)
+
+    delta_jvm_spark.sql(
+        f"CREATE TABLE {spark_src} (id BIGINT, label STRING) USING DELTA "
+        f"TBLPROPERTIES ("
+        f"'delta.enableDeletionVectors' = 'true', "
+        f"'delta.columnMapping.mode' = 'name', "
+        f"'delta.enableChangeDataFeed' = 'true', "
+        f"'delta.enableRowTracking' = 'true'"
+        f")"
+    )
+    delta_jvm_spark.sql(f"INSERT INTO {spark_src} VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    delta_jvm_spark.sql(f"ALTER TABLE {spark_src} RENAME COLUMN label TO name")
+    delta_jvm_spark.sql(f"DELETE FROM {spark_src} WHERE id = 2")
+
+    # Sail clones the Spark-created modern table (latest and historical VERSION AS OF 1).
+    spark.sql(f"CREATE TABLE {sail_clone} SHALLOW CLONE {spark_src}")
+    spark.sql(f"CREATE TABLE {sail_clone_v1} SHALLOW CLONE {spark_src} VERSION AS OF 1")
+
+    # Both Sail and Spark+Delta-Spark read the Sail-cloned tables identically.
+    expected_latest = [(1, "a"), (3, "c")]
+    expected_v1 = [(1, "a"), (2, "b"), (3, "c")]
+    assert [tuple(r) for r in spark.sql(f"SELECT id, name FROM {sail_clone} ORDER BY id").collect()] == expected_latest
+    assert [
+        tuple(r) for r in delta_jvm_spark.sql(f"SELECT id, name FROM {sail_clone} ORDER BY id").collect()
+    ] == expected_latest
+    assert [tuple(r) for r in spark.sql(f"SELECT id, label FROM {sail_clone_v1} ORDER BY id").collect()] == expected_v1
+    assert [
+        tuple(r) for r in delta_jvm_spark.sql(f"SELECT id, label FROM {sail_clone_v1} ORDER BY id").collect()
+    ] == expected_v1
+
+    # Spark+Delta-Spark mutates the Sail-cloned table; Sail reads the mutations back and source is untouched.
+    delta_jvm_spark.sql(f"INSERT INTO {sail_clone} VALUES (4, 'd')")
+    delta_jvm_spark.sql(f"DELETE FROM {sail_clone} WHERE id = 1")
+    expected_after_mutation = [(3, "c"), (4, "d")]
+    assert [
+        tuple(r) for r in spark.sql(f"SELECT id, name FROM {sail_clone} ORDER BY id").collect()
+    ] == expected_after_mutation
+    assert [
+        tuple(r) for r in delta_jvm_spark.sql(f"SELECT id, name FROM {spark_src} ORDER BY id").collect()
+    ] == expected_latest

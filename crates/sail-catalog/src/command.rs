@@ -109,6 +109,9 @@ pub enum CatalogCommand {
     CloneTable {
         target: CloneTarget,
         source: Vec<String>,
+        version_as_of: Option<i64>,
+        timestamp_as_of: Option<String>,
+        properties: Vec<(String, String)>,
         location: Option<String>,
         mode: sail_common::spec::CreateTableMode,
         is_external: bool,
@@ -698,6 +701,9 @@ impl CatalogCommand {
             CatalogCommand::CloneTable {
                 target,
                 source,
+                version_as_of,
+                timestamp_as_of,
+                properties,
                 location,
                 mode,
                 is_external,
@@ -707,6 +713,11 @@ impl CatalogCommand {
                     manager,
                     target,
                     source,
+                    sail_common_datafusion::lakesource::LakeSourceCloneOptions {
+                        version_as_of,
+                        timestamp_as_of,
+                        properties,
+                    },
                     location,
                     mode,
                     is_external,

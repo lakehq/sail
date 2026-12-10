@@ -396,7 +396,7 @@ pub fn effective_clustering_columns_for_write(
         return Ok(EffectiveClusteringColumns::ResetEmpty);
     };
     let existing_columns = clustering_columns(existing.protocol, existing.domain_metadata)?;
-    if operation.is_table_replace() {
+    if operation.is_table_replace() || matches!(operation, DeltaOperation::Clone { .. }) {
         if existing_columns.is_empty() {
             return Ok(EffectiveClusteringColumns::Keep(Vec::new()));
         }

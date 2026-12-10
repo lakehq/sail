@@ -333,8 +333,9 @@ impl LakeSource for DeltaLakeSource {
         source: futures::future::BoxFuture<'_, Result<String>>,
         destination: &str,
         mode: sail_common::spec::CreateTableMode,
+        options: sail_common_datafusion::lakesource::LakeSourceCloneOptions,
     ) -> Result<sail_common_datafusion::lakesource::LakeSourceClone> {
-        crate::clone::prepare(ctx, source, destination, mode).await
+        crate::clone::prepare(ctx, source, destination, mode, options).await
     }
 
     async fn prepare_convert_to_delta(

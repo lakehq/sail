@@ -9,7 +9,7 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::lakesource::CloneMetrics;
+use sail_common_datafusion::lakesource::{CloneMetrics, LakeSourceCloneOptions};
 
 use crate::command::CloneTarget;
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -39,7 +39,7 @@ async fn resolve_source(
         .is_some_and(|state| state.catalog_managed == DeltaCatalogManaged::Yes)
     {
         return Err(CatalogError::NotSupported(
-            "SHALLOW CLONE of catalog-coordinated Delta tables".into(),
+            "CLONE of catalog-coordinated Delta tables".into(),
         ));
     }
     install_table_storage_credentials(ctx, source, &resolved, resolved.initial_credentials.clone())
@@ -61,13 +61,13 @@ fn table_location(kind: &TableKind) -> CatalogResult<(&str, bool)> {
                 .any(|(key, _)| is_delta_coordinated_property(key))
             {
                 return Err(CatalogError::NotSupported(
-                    "SHALLOW CLONE of catalog-coordinated Delta tables".into(),
+                    "CLONE of catalog-coordinated Delta tables".into(),
                 ));
             }
             Ok((location, *is_external))
         }
         _ => Err(CatalogError::NotSupported(
-            "SHALLOW CLONE requires Delta tables".into(),
+            "CLONE requires Delta tables".into(),
         )),
     }
 }
@@ -98,7 +98,7 @@ impl StageTableOptions {
             let (old_location, external) = table_location(&status.kind)?;
             if location.as_deref().is_some_and(|path| path != old_location) {
                 return Err(CatalogError::NotSupported(
-                    "relocating a Delta table during SHALLOW CLONE".into(),
+                    "relocating a Delta table during CLONE".into(),
                 ));
             }
             (old_location.to_string(), external)
@@ -129,6 +129,7 @@ pub(crate) async fn clone_table(
     manager: &CatalogManager,
     target: CloneTarget,
     source: Vec<String>,
+    options: LakeSourceCloneOptions,
     location: Option<String>,
     mode: CreateTableMode,
     is_external: bool,
@@ -208,7 +209,13 @@ pub(crate) async fn clone_table(
             .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))
     };
     let prepared = lake
-        .prepare_shallow_clone(ctx, Box::pin(source_location), &destination, storage_mode)
+        .prepare_shallow_clone(
+            ctx,
+            Box::pin(source_location),
+            &destination,
+            storage_mode,
+            options,
+        )
         .await?;
     let publish = Box::pin(async move {
         prepared.publish.await.map_err(|error| {

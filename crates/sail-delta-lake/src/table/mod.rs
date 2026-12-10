@@ -1639,7 +1639,7 @@ fn refresh_catalog_delta_map_entries(catalog_entries: &Field, snapshot_entries: 
 }
 
 /// Loads the latest version of the table that was committed at or before the timestamp.
-async fn load_table_as_of_timestamp(
+pub(crate) async fn load_table_as_of_timestamp(
     table: &mut DeltaTable,
     timestamp: &str,
     original_require_files: bool,
