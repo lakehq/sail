@@ -1192,3 +1192,109 @@ def test_delta_schema_merge_same_kind_timestamps_and_date_widening(spark, tmp_pa
             ).option("mergeSchema", "true").save(str(date_no_tw_path))
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {date_no_tw_table}").collect()
+
+
+def test_delta_replace_where_from_json_map_columns(spark, tmp_path):
+    """Regression test for #3242: replaceWhere with map columns produced by from_json."""
+    delta_path = tmp_path / "delta_replace_where_from_json_maps"
+    schema_ddl = (
+        "STRUCT<id: INT, m: MAP<STRING, STRING>, "
+        "nested_m: MAP<STRING, MAP<STRING, STRING>>, "
+        "arr_m: ARRAY<MAP<STRING, STRING>>, dt: STRING>"
+    )
+
+    def from_json_df(rows_json: list[str]):
+        values = ", ".join(f"('{escape_sql_string_literal(raw)}')" for raw in rows_json)
+        return spark.sql(
+            f"""
+            SELECT p.id, p.m, p.nested_m, p.arr_m, p.dt
+            FROM (
+                SELECT from_json(raw, '{schema_ddl}') AS p
+                FROM VALUES {values} AS t(raw)
+            )
+            """
+        )
+
+    initial_df = from_json_df(
+        [
+            json.dumps(
+                {
+                    "id": 1,
+                    "m": {"k": "old1"},
+                    "nested_m": {"outer": {"inner": "old1"}},
+                    "arr_m": [{"a": "old1"}],
+                    "dt": "2026-12-02",
+                }
+            ),
+            json.dumps(
+                {
+                    "id": 2,
+                    "m": {"k": None},
+                    "nested_m": {"outer": {"inner": None}},
+                    "arr_m": [{"a": None}],
+                    "dt": "2026-12-02",
+                }
+            ),
+            json.dumps(
+                {
+                    "id": 3,
+                    "m": {"k": "old3"},
+                    "nested_m": {"outer": {"inner": "old3"}},
+                    "arr_m": [{"a": "old3"}],
+                    "dt": "2026-12-03",
+                }
+            ),
+        ]
+    )
+    initial_df.write.format("delta").mode("append").partitionBy("dt").save(str(delta_path))
+
+    # Whole-partition replaceWhere where maps come from from_json ("entries" vs Delta "key_value").
+    whole_partition_df = from_json_df(
+        [
+            json.dumps(
+                {
+                    "id": 3,
+                    "m": {"k": "new3"},
+                    "nested_m": {"outer": {"inner": "new3"}},
+                    "arr_m": [{"a": "new3"}, {"b": "extra"}],
+                    "dt": "2026-12-03",
+                }
+            )
+        ]
+    )
+    (
+        whole_partition_df.write.format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", "dt = '2026-12-03'")
+        .partitionBy("dt")
+        .save(str(delta_path))
+    )
+
+    # Partial-partition replaceWhere so surviving rows (including null map values) are unioned with new rows.
+    partial_partition_df = from_json_df(
+        [
+            json.dumps(
+                {
+                    "id": 1,
+                    "m": {"k": "new1"},
+                    "nested_m": {"outer": {"inner": "new1"}},
+                    "arr_m": [{"a": "new1"}],
+                    "dt": "2026-12-02",
+                }
+            )
+        ]
+    )
+    (
+        partial_partition_df.write.format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", "dt = '2026-12-02' AND id = 1")
+        .partitionBy("dt")
+        .save(str(delta_path))
+    )
+
+    result = spark.read.format("delta").load(str(delta_path)).orderBy("id").collect()
+    assert [(r.id, r.m, r.nested_m, r.arr_m, r.dt) for r in result] == [
+        (1, {"k": "new1"}, {"outer": {"inner": "new1"}}, [{"a": "new1"}], "2026-12-02"),
+        (2, {"k": None}, {"outer": {"inner": None}}, [{"a": None}], "2026-12-02"),
+        (3, {"k": "new3"}, {"outer": {"inner": "new3"}}, [{"a": "new3"}, {"b": "extra"}], "2026-12-03"),
+    ]

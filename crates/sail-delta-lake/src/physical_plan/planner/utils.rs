@@ -8,7 +8,7 @@ use datafusion::common::{
 };
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::{Expr, ScalarUDF};
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -355,6 +355,7 @@ pub fn build_standard_write_layers(
 pub fn align_schemas_for_union(
     new_data_plan: Arc<dyn ExecutionPlan>,
     old_data_plan: Arc<dyn ExecutionPlan>,
+    target_schema: &Schema,
 ) -> Result<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
     let new_schema = new_data_plan.schema();
     let old_schema = old_data_plan.schema();
@@ -366,31 +367,42 @@ pub fn align_schemas_for_union(
         ));
     }
 
-    let mut new_projections = Vec::new();
-    let mut old_projections = Vec::new();
+    let mut new_projections = Vec::with_capacity(new_schema.fields().len());
+    let mut old_projections = Vec::with_capacity(new_schema.fields().len());
 
     for (i, field) in new_schema.fields().iter().enumerate() {
-        new_projections.push((
-            Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>,
-            field.name().clone(),
-        ));
-
-        if let Some((old_idx, _)) = old_schema
+        let Some((old_idx, old_field)) = old_schema
             .fields()
             .iter()
             .enumerate()
             .find(|(_, old_field)| old_field.name() == field.name())
-        {
-            old_projections.push((
-                Arc::new(Column::new(field.name(), old_idx)) as Arc<dyn PhysicalExpr>,
-                field.name().clone(),
-            ));
-        } else {
+        else {
             return Err(DataFusionError::Plan(format!(
                 "Field '{}' not found in old data schema",
                 field.name()
             )));
-        }
+        };
+
+        let target_type = target_schema
+            .field_with_name(field.name())
+            .map(|f| f.data_type())
+            .unwrap_or_else(|_| field.data_type());
+
+        let new_col = Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>;
+        let new_expr = if field.data_type() != target_type {
+            Arc::new(CastExpr::new(new_col, target_type.clone(), None)) as Arc<dyn PhysicalExpr>
+        } else {
+            new_col
+        };
+        new_projections.push((new_expr, field.name().clone()));
+
+        let old_col = Arc::new(Column::new(field.name(), old_idx)) as Arc<dyn PhysicalExpr>;
+        let old_expr = if old_field.data_type() != target_type {
+            Arc::new(CastExpr::new(old_col, target_type.clone(), None)) as Arc<dyn PhysicalExpr>
+        } else {
+            old_col
+        };
+        old_projections.push((old_expr, field.name().clone()));
     }
 
     let aligned_new = Arc::new(ProjectionExec::try_new(new_projections, new_data_plan)?);
@@ -992,5 +1004,179 @@ mod tests {
         assert!(plain.field_with_name("baseRowId").is_err());
         assert!(plain.field_with_name("defaultRowCommitVersion").is_err());
         assert!(plain.field_with_name("clusteringProvider").is_err());
+    }
+
+    fn string_map_type(entries_name: &str, value_nullable: bool) -> DataType {
+        DataType::Map(
+            Arc::new(Field::new(
+                entries_name,
+                DataType::Struct(Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", DataType::Utf8, value_nullable)),
+                ])),
+                false,
+            )),
+            false,
+        )
+    }
+
+    fn nested_map_type(entries_name: &str, value_nullable: bool) -> DataType {
+        DataType::Map(
+            Arc::new(Field::new(
+                entries_name,
+                DataType::Struct(Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new(
+                        "value",
+                        string_map_type(entries_name, value_nullable),
+                        true,
+                    )),
+                ])),
+                false,
+            )),
+            false,
+        )
+    }
+
+    fn list_of_map_type(item_name: &str, entries_name: &str, value_nullable: bool) -> DataType {
+        DataType::List(Arc::new(Field::new(
+            item_name,
+            string_map_type(entries_name, value_nullable),
+            true,
+        )))
+    }
+
+    #[tokio::test]
+    async fn align_schemas_for_union_casts_map_entries_and_nested_types_to_target_schema() {
+        use datafusion::arrow::array::{
+            Array, ArrayRef, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+        };
+        use datafusion::arrow::buffer::OffsetBuffer;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::collect;
+
+        let make_string_map = |entries_name: &str,
+                               value_nullable: bool,
+                               key: &str,
+                               value: Option<&str>|
+         -> MapArray {
+            let keys: ArrayRef = Arc::new(StringArray::from(vec![key]));
+            let values: ArrayRef = Arc::new(StringArray::from(vec![value]));
+            let entries = StructArray::try_new(
+                Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", DataType::Utf8, value_nullable)),
+                ]),
+                vec![keys, values],
+                None,
+            )
+            .unwrap();
+            MapArray::try_new(
+                Arc::new(Field::new(entries_name, entries.data_type().clone(), false)),
+                OffsetBuffer::new(vec![0i32, 1].into()),
+                entries,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+
+        let make_batch = |entries_name: &str,
+                          list_item_name: &str,
+                          value_nullable: bool,
+                          val: Option<&str>,
+                          dt: &str|
+         -> RecordBatch {
+            let m = make_string_map(entries_name, value_nullable, "k", val);
+
+            let inner_map: ArrayRef =
+                Arc::new(make_string_map(entries_name, value_nullable, "ik", val));
+            let outer_keys: ArrayRef = Arc::new(StringArray::from(vec!["ok"]));
+            let outer_entries = StructArray::try_new(
+                Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", inner_map.data_type().clone(), true)),
+                ]),
+                vec![outer_keys, inner_map],
+                None,
+            )
+            .unwrap();
+            let nested_m = MapArray::try_new(
+                Arc::new(Field::new(
+                    entries_name,
+                    outer_entries.data_type().clone(),
+                    false,
+                )),
+                OffsetBuffer::new(vec![0i32, 1].into()),
+                outer_entries,
+                None,
+                false,
+            )
+            .unwrap();
+
+            let list_elem: ArrayRef =
+                Arc::new(make_string_map(entries_name, value_nullable, "ak", val));
+            let arr_m = ListArray::try_new(
+                Arc::new(Field::new(
+                    list_item_name,
+                    list_elem.data_type().clone(),
+                    true,
+                )),
+                OffsetBuffer::new(vec![0i32, 1].into()),
+                list_elem,
+                None,
+            )
+            .unwrap();
+
+            let dt_arr: ArrayRef = Arc::new(StringArray::from(vec![dt]));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("m", m.data_type().clone(), true),
+                Field::new("nested_m", nested_m.data_type().clone(), true),
+                Field::new("arr_m", arr_m.data_type().clone(), true),
+                Field::new("dt", DataType::Utf8, true),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(m), Arc::new(nested_m), Arc::new(arr_m), dt_arr],
+            )
+            .unwrap()
+        };
+
+        // New batch uses "entries" / "item" and non-nullable map values (as from from_json/literals).
+        let new_batch = make_batch("entries", "item", false, Some("new_v"), "2026-12-03");
+        // Old batch uses Delta's "key_value" / "element" and has a NULL map value in a surviving row.
+        let old_batch = make_batch("key_value", "element", true, None, "2026-12-02");
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("m", string_map_type("key_value", true), true),
+            Field::new("nested_m", nested_map_type("key_value", true), true),
+            Field::new(
+                "arr_m",
+                list_of_map_type("element", "key_value", true),
+                true,
+            ),
+            Field::new("dt", DataType::Utf8, true),
+        ]));
+
+        let new_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![new_batch.clone()]], new_batch.schema(), None)
+                .unwrap();
+        let old_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![old_batch.clone()]], old_batch.schema(), None)
+                .unwrap();
+
+        let (aligned_new, aligned_old) =
+            align_schemas_for_union(new_plan, old_plan, target_schema.as_ref()).unwrap();
+        let union_plan: Arc<dyn ExecutionPlan> =
+            UnionExec::try_new(vec![aligned_new, aligned_old]).unwrap();
+
+        assert_eq!(union_plan.schema().as_ref(), target_schema.as_ref());
+
+        let batches = collect(union_plan, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 2);
     }
 }

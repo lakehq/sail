@@ -175,36 +175,9 @@ async fn build_overwrite_if_plan(
     )
     .await?;
 
+    let input_schema = input.schema();
     let single_stream_cdf = crate::change_data_feed::enabled(snapshot_state.metadata())
         && !ctx.config().identity_columns_to_track.is_empty();
-    let (aligned_new, aligned_old) = align_schemas_for_union(Arc::clone(&input), old_data_plan)?;
-    let union_plan = if single_stream_cdf {
-        use sail_common_datafusion::datasource::RowLevelOperationType;
-
-        use super::change_data::{tag_row_operation, validate_change_data_input};
-        validate_change_data_input(&aligned_new)?;
-        let deleted = build_old_data_plan(
-            ctx,
-            condition_expr.clone(),
-            ctx.session()
-                .create_physical_expr(condition_expr.clone().is_true(), &table_df_schema)?,
-            false, // CDC needs deleted rows even when whole partitions are replaced.
-            &snapshot_state,
-            table_schema.clone(),
-        )
-        .await?;
-        let (_, deleted) = align_schemas_for_union(aligned_new.clone(), deleted)?;
-        UnionExec::try_new(vec![
-            tag_row_operation(aligned_new, RowLevelOperationType::Insert)?,
-            tag_row_operation(aligned_old, RowLevelOperationType::Copy)?,
-            tag_row_operation(deleted, RowLevelOperationType::MatchedDelete)?,
-        ])?
-    } else {
-        UnionExec::try_new(vec![aligned_new, aligned_old])?
-    };
-    let union_plan = prepare_delta_writer_input(union_plan, ctx.partition_columns(), sort_order)?;
-
-    let input_schema = input.schema();
     let operation_override = Some(DeltaOperation::Write {
         mode: SaveMode::Overwrite,
         partition_by: if ctx.partition_columns().is_empty() {
@@ -221,7 +194,7 @@ async fn build_overwrite_if_plan(
     writer_options.change_data_row_tags = single_stream_cdf;
     let write_context = ctx.prepare_write_context_for_snapshot(
         Some(&snapshot_state),
-        &union_plan.schema(),
+        &input_schema,
         &PhysicalSinkMode::OverwriteIf {
             condition: None,
             source: predicate_source.clone(),
@@ -229,6 +202,37 @@ async fn build_overwrite_if_plan(
         operation_override,
         single_stream_cdf,
     )?;
+    let target_schema = write_context.final_schema_ref()?;
+
+    let (aligned_new, aligned_old) =
+        align_schemas_for_union(Arc::clone(&input), old_data_plan, target_schema.as_ref())?;
+    let union_plan = if single_stream_cdf {
+        use sail_common_datafusion::datasource::RowLevelOperationType;
+
+        use super::change_data::{tag_row_operation, validate_change_data_input};
+        validate_change_data_input(&aligned_new)?;
+        let deleted = build_old_data_plan(
+            ctx,
+            condition_expr.clone(),
+            ctx.session()
+                .create_physical_expr(condition_expr.clone().is_true(), &table_df_schema)?,
+            false, // CDC needs deleted rows even when whole partitions are replaced.
+            &snapshot_state,
+            table_schema.clone(),
+        )
+        .await?;
+        let (_, deleted) =
+            align_schemas_for_union(aligned_new.clone(), deleted, target_schema.as_ref())?;
+        UnionExec::try_new(vec![
+            tag_row_operation(aligned_new, RowLevelOperationType::Insert)?,
+            tag_row_operation(aligned_old, RowLevelOperationType::Copy)?,
+            tag_row_operation(deleted, RowLevelOperationType::MatchedDelete)?,
+        ])?
+    } else {
+        UnionExec::try_new(vec![aligned_new, aligned_old])?
+    };
+    let union_plan = prepare_delta_writer_input(union_plan, ctx.partition_columns(), sort_order)?;
+
     let change_data_writer = if crate::change_data_feed::enabled(snapshot_state.metadata())
         && !single_stream_cdf
     {
@@ -245,7 +249,8 @@ async fn build_overwrite_if_plan(
         let deleted = super::change_data::tag_change_rows(deleted, &table_schema, "delete")?;
         let inserted = datafusion::physical_plan::execution_plan::reset_plan_states(input.clone())?;
         let inserted = super::change_data::tag_change_rows(inserted, &input_schema, "insert")?;
-        let (inserted, deleted) = align_schemas_for_union(inserted, deleted)?;
+        let (inserted, deleted) =
+            align_schemas_for_union(inserted, deleted, target_schema.as_ref())?;
         let changes = UnionExec::try_new(vec![inserted, deleted])?;
         Some(super::change_data::build_change_data_writer(
             ctx,
