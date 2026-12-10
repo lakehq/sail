@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-pub(crate) use sail_common_datafusion::catalog::delta::UC_MANAGED_DELTA_REQUIRED_PROPERTIES;
-use sail_common_datafusion::catalog::delta::{
-    DELTA_TABLE_TYPE_VALUE, DELTA_UNITY_TABLE_ID_KEY, is_user_forbidden_reserved_delta_property,
-};
+use sail_common_datafusion::catalog::delta::{DELTA_TABLE_TYPE_VALUE, DELTA_UNITY_TABLE_ID_KEY};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, TableColumnStatus, TableKind, TableStatus,
 };
@@ -79,22 +76,6 @@ pub(crate) fn is_spark_v2_reserved_table_property(key: &str) -> bool {
     RESERVED
         .iter()
         .any(|reserved| key.eq_ignore_ascii_case(reserved))
-}
-
-pub(crate) fn is_user_forbidden_reserved_property(key: &str) -> bool {
-    is_user_forbidden_reserved_delta_property(key)
-}
-
-pub(crate) fn uc_managed_required_property_value(
-    canonical_key: &str,
-    iceberg_compat_v2_enabled: bool,
-) -> Option<&'static str> {
-    if canonical_key.eq_ignore_ascii_case("delta.enableDeletionVectors")
-        && iceberg_compat_v2_enabled
-    {
-        return None;
-    }
-    sail_common_datafusion::catalog::delta::uc_managed_required_property_value(canonical_key)
 }
 
 pub(crate) fn protocol_with_catalog_managed(protocol: &Protocol) -> Protocol {

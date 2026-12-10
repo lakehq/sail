@@ -6,7 +6,6 @@ use sail_common_datafusion::catalog::CatalogTableConstraint;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::ident_eq;
 
 impl PlanResolver<'_> {
     fn resolve_catalog_table_constraint(
@@ -19,7 +18,7 @@ impl PlanResolver<'_> {
             let mut positions = fields
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| ident_eq(f.name(), col, self.config.case_sensitive));
+                .filter(|(_, f)| f.name().eq_ignore_ascii_case(col));
             let Some((first, _)) = positions.next() else {
                 return Err(PlanError::invalid(format!(
                     "column for {kind} constraint not found: {col}",

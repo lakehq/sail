@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use datafusion::arrow::error::ArrowError;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
-use crate::schema::delta_col_eq;
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
     ArrayType, ColumnMappingMode, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField,
@@ -156,26 +155,6 @@ pub fn annotate_new_fields_for_column_mapping(
     (merged, last_used)
 }
 
-/// Annotate a candidate `overwriteSchema = true` schema with column-mapping IDs and physical
-/// names, reusing `(id, physicalName)` from `existing` (matched case-insensitively) only when
-/// `existing` already possesses column-mapping annotations and the data types match with
-/// compatible nullability, without copying non-column-mapping field metadata from `existing`.
-pub(crate) fn annotate_schema_for_overwrite(
-    existing: &StructType,
-    candidate: &StructType,
-    start_id: i64,
-) -> (StructType, i64) {
-    let counter = AtomicI64::new(start_id);
-    let annotated = overwrite_struct(existing, candidate, &counter);
-    let last = counter.load(Ordering::Relaxed);
-    let last_used = if last > start_id {
-        last.saturating_sub(1)
-    } else {
-        start_id.saturating_sub(1)
-    };
-    (annotated, last_used)
-}
-
 /// Where the column mapping of a table definition starts from.
 pub enum ColumnMappingBase {
     /// Every column gets a new physical name, and an ID after this one. A new table
@@ -224,7 +203,7 @@ pub(crate) fn resolve_physical_partition_columns(
     partition_columns
         .iter()
         .map(|logical_name| {
-            let field = schema.field_ignore_case(logical_name).ok_or_else(|| {
+            let field = schema.field(logical_name).ok_or_else(|| {
                 datafusion_common::DataFusionError::Plan(format!(
                     "Partition column '{logical_name}' not found in logical schema"
                 ))
@@ -355,8 +334,7 @@ fn merge_metadata(prev: &StructField, new: &StructField) -> HashMap<String, Meta
 
     for (key, value) in new.metadata() {
         let is_column_mapping_key = key == ColumnMetadataKey::ColumnMappingId.as_ref()
-            || key == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()
-            || key == "delta.columnMapping.nested.ids";
+            || key == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref();
 
         if is_column_mapping_key {
             // Preserve existing column mapping metadata if present; otherwise add it.
@@ -482,156 +460,7 @@ fn find_matching_field<'a>(
     existing_fields
         .iter()
         .copied()
-        .find(|f| delta_col_eq(f.name(), candidate.name()))
-}
-
-fn data_type_equals_ignore_case_and_compatible_nullability(
-    existing: &DataType,
-    candidate: &DataType,
-) -> bool {
-    match (existing, candidate) {
-        (DataType::Primitive(a), DataType::Primitive(b)) => a == b,
-        (DataType::Variant(_), DataType::Variant(_)) => true,
-        (DataType::Array(a), DataType::Array(b)) => {
-            (!a.contains_null() || b.contains_null())
-                && data_type_equals_ignore_case_and_compatible_nullability(
-                    a.element_type(),
-                    b.element_type(),
-                )
-        }
-        (DataType::Map(a), DataType::Map(b)) => {
-            (!a.value_contains_null() || b.value_contains_null())
-                && data_type_equals_ignore_case_and_compatible_nullability(
-                    a.key_type(),
-                    b.key_type(),
-                )
-                && data_type_equals_ignore_case_and_compatible_nullability(
-                    a.value_type(),
-                    b.value_type(),
-                )
-        }
-        (DataType::Struct(a), DataType::Struct(b)) => {
-            a.fields().len() == b.fields().len()
-                && a.fields().all(|af| {
-                    b.field_ignore_case(af.name()).is_some_and(|bf| {
-                        (!af.is_nullable() || bf.is_nullable())
-                            && data_type_equals_ignore_case_and_compatible_nullability(
-                                af.data_type(),
-                                bf.data_type(),
-                            )
-                    })
-                })
-        }
-        _ => false,
-    }
-}
-
-fn overwrite_nested_type(
-    existing_type: Option<&DataType>,
-    new_type: &DataType,
-    counter: &AtomicI64,
-) -> DataType {
-    match (existing_type, new_type) {
-        (Some(DataType::Struct(prev_st)), DataType::Struct(new_st)) => DataType::Struct(Box::new(
-            overwrite_struct(prev_st.as_ref(), new_st.as_ref(), counter),
-        )),
-        (_, DataType::Struct(new_st)) => DataType::Struct(Box::new(overwrite_struct(
-            &empty_struct_type(),
-            new_st.as_ref(),
-            counter,
-        ))),
-        (prev_dt, DataType::Array(new_arr)) => {
-            let prev_elem = match prev_dt {
-                Some(DataType::Array(pa)) => Some(pa.element_type()),
-                _ => None,
-            };
-            let elem = overwrite_nested_type(prev_elem, new_arr.element_type(), counter);
-            DataType::Array(Box::new(ArrayType::new(elem, new_arr.contains_null())))
-        }
-        (prev_dt, DataType::Map(new_map)) => {
-            let (prev_key, prev_val) = match prev_dt {
-                Some(DataType::Map(pm)) => (Some(pm.key_type()), Some(pm.value_type())),
-                _ => (None, None),
-            };
-            let new_key = overwrite_nested_type(prev_key, new_map.key_type(), counter);
-            let new_val = overwrite_nested_type(prev_val, new_map.value_type(), counter);
-            DataType::Map(Box::new(MapType::new(
-                new_key,
-                new_val,
-                new_map.value_contains_null(),
-            )))
-        }
-        (_, other) => other.clone(),
-    }
-}
-
-fn overwrite_struct(
-    existing: &StructType,
-    candidate: &StructType,
-    counter: &AtomicI64,
-) -> StructType {
-    let fields: Vec<StructField> = candidate
-        .fields()
-        .map(|nf| {
-            let prev = existing.field_ignore_case(nf.name());
-            let mut metadata = nf.metadata().clone();
-            strip_parquet_field_id_metadata(&mut metadata);
-            metadata.retain(|k, _| !is_column_mapping_metadata_key(k));
-
-            let reuse_pair = prev.and_then(|p| {
-                if (!p.is_nullable() || nf.is_nullable())
-                    && data_type_equals_ignore_case_and_compatible_nullability(
-                        p.data_type(),
-                        nf.data_type(),
-                    )
-                {
-                    column_mapping_id(p).zip(column_mapping_physical_name(p).map(str::to_string))
-                } else {
-                    None
-                }
-            });
-
-            let reused = reuse_pair.is_some();
-            let (assigned_id, assigned_phys) = reuse_pair.unwrap_or_else(|| {
-                (
-                    counter.fetch_add(1, Ordering::Relaxed),
-                    new_physical_name(nf),
-                )
-            });
-
-            metadata.insert(
-                ColumnMetadataKey::ColumnMappingId.as_ref().to_string(),
-                MetadataValue::Number(assigned_id),
-            );
-            metadata.insert(
-                ColumnMetadataKey::ColumnMappingPhysicalName
-                    .as_ref()
-                    .to_string(),
-                MetadataValue::String(assigned_phys),
-            );
-            if reused
-                && let Some(prev_field) = prev
-                && let Some(nested_ids) =
-                    prev_field.metadata().get("delta.columnMapping.nested.ids")
-            {
-                metadata.insert(
-                    "delta.columnMapping.nested.ids".to_string(),
-                    nested_ids.clone(),
-                );
-            }
-
-            let new_data_type =
-                overwrite_nested_type(prev.map(StructField::data_type), nf.data_type(), counter);
-
-            StructField {
-                name: nf.name().clone(),
-                data_type: new_data_type,
-                nullable: nf.is_nullable(),
-                metadata,
-            }
-        })
-        .collect();
-    StructType::try_new(fields).unwrap_or_else(|_| empty_struct_type())
+        .find(|f| f.name() == candidate.name())
 }
 
 fn merge_struct(existing: &StructType, candidate: &StructType, counter: &AtomicI64) -> StructType {

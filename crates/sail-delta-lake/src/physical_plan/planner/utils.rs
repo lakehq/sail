@@ -3,14 +3,13 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
-use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{
     Column as LogicalColumn, DataFusionError, Result, ScalarValue, ToDFSchema,
 };
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::{Expr, ScalarUDF};
-use datafusion::physical_expr::expressions::{CastExpr, Column, Literal, cast as physical_cast};
-use datafusion::physical_expr::{LexRequirement, PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_expr::expressions::{CastExpr, Column};
+use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -19,10 +18,8 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_functions_nested::extract::array_element_udf;
 use datafusion_functions_nested::map_extract::map_extract_udf;
-use sail_common_datafusion::array::record_batch::{StructFieldMatchMode, WriteContainerAlignUdf};
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
-use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use url::Url;
@@ -320,7 +317,7 @@ pub fn build_standard_write_layers(
     let plan = prepare_delta_writer_input(Arc::clone(&input), ctx.partition_columns(), sort_order)?;
 
     let writer_schema = plan.schema();
-    let write_context = ctx.prepare_write_context(&original_schema, sink_mode, None)?;
+    let write_context = ctx.prepare_write_context(&writer_schema, sink_mode, None)?;
     let writer = Arc::new(DeltaWriterExec::new(
         plan,
         ctx.table_url().clone(),
@@ -355,185 +352,38 @@ pub fn build_standard_write_layers(
     ))
 }
 
-fn nested_fields_match_for_alignment(src: &Field, target: &Field) -> bool {
-    if is_variant_storage_field(src) != is_variant_storage_field(target)
-        || src.metadata().get("ARROW:extension:name")
-            != target.metadata().get("ARROW:extension:name")
-        || src.is_nullable() != target.is_nullable()
-    {
-        return false;
-    }
-    match (src.data_type(), target.data_type()) {
-        (DataType::Struct(sf), DataType::Struct(tf)) => {
-            sf.len() == tf.len()
-                && sf.iter().zip(tf.iter()).all(|(sc, tc)| {
-                    sc.name() == tc.name()
-                        && sc.metadata() == tc.metadata()
-                        && nested_fields_match_for_alignment(sc, tc)
-                })
-        }
-        (DataType::List(se), DataType::List(te))
-        | (DataType::LargeList(se), DataType::LargeList(te))
-        | (DataType::ListView(se), DataType::ListView(te))
-        | (DataType::LargeListView(se), DataType::LargeListView(te)) => {
-            se.name() == te.name()
-                && se.metadata() == te.metadata()
-                && nested_fields_match_for_alignment(se, te)
-        }
-        (DataType::FixedSizeList(se, sn), DataType::FixedSizeList(te, tn)) => {
-            sn == tn
-                && se.name() == te.name()
-                && se.metadata() == te.metadata()
-                && nested_fields_match_for_alignment(se, te)
-        }
-        (DataType::Map(se, ss), DataType::Map(te, ts)) => {
-            ss == ts
-                && se.name() == te.name()
-                && se.metadata() == te.metadata()
-                && nested_fields_match_for_alignment(se, te)
-        }
-        (a, b) => a == b,
-    }
-}
-
-fn needs_write_container_align(src_field: &Field, target_field: &Field) -> bool {
-    if is_variant_storage_field(src_field)
-        || is_variant_storage_field(target_field)
-        || src_field.metadata().get("ARROW:extension:name")
-            != target_field.metadata().get("ARROW:extension:name")
-    {
-        return src_field.data_type() != target_field.data_type()
-            || src_field.metadata().get("ARROW:extension:name")
-                != target_field.metadata().get("ARROW:extension:name");
-    }
-    if src_field.data_type().is_nested()
-        || target_field.data_type().is_nested()
-        || matches!(src_field.data_type(), DataType::Dictionary(..))
-        || matches!(target_field.data_type(), DataType::Dictionary(..))
-    {
-        return !nested_fields_match_for_alignment(src_field, target_field);
-    }
-    match (src_field.data_type(), target_field.data_type()) {
-        (DataType::Timestamp(_, tz1), DataType::Timestamp(_, tz2))
-            if tz1.is_some() != tz2.is_some() =>
-        {
-            true
-        }
-        (DataType::Date32 | DataType::Date64, DataType::Timestamp(..)) => true,
-        _ => false,
-    }
-}
-
-pub(crate) fn align_plan_to_target_schema(
-    plan: Arc<dyn ExecutionPlan>,
-    target_schema: &SchemaRef,
-    session_tz: Option<Arc<str>>,
-    config_options: Arc<datafusion::config::ConfigOptions>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let input_schema = plan.schema();
-    if input_schema.as_ref() == target_schema.as_ref() {
-        return Ok(plan);
+fn cast_expr_for_union(
+    expr: Arc<dyn PhysicalExpr>,
+    from_type: &DataType,
+    to_type: &DataType,
+    session_timezone: Option<&str>,
+) -> Arc<dyn PhysicalExpr> {
+    if from_type == to_type {
+        return expr;
     }
 
-    let mut projections: Vec<(Arc<dyn PhysicalExpr>, String)> =
-        Vec::with_capacity(target_schema.fields().len());
-    let mut all_identity = input_schema.fields().len() == target_schema.fields().len();
-
-    for (target_idx, target_field) in target_schema.fields().iter().enumerate() {
-        match crate::schema::find_arrow_field_ignore_case(
-            input_schema.fields(),
-            target_field.name(),
-        ) {
-            Some((src_idx, src_field)) => {
-                let col_expr: Arc<dyn PhysicalExpr> =
-                    Arc::new(Column::new(src_field.name(), src_idx));
-                if needs_write_container_align(src_field.as_ref(), target_field.as_ref()) {
-                    all_identity = false;
-                    let udf = Arc::new(ScalarUDF::from(WriteContainerAlignUdf::new(
-                        Arc::clone(target_field),
-                        StructFieldMatchMode::CaseInsensitiveName,
-                        session_tz.clone(),
-                    )));
-                    let aligned_expr: Arc<dyn PhysicalExpr> =
-                        Arc::new(ScalarFunctionExpr::try_new(
-                            udf,
-                            vec![col_expr],
-                            input_schema.as_ref(),
-                            Arc::clone(&config_options),
-                        )?);
-                    projections.push((aligned_expr, target_field.name().clone()));
-                } else if src_field.data_type() == target_field.data_type()
-                    && (src_field.is_nullable() || !target_field.is_nullable())
-                {
-                    if src_idx != target_idx || src_field.name() != target_field.name() {
-                        all_identity = false;
-                    }
-                    projections.push((col_expr, target_field.name().clone()));
-                } else {
-                    all_identity = false;
-                    let casted: Arc<dyn PhysicalExpr> =
-                        if !src_field.is_nullable() && target_field.is_nullable() {
-                            let cast_target = Arc::new(
-                                sail_common_datafusion::metadata::type_metadata(
-                                    &FieldMetadata::from(target_field.as_ref()),
-                                )
-                                .add_to_field(Field::new(
-                                    target_field.name(),
-                                    target_field.data_type().clone(),
-                                    true,
-                                )),
-                            );
-                            Arc::new(CastExpr::new_with_target_field(col_expr, cast_target, None))
-                        } else {
-                            physical_cast(
-                                col_expr,
-                                input_schema.as_ref(),
-                                target_field.data_type().clone(),
-                            )?
-                        };
-                    projections.push((casted, target_field.name().clone()));
-                }
-            }
-            None => {
-                all_identity = false;
-                if !target_field.is_nullable()
-                    && !matches!(target_field.data_type(), DataType::Null)
-                {
-                    return Err(DataFusionError::Plan(format!(
-                        "Field '{}' not found in plan schema",
-                        target_field.name()
-                    )));
-                }
-                if target_field.metadata().is_empty() && !target_field.data_type().is_nested() {
-                    let lit: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(
-                        ScalarValue::try_new_null(target_field.data_type())?,
-                    ));
-                    projections.push((lit, target_field.name().clone()));
-                } else {
-                    let null_lit: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Null));
-                    let udf = Arc::new(ScalarUDF::from(WriteContainerAlignUdf::new(
-                        Arc::clone(target_field),
-                        StructFieldMatchMode::CaseInsensitiveName,
-                        session_tz.clone(),
-                    )));
-                    let aligned_null: Arc<dyn PhysicalExpr> =
-                        Arc::new(ScalarFunctionExpr::try_new(
-                            udf,
-                            vec![null_lit],
-                            input_schema.as_ref(),
-                            Arc::clone(&config_options),
-                        )?);
-                    projections.push((aligned_null, target_field.name().clone()));
-                }
+    match (from_type, to_type, session_timezone) {
+        (
+            DataType::Timestamp(unit_from, None),
+            DataType::Timestamp(_, Some(_)),
+            Some(session_tz),
+        )
+        | (
+            DataType::Timestamp(unit_from, Some(_)),
+            DataType::Timestamp(_, None),
+            Some(session_tz),
+        ) => {
+            let session_type = DataType::Timestamp(*unit_from, Some(Arc::<str>::from(session_tz)));
+            let session_aligned =
+                Arc::new(CastExpr::new(expr, session_type.clone(), None)) as Arc<dyn PhysicalExpr>;
+            if session_type == *to_type {
+                session_aligned
+            } else {
+                Arc::new(CastExpr::new(session_aligned, to_type.clone(), None))
             }
         }
+        _ => Arc::new(CastExpr::new(expr, to_type.clone(), None)),
     }
-
-    if all_identity {
-        return Ok(plan);
-    }
-
-    Ok(Arc::new(ProjectionExec::try_new(projections, plan)?))
 }
 
 pub fn align_schemas_for_union(
@@ -542,17 +392,55 @@ pub fn align_schemas_for_union(
     target_schema: &Schema,
     session_timezone: Option<&str>,
 ) -> Result<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
-    let target_schema = Arc::new(target_schema.clone());
-    let session_tz = session_timezone.map(Arc::<str>::from);
-    let config_options = Arc::new(datafusion::config::ConfigOptions::default());
-    let aligned_new = align_plan_to_target_schema(
-        new_data_plan,
-        &target_schema,
-        session_tz.clone(),
-        Arc::clone(&config_options),
-    )?;
-    let aligned_old =
-        align_plan_to_target_schema(old_data_plan, &target_schema, session_tz, config_options)?;
+    let new_schema = new_data_plan.schema();
+    let old_schema = old_data_plan.schema();
+
+    if new_schema.fields().len() != old_schema.fields().len() {
+        return Err(DataFusionError::Plan(
+            "Schema mismatch between new and old data - schema evolution not yet implemented"
+                .to_string(),
+        ));
+    }
+
+    let mut new_projections = Vec::with_capacity(new_schema.fields().len());
+    let mut old_projections = Vec::with_capacity(new_schema.fields().len());
+
+    for (i, field) in new_schema.fields().iter().enumerate() {
+        let Some((old_idx, old_field)) = old_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .find(|(_, old_field)| old_field.name() == field.name())
+        else {
+            return Err(DataFusionError::Plan(format!(
+                "Field '{}' not found in old data schema",
+                field.name()
+            )));
+        };
+
+        let target_type = target_schema
+            .field_with_name(field.name())
+            .map(|f| f.data_type())
+            .unwrap_or_else(|_| field.data_type());
+
+        let new_col = Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>;
+        let new_expr =
+            cast_expr_for_union(new_col, field.data_type(), target_type, session_timezone);
+        new_projections.push((new_expr, field.name().clone()));
+
+        let old_col = Arc::new(Column::new(field.name(), old_idx)) as Arc<dyn PhysicalExpr>;
+        let old_expr = cast_expr_for_union(
+            old_col,
+            old_field.data_type(),
+            target_type,
+            session_timezone,
+        );
+        old_projections.push((old_expr, field.name().clone()));
+    }
+
+    let aligned_new = Arc::new(ProjectionExec::try_new(new_projections, new_data_plan)?);
+    let aligned_old = Arc::new(ProjectionExec::try_new(old_projections, old_data_plan)?);
+
     Ok((aligned_new, aligned_old))
 }
 

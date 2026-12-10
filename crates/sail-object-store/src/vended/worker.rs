@@ -12,7 +12,7 @@ use sail_common_datafusion::catalog::{StorageAccess, TableStorageCredentials};
 
 use super::builders::{
     PendingRoutingStores, StoreFactory, create_vended_store, session_fetch_callback,
-    target_store_location, wrap_path_style_bucket_if_needed,
+    target_store_location,
 };
 use super::credentials::{CredentialCacheState, SessionCredentials, credential_error};
 use super::routing::{NotIssuedState, PrefixRoutingObjectStore, ReadRouteSpec, WriteRouteSpec};
@@ -287,7 +287,7 @@ impl VendedObjectStores {
                                         initial: Some(initial),
                                         fetch,
                                     })?;
-                                    wrap_path_style_bucket_if_needed(&location, (store, None))
+                                    (store, None)
                                 }
                             };
                             Ok(StorePairObjectStore::new(store, multipart))

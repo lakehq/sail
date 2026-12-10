@@ -1081,53 +1081,37 @@ fn finalize_attempt_actions(
             }
         } else {
             let config = metadata.configuration();
-            let new_ver = config
-                .get("delta.inCommitTimestampEnablementVersion")
-                .map(String::as_str);
-            let new_ts = config
-                .get("delta.inCommitTimestampEnablementTimestamp")
-                .map(String::as_str);
-            let existing_enablement = snapshot.in_commit_timestamp_enablement();
-            if validate_retained_ict_enablement_properties(existing_enablement, new_ver, new_ts)?
-                && let Some((existing_ver, existing_ts)) = existing_enablement
-            {
-                *metadata = metadata
-                    .clone()
-                    .add_config_key(
-                        "delta.inCommitTimestampEnablementVersion".to_string(),
-                        existing_ver.to_string(),
-                    )
-                    .add_config_key(
-                        "delta.inCommitTimestampEnablementTimestamp".to_string(),
-                        existing_ts.to_string(),
-                    );
+            let new_ver = config.get("delta.inCommitTimestampEnablementVersion");
+            let new_ts = config.get("delta.inCommitTimestampEnablementTimestamp");
+            match (snapshot.in_commit_timestamp_enablement(), new_ver, new_ts) {
+                (Some((existing_ver, existing_ts)), None, None) => {
+                    *metadata = metadata
+                        .clone()
+                        .add_config_key(
+                            "delta.inCommitTimestampEnablementVersion".to_string(),
+                            existing_ver.to_string(),
+                        )
+                        .add_config_key(
+                            "delta.inCommitTimestampEnablementTimestamp".to_string(),
+                            existing_ts.to_string(),
+                        );
+                }
+                (Some((existing_ver, existing_ts)), Some(v), Some(t))
+                    if v.parse::<i64>().ok() == Some(existing_ver)
+                        && t.parse::<i64>().ok() == Some(existing_ts) => {}
+                (None, None, None) => {}
+                _ => {
+                    return Err(DeltaError::generic(
+                        "Cannot modify or partially unset delta.inCommitTimestampEnablementVersion \
+                         or delta.inCommitTimestampEnablementTimestamp while in-commit timestamps \
+                         remain enabled",
+                    ));
+                }
             }
         }
     }
 
     Ok(finalized_actions)
-}
-
-pub(crate) fn validate_retained_ict_enablement_properties(
-    existing_enablement: Option<(i64, i64)>,
-    new_ver: Option<&str>,
-    new_ts: Option<&str>,
-) -> DeltaResult<bool> {
-    match (existing_enablement, new_ver, new_ts) {
-        (Some(_), None, None) => Ok(true),
-        (Some((existing_ver, existing_ts)), Some(v), Some(t))
-            if v.parse::<i64>().ok() == Some(existing_ver)
-                && t.parse::<i64>().ok() == Some(existing_ts) =>
-        {
-            Ok(false)
-        }
-        (None, None, None) => Ok(false),
-        _ => Err(DeltaError::generic(
-            "Cannot modify or partially unset delta.inCommitTimestampEnablementVersion \
-             or delta.inCommitTimestampEnablementTimestamp while in-commit timestamps \
-             remain enabled",
-        )),
-    }
 }
 
 fn table_property_enabled(configuration: &HashMap<String, String>, key: &str) -> bool {
@@ -1776,24 +1760,11 @@ impl std::future::IntoFuture for PreparedCommit {
                         }
                         read_snapshot = Some(Arc::new(snapshot));
                     }
+
                     if let Some(snapshot) = &read_snapshot {
                         // For creation attempts where the table now exists, ensure protocol/metadata match
                         // and strip creation-only actions before retrying as an append.
                         if creation_intent {
-                            let is_empty_v0_placeholder =
-                                snapshot.version() == 0 && snapshot.adds().is_empty();
-                            if !is_empty_v0_placeholder
-                                && matches!(
-                                    &this.data.operation,
-                                    DeltaOperation::Create {
-                                        mode: SaveMode::Ignore,
-                                        ..
-                                    }
-                                )
-                            {
-                                return Err(TransactionError::CreationIgnored.into());
-                            }
-
                             if let Some(txn_protocol) = creation_protocol.as_ref()
                                 && txn_protocol != snapshot.protocol()
                             {
@@ -1818,29 +1789,6 @@ impl std::future::IntoFuture for PreparedCommit {
                             check_creation_domain_metadata_conflicts(snapshot, &local_actions)
                                 .map_err(TransactionError::CommitConflict)?;
 
-                            if !is_empty_v0_placeholder
-                                && let DeltaOperation::Create { mode, .. } = &this.data.operation
-                            {
-                                match mode {
-                                    SaveMode::ErrorIfExists => {
-                                        return Err(TransactionError::TableAlreadyExists(
-                                            this.log_store.root_uri(),
-                                        )
-                                        .into());
-                                    }
-                                    SaveMode::Ignore => {
-                                        return Err(TransactionError::CreationIgnored.into());
-                                    }
-                                    SaveMode::Overwrite => {
-                                        return Err(TransactionError::CommitConflict(
-                                            CommitConflictError::MetadataChanged,
-                                        )
-                                        .into());
-                                    }
-                                    SaveMode::Append => {}
-                                }
-                            }
-
                             if !creation_actions_stripped
                                 && local_actions.iter().any(|action| {
                                     matches!(
@@ -1863,29 +1811,6 @@ impl std::future::IntoFuture for PreparedCommit {
                                 }
                                 read_scope = CommitReadScope::None;
                                 creation_actions_stripped = true;
-                            }
-
-                            if is_empty_v0_placeholder
-                                && snapshot.protocol().is_catalog_managed()
-                                && local_actions
-                                    .iter()
-                                    .all(|action| matches!(action, CommitAction::CommitInfo(_)))
-                            {
-                                return Ok(PostCommit {
-                                    version: snapshot.version(),
-                                    data: CommitData {
-                                        actions: Vec::new(),
-                                        operation: this.data.operation.clone(),
-                                    },
-                                    create_checkpoint: false,
-                                    cleanup_expired_logs: Some(false),
-                                    log_store: this.log_store,
-                                    table_data: read_snapshot,
-                                    custom_execute_handler: this.post_commit_hook_handler,
-                                    metrics: CommitMetrics {
-                                        num_retries: attempt_number as u64 - 1,
-                                    },
-                                });
                             }
                         }
 
@@ -3521,7 +3446,7 @@ mod tests {
                 None,
                 log_store.clone(),
                 DeltaOperation::Create {
-                    mode: SaveMode::Append,
+                    mode: SaveMode::ErrorIfExists,
                     location: "memory:///".to_string(),
                     protocol: Box::new(protocol),
                     metadata: Box::new(metadata),

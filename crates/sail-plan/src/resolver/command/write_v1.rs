@@ -37,17 +37,7 @@ impl PlanResolver<'_> {
             }
         });
 
-        let input = if matches!(
-            save_type,
-            SaveType::Table {
-                save_method: TableSaveMethod::InsertInto,
-                ..
-            }
-        ) {
-            self.resolve_positional_write_input(*input, state).await?
-        } else {
-            self.resolve_write_input(*input, state).await?
-        };
+        let input = self.resolve_write_input(*input, state).await?;
         let clustering_columns = self.resolve_write_cluster_by_columns(clustering_columns)?;
 
         let partition_by = self.resolve_write_partition_by_expressions(partitioning_columns)?;

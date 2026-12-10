@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::schema::delta_col_eq;
 use crate::spec::{
     ArrayType, ColumnMetadataKey, DataType, DeltaError as DeltaTableError, DeltaResult, MapType,
     MetadataValue, PrimitiveType, Protocol, StructField, StructType, TableFeature,
@@ -105,7 +104,7 @@ pub fn add_type_widening_metadata(
     candidate: &StructType,
 ) -> DeltaResult<StructType> {
     StructType::try_from_results(candidate.fields().map(|new_field| {
-        if let Some(old_field) = existing.field_ignore_case(new_field.name()) {
+        if let Some(old_field) = existing.field(new_field.name()) {
             rewrite_field(old_field, new_field)
         } else {
             Ok(new_field.clone())
@@ -127,7 +126,6 @@ pub(crate) fn alter_column_type(
     path: &[String],
     full_path: &[String],
     data_type: DataType,
-    case_sensitive: bool,
 ) -> DeltaResult<StructType> {
     let Some((name, nested_path)) = path.split_first() else {
         return Err(DeltaTableError::schema(
@@ -137,15 +135,9 @@ pub(crate) fn alter_column_type(
 
     let mut found = false;
     let schema = StructType::try_from_results(schema.fields().map(|field| {
-        if field.name() == name || (!case_sensitive && delta_col_eq(field.name(), name)) {
+        if field.name() == name {
             found = true;
-            alter_field_type(
-                field,
-                nested_path,
-                full_path,
-                data_type.clone(),
-                case_sensitive,
-            )
+            alter_field_type(field, nested_path, full_path, data_type.clone())
         } else {
             Ok(field.clone())
         }
@@ -264,18 +256,11 @@ fn alter_field_type(
     path: &[String],
     full_path: &[String],
     data_type: DataType,
-    case_sensitive: bool,
 ) -> DeltaResult<StructField> {
     let data_type = if path.is_empty() {
         data_type
     } else {
-        alter_nested_data_type(
-            field.data_type(),
-            path,
-            full_path,
-            data_type,
-            case_sensitive,
-        )?
+        alter_nested_data_type(field.data_type(), path, full_path, data_type)?
     };
     Ok(StructField {
         name: field.name().clone(),
@@ -290,7 +275,6 @@ fn alter_nested_data_type(
     path: &[String],
     full_path: &[String],
     data_type: DataType,
-    case_sensitive: bool,
 ) -> DeltaResult<DataType> {
     let Some((name, nested_path)) = path.split_first() else {
         return Ok(data_type);
@@ -301,46 +285,23 @@ fn alter_nested_data_type(
             path,
             full_path,
             data_type,
-            case_sensitive,
         )?))),
-        DataType::Array(array) if name.eq_ignore_ascii_case("element") => {
+        DataType::Array(array) if name == "element" => {
             Ok(DataType::Array(Box::new(ArrayType::new(
-                alter_nested_data_type(
-                    array.element_type(),
-                    nested_path,
-                    full_path,
-                    data_type,
-                    case_sensitive,
-                )?,
+                alter_nested_data_type(array.element_type(), nested_path, full_path, data_type)?,
                 array.contains_null(),
             ))))
         }
-        DataType::Map(map) if name.eq_ignore_ascii_case("key") => {
-            Ok(DataType::Map(Box::new(MapType::new(
-                alter_nested_data_type(
-                    map.key_type(),
-                    nested_path,
-                    full_path,
-                    data_type,
-                    case_sensitive,
-                )?,
-                map.value_type().clone(),
-                map.value_contains_null(),
-            ))))
-        }
-        DataType::Map(map) if name.eq_ignore_ascii_case("value") => {
-            Ok(DataType::Map(Box::new(MapType::new(
-                map.key_type().clone(),
-                alter_nested_data_type(
-                    map.value_type(),
-                    nested_path,
-                    full_path,
-                    data_type,
-                    case_sensitive,
-                )?,
-                map.value_contains_null(),
-            ))))
-        }
+        DataType::Map(map) if name == "key" => Ok(DataType::Map(Box::new(MapType::new(
+            alter_nested_data_type(map.key_type(), nested_path, full_path, data_type)?,
+            map.value_type().clone(),
+            map.value_contains_null(),
+        )))),
+        DataType::Map(map) if name == "value" => Ok(DataType::Map(Box::new(MapType::new(
+            map.key_type().clone(),
+            alter_nested_data_type(map.value_type(), nested_path, full_path, data_type)?,
+            map.value_contains_null(),
+        )))),
         DataType::Array(_) => Err(DeltaTableError::schema(format!(
             "expected 'element' for array column path, found '{name}'"
         ))),
@@ -460,7 +421,7 @@ fn rewrite_field(existing: &StructField, candidate: &StructField) -> DeltaResult
         rewrite_data_type(existing.data_type(), candidate.data_type(), Vec::new())?;
 
     let mut rewritten = StructField {
-        name: existing.name().clone(),
+        name: candidate.name().clone(),
         data_type,
         nullable: candidate.is_nullable(),
         metadata: candidate.metadata().clone(),
@@ -518,7 +479,6 @@ fn rewrite_data_type(
             ))
         }
         (old, new) if old == new => Ok((new.clone(), Vec::new())),
-        (DataType::Primitive(PrimitiveType::Void), new) => Ok((new.clone(), Vec::new())),
         (old @ DataType::Primitive(_), new @ DataType::Primitive(_)) => {
             if !is_supported_type_change(old, new) {
                 return Err(DeltaTableError::schema(format!(
@@ -548,10 +508,10 @@ fn collect_struct_type_changes(
     out: &mut Vec<(Vec<String>, TypeChange)>,
 ) -> DeltaResult<()> {
     for new_field in candidate.fields() {
-        let Some(old_field) = existing.field_ignore_case(new_field.name()) else {
+        let Some(old_field) = existing.field(new_field.name()) else {
             continue;
         };
-        path.push(old_field.name().clone());
+        path.push(new_field.name().clone());
         collect_data_type_changes(
             old_field.data_type(),
             new_field.data_type(),
@@ -573,11 +533,7 @@ fn collect_data_type_changes(
 ) -> DeltaResult<()> {
     match (existing, candidate) {
         (DataType::Struct(old), DataType::Struct(new)) => {
-            let saved_len = struct_path.len();
-            struct_path.extend(field_path);
-            let res = collect_struct_type_changes(old, new, struct_path, out);
-            struct_path.truncate(saved_len);
-            res
+            collect_struct_type_changes(old, new, struct_path, out)
         }
         (DataType::Array(old), DataType::Array(new)) => {
             let mut child_path = field_path;
@@ -605,7 +561,6 @@ fn collect_data_type_changes(
             )
         }
         (old, new) if old == new => Ok(()),
-        (DataType::Primitive(PrimitiveType::Void), _) => Ok(()),
         (old @ DataType::Primitive(_), new @ DataType::Primitive(_)) => {
             if !is_supported_type_change(old, new) {
                 return Err(DeltaTableError::schema(format!(
@@ -710,7 +665,6 @@ fn parse_atomic_delta_type(value: &str) -> DeltaResult<DataType> {
         "date" => Ok(DataType::DATE),
         "timestamp" => Ok(DataType::TIMESTAMP),
         "timestamp_ntz" | "timestampntz" => Ok(DataType::TIMESTAMP_NTZ),
-        "void" | "null" => Ok(DataType::VOID),
         value if let Some(inner) = value.strip_circumfix("decimal(", ')') => {
             let (precision, scale) = inner.split_once(',').ok_or_else(|| {
                 DeltaTableError::schema(format!(

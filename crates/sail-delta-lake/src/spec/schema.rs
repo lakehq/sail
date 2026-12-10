@@ -81,7 +81,6 @@ pub enum ColumnMetadataKey {
     ParquetFieldId,
     GenerationExpression,
     CurrentDefault,
-    ExistsDefault,
     IdentityStart,
     IdentityStep,
     IdentityHighWaterMark,
@@ -100,7 +99,6 @@ impl AsRef<str> for ColumnMetadataKey {
             Self::ParquetFieldId => "parquet.field.id",
             Self::GenerationExpression => "delta.generationExpression",
             Self::CurrentDefault => "CURRENT_DEFAULT",
-            Self::ExistsDefault => "EXISTS_DEFAULT",
             Self::IdentityAllowExplicitInsert => "delta.identity.allowExplicitInsert",
             Self::IdentityHighWaterMark => "delta.identity.highWaterMark",
             Self::IdentityStart => "delta.identity.start",
@@ -371,8 +369,6 @@ pub enum PrimitiveType {
     Timestamp,
     #[serde(rename = "timestamp_ntz")]
     TimestampNtz,
-    #[serde(rename = "void")]
-    Void,
     #[serde(
         serialize_with = "serialize_decimal",
         deserialize_with = "deserialize_decimal",
@@ -650,16 +646,6 @@ impl StructType {
         self.fields.get(name.as_ref())
     }
 
-    pub(crate) fn field_ignore_case(&self, name: impl AsRef<str>) -> Option<&StructField> {
-        let name = name.as_ref();
-        if let Some(exact) = self.fields.get(name) {
-            return Some(exact);
-        }
-        self.fields
-            .values()
-            .find(|field| crate::schema::delta_col_eq(&field.name, name))
-    }
-
     pub fn fields(
         &self,
     ) -> impl ExactSizeIterator<Item = &StructField> + DoubleEndedIterator + FusedIterator {
@@ -853,7 +839,6 @@ impl DataType {
     pub const DATE: Self = Self::Primitive(PrimitiveType::Date);
     pub const TIMESTAMP: Self = Self::Primitive(PrimitiveType::Timestamp);
     pub const TIMESTAMP_NTZ: Self = Self::Primitive(PrimitiveType::TimestampNtz);
-    pub const VOID: Self = Self::Primitive(PrimitiveType::Void);
 
     pub fn decimal(precision: u8, scale: u8) -> DeltaResult<Self> {
         Ok(PrimitiveType::decimal(precision, scale)?.into())
@@ -900,7 +885,6 @@ impl Display for PrimitiveType {
             Self::Date => write!(f, "date"),
             Self::Timestamp => write!(f, "timestamp"),
             Self::TimestampNtz => write!(f, "timestamp_ntz"),
-            Self::Void => write!(f, "void"),
             Self::Decimal(dtype) => write!(f, "decimal({},{})", dtype.precision(), dtype.scale()),
         }
     }
@@ -974,138 +958,6 @@ impl FromStr for ColumnMappingMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::try_from(s)
     }
-}
-
-pub(crate) fn validate_void_placement(schema: &StructType) -> DeltaResult<()> {
-    fn visit(dt: &DataType, path: &mut Vec<String>, in_collection: bool) -> DeltaResult<()> {
-        match dt {
-            DataType::Primitive(PrimitiveType::Void) => {
-                if in_collection {
-                    return Err(DeltaTableError::schema(format!(
-                        "[DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE] NullType (VOID) is not supported inside complex Array or Map column '{}'",
-                        path.join(".")
-                    )));
-                }
-                Ok(())
-            }
-            DataType::Primitive(_) | DataType::Variant(_) => Ok(()),
-            DataType::Struct(st) => {
-                for field in st.fields() {
-                    path.push(field.name().clone());
-                    visit(field.data_type(), path, in_collection)?;
-                    path.pop();
-                }
-                Ok(())
-            }
-            DataType::Array(arr) => {
-                path.push("element".to_string());
-                visit(arr.element_type(), path, true)?;
-                path.pop();
-                Ok(())
-            }
-            DataType::Map(map) => {
-                path.push("key".to_string());
-                visit(map.key_type(), path, true)?;
-                path.pop();
-                path.push("value".to_string());
-                visit(map.value_type(), path, true)?;
-                path.pop();
-                Ok(())
-            }
-        }
-    }
-
-    let mut path = Vec::new();
-    for field in schema.fields() {
-        path.push(field.name().clone());
-        visit(field.data_type(), &mut path, false)?;
-        path.pop();
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_non_empty_physical_write_schema(
-    schema: &StructType,
-    partition_columns: &[String],
-) -> DeltaResult<()> {
-    fn count_physical_leaves(dt: &DataType, path: &mut Vec<String>) -> DeltaResult<usize> {
-        match dt {
-            DataType::Primitive(PrimitiveType::Void) => Ok(0),
-            DataType::Primitive(_) | DataType::Variant(_) => Ok(1),
-            DataType::Struct(st) => {
-                let mut count = 0usize;
-                for field in st.fields() {
-                    path.push(field.name().clone());
-                    count += count_physical_leaves(field.data_type(), path)?;
-                    path.pop();
-                }
-                if count == 0 {
-                    return Err(DeltaTableError::schema(format!(
-                        "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] Cannot write struct '{}' with no non-VOID physical fields to Delta",
-                        path.join(".")
-                    )));
-                }
-                Ok(count)
-            }
-            DataType::Array(arr) => {
-                path.push("element".to_string());
-                let count = count_physical_leaves(arr.element_type(), path)?;
-                path.pop();
-                if count == 0 {
-                    return Err(DeltaTableError::schema(format!(
-                        "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] Cannot write array '{}' with no non-VOID physical fields to Delta",
-                        path.join(".")
-                    )));
-                }
-                Ok(count)
-            }
-            DataType::Map(map) => {
-                path.push("key".to_string());
-                let key_count = count_physical_leaves(map.key_type(), path)?;
-                path.pop();
-                path.push("value".to_string());
-                let val_count = count_physical_leaves(map.value_type(), path)?;
-                path.pop();
-                if key_count == 0 || val_count == 0 {
-                    return Err(DeltaTableError::schema(format!(
-                        "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] Cannot write map '{}' with no non-VOID physical fields to Delta",
-                        path.join(".")
-                    )));
-                }
-                Ok(key_count + val_count)
-            }
-        }
-    }
-
-    validate_void_placement(schema)?;
-    let resolved_partitions: Vec<&str> = partition_columns
-        .iter()
-        .filter_map(|p| schema.field_ignore_case(p).map(|f| f.name().as_str()))
-        .collect();
-    let mut non_partition_leaves = 0usize;
-    let mut path = Vec::new();
-    for field in schema.fields() {
-        let is_partition = resolved_partitions.contains(&field.name().as_str());
-        path.push(field.name().clone());
-        let leaves = count_physical_leaves(field.data_type(), &mut path)?;
-        path.pop();
-        if is_partition {
-            if leaves == 0 {
-                return Err(DeltaTableError::schema(format!(
-                    "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] Partition column '{}' cannot have VOID type",
-                    field.name()
-                )));
-            }
-        } else {
-            non_partition_leaves += leaves;
-        }
-    }
-    if non_partition_leaves == 0 {
-        return Err(DeltaTableError::schema(
-            "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] Cannot write data with an empty physical schema (no non-partition non-VOID columns)".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -17,7 +17,6 @@ use object_store::{ClientOptions, ObjectStore, Result};
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{
     StorageAccess, TableStorageCredentials, canonical_storage_key, canonical_storage_scheme,
-    is_path_style_https_cloud_host,
 };
 use tokio::runtime::Handle;
 use url::Url;
@@ -36,10 +35,8 @@ use crate::layers::lazy::{LazyObjectStore, StorePairObjectStore};
 use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
-use crate::path_style_https::BucketPrefixObjectStore;
 use crate::registry::{
-    canonical_object_store_url, configure_azure_builder_url, normalize_gcs_builder_url,
-    rewrite_url_scheme, with_multipart,
+    canonical_object_store_url, is_path_style_https_cloud_host, rewrite_url_scheme, with_multipart,
 };
 use crate::s3::{
     BucketRegions, apply_env_client_options, get_s3_object_store_for_endpoint_with_env_credentials,
@@ -108,7 +105,6 @@ impl StoreFactory {
                     initial: Some(initial),
                     fetch: Arc::clone(&fetch),
                 })?;
-                let (read, _) = wrap_path_style_bucket_if_needed(location, (read, None));
                 // The object store for writing is created when the location is first written.
                 let write_lazy = {
                     let factory = Arc::clone(factory);
@@ -123,11 +119,7 @@ impl StoreFactory {
                             initial: credentials.current_credentials(StorageAccess::ReadWrite),
                             fetch: Arc::clone(&fetch),
                         })
-                        .map(|store| {
-                            let (wrapped, multipart) =
-                                wrap_path_style_bucket_if_needed(&location, (store, None));
-                            StorePairObjectStore::new(wrapped, multipart)
-                        });
+                        .map(|store| StorePairObjectStore::new(store, None));
                         async move { pair }
                     }))
                 };
@@ -146,21 +138,10 @@ pub(super) fn session_fetch_callback(
     })
 }
 
-pub(super) fn wrap_path_style_bucket_if_needed(
-    location: &Url,
-    pair: StoreWithMultipart,
-) -> StoreWithMultipart {
-    if matches!(location.scheme(), "http" | "https")
-        && location
-            .host_str()
-            .is_some_and(is_path_style_https_cloud_host)
-        && let Ok(path) = object_store::path::Path::from_url_path(location.path())
-        && let Some(bucket) = path.parts().next().filter(|p| !p.as_ref().is_empty())
-    {
-        BucketPrefixObjectStore::with_store_pair(bucket.as_ref().to_string(), pair)
-    } else {
-        pair
-    }
+fn canonical_url_string(location: &Url) -> String {
+    canonical_object_store_url(location)
+        .unwrap_or_else(|| location.clone())
+        .to_string()
 }
 
 /// Returns the store-construction URL for `target`.
@@ -222,8 +203,8 @@ fn build_vended_azure_store(
             builder = builder.with_config(config_key, value);
         }
     }
-    let builder = configure_azure_builder_url(builder, location, endpoint.is_some())?;
     let inner = builder
+        .with_url(canonical_url_string(location))
         .with_credentials(Arc::clone(&provider))
         .with_skip_signature(false)
         .build()?;
@@ -262,9 +243,8 @@ fn build_vended_gcs_store(
             builder = builder.with_config(config_key, value);
         }
     }
-    let normalized = normalize_gcs_builder_url(location)?;
     builder
-        .with_url(normalized)
+        .with_url(canonical_url_string(location))
         .with_credentials(provider)
         .with_skip_signature(false)
         .build()
@@ -352,10 +332,7 @@ pub(super) fn create_vended_store(
     let multipart = multipart.map(|x| {
         Arc::new(RuntimeAwareMultipartStore::new(x, primary.clone())) as Arc<dyn MultipartStore>
     });
-    Ok(wrap_path_style_bucket_if_needed(
-        location,
-        (Arc::new(store), multipart),
-    ))
+    Ok((Arc::new(store), multipart))
 }
 
 /// Stages routing-store creation while holding `(session, stores)` so that all fallible

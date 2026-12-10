@@ -2,15 +2,28 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use sail_common::spec::SPARK_METADATA_JSON_KEY;
-pub use sail_common_datafusion::catalog::delta::{
-    normalize_delta_arrow_field, normalize_delta_arrow_schema as normalize_delta_schema,
-};
-use sail_common_datafusion::variant::is_variant_storage_field;
+use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
 
 use crate::schema::mapping::is_column_mapping_metadata_key;
 use crate::spec::ColumnMetadataKey;
+
+/// Normalize Arrow schemas for Delta Lake compatibility by rewriting timestamp
+/// fields to UTC microseconds.
+pub fn normalize_delta_schema(schema: &SchemaRef) -> SchemaRef {
+    let normalized_fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|field| normalize_field(field.as_ref()))
+        .collect();
+
+    if fields_differ(schema, &normalized_fields) {
+        Arc::new(Schema::new(normalized_fields))
+    } else {
+        Arc::clone(schema)
+    }
+}
 
 /// Remove source-table column mapping metadata before deriving a Delta target schema.
 pub fn strip_column_mapping_metadata(schema: &SchemaRef) -> SchemaRef {
@@ -30,34 +43,15 @@ pub fn strip_column_mapping_metadata(schema: &SchemaRef) -> SchemaRef {
     }
 }
 
-/// Logical schema used when syncing or changing a catalog table's Delta location.
+/// Logical schema used when changing a catalog table's Delta location.
 pub(crate) fn strip_internal_delta_metadata(schema: &Schema) -> SchemaRef {
     fn strip(field: &Field) -> Field {
         let mut field = field
             .clone()
-            .with_data_type(if is_variant_storage_field(field) {
-                field.data_type().clone()
-            } else {
-                transform_nested_fields(field.data_type(), strip)
-            });
+            .with_data_type(transform_nested_fields(field.data_type(), strip));
         field
             .metadata_mut()
             .remove(ColumnMetadataKey::TypeChanges.as_ref());
-        if let Some(spark_json) = field.metadata().get(SPARK_METADATA_JSON_KEY)
-            && let Ok(serde_json::Value::Object(mut obj)) =
-                serde_json::from_str::<serde_json::Value>(spark_json)
-            && obj
-                .remove(ColumnMetadataKey::TypeChanges.as_ref())
-                .is_some()
-        {
-            let mut metadata = field.metadata().clone();
-            if obj.is_empty() {
-                metadata.remove(SPARK_METADATA_JSON_KEY);
-            } else if let Ok(serialized) = serde_json::to_string(&serde_json::Value::Object(obj)) {
-                metadata.insert(SPARK_METADATA_JSON_KEY.to_string(), serialized);
-            }
-            field = field.with_metadata(metadata);
-        }
         field
     }
     let schema = strip_column_mapping_metadata(&Arc::new(schema.clone()));
@@ -79,11 +73,7 @@ fn fields_differ(schema: &Schema, fields: &[Field]) -> bool {
 }
 
 fn strip_column_mapping_field(field: &Field) -> Field {
-    let stripped_type = if is_variant_storage_field(field) {
-        field.data_type().clone()
-    } else {
-        transform_nested_fields(field.data_type(), strip_column_mapping_field)
-    };
+    let stripped_type = transform_nested_fields(field.data_type(), strip_column_mapping_field);
     let mut stripped_field = if &stripped_type != field.data_type() {
         field.clone().with_data_type(stripped_type)
     } else {
@@ -136,12 +126,35 @@ fn transform_nested_fields(data_type: &DataType, transform: fn(&Field) -> Field)
             DataType::LargeListView(Arc::new(transform(field.as_ref())))
         }
         DataType::Map(field, sorted) => DataType::Map(Arc::new(transform(field.as_ref())), *sorted),
-        DataType::Dictionary(key, value) => {
-            let inner = transform(&Field::new("", (**value).clone(), true));
-            DataType::Dictionary(key.clone(), Box::new(inner.data_type().clone()))
-        }
         _ => data_type.clone(),
     }
+}
+
+fn normalize_field(field: &Field) -> Field {
+    let normalized_type = match field.data_type() {
+        DataType::Timestamp(_, Some(_)) => {
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::<str>::from("UTC")))
+        }
+        data_type => transform_nested_fields(data_type, normalize_field),
+    };
+    let normalized_field = if &normalized_type != field.data_type() {
+        field.clone().with_data_type(normalized_type)
+    } else {
+        field.clone()
+    };
+    strip_sail_write_metadata(normalized_field)
+}
+
+fn strip_sail_write_metadata(mut field: Field) -> Field {
+    if field
+        .metadata()
+        .contains_key(SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY)
+    {
+        let mut metadata = field.metadata().clone();
+        metadata.remove(SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY);
+        field = field.with_metadata(metadata);
+    }
+    field
 }
 
 #[cfg(test)]

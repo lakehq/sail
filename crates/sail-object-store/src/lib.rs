@@ -3,7 +3,6 @@
 mod hugging_face;
 mod layers;
 mod path;
-mod path_style_https;
 mod registry;
 mod s3;
 mod vended;

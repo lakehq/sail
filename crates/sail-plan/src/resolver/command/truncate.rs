@@ -16,7 +16,6 @@ use sail_logical_plan::barrier::BarrierNode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::command::row_level::is_sql_path_identifier;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -26,16 +25,13 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
-        let is_direct_lake_path = |tbl: &spec::ObjectName| -> bool {
-            let [format, path] = tbl.parts() else {
-                return false;
-            };
-            is_sql_path_identifier(path.as_ref())
-                && registry
-                    .get_lake_source(&format.as_ref().to_ascii_lowercase())
-                    .is_ok()
+        let path_format = match table.parts() {
+            [format, _] => registry
+                .get_lake_source(&format.as_ref().to_ascii_lowercase())
+                .ok(),
+            _ => None,
         };
-        // Resolve views and catalog tables before format paths, including temporary views shadowing tables.
+        // Resolve views before format paths, including temporary views shadowing tables.
         let manager = self.ctx.extension::<CatalogManager>()?;
         let reference: Vec<String> = table.clone().into();
         let lookup_table = match Self::lookup_catalog_table_or_view(&manager, &reference, state)
@@ -79,6 +75,7 @@ impl PlanResolver<'_> {
                     }
                 }
             }
+            Err(CatalogError::NotFound(_, _)) if path_format.is_some() => table,
             Err(error @ CatalogError::NotFound(_, _))
             | Err(error @ CatalogError::NotSupported(_)) => {
                 if let Some((candidate_name, base_reference)) = reference.split_last()
@@ -94,19 +91,11 @@ impl PlanResolver<'_> {
                     )
                 {
                     table
-                } else if is_direct_lake_path(&table) {
-                    table
                 } else {
                     return Err(error.into());
                 }
             }
-            Err(error) => {
-                if is_direct_lake_path(&table) {
-                    table
-                } else {
-                    return Err(error.into());
-                }
-            }
+            Err(error) => return Err(error.into()),
         };
         let target = self.resolve_row_level_target(&lookup_table, state).await?;
         let source = registry.get_lake_source(&target.format)?;

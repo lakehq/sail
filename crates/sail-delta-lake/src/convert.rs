@@ -550,8 +550,6 @@ fn build_add_action(
             file.parquet_metadata.as_ref(),
             &selection,
             &HashMap::new(),
-            &HashMap::new(),
-            &[],
         )
         .map_err(external)?;
         add.modification_time = modification_time;
@@ -648,7 +646,6 @@ pub(crate) async fn prepare(
                     partition_by: Some(identity_partition_fields(
                         snapshot.metadata().partition_columns(),
                     )),
-                    comment: Some(snapshot.metadata().description().map(str::to_string)),
                 },
                 publish: Box::pin(async { Ok(()) }),
                 post_commit: Box::pin(async {}),
@@ -816,7 +813,6 @@ pub(crate) async fn prepare(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         partition_by: Some(identity_partition_fields(metadata.partition_columns())),
-        comment: Some(metadata.description().map(str::to_string)),
     };
 
     let stats_excluded_columns = variant_top_level_columns(&result_metadata.schema);

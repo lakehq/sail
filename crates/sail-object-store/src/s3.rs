@@ -31,9 +31,7 @@ use object_store::client::{
 use object_store::{BackoffConfig, ClientOptions, CredentialProvider, RetryConfig};
 use rand::RngExt;
 use reqwest::{Method, StatusCode};
-use sail_common_datafusion::catalog::{
-    S3CloudProvider, S3Endpoint, S3EnvironmentEndpoint, classify_s3_cloud_host,
-};
+use sail_common_datafusion::catalog::{S3Endpoint, S3EnvironmentEndpoint};
 use tokio::sync::OnceCell;
 use url::Url;
 
@@ -1136,98 +1134,91 @@ fn parse_s3_url_info(url: &Url) -> object_store::Result<ParsedS3Url> {
             if scheme == "http" {
                 parsed.allow_http = true;
             }
-            let has_port = url.port().is_some();
             let endpoint = || url[..url::Position::BeforePath].to_string();
-            let non_empty_first_seg = first_path_segment.filter(|s| !s.is_empty());
-
-            let Some(parsed_s3) = classify_s3_cloud_host(host) else {
-                return Err(object_store::Error::Generic {
-                    store: "S3",
-                    source: Box::new(plan_datafusion_err!(
-                        "URL did not match any known pattern for scheme: {url}"
-                    )),
-                });
-            };
-            match parsed_s3.provider {
-                S3CloudProvider::Aws {
-                    region,
-                    is_china: _,
-                    needs_custom_endpoint,
-                    is_s3_express,
-                } => {
-                    parsed.region = region.map(str::to_ascii_lowercase);
-                    parsed.s3_express = is_s3_express;
-                    match parsed_s3.bucket {
-                        Some(bucket) => {
-                            parsed.bucket = Some(bucket.to_string());
-                            if !is_s3_express {
-                                parsed.virtual_hosted_style = Some(true);
-                            }
-                            if needs_custom_endpoint || has_port {
-                                parsed.endpoint = Some(EndpointSpec {
-                                    url: endpoint(),
-                                    addressing: EndpointAddressing::BucketAddressed,
-                                });
-                            }
-                        }
-                        None => {
-                            if let Some(bucket) = non_empty_first_seg {
-                                parsed.bucket = Some(bucket.to_string());
-                                parsed.virtual_hosted_style = Some(false);
-                            }
-                            if needs_custom_endpoint || has_port {
-                                parsed.endpoint = Some(EndpointSpec {
-                                    url: endpoint(),
-                                    addressing: EndpointAddressing::Service,
-                                });
-                            }
-                        }
+            let labels = host.split('.').collect::<Vec<&str>>();
+            match labels.as_slice() {
+                // Support for path-style continues for buckets created on/before Sept. 30, 2020:
+                // https://aws.amazon.com/blogs/aws/amazon-s3-path-deprecation-plan-the-rest-of-the-story/
+                ["s3", "amazonaws", "com"] => {
+                    if let Some(bucket) = first_path_segment {
+                        parsed.bucket = Some(bucket.to_string());
+                        parsed.virtual_hosted_style = Some(false);
                     }
                 }
-                S3CloudProvider::CloudflareR2 { .. } => {
+                ["s3", region, "amazonaws", "com"] => {
+                    parsed.region = Some((*region).to_string());
+                    if let Some(bucket) = first_path_segment {
+                        parsed.bucket = Some(bucket.to_string());
+                        parsed.virtual_hosted_style = Some(false);
+                    }
+                }
+                [bucket, "s3", "amazonaws", "com"] => {
+                    parsed.bucket = Some((*bucket).to_string());
+                    parsed.virtual_hosted_style = Some(true);
+                }
+                [bucket, "s3", region, "amazonaws", "com"] => {
+                    parsed.bucket = Some((*bucket).to_string());
+                    parsed.region = Some((*region).to_string());
+                    parsed.virtual_hosted_style = Some(true);
+                }
+                [bucket, "s3-accelerate", "amazonaws", "com"] => {
+                    parsed.bucket = Some((*bucket).to_string());
+                    parsed.endpoint = Some(EndpointSpec {
+                        url: format!("{scheme}://{bucket}.s3-accelerate.amazonaws.com"),
+                        addressing: EndpointAddressing::BucketAddressed,
+                    });
+                    parsed.virtual_hosted_style = Some(true);
+                }
+                [bucket, "s3-accelerate", "dualstack", "amazonaws", "com"] => {
+                    parsed.bucket = Some((*bucket).to_string());
+                    parsed.endpoint = Some(EndpointSpec {
+                        url: format!("{scheme}://{bucket}.s3-accelerate.dualstack.amazonaws.com"),
+                        addressing: EndpointAddressing::BucketAddressed,
+                    });
+                    parsed.virtual_hosted_style = Some(true);
+                }
+                [account, "r2", "cloudflarestorage", "com"] => {
                     parsed.region = Some("auto".to_string());
-                    match parsed_s3.bucket {
-                        Some(bucket) => {
-                            parsed.bucket = Some(bucket.to_string());
-                            parsed.endpoint = Some(EndpointSpec {
-                                url: endpoint(),
-                                addressing: EndpointAddressing::BucketAddressed,
-                            });
-                            parsed.virtual_hosted_style = Some(true);
-                        }
-                        None => {
-                            parsed.endpoint = Some(EndpointSpec {
-                                url: endpoint(),
-                                addressing: EndpointAddressing::Service,
-                            });
-                            if let Some(bucket) = non_empty_first_seg {
-                                parsed.bucket = Some(bucket.to_string());
-                            }
-                        }
+                    parsed.endpoint = Some(EndpointSpec {
+                        url: format!("{scheme}://{account}.r2.cloudflarestorage.com"),
+                        addressing: EndpointAddressing::Service,
+                    });
+                    if let Some(bucket) = first_path_segment {
+                        parsed.bucket = Some(bucket.to_string());
                     }
                 }
-                S3CloudProvider::AliyunOss { region } => {
-                    parsed.region = Some(region.to_ascii_lowercase());
-                    match parsed_s3.bucket {
-                        Some(bucket) => {
-                            parsed.bucket = Some(bucket.to_string());
-                            parsed.endpoint = Some(EndpointSpec {
-                                url: endpoint(),
-                                addressing: EndpointAddressing::BucketAddressed,
-                            });
-                            parsed.virtual_hosted_style = Some(true);
-                        }
-                        None => {
-                            parsed.endpoint = Some(EndpointSpec {
-                                url: endpoint(),
-                                addressing: EndpointAddressing::Service,
-                            });
-                            parsed.virtual_hosted_style = Some(false);
-                            if let Some(bucket) = non_empty_first_seg {
-                                parsed.bucket = Some(bucket.to_string());
-                            }
-                        }
+                [bucket, "s3", region, "aliyuncs", "com"] if region.starts_with("oss-") => {
+                    parsed.bucket = Some((*bucket).to_string());
+                    parsed.region = Some(region.trim_start_matches("oss-").to_string());
+                    parsed.endpoint = Some(EndpointSpec {
+                        url: endpoint(),
+                        addressing: EndpointAddressing::BucketAddressed,
+                    });
+                    parsed.virtual_hosted_style = Some(true);
+                }
+                ["s3", region, "aliyuncs", "com"] if region.starts_with("oss-") => {
+                    parsed.region = Some(region.trim_start_matches("oss-").to_string());
+                    parsed.endpoint = Some(EndpointSpec {
+                        url: endpoint(),
+                        addressing: EndpointAddressing::Service,
+                    });
+                    parsed.virtual_hosted_style = Some(false);
+                    if let Some(bucket) = first_path_segment {
+                        parsed.bucket = Some(bucket.to_string());
                     }
+                }
+                [bucket, _s3express_zone_id, region, "amazonaws", "com"] => {
+                    parsed.bucket = Some((*bucket).to_string());
+                    parsed.region = Some((*region).to_string());
+                    parsed.s3_express = true;
+                }
+                _ => {
+                    return Err(object_store::Error::Generic {
+                        store: "S3",
+                        source: Box::new(plan_datafusion_err!(
+                            "URL did not match any known pattern for scheme: {url}"
+                        )),
+                    });
                 }
             }
         }

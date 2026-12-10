@@ -13,12 +13,10 @@ use object_store::path::Path;
 use object_store::{
     ClientConfigKey, ClientOptions, CopyOptions, Error, GetOptions, GetResult, ListResult,
     MultipartId, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult, Result,
+    PutPayload, PutResult, RenameOptions, Result,
 };
-use percent_encoding::percent_decode_str;
 use reqwest::header::CONTENT_LENGTH;
 use reqwest::{Certificate, NoProxy, Proxy, StatusCode};
-use sail_common_datafusion::catalog::is_path_style_https_cloud_host;
 use url::Url;
 
 const AZURE_STORAGE_VERSION: &str = "2023-08-03";
@@ -255,6 +253,10 @@ impl ObjectStore for VendedAzureSasStore {
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
 }
 
 #[async_trait]
@@ -391,44 +393,11 @@ fn delete_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
 /// Resolves the Azure Blob base URL for single-blob DELETE requests from a table/store URL
 /// and optional `AZURE_ENDPOINT` / `AZURE_ACCOUNT_NAME` overrides.
 ///
-/// For scheme-with-container URLs (`abfss://`, `abfs://`, `wasbs://`, `wasb://`, `az://`, `adl://`)
-/// and path-style cloud `http`/`https` Azure URLs wrapped by `BucketPrefixObjectStore`,
+/// For scheme-with-container URLs (`abfss://`, `abfs://`, `wasbs://`, `wasb://`, `az://`, `adl://`),
 /// incoming [`Path`] values are relative to the container, so the returned base URL includes
-/// `/<container>`. For non-cloud `http`/`https` URLs, `PrefixRoutingObjectStore` retains the
+/// `/<container>`. For `http`/`https` Azure URLs, `PrefixRoutingObjectStore` retains the
 /// container as the first segment of incoming [`Path`] values, so the returned base URL omits
 /// `/<container>` to avoid duplicating it.
-fn azure_blob_service_host(host: &str, account_override: Option<&str>) -> String {
-    let lower = host.to_ascii_lowercase();
-    let labels: Vec<&str> = lower.split('.').collect();
-    match labels.as_slice() {
-        ["onelake", "fabric", "microsoft", "com"] => {
-            "onelake.blob.fabric.microsoft.com".to_string()
-        }
-        [acct, "dfs" | "onelake", "fabric", "microsoft", "com"] if !acct.is_empty() => {
-            format!("{acct}.blob.fabric.microsoft.com")
-        }
-        [
-            ws,
-            zone,
-            "dfs" | "onelake" | "blob",
-            "fabric",
-            "microsoft",
-            "com",
-        ] if !ws.is_empty() && !zone.is_empty() => host.to_string(),
-        _ => {
-            if let Some((account, suffix)) = lower.split_once(".dfs.") {
-                format!("{account}.blob.{suffix}")
-            } else if lower.contains(".blob.") || (host.contains('.') && account_override.is_none())
-            {
-                host.to_string()
-            } else {
-                let account = account_override.unwrap_or(host);
-                format!("{account}.blob.core.windows.net")
-            }
-        }
-    }
-}
-
 pub(super) fn azure_blob_container_url(
     location: &Url,
     endpoint: Option<&str>,
@@ -439,11 +408,15 @@ pub(super) fn azure_blob_container_url(
             let user = location.username();
             let host = location.host_str()?;
             if !user.is_empty() {
-                let decoded_user = percent_decode_str(user).decode_utf8_lossy().into_owned();
-                (
-                    Some(decoded_user),
-                    azure_blob_service_host(host, account_override),
-                )
+                let blob_host = if let Some((account, suffix)) = host.split_once(".dfs.") {
+                    format!("{account}.blob.{suffix}")
+                } else if host.contains(".blob.") {
+                    host.to_string()
+                } else {
+                    let account = account_override.unwrap_or(host);
+                    format!("{account}.blob.core.windows.net")
+                };
+                (Some(user.to_string()), blob_host)
             } else {
                 let account = account_override?;
                 (
@@ -454,18 +427,12 @@ pub(super) fn azure_blob_container_url(
         }
         "https" | "http" => {
             let host = location.host_str()?;
-            let blob_host = azure_blob_service_host(host, account_override);
-            let container = if is_path_style_https_cloud_host(host) {
-                location
-                    .path_segments()
-                    .into_iter()
-                    .flatten()
-                    .find(|seg| !seg.is_empty())
-                    .map(|seg| percent_decode_str(seg).decode_utf8_lossy().into_owned())
+            let blob_host = if let Some((account, suffix)) = host.split_once(".dfs.") {
+                format!("{account}.blob.{suffix}")
             } else {
-                None
+                host.to_string()
             };
-            (container, blob_host)
+            (None, blob_host)
         }
         _ => return None,
     };
@@ -487,9 +454,6 @@ pub(super) fn azure_blob_container_url(
         "https"
     };
     let mut base = Url::parse(&format!("{scheme}://{blob_host}")).ok()?;
-    if let Some(port) = location.port() {
-        let _ = base.set_port(Some(port));
-    }
     if let Some(container) = container_for_base {
         base.path_segments_mut().ok()?.push(&container);
     }
@@ -525,7 +489,7 @@ mod tests {
             azure_blob_container_url(&https_dfs, None, None)
                 .as_ref()
                 .map(Url::as_str),
-            Some("https://dbstorage.blob.core.windows.net/mycontainer")
+            Some("https://dbstorage.blob.core.windows.net/")
         );
 
         let https_blob = Url::parse("https://dbstorage.blob.core.windows.net/mycontainer/table")?;
@@ -533,7 +497,7 @@ mod tests {
             azure_blob_container_url(&https_blob, None, None)
                 .as_ref()
                 .map(Url::as_str),
-            Some("https://dbstorage.blob.core.windows.net/mycontainer")
+            Some("https://dbstorage.blob.core.windows.net/")
         );
 
         let emulator = azure_blob_container_url(

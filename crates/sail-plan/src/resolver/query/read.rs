@@ -46,7 +46,6 @@ use crate::function::{
     is_built_in_generator_function,
 };
 use crate::resolver::PlanResolver;
-use crate::resolver::command::row_level::is_sql_path_identifier;
 use crate::resolver::function::PythonUdtf;
 use crate::resolver::state::{
     CatalogTableLookup, LakePathSourceKey, PlanResolverState, TableSourceKey, WrittenLookupKey,
@@ -94,15 +93,11 @@ impl PlanResolver<'_> {
         } = table;
 
         // Check if the name is in the form `<format>.<path>` where `<format>` is a
-        // registered data source. Bare 2-part lakehouse identifiers such as `delta.tbl`
-        // resolve through the catalog rather than as relative paths.
+        // registered data source. In that case, treat it as a direct data source read.
         if let [format, path] = name.parts() {
             let format = format.as_ref().to_ascii_lowercase();
             let registry = self.ctx.extension::<DataSourceRegistry>()?;
-            let is_lake = registry.get_lake_source(&format).is_ok();
-            if (!is_lake || is_sql_path_identifier(path.as_ref()))
-                && registry.get_data_source(&format).is_ok()
-            {
+            if registry.get_data_source(&format).is_ok() {
                 let temporal_options = self
                     .resolve_time_travel_options(&format, temporal, state)
                     .await?;
@@ -278,62 +273,6 @@ impl PlanResolver<'_> {
         }
     }
 
-    async fn try_resolve_unqualified_iceberg_sql_path(
-        &self,
-        manager: &CatalogManager,
-        reference: &[String],
-        required_format: Option<&str>,
-        table: spec::ReadNamedTable,
-        state: &mut PlanResolverState,
-    ) -> PlanResult<Option<LogicalPlan>> {
-        let [first, second] = reference else {
-            return Ok(None);
-        };
-        if required_format.is_some()
-            || !first.eq_ignore_ascii_case("iceberg")
-            || is_sql_path_identifier(second)
-        {
-            return Ok(None);
-        }
-        // If a database/namespace named `iceberg` actually exists in the default catalog
-        // (note: if `iceberg` were a registered catalog name, `lookup_catalog_read` would
-        // have failed with `CatalogError::InvalidArgument`, not `CatalogError::NotFound`),
-        // `iceberg.<missing>` is a missing table in that database rather than `<format>.<path>`.
-        if manager
-            .get_database(std::slice::from_ref(first))
-            .await
-            .is_ok()
-        {
-            return Ok(None);
-        }
-        let spec::ReadNamedTable {
-            name: _,
-            temporal,
-            sample,
-            options,
-        } = table;
-        let format = first.to_ascii_lowercase();
-        let temporal_options = self
-            .resolve_time_travel_options(&format, temporal, state)
-            .await?;
-        let source = spec::ReadDataSource {
-            format: Some(format),
-            schema: None,
-            options: options.into_iter().chain(temporal_options).collect(),
-            paths: vec![second.clone()],
-            predicates: vec![],
-        };
-        let plan = self
-            .resolve_query_read_data_source_by_path(source, state)
-            .await?;
-        let plan = if let Some(table_sample) = sample {
-            self.apply_table_sample(plan, table_sample, state).await?
-        } else {
-            plan
-        };
-        Ok(Some(plan))
-    }
-
     async fn resolve_query_read_catalog_table(
         &self,
         table: spec::ReadNamedTable,
@@ -355,71 +294,50 @@ impl PlanResolver<'_> {
             Ok(lookup) => (lookup, reference.clone(), None),
             Err(error @ CatalogError::NotFound(_, _))
             | Err(error @ CatalogError::NotSupported(_)) => {
-                let split = reference
-                    .split_last()
-                    .filter(|(_, base_reference)| !base_reference.is_empty());
-                let lake_relation_match = if let Some((candidate_name, base_reference)) = split {
-                    let base_lookup =
-                        Self::lookup_catalog_read(&manager, base_reference, required_format, state)
-                            .await;
-                    match base_lookup {
-                        Ok(base_lookup) => {
-                            if let TableKind::Table { format, .. } = &base_lookup.0.kind
-                                && let Some(lake_source) =
-                                    data_source_registry.get_lake_source_if_supported(format)?
-                                && let Some(relation_provider) = lake_source.relation_provider()
-                            {
-                                match relation_provider.resolve_relation(candidate_name) {
-                                    LakeRelationResolution::Unrecognized => None,
-                                    LakeRelationResolution::Unsupported { reason } => {
-                                        return Err(PlanError::unsupported(reason));
-                                    }
-                                    LakeRelationResolution::Supported(relation) => Some((
-                                        base_lookup,
-                                        base_reference.to_vec(),
-                                        Some((relation_provider, relation)),
-                                    )),
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                        // A base that names no table, such as `catalog.database` left by
-                        // `catalog.database.table`, is not a lake relation either: the
-                        // table is what is missing.
-                        Err(
-                            CatalogError::NotFound(_, _)
-                            | CatalogError::NotSupported(_)
-                            | CatalogError::InvalidArgument(_),
-                        ) => None,
-                        Err(base_error) => return Err(base_error.into()),
-                    }
-                } else {
-                    None
+                let Some((candidate_name, base_reference)) = reference.split_last() else {
+                    return Err(error.into());
                 };
-                match lake_relation_match {
-                    Some(matched) => matched,
-                    None => {
-                        if matches!(error, CatalogError::NotFound(_, _))
-                            && let Some(plan) = self
-                                .try_resolve_unqualified_iceberg_sql_path(
-                                    &manager,
-                                    &reference,
-                                    required_format,
-                                    spec::ReadNamedTable {
-                                        name,
-                                        temporal,
-                                        sample,
-                                        options,
-                                    },
-                                    state,
-                                )
-                                .await?
-                        {
-                            return Ok(plan);
-                        }
+                if base_reference.is_empty() {
+                    return Err(error.into());
+                }
+                let base_lookup =
+                    Self::lookup_catalog_read(&manager, base_reference, required_format, state)
+                        .await;
+                let base_lookup = match base_lookup {
+                    Ok(lookup) => lookup,
+                    // A base that names no table, such as `catalog.database` left by
+                    // `catalog.database.table`, is not a lake relation either: the
+                    // table is what is missing.
+                    Err(
+                        CatalogError::NotFound(_, _)
+                        | CatalogError::NotSupported(_)
+                        | CatalogError::InvalidArgument(_),
+                    ) => {
                         return Err(error.into());
                     }
+                    Err(base_error) => return Err(base_error.into()),
+                };
+                let TableKind::Table { format, .. } = &base_lookup.0.kind else {
+                    return Err(error.into());
+                };
+                let Some(lake_source) =
+                    data_source_registry.get_lake_source_if_supported(format)?
+                else {
+                    return Err(error.into());
+                };
+                let Some(relation_provider) = lake_source.relation_provider() else {
+                    return Err(error.into());
+                };
+                match relation_provider.resolve_relation(candidate_name) {
+                    LakeRelationResolution::Unrecognized => return Err(error.into()),
+                    LakeRelationResolution::Unsupported { reason } => {
+                        return Err(PlanError::unsupported(reason));
+                    }
+                    LakeRelationResolution::Supported(relation) => (
+                        base_lookup,
+                        base_reference.to_vec(),
+                        Some((relation_provider, relation)),
+                    ),
                 }
             }
             Err(error) => return Err(error.into()),
@@ -436,50 +354,10 @@ impl PlanResolver<'_> {
                 required_format,
             ));
         }
-        let relation_fqn = if matches!(
-            &status.kind,
-            TableKind::Table { .. } | TableKind::View { .. }
-        ) {
-            let mut base = manager
-                .resolve_fully_qualified_object_name(&catalog_reference)
-                .ok()
-                .or_else(|| resolved.as_ref().map(|r| r.execution.catalog_table.clone()))
-                .or_else(|| {
-                    status.catalog.as_ref().map(|catalog| {
-                        std::iter::once(catalog.clone())
-                            .chain(status.database.iter().cloned())
-                            .chain(std::iter::once(status.name.clone()))
-                            .collect()
-                    })
-                });
-            if let (Some(parts), Some((_, relation))) = (&mut base, lake_relation.as_ref()) {
-                parts.push(relation.name().to_string());
-            }
-            base
-        } else {
-            None
-        };
-        let (table_reference, extra_relation_fqn) = match relation_fqn {
-            Some(parts) if parts.len() > 3 || lake_relation.is_some() => {
-                (state.register_relation_name(parts), None)
-            }
-            Some(parts) => match table_reference {
-                Ok(table_reference) => {
-                    let extra = (name.parts().len() < parts.len()).then_some(parts);
-                    (table_reference, extra)
-                }
-                Err(_) if reference.len() > 3 => {
-                    (state.register_relation_name(reference.clone()), None)
-                }
-                Err(error) => return Err(error),
-            },
-            None => match table_reference {
-                Ok(table_reference) => (table_reference, None),
-                Err(_) if reference.len() > 3 || lake_relation.is_some() => {
-                    (state.register_relation_name(reference.clone()), None)
-                }
-                Err(error) => return Err(error),
-            },
+        let table_reference = match table_reference {
+            Ok(table_reference) => table_reference,
+            Err(_) if lake_relation.is_some() => state.register_relation_name(reference.clone()),
+            Err(error) => return Err(error),
         };
         let plan = match &status.kind {
             TableKind::Table { format, .. } => {
@@ -560,12 +438,7 @@ impl PlanResolver<'_> {
                     state,
                 ))
                 .await?;
-                let plan =
-                    self.resolve_catalog_table_scans(sources, table_reference, origin, state)?;
-                if let Some(fqn) = extra_relation_fqn {
-                    state.set_schema_relation_fqn(plan.schema(), fqn);
-                }
-                plan
+                self.resolve_catalog_table_scans(sources, table_reference, origin, state)?
             }
             TableKind::View {
                 definition,
@@ -578,18 +451,13 @@ impl PlanResolver<'_> {
                         "SQL time travel is not supported for views",
                     ));
                 }
-                let plan = self
-                    .resolve_table_view(
-                        definition.clone(),
-                        columns.clone(),
-                        table_reference.clone(),
-                        state,
-                    )
-                    .await?;
-                if let Some(fqn) = extra_relation_fqn {
-                    state.set_schema_relation_fqn(plan.schema(), fqn);
-                }
-                plan
+                self.resolve_table_view(
+                    definition.clone(),
+                    columns.clone(),
+                    table_reference.clone(),
+                    state,
+                )
+                .await?
             }
             TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
                 if temporal.is_some() {

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use arrow::datatypes::DataType;
-use datafusion_common::{DFSchemaRef, TableReference};
+use datafusion_common::DFSchemaRef;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::sql::{Ident, ObjectName, ObjectNamePart};
 use datafusion_expr::{ScalarUDF, col, expr, lit};
@@ -15,8 +15,8 @@ use sail_function::scalar::multi_expr::MultiExpr;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::expression::attribute::qualifier_matches_field;
-use crate::resolver::state::{PlanResolverState, ident_eq};
+use crate::resolver::expression::attribute::qualifier_matches;
+use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_expression_wildcard(
@@ -37,7 +37,7 @@ impl PlanResolver<'_> {
             }
             _ => {
                 let qualifier = target
-                    .map(|x| self.resolve_wildcard_qualifier(&x, schema, state))
+                    .map(|x| self.resolve_table_reference(&x))
                     .transpose()?;
                 let options = self
                     .resolve_wildcard_options(wildcard_options, schema, state)
@@ -62,33 +62,20 @@ impl PlanResolver<'_> {
     ) -> PlanResult<NamedExpr> {
         for (q, remaining) in Self::generate_qualified_wildcard_candidates(name.parts()) {
             if remaining.is_empty() {
-                let in_input = schema.iter().any(|(qualifier, field)| {
-                    qualifier_matches_field(
-                        q.as_ref(),
-                        qualifier,
-                        Some(field.name()),
-                        self.config.case_sensitive,
-                        state,
-                    )
+                let in_input = schema.iter().any(|(qualifier, _)| {
+                    qualifier_matches(q.as_ref(), qualifier, self.config.case_sensitive, state)
                 });
                 let in_outer = state.get_outer_query_schema().is_some_and(|outer_schema| {
-                    outer_schema.iter().any(|(qualifier, field)| {
-                        qualifier_matches_field(
-                            q.as_ref(),
-                            qualifier,
-                            Some(field.name()),
-                            self.config.case_sensitive,
-                            state,
-                        )
+                    outer_schema.iter().any(|(qualifier, _)| {
+                        qualifier_matches(q.as_ref(), qualifier, self.config.case_sensitive, state)
                     })
                 });
                 if in_input
-                    && schema.iter().any(|(qualifier, field)| {
-                        state.field_has_extended_qualifier(qualifier, field.name())
-                            && qualifier_matches_field(
+                    && schema.iter().any(|(qualifier, _)| {
+                        qualifier.is_some_and(|qualifier| state.is_multipart_relation(qualifier))
+                            && qualifier_matches(
                                 q.as_ref(),
                                 qualifier,
-                                Some(field.name()),
                                 self.config.case_sensitive,
                                 state,
                             )
@@ -99,10 +86,9 @@ impl PlanResolver<'_> {
                         .filter_map(|(qualifier, field)| {
                             let info = state.get_field_info(field.name()).ok()?;
                             (!info.is_hidden()
-                                && qualifier_matches_field(
+                                && qualifier_matches(
                                     q.as_ref(),
                                     qualifier,
-                                    Some(field.name()),
                                     self.config.case_sensitive,
                                     state,
                                 ))
@@ -119,7 +105,7 @@ impl PlanResolver<'_> {
                         vec!["*".to_string()],
                         #[expect(deprecated)]
                         expr::Expr::Wildcard {
-                            qualifier: Some(self.resolve_wildcard_qualifier(name, schema, state)?),
+                            qualifier: Some(self.resolve_table_reference(name)?),
                             options: Default::default(),
                         },
                     ));
@@ -137,20 +123,17 @@ impl PlanResolver<'_> {
                         let Ok(info) = state.get_field_info(field.name()) else {
                             return None;
                         };
-                        if qualifier_matches_field(
+                        if qualifier_matches(
                             q.as_ref(),
                             qualifier,
-                            Some(field.name()),
                             self.config.case_sensitive,
                             state,
                         ) && info.matches(column.as_ref(), None)
-                            && (!self.config.case_sensitive || info.name() == column.as_ref())
                         {
                             Self::resolve_nested_field_wildcard(
                                 col((qualifier, field)),
                                 field.data_type(),
                                 inner,
-                                self.config.case_sensitive,
                             )
                         } else {
                             None
@@ -164,45 +147,10 @@ impl PlanResolver<'_> {
             .map_err(|_| PlanError::AnalysisError(format!("cannot resolve wildcard: {name:?}")))
     }
 
-    fn resolve_wildcard_qualifier(
-        &self,
-        target: &spec::ObjectName,
-        schema: &DFSchemaRef,
-        state: &mut PlanResolverState,
-    ) -> PlanResult<TableReference> {
-        let target_parts: Vec<String> = target
-            .parts()
-            .iter()
-            .map(|p| p.as_ref().to_string())
-            .collect();
-        let has_match = |s: &DFSchemaRef| -> bool {
-            s.iter().any(|(qualifier, field)| {
-                qualifier_matches_field(
-                    Some(&target_parts),
-                    qualifier,
-                    Some(field.name()),
-                    self.config.case_sensitive,
-                    state,
-                )
-            })
-        };
-        if !has_match(schema) && !state.get_outer_query_schema().is_some_and(has_match) {
-            return Err(PlanError::AnalysisError(format!(
-                "cannot resolve wildcard: {target:?}"
-            )));
-        }
-        if target_parts.len() > 3 {
-            Ok(state.register_relation_name(target_parts))
-        } else {
-            self.resolve_table_reference(target)
-        }
-    }
-
     fn resolve_nested_field_wildcard<T: AsRef<str>>(
         expr: expr::Expr,
         data_type: &DataType,
         inner: &[T],
-        case_sensitive: bool,
     ) -> Option<NamedExpr> {
         let DataType::Struct(fields) = data_type else {
             return None;
@@ -225,21 +173,15 @@ impl PlanResolver<'_> {
                     ScalarUDF::from(MultiExpr::new()).call(exprs),
                 ))
             }
-            [name, remaining @ ..] => {
-                let matching = fields
-                    .iter()
-                    .filter(|x| ident_eq(x.name(), name.as_ref(), case_sensitive))
-                    .collect::<Vec<_>>();
-                let field = matching.one().ok()?;
-                let args = vec![expr, lit(field.name().to_string())];
-                let expr = expr::Expr::ScalarFunction(ScalarFunction::new_udf(get_field(), args));
-                Self::resolve_nested_field_wildcard(
-                    expr,
-                    field.data_type(),
-                    remaining,
-                    case_sensitive,
-                )
-            }
+            [name, remaining @ ..] => fields
+                .iter()
+                .find(|x| x.name().eq_ignore_ascii_case(name.as_ref()))
+                .and_then(|field| {
+                    let args = vec![expr, lit(field.name().to_string())];
+                    let expr =
+                        expr::Expr::ScalarFunction(ScalarFunction::new_udf(get_field(), args));
+                    Self::resolve_nested_field_wildcard(expr, field.data_type(), remaining)
+                }),
         }
     }
 

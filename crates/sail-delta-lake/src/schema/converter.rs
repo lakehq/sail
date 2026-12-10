@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, LargeListArray, LargeListViewArray, ListArray,
-    ListViewArray, MapArray, StructArray, new_null_array,
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray,
+    new_null_array,
 };
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{
@@ -14,16 +14,12 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion_common::{DataFusionError, Result, exec_err};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use sail_common_datafusion::array::record_batch::{
-    StructFieldMatchMode, cast_field_recursively_with_tz,
-};
+use sail_common_datafusion::array::record_batch::cast_array_recursively;
 use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution_relaxed_tz,
 };
-use sail_common_datafusion::variant::is_variant_storage_field;
 use serde::{Deserialize, Serialize};
 
-use super::find_arrow_field_ignore_case;
 use crate::spec::{
     ColumnMappingMode, ColumnMetadataKey, DataType, DeltaError as DeltaTableError, DeltaResult,
     MetadataValue, StructField, StructType,
@@ -49,29 +45,23 @@ pub fn arrow_schema_from_struct_type(
     partition_columns: &[String],
     wrap_partitions: bool,
 ) -> DeltaResult<SchemaRef> {
-    let resolved_partitions: Vec<&StructField> = partition_columns
-        .iter()
-        .map(|partition_col| {
-            schema
-                .field_ignore_case(partition_col)
-                .ok_or_else(|| DeltaTableError::missing_column(partition_col))
-        })
-        .collect::<DeltaResult<Vec<_>>>()?;
-
-    let mut fields: Vec<Field> = schema
+    let fields = schema
         .fields()
-        .filter(|f| !resolved_partitions.iter().any(|p| p.name() == f.name()))
+        .filter(|f| !partition_columns.contains(&f.name().to_string()))
         .map(field_from_struct_field)
+        .chain(partition_columns.iter().map(|partition_col| {
+            let f = schema
+                .field(partition_col)
+                .ok_or_else(|| DeltaTableError::missing_column(partition_col))?;
+            let field = field_from_struct_field(f)?;
+            let corrected = if wrap_partitions {
+                wrap_partition_type(field.data_type())
+            } else {
+                field.data_type().clone()
+            };
+            Ok(field.with_data_type(corrected))
+        }))
         .collect::<Result<Vec<Field>, DeltaTableError>>()?;
-    for f in resolved_partitions {
-        let field = field_from_struct_field(f)?;
-        let corrected = if wrap_partitions {
-            wrap_partition_type(field.data_type())
-        } else {
-            field.data_type().clone()
-        };
-        fields.push(field.with_data_type(corrected));
-    }
 
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
@@ -114,9 +104,10 @@ pub fn attach_column_mapping_metadata(requested: &ArrowSchema, table: &ArrowSche
         .fields()
         .iter()
         .map(|requested| {
-            find_arrow_field_ignore_case(table.fields(), requested.name())
-                .map(|(_, table_field)| attach_field_mapping_metadata(requested, table_field))
-                .unwrap_or_else(|| requested.as_ref().clone())
+            table
+                .field_with_name(requested.name())
+                .map(|table| attach_field_mapping_metadata(requested, table))
+                .unwrap_or_else(|_| requested.as_ref().clone())
         })
         .collect::<Vec<_>>();
     ArrowSchema::new(fields).with_metadata(requested.metadata().clone())
@@ -135,10 +126,6 @@ fn attach_field_mapping_metadata(requested: &Field, table: &Field) -> Field {
         }
     }
 
-    if is_variant_storage_field(requested) || is_variant_storage_field(table) {
-        return requested.clone().with_metadata(metadata);
-    }
-
     requested
         .clone()
         .with_data_type(attach_data_type_mapping_metadata(
@@ -153,87 +140,37 @@ fn attach_data_type_mapping_metadata(
     table: &ArrowDataType,
 ) -> ArrowDataType {
     match (requested, table) {
-        (ArrowDataType::Dictionary(key, req_val), _) => {
-            let inner = attach_data_type_mapping_metadata(req_val, table);
-            ArrowDataType::Dictionary(key.clone(), Box::new(inner))
-        }
-        (_, ArrowDataType::Dictionary(_, tbl_val)) => {
-            attach_data_type_mapping_metadata(requested, tbl_val)
-        }
         (ArrowDataType::Struct(requested), ArrowDataType::Struct(table)) => {
             let fields = requested
                 .iter()
                 .map(|requested| {
-                    find_arrow_field_ignore_case(table, requested.name())
-                        .map(|(_, table_field)| {
-                            attach_field_mapping_metadata(requested, table_field)
-                        })
+                    table
+                        .iter()
+                        .find(|table| table.name() == requested.name())
+                        .map(|table| attach_field_mapping_metadata(requested, table))
                         .unwrap_or_else(|| requested.as_ref().clone())
                 })
                 .collect::<Vec<_>>();
             ArrowDataType::Struct(fields.into())
         }
-        (
-            ArrowDataType::List(requested),
-            ArrowDataType::List(table)
-            | ArrowDataType::LargeList(table)
-            | ArrowDataType::FixedSizeList(table, _)
-            | ArrowDataType::ListView(table)
-            | ArrowDataType::LargeListView(table),
-        ) => ArrowDataType::List(Arc::new(attach_field_mapping_metadata(requested, table))),
-        (
-            ArrowDataType::LargeList(requested),
-            ArrowDataType::List(table)
-            | ArrowDataType::LargeList(table)
-            | ArrowDataType::FixedSizeList(table, _)
-            | ArrowDataType::ListView(table)
-            | ArrowDataType::LargeListView(table),
-        ) => ArrowDataType::LargeList(Arc::new(attach_field_mapping_metadata(requested, table))),
-        (
-            ArrowDataType::ListView(requested),
-            ArrowDataType::List(table)
-            | ArrowDataType::LargeList(table)
-            | ArrowDataType::FixedSizeList(table, _)
-            | ArrowDataType::ListView(table)
-            | ArrowDataType::LargeListView(table),
-        ) => ArrowDataType::ListView(Arc::new(attach_field_mapping_metadata(requested, table))),
-        (
-            ArrowDataType::LargeListView(requested),
-            ArrowDataType::List(table)
-            | ArrowDataType::LargeList(table)
-            | ArrowDataType::FixedSizeList(table, _)
-            | ArrowDataType::ListView(table)
-            | ArrowDataType::LargeListView(table),
-        ) => {
-            ArrowDataType::LargeListView(Arc::new(attach_field_mapping_metadata(requested, table)))
+        (ArrowDataType::List(requested), ArrowDataType::List(table)) => {
+            ArrowDataType::List(Arc::new(attach_field_mapping_metadata(requested, table)))
+        }
+        (ArrowDataType::LargeList(requested), ArrowDataType::LargeList(table)) => {
+            ArrowDataType::LargeList(Arc::new(attach_field_mapping_metadata(requested, table)))
         }
         (
             ArrowDataType::FixedSizeList(requested, requested_len),
-            ArrowDataType::List(table)
-            | ArrowDataType::LargeList(table)
-            | ArrowDataType::FixedSizeList(table, _)
-            | ArrowDataType::ListView(table)
-            | ArrowDataType::LargeListView(table),
+            ArrowDataType::FixedSizeList(table, _),
         ) => ArrowDataType::FixedSizeList(
             Arc::new(attach_field_mapping_metadata(requested, table)),
             *requested_len,
         ),
         (ArrowDataType::Map(requested, sorted), ArrowDataType::Map(table, _)) => {
-            let (ArrowDataType::Struct(req_kv), ArrowDataType::Struct(tbl_kv)) =
-                (requested.data_type(), table.data_type())
-            else {
-                return ArrowDataType::Map(requested.clone(), *sorted);
-            };
-            let ([req_k, req_v], [tbl_k, tbl_v]) = (req_kv.as_ref(), tbl_kv.as_ref()) else {
-                return ArrowDataType::Map(requested.clone(), *sorted);
-            };
-            let new_k = Arc::new(attach_field_mapping_metadata(req_k, tbl_k));
-            let new_v = Arc::new(attach_field_mapping_metadata(req_v, tbl_v));
-            let new_entries = requested
-                .as_ref()
-                .clone()
-                .with_data_type(ArrowDataType::Struct(vec![new_k, new_v].into()));
-            ArrowDataType::Map(Arc::new(new_entries), *sorted)
+            ArrowDataType::Map(
+                Arc::new(attach_field_mapping_metadata(requested, table)),
+                *sorted,
+            )
         }
         _ => requested.clone(),
     }
@@ -271,9 +208,7 @@ pub fn logical_to_physical_arrow_paths(
             let mut physical_path = physical_prefix.to_vec();
             physical_path.push(arrow_field_physical_name(field, mode).to_string());
             paths.insert(logical_path.clone(), physical_path.clone());
-            if !is_variant_storage_field(field.as_ref())
-                && let ArrowDataType::Struct(children) = field.data_type()
-            {
+            if let ArrowDataType::Struct(children) = field.data_type() {
                 add_fields(children, mode, &logical_path, &physical_path, paths);
             }
         }
@@ -309,7 +244,7 @@ pub fn restore_logical_record_batch(
                 &datafusion_common::format::DEFAULT_CAST_OPTIONS,
                 matching,
             ),
-            Err(_) if target.is_nullable() || matches!(target.data_type(), ArrowDataType::Null) => {
+            Err(_) if target.is_nullable() => {
                 Ok(new_null_array(target.data_type(), batch.num_rows()))
             }
             Err(_) => Err(DataFusionError::Plan(format!(
@@ -330,91 +265,25 @@ pub fn restore_logical_record_batch(
     }
 }
 
-#[cfg(test)]
-fn adapt_array_to_physical_field(
+pub(crate) fn adapt_array_to_physical_field(
     source: &ArrayRef,
     logical_field: &Field,
     physical_field: &Field,
 ) -> Result<ArrayRef> {
-    adapt_array_to_physical_field_with_source_and_tz(
-        source,
-        None,
-        logical_field,
-        physical_field,
-        None,
-    )
+    adapt_array_to_physical_field_inner(source, logical_field, physical_field, None)
 }
 
-fn can_skip_logical_alignment(
-    source_type: &ArrowDataType,
-    source_field: Option<&Field>,
+fn adapt_array_to_physical_field_inner(
+    source: &ArrayRef,
     logical_field: &Field,
-) -> bool {
-    if source_type != logical_field.data_type()
-        || is_variant_storage_field(logical_field)
-        || logical_field
-            .metadata()
-            .contains_key("ARROW:extension:name")
-        || source_field.is_some_and(|sf| {
-            is_variant_storage_field(sf) || sf.metadata().contains_key("ARROW:extension:name")
+    physical_field: &Field,
+    parent_nulls: Option<&NullBuffer>,
+) -> Result<ArrayRef> {
+    if !physical_field.is_nullable()
+        && (0..source.len()).any(|index| {
+            parent_nulls.is_none_or(|nulls| nulls.is_valid(index))
+                && (source.data_type() == &ArrowDataType::Null || source.is_null(index))
         })
-    {
-        return false;
-    }
-    fn has_no_special_containers(dt: &ArrowDataType) -> bool {
-        match dt {
-            ArrowDataType::Dictionary(_, _)
-            | ArrowDataType::RunEndEncoded(_, _)
-            | ArrowDataType::ListView(_)
-            | ArrowDataType::LargeListView(_) => false,
-            ArrowDataType::Struct(fields) => fields.iter().all(|f| {
-                !is_variant_storage_field(f)
-                    && !f.metadata().contains_key("ARROW:extension:name")
-                    && has_no_special_containers(f.data_type())
-            }),
-            ArrowDataType::List(elem)
-            | ArrowDataType::LargeList(elem)
-            | ArrowDataType::FixedSizeList(elem, _) => {
-                !is_variant_storage_field(elem)
-                    && !elem.metadata().contains_key("ARROW:extension:name")
-                    && has_no_special_containers(elem.data_type())
-            }
-            ArrowDataType::Map(entries, _) => {
-                let ArrowDataType::Struct(kv) = entries.data_type() else {
-                    return false;
-                };
-                kv.iter().all(|f| {
-                    !is_variant_storage_field(f)
-                        && !f.metadata().contains_key("ARROW:extension:name")
-                        && has_no_special_containers(f.data_type())
-                })
-            }
-            _ => true,
-        }
-    }
-    has_no_special_containers(source_type)
-}
-
-fn expand_fixed_size_list_nulls(nulls: &NullBuffer, value_len: i32) -> Option<NullBuffer> {
-    let width = usize::try_from(value_len).ok().filter(|&w| w > 0)?;
-    let mut expanded = Vec::with_capacity(nulls.len().saturating_mul(width));
-    for row in 0..nulls.len() {
-        let valid = nulls.is_valid(row);
-        expanded.extend(std::iter::repeat_n(valid, width));
-    }
-    Some(NullBuffer::from(expanded))
-}
-
-pub(crate) fn adapt_array_to_physical_field_with_source_and_tz(
-    source: &ArrayRef,
-    source_field: Option<&Field>,
-    logical_field: &Field,
-    physical_field: &Field,
-    session_timezone: Option<&str>,
-) -> Result<ArrayRef> {
-    if source.data_type() == &ArrowDataType::Null
-        && !physical_field.is_nullable()
-        && !source.is_empty()
     {
         return exec_err!(
             "required field '{}' contains null values",
@@ -422,77 +291,18 @@ pub(crate) fn adapt_array_to_physical_field_with_source_and_tz(
         );
     }
 
-    if can_skip_logical_alignment(source.data_type(), source_field, logical_field) {
-        return rebind_logical_to_physical_field(source, logical_field, physical_field, None);
-    }
-
-    let aligned_logical = cast_field_recursively_with_tz(
-        source,
-        source_field,
-        logical_field,
-        StructFieldMatchMode::CaseInsensitiveName,
-        session_timezone,
-    )?;
-    rebind_logical_to_physical_field(&aligned_logical, logical_field, physical_field, None)
-}
-
-fn rebind_logical_to_physical_field(
-    aligned: &ArrayRef,
-    logical_field: &Field,
-    physical_field: &Field,
-    parent_nulls: Option<&NullBuffer>,
-) -> Result<ArrayRef> {
-    if !physical_field.is_nullable() {
-        if aligned.data_type() == &ArrowDataType::Null {
-            if (0..aligned.len())
-                .any(|index| parent_nulls.is_none_or(|nulls| nulls.is_valid(index)))
-            {
-                return exec_err!(
-                    "required field '{}' contains null values",
-                    logical_field.name()
-                );
-            }
-        } else if let Some(logical_nulls) = aligned.logical_nulls()
-            && logical_nulls.null_count() > 0
-            && (0..aligned.len()).any(|index| {
-                parent_nulls.is_none_or(|nulls| nulls.is_valid(index))
-                    && logical_nulls.is_null(index)
-            })
-        {
-            return exec_err!(
-                "required field '{}' contains null values",
-                logical_field.name()
-            );
-        }
-    }
-
-    if aligned.data_type() == &ArrowDataType::Null
-        && physical_field.data_type() == &ArrowDataType::Null
+    if source.data_type() == &ArrowDataType::Null
+        || (!source.is_empty() && source.null_count() == source.len())
     {
-        return Ok(new_null_array(physical_field.data_type(), aligned.len()));
-    }
-
-    if is_variant_storage_field(logical_field) || is_variant_storage_field(physical_field) {
-        if aligned.data_type() == &ArrowDataType::Null {
-            return cast_field_recursively_with_tz(
-                aligned,
-                Some(logical_field),
-                physical_field,
-                StructFieldMatchMode::CaseInsensitiveName,
-                None,
-            );
-        }
-        return Ok(Arc::clone(aligned));
+        return Ok(new_null_array(physical_field.data_type(), source.len()));
     }
 
     match (logical_field.data_type(), physical_field.data_type()) {
         (ArrowDataType::Struct(logical_fields), ArrowDataType::Struct(physical_fields)) => {
-            let Some(source_struct) = aligned.as_any().downcast_ref::<StructArray>() else {
+            let Some(source_struct) = source.as_any().downcast_ref::<StructArray>() else {
                 return exec_err!("expected struct array for field '{}'", logical_field.name());
             };
-            if logical_fields.len() != physical_fields.len()
-                || source_struct.num_columns() != physical_fields.len()
-            {
+            if logical_fields.len() != physical_fields.len() {
                 return exec_err!(
                     "cannot adapt struct field '{}': logical field count {} differs from physical field count {}",
                     logical_field.name(),
@@ -500,102 +310,71 @@ fn rebind_logical_to_physical_field(
                     physical_fields.len()
                 );
             }
-            let combined_nulls = NullBuffer::union(parent_nulls, source_struct.nulls());
             let arrays = logical_fields
                 .iter()
-                .zip(physical_fields.iter())
-                .enumerate()
-                .map(|(idx, (logical, physical))| {
-                    rebind_logical_to_physical_field(
-                        source_struct.column(idx),
-                        logical.as_ref(),
-                        physical.as_ref(),
-                        combined_nulls.as_ref(),
-                    )
-                })
+                .zip(physical_fields)
+                .map(
+                    |(logical, physical)| match source_struct.column_by_name(logical.name()) {
+                        Some(source) => adapt_array_to_physical_field_inner(
+                            source,
+                            logical.as_ref(),
+                            physical.as_ref(),
+                            source_struct.nulls(),
+                        ),
+                        None if physical.is_nullable()
+                            || source_struct
+                                .nulls()
+                                .is_some_and(|nulls| nulls.null_count() == source_struct.len()) =>
+                        {
+                            Ok(new_null_array(physical.data_type(), source_struct.len()))
+                        }
+                        None => exec_err!(
+                            "required nested field '{}' is missing from input",
+                            logical.name()
+                        ),
+                    },
+                )
                 .collect::<Result<Vec<_>>>()?;
-            let struct_nulls = if parent_nulls.is_some_and(|n| n.null_count() > 0)
-                && physical_fields.iter().any(|f| !f.is_nullable())
-            {
-                combined_nulls
-            } else {
-                source_struct.nulls().cloned()
-            };
-            Ok(Arc::new(StructArray::try_new_with_length(
+            Ok(Arc::new(StructArray::new(
                 physical_fields.clone(),
                 arrays,
-                struct_nulls,
-                source_struct.len(),
-            )?))
+                source_struct.nulls().cloned(),
+            )))
         }
         (ArrowDataType::List(logical), ArrowDataType::List(physical)) => {
-            let Some(source_list) = aligned.as_any().downcast_ref::<ListArray>() else {
+            let Some(source_list) = source.as_any().downcast_ref::<ListArray>() else {
                 return exec_err!("expected list array for field '{}'", logical_field.name());
             };
             let values =
-                rebind_logical_to_physical_field(source_list.values(), logical, physical, None)?;
-            Ok(Arc::new(ListArray::try_new(
+                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
+            Ok(Arc::new(ListArray::new(
                 Arc::clone(physical),
                 source_list.offsets().clone(),
                 values,
                 source_list.nulls().cloned(),
-            )?))
+            )))
         }
         (ArrowDataType::LargeList(logical), ArrowDataType::LargeList(physical)) => {
-            let Some(source_list) = aligned.as_any().downcast_ref::<LargeListArray>() else {
+            let Some(source_list) = source.as_any().downcast_ref::<LargeListArray>() else {
                 return exec_err!(
                     "expected large list array for field '{}'",
                     logical_field.name()
                 );
             };
             let values =
-                rebind_logical_to_physical_field(source_list.values(), logical, physical, None)?;
-            Ok(Arc::new(LargeListArray::try_new(
+                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
+            Ok(Arc::new(LargeListArray::new(
                 Arc::clone(physical),
                 source_list.offsets().clone(),
                 values,
                 source_list.nulls().cloned(),
-            )?))
-        }
-        (ArrowDataType::ListView(logical), ArrowDataType::ListView(physical)) => {
-            let Some(source_list) = aligned.as_any().downcast_ref::<ListViewArray>() else {
-                return exec_err!(
-                    "expected list view array for field '{}'",
-                    logical_field.name()
-                );
-            };
-            let values =
-                rebind_logical_to_physical_field(source_list.values(), logical, physical, None)?;
-            Ok(Arc::new(ListViewArray::try_new(
-                Arc::clone(physical),
-                source_list.offsets().clone(),
-                source_list.sizes().clone(),
-                values,
-                source_list.nulls().cloned(),
-            )?))
-        }
-        (ArrowDataType::LargeListView(logical), ArrowDataType::LargeListView(physical)) => {
-            let Some(source_list) = aligned.as_any().downcast_ref::<LargeListViewArray>() else {
-                return exec_err!(
-                    "expected large list view array for field '{}'",
-                    logical_field.name()
-                );
-            };
-            let values =
-                rebind_logical_to_physical_field(source_list.values(), logical, physical, None)?;
-            Ok(Arc::new(LargeListViewArray::try_new(
-                Arc::clone(physical),
-                source_list.offsets().clone(),
-                source_list.sizes().clone(),
-                values,
-                source_list.nulls().cloned(),
-            )?))
+            )))
         }
         (
             ArrowDataType::FixedSizeList(logical, logical_len),
             ArrowDataType::FixedSizeList(physical, physical_len),
         ) => {
-            let Some(source_list) = aligned.as_any().downcast_ref::<FixedSizeListArray>() else {
+            let Some(source_list) = source.as_any().downcast_ref::<FixedSizeListArray>() else {
                 return exec_err!(
                     "expected fixed-size list array for field '{}'",
                     logical_field.name()
@@ -609,33 +388,17 @@ fn rebind_logical_to_physical_field(
                     physical_len
                 );
             }
-            let combined_list_nulls = NullBuffer::union(parent_nulls, source_list.nulls());
-            let expanded_child_nulls = combined_list_nulls
-                .as_ref()
-                .filter(|n| n.null_count() > 0)
-                .and_then(|n| expand_fixed_size_list_nulls(n, *physical_len));
-            let values = rebind_logical_to_physical_field(
-                source_list.values(),
-                logical,
-                physical,
-                expanded_child_nulls.as_ref(),
-            )?;
-            let list_nulls =
-                if parent_nulls.is_some_and(|n| n.null_count() > 0) && !physical.is_nullable() {
-                    combined_list_nulls
-                } else {
-                    source_list.nulls().cloned()
-                };
-            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+            let values =
+                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
+            Ok(Arc::new(FixedSizeListArray::new(
                 Arc::clone(physical),
                 *physical_len,
                 values,
-                list_nulls,
-                source_list.len(),
-            )?))
+                source_list.nulls().cloned(),
+            )))
         }
         (ArrowDataType::Map(logical, _), ArrowDataType::Map(physical, sorted)) => {
-            let Some(source_map) = aligned.as_any().downcast_ref::<MapArray>() else {
+            let Some(source_map) = source.as_any().downcast_ref::<MapArray>() else {
                 return exec_err!("expected map array for field '{}'", logical_field.name());
             };
             let (ArrowDataType::Struct(logical_entries), ArrowDataType::Struct(physical_entries)) =
@@ -643,38 +406,51 @@ fn rebind_logical_to_physical_field(
             else {
                 return exec_err!("map field '{}' has invalid entries", logical_field.name());
             };
-            let ([logical_k, logical_v], [physical_k, physical_v]) =
-                (logical_entries.as_ref(), physical_entries.as_ref())
-            else {
+            if logical_entries.len() != 2 || physical_entries.len() != 2 {
                 return exec_err!(
-                    "cannot adapt map field '{}': expected 2 key/value entries",
-                    logical_field.name()
-                );
-            };
-            if source_map.entries().num_columns() != 2 {
-                return exec_err!(
-                    "cannot adapt map field '{}': expected 2 entry columns",
-                    logical_field.name()
+                    "cannot adapt map field '{}': expected key/value entries, got {} logical and {} physical entries",
+                    logical_field.name(),
+                    logical_entries.len(),
+                    physical_entries.len()
                 );
             }
-            let new_keys = rebind_logical_to_physical_field(
-                source_map.entries().column(0),
-                logical_k.as_ref(),
-                physical_k.as_ref(),
-                source_map.entries().nulls(),
-            )?;
-            let new_vals = rebind_logical_to_physical_field(
-                source_map.entries().column(1),
-                logical_v.as_ref(),
-                physical_v.as_ref(),
-                source_map.entries().nulls(),
-            )?;
-            let entries = StructArray::try_new_with_length(
-                physical_entries.clone(),
-                vec![new_keys, new_vals],
-                source_map.entries().nulls().cloned(),
-                source_map.entries().len(),
-            )?;
+            let arrays = physical_entries
+                .iter()
+                .map(|physical| {
+                    if !matches!(physical.name().as_str(), "key" | "value") {
+                        return exec_err!(
+                            "map field '{}' has unexpected physical entry '{}'",
+                            logical_field.name(),
+                            physical.name()
+                        );
+                    }
+                    let logical = logical_entries
+                        .iter()
+                        .find(|logical| logical.name() == physical.name())
+                        .ok_or_else(|| {
+                            DataFusionError::Plan(format!(
+                                "map entry '{}' is missing from logical schema",
+                                physical.name()
+                            ))
+                        })?;
+                    let source = source_map
+                        .entries()
+                        .column_by_name(logical.name())
+                        .ok_or_else(|| {
+                            DataFusionError::Plan(format!(
+                                "map entry '{}' is missing from input",
+                                logical.name()
+                            ))
+                        })?;
+                    adapt_array_to_physical_field_inner(
+                        source,
+                        logical.as_ref(),
+                        physical.as_ref(),
+                        source_map.entries().nulls(),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let entries = StructArray::new(physical_entries.clone(), arrays, None);
             Ok(Arc::new(MapArray::try_new(
                 Arc::clone(physical),
                 source_map.offsets().clone(),
@@ -683,14 +459,7 @@ fn rebind_logical_to_physical_field(
                 *sorted,
             )?))
         }
-        _ if aligned.data_type() == physical_field.data_type() => Ok(Arc::clone(aligned)),
-        _ => cast_field_recursively_with_tz(
-            aligned,
-            Some(logical_field),
-            physical_field,
-            StructFieldMatchMode::CaseInsensitiveName,
-            None,
-        ),
+        _ => cast_array_recursively(source, physical_field.data_type()),
     }
 }
 
@@ -726,11 +495,7 @@ fn make_physical_arrow_field(field: &Field, mode: ColumnMappingMode) -> Field {
         }
     }
 
-    let new_dt = if is_variant_storage_field(field) {
-        field.data_type().clone()
-    } else {
-        make_physical_arrow_data_type(field.data_type(), mode)
-    };
+    let new_dt = make_physical_arrow_data_type(field.data_type(), mode);
     Field::new(name, new_dt, field.is_nullable()).with_metadata(meta)
 }
 
@@ -743,55 +508,26 @@ fn make_physical_arrow_data_type(dt: &ArrowDataType, mode: ColumnMappingMode) ->
                 .collect();
             ArrowDataType::Struct(new_fields)
         }
-        ArrowDataType::List(field) => {
-            ArrowDataType::List(Arc::new(field.as_ref().clone().with_data_type(
-                if is_variant_storage_field(field.as_ref()) {
-                    field.data_type().clone()
-                } else {
-                    make_physical_arrow_data_type(field.data_type(), mode)
-                },
-            )))
-        }
-        ArrowDataType::LargeList(field) => {
-            ArrowDataType::LargeList(Arc::new(field.as_ref().clone().with_data_type(
-                if is_variant_storage_field(field.as_ref()) {
-                    field.data_type().clone()
-                } else {
-                    make_physical_arrow_data_type(field.data_type(), mode)
-                },
-            )))
-        }
-        ArrowDataType::ListView(field) => {
-            ArrowDataType::ListView(Arc::new(field.as_ref().clone().with_data_type(
-                if is_variant_storage_field(field.as_ref()) {
-                    field.data_type().clone()
-                } else {
-                    make_physical_arrow_data_type(field.data_type(), mode)
-                },
-            )))
-        }
-        ArrowDataType::LargeListView(field) => {
-            ArrowDataType::LargeListView(Arc::new(field.as_ref().clone().with_data_type(
-                if is_variant_storage_field(field.as_ref()) {
-                    field.data_type().clone()
-                } else {
-                    make_physical_arrow_data_type(field.data_type(), mode)
-                },
-            )))
-        }
+        ArrowDataType::List(field) => ArrowDataType::List(Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(make_physical_arrow_data_type(field.data_type(), mode)),
+        )),
+        ArrowDataType::LargeList(field) => ArrowDataType::LargeList(Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(make_physical_arrow_data_type(field.data_type(), mode)),
+        )),
         ArrowDataType::FixedSizeList(field, len) => ArrowDataType::FixedSizeList(
-            Arc::new(field.as_ref().clone().with_data_type(
-                if is_variant_storage_field(field.as_ref()) {
-                    field.data_type().clone()
-                } else {
-                    make_physical_arrow_data_type(field.data_type(), mode)
-                },
-            )),
+            Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(make_physical_arrow_data_type(field.data_type(), mode)),
+            ),
             *len,
-        ),
-        ArrowDataType::Dictionary(key, val) => ArrowDataType::Dictionary(
-            key.clone(),
-            Box::new(make_physical_arrow_data_type(val, mode)),
         ),
         ArrowDataType::Map(entries, sorted) => {
             let ArrowDataType::Struct(fields) = entries.data_type() else {
@@ -800,12 +536,12 @@ fn make_physical_arrow_data_type(dt: &ArrowDataType, mode: ColumnMappingMode) ->
             let fields: Fields = fields
                 .iter()
                 .map(|field| {
-                    let inner_dt = if is_variant_storage_field(field.as_ref()) {
-                        field.data_type().clone()
-                    } else {
-                        make_physical_arrow_data_type(field.data_type(), mode)
-                    };
-                    Arc::new(field.as_ref().clone().with_data_type(inner_dt))
+                    Arc::new(
+                        field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(make_physical_arrow_data_type(field.data_type(), mode)),
+                    )
                 })
                 .collect();
             ArrowDataType::Map(
@@ -829,29 +565,29 @@ pub fn arrow_schema_reorder_partitions(
     partition_columns: &[String],
     wrap_partitions: bool,
 ) -> DeltaResult<SchemaRef> {
-    let mut partition_indices = Vec::with_capacity(partition_columns.len());
-    let mut partition_fields = Vec::with_capacity(partition_columns.len());
-    for col in partition_columns {
-        let (idx, f) = find_arrow_field_ignore_case(schema.fields(), col)
-            .ok_or_else(|| DeltaTableError::missing_column(col))?;
-        let corrected = if wrap_partitions {
-            wrap_partition_type(f.data_type())
-        } else {
-            f.data_type().clone()
-        };
-        partition_indices.push(idx);
-        partition_fields.push(
-            Field::new(f.name(), corrected, f.is_nullable()).with_metadata(f.metadata().clone()),
-        );
-    }
-
     let mut non_partition_fields: Vec<Field> = schema
         .fields()
         .iter()
-        .enumerate()
-        .filter(|(idx, _)| !partition_indices.contains(idx))
-        .map(|(_, f)| f.as_ref().clone())
+        .filter(|f| !partition_columns.contains(f.name()))
+        .map(|f| f.as_ref().clone())
         .collect();
+
+    let partition_fields: Vec<Field> =
+        partition_columns
+            .iter()
+            .map(|col| {
+                let f = schema
+                    .field_with_name(col)
+                    .map_err(|_| DeltaTableError::missing_column(col))?;
+                let corrected = if wrap_partitions {
+                    wrap_partition_type(f.data_type())
+                } else {
+                    f.data_type().clone()
+                };
+                Ok(Field::new(f.name(), corrected, f.is_nullable())
+                    .with_metadata(f.metadata().clone()))
+            })
+            .collect::<Result<Vec<Field>, DeltaTableError>>()?;
 
     non_partition_fields.extend(partition_fields);
     Ok(Arc::new(ArrowSchema::new(non_partition_fields)))
@@ -859,7 +595,12 @@ pub fn arrow_schema_reorder_partitions(
 
 fn field_from_struct_field(field: &StructField) -> Result<Field, DeltaTableError> {
     let arrow_field: Field = Field::try_from(field)?;
-    Ok(arrow_field)
+    let field_type = arrow_field.data_type().clone();
+    Ok(Field::new(
+        field.name().to_string(),
+        field_type,
+        field.is_nullable(),
+    ))
 }
 
 fn wrap_partition_type(data_type: &ArrowDataType) -> ArrowDataType {
@@ -922,50 +663,35 @@ fn enrich_arrow_with_parquet_field_ids(
                     *len,
                 ))
             }
-            (ArrowDataType::ListView(physical), DataType::Array(logical)) => Ok(
-                ArrowDataType::ListView(Arc::new(physical.as_ref().clone().with_data_type(
-                    if is_variant_storage_field(physical.as_ref()) {
-                        physical.data_type().clone()
-                    } else {
-                        enrich_data_type(physical.data_type(), logical.element_type())?
-                    },
-                ))),
-            ),
-            (ArrowDataType::LargeListView(physical), DataType::Array(logical)) => Ok(
-                ArrowDataType::LargeListView(Arc::new(physical.as_ref().clone().with_data_type(
-                    if is_variant_storage_field(physical.as_ref()) {
-                        physical.data_type().clone()
-                    } else {
-                        enrich_data_type(physical.data_type(), logical.element_type())?
-                    },
-                ))),
-            ),
             (ArrowDataType::Map(physical, sorted), DataType::Map(logical)) => {
                 let ArrowDataType::Struct(physical_entries) = physical.data_type() else {
                     return Err(DeltaTableError::schema(
                         "physical map entries must be a struct",
                     ));
                 };
-                let [key_entry, val_entry] = physical_entries.as_ref() else {
+                if physical_entries.len() != 2 {
                     return Err(DeltaTableError::schema(format!(
                         "physical map must contain key/value entries, got {}",
                         physical_entries.len()
                     )));
-                };
-                let enrich_entry =
-                    |entry: &Field, logical_type: &DataType| -> DeltaResult<Arc<Field>> {
-                        let inner = if is_variant_storage_field(entry) {
-                            entry.data_type().clone()
-                        } else {
-                            enrich_data_type(entry.data_type(), logical_type)?
+                }
+                let entries = physical_entries
+                    .iter()
+                    .map(|entry| {
+                        let logical_type = match entry.name().as_str() {
+                            "key" => logical.key_type(),
+                            "value" => logical.value_type(),
+                            name => {
+                                return Err(DeltaTableError::schema(format!(
+                                    "unexpected physical map entry '{name}'"
+                                )));
+                            }
                         };
-                        Ok(Arc::new(entry.clone().with_data_type(inner)))
-                    };
-                let entries: Fields = vec![
-                    enrich_entry(key_entry, logical.key_type())?,
-                    enrich_entry(val_entry, logical.value_type())?,
-                ]
-                .into();
+                        Ok(Arc::new(entry.as_ref().clone().with_data_type(
+                            enrich_data_type(entry.data_type(), logical_type)?,
+                        )))
+                    })
+                    .collect::<DeltaResult<Fields>>()?;
                 Ok(ArrowDataType::Map(
                     Arc::new(
                         physical
@@ -987,14 +713,12 @@ fn enrich_arrow_with_parquet_field_ids(
         {
             metadata.insert(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
         }
-        let inner_dt = if is_variant_storage_field(physical)
-            || matches!(logical.data_type(), DataType::Variant(_))
-        {
-            physical.data_type().clone()
-        } else {
-            enrich_data_type(physical.data_type(), logical.data_type())?
-        };
-        Ok(Field::new(physical.name(), inner_dt, physical.is_nullable()).with_metadata(metadata))
+        Ok(Field::new(
+            physical.name(),
+            enrich_data_type(physical.data_type(), logical.data_type())?,
+            physical.is_nullable(),
+        )
+        .with_metadata(metadata))
     }
 
     let logical_fields = logical_kernel.fields().collect::<Vec<_>>();

@@ -18,7 +18,7 @@ use crate::function::common::{FunctionContextInput, ScalarFunctionInput};
 use crate::function::get_built_in_function;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::state::{FieldInfo, PlanResolverState, ident_eq};
+use crate::resolver::state::{FieldInfo, PlanResolverState};
 
 /// Distinguish an absent root from a matching root whose extraction is not yet
 /// supported. The latter must still shadow deeper attributes.
@@ -348,10 +348,9 @@ impl PlanResolver<'_> {
         state: &'a PlanResolverState,
     ) -> impl Iterator<Item = (Option<&'a TableReference>, &'a FieldRef, &'a FieldInfo)> {
         schema.iter().filter_map(move |(field_qualifier, field)| {
-            if !qualifier_matches_field(
+            if !qualifier_matches(
                 qualifier,
                 field_qualifier,
-                Some(field.name()),
                 self.config.case_sensitive,
                 state,
             ) {
@@ -664,10 +663,9 @@ fn legacy_integer_key(name: &str, key_type: &DataType) -> Option<ScalarValue> {
 }
 
 /// A qualifier matches a suffix of the relation name, including multipart namespaces.
-pub(in crate::resolver) fn qualifier_matches_field(
+pub(in crate::resolver) fn qualifier_matches(
     qualifier: Option<&Vec<String>>,
     target: Option<&TableReference>,
-    field_id: Option<&str>,
     case_sensitive: bool,
     state: &PlanResolverState,
 ) -> bool {
@@ -677,13 +675,19 @@ pub(in crate::resolver) fn qualifier_matches_field(
     let Some(target) = target else {
         return false;
     };
-    let target = state.field_relation_name(target, field_id);
+    let target = state.relation_name(target);
     qualifier.len() <= target.len()
         && qualifier
             .iter()
             .rev()
             .zip(target.iter().rev())
-            .all(|(left, right)| ident_eq(left, right, case_sensitive))
+            .all(|(left, right)| {
+                if case_sensitive {
+                    left == right
+                } else {
+                    left.eq_ignore_ascii_case(right)
+                }
+            })
 }
 
 /// Returns the struct field selected by Spark's configured name resolver.
@@ -693,9 +697,13 @@ pub(super) fn find_struct_field<'a>(
     name: &str,
     case_sensitive: bool,
 ) -> PlanResult<Option<&'a FieldRef>> {
-    let mut matches = fields
-        .iter()
-        .filter(|x| ident_eq(x.name(), name, case_sensitive));
+    let mut matches = fields.iter().filter(|x| {
+        if case_sensitive {
+            x.name() == name
+        } else {
+            x.name().eq_ignore_ascii_case(name)
+        }
+    });
     let field = matches.next();
     if matches.next().is_some() {
         return Err(PlanError::AnalysisError(format!(

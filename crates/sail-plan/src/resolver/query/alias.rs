@@ -35,7 +35,6 @@ impl PlanResolver<'_> {
                 ))
             })
             .collect::<PlanResult<Vec<_>>>()?;
-        state.clear_schema_relation_fqn(input.schema());
         let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
             Arc::new(input),
             self.resolve_table_reference(&spec::ObjectName::from(qualifier).child(alias))?,
@@ -77,7 +76,6 @@ impl PlanResolver<'_> {
         } else {
             Self::rename_query_output(input, columns, state)?
         };
-        state.clear_schema_relation_fqn(input.schema());
         let alias = TableReference::Bare {
             table: Arc::from(String::from(name)),
         };

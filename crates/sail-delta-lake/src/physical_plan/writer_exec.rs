@@ -12,10 +12,14 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, BooleanArray, BooleanBuilder, Int32Array, Int64Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, BooleanBuilder, Int32Array, Int64Array, PrimitiveArray,
+    UInt64Array,
 };
 use datafusion::arrow::compute::{SortOptions, filter_record_batch};
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{
+    ArrowTimestampType, DataType, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::context::TaskContext;
 use datafusion::physical_expr::expressions::Column;
@@ -33,6 +37,8 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::stream::{StreamExt, once};
 use object_store::ObjectStoreExt;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::array::record_batch::cast_array_recursively;
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
 };
@@ -44,10 +50,7 @@ use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
     DeltaWriteContext, ExecCommitMeta, delta_action_schema, encode_actions,
 };
-use crate::schema::{
-    adapt_array_to_physical_field_with_source_and_tz, delta_col_eq, effective_column_mapping_mode,
-    find_arrow_field_ignore_case,
-};
+use crate::schema::{adapt_array_to_physical_field, effective_column_mapping_mode};
 use crate::spec::{
     Action, ColumnMappingMode, DeltaOperation, ExistingClusteringContext, Protocol, StructType,
     TableFeature, TableProperties, effective_clustering_columns_for_write,
@@ -305,6 +308,17 @@ pub struct DeltaWriterExec {
     cache: Arc<PlanProperties>,
 }
 
+fn matching_nested_types(source: &DataType, target: &DataType) -> bool {
+    matches!(
+        (source, target),
+        (DataType::Struct(_), DataType::Struct(_))
+            | (DataType::List(_), DataType::List(_))
+            | (DataType::LargeList(_), DataType::LargeList(_))
+            | (DataType::FixedSizeList(_, _), DataType::FixedSizeList(_, _))
+            | (DataType::Map(_, _), DataType::Map(_, _))
+    )
+}
+
 impl DeltaWriterExec {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
@@ -474,14 +488,13 @@ impl ExecutionPlan for DeltaWriterExec {
         // (or sufficiently grouped) by the partition key.
         let mut sort_exprs: Vec<PhysicalSortExpr> =
             Vec::with_capacity(self.partition_columns.len());
-        let input_schema = self.input.schema();
         for name in &self.partition_columns {
-            let Some((idx, field)) = find_arrow_field_ignore_case(input_schema.fields(), name)
-            else {
-                return vec![None];
+            let idx = match self.input.schema().index_of(name) {
+                Ok(i) => i,
+                Err(_) => return vec![None],
             };
             sort_exprs.push(PhysicalSortExpr {
-                expr: Arc::new(Column::new(field.name(), idx)),
+                expr: Arc::new(Column::new(name, idx)),
                 options: SortOptions {
                     descending: false,
                     nulls_first: false,
@@ -716,17 +729,13 @@ impl DeltaWriterExec {
                     _ => Vec::new(),
                 },
             };
-            let resolved_partition_names: Vec<&str> = partition_columns
-                .iter()
-                .filter_map(|part| {
-                    logical_stats_schema
-                        .field_ignore_case(part)
-                        .map(|f| f.name().as_str())
-                })
-                .collect();
             let non_partition_fields = logical_stats_schema
                 .fields()
-                .filter(|field| !resolved_partition_names.contains(&field.name().as_str()))
+                .filter(|field| {
+                    !partition_columns
+                        .iter()
+                        .any(|part| spark_case_insensitive_name_eq(field.name(), part))
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             let non_partition_kernel_schema = StructType::try_new(non_partition_fields)
@@ -807,11 +816,10 @@ impl DeltaWriterExec {
                     }
                 })
                 .collect::<HashMap<_, _>>();
-            if identity_candidates.keys().any(|name| {
-                !identity_steps
-                    .keys()
-                    .any(|step_name| delta_col_eq(step_name, name))
-            }) {
+            if identity_candidates
+                .keys()
+                .any(|name| !identity_steps.contains_key(name))
+            {
                 return internal_err!("tracked identity missing from Delta writer schema");
             }
             let mut total_rows = 0u64;
@@ -1320,30 +1328,89 @@ impl DeltaWriterExec {
                 .map(|field| field.name().as_str())
                 .unwrap_or_else(|| final_field.name());
 
-            match find_arrow_field_ignore_case(batch_schema.fields(), lookup_name) {
-                Some((batch_index, batch_field)) => {
+            match batch_schema.column_with_name(lookup_name) {
+                Some((batch_index, _)) => {
                     let batch_column = batch.column(batch_index);
                     let validation_field = logical_field.unwrap_or(final_field);
-                    DeltaTypeConverter::validate_field_cast_safety(
-                        batch_field.as_ref(),
-                        validation_field.as_ref(),
+                    DeltaTypeConverter::validate_cast_safety(
+                        batch_column.data_type(),
+                        validation_field.data_type(),
                         validation_field.name(),
                     )?;
 
-                    let logical_target = logical_field.unwrap_or(final_field);
-                    adapted_columns.push(adapt_array_to_physical_field_with_source_and_tz(
-                        batch_column,
-                        Some(batch_field.as_ref()),
-                        logical_target.as_ref(),
-                        final_field.as_ref(),
-                        timezone,
-                    )?);
+                    if column_mapping_mode != ColumnMappingMode::None
+                        && let Some(logical_field) = logical_field
+                        && matching_nested_types(logical_field.data_type(), final_field.data_type())
+                    {
+                        adapted_columns.push(adapt_array_to_physical_field(
+                            batch_column,
+                            logical_field,
+                            final_field,
+                        )?);
+                    } else if batch_column.data_type() == final_field.data_type() {
+                        adapted_columns.push(batch_column.clone());
+                    } else {
+                        let casted_column =
+                            match (batch_column.data_type(), final_field.data_type(), timezone) {
+                                (
+                                    DataType::Timestamp(unit_from, Some(_)),
+                                    DataType::Timestamp(unit_to, Some(target_tz)),
+                                    _,
+                                ) if unit_from == unit_to => reinterpret_timestamp_timezone(
+                                    batch_column,
+                                    *unit_to,
+                                    Some(target_tz.clone()),
+                                )?,
+                                (
+                                    DataType::Timestamp(unit_from, None),
+                                    DataType::Timestamp(_unit_to, Some(_)),
+                                    Some(session_tz),
+                                ) => {
+                                    // Interpret NTZ as local time in session timezone before converting
+                                    let session_type = DataType::Timestamp(
+                                        *unit_from,
+                                        Some(Arc::<str>::from(session_tz)),
+                                    );
+                                    let with_session_tz = datafusion::arrow::compute::cast(
+                                        batch_column,
+                                        &session_type,
+                                    )
+                                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+                                    datafusion::arrow::compute::cast(
+                                        &with_session_tz,
+                                        final_field.data_type(),
+                                    )
+                                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
+                                }
+                                (
+                                    DataType::Timestamp(unit_from, Some(_)),
+                                    DataType::Timestamp(_unit_to, None),
+                                    Some(session_tz),
+                                ) => {
+                                    // Convert to session timezone before dropping timezone info
+                                    let session_type = DataType::Timestamp(
+                                        *unit_from,
+                                        Some(Arc::<str>::from(session_tz)),
+                                    );
+                                    let session_aligned = datafusion::arrow::compute::cast(
+                                        batch_column,
+                                        &session_type,
+                                    )
+                                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+                                    datafusion::arrow::compute::cast(
+                                        &session_aligned,
+                                        final_field.data_type(),
+                                    )
+                                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
+                                }
+                                _ => cast_array_recursively(batch_column, final_field.data_type())?,
+                            };
+                        adapted_columns.push(casted_column);
+                    }
                 }
                 None => {
                     // Column missing from batch
-                    if final_field.is_nullable()
-                        || matches!(final_field.data_type(), DataType::Null)
-                    {
+                    if final_field.is_nullable() {
                         let null_array = datafusion::arrow::array::new_null_array(
                             final_field.data_type(),
                             batch.num_rows(),
@@ -1362,6 +1429,36 @@ impl DeltaWriterExec {
         // Create new RecordBatch with adapted columns
         RecordBatch::try_new(final_schema.clone(), adapted_columns)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    }
+}
+
+fn reinterpret_timestamp_timezone(
+    array: &ArrayRef,
+    unit: TimeUnit,
+    target_tz: Option<Arc<str>>,
+) -> Result<ArrayRef> {
+    fn adjust<T: ArrowTimestampType>(
+        array: &ArrayRef,
+        target_tz: Option<Arc<str>>,
+    ) -> Result<ArrayRef> {
+        let ts_array = array
+            .as_any()
+            .downcast_ref::<PrimitiveArray<T>>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "Failed to downcast timestamp array for timezone rewrite: {:?}",
+                    array.data_type()
+                ))
+            })?;
+
+        Ok(Arc::new(ts_array.clone().with_timezone_opt(target_tz)))
+    }
+
+    match unit {
+        TimeUnit::Second => adjust::<TimestampSecondType>(array, target_tz),
+        TimeUnit::Millisecond => adjust::<TimestampMillisecondType>(array, target_tz),
+        TimeUnit::Microsecond => adjust::<TimestampMicrosecondType>(array, target_tz),
+        TimeUnit::Nanosecond => adjust::<TimestampNanosecondType>(array, target_tz),
     }
 }
 
@@ -1385,31 +1482,17 @@ fn accumulate_identity_candidates(
     candidates: &mut HashMap<String, Option<i64>>,
 ) -> Result<()> {
     for (name, candidate) in candidates {
-        let Some((idx, _)) = find_arrow_field_ignore_case(batch.schema().fields(), name) else {
-            return Err(DataFusionError::Execution(format!(
-                "missing BIGINT identity column `{name}` in accepted batch"
-            )));
-        };
         let values = batch
-            .column(idx)
-            .as_any()
-            .downcast_ref::<Int64Array>()
+            .column_by_name(name)
+            .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
             .ok_or_else(|| {
                 DataFusionError::Execution(format!(
                     "missing BIGINT identity column `{name}` in accepted batch"
                 ))
             })?;
-        let step = steps
-            .iter()
-            .find_map(|(k, v)| delta_col_eq(k, name).then_some(*v))
-            .ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "missing identity step metadata for tracked column `{name}`"
-                ))
-            })?;
         for value in values.iter().flatten() {
             *candidate = Some(match *candidate {
-                Some(current) if step > 0 => current.max(value),
+                Some(current) if steps[name] > 0 => current.max(value),
                 Some(current) => current.min(value),
                 None => value,
             });
@@ -1461,7 +1544,7 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use datafusion::arrow::array::{ArrayRef, Int32Array, StructArray};
+    use datafusion::arrow::array::{Array, ArrayRef, Int32Array, StructArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatchOptions;
     use parquet::arrow::PARQUET_FIELD_ID_META_KEY;

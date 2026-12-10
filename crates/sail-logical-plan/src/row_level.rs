@@ -11,13 +11,11 @@ use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, plan_err,
 };
-use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{
-    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource,
-    UserDefinedLogicalNodeCore, cast, col, lit, when,
+    Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource, UserDefinedLogicalNodeCore,
+    cast, col, lit, when,
 };
 use educe::Educe;
-use sail_common_datafusion::array::record_batch::{StructFieldMatchMode, WriteContainerAlignUdf};
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
@@ -25,9 +23,7 @@ use sail_common_datafusion::datasource::{
     RowLevelOperationType, RowLevelTarget, RowLevelWriteMode, UpdateAssignment, UpdateInfo,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
@@ -64,213 +60,6 @@ pub enum StructFieldAlignment {
     FillMissingWithNull,
 }
 
-pub fn row_level_carrier_field(target_field: &Field) -> Field {
-    nullable_query_field(target_field).with_nullable(target_field.is_nullable())
-}
-
-pub fn is_nested_or_variant_row_level_field(field: &Field) -> bool {
-    field.data_type().is_nested()
-        || is_container_data_type(field.data_type())
-        || is_variant_storage_field(field)
-        || is_marked_variant_storage_type(field.data_type())
-}
-
-fn is_container_data_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::FixedSizeList(_, _)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_)
-            | DataType::Map(_, _)
-            | DataType::Dictionary(_, _)
-            | DataType::RunEndEncoded(_, _)
-    )
-}
-
-fn row_level_struct_match_mode(
-    case_sensitive: bool,
-    alignment: StructFieldAlignment,
-) -> StructFieldMatchMode {
-    match (case_sensitive, alignment) {
-        (true, StructFieldAlignment::Exact) => StructFieldMatchMode::ExactNameStrict,
-        (true, StructFieldAlignment::FillMissingWithNull) => StructFieldMatchMode::ExactName,
-        (false, StructFieldAlignment::Exact) => {
-            StructFieldMatchMode::SparkCaseInsensitiveNameStrict
-        }
-        (false, StructFieldAlignment::FillMissingWithNull) => {
-            StructFieldMatchMode::SparkCaseInsensitiveName
-        }
-    }
-}
-
-fn row_level_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
-    if case_sensitive {
-        left == right
-    } else {
-        sail_common::utils::string::spark_case_insensitive_name_eq(left, right)
-    }
-}
-
-pub fn align_row_level_field_value(
-    value: Expr,
-    source_field: Option<&Field>,
-    target_field: &Field,
-    case_sensitive: bool,
-    alignment: StructFieldAlignment,
-    session_timezone_label: &str,
-) -> Result<Expr> {
-    let carrier_target = row_level_carrier_field(target_field);
-    let carrier_type = carrier_target.data_type().clone();
-    let source_type = source_field.map(Field::data_type);
-
-    let src_is_variant = source_field.is_some_and(is_variant_storage_field)
-        || source_type.is_some_and(is_marked_variant_storage_type);
-    let dst_is_variant =
-        is_variant_storage_field(&carrier_target) || is_marked_variant_storage_type(&carrier_type);
-
-    if dst_is_variant {
-        if source_type.is_some_and(|dt| matches!(dt, DataType::Null)) {
-            return Ok(lit(ScalarValue::try_new_null(&carrier_type)?));
-        }
-        if src_is_variant {
-            if source_type == Some(&carrier_type) {
-                return Ok(value);
-            }
-            let match_mode = row_level_struct_match_mode(case_sensitive, alignment);
-            let tz =
-                (!session_timezone_label.is_empty()).then(|| Arc::from(session_timezone_label));
-            return Ok(ScalarUDF::from(WriteContainerAlignUdf::new(
-                Arc::new(carrier_target),
-                match_mode,
-                tz,
-            ))
-            .call(vec![value]));
-        }
-        return plan_err!(
-            "cannot align non-VARIANT value to VARIANT field '{}'",
-            target_field.name()
-        );
-    }
-    if src_is_variant {
-        return plan_err!(
-            "cannot align VARIANT value to non-VARIANT field '{}'",
-            target_field.name()
-        );
-    }
-
-    if source_type.is_some_and(|dt| matches!(dt, DataType::Null)) {
-        return Ok(lit(ScalarValue::try_new_null(&carrier_type)?));
-    }
-
-    if source_type == Some(&carrier_type) {
-        return Ok(value);
-    }
-
-    if let (Some(DataType::Struct(source_fields)), DataType::Struct(target_fields)) =
-        (source_type, &carrier_type)
-    {
-        if target_fields.is_empty() {
-            let match_mode = row_level_struct_match_mode(case_sensitive, alignment);
-            let tz =
-                (!session_timezone_label.is_empty()).then(|| Arc::from(session_timezone_label));
-            return Ok(ScalarUDF::from(WriteContainerAlignUdf::new(
-                Arc::new(carrier_target),
-                match_mode,
-                tz,
-            ))
-            .call(vec![value]));
-        }
-
-        let names_equal =
-            |left: &str, right: &str| row_level_names_equal(left, right, case_sensitive);
-        if alignment == StructFieldAlignment::Exact {
-            for source_child in source_fields {
-                if !target_fields
-                    .iter()
-                    .any(|target_child| names_equal(source_child.name(), target_child.name()))
-                {
-                    return plan_err!(
-                        "source struct has unexpected field '{}' during row-level assignment",
-                        source_child.name()
-                    );
-                }
-            }
-        }
-        let mut child_values = Vec::with_capacity(target_fields.len());
-        for target_child in target_fields {
-            let mut matching_fields = source_fields
-                .iter()
-                .filter(|source_child| names_equal(source_child.name(), target_child.name()));
-            let source_child = matching_fields.next();
-            if matching_fields.next().is_some() {
-                return plan_err!(
-                    "ambiguous source struct field '{}' during row-level assignment",
-                    target_child.name()
-                );
-            }
-            let child_value = match source_child {
-                Some(source_child) => align_row_level_field_value(
-                    value.clone().field(source_child.name().clone()),
-                    Some(source_child.as_ref()),
-                    target_child.as_ref(),
-                    case_sensitive,
-                    alignment,
-                    session_timezone_label,
-                )?,
-                None if alignment == StructFieldAlignment::FillMissingWithNull => {
-                    lit(ScalarValue::try_new_null(target_child.data_type())?)
-                }
-                None => {
-                    return plan_err!(
-                        "source struct is missing target field '{}' during row-level assignment",
-                        target_child.name()
-                    );
-                }
-            };
-            child_values.push(child_value);
-        }
-
-        let field_names = target_fields
-            .iter()
-            .map(|field| field.name().clone())
-            .collect();
-        let rebuilt = ScalarUDF::from(StructFromFields::new(field_names)).call(child_values);
-        let rebuilt = cast(rebuilt, carrier_type.clone());
-        return when(
-            value.is_null(),
-            lit(ScalarValue::try_new_null(&carrier_type)?),
-        )
-        .otherwise(rebuilt);
-    }
-
-    if is_container_data_type(&carrier_type) || source_type.is_some_and(is_container_data_type) {
-        let match_mode = row_level_struct_match_mode(case_sensitive, alignment);
-        let tz = (!session_timezone_label.is_empty()).then(|| Arc::from(session_timezone_label));
-        return Ok(ScalarUDF::from(WriteContainerAlignUdf::new(
-            Arc::new(carrier_target),
-            match_mode,
-            tz,
-        ))
-        .call(vec![value]));
-    }
-
-    // Spark takes the wall-clock time of a TIMESTAMP value in the session time zone for a
-    // TIMESTAMP_NTZ target, and Arrow in UTC.
-    if let (Some(DataType::Timestamp(_, Some(_))), DataType::Timestamp(_, None)) =
-        (source_type, &carrier_type)
-    {
-        return Ok(session_wall_clock(
-            value,
-            &carrier_type,
-            session_timezone_label,
-        ));
-    }
-
-    Ok(cast(value, carrier_type))
-}
-
 pub fn align_row_level_value(
     value: Expr,
     source_type: &DataType,
@@ -279,16 +68,79 @@ pub fn align_row_level_value(
     alignment: StructFieldAlignment,
     session_timezone_label: &str,
 ) -> Result<Expr> {
-    let source_field = Field::new("value", source_type.clone(), true);
-    let target_field = Field::new("target", target_type.clone(), true);
-    align_row_level_field_value(
-        value,
-        Some(&source_field),
-        &target_field,
-        case_sensitive,
-        alignment,
-        session_timezone_label,
+    if source_type == target_type {
+        return Ok(value);
+    }
+
+    let (DataType::Struct(source_fields), DataType::Struct(target_fields)) =
+        (source_type, target_type)
+    else {
+        // Spark takes the wall-clock time of a TIMESTAMP value in the session time zone for a
+        // TIMESTAMP_NTZ target, and Arrow in UTC.
+        if let (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) =
+            (source_type, target_type)
+        {
+            return Ok(session_wall_clock(
+                value,
+                target_type,
+                session_timezone_label,
+            ));
+        }
+        return Ok(cast(value, target_type.clone()));
+    };
+
+    let names_equal = |left: &str, right: &str| {
+        if case_sensitive {
+            left == right
+        } else {
+            left.eq_ignore_ascii_case(right)
+        }
+    };
+    let mut child_values = Vec::with_capacity(target_fields.len());
+    for target_field in target_fields {
+        let mut matching_fields = source_fields
+            .iter()
+            .filter(|source_field| names_equal(source_field.name(), target_field.name()));
+        let source_field = matching_fields.next();
+        if matching_fields.next().is_some() {
+            return plan_err!(
+                "ambiguous source struct field '{}' during row-level assignment",
+                target_field.name()
+            );
+        }
+        let child_value = match source_field {
+            Some(source_field) => align_row_level_value(
+                value.clone().field(source_field.name().clone()),
+                source_field.data_type(),
+                target_field.data_type(),
+                case_sensitive,
+                alignment,
+                session_timezone_label,
+            )?,
+            None if alignment == StructFieldAlignment::FillMissingWithNull => {
+                lit(ScalarValue::try_new_null(target_field.data_type())?)
+            }
+            None => {
+                return plan_err!(
+                    "source struct is missing target field '{}' during row-level assignment",
+                    target_field.name()
+                );
+            }
+        };
+        child_values.push(child_value);
+    }
+
+    let field_names = target_fields
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+    let rebuilt = ScalarUDF::from(StructFromFields::new(field_names)).call(child_values);
+    let rebuilt = cast(rebuilt, target_type.clone());
+    when(
+        value.is_null(),
+        lit(ScalarValue::try_new_null(target_type)?),
     )
+    .otherwise(rebuilt)
 }
 
 pub fn evolve_row_level_field(
@@ -296,40 +148,39 @@ pub fn evolve_row_level_field(
     source_field: &Field,
     case_sensitive: bool,
 ) -> Field {
-    if is_variant_storage_field(target_field) || is_variant_storage_field(source_field) {
-        return target_field.clone();
-    }
-
     fn evolve_data_type(
         target_type: &DataType,
         source_type: &DataType,
         case_sensitive: bool,
     ) -> DataType {
-        if is_marked_variant_storage_type(target_type)
-            || is_marked_variant_storage_type(source_type)
-        {
-            return target_type.clone();
-        }
         let (DataType::Struct(target_fields), DataType::Struct(source_fields)) =
             (target_type, source_type)
         else {
             return target_type.clone();
         };
-        let names_equal =
-            |left: &str, right: &str| row_level_names_equal(left, right, case_sensitive);
+        let names_equal = |left: &str, right: &str| {
+            if case_sensitive {
+                left == right
+            } else {
+                left.eq_ignore_ascii_case(right)
+            }
+        };
         let mut evolved_fields = target_fields
             .iter()
             .map(|field| field.as_ref().clone())
             .collect::<Vec<_>>();
         for source_child in source_fields {
-            if let Some(target_child) = evolved_fields
-                .iter_mut()
-                .find(|target_child| names_equal(target_child.name(), source_child.name()))
+            if let Some(index) = evolved_fields
+                .iter()
+                .position(|target_child| names_equal(target_child.name(), source_child.name()))
             {
-                *target_child =
-                    evolve_row_level_field(target_child, source_child.as_ref(), case_sensitive);
+                evolved_fields[index] = evolve_row_level_field(
+                    &evolved_fields[index],
+                    source_child.as_ref(),
+                    case_sensitive,
+                );
             } else {
-                evolved_fields.push(nullable_query_field(source_child.as_ref()));
+                evolved_fields.push(source_child.as_ref().clone().with_nullable(true));
             }
         }
         DataType::Struct(evolved_fields.into())
@@ -744,55 +595,16 @@ fn normalize_row_level_target(
     path_column: &str,
     row_index_column: Option<&str>,
     metadata_columns: &[&str],
-    case_sensitive: bool,
 ) -> Result<NormalizedRowLevelTarget> {
     let rename_map =
         row_level_target_rename_map(input_schema, plan.schema(), resolved_field_names)?;
     let mut projections = Vec::with_capacity(
         resolved_field_names.len() + 1 + usize::from(row_index_column.is_some()),
     );
-    for (index, (plan_field, resolved_name)) in plan
-        .schema()
-        .fields()
-        .iter()
-        .zip(resolved_field_names)
-        .enumerate()
-    {
-        let carrier_field = input_schema
-            .fields()
-            .get(index)
-            .map(|field| row_level_carrier_field(field.as_ref()))
-            .unwrap_or_else(|| row_level_carrier_field(plan_field.as_ref()));
-        let col_expr = Expr::Column(Column::from_name(plan_field.name().clone()));
-        let (projected, preserve_carrier_meta) = if plan_field.data_type()
-            == carrier_field.data_type()
-            && !is_nested_or_variant_row_level_field(&carrier_field)
-        {
-            (col_expr, false)
-        } else if plan_field.data_type() == carrier_field.data_type() {
-            (col_expr, !carrier_field.metadata().is_empty())
-        } else {
-            (
-                align_row_level_field_value(
-                    col_expr,
-                    Some(plan_field.as_ref()),
-                    &carrier_field,
-                    case_sensitive,
-                    StructFieldAlignment::Exact,
-                    "",
-                )?,
-                !carrier_field.metadata().is_empty(),
-            )
-        };
-        let aliased = if !preserve_carrier_meta {
-            projected.alias(resolved_name.clone())
-        } else {
-            projected.alias_with_metadata(
-                resolved_name.clone(),
-                Some(FieldMetadata::from(carrier_field.metadata().clone())),
-            )
-        };
-        projections.push(aliased);
+    for (plan_field, resolved_name) in plan.schema().fields().iter().zip(resolved_field_names) {
+        projections.push(
+            Expr::Column(Column::from_name(plan_field.name().clone())).alias(resolved_name.clone()),
+        );
     }
 
     append_metadata_projection(&plan, &mut projections, path_column)?;
@@ -1024,7 +836,6 @@ pub fn expand_update(
         path_column,
         row_index_column,
         metadata_columns,
-        case_sensitive,
     )?;
     let condition = condition
         .map(|condition| -> Result<_> {
@@ -1072,29 +883,17 @@ pub fn expand_update(
         copy_projection.push(current.clone().alias(name));
         let value = match assignment_map.get(&row_level_name_key(name, case_sensitive)) {
             Some(value) => {
-                let target_field = input_schema.fields().get(index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "UPDATE target field is missing during projection".to_string(),
-                    )
-                })?;
-                let carrier_field = row_level_carrier_field(target_field.as_ref());
-                let (_, value_field) = value.to_field(normalized.plan.schema())?;
-                let updated = if !is_nested_or_variant_row_level_field(&carrier_field)
-                    && !is_nested_or_variant_row_level_field(value_field.as_ref())
-                {
-                    cast(value.clone(), carrier_field.data_type().clone())
-                } else if value_field.data_type() == carrier_field.data_type() {
-                    value.clone()
-                } else {
-                    align_row_level_field_value(
-                        value.clone(),
-                        Some(value_field.as_ref()),
-                        &carrier_field,
-                        case_sensitive,
-                        StructFieldAlignment::Exact,
-                        "",
-                    )?
-                };
+                let target_type = input_schema
+                    .fields()
+                    .get(index)
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "UPDATE target field is missing during projection".to_string(),
+                        )
+                    })?
+                    .data_type()
+                    .clone();
+                let updated = cast(value.clone(), target_type);
                 if split_subqueries {
                     updated
                 } else {
@@ -1270,14 +1069,19 @@ pub fn validate_row_level_internal_columns(
         .into_iter()
         .chain(row_index_column);
     for reserved_name in reserved {
-        if resolved_field_names
-            .iter()
-            .any(|name| row_level_names_equal(name, reserved_name, case_sensitive))
-            || input_schema
-                .fields()
-                .iter()
-                .any(|field| row_level_names_equal(field.name(), reserved_name, case_sensitive))
-        {
+        if resolved_field_names.iter().any(|name| {
+            if case_sensitive {
+                name == reserved_name
+            } else {
+                name.eq_ignore_ascii_case(reserved_name)
+            }
+        }) || input_schema.fields().iter().any(|field| {
+            if case_sensitive {
+                field.name() == reserved_name
+            } else {
+                field.name().eq_ignore_ascii_case(reserved_name)
+            }
+        }) {
             return plan_err!(
                 "row-level target column '{reserved_name}' uses a reserved internal column name"
             );
@@ -1308,19 +1112,6 @@ fn apply_update_generation(
             let name = field.name();
             if let Some(generation_expr) = generated.get(&row_level_name_key(name, case_sensitive))
             {
-                let (_, gen_field) = generation_expr.to_field(plan.schema())?;
-                let aligned_gen = if gen_field.data_type() == field.data_type() {
-                    (*generation_expr).clone()
-                } else {
-                    align_row_level_field_value(
-                        (*generation_expr).clone(),
-                        Some(gen_field.as_ref()),
-                        field.as_ref(),
-                        case_sensitive,
-                        StructFieldAlignment::Exact,
-                        "",
-                    )?
-                };
                 let generated_value = if assigned_columns
                     .contains(&row_level_name_key(name, case_sensitive))
                 {
@@ -1329,7 +1120,7 @@ fn apply_update_generation(
                         datafusion_expr::expr::BinaryExpr::new(
                             Box::new(current_value.clone()),
                             datafusion_expr::Operator::IsNotDistinctFrom,
-                            Box::new(aligned_gen.clone()),
+                            Box::new((*generation_expr).clone()),
                         ),
                     );
                     let message = format!(
@@ -1341,7 +1132,7 @@ fn apply_update_generation(
                     .call(vec![lit(message)]);
                     when(matches_generation, current_value).otherwise(raise)?
                 } else {
-                    aligned_gen
+                    (*generation_expr).clone()
                 };
                 when(update_row.clone(), generated_value)
                     .otherwise(Expr::Column(Column::from_name(name)))
@@ -1361,19 +1152,25 @@ fn resolve_assignment_column<'a>(
 ) -> Result<&'a str> {
     let matches = field_names
         .iter()
-        .filter(|field| row_level_names_equal(field, column, case_sensitive))
+        .filter(|field| {
+            if case_sensitive {
+                field.as_str() == column
+            } else {
+                field.eq_ignore_ascii_case(column)
+            }
+        })
         .collect::<Vec<_>>();
-    let [matched] = matches.as_slice() else {
+    if matches.len() != 1 {
         return plan_err!("unable to resolve column {column} in UPDATE target projection");
-    };
-    Ok(matched.as_str())
+    }
+    Ok(matches[0])
 }
 
 fn row_level_name_key(name: &str, case_sensitive: bool) -> String {
     if case_sensitive {
         name.to_string()
     } else {
-        sail_common::utils::string::spark_case_insensitive_name_key(name)
+        name.to_ascii_lowercase()
     }
 }
 
