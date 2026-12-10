@@ -49,7 +49,7 @@ use crate::operations::write::base_writer::DataFileWriter;
 use crate::options::session_snapshot_properties;
 use crate::physical_plan::write_location;
 use crate::spec::delete_index::{PartitionKey, PositionDeleteFile};
-use crate::spec::manifest::DELETE_FILE_PATH_ID;
+use crate::spec::manifest::{DELETE_FILE_PATH_ID, DELETE_FILE_POS_ID};
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::snapshots::{SnapshotRetention, Summary, summary as summary_keys};
 use crate::spec::types::PrimitiveType;
@@ -88,7 +88,6 @@ const POS_DELETE_ROW_COL: &str = "row";
 const POS_DELETE_FILE_PATH_FIELD_ID_STR: &str = "2147483546";
 const POS_DELETE_POS_FIELD_ID_STR: &str = "2147483545";
 const POS_DELETE_ROW_FIELD_ID_STR: &str = "2147483544";
-const DELETE_FILE_POS_ID: i32 = 2147483545;
 
 struct CoordinatorMemoryTracker {
     state: Mutex<(MemoryReservation, usize)>,
