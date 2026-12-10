@@ -163,7 +163,7 @@ impl IcebergChangelogScan {
             let snapshot_id = entry.snapshot.snapshot_id();
             let manifest_list = load_snapshot_manifest_list(&store_ctx, &entry.snapshot).await?;
 
-            let mut added_data_files: Vec<(DataFile, i64)> = Vec::new();
+            let mut added_data_files: Vec<ManifestDataFile> = Vec::new();
             let mut deleted_data_files: Vec<ManifestDataFile> = Vec::new();
             let mut added_delete_files: Vec<DeleteFileRef> = Vec::new();
 
@@ -216,7 +216,13 @@ impl IcebergChangelogScan {
                             }
                             match manifest_entry.status {
                                 ManifestStatus::Added => {
-                                    added_data_files.push((df, entry_snapshot_id));
+                                    added_data_files.push(ManifestDataFile {
+                                        data_file: df,
+                                        data_sequence_number: manifest_entry
+                                            .sequence_number
+                                            .unwrap_or(parent_seq),
+                                        added_snapshot_id: entry_snapshot_id,
+                                    });
                                 }
                                 ManifestStatus::Deleted => {
                                     deleted_data_files.push(ManifestDataFile {
@@ -257,33 +263,80 @@ impl IcebergChangelogScan {
                 }
             }
 
-            // 1. Added data files -> INSERT
+            let mut new_delete_index = DeleteFileIndex::new();
+            for delete_ref in added_delete_files {
+                new_delete_index
+                    .insert(delete_ref)
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            }
+
+            // 1. Added data files -> INSERT (applying any deletes written in the same snapshot)
             if !added_data_files.is_empty() {
-                for plan in self
-                    .scan_clean_files(
-                        session,
-                        &store_ctx,
-                        &object_store_url,
-                        &reader_factory,
-                        added_data_files,
-                    )
-                    .await?
-                {
-                    branches.push(self.with_changelog_columns(
-                        plan,
-                        CHANGE_TYPE_INSERT,
-                        entry.change_ordinal,
-                        snapshot_id,
-                    )?);
+                let mut clean_added = Vec::new();
+                for file in added_data_files {
+                    let same_snapshot_deletes = if new_delete_index.is_empty() {
+                        Default::default()
+                    } else {
+                        new_delete_index.for_data_file(&file.data_file, file.data_sequence_number)
+                    };
+                    if same_snapshot_deletes.is_empty() {
+                        clean_added.push((file.data_file, file.added_snapshot_id));
+                    } else {
+                        let plan = self
+                            .scan_file_with_deletes(
+                                session,
+                                &store_ctx,
+                                &object_store_url,
+                                &reader_factory,
+                                &file.data_file,
+                                file.added_snapshot_id,
+                                &same_snapshot_deletes.positional,
+                                &same_snapshot_deletes.equality,
+                                &[],
+                                &[],
+                            )
+                            .await?;
+                        branches.push(self.with_changelog_columns(
+                            plan,
+                            CHANGE_TYPE_INSERT,
+                            entry.change_ordinal,
+                            snapshot_id,
+                        )?);
+                    }
+                }
+                if !clean_added.is_empty() {
+                    for plan in self
+                        .scan_clean_files(
+                            session,
+                            &store_ctx,
+                            &object_store_url,
+                            &reader_factory,
+                            clean_added,
+                        )
+                        .await?
+                    {
+                        branches.push(self.with_changelog_columns(
+                            plan,
+                            CHANGE_TYPE_INSERT,
+                            entry.change_ordinal,
+                            snapshot_id,
+                        )?);
+                    }
                 }
             }
 
-            let needs_parent_index =
-                !deleted_data_files.is_empty() || !added_delete_files.is_empty();
+            let needs_parent_index = !deleted_data_files.is_empty() || !new_delete_index.is_empty();
             let parent_manifest_list = if needs_parent_index {
-                match &entry.parent_snapshot {
-                    Some(parent) => Some(load_snapshot_manifest_list(&store_ctx, parent).await?),
-                    None => None,
+                match (&entry.parent_snapshot, entry.snapshot.parent_snapshot_id()) {
+                    (Some(parent), _) => {
+                        Some(load_snapshot_manifest_list(&store_ctx, parent).await?)
+                    }
+                    (None, Some(parent_id)) => {
+                        return plan_err!(
+                            "Cannot compute changelog for snapshot {snapshot_id} because its parent snapshot {parent_id} is unavailable or expired"
+                        );
+                    }
+                    (None, None) => None,
                 }
             } else {
                 None
@@ -356,15 +409,9 @@ impl IcebergChangelogScan {
 
             // 3. Added delete files (MOR deletes) -> DELETE rows matched by new deletes and not
             //    already deleted by parent snapshot's prior deletes.
-            if !added_delete_files.is_empty()
+            if !new_delete_index.is_empty()
                 && let Some(parent_manifests) = &parent_manifest_list
             {
-                let mut new_delete_index = DeleteFileIndex::new();
-                for delete_ref in added_delete_files {
-                    new_delete_index
-                        .insert(delete_ref)
-                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                }
                 let parent_live_files = self
                     .base_scan
                     .load_data_files_with_seq(&[], &store_ctx, parent_manifests)

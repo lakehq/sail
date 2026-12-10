@@ -432,14 +432,14 @@ impl IcebergProcedureType {
                         LakeProcedureDataType::Boolean,
                     ),
                     LakeProcedureParameter::optional(
-                        "remove_carryovers",
-                        LakeProcedureDataType::Boolean,
-                    ),
-                    LakeProcedureParameter::optional(
                         "identifier_columns",
                         LakeProcedureDataType::StringArray,
                     ),
                     LakeProcedureParameter::optional("net_changes", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional(
+                        "remove_carryovers",
+                        LakeProcedureDataType::Boolean,
+                    ),
                 ],
                 vec![LakeProcedureField::new("changelog_view", string, false)],
                 LakeProcedureAccess::MetadataRead,

@@ -220,8 +220,10 @@ def test_create_changelog_view_net_changes(spark, tmp_path):
         # S2: insert 3, update 1 ('a' -> 'a2')
         spark.sql(f"INSERT INTO {table_name} VALUES (3, 'c')")  # noqa: S608
         spark.sql(f"UPDATE {table_name} SET val = 'a2' WHERE id = 1")  # noqa: S608
+        s_del_1 = _snapshots(spark, table_name)[-1].snapshot_id
         # S4: update 1 ('a2' -> 'a3'), delete 3 (inserted in S2 -> cancels out!)
         spark.sql(f"UPDATE {table_name} SET val = 'a3' WHERE id = 1")  # noqa: S608
+        s_ins_1 = _snapshots(spark, table_name)[-1].snapshot_id
         spark.sql(f"DELETE FROM {table_name} WHERE id = 3")  # noqa: S608
         # S6: update 2 ('b' -> 'b2') then revert back to 'b' (cancels out!)
         spark.sql(f"UPDATE {table_name} SET val = 'b2' WHERE id = 2")  # noqa: S608
@@ -238,11 +240,11 @@ def test_create_changelog_view_net_changes(spark, tmp_path):
             """
         ).collect()
         df = spark.table("net_view")
-        assert df.columns == ["id", "val", "_change_type"]
+        assert df.columns == ["id", "val", "_change_type", "_change_ordinal", "_commit_snapshot_id"]
         rows = df.orderBy("id", "_change_type").collect()
         assert [tuple(r) for r in rows] == [
-            (1, "a", "DELETE"),
-            (1, "a3", "INSERT"),
+            (1, "a", "DELETE", 1, s_del_1),
+            (1, "a3", "INSERT", 2, s_ins_1),
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
@@ -573,5 +575,168 @@ def test_create_changelog_view_mor_then_cow_and_schema_evolution(spark, tmp_path
             "SELECT _change_type, count(*) AS cnt FROM evo_view GROUP BY _change_type ORDER BY _change_type"
         ).collect()
         assert [tuple(r) for r in agg] == [("DELETE", 2), ("INSERT", 4)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_positional_arguments(spark, tmp_path):
+    table_name = "changelog_positional_args"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        spark.sql(f"UPDATE {table_name} SET val = 'b2' WHERE id = 2")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # Upstream Iceberg positional order:
+        # (table, changelog_view, options, compute_updates, identifier_columns, net_changes)
+        res = spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              '{table_name}',
+              'pos_changes',
+              map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+              true,
+              array('id'),
+              false
+            )
+            """
+        ).collect()
+        assert [row.changelog_view for row in res] == ["pos_changes"]
+        rows = spark.sql("SELECT id, val, _change_type FROM pos_changes ORDER BY _change_type").collect()
+        assert [tuple(r) for r in rows] == [
+            (2, "b2", "UPDATE_AFTER"),
+            (2, "b", "UPDATE_BEFORE"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_nested_identifier_columns(spark, tmp_path):
+    table_name = "changelog_nested_ident"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (user STRUCT<id: BIGINT NOT NULL, region: STRING> NOT NULL, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        spark.sql(f"ALTER TABLE {table_name} SET IDENTIFIER FIELDS user.id")
+        spark.sql(f"INSERT INTO {table_name} VALUES (named_struct('id', 1L, 'region', 'us'), 'a')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        spark.sql(f"UPDATE {table_name} SET val = 'a2' WHERE user.id = 1")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # Implicit table identifier field fallback with nested struct field
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'nested_fallback_view',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+              compute_updates => true
+            )
+            """
+        ).collect()
+        rows = spark.sql("SELECT user.id, val, _change_type FROM nested_fallback_view ORDER BY _change_type").collect()
+        assert [tuple(r) for r in rows] == [
+            (1, "a2", "UPDATE_AFTER"),
+            (1, "a", "UPDATE_BEFORE"),
+        ]
+
+        # Explicit dotted identifier_columns path
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'nested_explicit_view',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+              identifier_columns => array('user.id')
+            )
+            """
+        ).collect()
+        rows = spark.sql("SELECT user.id, val, _change_type FROM nested_explicit_view ORDER BY _change_type").collect()
+        assert [tuple(r) for r in rows] == [
+            (1, "a2", "UPDATE_AFTER"),
+            (1, "a", "UPDATE_BEFORE"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_rejects_duplicate_identifiers_for_updates(spark, tmp_path):
+    table_name = "changelog_dup_ident"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (1, 'b')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        # Updating both rows with id=1 produces 2 DELETEs and 2 INSERTs for identifier id=1 in the same snapshot.
+        spark.sql(f"UPDATE {table_name} SET val = 'c' WHERE id = 1")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'dup_ident_view',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+              compute_updates => true,
+              identifier_columns => array('id')
+            )
+            """
+        ).collect()
+        with pytest.raises(Exception, match="multiple rows with the same identifier"):
+            spark.table("dup_ident_view").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_rejects_expired_parent_snapshot(spark, tmp_path):
+    table_name = "changelog_expired_parent"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 1")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        # Expire s1 while retaining s2 (s2 is an MOR delete whose parent s1 is now expired).
+        spark.sql(f"CALL system.expire_snapshots(table => '{table_name}', snapshot_ids => array({s1}))").collect()
+        assert [s.snapshot_id for s in _snapshots(spark, table_name)] == [s2]
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'expired_parent_view'
+            )
+            """
+        ).collect()
+        with pytest.raises(Exception, match=r"parent snapshot .* is unavailable or expired"):
+            spark.table("expired_parent_view").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")

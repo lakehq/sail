@@ -8,17 +8,19 @@ use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference, plan_err};
 use datafusion::execution::TaskContext;
+use datafusion::functions::core::expr_fn::get_field;
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_expr::expr::{WindowFunction, WindowFunctionParams};
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, SubqueryAlias, WindowFrame, WindowFrameBound,
+    Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, SubqueryAlias, WindowFrame, WindowFrameBound,
     WindowFrameUnits, WindowFunctionDefinition, cast, lit, when,
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CreateTemporaryViewOptions;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
+use sail_function::scalar::misc::raise_error::RaiseError;
 use url::Url;
 
 use super::arguments::{
@@ -31,6 +33,7 @@ use crate::datasource::changelog::{
     CHANGE_TYPE_UPDATE_AFTER, CHANGE_TYPE_UPDATE_BEFORE, ChangelogSnapshot, IcebergChangelogScan,
 };
 use crate::logical::IcebergChangelogTableSource;
+use crate::spec::types::{NestedFieldRef, Type};
 use crate::spec::{Operation, Schema, TableMetadata};
 
 #[derive(Debug, Default)]
@@ -190,15 +193,13 @@ pub(super) async fn execute(
     )?
     .build()?;
 
+    if remove_carryovers {
+        plan = apply_remove_carryovers(plan, &data_column_names)?;
+    }
     if net_changes {
         plan = apply_net_changes(plan, &data_column_names)?;
-    } else {
-        if remove_carryovers {
-            plan = apply_remove_carryovers(plan, &data_column_names)?;
-        }
-        if should_compute_updates {
-            plan = apply_compute_updates(plan, &identifier_columns)?;
-        }
+    } else if should_compute_updates {
+        plan = apply_compute_updates(plan, &identifier_columns)?;
     }
 
     let view_plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
@@ -230,36 +231,104 @@ pub(super) async fn execute(
         .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))
 }
 
-fn resolve_identifier_columns(schema: &Schema, explicit: Option<&[String]>) -> Result<Vec<String>> {
+fn resolve_identifier_columns(
+    schema: &Schema,
+    explicit: Option<&[String]>,
+) -> Result<Vec<Vec<String>>> {
     if let Some(explicit) = explicit
         && !explicit.is_empty()
     {
         let mut seen = HashSet::with_capacity(explicit.len());
         let mut resolved = Vec::with_capacity(explicit.len());
         for name in explicit {
-            let field = schema
-                .fields()
-                .iter()
-                .find(|field| field.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| {
-                    DataFusionError::Plan(format!(
-                        "Identifier column '{name}' does not exist in table schema"
-                    ))
-                })?;
-            if seen.insert(field.name.to_ascii_lowercase()) {
-                resolved.push(field.name.clone());
+            let path = resolve_field_path_by_name(schema.fields(), name).ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "Identifier column '{name}' does not exist in table schema"
+                ))
+            })?;
+            let key: Vec<String> = path.iter().map(|part| part.to_ascii_lowercase()).collect();
+            if seen.insert(key) {
+                resolved.push(path);
             }
         }
         return Ok(resolved);
     }
 
+    let mut seen = HashSet::new();
     let mut resolved = Vec::new();
     for field_id in schema.identifier_field_ids() {
-        if let Some(field) = schema.fields().iter().find(|field| field.id == field_id) {
-            resolved.push(field.name.clone());
+        let Some(path) = resolve_field_path_by_id(schema.fields(), field_id) else {
+            return plan_err!(
+                "Table identifier field ID {field_id} does not exist in current schema"
+            );
+        };
+        let key: Vec<String> = path.iter().map(|part| part.to_ascii_lowercase()).collect();
+        if seen.insert(key) {
+            resolved.push(path);
         }
     }
     Ok(resolved)
+}
+
+fn resolve_field_path_by_id(fields: &[NestedFieldRef], target_id: i32) -> Option<Vec<String>> {
+    for field in fields {
+        if field.id == target_id {
+            return Some(vec![field.name.clone()]);
+        }
+        if let Type::Struct(struct_type) = field.field_type.as_ref()
+            && let Some(mut nested) = resolve_field_path_by_id(struct_type.fields(), target_id)
+        {
+            let mut path = Vec::with_capacity(nested.len() + 1);
+            path.push(field.name.clone());
+            path.append(&mut nested);
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn resolve_field_path_by_name(fields: &[NestedFieldRef], name: &str) -> Option<Vec<String>> {
+    // First check exact match at this level (handles column names containing dots).
+    if let Some(field) = fields
+        .iter()
+        .find(|field| field.name.eq_ignore_ascii_case(name))
+    {
+        return Some(vec![field.name.clone()]);
+    }
+    // Otherwise split on '.' and traverse nested structs.
+    for (idx, ch) in name.char_indices() {
+        if ch != '.' {
+            continue;
+        }
+        let prefix = &name[..idx];
+        let rest = &name[idx + 1..];
+        if rest.is_empty() {
+            continue;
+        }
+        if let Some(field) = fields
+            .iter()
+            .find(|field| field.name.eq_ignore_ascii_case(prefix))
+            && let Type::Struct(struct_type) = field.field_type.as_ref()
+            && let Some(mut nested) = resolve_field_path_by_name(struct_type.fields(), rest)
+        {
+            let mut path = Vec::with_capacity(nested.len() + 1);
+            path.push(field.name.clone());
+            path.append(&mut nested);
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn identifier_path_expr(plan: &LogicalPlan, path: &[String]) -> Result<Expr> {
+    let (root, rest) = path.split_first().ok_or_else(|| {
+        DataFusionError::Internal("Identifier column path must not be empty".to_string())
+    })?;
+    let mut expr = Expr::Column(find_column(plan, root)?);
+    for segment in rest {
+        expr = get_field(expr, segment.as_str());
+    }
+    Ok(expr)
 }
 
 fn find_snapshot(metadata: &TableMetadata, snapshot_id: i64) -> Option<&crate::spec::Snapshot> {
@@ -402,13 +471,16 @@ fn full_partition_sum(arg: Expr, partition_by: Vec<Expr>) -> Expr {
     }))
 }
 
-fn partition_row_number(partition_by: Vec<Expr>) -> Expr {
+fn partition_row_number(
+    partition_by: Vec<Expr>,
+    order_by: Vec<datafusion_expr::expr::Sort>,
+) -> Expr {
     Expr::WindowFunction(Box::new(WindowFunction {
         fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
         params: WindowFunctionParams {
             args: vec![],
             partition_by,
-            order_by: vec![],
+            order_by,
             window_frame: WindowFrame::new(None),
             filter: None,
             null_treatment: None,
@@ -450,7 +522,7 @@ fn apply_remove_carryovers(plan: LogicalPlan, data_column_names: &[String]) -> R
 
     let ins_count = full_partition_sum(is_insert, partition_by.clone());
     let del_count = full_partition_sum(is_delete, partition_by);
-    let rn = partition_row_number(rn_partition_by);
+    let rn = partition_row_number(rn_partition_by, vec![]);
 
     let windowed = LogicalPlanBuilder::from(plan)
         .window(vec![ins_count, del_count])?
@@ -475,7 +547,10 @@ fn apply_remove_carryovers(plan: LogicalPlan, data_column_names: &[String]) -> R
         .build()
 }
 
-fn apply_compute_updates(plan: LogicalPlan, identifier_columns: &[String]) -> Result<LogicalPlan> {
+fn apply_compute_updates(
+    plan: LogicalPlan,
+    identifier_columns: &[Vec<String>],
+) -> Result<LogicalPlan> {
     let orig_columns = plan.schema().columns();
     let orig_len = orig_columns.len();
     let change_type_col = find_column(&plan, CHANGE_TYPE_COLUMN)?;
@@ -483,12 +558,9 @@ fn apply_compute_updates(plan: LogicalPlan, identifier_columns: &[String]) -> Re
 
     let mut partition_by = Vec::with_capacity(identifier_columns.len() + 1);
     partition_by.push(Expr::Column(change_ordinal_col));
-    for name in identifier_columns {
-        partition_by.push(Expr::Column(find_column(&plan, name)?));
+    for path in identifier_columns {
+        partition_by.push(identifier_path_expr(&plan, path)?);
     }
-
-    let mut rn_partition_by = partition_by.clone();
-    rn_partition_by.push(Expr::Column(change_type_col.clone()));
 
     let is_insert = when(
         Expr::Column(change_type_col.clone()).eq(lit(CHANGE_TYPE_INSERT)),
@@ -503,32 +575,41 @@ fn apply_compute_updates(plan: LogicalPlan, identifier_columns: &[String]) -> Re
 
     let ins_count = full_partition_sum(is_insert, partition_by.clone());
     let del_count = full_partition_sum(is_delete, partition_by);
-    let rn = partition_row_number(rn_partition_by);
 
     let windowed = LogicalPlanBuilder::from(plan)
         .window(vec![ins_count, del_count])?
-        .window(vec![rn])?
         .build()?;
     let all_cols = windowed.schema().columns();
     let ins_count_col = all_cols[orig_len].clone();
     let del_count_col = all_cols[orig_len + 1].clone();
-    let rn_col = all_cols[orig_len + 2].clone();
 
-    let rn_i64 = cast(Expr::Column(rn_col), DataType::Int64);
-    let updated_change_type = when(
-        Expr::Column(change_type_col.clone())
-            .eq(lit(CHANGE_TYPE_DELETE))
-            .and(rn_i64.clone().lt_eq(Expr::Column(ins_count_col))),
-        lit(CHANGE_TYPE_UPDATE_BEFORE),
-    )
-    .when(
-        Expr::Column(change_type_col.clone())
-            .eq(lit(CHANGE_TYPE_INSERT))
-            .and(rn_i64.lt_eq(Expr::Column(del_count_col))),
-        lit(CHANGE_TYPE_UPDATE_AFTER),
-    )
-    .otherwise(Expr::Column(change_type_col))?
-    .alias(CHANGE_TYPE_COLUMN);
+    let ambiguous_update = Expr::Column(del_count_col.clone())
+        .gt(lit(1i64))
+        .or(Expr::Column(del_count_col.clone())
+            .gt(lit(0i64))
+            .and(Expr::Column(ins_count_col.clone()).gt(lit(1i64))));
+    let raise_ambiguous = cast(
+        ScalarUDF::from(RaiseError::new()).call(vec![lit(
+            "Cannot compute updates because there are multiple rows with the same identifier in the same snapshot",
+        )]),
+        DataType::Utf8,
+    );
+
+    let updated_change_type = when(ambiguous_update, raise_ambiguous)
+        .when(
+            Expr::Column(change_type_col.clone())
+                .eq(lit(CHANGE_TYPE_DELETE))
+                .and(Expr::Column(ins_count_col).eq(lit(1i64))),
+            lit(CHANGE_TYPE_UPDATE_BEFORE),
+        )
+        .when(
+            Expr::Column(change_type_col.clone())
+                .eq(lit(CHANGE_TYPE_INSERT))
+                .and(Expr::Column(del_count_col).eq(lit(1i64))),
+            lit(CHANGE_TYPE_UPDATE_AFTER),
+        )
+        .otherwise(Expr::Column(change_type_col))?
+        .alias(CHANGE_TYPE_COLUMN);
 
     let projection: Vec<Expr> = orig_columns
         .into_iter()
@@ -547,8 +628,15 @@ fn apply_compute_updates(plan: LogicalPlan, identifier_columns: &[String]) -> Re
 }
 
 fn apply_net_changes(plan: LogicalPlan, data_column_names: &[String]) -> Result<LogicalPlan> {
-    let orig_len = plan.schema().columns().len();
+    let orig_columns: Vec<Expr> = plan
+        .schema()
+        .columns()
+        .into_iter()
+        .map(Expr::Column)
+        .collect();
+    let orig_len = orig_columns.len();
     let change_type_col = find_column(&plan, CHANGE_TYPE_COLUMN)?;
+    let change_ordinal_col = find_column(&plan, CHANGE_ORDINAL_COLUMN)?;
 
     let mut partition_by = Vec::with_capacity(data_column_names.len());
     for name in data_column_names {
@@ -571,7 +659,12 @@ fn apply_net_changes(plan: LogicalPlan, data_column_names: &[String]) -> Result<
 
     let ins_count = full_partition_sum(is_insert, partition_by.clone());
     let del_count = full_partition_sum(is_delete, partition_by);
-    let rn = partition_row_number(rn_partition_by);
+    // Order ascending so earlier cancelled pairs get lower row numbers and the surviving
+    // row retains the latest change's _change_ordinal and _commit_snapshot_id.
+    let rn = partition_row_number(
+        rn_partition_by,
+        vec![Expr::Column(change_ordinal_col).sort(true, false)],
+    );
 
     let windowed = LogicalPlanBuilder::from(plan)
         .window(vec![ins_count, del_count])?
@@ -586,18 +679,12 @@ fn apply_net_changes(plan: LogicalPlan, data_column_names: &[String]) -> Result<
     let keep = (Expr::Column(change_type_col.clone())
         .eq(lit(CHANGE_TYPE_INSERT))
         .and(rn_i64.clone().gt(Expr::Column(del_count_col))))
-    .or(Expr::Column(change_type_col.clone())
+    .or(Expr::Column(change_type_col)
         .eq(lit(CHANGE_TYPE_DELETE))
         .and(rn_i64.gt(Expr::Column(ins_count_col))));
 
-    let mut projection = Vec::with_capacity(data_column_names.len() + 1);
-    for name in data_column_names {
-        projection.push(Expr::Column(find_column(&windowed, name)?));
-    }
-    projection.push(Expr::Column(change_type_col));
-
     LogicalPlanBuilder::from(windowed)
         .filter(keep)?
-        .project(projection)?
+        .project(orig_columns)?
         .build()
 }
