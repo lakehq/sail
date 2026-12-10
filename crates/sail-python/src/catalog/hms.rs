@@ -16,6 +16,7 @@ pub(super) struct PyHmsCatalogProvider;
 #[pymethods]
 impl PyHmsCatalogProvider {
     #[new]
+    #[expect(clippy::too_many_arguments)]
     #[pyo3(signature = (
         name,
         uris,
