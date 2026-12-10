@@ -6982,6 +6982,7 @@ dependencies = [
 name = "sail-cache"
 version = "0.8.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "chrono",
  "datafusion",
@@ -7401,6 +7402,7 @@ dependencies = [
  "sail-data-source",
  "sail-function",
  "sail-logical-plan",
+ "sail-object-store",
  "sail-physical-plan",
  "serde",
  "serde_arrow",

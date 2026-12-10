@@ -2384,4 +2384,367 @@ mod tests {
             invalidation_scope_key("az://cont@workspace.z28.blob.fabric.microsoft.com/")
         );
     }
+
+    #[test]
+    fn scoped_file_range_cache_hits_misses_metadata_and_route_rotation() -> Result<()> {
+        futures::executor::block_on(async {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            use datafusion::execution::cache::cache_manager::{CacheManager, CacheManagerConfig};
+            use datafusion::execution::object_store::DefaultObjectStoreRegistry;
+            use object_store::memory::InMemory;
+            use object_store::{
+                GetOptions, GetResult, ListResult, ObjectStoreExt, PutOptions, PutPayload,
+                PutResult,
+            };
+
+            #[derive(Debug)]
+            struct CountingRangeStore {
+                inner: Arc<InMemory>,
+                get_calls: Arc<AtomicUsize>,
+            }
+
+            impl std::fmt::Display for CountingRangeStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("CountingRangeStore")
+                }
+            }
+
+            #[async_trait::async_trait]
+            impl ObjectStore for CountingRangeStore {
+                async fn put_opts(
+                    &self,
+                    location: &Path,
+                    payload: PutPayload,
+                    opts: PutOptions,
+                ) -> object_store::Result<PutResult> {
+                    self.inner.put_opts(location, payload, opts).await
+                }
+
+                async fn put_multipart_opts(
+                    &self,
+                    location: &Path,
+                    opts: object_store::PutMultipartOptions,
+                ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                    self.inner.put_multipart_opts(location, opts).await
+                }
+
+                async fn get_opts(
+                    &self,
+                    location: &Path,
+                    options: GetOptions,
+                ) -> object_store::Result<GetResult> {
+                    self.get_calls.fetch_add(1, Ordering::SeqCst);
+                    self.inner.get_opts(location, options).await
+                }
+
+                fn delete_stream(
+                    &self,
+                    locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<Path>>
+                {
+                    self.inner.delete_stream(locations)
+                }
+
+                fn list(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>>
+                {
+                    self.inner.list(prefix)
+                }
+
+                async fn list_with_delimiter(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> object_store::Result<ListResult> {
+                    self.inner.list_with_delimiter(prefix).await
+                }
+
+                async fn copy_opts(
+                    &self,
+                    from: &Path,
+                    to: &Path,
+                    options: object_store::CopyOptions,
+                ) -> object_store::Result<()> {
+                    self.inner.copy_opts(from, to, options).await
+                }
+            }
+
+            struct RotatingStore {
+                inner: Arc<dyn ObjectStore>,
+                rotate: Arc<dyn Fn() + Send + Sync>,
+            }
+
+            impl std::fmt::Debug for RotatingStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.debug_struct("RotatingStore").finish()
+                }
+            }
+
+            impl std::fmt::Display for RotatingStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("RotatingStore")
+                }
+            }
+
+            #[async_trait::async_trait]
+            impl ObjectStore for RotatingStore {
+                async fn put_opts(
+                    &self,
+                    location: &Path,
+                    payload: PutPayload,
+                    opts: PutOptions,
+                ) -> object_store::Result<PutResult> {
+                    self.inner.put_opts(location, payload, opts).await
+                }
+
+                async fn put_multipart_opts(
+                    &self,
+                    location: &Path,
+                    opts: object_store::PutMultipartOptions,
+                ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                    self.inner.put_multipart_opts(location, opts).await
+                }
+
+                async fn get_opts(
+                    &self,
+                    location: &Path,
+                    options: GetOptions,
+                ) -> object_store::Result<GetResult> {
+                    let res = self.inner.get_opts(location, options).await;
+                    (self.rotate)();
+                    res
+                }
+
+                fn delete_stream(
+                    &self,
+                    locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<Path>>
+                {
+                    self.inner.delete_stream(locations)
+                }
+
+                fn list(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>>
+                {
+                    self.inner.list(prefix)
+                }
+
+                async fn list_with_delimiter(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> object_store::Result<ListResult> {
+                    self.inner.list_with_delimiter(prefix).await
+                }
+
+                async fn copy_opts(
+                    &self,
+                    from: &Path,
+                    to: &Path,
+                    options: object_store::CopyOptions,
+                ) -> object_store::Result<()> {
+                    self.inner.copy_opts(from, to, options).await
+                }
+            }
+
+            struct RangeScope {
+                session_id: String,
+                vended: Option<Arc<VendedObjectStores>>,
+                range_cache: Arc<MokaFileRangeCache>,
+            }
+
+            impl CacheScopeContext for RangeScope {
+                fn cache_session_id(&self) -> Cow<'_, str> {
+                    Cow::Borrowed(&self.session_id)
+                }
+
+                fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
+                    self.vended.clone()
+                }
+
+                fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+                    Some(Arc::clone(&self.range_cache))
+                }
+            }
+
+            let inner = Arc::new(InMemory::new());
+            let file_path = Path::from("warehouse/t1/part-0.parquet");
+            inner
+                .put(&file_path, Bytes::from_static(b"0123456789abcdef").into())
+                .await?;
+            let meta = inner.head(&file_path).await?;
+            let get_calls = Arc::new(AtomicUsize::new(0));
+            let store: Arc<dyn ObjectStore> = Arc::new(CountingRangeStore {
+                inner: Arc::clone(&inner),
+                get_calls: Arc::clone(&get_calls),
+            });
+
+            let url = ObjectStoreUrl::parse("s3://range-test-bucket/")?;
+            let range_cache = Arc::new(MokaFileRangeCache::new(
+                Some(1800),
+                Some(1024 * 1024),
+                Some(1024 * 1024),
+            ));
+            let metadata_cache =
+                CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+            let scope = RangeScope {
+                session_id: "sess-1".to_string(),
+                vended: None,
+                range_cache: Arc::clone(&range_cache),
+            };
+            let factory = ScopedParquetFileReaderFactory::new(
+                Arc::clone(&store),
+                &url,
+                &scope,
+                Arc::clone(&metadata_cache),
+            );
+            let metrics = ExecutionPlanMetricsSet::new();
+
+            // 1. Repeated single-range get_bytes hits cache.
+            let mut reader =
+                factory.create_reader(0, PartitionedFile::from(meta.clone()), None, &metrics)?;
+            assert_eq!(reader.get_bytes(0..4).await?, Bytes::from_static(b"0123"));
+            assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(reader.get_bytes(0..4).await?, Bytes::from_static(b"0123"));
+            assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+
+            // 2. Mixed hit/miss batch preserves order and fetches only missing ranges.
+            let batch = reader
+                .get_byte_ranges(vec![0..4, 8..12, 0..4, 4..8])
+                .await?;
+            assert_eq!(
+                batch,
+                vec![
+                    Bytes::from_static(b"0123"),
+                    Bytes::from_static(b"89ab"),
+                    Bytes::from_static(b"0123"),
+                    Bytes::from_static(b"4567"),
+                ]
+            );
+            let calls_after_mixed = get_calls.load(Ordering::SeqCst);
+            assert!(calls_after_mixed >= 2);
+            let batch2 = reader
+                .get_byte_ranges(vec![0..4, 8..12, 0..4, 4..8])
+                .await?;
+            assert_eq!(batch2, batch);
+            assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_mixed);
+
+            // 3. Changed object metadata prevents reuse.
+            let mut changed_meta = meta.clone();
+            changed_meta.e_tag = Some("new-etag".to_string());
+            let mut changed_reader =
+                factory.create_reader(0, PartitionedFile::from(changed_meta), None, &metrics)?;
+            assert_eq!(
+                changed_reader.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_mixed + 1);
+
+            // 4. Route rotation during a miss discards earlier hits and refetches the full batch.
+            let registry = Arc::new(DefaultObjectStoreRegistry::new());
+            registry.register_store(url.as_ref(), Arc::new(InMemory::new()));
+            let store_v1 = Arc::new(InMemory::new());
+            store_v1
+                .put(&file_path, Bytes::from_static(b"AAAA_BBBB_CCCC_D").into())
+                .await?;
+            let store_v2 = Arc::new(InMemory::new());
+            store_v2
+                .put(&file_path, Bytes::from_static(b"1111_2222_3333_4").into())
+                .await?;
+            let vended_meta = store_v1.head(&file_path).await?;
+            let route_stores = Arc::new(std::sync::Mutex::new(vec![
+                Arc::clone(&store_v1),
+                Arc::clone(&store_v2),
+            ]));
+            let factory_fn: VendedStoreFactory = Arc::new(move |_| {
+                let mut guard = route_stores.lock().unwrap_or_else(|e| e.into_inner());
+                let next = if guard.len() > 1 {
+                    guard.remove(0)
+                } else {
+                    Arc::clone(&guard[0])
+                };
+                Ok(next as Arc<dyn ObjectStore>)
+            });
+            let vended = Arc::new(VendedObjectStores::with_factory(
+                VendedRegistryTarget::Generic(Arc::clone(&registry) as Arc<dyn ObjectStoreRegistry>),
+                factory_fn,
+            ));
+            let owner = test_owner();
+            let route_url = Url::parse("s3://range-test-bucket/warehouse/t1/")
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let (cred_v1, fetch_v1) = s3_creds_and_fetch("k1", "s1", "http://ep1.test", None);
+            vended.install_all(
+                &owner,
+                vec![ScopedRouteInstall::new(
+                    StorageRouteTarget::from_url(&route_url)?,
+                    cred_v1,
+                    fetch_v1,
+                )],
+            )?;
+
+            let routing_store = registry.get_store(url.as_ref())?;
+            let vended_scope = RangeScope {
+                session_id: "sess-vended".to_string(),
+                vended: Some(Arc::clone(&vended)),
+                range_cache: Arc::clone(&range_cache),
+            };
+            let vended_factory = ScopedParquetFileReaderFactory::new(
+                Arc::clone(&routing_store),
+                &url,
+                &vended_scope,
+                Arc::clone(&metadata_cache),
+            );
+            let mut vended_reader = vended_factory.create_reader(
+                0,
+                PartitionedFile::from(vended_meta.clone()),
+                None,
+                &metrics,
+            )?;
+            assert_eq!(
+                vended_reader.get_bytes(0..4).await?,
+                Bytes::from_static(b"AAAA")
+            );
+
+            let vended_for_hook = Arc::clone(&vended);
+            let owner_for_hook = owner.clone();
+            let route_url_for_hook = route_url.clone();
+            let rotated = Arc::new(AtomicBool::new(false));
+            let rotating_store: Arc<dyn ObjectStore> = Arc::new(RotatingStore {
+                inner: Arc::clone(&routing_store),
+                rotate: Arc::new(move || {
+                    if !rotated.swap(true, Ordering::SeqCst) {
+                        let (cred_v2, fetch_v2) =
+                            s3_creds_and_fetch("k2", "s2", "http://ep2.test", None);
+                        if let Ok(target) = StorageRouteTarget::from_url(&route_url_for_hook) {
+                            let _ = vended_for_hook.install_all(
+                                &owner_for_hook,
+                                vec![ScopedRouteInstall::new(target, cred_v2, fetch_v2)],
+                            );
+                        }
+                    }
+                }),
+            });
+            let rotating_factory = ScopedParquetFileReaderFactory::new(
+                rotating_store,
+                &url,
+                &vended_scope,
+                Arc::clone(&metadata_cache),
+            );
+            let mut rotating_reader = rotating_factory.create_reader(
+                0,
+                PartitionedFile::from(vended_meta),
+                None,
+                &metrics,
+            )?;
+            let rotated_batch = rotating_reader.get_byte_ranges(vec![0..4, 5..9]).await?;
+            assert_eq!(
+                rotated_batch,
+                vec![Bytes::from_static(b"1111"), Bytes::from_static(b"2222")]
+            );
+            Ok(())
+        })
+    }
 }
