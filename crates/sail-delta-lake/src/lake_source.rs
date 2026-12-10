@@ -15,6 +15,7 @@ use datafusion_expr::expr::Sort;
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
+use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaMetadataInfo, DeltaProtocolInfo, is_delta_coordinated_property,
@@ -44,7 +45,7 @@ use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::{
-    is_marked_variant_storage_type, is_variant_storage_field,
+    EXTENSION_TYPE_METADATA_KEY, is_marked_variant_storage_type, is_variant_storage_field,
     with_variant_extension_if_marked_storage,
 };
 use sail_data_source::options::ResolveOptions;
@@ -3156,10 +3157,37 @@ fn required_property_value_matches(value: &str, required: &str) -> bool {
             && value.eq_ignore_ascii_case(required))
 }
 
+fn delta_create_table_field_logical_type_metadata_match(
+    existing: &Field,
+    declared: &Field,
+) -> bool {
+    let existing_meta = existing.metadata();
+    let declared_meta = declared.metadata();
+    existing.extension_type_name() == declared.extension_type_name()
+        && existing_meta
+            .get(EXTENSION_TYPE_METADATA_KEY)
+            .filter(|v| !v.is_empty())
+            == declared_meta
+                .get(EXTENSION_TYPE_METADATA_KEY)
+                .filter(|v| !v.is_empty())
+        && existing_meta.get(SAIL_SPARK_UDT_METADATA_KEY)
+            == declared_meta.get(SAIL_SPARK_UDT_METADATA_KEY)
+        && existing_meta.get(SAIL_SPARK_INTERVAL_METADATA_KEY)
+            == declared_meta.get(SAIL_SPARK_INTERVAL_METADATA_KEY)
+}
+
 fn delta_create_table_fields_match(existing: &Field, declared: &Field, check_name: bool) -> bool {
-    (!check_name || existing.name() == declared.name())
-        && existing.is_nullable() == declared.is_nullable()
-        && is_variant_storage_field(existing) == is_variant_storage_field(declared)
+    if (check_name && existing.name() != declared.name())
+        || existing.is_nullable() != declared.is_nullable()
+    {
+        return false;
+    }
+    let existing_is_variant = is_variant_storage_field(existing);
+    let declared_is_variant = is_variant_storage_field(declared);
+    if existing_is_variant || declared_is_variant {
+        return existing_is_variant && declared_is_variant;
+    }
+    delta_create_table_field_logical_type_metadata_match(existing, declared)
         && delta_create_table_data_types_match(existing.data_type(), declared.data_type())
 }
 
@@ -4252,6 +4280,114 @@ mod tests {
             validate_existing_delta_create_table_schema(
                 &existing_map_variant,
                 &declared_map_struct,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_existing_delta_create_table_schema_checks_nested_logical_type_metadata() {
+        let geometry_field =
+            Field::new("g", ArrowDataType::Binary, true).with_metadata(HashMap::from([
+                (
+                    "ARROW:extension:name".to_string(),
+                    "geoarrow.wkb".to_string(),
+                ),
+                ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+            ]));
+        let geography_field =
+            Field::new("g", ArrowDataType::Binary, true).with_metadata(HashMap::from([
+                (
+                    "ARROW:extension:name".to_string(),
+                    "geoarrow.wkb".to_string(),
+                ),
+                (
+                    "ARROW:extension:metadata".to_string(),
+                    r#"{"edges":"spherical"}"#.to_string(),
+                ),
+            ]));
+        let binary_field = Field::new("g", ArrowDataType::Binary, true);
+
+        let existing_struct_geom = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![geometry_field.clone()].into()),
+            true,
+        )]);
+        let declared_struct_geom_with_comment = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(
+                vec![geometry_field.clone().with_metadata(HashMap::from([
+                    (
+                        "ARROW:extension:name".to_string(),
+                        "geoarrow.wkb".to_string(),
+                    ),
+                    ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+                    ("comment".to_string(), "non-type metadata".to_string()),
+                ]))]
+                .into(),
+            ),
+            true,
+        )]);
+        let declared_struct_binary = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![binary_field].into()),
+            true,
+        )]);
+        let declared_struct_geog = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![geography_field].into()),
+            true,
+        )]);
+
+        // Matching extension metadata succeeds even when non-type metadata differs.
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_struct_geom,
+                &declared_struct_geom_with_comment,
+                "/tmp/t"
+            )
+            .is_ok()
+        );
+        // Existing STRUCT<g: GEOMETRY> must reject declared STRUCT<g: BINARY>.
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_struct_geom,
+                &declared_struct_binary,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+        // Existing STRUCT<g: GEOMETRY> must reject declared STRUCT<g: GEOGRAPHY>.
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_struct_geom,
+                &declared_struct_geog,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+
+        // UDT identity metadata must also match on nested struct fields.
+        let udt_field =
+            Field::new("u", ArrowDataType::Binary, true).with_metadata(HashMap::from([(
+                SAIL_SPARK_UDT_METADATA_KEY.to_string(),
+                r#"{"jvmClass":"org.example.MyUdt"}"#.to_string(),
+            )]));
+        let existing_struct_udt = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![udt_field].into()),
+            true,
+        )]);
+        let declared_struct_plain = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![Field::new("u", ArrowDataType::Binary, true)].into()),
+            true,
+        )]);
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_struct_udt,
+                &declared_struct_plain,
                 "/tmp/t"
             )
             .is_err()
