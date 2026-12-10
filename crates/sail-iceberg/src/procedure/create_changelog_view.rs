@@ -9,6 +9,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference, plan_err};
 use datafusion::execution::TaskContext;
 use datafusion::functions::core::expr_fn::get_field;
+use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_expr::expr::{WindowFunction, WindowFunctionParams};
@@ -672,49 +673,116 @@ fn apply_net_changes(plan: LogicalPlan, data_column_names: &[String]) -> Result<
         partition_by.push(Expr::Column(find_column(&plan, name)?));
     }
 
-    let mut rn_partition_by = partition_by.clone();
-    rn_partition_by.push(Expr::Column(change_type_col.clone()));
+    // Assign a deterministic per-partition chronological sequence number so that
+    // running balance and suffix min/max evaluate in the exact same row order even
+    // when multiple identical rows share the same _change_ordinal.
+    let seq_expr = partition_row_number(
+        partition_by.clone(),
+        vec![Expr::Column(change_ordinal_col.clone()).sort(true, false)],
+    );
+    let with_seq = LogicalPlanBuilder::from(plan)
+        .window(vec![seq_expr])?
+        .build()?;
+    let seq_col = with_seq.schema().columns()[orig_len].clone();
 
-    let is_insert = when(
+    let delta = when(
         Expr::Column(change_type_col.clone()).eq(lit(CHANGE_TYPE_INSERT)),
         lit(1i64),
     )
-    .otherwise(lit(0i64))?;
-    let is_delete = when(
+    .when(
         Expr::Column(change_type_col.clone()).eq(lit(CHANGE_TYPE_DELETE)),
-        lit(1i64),
+        lit(-1i64),
     )
     .otherwise(lit(0i64))?;
 
-    let ins_count = full_partition_sum(is_insert, partition_by.clone());
-    let del_count = full_partition_sum(is_delete, partition_by);
-    // Order descending so later cancelled rows get lower row numbers and the surviving
-    // row retains the earliest change's _change_ordinal and _commit_snapshot_id, matching
-    // Iceberg's RemoveNetCarryoverIterator.
-    let rn = partition_row_number(
-        rn_partition_by,
-        vec![Expr::Column(change_ordinal_col).sort(false, false)],
-    );
+    let chrono_order = vec![
+        Expr::Column(change_ordinal_col).sort(true, false),
+        Expr::Column(seq_col).sort(true, false),
+    ];
 
-    let windowed = LogicalPlanBuilder::from(plan)
-        .window(vec![ins_count, del_count])?
-        .window(vec![rn])?
+    let running_balance = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+        params: WindowFunctionParams {
+            args: vec![delta.clone()],
+            partition_by: partition_by.clone(),
+            order_by: chrono_order.clone(),
+            window_frame: WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                WindowFrameBound::CurrentRow,
+            ),
+            filter: None,
+            null_treatment: None,
+            distinct: false,
+        },
+    }));
+    let total_balance = full_partition_sum(delta, partition_by.clone());
+
+    let with_balance = LogicalPlanBuilder::from(with_seq)
+        .window(vec![running_balance])?
+        .window(vec![total_balance])?
+        .build()?;
+    let balance_cols = with_balance.schema().columns();
+    let running_balance_col = balance_cols[orig_len + 1].clone();
+    let total_balance_col = balance_cols[orig_len + 2].clone();
+
+    // Chronological LIFO cancellation:
+    // - When total_balance > 0, an INSERT at running balance b > 0 survives iff the running
+    //   balance never drops below b afterward (suffix_min >= b).
+    // - When total_balance < 0, a DELETE at running balance b < 0 survives iff the running
+    //   balance never rises above b afterward (suffix_max <= b).
+    // This retains the earliest surviving row for duplicate inserts/deletes while resetting
+    // whenever a chronological pair cancels back to zero (e.g., INSERT -> DELETE -> INSERT).
+    let suffix_frame = WindowFrame::new_bounds(
+        WindowFrameUnits::Rows,
+        WindowFrameBound::CurrentRow,
+        WindowFrameBound::Following(ScalarValue::UInt64(None)),
+    );
+    let suffix_min = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::AggregateUDF(min_udaf()),
+        params: WindowFunctionParams {
+            args: vec![Expr::Column(running_balance_col.clone())],
+            partition_by: partition_by.clone(),
+            order_by: chrono_order.clone(),
+            window_frame: suffix_frame.clone(),
+            filter: None,
+            null_treatment: None,
+            distinct: false,
+        },
+    }));
+    let suffix_max = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::AggregateUDF(max_udaf()),
+        params: WindowFunctionParams {
+            args: vec![Expr::Column(running_balance_col.clone())],
+            partition_by,
+            order_by: chrono_order,
+            window_frame: suffix_frame,
+            filter: None,
+            null_treatment: None,
+            distinct: false,
+        },
+    }));
+
+    let windowed = LogicalPlanBuilder::from(with_balance)
+        .window(vec![suffix_min, suffix_max])?
         .build()?;
     let all_cols = windowed.schema().columns();
-    let ins_count_col = all_cols[orig_len].clone();
-    let del_count_col = all_cols[orig_len + 1].clone();
-    let rn_col = all_cols[orig_len + 2].clone();
+    let suffix_min_col = all_cols[orig_len + 3].clone();
+    let suffix_max_col = all_cols[orig_len + 4].clone();
 
-    let rn_i64 = cast(Expr::Column(rn_col), DataType::Int64);
-    let keep = (Expr::Column(change_type_col.clone())
-        .eq(lit(CHANGE_TYPE_INSERT))
-        .and(rn_i64.clone().gt(Expr::Column(del_count_col))))
-    .or(Expr::Column(change_type_col)
-        .eq(lit(CHANGE_TYPE_DELETE))
-        .and(rn_i64.gt(Expr::Column(ins_count_col))));
+    let keep_insert = Expr::Column(total_balance_col.clone())
+        .gt(lit(0i64))
+        .and(Expr::Column(change_type_col.clone()).eq(lit(CHANGE_TYPE_INSERT)))
+        .and(Expr::Column(running_balance_col.clone()).gt(lit(0i64)))
+        .and(Expr::Column(suffix_min_col).gt_eq(Expr::Column(running_balance_col.clone())));
+    let keep_delete = Expr::Column(total_balance_col)
+        .lt(lit(0i64))
+        .and(Expr::Column(change_type_col).eq(lit(CHANGE_TYPE_DELETE)))
+        .and(Expr::Column(running_balance_col.clone()).lt(lit(0i64)))
+        .and(Expr::Column(suffix_max_col).lt_eq(Expr::Column(running_balance_col)));
 
     LogicalPlanBuilder::from(windowed)
-        .filter(keep)?
+        .filter(keep_insert.or(keep_delete))?
         .project(orig_columns)?
         .build()
 }

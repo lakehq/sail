@@ -879,3 +879,38 @@ def test_create_changelog_view_net_changes_partial_duplicate_cancellation(spark,
         assert [tuple(r) for r in rows] == [(1, "a", "INSERT", 0, s1)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_net_changes_insert_delete_reinsert(spark, tmp_path):
+    table_name = "changelog_net_reinsert"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        """
+    )
+    try:
+        # S0: insert (1, 'a'), S1: delete (1, 'a'), S2: reinsert (1, 'a').
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a')")  # noqa: S608
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 1")  # noqa: S608
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a')")  # noqa: S608
+        s3 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'reinsert_net_view',
+              net_changes => true
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id FROM reinsert_net_view"
+        ).collect()
+        # S0 INSERT and S1 DELETE cancel chronologically, leaving S2's reinsert (ordinal 2, s3).
+        assert [tuple(r) for r in rows] == [(1, "a", "INSERT", 2, s3)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
