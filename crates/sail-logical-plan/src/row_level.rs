@@ -54,10 +54,11 @@ pub struct RowLevelEffectRequirements {
     pub change_data: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StructFieldAlignment {
     Exact,
     FillMissingWithNull,
+    PreserveTarget(Expr),
 }
 
 pub fn align_row_level_value(
@@ -108,24 +109,38 @@ pub fn align_row_level_value(
                 target_field.name()
             );
         }
+        let child_alignment = match &alignment {
+            StructFieldAlignment::Exact => StructFieldAlignment::Exact,
+            StructFieldAlignment::FillMissingWithNull => StructFieldAlignment::FillMissingWithNull,
+            StructFieldAlignment::PreserveTarget(target_expr) => {
+                StructFieldAlignment::PreserveTarget(
+                    target_expr.clone().field(target_field.name().clone()),
+                )
+            }
+        };
         let child_value = match source_field {
             Some(source_field) => align_row_level_value(
                 value.clone().field(source_field.name().clone()),
                 source_field.data_type(),
                 target_field.data_type(),
                 case_sensitive,
-                alignment,
+                child_alignment,
                 session_timezone_label,
             )?,
-            None if alignment == StructFieldAlignment::FillMissingWithNull => {
-                lit(ScalarValue::try_new_null(target_field.data_type())?)
-            }
-            None => {
-                return plan_err!(
-                    "source struct is missing target field '{}' during row-level assignment",
-                    target_field.name()
-                );
-            }
+            None => match &alignment {
+                StructFieldAlignment::FillMissingWithNull => {
+                    lit(ScalarValue::try_new_null(target_field.data_type())?)
+                }
+                StructFieldAlignment::PreserveTarget(target_expr) => {
+                    target_expr.clone().field(target_field.name().clone())
+                }
+                StructFieldAlignment::Exact => {
+                    return plan_err!(
+                        "source struct is missing target field '{}' during row-level assignment",
+                        target_field.name()
+                    );
+                }
+            },
         };
         child_values.push(child_value);
     }

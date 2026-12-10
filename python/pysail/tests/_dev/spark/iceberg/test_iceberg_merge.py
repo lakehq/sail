@@ -400,7 +400,7 @@ def test_iceberg_merge_with_schema_evolution_adds_columns_and_updates_metadata(s
             )
             """
         )
-        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'old'), (2, 'keep')")
+        spark.sql("INSERT INTO iceberg_merge_schema_evolution VALUES (1, 'old'), (2, 'keep')")
         spark.sql(
             """
             CREATE OR REPLACE TEMP VIEW iceberg_merge_schema_evolution_source AS
@@ -436,6 +436,128 @@ def test_iceberg_merge_with_schema_evolution_adds_columns_and_updates_metadata(s
         assert len(metadata["schemas"]) == 2
         assert metadata["current-schema-id"] == 1
         assert metadata["last-column-id"] == 3
+    finally:
+        _drop_table(spark, table_name)
+
+
+def test_iceberg_merge_with_schema_evolution_nested_struct_and_type_widening(spark, tmp_path):
+    table_name = "iceberg_merge_schema_evolution_nested_widen"
+    table_path = tmp_path / table_name
+
+    _drop_table(spark, table_name)
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {table_name} (
+              id INT,
+              cnt INT,
+              payload STRUCT<c1: INT, c2: STRING, c3: INT>
+            )
+            USING iceberg
+            LOCATION '{_uri_sql(table_path)}'
+            TBLPROPERTIES (
+              'format-version' = '2',
+              'write.merge.mode' = 'merge-on-read'
+            )
+            """
+        )
+        spark.sql(
+            """
+            INSERT INTO iceberg_merge_schema_evolution_nested_widen VALUES
+              (1, 10, named_struct('c1', 100, 'c2', 'aa', 'c3', 1000)),
+              (2, 20, named_struct('c1', 200, 'c2', 'bb', 'c3', 2000))
+            """
+        )
+        spark.sql(
+            """
+            CREATE OR REPLACE TEMP VIEW iceberg_merge_nested_widen_source AS
+            SELECT * FROM VALUES
+              (1, CAST(5000000000 AS BIGINT), named_struct('c1', 10, 'c2', 'a', 'c4', 'new-1')),
+              (3, CAST(9000000000 AS BIGINT), named_struct('c1', 30, 'c2', 'c', 'c4', 'new-3'))
+            AS src(id, cnt, payload)
+            """
+        )
+
+        spark.sql(
+            f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {table_name} AS t
+            USING iceberg_merge_nested_widen_source AS s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT *
+            """
+        ).collect()
+
+        rows = [
+            (row.id, row.cnt, (row.payload.c1, row.payload.c2, row.payload.c3, row.payload.c4))
+            for row in spark.sql(f"SELECT id, cnt, payload FROM {table_name} ORDER BY id").collect()  # noqa: S608
+        ]
+        assert rows == [
+            (1, 5000000000, (10, "a", 1000, "new-1")),
+            (2, 20, (200, "bb", 2000, None)),
+            (3, 9000000000, (30, "c", None, "new-3")),
+        ]
+
+        metadata = _find_latest_metadata(table_path)
+        assert len(metadata["schemas"]) == 2
+        assert metadata["current-schema-id"] == 1
+    finally:
+        _drop_table(spark, table_name)
+
+
+def test_iceberg_merge_with_schema_evolution_disabled_by_table_property(spark, tmp_path):
+    table_name = "iceberg_merge_schema_evolution_disabled"
+    table_path = tmp_path / table_name
+
+    _drop_table(spark, table_name)
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {table_name} (
+              id INT,
+              dep STRING
+            )
+            USING iceberg
+            LOCATION '{_uri_sql(table_path)}'
+            TBLPROPERTIES (
+              'format-version' = '2',
+              'write.merge.mode' = 'merge-on-read',
+              'write.spark.auto-schema-evolution.enabled' = 'false'
+            )
+            """
+        )
+        spark.sql("INSERT INTO iceberg_merge_schema_evolution_disabled VALUES (1, 'hr'), (2, 'software')")
+        spark.sql(
+            """
+            CREATE OR REPLACE TEMP VIEW iceberg_merge_disabled_source AS
+            SELECT * FROM VALUES
+              (1, 'hr-updated', 100),
+              (3, 'finance', 300)
+            AS src(id, dep, salary)
+            """
+        )
+
+        spark.sql(
+            f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {table_name} AS t
+            USING iceberg_merge_disabled_source AS s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT *
+            """
+        ).collect()
+
+        assert spark.table(table_name).schema.names == ["id", "dep"]
+        rows = [
+            tuple(row)
+            for row in spark.sql(f"SELECT id, dep FROM {table_name} ORDER BY id").collect()  # noqa: S608
+        ]
+        assert rows == [(1, "hr-updated"), (2, "software"), (3, "finance")]
+
+        metadata = _find_latest_metadata(table_path)
+        assert len(metadata["schemas"]) == 1
+        assert metadata["current-schema-id"] == 0
+        assert metadata["last-column-id"] == 2
     finally:
         _drop_table(spark, table_name)
 

@@ -1771,6 +1771,22 @@ fn align_merge_value(
     value_schema: &DFSchemaRef,
     options: &MergeIntoOptions,
 ) -> Result<Expr> {
+    align_merge_value_with_alignment(
+        value,
+        target_field,
+        value_schema,
+        options,
+        StructFieldAlignment::FillMissingWithNull,
+    )
+}
+
+fn align_merge_value_with_alignment(
+    value: Expr,
+    target_field: &datafusion_common::arrow::datatypes::Field,
+    value_schema: &DFSchemaRef,
+    options: &MergeIntoOptions,
+    alignment: StructFieldAlignment,
+) -> Result<Expr> {
     let source_type = value.get_type(value_schema)?;
     if &source_type == target_field.data_type() {
         return Ok(cast(value, target_field.data_type().clone()));
@@ -1780,7 +1796,7 @@ fn align_merge_value(
         &source_type,
         target_field.data_type(),
         options.case_sensitive,
-        StructFieldAlignment::FillMissingWithNull,
+        alignment,
         &arrow_timezone_label(&options.session_timezone),
     )
 }
@@ -2253,13 +2269,32 @@ fn build_merge_projection(
             MergeMatchedAction::Delete => {}
             MergeMatchedAction::UpdateAll => {
                 for field in target_schema.fields().iter() {
-                    let value = merge_source_expr(options, field.name())
-                        .or_else(|| target_exprs_by_name.get(field.name()).cloned())
-                        .unwrap_or_else(|| lit(ScalarValue::Null));
+                    let target_expr = target_exprs_by_name.get(field.name()).cloned();
+                    let (value, alignment) = match merge_source_expr(options, field.name()) {
+                        Some(source_expr) => {
+                            let alignment = match (options.with_schema_evolution, target_expr) {
+                                (true, Some(target_expr)) => {
+                                    StructFieldAlignment::PreserveTarget(target_expr)
+                                }
+                                _ => StructFieldAlignment::FillMissingWithNull,
+                            };
+                            (source_expr, alignment)
+                        }
+                        None => (
+                            target_expr.unwrap_or_else(|| lit(ScalarValue::Null)),
+                            StructFieldAlignment::FillMissingWithNull,
+                        ),
+                    };
                     if let Some(v) = cases.get_mut(field.name()) {
                         v.push((
                             pred.clone(),
-                            align_merge_value(value, field, value_schema, options)?,
+                            align_merge_value_with_alignment(
+                                value,
+                                field,
+                                value_schema,
+                                options,
+                                alignment,
+                            )?,
                         ));
                     }
                 }

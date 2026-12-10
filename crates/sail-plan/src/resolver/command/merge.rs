@@ -67,12 +67,21 @@ impl PlanResolver<'_> {
         }
 
         let target_metadata = self.resolve_row_level_target(&target, state).await?;
-        let with_schema_evolution = with_schema_evolution
-            || (target_metadata.format.eq_ignore_ascii_case("iceberg")
-                && Self::has_truthy_table_property(
-                    &target_metadata.options,
-                    "write.spark.accept-any-schema",
-                ));
+        let with_schema_evolution = if target_metadata.format.eq_ignore_ascii_case("iceberg") {
+            let auto_evolution_enabled = Self::table_property_bool(
+                &target_metadata.options,
+                "write.spark.auto-schema-evolution.enabled",
+            )
+            .unwrap_or(true);
+            let accept_any_schema = Self::table_property_bool(
+                &target_metadata.options,
+                "write.spark.accept-any-schema",
+            )
+            .unwrap_or(false);
+            (with_schema_evolution && auto_evolution_enabled) || accept_any_schema
+        } else {
+            with_schema_evolution
+        };
         let widen_types =
             with_schema_evolution && target_metadata.format.eq_ignore_ascii_case("iceberg");
 
@@ -680,10 +689,10 @@ impl PlanResolver<'_> {
         }
     }
 
-    fn has_truthy_table_property(
+    fn table_property_bool(
         options: &[sail_common_datafusion::datasource::OptionLayer],
         key: &str,
-    ) -> bool {
+    ) -> Option<bool> {
         let mut value: Option<&str> = None;
         for layer in options {
             if let sail_common_datafusion::datasource::OptionLayer::TablePropertyList { items }
@@ -696,7 +705,15 @@ impl PlanResolver<'_> {
                 }
             }
         }
-        value.is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        value.and_then(|v| {
+            if v.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if v.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                None
+            }
+        })
     }
 
     async fn resolve_merge_optional_condition(

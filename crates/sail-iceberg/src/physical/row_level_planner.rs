@@ -429,12 +429,15 @@ fn resolve_row_level_writer_options(
         iceberg_options.branch.as_deref(),
     )?;
     let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
-    if node.with_schema_evolution()
-        || table_meta
-            .properties
-            .get("write.spark.accept-any-schema")
-            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-    {
+    let auto_evolution_enabled = table_meta
+        .properties
+        .get("write.spark.auto-schema-evolution.enabled")
+        .is_none_or(|value| !value.eq_ignore_ascii_case("false"));
+    let accept_any_schema = table_meta
+        .properties
+        .get("write.spark.accept-any-schema")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    if (node.with_schema_evolution() && auto_evolution_enabled) || accept_any_schema {
         writer_options.merge_schema = true;
     }
     writer_options.apply_variant_shredding_option_presence(variant_presence);

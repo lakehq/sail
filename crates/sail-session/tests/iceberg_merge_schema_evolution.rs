@@ -349,8 +349,13 @@ async fn test_iceberg_merge_with_schema_evolution_nested_struct_evolution() -> T
         assert_eq!(after_meta.current_schema_id, 1);
         assert_eq!(after_meta.last_column_id, before_last_id + 1);
         let schema = after_meta.current_schema().expect("current schema");
-        let Type::Struct(payload_struct) = schema.field_by_name("payload").expect("payload").field_type.as_ref() else {
-            panic!("expected struct");
+        let Type::Struct(payload_struct) = schema
+            .field_by_name("payload")
+            .expect("payload")
+            .field_type
+            .as_ref()
+        else {
+            return Err("expected struct".into());
         };
         assert_eq!(payload_struct.fields().len(), 2);
         let b_field = payload_struct.field_by_name("b").expect("b field");
@@ -743,5 +748,160 @@ async fn test_iceberg_merge_with_schema_evolution_rejects_incompatible_type() ->
     let after_meta = latest_metadata(&table_dir)?;
     assert_eq!(after_meta.schemas, before_meta.schemas);
     assert_eq!(after_meta.current_schema_id, before_meta.current_schema_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_merge_with_schema_evolution_source_has_fewer_columns() -> TestResult {
+    let ctx = create_test_session()?;
+    let tmp = TempDir::new()?;
+    let table_dir = tmp.path().join("tbl_fewer_cols");
+    let location = format!("file://{}", table_dir.display());
+
+    execute_sql(
+        &ctx,
+        &format!(
+            "CREATE TABLE t (id INT, dep STRING, salary INT) USING iceberg \
+             LOCATION '{location}' \
+             TBLPROPERTIES ('format-version' = '2', 'write.merge.mode' = 'merge-on-read')"
+        ),
+    )
+    .await?;
+    execute_sql(
+        &ctx,
+        "INSERT INTO t VALUES (1, 'hr', 100), (2, 'software', 200)",
+    )
+    .await?;
+
+    execute_sql(
+        &ctx,
+        "MERGE WITH SCHEMA EVOLUTION INTO t AS target \
+         USING (SELECT * FROM VALUES (1, 'hr-updated'), (3, 'finance') AS s(id, dep)) AS source \
+         ON target.id = source.id \
+         WHEN MATCHED THEN UPDATE SET * \
+         WHEN NOT MATCHED THEN INSERT *",
+    )
+    .await?;
+
+    let batches =
+        execute_sql(&ctx, "SELECT id, dep, salary FROM t ORDER BY id").await?;
+    let batch = concat_batches_or_empty(&batches)?;
+    assert_eq!(batch.num_rows(), 3);
+    let ids = batch.column(0).as_any().downcast_ref::<Int32Array>().expect("id");
+    let deps = batch.column(1).as_any().downcast_ref::<StringArray>().expect("dep");
+    let salaries = batch.column(2).as_any().downcast_ref::<Int32Array>().expect("salary");
+    assert_eq!(ids.values(), &[1, 2, 3]);
+    assert_eq!(deps.value(0), "hr-updated");
+    assert_eq!(deps.value(1), "software");
+    assert_eq!(deps.value(2), "finance");
+    assert_eq!(salaries.value(0), 100);
+    assert_eq!(salaries.value(1), 200);
+    assert!(salaries.is_null(2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_merge_with_schema_evolution_nested_struct_source_has_fewer_fields() -> TestResult {
+    let ctx = create_test_session()?;
+    let tmp = TempDir::new()?;
+    let table_dir = tmp.path().join("tbl_struct_fewer");
+    let location = format!("file://{}", table_dir.display());
+
+    execute_sql(
+        &ctx,
+        &format!(
+            "CREATE TABLE t (id INT, s STRUCT<c1: INT, c2: STRING, c3: INT>) USING iceberg \
+             LOCATION '{location}' \
+             TBLPROPERTIES ('format-version' = '2', 'write.merge.mode' = 'merge-on-read')"
+        ),
+    )
+    .await?;
+    execute_sql(
+        &ctx,
+        "INSERT INTO t VALUES \
+         (1, named_struct('c1', 100, 'c2', 'aa', 'c3', 1000)), \
+         (2, named_struct('c1', 200, 'c2', 'bb', 'c3', 2000))",
+    )
+    .await?;
+
+    execute_sql(
+        &ctx,
+        "MERGE WITH SCHEMA EVOLUTION INTO t AS target \
+         USING (SELECT * FROM VALUES \
+            (1, named_struct('c1', 10, 'c2', 'a')), \
+            (3, named_struct('c1', 30, 'c2', 'c')) \
+            AS src(id, s)) AS source \
+         ON target.id = source.id \
+         WHEN MATCHED THEN UPDATE SET * \
+         WHEN NOT MATCHED THEN INSERT *",
+    )
+    .await?;
+
+    let batches = execute_sql(&ctx, "SELECT id, s FROM t ORDER BY id").await?;
+    let batch = concat_batches_or_empty(&batches)?;
+    assert_eq!(batch.num_rows(), 3);
+    let ids = batch.column(0).as_any().downcast_ref::<Int32Array>().expect("id");
+    let s = batch.column(1).as_any().downcast_ref::<StructArray>().expect("s");
+    let c1 = s.column_by_name("c1").expect("c1").as_any().downcast_ref::<Int32Array>().expect("c1");
+    let c2 = s.column_by_name("c2").expect("c2").as_any().downcast_ref::<StringArray>().expect("c2");
+    let c3 = s.column_by_name("c3").expect("c3").as_any().downcast_ref::<Int32Array>().expect("c3");
+
+    assert_eq!(ids.values(), &[1, 2, 3]);
+    assert_eq!(c1.values(), &[10, 200, 30]);
+    assert_eq!(c2.value(0), "a");
+    assert_eq!(c2.value(1), "bb");
+    assert_eq!(c2.value(2), "c");
+    assert_eq!(c3.value(0), 1000, "UPDATE SET * must retain existing target nested struct field c3");
+    assert_eq!(c3.value(1), 2000);
+    assert!(c3.is_null(2), "INSERT * must fill missing nested struct field c3 with NULL");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_merge_with_schema_evolution_disabled_by_table_property() -> TestResult {
+    let ctx = create_test_session()?;
+    let tmp = TempDir::new()?;
+    let table_dir = tmp.path().join("tbl_disabled");
+    let location = format!("file://{}", table_dir.display());
+
+    execute_sql(
+        &ctx,
+        &format!(
+            "CREATE TABLE t (id INT, dep STRING) USING iceberg \
+             LOCATION '{location}' \
+             TBLPROPERTIES ('format-version' = '2', 'write.merge.mode' = 'merge-on-read', 'write.spark.auto-schema-evolution.enabled' = 'false')"
+        ),
+    )
+    .await?;
+    execute_sql(
+        &ctx,
+        "INSERT INTO t VALUES (1, 'hr'), (2, 'software')",
+    )
+    .await?;
+
+    execute_sql(
+        &ctx,
+        "MERGE WITH SCHEMA EVOLUTION INTO t AS target \
+         USING (SELECT * FROM VALUES (1, 'hr-new', 100), (3, 'finance', 300) AS s(id, dep, salary)) AS source \
+         ON target.id = source.id \
+         WHEN MATCHED THEN UPDATE SET * \
+         WHEN NOT MATCHED THEN INSERT *",
+    )
+    .await?;
+
+    let batches = execute_sql(&ctx, "SELECT * FROM t ORDER BY id").await?;
+    let batch = concat_batches_or_empty(&batches)?;
+    assert_eq!(batch.num_columns(), 2, "salary column must not be added when auto-schema-evolution is disabled");
+    let ids = batch.column(0).as_any().downcast_ref::<Int32Array>().expect("id");
+    let deps = batch.column(1).as_any().downcast_ref::<StringArray>().expect("dep");
+    assert_eq!(ids.values(), &[1, 2, 3]);
+    assert_eq!(deps.value(0), "hr-new");
+    assert_eq!(deps.value(1), "software");
+    assert_eq!(deps.value(2), "finance");
+
+    let meta = latest_metadata(&table_dir)?;
+    assert_eq!(meta.schemas.len(), 1);
+    assert_eq!(meta.current_schema_id, 0);
+    assert_eq!(meta.last_column_id, 2);
     Ok(())
 }
