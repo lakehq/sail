@@ -484,6 +484,7 @@ impl CatalogCommand {
                             .collect(),
                         comment: options.comment,
                         partition_by: options.partition_by,
+                        cluster_by: options.cluster_by,
                         properties: options.properties,
                         replace: true,
                         lakehouse_table: Some(plan.execution),
@@ -592,6 +593,7 @@ impl CatalogCommand {
                 };
                 let is_write_precondition = options.is_write_precondition;
                 let original_columns = options.columns.clone();
+                let original_cluster_by = options.cluster_by.clone();
                 let (status, initial_credentials) = if let Some(create_commit) = created_metadata {
                     let staging_table_id = create_plan
                         .staged
@@ -660,6 +662,7 @@ impl CatalogCommand {
                         &status,
                         &create_plan,
                         &original_columns,
+                        original_cluster_by,
                     )
                     .await?;
                 }
@@ -1076,6 +1079,13 @@ impl CatalogCommand {
                     {
                         return Err(CatalogError::NotSupported(
                             "Identifier, partition and write order evolution require an Iceberg table".into(),
+                        ));
+                    }
+                    if matches!(options, AlterTableOptions::ClusterBy { .. })
+                        && !format.eq_ignore_ascii_case("delta")
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "ALTER TABLE CLUSTER BY requires a Delta table".into(),
                         ));
                     }
                     if !is_lakehouse_format(&format) {
@@ -1667,6 +1677,7 @@ async fn prepare_created_table_storage_metadata(
     status: &sail_common_datafusion::catalog::TableStatus,
     create_plan: &LakehouseCreatePlan,
     original_columns: &[CreateTableColumnOptions],
+    original_cluster_by: Option<Vec<Vec<String>>>,
 ) -> CatalogResult<()> {
     let LakehouseCreateMaterialization::AfterCatalogLakeSource { mode, .. } =
         &create_plan.materialization
@@ -1734,6 +1745,7 @@ async fn prepare_created_table_storage_metadata(
             columns,
             comment: comment.clone(),
             partition_by: partition_by.clone(),
+            cluster_by: original_cluster_by,
             properties: properties.clone(),
             replace: false,
             lakehouse_table,
@@ -1893,6 +1905,7 @@ fn lake_source_create_table_info(
             .collect(),
         comment: options.comment.clone(),
         partition_by: options.partition_by.clone(),
+        cluster_by: options.cluster_by.clone(),
         properties: options.properties.clone(),
         replace,
         lakehouse_table,

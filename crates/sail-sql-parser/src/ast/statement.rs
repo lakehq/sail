@@ -727,19 +727,23 @@ pub enum CreateTableClause {
         Buckets,
     ),
     /// The `CLUSTER BY ...` clause introduced in Spark 4.0.
-    ClusterBy(
-        Cluster,
-        By,
-        LeftParenthesis,
-        Sequence<ObjectName, Comma>,
-        RightParenthesis,
-    ),
+    ClusterBy(Cluster, By, ClusterBySpec),
     RowFormat(Row, Format, RowFormat),
     StoredAs(Stored, As, FileFormat),
     Location(Location, StringLiteral),
     Comment(Comment, StringLiteral),
     Options(Options, PropertyList),
     Properties(Tblproperties, PropertyList),
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum ClusterBySpec {
+    None(crate::ast::keywords::None),
+    Columns {
+        left: LeftParenthesis,
+        columns: Sequence<ObjectName, Comma>,
+        right: RightParenthesis,
+    },
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
@@ -1069,6 +1073,11 @@ pub enum AlterTableOperation {
     RecoverPartitions {
         recover: Recover,
         partitions: Partitions,
+    },
+    ClusterBy {
+        cluster: Cluster,
+        by: By,
+        spec: ClusterBySpec,
     },
 }
 

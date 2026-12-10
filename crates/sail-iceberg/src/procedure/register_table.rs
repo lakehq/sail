@@ -141,6 +141,7 @@ fn registration_options(
         partition_by: partition_columns_from_table_metadata(metadata)?,
         sort_by: vec![],
         bucket_by: None,
+        cluster_by: None,
         mode: CreateTableMode::Create,
         properties: vec![
             (

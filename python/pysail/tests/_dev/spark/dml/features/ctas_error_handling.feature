@@ -79,7 +79,7 @@ Feature: CREATE TABLE AS SELECT error handling
       """
       DROP TABLE IF EXISTS ctas_error_cluster_by
       """
-    Given statement template with error CLUSTER BY in CREATE TABLE AS SELECT statement
+    Given statement template with error CLUSTER BY is only supported for Delta Lake tables
       """
       CREATE TABLE ctas_error_cluster_by
       USING PARQUET

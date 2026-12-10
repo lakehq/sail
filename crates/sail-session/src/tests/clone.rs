@@ -239,6 +239,7 @@ async fn shallow_clone_rejects_reregistered_target_during_preparation() -> TestR
                 partition_by: vec![],
                 sort_by: vec![],
                 bucket_by: None,
+                cluster_by: None,
                 mode: CreateTableMode::Create,
                 properties: vec![],
                 is_external: false,

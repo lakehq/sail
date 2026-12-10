@@ -636,9 +636,9 @@ impl ExecutionPlan for DeltaCommitExec {
                             ))
                         })?;
                         match ca {
-                            CommitAction::Protocol(_) | CommitAction::Metadata(_) => {
-                                initial_actions.push(ca)
-                            }
+                            CommitAction::Protocol(_)
+                            | CommitAction::Metadata(_)
+                            | CommitAction::DomainMetadata(_) => initial_actions.push(ca),
                             _ => actions.push(ca),
                         }
                     }
@@ -680,6 +680,9 @@ impl ExecutionPlan for DeltaCommitExec {
 
             // Prepend initial actions
             let mut final_actions = initial_actions;
+            for dm in &commit_context.domain_metadata_actions {
+                final_actions.push(CommitAction::DomainMetadata(dm.clone()));
+            }
             final_actions.extend(actions);
             if let Some(mut txn) = commit_context.transaction.clone() {
                 txn.last_updated = Some(Utc::now().timestamp_millis());

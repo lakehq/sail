@@ -150,12 +150,16 @@ impl DataSource for IcebergLakeSource {
             partition_by,
             bucket_by,
             sort_order,
+            cluster_by,
             options,
             lakehouse_table,
             snapshot_pins: _,
             overwrite_static_partition: _,
             catalog_commit: _,
         } = info;
+        if cluster_by.is_some() {
+            return not_impl_err!("CLUSTER BY for Iceberg format");
+        }
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Iceberg format");
         }
@@ -505,11 +509,15 @@ impl LakeSource for IcebergLakeSource {
             columns,
             comment: _,
             partition_by,
+            cluster_by,
             properties,
             replace,
             lakehouse_table,
             delta_create: _,
         } = info;
+        if cluster_by.is_some() {
+            return not_impl_err!("CLUSTER BY for Iceberg format");
+        }
         let catalog_table = lakehouse_table
             .as_ref()
             .map(|context| context.catalog_table().to_vec());

@@ -504,6 +504,26 @@ impl<'a> PreparedConflictChecker<'a> {
     }
 
     fn check_added_files(&self, winning: &WinningCommitSummary) -> Result<(), CommitConflictError> {
+        // Changing clustering columns (whether via ALTER TABLE CLUSTER BY or an overwrite/replace
+        // emitting explicit nonempty `delta.clustering` domain metadata) requires all table files
+        // to have statistics for the new clustering columns, so any concurrent file addition
+        // (including blind appends under WriteSerializable or SnapshotIsolation) must conflict.
+        let sets_nonempty_clustering_columns = matches!(
+            self.operation,
+            Some(DeltaOperation::ClusterBy {
+                new_clustering_columns,
+                ..
+            }) if !new_clustering_columns.is_empty()
+        )
+            || super::clustering::clustering_columns_from_actions(self.actions)
+                .map_err(|source| CommitConflictError::CorruptedState {
+                    source: Box::new(source),
+                })?
+                .is_some_and(|cols| !cols.is_empty());
+        if sets_nonempty_clustering_columns && !winning.added_files().is_empty() {
+            return Err(CommitConflictError::ConcurrentAppend);
+        }
+
         if matches!(self.isolation_level, IsolationLevel::SnapshotIsolation)
             || matches!(self.resolved_scope, ResolvedReadScope::None)
         {
@@ -794,7 +814,10 @@ mod tests {
 
     #[test]
     fn downgrade_to_snapshot_isolation_ignores_commit_info_and_handles_optimize() {
-        let optimize_op = DeltaOperation::Optimize { predicate: None };
+        let optimize_op = DeltaOperation::Optimize {
+            predicate: None,
+            cluster_by: vec![],
+        };
         let actions = vec![
             CommitAction::CommitInfo(CommitInfo::default()),
             CommitAction::Add(test_add("compacted.parquet", None, false)),

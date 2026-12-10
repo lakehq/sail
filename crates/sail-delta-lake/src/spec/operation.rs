@@ -74,6 +74,8 @@ pub enum DeltaOperation {
     },
     Optimize {
         predicate: Option<String>,
+        #[serde(default)]
+        cluster_by: Vec<String>,
     },
     VacuumStart {
         retention_check_enabled: bool,
@@ -161,6 +163,11 @@ pub enum DeltaOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         position: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
+    ClusterBy {
+        old_clustering_columns: Vec<String>,
+        new_clustering_columns: Vec<String>,
+    },
 }
 
 impl DeltaOperation {
@@ -191,6 +198,7 @@ impl DeltaOperation {
             Self::DropConstraint { .. } => "DROP CONSTRAINT",
             Self::UnsetTableProperties { .. } => "UNSET TBLPROPERTIES",
             Self::AlterColumn { .. } => "CHANGE COLUMN",
+            Self::ClusterBy { .. } => "CLUSTER BY",
         }
     }
 
@@ -224,14 +232,17 @@ impl DeltaOperation {
                 insert_opt(&mut parameters, "sourceVersion", Some(source_version));
                 insert_opt(&mut parameters, "isShallow", Some(is_shallow));
             }
-            Self::Optimize { predicate } => {
+            Self::Optimize {
+                predicate,
+                cluster_by,
+            } => {
                 insert_json(
                     &mut parameters,
                     "predicate",
                     &predicate.iter().collect::<Vec<_>>(),
                 )?;
                 insert_json(&mut parameters, "zOrderBy", &Vec::<String>::new())?;
-                insert_json(&mut parameters, "clusterBy", &Vec::<String>::new())?;
+                insert_json(&mut parameters, "clusterBy", cluster_by)?;
                 insert_opt(&mut parameters, "auto", Some(false));
             }
             Self::VacuumStart {
@@ -350,6 +361,21 @@ impl DeltaOperation {
             Self::AlterColumn { column, position } => {
                 insert_json(&mut parameters, "column", column)?;
                 insert_opt(&mut parameters, "position", position.as_deref());
+            }
+            Self::ClusterBy {
+                old_clustering_columns,
+                new_clustering_columns,
+            } => {
+                insert_json(
+                    &mut parameters,
+                    "oldClusteringColumns",
+                    old_clustering_columns,
+                )?;
+                insert_json(
+                    &mut parameters,
+                    "newClusteringColumns",
+                    new_clustering_columns,
+                )?;
             }
         }
 
