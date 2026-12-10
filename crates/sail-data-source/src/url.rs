@@ -901,7 +901,13 @@ async fn resolve_read_urls_with_syntax(
         let mut matches = vec![];
         let input = GlobUrl::parse_with_syntax(&path, syntax)?;
         if validate_inputs && !hadoop_paths && input.is_glob {
-            urls.push(resolve_url_glob(ctx, input.urls, &path).await?);
+            // Preserve a separate schema sample for each disjoint listing root.
+            urls.extend(
+                resolve_url_glob(ctx, input.urls, &path)
+                    .await?
+                    .into_iter()
+                    .map(|root| vec![root]),
+            );
             continue;
         }
         for url in input.urls {
@@ -2229,6 +2235,53 @@ mod tests {
         .await?;
         assert_eq!(resolved.len(), 1);
         assert!(hdfs_store.delimiter_calls.load(Ordering::SeqCst) > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_disjoint_url_glob_roots_get_separate_sampling_groups() -> Result<()> {
+        use std::sync::Arc;
+
+        use datafusion::prelude::SessionContext;
+        use object_store::memory::InMemory;
+        use object_store::{ObjectStoreExt, PutPayload};
+
+        let store = Arc::new(InMemory::new());
+        for path in [
+            "warehouse/a/part-0.parquet",
+            "warehouse/b/part-0.parquet",
+            "warehouse/shared/part-0.parquet",
+            "warehouse/shared/part-1.pq",
+        ] {
+            store
+                .put(&ObjectPath::from(path), PutPayload::from_static(b"1"))
+                .await?;
+        }
+        let ctx = SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(&Url::parse("memory://bucket").unwrap(), store);
+
+        let disjoint = resolve_read_urls(
+            &ctx.state(),
+            vec!["memory://bucket/warehouse/{a,b}/".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        assert_eq!(disjoint.len(), 2);
+        assert_eq!(disjoint[0].len(), 1);
+        assert_eq!(disjoint[1].len(), 1);
+
+        let overlapping = resolve_read_urls(
+            &ctx.state(),
+            vec!["memory://bucket/warehouse/shared/{*.parquet,*.pq}".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        assert_eq!(overlapping.len(), 1);
+        assert_eq!(overlapping[0].len(), 1);
+        assert_eq!(overlapping[0][0].alternatives.len(), 2);
         Ok(())
     }
 }
