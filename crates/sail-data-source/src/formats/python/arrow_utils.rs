@@ -208,6 +208,10 @@ pub(crate) fn extract_python_value(
         }
         DataType::Utf8 => simple_extract!(StringArray, "StringArray"),
         DataType::LargeUtf8 => simple_extract!(LargeStringArray, "LargeStringArray"),
+        DataType::Utf8View => {
+            use arrow::array::StringViewArray;
+            simple_extract!(StringViewArray, "StringViewArray")
+        }
         DataType::Date32 => extract_date32_value(py, array, row_idx),
         DataType::Timestamp(TimeUnit::Microsecond, None) => {
             extract_timestamp_us_value(py, array, row_idx)
@@ -220,6 +224,10 @@ pub(crate) fn extract_python_value(
             simple_extract!(BinaryArray, "BinaryArray")
         }
         DataType::LargeBinary => simple_extract!(LargeBinaryArray, "LargeBinaryArray"),
+        DataType::BinaryView => {
+            use arrow::array::BinaryViewArray;
+            simple_extract!(BinaryViewArray, "BinaryViewArray")
+        }
         other => Err(DataFusionError::NotImplemented(format!(
             "Data type {:?} not supported in row-based write path. \
              Use DataSourceArrowWriter for full type support.",
@@ -462,10 +470,12 @@ pub fn is_supported_row_type(data_type: &DataType) -> bool {
             | DataType::Decimal128(_, _)
             | DataType::Utf8
             | DataType::LargeUtf8
+            | DataType::Utf8View
             | DataType::Date32
             | DataType::Timestamp(TimeUnit::Microsecond, _)
             | DataType::Binary
             | DataType::LargeBinary
+            | DataType::BinaryView
     )
 }
 

@@ -105,11 +105,11 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<d
             scan_partition_budget(exchange.input(), config.optimizer.repartition_file_min_size)
     {
         let exchange_partitions = exchange.partitioning().partition_count();
-        if count <= exchange_partitions && by_size <= count {
+        if count == exchange_partitions || (count < exchange_partitions && by_size <= count) {
             // ExplicitRepartitionExec is intentionally not matched. Preserve the
             // scan's row-group parallelism when the scan is small enough that
-            // row-group count already covers `by_size`, without making filtered
-            // statistics exact.
+            // row-group count already covers `by_size`, or when an inserted
+            // scan exchange already matches the requested partition count.
             return Ok(Arc::clone(exchange.input()));
         }
         let target = by_size.min(exchange_partitions);
@@ -318,6 +318,64 @@ mod tests {
         // Outer RoundRobin(64) must be removed because inner RoundRobin(10) already meets by_size=10.
         assert!(optimized.is::<FilterExec>());
         assert_eq!(optimized.output_partitioning().partition_count(), 10);
+
+        // When by_size exceeds the requested partition count (e.g. 1 GiB / 8 MiB = 128 > 64),
+        // the inner scan exchange already distributes across 64 partitions, so the outer
+        // RoundRobin(64) must also be removed to avoid a redundant second redistribution.
+        let large_rg = 512 * 1024 * 1024; // 512 MiB each -> 1 GiB total
+        let large_meta = ParquetScanMetadata {
+            row_groups: vec![
+                ParquetRowGroup {
+                    offset: 0,
+                    compressed_size: large_rg,
+                    num_rows: 10_000_000,
+                },
+                ParquetRowGroup {
+                    offset: large_rg as i64,
+                    compressed_size: large_rg,
+                    num_rows: 10_000_000,
+                },
+            ],
+        };
+        let mut large_file = PartitionedFile::from(ObjectMeta {
+            location: Path::from("huge.parquet"),
+            last_modified: Default::default(),
+            size: large_rg * 2,
+            e_tag: None,
+            version: None,
+        });
+        large_file.extensions.insert(large_meta);
+        let large_groups: Vec<FileGroup> = (0..64)
+            .map(|i| {
+                let mut f = large_file.clone();
+                if i > 0 {
+                    f.range = Some(FileRange {
+                        start: (large_rg * 2) as i64,
+                        end: (large_rg * 2) as i64,
+                    });
+                }
+                FileGroup::new(vec![f])
+            })
+            .collect();
+        let large_scan = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(Arc::clone(&schema))),
+        )
+        .with_file_groups(large_groups)
+        .build();
+        let large_source: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(large_scan);
+        let large_filter: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(lit(true), large_source)?);
+        let large_outer: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            large_filter,
+            Partitioning::RoundRobinBatch(64),
+        )?);
+        let mut large_config = ConfigOptions::default();
+        large_config.optimizer.repartition_file_scans = true;
+        large_config.optimizer.repartition_file_min_size = 8 * 1024 * 1024;
+        let large_opt = OptimizeScanPartitions.optimize(large_outer, &large_config)?;
+        assert!(large_opt.is::<FilterExec>());
+        assert_eq!(large_opt.output_partitioning().partition_count(), 64);
         Ok(())
     }
 }

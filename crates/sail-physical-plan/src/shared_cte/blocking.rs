@@ -6,9 +6,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Schema};
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{CastExpr, Column};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::window::WindowExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, GroupClusteringMode};
@@ -120,31 +118,6 @@ pub fn ctes_read_without_holding(plan: &Arc<dyn ExecutionPlan>) -> HashSet<usize
     ids
 }
 
-/// Returns whether `expr` is a representation-only cast of a column between
-/// string/binary view and non-view types (e.g. `Utf8View -> LargeUtf8` added
-/// by type coercion at query/CTE boundaries), which does not expand row size.
-fn is_view_representation_cast(expr: &Arc<dyn PhysicalExpr>, input_schema: &Schema) -> bool {
-    let Some(cast) = expr.downcast_ref::<CastExpr>() else {
-        return false;
-    };
-    if !cast.expr().is::<Column>() {
-        return false;
-    }
-    let Ok(from) = cast.expr().data_type(input_schema) else {
-        return false;
-    };
-    matches!(
-        (from, cast.cast_type()),
-        (
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        ) | (
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-        )
-    )
-}
-
 /// Returns whether the operator only moves the rows of its first input or selects their
 /// columns.
 fn moves(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -156,12 +129,11 @@ fn moves(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan
             .downcast_ref::<ProjectionExec>()
             .is_some_and(|projection| {
-                let input_schema = projection.input().schema();
                 // A computed column can be larger than the columns that it is computed from.
-                projection.expr().iter().all(|expr| {
-                    expr.expr.is::<Column>()
-                        || is_view_representation_cast(&expr.expr, &input_schema)
-                })
+                projection
+                    .expr()
+                    .iter()
+                    .all(|expr| expr.expr.is::<Column>())
             })
 }
 

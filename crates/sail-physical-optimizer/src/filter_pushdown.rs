@@ -57,40 +57,59 @@ fn payload_column_weight(data_type: &DataType) -> usize {
 /// fragmented row skipping and predicate caching typically regress performance relative
 /// to bulk decoding.
 fn is_late_materialization_profitable(
-    source_exec: &DataSourceExec,
     scan: &FileScanConfig,
     predicate: &Arc<dyn PhysicalExpr>,
+    predicate_on_scan_output: bool,
     min_payload_cols: usize,
     min_payload_weight: usize,
 ) -> bool {
-    let filter_cols = collect_columns(predicate);
-    let filter_names: HashSet<&str> = filter_cols.iter().map(|c| c.name()).collect();
-    if filter_names.is_empty() {
+    let file_schema = scan.file_schema();
+    let file_col_count = file_schema.fields().len();
+    let projection = scan.file_source.projection();
+
+    let mut filter_file_indices = HashSet::new();
+    for col in collect_columns(predicate) {
+        if predicate_on_scan_output {
+            if let Some(proj) = projection {
+                if let Some(proj_expr) = proj.as_ref().get(col.index()) {
+                    for inner in collect_columns(&proj_expr.expr) {
+                        if inner.index() < file_col_count {
+                            filter_file_indices.insert(inner.index());
+                        }
+                    }
+                }
+            } else if col.index() < file_col_count {
+                filter_file_indices.insert(col.index());
+            }
+        } else if col.index() < file_col_count
+            && file_schema.field(col.index()).name() == col.name()
+        {
+            filter_file_indices.insert(col.index());
+        } else if let Ok(idx) = file_schema.index_of(col.name()) {
+            filter_file_indices.insert(idx);
+        }
+    }
+    if filter_file_indices.is_empty() {
         return false;
     }
 
-    let partition_names: HashSet<&str> = scan
-        .table_partition_cols()
-        .iter()
-        .map(|f| f.name().as_str())
-        .collect();
-    let file_schema = scan.file_schema();
+    let projected_file_indices: Vec<usize> = match projection {
+        Some(proj) => proj
+            .column_indices()
+            .into_iter()
+            .filter(|&i| i < file_col_count)
+            .collect(),
+        None => (0..file_col_count).collect(),
+    };
 
-    let schema = source_exec.schema();
     let mut payload_cols = 0usize;
     let mut payload_weight = 0usize;
-    for field in schema.fields() {
-        let name = field.name().as_str();
-        // Exclude filter columns, directory partition columns, and virtual columns
-        // not decoded from the Parquet file itself.
-        if filter_names.contains(name)
-            || partition_names.contains(name)
-            || file_schema.index_of(name).is_err()
-        {
+    for idx in projected_file_indices {
+        if filter_file_indices.contains(&idx) {
             continue;
         }
         payload_cols += 1;
-        payload_weight += payload_column_weight(field.data_type());
+        payload_weight += payload_column_weight(file_schema.field(idx).data_type());
     }
 
     payload_cols >= min_payload_cols && payload_weight >= min_payload_weight
@@ -121,7 +140,7 @@ fn enable_wide_scan_filter_pushdown(
         if parquet.table_parquet_options().global.pushdown_filters {
             return Ok(Transformed::no(node));
         }
-        if !is_late_materialization_profitable(source_exec, scan, filter.predicate(), 2, 3) {
+        if !is_late_materialization_profitable(scan, filter.predicate(), true, 2, 3) {
             return Ok(Transformed::no(node));
         }
         let updated_parquet = Arc::new(
@@ -255,8 +274,11 @@ fn optimize_post_pushdown_parquet_scans(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    // Respect explicit user configuration when `parquet.pushdown_filters` is globally enabled.
+    if config.execution.parquet.pushdown_filters {
+        return Ok(plan);
+    }
     let unfiltered_ids = collect_unfiltered_join_dynamic_filter_ids(&plan)?;
-    let global_pushdown = config.execution.parquet.pushdown_filters;
 
     let transformed = plan.transform_up(|node| {
         let Some(source_exec) = node.downcast_ref::<DataSourceExec>() else {
@@ -268,41 +290,18 @@ fn optimize_post_pushdown_parquet_scans(
         let Some(parquet) = scan.file_source.downcast_ref::<ParquetSource>() else {
             return Ok(Transformed::no(node));
         };
+        if parquet.table_parquet_options().global.pushdown_filters {
+            return Ok(Transformed::no(node));
+        }
         let Some(predicate) = parquet.filter() else {
             return Ok(Transformed::no(node));
         };
 
-        let (has_unfiltered, has_other) =
-            classify_unfiltered_dynamic_filters(&predicate, &unfiltered_ids);
-        let currently_pushing = parquet.table_parquet_options().global.pushdown_filters;
-
-        // Always keep `ParquetSource::predicate` intact so row-group and page min/max
-        // metadata pruning retains all dynamic join bounds.
-        if has_unfiltered && !has_other {
-            // Only unfiltered join dynamic filters are present: disable row-level
-            // `RowFilter` evaluation to avoid redundant per-row `hash_lookup`, while
-            // preserving the predicate for metadata pruning.
-            if !currently_pushing {
-                return Ok(Transformed::no(node));
-            }
-            let updated_parquet = parquet.clone().with_pushdown_filters(false);
-            let updated_scan = FileScanConfigBuilder::from(scan.clone())
-                .with_source(Arc::new(updated_parquet))
-                .build();
-            return Ok(Transformed::yes(DataSourceExec::from_data_source(
-                updated_scan,
-            )));
-        }
-
+        let (has_unfiltered, _) = classify_unfiltered_dynamic_filters(&predicate, &unfiltered_ids);
         // Dynamic join filters are still probed by `HashJoinExec` above the scan, so
         // require a higher payload threshold and no unfiltered join dynamic filters
-        // before enabling row-level `RowFilter` pushdown.
-        let enable_pushdown = !global_pushdown
-            && !currently_pushing
-            && !has_unfiltered
-            && is_late_materialization_profitable(source_exec, scan, &predicate, 4, 6);
-
-        if !enable_pushdown {
+        // before adaptively enabling row-level `RowFilter` pushdown.
+        if has_unfiltered || !is_late_materialization_profitable(scan, &predicate, false, 4, 6) {
             return Ok(Transformed::no(node));
         }
 
@@ -432,12 +431,11 @@ mod tests {
             Arc::new(ParquetSource::new(Arc::clone(&narrow_schema))),
         )
         .build();
-        let narrow_scan = DataSourceExec::from_data_source(narrow_config.clone());
         let pred = col("a", &narrow_schema)?;
         assert!(!is_late_materialization_profitable(
-            &narrow_scan,
             &narrow_config,
             &pred,
+            true,
             2,
             4
         ));
@@ -458,9 +456,9 @@ mod tests {
         let part_scan = DataSourceExec::from_data_source(part_config.clone());
         let part_pred = col("k", &part_scan.schema())?;
         assert!(!is_late_materialization_profitable(
-            &part_scan,
             &part_config,
             &part_pred,
+            true,
             2,
             3
         ));
@@ -477,19 +475,49 @@ mod tests {
             Arc::new(ParquetSource::new(Arc::clone(&wide_schema))),
         )
         .build();
-        let wide_scan = DataSourceExec::from_data_source(wide_config.clone());
         let wide_pred = col("k", &wide_schema)?;
         assert!(is_late_materialization_profitable(
-            &wide_scan,
             &wide_config,
             &wide_pred,
+            false,
             2,
             4
         ));
         assert!(!is_late_materialization_profitable(
-            &wide_scan,
             &wide_config,
             &wide_pred,
+            false,
+            4,
+            6
+        ));
+
+        // Wide scan with aliased projection outputs (`#0`, `#1`, ...) must still count
+        // physical file payload columns for dynamic-filter pushdown.
+        use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+        let aliased_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("p1", DataType::Decimal128(10, 2), true),
+            Field::new("p2", DataType::Decimal128(10, 2), true),
+            Field::new("p3", DataType::Decimal128(10, 2), true),
+            Field::new("p4", DataType::Decimal128(10, 2), true),
+        ]));
+        let proj = ProjectionExprs::new(vec![
+            ProjectionExpr::new(col("k", &aliased_schema)?, "#0"),
+            ProjectionExpr::new(col("p1", &aliased_schema)?, "#1"),
+            ProjectionExpr::new(col("p2", &aliased_schema)?, "#2"),
+            ProjectionExpr::new(col("p3", &aliased_schema)?, "#3"),
+            ProjectionExpr::new(col("p4", &aliased_schema)?, "#4"),
+        ]);
+        let aliased_source = ParquetSource::new(Arc::clone(&aliased_schema))
+            .try_pushdown_projection(&proj)?
+            .ok_or_else(|| datafusion::common::internal_datafusion_err!("projection pushdown"))?;
+        let aliased_config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), aliased_source).build();
+        let aliased_pred = col("k", &aliased_schema)?;
+        assert!(is_late_materialization_profitable(
+            &aliased_config,
+            &aliased_pred,
+            false,
             4,
             6
         ));

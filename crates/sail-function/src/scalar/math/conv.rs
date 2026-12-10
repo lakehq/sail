@@ -40,13 +40,8 @@ impl ScalarUDFImpl for Conv {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match arg_types.first() {
-            Some(DataType::Utf8) => Ok(DataType::Utf8),
-            Some(DataType::Utf8View) => Ok(DataType::Utf8View),
-            Some(DataType::LargeUtf8) => Ok(DataType::LargeUtf8),
-            _ => Ok(DataType::Utf8),
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -187,6 +182,19 @@ fn invoke_vectorized(
         }
         DataType::LargeUtf8 => {
             let strings = as_generic_string_array::<i64>(array)?;
+            strings
+                .iter()
+                .map(|opt| {
+                    opt.and_then(|s| {
+                        i64::from_str_radix(s, from as u32)
+                            .ok()
+                            .map(|n| to_radix_string(n, to as u32))
+                    })
+                })
+                .collect()
+        }
+        DataType::Utf8View => {
+            let strings = datafusion_common::cast::as_string_view_array(array)?;
             strings
                 .iter()
                 .map(|opt| {

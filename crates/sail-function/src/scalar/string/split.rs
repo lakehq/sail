@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, GenericStringArray, Int32Array, ListArray, ListBuilder, OffsetSizeTrait,
-    StringBuilder,
+    Array, ArrayRef, GenericStringArray, Int32Array, ListArray, ListBuilder, StringBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_common::utils::take_function_args;
@@ -96,34 +95,66 @@ impl ScalarUDFImpl for Split {
     }
 }
 
-fn spark_split_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
-    match (args[0].data_type(), args[1].data_type()) {
-        (DataType::LargeUtf8, DataType::LargeUtf8) => spark_split_inner_downcast::<i64, i64>(args),
-        (_, DataType::LargeUtf8) => spark_split_inner_downcast::<i32, i64>(args),
-        (DataType::LargeUtf8, _) => spark_split_inner_downcast::<i64, i32>(args),
-        _ => spark_split_inner_downcast::<i32, i32>(args),
+enum StringSliceArray<'a> {
+    Utf8(&'a GenericStringArray<i32>),
+    LargeUtf8(&'a GenericStringArray<i64>),
+    Utf8View(&'a datafusion::arrow::array::StringViewArray),
+}
+
+impl<'a> StringSliceArray<'a> {
+    fn from_array(array: &'a ArrayRef) -> Option<Self> {
+        if let Some(a) = array.as_any().downcast_ref::<GenericStringArray<i32>>() {
+            Some(Self::Utf8(a))
+        } else if let Some(a) = array.as_any().downcast_ref::<GenericStringArray<i64>>() {
+            Some(Self::LargeUtf8(a))
+        } else {
+            array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringViewArray>()
+                .map(Self::Utf8View)
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Utf8(a) => a.len(),
+            Self::LargeUtf8(a) => a.len(),
+            Self::Utf8View(a) => a.len(),
+        }
+    }
+
+    fn is_valid(&self, i: usize) -> bool {
+        match self {
+            Self::Utf8(a) => a.is_valid(i),
+            Self::LargeUtf8(a) => a.is_valid(i),
+            Self::Utf8View(a) => a.is_valid(i),
+        }
+    }
+
+    fn is_null(&self, i: usize) -> bool {
+        match self {
+            Self::Utf8(a) => a.is_null(i),
+            Self::LargeUtf8(a) => a.is_null(i),
+            Self::Utf8View(a) => a.is_null(i),
+        }
+    }
+
+    fn value(&self, i: usize) -> &'a str {
+        match self {
+            Self::Utf8(a) => a.value(i),
+            Self::LargeUtf8(a) => a.value(i),
+            Self::Utf8View(a) => a.value(i),
+        }
     }
 }
 
-fn spark_split_inner_downcast<FirstOffset, SecondOffset>(args: &[ArrayRef]) -> Result<ArrayRef>
-where
-    FirstOffset: OffsetSizeTrait,
-    SecondOffset: OffsetSizeTrait,
-{
+fn spark_split_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
     let [values_arr, format_arr, limit_arr] = take_function_args(Split::NAME, args)?;
-    let values: Arc<Option<&GenericStringArray<FirstOffset>>> = Arc::new(
-        values_arr
-            .as_any()
-            .downcast_ref::<GenericStringArray<FirstOffset>>(),
-    );
-    let format: Arc<Option<&GenericStringArray<SecondOffset>>> = Arc::new(
-        format_arr
-            .as_any()
-            .downcast_ref::<GenericStringArray<SecondOffset>>(),
-    );
+    let values = StringSliceArray::from_array(values_arr);
+    let format = StringSliceArray::from_array(format_arr);
     let limit = opt_downcast_arg!(limit_arr, Int32Array);
 
-    match (values.as_ref(), format.as_ref(), limit.as_ref()) {
+    match (values, format, limit.as_ref()) {
         (Some(values), Some(format), Some(limit)) => {
             let format_scalar_opt = (format.len() == 1 && format.is_valid(0))
                 .then(|| parse_regex(format.value(0)))

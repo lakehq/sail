@@ -227,3 +227,15 @@ def test_sort_distinct_by_qualified_select_list_column(spark, columns):
     df = spark.createDataFrame([(1, 30), (2, 10), (1, 30), (3, 40)], "a int, b int").alias("x")
     result = df.select(*columns).distinct().orderBy(F.col("x.a").desc())
     assert [row.a for row in result.collect()] == [3, 2, 1]
+
+
+def test_parquet_string_order_by_preserves_global_order_across_batches(spark, tmp_path):
+    path = str(tmp_path / "ordered_strings")
+    spark.range(0, 25_000, 1, 4).selectExpr(
+        "lpad(CAST((id * 7919) % 25000 AS STRING), 6, '0') AS s",
+        "id",
+    ).write.parquet(path)
+    rows = spark.read.parquet(path).orderBy("s", "id").select("s").collect()
+    values = [row.s for row in rows]
+    assert len(values) == 25_000
+    assert values == sorted(values)

@@ -199,11 +199,15 @@ fn generic_string_char_length<O: OffsetSizeTrait>(
 fn string_view_char_length(array: &StringViewArray) -> ArrayRef {
     const HIGH_BITS_128: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
     let nulls = array.nulls().cloned();
+    let has_nulls = array.null_count() > 0;
     let values: Vec<i32> = array
         .views()
         .iter()
         .enumerate()
         .map(|(i, &v)| {
+            if has_nulls && array.is_null(i) {
+                return 0;
+            }
             let len = v as u32 as usize;
             if len <= 12 {
                 // Bytes 4..16 hold the inline string (zero-padded beyond `len`).
@@ -215,7 +219,7 @@ fn string_view_char_length(array: &StringViewArray) -> ArrayRef {
                     (len - cont) as i32
                 }
             } else {
-                // SAFETY: `i < array.len()`.
+                // SAFETY: `i < array.len()` and non-null.
                 let s = unsafe { array.value_unchecked(i) };
                 utf8_char_count(s.as_bytes())
             }

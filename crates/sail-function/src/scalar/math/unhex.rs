@@ -257,6 +257,29 @@ fn unhex(hex_str: &str, result: &mut Vec<u8>) -> Result<(), DataFusionError> {
     Ok(())
 }
 
+fn spark_unhex_iter<'a>(
+    iter: impl Iterator<Item = Option<&'a str>>,
+    fail_on_error: bool,
+) -> Result<ColumnarValue, DataFusionError> {
+    let mut encoded = Vec::new();
+    let mut builder = BinaryBuilder::new();
+    for item in iter {
+        if let Some(s) = item {
+            if unhex(s, &mut encoded).is_ok() {
+                builder.append_value(encoded.as_slice());
+            } else if fail_on_error {
+                return exec_err!("Input to unhex is not a valid hex string: {s}");
+            } else {
+                builder.append_null();
+            }
+            encoded.clear();
+        } else {
+            builder.append_null();
+        }
+    }
+    Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+}
+
 fn spark_unhex_inner<T: OffsetSizeTrait>(
     array: &ColumnarValue,
     fail_on_error: bool,
@@ -264,25 +287,7 @@ fn spark_unhex_inner<T: OffsetSizeTrait>(
     match array {
         ColumnarValue::Array(array) => {
             let string_array = as_generic_string_array::<T>(array)?;
-
-            let mut encoded = Vec::new();
-            let mut builder = BinaryBuilder::new();
-
-            for item in string_array.iter() {
-                if let Some(s) = item {
-                    if unhex(s, &mut encoded).is_ok() {
-                        builder.append_value(encoded.as_slice());
-                    } else if fail_on_error {
-                        return exec_err!("Input to unhex is not a valid hex string: {s}");
-                    } else {
-                        builder.append_null();
-                    }
-                    encoded.clear();
-                } else {
-                    builder.append_null();
-                }
-            }
-            Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+            spark_unhex_iter(string_array.iter(), fail_on_error)
         }
         ColumnarValue::Scalar(ScalarValue::Utf8(Some(string)))
         | ColumnarValue::Scalar(ScalarValue::Utf8View(Some(string)))
@@ -333,9 +338,14 @@ pub fn spark_unhex(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionEr
     };
 
     match val_to_unhex.data_type() {
-        DataType::Utf8 | DataType::Utf8View => {
-            spark_unhex_inner::<i32>(val_to_unhex, fail_on_error)
-        }
+        DataType::Utf8 => spark_unhex_inner::<i32>(val_to_unhex, fail_on_error),
+        DataType::Utf8View => match val_to_unhex {
+            ColumnarValue::Array(array) => {
+                let string_array = datafusion_common::cast::as_string_view_array(array)?;
+                spark_unhex_iter(string_array.iter(), fail_on_error)
+            }
+            _ => spark_unhex_inner::<i32>(val_to_unhex, fail_on_error),
+        },
         DataType::LargeUtf8 => spark_unhex_inner::<i64>(val_to_unhex, fail_on_error),
         other => exec_err!("The first argument must be a Utf8, Utf8View, or LargeUtf8: {other:?}"),
     }
