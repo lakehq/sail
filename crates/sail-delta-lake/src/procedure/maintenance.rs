@@ -462,7 +462,8 @@ mod tests {
         use crate::transaction::CommitBuilder;
 
         let store = Arc::new(InMemory::new());
-        let url = Url::parse("memory:///validate-catalog-managed/").unwrap();
+        let url = Url::parse("memory:///validate-catalog-managed/")
+            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
         let log_store = default_logstore(store.clone(), store, &url, &StorageConfig);
         let protocol = Protocol::new(
             3,
@@ -539,7 +540,10 @@ mod tests {
         validate_snapshot(&snapshot, &optimize_inv, Some(&catalog_context))?;
 
         // Path-based OPTIMIZE without catalog context is rejected.
-        let err = validate_snapshot(&snapshot, &optimize_inv, None).unwrap_err();
+        let err = match validate_snapshot(&snapshot, &optimize_inv, None) {
+            Err(err) => err,
+            Ok(()) => return internal_err!("expected path-based OPTIMIZE to fail"),
+        };
         assert!(
             err.to_string()
                 .contains("catalog-managed Delta writes require a managed catalog table reference"),
@@ -549,7 +553,10 @@ mod tests {
         // OPTIMIZE with missing table identity is rejected.
         let mut missing_id = catalog_context.clone();
         missing_id.table_identity.table_id = None;
-        let err = validate_snapshot(&snapshot, &optimize_inv, Some(&missing_id)).unwrap_err();
+        let err = match validate_snapshot(&snapshot, &optimize_inv, Some(&missing_id)) {
+            Err(err) => err,
+            Ok(()) => return internal_err!("expected OPTIMIZE without table_id to fail"),
+        };
         assert!(
             err.to_string()
                 .contains("Missing catalog table identity for catalog-managed Delta commit"),
@@ -557,7 +564,10 @@ mod tests {
         );
 
         // VACUUM on catalog-managed tables remains unsupported.
-        let err = validate_snapshot(&snapshot, &vacuum_inv, Some(&catalog_context)).unwrap_err();
+        let err = match validate_snapshot(&snapshot, &vacuum_inv, Some(&catalog_context)) {
+            Err(err) => err,
+            Ok(()) => return internal_err!("expected VACUUM on catalog-managed table to fail"),
+        };
         assert!(
             err.to_string()
                 .contains("Delta vacuum is not supported for catalog-managed tables"),

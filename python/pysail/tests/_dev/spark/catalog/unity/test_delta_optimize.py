@@ -21,9 +21,7 @@ if TYPE_CHECKING:
     from pyspark.sql import SparkSession
 
 
-def test_unity_managed_delta_optimize(
-    spark: SparkSession, unity_rest_url: str, database: str
-) -> None:
+def test_unity_managed_delta_optimize(spark: SparkSession, unity_rest_url: str, database: str) -> None:
     table = f"{database}.managed_optimize"
     spark.sql(f"CREATE TABLE {table} (id INT, val STRING) USING delta")
     spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
@@ -79,13 +77,10 @@ def test_unity_managed_delta_optimize_partitioned_where(
     assert rows == [(1, "x"), (2, "x"), (3, "y"), (4, "y")]
 
 
-def test_unity_managed_delta_optimize_deletion_vectors(
-    spark: SparkSession, unity_rest_url: str, database: str
-) -> None:
+def test_unity_managed_delta_optimize_deletion_vectors(spark: SparkSession, unity_rest_url: str, database: str) -> None:
     table = f"{database}.managed_dv"
     spark.sql(
-        f"CREATE TABLE {table} (id INT, val STRING) USING delta "
-        "TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+        f"CREATE TABLE {table} (id INT, val STRING) USING delta TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
     )
     spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b'), (3, 'c')")
     spark.sql(f"DELETE FROM {table} WHERE id = 2")
@@ -130,9 +125,7 @@ def test_unity_managed_delta_optimize_liquid_clustering(
     assert rows == [(1, "a"), (2, "b"), (5, "e"), (10, "j")]
 
 
-def test_unity_managed_delta_optimize_path_rejected_and_vacuum_unsupported(
-    spark: SparkSession, database: str
-) -> None:
+def test_unity_managed_delta_optimize_path_rejected_and_vacuum_unsupported(spark: SparkSession, database: str) -> None:
     table = f"{database}.managed_guard"
     spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
     spark.sql(f"INSERT INTO {table} VALUES (1)")
@@ -146,9 +139,7 @@ def test_unity_managed_delta_optimize_path_rejected_and_vacuum_unsupported(
         spark.sql(f"VACUUM {table} DRY RUN").collect()
 
 
-def test_unity_external_delta_optimize(
-    spark: SparkSession, unity_storage_root: Path, database: str
-) -> None:
+def test_unity_external_delta_optimize(spark: SparkSession, unity_storage_root: Path, database: str) -> None:
     table = f"{database}.external_optimize"
     location = (unity_storage_root / database / "external_optimize").as_uri()
     spark.sql(f"CREATE TABLE {table} (id INT, val STRING) USING delta LOCATION '{location}'")
