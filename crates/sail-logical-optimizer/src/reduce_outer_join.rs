@@ -6,9 +6,7 @@ use std::sync::Arc;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, DFSchema, NullEquality, Result, ScalarValue};
-use datafusion_expr::logical_plan::{
-    Distinct, Filter, Projection, build_join_schema,
-};
+use datafusion_expr::logical_plan::{Distinct, Filter, Projection, build_join_schema};
 use datafusion_expr::{Expr, JoinType, LogicalPlan, Operator};
 
 /// Reduces outer joins (`Left`, `Right`, `Full`) to narrower join types (`Inner`, `Left`, `Right`)
@@ -96,7 +94,9 @@ fn rewrite_with_rejected(
                 transformed,
             ))
         }
-        LogicalPlan::Sort(_) | LogicalPlan::Repartition(_) | LogicalPlan::Distinct(Distinct::All(_)) => {
+        LogicalPlan::Sort(_)
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::Distinct(Distinct::All(_)) => {
             plan.map_children(|child| rewrite_with_rejected(child, rejected))
         }
         LogicalPlan::Join(mut join) => {
@@ -210,7 +210,8 @@ fn rewrite_with_rejected(
                 }
             }
 
-            let left = rewrite_with_rejected(Arc::unwrap_or_clone(join.left), &left_child_rejected)?;
+            let left =
+                rewrite_with_rejected(Arc::unwrap_or_clone(join.left), &left_child_rejected)?;
             let right =
                 rewrite_with_rejected(Arc::unwrap_or_clone(join.right), &right_child_rejected)?;
 
@@ -363,7 +364,8 @@ impl OptimizerRule for RewriteOuterJoinToAnti {
             null_exprs.into_iter().chain(preserved_exprs).collect()
         };
 
-        let projected = LogicalPlan::Projection(Projection::try_new(proj_exprs, Arc::new(anti_join))?);
+        let projected =
+            LogicalPlan::Projection(Projection::try_new(proj_exprs, Arc::new(anti_join))?);
 
         let remaining: Vec<Expr> = conjuncts
             .into_iter()
@@ -570,7 +572,10 @@ mod tests {
                 Field::new("sr_reason_sk", DataType::Int32, true),
             ],
         );
-        let reason = test_scan("reason", vec![Field::new("r_reason_sk", DataType::Int32, true)]);
+        let reason = test_scan(
+            "reason",
+            vec![Field::new("r_reason_sk", DataType::Int32, true)],
+        );
 
         let left_join = LogicalPlanBuilder::from(sales)
             .join(
@@ -578,10 +583,7 @@ mod tests {
                 JoinType::Left,
                 (
                     vec!["store_sales.ss_item_sk", "store_sales.ss_ticket_number"],
-                    vec![
-                        "store_returns.sr_item_sk",
-                        "store_returns.sr_ticket_number",
-                    ],
+                    vec!["store_returns.sr_item_sk", "store_returns.sr_ticket_number"],
                 ),
                 None,
             )?
@@ -660,12 +662,7 @@ mod tests {
             .project(vec![col("s.k"), col("r.v").alias("rv")])?
             .build()?;
         let plan = LogicalPlanBuilder::from(left_join)
-            .join(
-                d,
-                JoinType::LeftSemi,
-                (vec!["rv"], vec!["d.v"]),
-                None,
-            )?
+            .join(d, JoinType::LeftSemi, (vec!["rv"], vec!["d.v"]), None)?
             .build()?;
 
         let result = ReduceOuterJoin.rewrite(plan, &OptimizerContext::new())?;

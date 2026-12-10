@@ -6,8 +6,8 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::logical_expr::interval_arithmetic::Interval;
+use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::physical_expr::expressions::BinaryExpr;
 use log::trace;
 

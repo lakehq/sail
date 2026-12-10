@@ -551,19 +551,20 @@ impl PlanEnumerator {
     ) -> Result<f64> {
         let parent = left | right;
 
-        let (ordered_left, ordered_right) = if self
-            .query_graph
-            .is_join_pair_legal(left, right, edge_indices)
-        {
-            (left, right)
-        } else if self
-            .query_graph
-            .is_join_pair_legal(right, left, edge_indices)
-        {
-            (right, left)
-        } else {
-            return Ok(f64::INFINITY);
-        };
+        let (ordered_left, ordered_right) =
+            if self
+                .query_graph
+                .is_join_pair_legal(left, right, edge_indices)
+            {
+                (left, right)
+            } else if self
+                .query_graph
+                .is_join_pair_legal(right, left, edge_indices)
+            {
+                (right, left)
+            } else {
+                return Ok(f64::INFINITY);
+            };
 
         // Both subplans must exist in the DP table
         let left_plan = match self.dp_table.get(&ordered_left) {
@@ -587,9 +588,9 @@ impl PlanEnumerator {
                 right_plan.cardinality,
                 join_type,
             );
-        let forward_cost =
-            self.cost_model
-                .compute_cost(&left_plan, &right_plan, new_cardinality);
+        let forward_cost = self
+            .cost_model
+            .compute_cost(&left_plan, &right_plan, new_cardinality);
         let (physical_left, physical_right, mut new_cost) =
             if self.query_graph.can_swap_physical_order(edge_indices) {
                 let reverse_cost =

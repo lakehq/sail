@@ -2315,7 +2315,9 @@ mod tests {
 
         let mut full_builder = GraphBuilder::default();
         assert!(
-            full_builder.build(make_join(JoinType::Full, false)?)?.is_none(),
+            full_builder
+                .build(make_join(JoinType::Full, false)?)?
+                .is_none(),
             "Full join remains a reorder boundary"
         );
 
