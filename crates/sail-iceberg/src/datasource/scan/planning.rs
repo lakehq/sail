@@ -14,10 +14,7 @@ use crate::datasource::predicate::Predicate;
 use crate::datasource::pruning::{
     prune_data_files_by_partition_values, prune_manifests_by_partition_summaries,
 };
-use crate::io::{
-    DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext, load_manifest_cached,
-    load_snapshot_manifest_list,
-};
+use crate::io::{StoreContext, load_manifest_cached, load_snapshot_manifest_list};
 use crate::spec::delete_index::{DeleteFileIndex, MatchedDeletes};
 use crate::spec::{DataFile, ManifestContentType, ManifestList, ManifestStatus, PartitionSpec};
 use crate::utils::get_object_store_from_session;
@@ -204,7 +201,7 @@ impl IcebergScan {
         .cloned()
         .collect();
 
-        let loaded_manifests = stream::iter(data_manifests)
+        let mut manifest_stream = stream::iter(data_manifests)
             .map(|manifest_file| async move {
                 let manifest_path_str = manifest_file.manifest_path.as_str();
                 log::trace!("Loading manifest: {}", manifest_path_str);
@@ -216,12 +213,10 @@ impl IcebergScan {
                 .await?;
                 Ok::<_, DataFusionError>((manifest_file, manifest))
             })
-            .buffered(concurrency.max(1))
-            .try_collect::<Vec<_>>()
-            .await?;
+            .buffered(concurrency.max(1));
 
         let mut out: Vec<ManifestDataFile> = Vec::new();
-        for (manifest_file, manifest) in loaded_manifests {
+        while let Some((manifest_file, manifest)) = manifest_stream.try_next().await? {
             let partition_spec_id = manifest_file.partition_spec_id;
             let parent_seq = manifest_file.sequence_number;
             let mut inherited_next_row_id = manifest_file.first_row_id;
@@ -317,7 +312,7 @@ impl IcebergScan {
             self.format_version,
             store_ctx,
             manifest_list,
-            concurrency.max(DEFAULT_MANIFEST_FETCH_CONCURRENCY),
+            concurrency,
         )
         .await
     }

@@ -401,7 +401,7 @@ pub(crate) async fn load_delete_file_index(
         .map(|s| (s.spec_id(), s.clone()))
         .collect();
 
-    let loaded_manifests = stream::iter(delete_manifests)
+    let mut manifest_stream = stream::iter(delete_manifests)
         .map(|manifest_file| async move {
             let manifest = load_manifest_cached(
                 store_ctx,
@@ -411,12 +411,10 @@ pub(crate) async fn load_delete_file_index(
             .await?;
             Ok::<_, DataFusionError>((manifest_file, manifest))
         })
-        .buffered(concurrency.max(1))
-        .try_collect::<Vec<_>>()
-        .await?;
+        .buffered(concurrency.max(1));
 
     let mut index = DeleteFileIndex::new();
-    for (manifest_file, manifest) in loaded_manifests {
+    while let Some((manifest_file, manifest)) = manifest_stream.try_next().await? {
         let partition_spec_id = manifest_file.partition_spec_id;
         let is_unpartitioned = spec_map
             .get(&partition_spec_id)
