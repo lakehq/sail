@@ -403,7 +403,6 @@ def test_cow_rewrites_complete_file_when_match_is_in_a_later_batch(spark, sql_ca
     [
         ("'write.{operation}.mode' = 'invalid'", "Unknown Iceberg row-level operation mode"),
         ("'write.{operation}.isolation-level' = 'bogus'", "Unknown Iceberg isolation level"),
-        ("'write.wap.enabled' = 'true'", "write-audit-publish"),
     ],
 )
 def test_cow_rejects_unsupported_mode_before_writing(spark, tmp_path, operation, table_properties, error):
@@ -486,7 +485,7 @@ def test_cow_preserves_evolved_schema_and_writes_current_partition_spec(spark, s
 
 def test_branch_write_option_is_rejected_before_creating_files(spark, tmp_path):
     path = tmp_path / "branch_write"
-    with pytest.raises(Exception, match="branch and WAP writes are not supported"):
+    with pytest.raises(Exception, match="Cannot use branch \\(does not exist\\): audit"):
         spark.range(1).write.format("iceberg").option("branch", "audit").save(path.as_uri())
     assert list(path.rglob("*")) == []
 

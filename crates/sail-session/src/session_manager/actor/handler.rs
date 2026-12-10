@@ -18,6 +18,7 @@ use sail_common_datafusion::session::job::JobService;
 use sail_execution::DriverId;
 use sail_execution::driver::DriverHandle;
 use sail_execution::error::ExecutionResult;
+use sail_object_store::VendedObjectStores;
 use sail_system_store::SystemEvent;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -180,6 +181,11 @@ impl SessionManagerActor {
             let config = state.config_mut();
             config.set_extension(self.shutdown.clone());
             config.set_extension(Arc::new(InitialConfigOptions::new(initial)));
+        }
+        if let Some(driver) = &driver
+            && let Ok(stores) = context.extension::<VendedObjectStores>()
+        {
+            driver.bind_vended_object_stores(stores);
         }
         self.insert_session(
             session_id.clone(),

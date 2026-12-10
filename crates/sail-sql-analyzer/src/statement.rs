@@ -920,31 +920,67 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
 
             let target_alias = target_alias.map(|alias| alias.table.value.into());
             let source = match source {
-                MergeSource::Table { name, alias } => {
-                    if alias.as_ref().is_some_and(|alias| alias.columns.is_some()) {
-                        return Err(SqlError::invalid(
-                            "column aliases are not allowed for source table in MERGE",
-                        ));
+                MergeSource::Table { name, alias } => match alias {
+                    Some(alias) if alias.columns.is_some() => {
+                        let table_alias = spec::Identifier::from(alias.table.value);
+                        let columns = alias
+                            .columns
+                            .map(from_ast_identifier_list)
+                            .transpose()?
+                            .unwrap_or_default();
+                        let read = spec::QueryPlan::new(spec::QueryNode::Read {
+                            read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                                name: from_ast_object_name(name)?,
+                                temporal: None,
+                                sample: None,
+                                options: vec![],
+                            })),
+                            is_streaming: false,
+                        });
+                        let aliased = spec::QueryPlan::new(spec::QueryNode::TableAlias {
+                            input: Box::new(read),
+                            name: table_alias.clone(),
+                            columns,
+                        });
+                        spec::MergeSource::Query {
+                            input: Box::new(aliased),
+                            alias: Some(table_alias),
+                        }
                     }
-                    spec::MergeSource::Table {
+                    alias => spec::MergeSource::Table {
                         name: from_ast_object_name(name)?,
                         alias: alias.map(|alias| alias.table.value.into()),
-                    }
-                }
+                    },
+                },
                 MergeSource::Query {
                     query,
                     alias,
                     left: _,
                     right: _,
                 } => {
-                    if alias.as_ref().is_some_and(|alias| alias.columns.is_some()) {
-                        return Err(SqlError::invalid(
-                            "column aliases are not allowed for source table in MERGE",
-                        ));
-                    }
-                    spec::MergeSource::Query {
-                        input: Box::new(from_ast_query(query)?),
-                        alias: alias.map(|alias| alias.table.value.into()),
+                    let input = from_ast_query(query)?;
+                    match alias {
+                        Some(alias) if alias.columns.is_some() => {
+                            let table_alias = spec::Identifier::from(alias.table.value);
+                            let columns = alias
+                                .columns
+                                .map(from_ast_identifier_list)
+                                .transpose()?
+                                .unwrap_or_default();
+                            let aliased = spec::QueryPlan::new(spec::QueryNode::TableAlias {
+                                input: Box::new(input),
+                                name: table_alias.clone(),
+                                columns,
+                            });
+                            spec::MergeSource::Query {
+                                input: Box::new(aliased),
+                                alias: Some(table_alias),
+                            }
+                        }
+                        alias => spec::MergeSource::Query {
+                            input: Box::new(input),
+                            alias: alias.map(|alias| alias.table.value.into()),
+                        },
                     }
                 }
             };

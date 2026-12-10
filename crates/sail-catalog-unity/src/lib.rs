@@ -3,6 +3,8 @@
 mod config;
 mod credential;
 mod data_type;
+mod delta_wire;
+mod legacy_commit;
 mod provider;
 mod token;
 
@@ -11,52 +13,101 @@ mod token;
 pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/unity_catalog_gen.rs"));
 
-    // The column type name is defined manually to allow for custom aliases.
+    // The column type name is defined manually to allow for custom aliases
+    // and OneLake's lowercase / parameterized type names (e.g. `integer`, `decimal(10,2)`).
     /// Name of type (INT, STRUCT, MAP, etc.).
-    #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum ColumnTypeName {
-        #[serde(rename = "BOOLEAN", alias = "boolean")]
         Boolean,
-        #[serde(rename = "BYTE", alias = "byte")]
         Byte,
-        #[serde(rename = "SHORT", alias = "short")]
         Short,
-        #[serde(rename = "INT", alias = "int")]
         Int,
-        #[serde(rename = "LONG", alias = "long")]
         Long,
-        #[serde(rename = "FLOAT", alias = "float")]
         Float,
-        #[serde(rename = "DOUBLE", alias = "double")]
         Double,
-        #[serde(rename = "DATE", alias = "date")]
         Date,
-        #[serde(rename = "TIMESTAMP", alias = "timestamp")]
         Timestamp,
-        #[serde(rename = "TIMESTAMP_NTZ", alias = "timestamp_ntz")]
         TimestampNtz,
-        #[serde(rename = "STRING", alias = "string")]
         String,
-        #[serde(rename = "BINARY", alias = "binary")]
         Binary,
-        #[serde(rename = "DECIMAL", alias = "decimal")]
         Decimal,
-        #[serde(rename = "INTERVAL", alias = "interval")]
+        DecimalWithParams(u8, i8),
         Interval,
-        #[serde(rename = "ARRAY", alias = "array")]
         Array,
-        #[serde(rename = "STRUCT", alias = "struct")]
         Struct,
-        #[serde(rename = "MAP", alias = "map")]
         Map,
-        #[serde(rename = "CHAR", alias = "char")]
+        Variant,
         Char,
-        #[serde(rename = "NULL", alias = "null")]
         Null,
-        #[serde(rename = "USER_DEFINED_TYPE", alias = "user_defined_type")]
         UserDefinedType,
-        #[serde(rename = "TABLE_TYPE", alias = "table_type")]
         TableType,
+        /// A type name that is not known to the client (e.g. `GEOGRAPHY`), as it is on the wire.
+        Unknown(String),
+    }
+
+    impl serde::Serialize for ColumnTypeName {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            serializer.serialize_str(&self.to_string())
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ColumnTypeName {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let raw = String::deserialize(deserializer)?;
+            let normalized = raw.trim().to_ascii_lowercase();
+            match normalized.as_str() {
+                "boolean" | "bool" => Ok(Self::Boolean),
+                "byte" | "tinyint" => Ok(Self::Byte),
+                "short" | "smallint" => Ok(Self::Short),
+                "int" | "integer" => Ok(Self::Int),
+                "long" | "bigint" => Ok(Self::Long),
+                "float" => Ok(Self::Float),
+                "double" => Ok(Self::Double),
+                "date" => Ok(Self::Date),
+                "timestamp" => Ok(Self::Timestamp),
+                "timestamp_ntz" => Ok(Self::TimestampNtz),
+                "string" | "varchar" => Ok(Self::String),
+                "binary" => Ok(Self::Binary),
+                "decimal" => Ok(Self::Decimal),
+                "interval" => Ok(Self::Interval),
+                "array" => Ok(Self::Array),
+                "struct" => Ok(Self::Struct),
+                "map" => Ok(Self::Map),
+                "variant" => Ok(Self::Variant),
+                "char" | "character" => Ok(Self::Char),
+                "null" | "void" => Ok(Self::Null),
+                "user_defined_type" => Ok(Self::UserDefinedType),
+                "table_type" => Ok(Self::TableType),
+                _ => {
+                    if let Some(inner) = normalized
+                        .strip_prefix("decimal(")
+                        .and_then(|s| s.strip_suffix(')'))
+                    {
+                        let mut parts = inner.split(',').map(str::trim);
+                        if let (Some(p), Some(s), None) = (parts.next(), parts.next(), parts.next())
+                            && let (Ok(precision), Ok(scale)) = (p.parse::<u8>(), s.parse::<i8>())
+                        {
+                            return Ok(Self::DecimalWithParams(precision, scale));
+                        }
+                    }
+                    if (normalized.starts_with("char(") || normalized.starts_with("character("))
+                        && normalized.ends_with(')')
+                    {
+                        return Ok(Self::Char);
+                    }
+                    if normalized.starts_with("varchar(") && normalized.ends_with(')') {
+                        return Ok(Self::String);
+                    }
+                    Ok(Self::Unknown(raw))
+                }
+            }
+        }
     }
 
     impl std::fmt::Display for ColumnTypeName {
@@ -74,19 +125,29 @@ pub mod r#gen {
                 Self::TimestampNtz => "TIMESTAMP_NTZ",
                 Self::String => "STRING",
                 Self::Binary => "BINARY",
-                Self::Decimal => "DECIMAL",
+                Self::Decimal | Self::DecimalWithParams(_, _) => "DECIMAL",
                 Self::Interval => "INTERVAL",
                 Self::Array => "ARRAY",
                 Self::Struct => "STRUCT",
                 Self::Map => "MAP",
+                Self::Variant => "VARIANT",
                 Self::Char => "CHAR",
                 Self::Null => "NULL",
                 Self::UserDefinedType => "USER_DEFINED_TYPE",
                 Self::TableType => "TABLE_TYPE",
+                Self::Unknown(name) => name,
             };
             f.write_str(value)
         }
     }
+}
+
+/// The client for the Unity Catalog Delta REST API (`delta/v1`).
+#[expect(unused_imports)]
+pub mod delta_gen {
+    include!(concat!(env!("OUT_DIR"), "/unity_catalog_delta_gen.rs"));
+
+    pub use crate::delta_wire::*;
 }
 
 pub use config::UnityCatalogConfig;

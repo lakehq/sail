@@ -11,6 +11,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use sail_celeborn::lifecycle::LifecycleManagerActor;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
+use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -39,6 +40,10 @@ pub enum DriverMessage {
         worker_id: WorkerId,
         peer_worker_ids: Vec<WorkerId>,
     },
+    WorkerKnownStorageRoutes {
+        worker_id: WorkerId,
+        version: u64,
+    },
     ProbePendingWorker {
         worker_id: WorkerId,
     },
@@ -60,16 +65,9 @@ pub enum DriverMessage {
     ExecuteJob {
         plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
+        access_cleanups: Vec<TableAccessCleanup>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     },
-    /// Runs the commit of a job whose output has completed. The job has
-    /// its final status only when it is cleaned up after that.
-    CommitJob {
-        job_id: JobId,
-        result: oneshot::Sender<datafusion::common::Result<()>>,
-    },
-    /// Ends a job with the outcome. The commit of a job that has not been
-    /// run is aborted.
     CleanUpJob {
         job_id: JobId,
         outcome: JobOutputOutcome,
@@ -79,8 +77,6 @@ pub enum DriverMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
-        /// What the task attempt tells the commit of its job, in one or more reports.
-        commit_messages: Vec<Vec<u8>>,
         /// The sequence number from the worker,
         /// or [None] if it is a forced update within the driver.
         sequence: Option<u64>,
@@ -162,13 +158,13 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::RegisterWorker { .. } => "RegisterWorker",
             DriverMessage::WorkerHeartbeat { .. } => "WorkerHeartbeat",
             DriverMessage::WorkerKnownPeers { .. } => "WorkerKnownPeers",
+            DriverMessage::WorkerKnownStorageRoutes { .. } => "WorkerKnownStorageRoutes",
             DriverMessage::ProbePendingWorker { .. } => "ProbePendingWorker",
             DriverMessage::WorkerFailedToStart { .. } => "WorkerFailedToStart",
             DriverMessage::RetryWorkerDemand { .. } => "RetryWorkerDemand",
             DriverMessage::ProbeIdleWorker { .. } => "ProbeIdleWorker",
             DriverMessage::ProbeLostWorker { .. } => "ProbeLostWorker",
             DriverMessage::ExecuteJob { .. } => "ExecuteJob",
-            DriverMessage::CommitJob { .. } => "CommitJob",
             DriverMessage::CleanUpJob { .. } => "CleanUpJob",
             DriverMessage::UpdateTask { .. } => "UpdateTask",
             DriverMessage::ProbePendingTask { .. } => "ProbePendingTask",
@@ -200,6 +196,10 @@ impl SpanAssociation for DriverMessage {
                 worker_id,
                 peer_worker_ids: _,
             }
+            | DriverMessage::WorkerKnownStorageRoutes {
+                worker_id,
+                version: _,
+            }
             | DriverMessage::ProbePendingWorker { worker_id }
             | DriverMessage::WorkerFailedToStart {
                 worker_id,
@@ -221,9 +221,10 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::ExecuteJob {
                 plan: _,
                 context: _,
+                access_cleanups: _,
                 result: _,
             } => {}
-            DriverMessage::CommitJob { job_id, .. } | DriverMessage::CleanUpJob { job_id, .. } => {
+            DriverMessage::CleanUpJob { job_id, .. } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
             }
             DriverMessage::UpdateTask {
@@ -237,7 +238,6 @@ impl SpanAssociation for DriverMessage {
                 status,
                 message,
                 cause,
-                commit_messages: _,
                 sequence: _,
             } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));

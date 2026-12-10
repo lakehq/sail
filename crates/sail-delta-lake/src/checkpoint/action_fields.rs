@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, StringArray, StructArray, new_null_array};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::array::{
+    Array, ArrayRef, StringArray, StructArray, UInt32Array, new_null_array,
+};
+use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, Field, FieldRef, Fields, Schema as ArrowSchema,
     SchemaRef as ArrowSchemaRef,
@@ -12,12 +14,15 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::json::LineDelimitedWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 
-use crate::snapshot::materialize::parse_partition_values_array;
+use crate::schema::effective_column_mapping_mode;
+use crate::snapshot::materialize::{
+    parse_partition_values_array, partition_struct_type, stats_arrow_schema,
+};
 use crate::spec::fields::{FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS_PARSED};
 use crate::spec::{
-    ColumnMappingMode, ColumnMetadataKey, DeltaError as DeltaTableError, DeltaResult, Metadata,
-    StructField, StructType, TableProperties, add_struct_type, parse_stats_json_array,
-    remove_struct_type, stats_schema,
+    ColumnMappingMode, DeltaError as DeltaTableError, DeltaResult, DomainMetadata, Metadata,
+    Protocol, StructType, TableProperties, add_struct_type, clustering_columns,
+    parse_stats_json_array, remove_struct_type,
 };
 
 pub(crate) struct AddAugmentationConfig {
@@ -29,50 +34,40 @@ pub(crate) struct AddAugmentationConfig {
 }
 
 impl AddAugmentationConfig {
-    pub(crate) fn from_metadata(metadata: &Metadata) -> DeltaResult<Self> {
+    pub(crate) fn from_table_state(
+        protocol: &Protocol,
+        metadata: &Metadata,
+        domain_metadata: &HashMap<String, DomainMetadata>,
+    ) -> DeltaResult<Self> {
         let properties = TableProperties::from(metadata.configuration().iter());
         let write_stats_as_struct = properties.checkpoint_write_stats_as_struct.unwrap_or(true);
         let write_stats_as_json = properties.checkpoint_write_stats_as_json.unwrap_or(true);
-        let explicit_column_mapping_mode = properties
-            .column_mapping_mode
-            .unwrap_or(ColumnMappingMode::None);
-
         let (stats_parsed_schema, partition_values_parsed_schema, column_mapping_mode) =
             if write_stats_as_struct {
                 let table_schema = metadata.parse_schema()?;
                 let column_mapping_mode =
-                    effective_column_mapping_mode(&table_schema, explicit_column_mapping_mode);
+                    effective_column_mapping_mode(&table_schema, properties.column_mapping_mode);
+                let clustering_columns = clustering_columns(protocol, domain_metadata)?;
                 let partition_cols = metadata.partition_columns();
 
-                let non_partition_fields: Vec<StructField> = table_schema
-                    .fields()
-                    .filter(|field| !partition_cols.contains(&field.name().to_string()))
-                    .cloned()
-                    .collect();
-                let non_partition_schema = StructType::try_new(non_partition_fields)?;
-                let stats_struct = stats_schema(&non_partition_schema, &properties)?
-                    .make_physical(column_mapping_mode);
-                let stats_arrow = Arc::new(ArrowSchema::try_from(&stats_struct)?);
-
-                let partition_schema = if partition_cols.is_empty() {
-                    None
-                } else {
-                    let partition_fields: Vec<StructField> = partition_cols
-                        .iter()
-                        .map(|col| {
-                            table_schema
-                                .fields()
-                                .find(|field| field.name() == col)
-                                .cloned()
-                                .ok_or_else(|| DeltaTableError::missing_column(col))
-                        })
-                        .collect::<DeltaResult<Vec<_>>>()?;
-                    Some(StructType::try_new(partition_fields)?)
-                };
+                let stats_arrow = stats_arrow_schema(
+                    &table_schema,
+                    partition_cols,
+                    &properties,
+                    column_mapping_mode,
+                    &clustering_columns,
+                )?;
+                let partition_schema = partition_struct_type(&table_schema, partition_cols)?;
 
                 (Some(stats_arrow), partition_schema, column_mapping_mode)
             } else {
-                (None, None, explicit_column_mapping_mode)
+                (
+                    None,
+                    None,
+                    properties
+                        .column_mapping_mode
+                        .unwrap_or(ColumnMappingMode::None),
+                )
             };
 
         Ok(Self {
@@ -205,34 +200,39 @@ fn normalize_checkpoint_action_for_decode(
         .zip(action_struct.columns())
         .map(|(field, column)| (field.name().as_str(), Arc::clone(column)))
         .collect();
-    let stats_from_parsed = if action_name == "add" {
-        existing
-            .get(FIELD_NAME_STATS_PARSED)
-            .map(|column| {
-                column
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .ok_or_else(|| DeltaTableError::schema("add.stats_parsed must be a struct"))
-                    .and_then(stats_parsed_to_json_array)
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let stats_parsed_col = (action_name == "add")
+        .then(|| existing.get(FIELD_NAME_STATS_PARSED))
+        .flatten();
     let mut action_cols = Vec::with_capacity(expected_fields.len());
     for field in &expected_fields {
         if let Some(column) = existing.get(field.name().as_str()) {
-            action_cols.push(normalize_checkpoint_field_for_decode(
-                field,
-                column,
-                action_struct.len(),
-            )?);
+            let normalized =
+                normalize_checkpoint_field_for_decode(field, column, action_struct.len())?;
+            if field.name() == "stats"
+                && normalized.null_count() > 0
+                && let Some(stats_parsed) = stats_parsed_col
+            {
+                action_cols.push(coalesce_stats_json_from_stats_parsed(
+                    &normalized,
+                    stats_parsed,
+                )?);
+            } else {
+                action_cols.push(normalized);
+            }
         } else if field.name() == "stats" {
-            action_cols.push(
-                stats_from_parsed
-                    .clone()
-                    .unwrap_or_else(|| new_null_array(field.data_type(), action_struct.len())),
-            );
+            let stats_col = match stats_parsed_col {
+                Some(stats_parsed) => {
+                    let stats_parsed = stats_parsed
+                        .as_any()
+                        .downcast_ref::<StructArray>()
+                        .ok_or_else(|| {
+                            DeltaTableError::schema("add.stats_parsed must be a struct")
+                        })?;
+                    stats_parsed_to_json_array(stats_parsed)?
+                }
+                None => new_null_array(field.data_type(), action_struct.len()),
+            };
+            action_cols.push(stats_col);
         } else {
             action_cols.push(new_null_array(field.data_type(), action_struct.len()));
         }
@@ -326,7 +326,86 @@ fn normalize_deletion_vector_for_decode(
     )?))
 }
 
+pub(crate) fn coalesce_stats_json_from_stats_parsed(
+    stats_json: &ArrayRef,
+    stats_parsed: &ArrayRef,
+) -> DeltaResult<ArrayRef> {
+    if stats_json.len() != stats_parsed.len() {
+        return Err(DeltaTableError::generic(format!(
+            "stats_json length ({}) does not match stats_parsed length ({})",
+            stats_json.len(),
+            stats_parsed.len()
+        )));
+    }
+    if stats_json.null_count() == 0 || stats_parsed.null_count() == stats_parsed.len() {
+        return Ok(Arc::clone(stats_json));
+    }
+    let stats_json_utf8 = cast(stats_json.as_ref(), &ArrowDataType::Utf8)?;
+    let stats_json_arr = stats_json_utf8
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| DeltaTableError::schema("add.stats must be Utf8"))?;
+    let stats_parsed_struct = stats_parsed
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or_else(|| DeltaTableError::schema("add.stats_parsed must be a struct"))?;
+
+    let merged: ArrayRef = if stats_json_arr.null_count() == stats_json_arr.len() {
+        stats_parsed_to_json_array(stats_parsed_struct)?
+    } else {
+        let mut missing_indices = Vec::new();
+        for row in 0..stats_json_arr.len() {
+            if stats_json_arr.is_null(row) && !stats_parsed_struct.is_null(row) {
+                let idx = u32::try_from(row)
+                    .map_err(|_| DeltaTableError::generic("stats batch row index overflows u32"))?;
+                missing_indices.push(idx);
+            }
+        }
+        if missing_indices.is_empty() {
+            return Ok(Arc::clone(stats_json));
+        }
+
+        let index_array = UInt32Array::from(missing_indices);
+        let subset = take(stats_parsed.as_ref(), &index_array, None)?;
+        let subset_struct = subset
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| DeltaTableError::schema("add.stats_parsed subset must be a struct"))?;
+        let encoded_subset = stats_parsed_to_json_array(subset_struct)?;
+        let encoded_arr = encoded_subset
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| DeltaTableError::schema("encoded stats_parsed subset must be Utf8"))?;
+
+        let mut values = Vec::with_capacity(stats_json_arr.len());
+        let mut encoded_iter = encoded_arr.iter();
+        for row in 0..stats_json_arr.len() {
+            if !stats_json_arr.is_null(row) {
+                values.push(Some(stats_json_arr.value(row)));
+            } else if !stats_parsed_struct.is_null(row) {
+                values.push(encoded_iter.next().flatten());
+            } else {
+                values.push(None);
+            }
+        }
+        Arc::new(StringArray::from(values))
+    };
+
+    if merged.data_type() == stats_json.data_type() {
+        Ok(merged)
+    } else {
+        Ok(cast(merged.as_ref(), stats_json.data_type())?)
+    }
+}
+
 fn stats_parsed_to_json_array(stats_parsed: &StructArray) -> DeltaResult<ArrayRef> {
+    if stats_parsed.fields().is_empty() {
+        return Ok(Arc::new(StringArray::from(
+            (0..stats_parsed.len())
+                .map(|row| (!stats_parsed.is_null(row)).then(|| "{}".to_string()))
+                .collect::<Vec<_>>(),
+        )));
+    }
     let batch = RecordBatch::try_new(
         Arc::new(ArrowSchema::new(stats_parsed.fields().clone())),
         stats_parsed.columns().to_vec(),
@@ -356,26 +435,6 @@ fn stats_parsed_to_json_array(stats_parsed: &StructArray) -> DeltaResult<ArrayRe
         ));
     }
     Ok(Arc::new(StringArray::from(values)))
-}
-
-fn effective_column_mapping_mode(
-    table_schema: &StructType,
-    explicit: ColumnMappingMode,
-) -> ColumnMappingMode {
-    if matches!(explicit, ColumnMappingMode::None)
-        && table_schema.fields().any(|field| {
-            field
-                .metadata()
-                .contains_key(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
-                && field
-                    .metadata()
-                    .contains_key(ColumnMetadataKey::ColumnMappingId.as_ref())
-        })
-    {
-        ColumnMappingMode::Name
-    } else {
-        explicit
-    }
 }
 
 fn add_field_refs() -> DeltaResult<Vec<FieldRef>> {

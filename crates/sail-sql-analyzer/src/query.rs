@@ -267,6 +267,8 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
         .map(|FromClause { from: _, tables }| tables.into_items().collect())
         .unwrap_or_default();
     let plan = from_ast_tables(tables)?;
+    // In Spark, lateral views belong to the `FROM` clause, so `WHERE` can refer to their columns.
+    let plan = query_plan_with_lateral_views(plan, lateral_views)?;
 
     let condition = r#where.map(
         |WhereClause {
@@ -279,8 +281,6 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
     } else {
         plan
     };
-
-    let plan = query_plan_with_lateral_views(plan, lateral_views)?;
 
     let projection = projection
         .into_items()
@@ -703,7 +703,11 @@ fn query_plan_with_table_modifier(
                 .into_items()
                 .map(from_ast_named_expression)
                 .collect::<SqlResult<Vec<_>>>()?;
-            let columns = from_ast_identifier_list(columns)?
+            let columns = match columns {
+                Either::Left(Ident { value, .. }) => vec![value.into()],
+                Either::Right(x @ IdentList { .. }) => from_ast_identifier_list(x)?,
+            };
+            let columns = columns
                 .into_iter()
                 .map(|c| spec::Expr::UnresolvedAttribute {
                     name: spec::ObjectName::bare(c),

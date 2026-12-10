@@ -935,8 +935,7 @@ def test_merge_distributes_non_generating_allocation_rows(spark, tmp_path, layou
         "SAIL_CLUSTER__WORKER_INITIAL_COUNT": "2",
         "SAIL_CLUSTER__WORKER_MAX_COUNT": "2",
         "SAIL_CLUSTER__WORKER_TASK_SLOTS": "64",
-        "SAIL_TELEMETRY__EXPORT_METRICS": "true",
-        "SAIL_TELEMETRY__EXPORTER__SYSTEM__ENABLED": "true",
+        "SAIL_TELEMETRY__EXPORTER__SYSTEM__SIGNALS": '["metrics"]',
         "SAIL_TELEMETRY__METRICS_EXPORT_INTERVAL_SECS": "1",
         "SAIL_TELEMETRY__METRICS_COLLECTION_INTERVAL_SECS": "1",
     }

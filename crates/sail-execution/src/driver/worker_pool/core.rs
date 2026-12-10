@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use chrono::Utc;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -14,6 +13,7 @@ use sail_common::telemetry::SpanAttribute;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tonic::Code;
 
@@ -21,13 +21,11 @@ use crate::driver::worker_pool::state::WorkerState;
 use crate::driver::worker_pool::{WorkerDescriptor, WorkerPool, WorkerPoolOptions};
 use crate::driver::{DriverActor, DriverMessage, TaskStatus};
 use crate::error::{ExecutionError, ExecutionResult};
-use crate::id::{JobId, TaskAttempt, TaskKey, TaskKeyDisplay, TaskStreamKeySet, WorkerId};
+use crate::id::{JobId, TaskKey, TaskKeyDisplay, TaskStreamKeySet, WorkerId};
 use crate::rpc::ClientOptions;
 use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
-use crate::task::definition::TaskDefinition;
-use crate::worker::r#gen::JobSession;
-use crate::worker::{WorkerClientSet, WorkerLocation};
+use crate::worker::{WorkerClientSet, WorkerLocation, WorkerTaskBatch};
 use crate::worker_manager::WorkerLaunchOptions;
 
 impl WorkerPool {
@@ -51,6 +49,7 @@ impl WorkerPool {
             state: WorkerState::Pending,
             messages: vec![],
             peers: HashSet::new(),
+            known_storage_routes_version: 0,
         };
         let status = descriptor.state.status().to_string();
         self.workers.insert(worker_id, descriptor);
@@ -269,6 +268,22 @@ impl WorkerPool {
         worker.peers.extend(peer_worker_ids);
     }
 
+    pub fn needs_storage_routes(&self, worker_id: WorkerId, version: u64) -> bool {
+        version > 0
+            && self
+                .workers
+                .get(&worker_id)
+                .is_some_and(|worker| worker.known_storage_routes_version < version)
+    }
+
+    pub fn update_worker_known_storage_routes(&mut self, worker_id: WorkerId, version: u64) {
+        let Some(worker) = self.workers.get_mut(&worker_id) else {
+            warn!("worker {worker_id} not found");
+            return;
+        };
+        worker.known_storage_routes_version = worker.known_storage_routes_version.max(version);
+    }
+
     pub fn fail_worker_if_pending(&mut self, worker_id: WorkerId, message: String) -> bool {
         let event_reporter = self.event_reporter.clone();
         let session_id = self.options.session_id.clone();
@@ -330,11 +345,7 @@ impl WorkerPool {
         &mut self,
         ctx: &mut ActorContext<DriverActor>,
         worker_id: WorkerId,
-        job_id: JobId,
-        stage: usize,
-        tasks: Vec<TaskAttempt>,
-        definition: Arc<TaskDefinition>,
-        session: Arc<JobSession>,
+        batch: WorkerTaskBatch,
     ) {
         let running_workers = self.list_running_workers();
         let prepare = || -> ExecutionResult<_> {
@@ -352,13 +363,12 @@ impl WorkerPool {
         let (client, peers) = match prepare() {
             Ok(value) => value,
             Err(error) => {
-                for task in tasks {
+                for task in batch.tasks {
                     ctx.send(DriverMessage::UpdateTask {
-                        key: task.task_key(job_id, stage),
+                        key: task.task_key(batch.job_id, batch.stage),
                         status: TaskStatus::Failed,
                         message: Some(format!("failed to dispatch task batch: {error}")),
                         cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
-                        commit_messages: vec![],
                         sequence: None,
                     });
                 }
@@ -366,22 +376,31 @@ impl WorkerPool {
             }
         };
         let handle = ctx.handle().clone();
+        let job_id = batch.job_id;
+        let stage = batch.stage;
+        let tasks = batch.tasks.clone();
+        let sent_routes_version = batch.storage_routes.as_ref().map(|routes| routes.version);
         ctx.spawn(async move {
-            if let Err(error) = client
-                .run_task_batch(job_id, stage, tasks.clone(), definition, &session, peers)
-                .await
-            {
-                for task in tasks {
-                    let _ = handle
-                        .send(DriverMessage::UpdateTask {
-                            key: task.task_key(job_id, stage),
-                            status: TaskStatus::Failed,
-                            message: Some(format!("failed to run task batch: {error}")),
-                            cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
-                            commit_messages: vec![],
-                            sequence: None,
-                        })
-                        .await;
+            match client.run_task_batch(batch, peers).await {
+                Ok(()) => {
+                    if let Some(version) = sent_routes_version {
+                        let _ = handle
+                            .send(DriverMessage::WorkerKnownStorageRoutes { worker_id, version })
+                            .await;
+                    }
+                }
+                Err(error) => {
+                    for task in tasks {
+                        let _ = handle
+                            .send(DriverMessage::UpdateTask {
+                                key: task.task_key(job_id, stage),
+                                status: TaskStatus::Failed,
+                                message: Some(format!("failed to run task batch: {error}")),
+                                cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
+                                sequence: None,
+                            })
+                            .await;
+                    }
                 }
             }
         });
@@ -448,9 +467,9 @@ impl WorkerPool {
         }
         let stream = futures::stream::once(async move {
             client
-                .fetch_task_streams(keys, schema.clone())
+                .fetch_task_streams(keys, schema)
                 .await
-                .map_err(|e| TaskStreamError::External(Arc::new(e)))
+                .map_err(TaskStreamError::from)
         })
         .try_flatten();
         Ok(Box::pin(stream))
@@ -462,20 +481,20 @@ impl WorkerPool {
         worker_id: WorkerId,
         job_id: JobId,
         stage: Option<usize>,
-    ) {
+    ) -> Option<oneshot::Receiver<()>> {
         let Some(worker) = self.workers.get_mut(&worker_id) else {
             warn!("worker {worker_id} not found");
-            return;
+            return None;
         };
         if !matches!(worker.state, WorkerState::Running { .. }) {
             debug!("clean up job: worker {worker_id} was already inactive");
-            return;
+            return None;
         }
         // Cleanup is not new work: preserve the activity timestamp so broadcasts do not
         // postpone existing idle probes. Schedule another probe in case an earlier one
         // ran while the worker still owned streams that this cleanup releases.
         Self::schedule_idle_worker_probe(ctx, worker_id, worker, &self.options);
-        Self::clean_up_job_for_worker(ctx, job_id, stage, worker_id, worker, &self.options);
+        Self::clean_up_job_for_worker(ctx, job_id, stage, worker_id, worker, &self.options)
     }
 
     fn get_client_set(
@@ -499,6 +518,7 @@ impl WorkerPool {
                         flight_initial_connection_window_size: options
                             .shuffle_backend
                             .flight_initial_connection_window_size(),
+                        runtime: options.runtime.clone(),
                     };
                     WorkerClientSet::new(options)
                 });
@@ -517,19 +537,22 @@ impl WorkerPool {
         worker_id: WorkerId,
         worker: &mut WorkerDescriptor,
         options: &WorkerPoolOptions,
-    ) {
+    ) -> Option<oneshot::Receiver<()>> {
         let client = match Self::get_client_set(worker_id, worker, options) {
             Ok(x) => x.core,
             Err(e) => {
                 Self::log_worker_control_error("clean up job", worker_id, &e);
-                return;
+                return None;
             }
         };
+        let (tx, rx) = oneshot::channel();
         ctx.spawn(async move {
             if let Err(e) = client.clean_up_job(job_id, stage).await {
                 Self::log_worker_control_error("clean up job", worker_id, &e);
             }
+            let _ = tx.send(());
         });
+        Some(rx)
     }
 
     fn log_worker_control_error(operation: &str, worker_id: WorkerId, error: &ExecutionError) {
@@ -599,6 +622,62 @@ impl WorkerPool {
         };
         *updated_at = Instant::now();
         Self::schedule_idle_worker_probe(ctx, worker_id, worker, options);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::prelude::SessionContext;
+
+    use super::*;
+    use crate::driver::DriverOptions;
+    use crate::driver::job_scheduler::event_reporter;
+    use crate::id::DriverId;
+    use crate::test_utils::test_config_and_runtime;
+    use crate::worker_manager::LocalWorkerManager;
+
+    #[tokio::test]
+    async fn worker_pool_deduplicates_storage_routes_by_version()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (config, runtime) = test_config_and_runtime()?;
+        let reporter = event_reporter(&config)?;
+        let driver_options = DriverOptions::try_new(
+            &config,
+            runtime.clone(),
+            "worker-pool-routes-dedup".to_string(),
+            DriverId::from(1),
+            0,
+        )?;
+        let mut pool = WorkerPool::new(
+            Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
+            WorkerPoolOptions::from(&driver_options),
+            reporter,
+        );
+        let worker_id = WorkerId::from(1);
+        pool.workers.insert(
+            worker_id,
+            WorkerDescriptor {
+                state: WorkerState::Pending,
+                messages: vec![],
+                peers: HashSet::new(),
+                known_storage_routes_version: 0,
+            },
+        );
+
+        assert!(!pool.needs_storage_routes(worker_id, 0));
+        assert!(pool.needs_storage_routes(worker_id, 1));
+        assert!(!pool.needs_storage_routes(WorkerId::from(99), 1));
+
+        pool.update_worker_known_storage_routes(worker_id, 1);
+        assert!(!pool.needs_storage_routes(worker_id, 1));
+        assert!(pool.needs_storage_routes(worker_id, 2));
+
+        // Out-of-order acknowledgements must not regress the known version.
+        pool.update_worker_known_storage_routes(worker_id, 3);
+        pool.update_worker_known_storage_routes(worker_id, 2);
+        assert!(!pool.needs_storage_routes(worker_id, 3));
+        assert!(pool.needs_storage_routes(worker_id, 4));
         Ok(())
     }
 }

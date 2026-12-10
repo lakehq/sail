@@ -33,11 +33,29 @@ fn r#struct(input: ScalarFunctionInput) -> PlanResult<Expr> {
     }))
 }
 
+fn named_struct(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let (pairs, remainder) = input.arguments.as_chunks::<2>();
+    // DataFusion rejects empty field names. Spark accepts them, including duplicates.
+    if remainder.is_empty() && pairs.iter().any(|[name, _]| {
+        matches!(name, Expr::Literal(value, _) if value.try_as_str().flatten() == Some(""))
+    }) {
+        let names = pairs.iter().map(|[name, _]| match name {
+            Expr::Literal(value, _) => value.try_as_str().flatten().map(str::to_owned),
+            _ => None,
+        }).collect::<Option<Vec<_>>>();
+        if let Some(names) = names {
+            let values = pairs.iter().map(|[_, value]| value.clone()).collect();
+            return Ok(ScalarUDF::from(StructFromFields::new(names)).call(values));
+        }
+    }
+    Ok(expr_fn::named_struct(input.arguments))
+}
+
 pub(super) fn list_built_in_struct_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
-        ("named_struct", F::var_arg(expr_fn::named_struct)),
+        ("named_struct", F::custom(named_struct)),
         ("struct", F::custom(r#struct)),
     ]
 }

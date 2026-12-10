@@ -27,7 +27,6 @@ use datafusion_physical_expr::{
     Distribution, EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr,
 };
 use futures::stream::{self, StreamExt, TryStreamExt};
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::input_file::{
     InputFileMetadataSource, is_input_file_metadata_function,
@@ -44,8 +43,8 @@ use crate::datasource::{DeltaScanConfig, PATH_COLUMN, build_file_scan_config};
 use crate::delta_log::LogStoreRef;
 use crate::physical_plan::{COL_ACTION, DeltaDecodePath, decode_adds_from_batch, meta_adds};
 use crate::schema::{arrow_field_physical_name, get_physical_schema, restore_logical_record_batch};
-use crate::session_extension::{DeltaTableCache, load_table_uncached, load_table_with_config};
-use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig, GroupedCountMetadataRow};
+use crate::session_extension::{DeltaTableCache, create_task_log_store, load_table_uncached};
+use crate::snapshot::{CatalogManagedCommitSet, GroupedCountMetadataRow};
 use crate::spec::StructType;
 use crate::table::DeltaSnapshot;
 
@@ -54,17 +53,27 @@ const ADD_SCAN_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
 const FILE_OPEN_COST_BYTES: u64 = 4 * 1024 * 1024;
 type ScanMetrics = Arc<Mutex<Vec<ExecutionPlanMetricsSet>>>;
 
+#[derive(Default, Clone)]
+struct PlanTableCache(Arc<tokio::sync::OnceCell<Arc<DeltaSnapshot>>>);
+
+impl fmt::Debug for PlanTableCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PlanTableCache")
+    }
+}
+
 struct ScanByAddsStreamState {
     input: SendableRecordBatchStream,
     context: Arc<TaskContext>,
     table_url: Url,
+    table_id: String,
     table_version: i64,
     output_schema: SchemaRef,
     scan_schema: SchemaRef,
     input_file_projection: Option<ProjectionExprs>,
     scan_config: DeltaScanConfig,
-    lakehouse_table: Option<LakehouseExecutionContext>,
     catalog_managed_commits: Option<CatalogManagedCommitSet>,
+    plan_table_cache: PlanTableCache,
     remaining_rows: Option<usize>,
     pushdown_filter: Option<Arc<dyn PhysicalExpr>>,
 
@@ -91,13 +100,14 @@ impl ScanByAddsStreamState {
         input: SendableRecordBatchStream,
         context: Arc<TaskContext>,
         table_url: Url,
+        table_id: String,
         table_version: i64,
         scan_output_schema: SchemaRef,
         output_schema: SchemaRef,
         input_file_projection: Option<ProjectionExprs>,
         scan_config: DeltaScanConfig,
-        lakehouse_table: Option<LakehouseExecutionContext>,
         catalog_managed_commits: Option<CatalogManagedCommitSet>,
+        plan_table_cache: PlanTableCache,
         limit: Option<usize>,
         pushdown_filter: Option<Arc<dyn PhysicalExpr>>,
         scan_parallelism: usize,
@@ -118,13 +128,14 @@ impl ScanByAddsStreamState {
             input,
             context,
             table_url,
+            table_id,
             table_version,
             output_schema,
             scan_schema,
             input_file_projection,
             scan_config,
-            lakehouse_table,
             catalog_managed_commits,
+            plan_table_cache,
             remaining_rows: limit,
             pushdown_filter,
             scan_parallelism,
@@ -145,46 +156,42 @@ impl ScanByAddsStreamState {
         if self.table_opened {
             return Ok(());
         }
-        let cached = if let Some(catalog_managed_commits) = self.catalog_managed_commits.clone() {
-            load_table_with_config(
-                self.context.as_ref(),
-                &self.table_url,
-                self.table_version,
-                DeltaSnapshotConfig {
-                    require_files: false,
-                    catalog_managed_commits: Some(catalog_managed_commits),
-                    ..Default::default()
-                },
-            )
-            .await?
-        } else {
-            // Prefer a session-scoped cache. This avoids leaking state across sessions / RuntimeEnvs.
-            // If the cache extension is not installed, fall back to no caching.
-            let lakehouse_table = self.lakehouse_table.as_ref();
-            match self.context.as_ref().extension::<DeltaTableCache>() {
-                Ok(cache) => {
-                    cache
-                        .get(
+        // The table is loaded at the version of the scan with the catalog commits that the
+        // snapshot of the plan was loaded with, so the catalog is not asked here. Share the
+        // loaded table across partitions of this plan execution via `plan_table_cache`, and
+        // back it with the session-scoped `DeltaTableCache` across queries.
+        let snapshot_state = self
+            .plan_table_cache
+            .0
+            .get_or_try_init(|| async {
+                let catalog_managed_commits = self.catalog_managed_commits.as_ref();
+                match self.context.as_ref().extension::<DeltaTableCache>() {
+                    Ok(cache) => {
+                        cache
+                            .get(
+                                self.context.as_ref(),
+                                &self.table_url,
+                                &self.table_id,
+                                self.table_version,
+                                catalog_managed_commits,
+                            )
+                            .await
+                    }
+                    Err(_) => {
+                        load_table_uncached(
                             self.context.as_ref(),
                             &self.table_url,
+                            &self.table_id,
                             self.table_version,
-                            lakehouse_table,
+                            catalog_managed_commits.cloned(),
                         )
-                        .await?
+                        .await
+                    }
                 }
-                Err(_) => {
-                    load_table_uncached(
-                        self.context.as_ref(),
-                        &self.table_url,
-                        self.table_version,
-                        lakehouse_table,
-                    )
-                    .await?
-                }
-            }
-        };
+            })
+            .await?
+            .clone();
 
-        let snapshot_state = cached.snapshot.clone();
         snapshot_state
             .ensure_data_read_supported()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -225,7 +232,8 @@ impl ScanByAddsStreamState {
                 .collect::<Vec<_>>(),
         ));
 
-        self.log_store = Some(cached.log_store.clone());
+        let log_store = create_task_log_store(self.context.as_ref(), &self.table_url)?;
+        self.log_store = Some(log_store);
         self.snapshot = Some(snapshot_state);
         self.session_state = Some(session_state);
         self.file_schema = Some(file_schema);
@@ -620,6 +628,7 @@ fn metadata_record_batches(
 pub struct DeltaScanByAddsExec {
     input: Arc<dyn ExecutionPlan>,
     table_url: Url,
+    table_id: String,
     version: i64,
     table_schema: SchemaRef,
     scan_output_schema: SchemaRef,
@@ -629,10 +638,13 @@ pub struct DeltaScanByAddsExec {
     projection: Option<Vec<usize>>,
     limit: Option<usize>,
     pushdown_filter: Option<Arc<dyn PhysicalExpr>>,
-    lakehouse_table: Option<LakehouseExecutionContext>,
+    /// The catalog commits that the snapshot of the plan was loaded with, for a
+    /// catalog-managed table. The scan loads the table with them, so that it reads the
+    /// version of the plan without asking the catalog.
     catalog_managed_commits: Option<CatalogManagedCommitSet>,
     statistics: Statistics,
     scan_metrics: ScanMetrics,
+    plan_table_cache: PlanTableCache,
     cache: Arc<PlanProperties>,
     preserve_file_groups: bool,
 }
@@ -642,6 +654,7 @@ impl DeltaScanByAddsExec {
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
         table_url: Url,
+        table_id: String,
         version: i64,
         table_schema: SchemaRef,
         output_schema: SchemaRef,
@@ -649,7 +662,6 @@ impl DeltaScanByAddsExec {
         projection: Option<Vec<usize>>,
         limit: Option<usize>,
         pushdown_filter: Option<Arc<dyn PhysicalExpr>>,
-        lakehouse_table: Option<LakehouseExecutionContext>,
         catalog_managed_commits: Option<CatalogManagedCommitSet>,
     ) -> Self {
         let statistics = Statistics::new_unknown(output_schema.as_ref());
@@ -658,6 +670,7 @@ impl DeltaScanByAddsExec {
         Self {
             input,
             table_url,
+            table_id,
             version,
             table_schema,
             scan_output_schema: Arc::clone(&output_schema),
@@ -667,10 +680,10 @@ impl DeltaScanByAddsExec {
             projection,
             limit,
             pushdown_filter,
-            lakehouse_table,
             catalog_managed_commits,
             statistics,
             scan_metrics: Arc::new(Mutex::new(Vec::new())),
+            plan_table_cache: PlanTableCache::default(),
             cache,
             preserve_file_groups: false,
         }
@@ -707,6 +720,10 @@ impl DeltaScanByAddsExec {
         &self.table_url
     }
 
+    pub fn table_id(&self) -> &str {
+        &self.table_id
+    }
+
     pub fn version(&self) -> i64 {
         self.version
     }
@@ -737,6 +754,7 @@ impl DeltaScanByAddsExec {
         };
         self.input_file_projection = projection;
         self.statistics = Statistics::new_unknown(self.output_schema.as_ref());
+        self.plan_table_cache = PlanTableCache::default();
         self.cache = Self::compute_properties(
             self.input.as_ref(),
             Arc::clone(&self.output_schema),
@@ -760,16 +778,6 @@ impl DeltaScanByAddsExec {
 
     pub fn pushdown_filter(&self) -> Option<&Arc<dyn PhysicalExpr>> {
         self.pushdown_filter.as_ref()
-    }
-
-    pub fn catalog_table(&self) -> Option<&[String]> {
-        self.lakehouse_table
-            .as_ref()
-            .map(LakehouseExecutionContext::catalog_table)
-    }
-
-    pub fn lakehouse_table(&self) -> Option<&LakehouseExecutionContext> {
-        self.lakehouse_table.as_ref()
     }
 
     pub fn catalog_managed_commits(&self) -> Option<&CatalogManagedCommitSet> {
@@ -870,6 +878,7 @@ impl ExecutionPlan for DeltaScanByAddsExec {
         }
         let mut cloned = (*self).clone();
         cloned.input = children[0].clone();
+        cloned.plan_table_cache = PlanTableCache::default();
         cloned.cache = Self::compute_properties(
             cloned.input.as_ref(),
             cloned.output_schema.clone(),
@@ -921,10 +930,10 @@ impl ExecutionPlan for DeltaScanByAddsExec {
         }
         let input_stream = self.input.execute(partition, Arc::clone(&context))?;
         let table_url = self.table_url.clone();
+        let table_id = self.table_id.clone();
         let table_version = self.version;
         let output_schema = self.schema();
         let scan_config = self.scan_config.clone();
-        let lakehouse_table = self.lakehouse_table.clone();
         let catalog_managed_commits = self.catalog_managed_commits.clone();
         let limit = self.limit;
         let pushdown_filter = self.pushdown_filter.as_ref().map(Arc::clone);
@@ -937,13 +946,14 @@ impl ExecutionPlan for DeltaScanByAddsExec {
             input_stream,
             context,
             table_url,
+            table_id,
             table_version,
             Arc::clone(&self.scan_output_schema),
             Arc::clone(&output_schema),
             self.input_file_projection.clone(),
             scan_config,
-            lakehouse_table,
             catalog_managed_commits,
+            self.plan_table_cache.clone(),
             limit,
             pushdown_filter,
             scan_parallelism,
@@ -1247,6 +1257,7 @@ mod tests {
             input,
             Url::parse("file:///tmp/delta-table")
                 .map_err(|error| DataFusionError::External(Box::new(error)))?,
+            "table-1".to_string(),
             0,
             Arc::clone(&schema),
             schema,
@@ -1255,7 +1266,6 @@ mod tests {
                 hash_partition_files: true,
                 ..Default::default()
             },
-            None,
             None,
             None,
             None,
@@ -1385,11 +1395,11 @@ mod tests {
         let scan = DeltaScanByAddsExec::new(
             input,
             table_url,
+            "table-1".to_string(),
             1,
             table_schema,
             output_schema,
             crate::datasource::DeltaScanConfig::default(),
-            None,
             None,
             None,
             None,
@@ -1442,11 +1452,11 @@ mod tests {
         let scan = DeltaScanByAddsExec::new(
             input,
             table_url,
+            "table-1".to_string(),
             1,
             table_schema,
             output_schema,
             crate::datasource::DeltaScanConfig::default(),
-            None,
             None,
             None,
             None,

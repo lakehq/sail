@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::borrow::Cow;
+
+pub const DEFAULT_PARTITION_NAME: &str = "__HIVE_DEFAULT_PARTITION__";
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Returns whether an ASCII byte (`< 0x80`) must be `%XX`-escaped in a Hive partition path
+/// segment, matching Spark `ExternalCatalogUtils.charToEscape`.
+#[inline]
+pub const fn needs_escaping_ascii(b: u8) -> bool {
+    match b {
+        0x01..=0x1F
+        | 0x7F
+        | b'"'
+        | b'#'
+        | b'%'
+        | b'\''
+        | b'*'
+        | b'/'
+        | b':'
+        | b'='
+        | b'?'
+        | b'\\'
+        | b'{'
+        | b'['
+        | b']'
+        | b'^' => true,
+        #[cfg(windows)]
+        b' ' | b'<' | b'>' | b'|' => true,
+        _ => false,
+    }
+}
+
+/// Escapes a Hive partition column name or value following Spark's
+/// `ExternalCatalogUtils.escapePathName`.
+/// Non-ASCII Unicode characters (`>= 0x80`) are preserved verbatim.
+pub fn escape_path_name(path: &str) -> Cow<'_, str> {
+    let Some(first) = path
+        .bytes()
+        .position(|b| b < 0x80 && needs_escaping_ascii(b))
+    else {
+        return Cow::Borrowed(path);
+    };
+    let mut out = String::with_capacity(path.len() + 16);
+    out.push_str(&path[..first]);
+    for ch in path[first..].chars() {
+        if ch.is_ascii() && needs_escaping_ascii(ch as u8) {
+            let b = ch as u8;
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_hex_pair(hi: u8, lo: u8) -> Option<u8> {
+    Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
+}
+
+/// Unescapes `%XX` sequences as single-byte code points (`U+0000..=U+00FF`) while preserving
+/// literal Unicode and malformed `%` sequences, matching Spark's `ExternalCatalogUtils.unescapePathName`.
+pub fn unescape_path_name(path: &str) -> Cow<'_, str> {
+    let Some(first) = path.find('%') else {
+        return Cow::Borrowed(path);
+    };
+    if first + 2 >= path.len() {
+        return Cow::Borrowed(path);
+    }
+    let mut result = String::with_capacity(path.len());
+    result.push_str(&path[..first]);
+    let mut rest = &path[first..];
+    while let Some((prefix, suffix)) = rest.split_once('%') {
+        result.push_str(prefix);
+        if let [hi, lo, ..] = suffix.as_bytes()
+            && let Some(byte) = decode_hex_pair(*hi, *lo)
+        {
+            result.push(char::from(byte));
+            rest = &suffix[2..];
+        } else {
+            result.push('%');
+            rest = suffix;
+        }
+    }
+    result.push_str(rest);
+    Cow::Owned(result)
+}
+
+/// Returns the raw value when a Hive directory names the requested partition column.
+pub fn partition_value_for_column<'a>(
+    segment: &'a str,
+    column: &str,
+    case_sensitive: bool,
+) -> Option<&'a str> {
+    let (name, value) = segment.split_once('=')?;
+    let name = unescape_path_name(name);
+    (name == column || (!case_sensitive && name.to_lowercase() == column.to_lowercase()))
+        .then_some(value)
+}
+
+/// Spark `ExternalCatalogUtils.getPartitionValueString`: maps `None` and `Some("")`
+/// to `DEFAULT_PARTITION_NAME`, and escapes non-empty values via `escape_path_name`.
+pub fn get_partition_value_string(value: Option<&str>) -> Cow<'_, str> {
+    match value {
+        None | Some("") => Cow::Borrowed(DEFAULT_PARTITION_NAME),
+        Some(v) => escape_path_name(v),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ascii_bitset_matches_spark_external_catalog_utils() {
+        for b in 0u8..=0x7F {
+            let expected = matches!(
+                b,
+                0x01..=0x1F
+                    | 0x7F
+                    | b'"'
+                    | b'#'
+                    | b'%'
+                    | b'\''
+                    | b'*'
+                    | b'/'
+                    | b':'
+                    | b'='
+                    | b'?'
+                    | b'\\'
+                    | b'{'
+                    | b'['
+                    | b']'
+                    | b'^'
+            ) || (cfg!(windows) && matches!(b, b' ' | b'<' | b'>' | b'|'));
+            assert_eq!(needs_escaping_ascii(b), expected, "byte {b:#04x}");
+
+            let s = String::from(char::from(b));
+            let escaped = escape_path_name(&s);
+            if expected {
+                assert_eq!(escaped.as_ref(), format!("%{b:02X}"));
+            } else {
+                assert!(matches!(escaped, Cow::Borrowed(_)));
+                assert_eq!(escaped.as_ref(), s);
+            }
+            assert_eq!(unescape_path_name(&escaped).as_ref(), s);
+        }
+    }
+
+    #[test]
+    fn test_escape_preserves_unicode_and_borrows_clean_strings() {
+        for clean in [
+            "",
+            "abc",
+            "h\u{e9}llo",
+            "\u{65e5}\u{672c}",
+            "\u{1f980}~`};@!",
+        ] {
+            let escaped = escape_path_name(clean);
+            assert!(matches!(escaped, Cow::Borrowed(_)), "{clean}");
+            assert_eq!(escaped.as_ref(), clean);
+        }
+        let mixed = "h\u{e9}llo:world=1/2's";
+        assert_eq!(
+            escape_path_name(mixed).as_ref(),
+            "h\u{e9}llo%3Aworld%3D1%2F2%27s"
+        );
+        assert_eq!(
+            unescape_path_name("h\u{e9}llo%3Aworld%3D1%2F2%27s").as_ref(),
+            mixed
+        );
+    }
+
+    #[test]
+    fn test_unescape_single_byte_code_points_and_malformed_percent() {
+        // Spark unescapes each `%XX` as `char::from(byte)` (`U+0000..=U+00FF`), NOT UTF-8 bytes.
+        assert_eq!(unescape_path_name("%C3%A9").as_ref(), "\u{c3}\u{a9}");
+        assert_eq!(unescape_path_name("%3a%3D").as_ref(), ":=");
+        assert_eq!(unescape_path_name("%%41").as_ref(), "%A");
+        assert_eq!(unescape_path_name("%ZZ%41%").as_ref(), "%ZZA%");
+        for untouched in ["", "plain", "%", "%2", "a\u{e9}%"] {
+            let unescaped = unescape_path_name(untouched);
+            assert!(matches!(unescaped, Cow::Borrowed(_)), "{untouched}");
+            assert_eq!(unescaped.as_ref(), untouched);
+        }
+        assert_eq!(unescape_path_name("%\u{e9}").as_ref(), "%\u{e9}");
+        assert_eq!(unescape_path_name("%a\u{e9}").as_ref(), "%a\u{e9}");
+    }
+
+    #[test]
+    fn test_partition_value_strings() {
+        assert_eq!(get_partition_value_string(None), DEFAULT_PARTITION_NAME);
+        assert_eq!(get_partition_value_string(Some("")), DEFAULT_PARTITION_NAME);
+        assert_eq!(get_partition_value_string(Some("a:b")), "a%3Ab");
+    }
+}

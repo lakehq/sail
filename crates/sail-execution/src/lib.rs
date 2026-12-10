@@ -9,9 +9,12 @@ mod plan;
 mod proto;
 mod rpc;
 mod shuffle;
+mod storage;
 mod stream;
 mod task;
 mod task_runner;
+#[cfg(test)]
+mod test_utils;
 mod worker;
 pub mod worker_manager;
 

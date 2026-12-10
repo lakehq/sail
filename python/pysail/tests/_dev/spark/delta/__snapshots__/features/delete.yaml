@@ -538,14 +538,6 @@ data:
     placement=Driver
     DeltaCommitExec(table_path=file://<tmp>/delete_explain_codegen/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 5 ===
-    inputs=[StageInput(stage=4, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_explain_includes_json_delta_log_commits_when_present"
 data:
@@ -699,6 +691,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: DELETE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -722,4 +715,5 @@ data:
     writeTimeMs: <time_ms>
   operationParameters:
     predicate: 'department = ''Engineering'' '
+  readVersion: 1
   timestamp: <timestamp>

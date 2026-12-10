@@ -80,6 +80,7 @@ impl CatalogProvider for PointerCatalog {
                 },
                 is_external: true,
             },
+            catalog_metadata: vec![],
         })
     }
     async fn alter_table(
@@ -602,13 +603,16 @@ async fn bootstrap_pointer_errors_preserve_publication_style_and_artifacts() {
                 .expect("stream")
                 .try_collect::<Vec<_>>()
                 .await;
-            // The metadata file of a Hadoop-style table is its commit, and the catalog entry only
-            // mirrors it. A conflict on the entry is retried against the entry as it is now, so
-            // only a lasting conflict leaves the commit state unknown.
-            if hadoop && matches!(fault, CasFault::Conflicts(1)) {
-                result.expect("mirror published after a retry");
+            // Both Hadoop mirror updates and UUID catalog CAS commits retry a single conflict.
+            if matches!(fault, CasFault::Conflicts(1)) {
+                result.expect("commit published after a retry");
                 assert_eq!(catalog.attempts.load(Ordering::SeqCst), 2);
-                assert!(store.deletes.lock().expect("deletes").is_empty());
+                if hadoop {
+                    assert!(store.deletes.lock().expect("deletes").is_empty());
+                } else {
+                    // UUID CAS conflict cleans up the unpublished metadata and manifest list.
+                    assert!(!store.deletes.lock().expect("deletes").is_empty());
+                }
                 assert_ne!(*catalog.pointer.lock().expect("pointer"), old_pointer);
                 continue;
             }

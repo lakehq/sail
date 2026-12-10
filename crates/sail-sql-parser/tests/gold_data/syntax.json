@@ -9009,7 +9009,7 @@
                     "nonTerminal": "Keyword(For)"
                   },
                   {
-                    "nonTerminal": "IdentList"
+                    "nonTerminal": "Either(Identifier, IdentList)"
                   },
                   {
                     "nonTerminal": "Keyword(In)"

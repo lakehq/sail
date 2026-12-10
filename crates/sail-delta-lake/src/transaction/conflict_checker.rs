@@ -2,134 +2,107 @@
 // SPDX-FileComment: Credit: https://github.com/delta-io/delta-rs/blob/1f0b4d0965a85400c1effc6e9b4c7ebbb6795978/crates/core/src/kernel/transaction/conflict_checker.rs
 // SPDX-FileAttributionText: License: https://github.com/delta-io/delta-rs/blob/5575ad16bf641420404611d65f4ad7626e9acb16/LICENSE.txt
 // SPDX-FileCopyrightText: Copyright (2020) QP Hou and a number of other contributors.
-// SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
-// SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
+// SPDX-FileCopyrightText: Portions Copyright (2025-2026) LakeSail, Inc.
+// SPDX-FileContributor: Modified by LakeSail, Inc. in 2025-2026
 
-//! Helper module to check if a transaction can be committed in case of conflicting commits.
+//! Optimistic concurrency conflict detection for Delta Lake transactions.
 
 use std::collections::HashSet;
 
+use bytes::Bytes;
+use datafusion::common::ScalarValue;
+use datafusion::logical_expr::Expr;
+
+use super::clustering::{self, ClusteringCommitPlan};
+use super::effective_protocol_and_metadata_for_commit;
 use crate::delta_log::{LogStore, get_actions};
 use crate::spec::{
-    Action, Add, CommitAction, CommitConflictError, CommitInfo, DeltaError, DeltaOperation,
-    DeltaResult, IsolationLevel, LogicalFileKey, Metadata, Protocol, Remove, Transaction,
-    logical_file_key,
+    Action, Add, CLUSTERING_DOMAIN_NAME, CommitAction, CommitConflictError, CommitInfo, DeltaError,
+    DeltaOperation, DeltaResult, ExistingClusteringContext, IsolationLevel, LogicalFileKey,
+    Protocol, Remove, SaveMode, TableFeature, Transaction, logical_file_key,
 };
 use crate::table::DeltaSnapshot;
+use crate::transaction::PROTOCOL;
+use crate::transaction::partition_predicate::{
+    any_add_matches_partition_expr, any_add_matches_partition_keys,
+    any_remove_matches_partition_expr, extract_partition_predicate,
+    read_files_matching_partition_expr, read_files_matching_partition_keys,
+};
 
-/// A struct representing different attributes of current transaction needed for conflict detection.
-#[expect(unused)]
-pub(crate) struct TransactionInfo<'a> {
-    txn_id: String,
-    /// appIds that have been seen by the transaction
-    read_app_ids: HashSet<String>,
-    /// delta log actions that the transaction wants to commit (commit-only actions)
-    actions: &'a [CommitAction],
-    /// read snapshot used for the transaction
-    read_snapshot: &'a DeltaSnapshot,
-    /// Whether the transaction tainted the whole table
-    read_whole_table: bool,
+/// Describes what subset of table data a transaction read, used for optimistic
+/// concurrency conflict detection.
+#[derive(Debug, Clone, Default)]
+pub enum CommitReadScope {
+    /// Transaction did not read table data (e.g., blind append, metadata-only DDL, VACUUM).
+    #[default]
+    None,
+    /// Transaction read the entire table (e.g., full overwrite, TRUNCATE, RESTORE,
+    /// unpredicated DELETE/UPDATE/MERGE, ADD CONSTRAINT).
+    WholeTable,
+    /// Transaction read files matching a SQL predicate (enables partition-level concurrency).
+    Predicate(String),
+    /// Transaction read/overwrote a specific set of partition keys (e.g., dynamic partition overwrite).
+    PartitionKeys(HashSet<Vec<ScalarValue>>),
+    /// Transaction read a specific set of logical files (e.g., OPTIMIZE).
+    Files(HashSet<LogicalFileKey>),
 }
 
-impl<'a> TransactionInfo<'a> {
-    pub fn try_new(
-        read_snapshot: &'a DeltaSnapshot,
-        actions: &'a [CommitAction],
-        read_whole_table: bool,
-    ) -> DeltaResult<Self> {
-        let mut read_app_ids = HashSet::<String>::new();
-        for action in actions.iter() {
-            if let CommitAction::Txn(Transaction { app_id, .. }) = action {
-                read_app_ids.insert(app_id.clone());
-            }
-        }
-
-        Ok(Self::new(read_snapshot, actions, read_whole_table))
-    }
-
-    pub fn new(
-        read_snapshot: &'a DeltaSnapshot,
-        actions: &'a [CommitAction],
-        read_whole_table: bool,
+impl CommitReadScope {
+    /// Infer the default read scope from the transaction's actions and operation.
+    pub fn infer(
+        actions: &[CommitAction],
+        operation: &DeltaOperation,
+        reads_target_table: bool,
     ) -> Self {
-        let mut read_app_ids = HashSet::<String>::new();
-        for action in actions.iter() {
-            if let CommitAction::Txn(Transaction { app_id, .. }) = action {
-                read_app_ids.insert(app_id.clone());
+        if crate::transaction::CommitData::is_blind_append(actions, operation, reads_target_table) {
+            return Self::None;
+        }
+        match operation {
+            DeltaOperation::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            } => Self::WholeTable,
+            DeltaOperation::Create { .. }
+            | DeltaOperation::SetTableProperties { .. }
+            | DeltaOperation::UnsetTableProperties { .. }
+            | DeltaOperation::AddColumns { .. }
+            | DeltaOperation::DropColumns { .. }
+            | DeltaOperation::RenameColumn { .. }
+            | DeltaOperation::ReplaceColumns { .. }
+            | DeltaOperation::AlterColumn { .. }
+            | DeltaOperation::DropConstraint { .. }
+            | DeltaOperation::VacuumStart { .. }
+            | DeltaOperation::VacuumEnd {}
+            | DeltaOperation::FileSystemCheck {} => Self::None,
+            DeltaOperation::Optimize { .. } => {
+                let files = actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        CommitAction::Remove(remove) => Some(logical_file_key(
+                            &remove.path,
+                            remove.deletion_vector.as_ref(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                Self::Files(files)
             }
+            DeltaOperation::Write { .. } if reads_target_table => Self::WholeTable,
+            DeltaOperation::Write {
+                mode: SaveMode::Append | SaveMode::Ignore | SaveMode::ErrorIfExists,
+                predicate: None,
+                ..
+            } => Self::None,
+            _ if operation.read_whole_table() => Self::WholeTable,
+            _ => match operation.read_predicate() {
+                Some(predicate) => Self::Predicate(predicate),
+                None => Self::WholeTable,
+            },
         }
-        Self {
-            txn_id: "".into(),
-            read_app_ids,
-            actions,
-            read_snapshot,
-            read_whole_table,
-        }
-    }
-
-    /// Whether the transaction changed the tables metadatas
-    pub fn metadata_changed(&self) -> bool {
-        self.actions
-            .iter()
-            .any(|a| matches!(a, CommitAction::Metadata(_)))
-    }
-
-    // TODO: properly handle predicates in the PhysicalPlan
-    // pub fn read_files(&self) -> Result<impl Iterator<Item = Add> + '_, CommitConflictError> {
-    //     use crate::datasource::files_matching_predicate;
-
-    //     if let Some(predicate) = &self.read_predicates {
-    //         Ok(Either::Left(
-    //             files_matching_predicate(self.read_snapshot.clone(), &[predicate.clone()])
-    //                 .map_err(|err| CommitConflictError::Predicate {
-    //                     source: Box::new(err),
-    //                 })?,
-    //         ))
-    //     } else {
-    //         Ok(Either::Right(
-    //             self.read_snapshot.iter().map(|f| f.add_action()),
-    //         ))
-    //     }
-    // }
-
-    /// Files read by the transaction
-    pub fn read_files(&self) -> Result<impl Iterator<Item = Add> + '_, CommitConflictError> {
-        Ok(self.read_snapshot.adds().iter().cloned())
-    }
-
-    /// Whether the whole table was read during the transaction
-    pub fn read_whole_table(&self) -> bool {
-        self.read_whole_table
-    }
-
-    pub fn protocol_action(&self) -> Option<&Protocol> {
-        self.actions.iter().find_map(|a| match a {
-            CommitAction::Protocol(p) => Some(p),
-            _ => None,
-        })
-    }
-
-    pub fn metadata_action(&self) -> Option<&Metadata> {
-        self.actions.iter().find_map(|a| match a {
-            CommitAction::Metadata(m) => Some(m),
-            _ => None,
-        })
-    }
-
-    pub fn domain_metadata_domains(&self) -> HashSet<String> {
-        self.actions
-            .iter()
-            .filter_map(|action| match action {
-                CommitAction::DomainMetadata(domain_metadata) => {
-                    Some(domain_metadata.domain.clone())
-                }
-                _ => None,
-            })
-            .collect()
     }
 }
 
-/// Summary of the Winning commit against which we want to check the conflict
+/// Summary of an already-committed winning version against which we check conflicts.
 #[derive(Debug)]
 pub(crate) struct WinningCommitSummary {
     pub actions: Vec<Action>,
@@ -147,413 +120,521 @@ impl WinningCommitSummary {
 
         let commit_log_bytes = log_store.read_commit_entry(winning_commit_version).await?;
         match commit_log_bytes {
-            Some(bytes) => {
-                let actions = get_actions(winning_commit_version, &bytes)?
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                let commit_info = actions
-                    .iter()
-                    .find(|action| matches!(action, Action::CommitInfo(_)))
-                    .map(|action| match action {
-                        Action::CommitInfo(info) => info.clone(),
-                        _ => unreachable!(),
-                    });
-
-                Ok(Self {
-                    actions,
-                    commit_info,
-                })
-            }
+            Some(bytes) => Self::try_from_bytes(winning_commit_version, &bytes),
             None => Err(DeltaError::MissingVersion),
         }
     }
 
-    pub fn metadata_updates(&self) -> Vec<Metadata> {
-        self.actions
-            .iter()
-            .cloned()
-            .filter_map(|action| match action {
-                Action::Metadata(metadata) => Some(metadata),
-                _ => None,
-            })
-            .collect()
+    /// Creates the summary from the content of the commit file of the winning commit.
+    pub fn try_from_bytes(winning_commit_version: i64, bytes: &Bytes) -> DeltaResult<Self> {
+        let actions = get_actions(winning_commit_version, bytes)?;
+        let commit_info = actions.iter().find_map(|action| match action {
+            Action::CommitInfo(info) => Some(info.clone()),
+            _ => None,
+        });
+
+        Ok(Self {
+            actions,
+            commit_info,
+        })
     }
 
-    pub fn app_level_transactions(&self) -> HashSet<String> {
+    pub fn has_metadata_updates(&self) -> bool {
         self.actions
             .iter()
-            .cloned()
-            .filter_map(|action| match action {
-                Action::Txn(txn) => Some(txn.app_id),
-                _ => None,
-            })
-            .collect()
+            .any(|action| matches!(action, Action::Metadata(_)))
     }
 
-    pub fn protocol(&self) -> Vec<Protocol> {
-        self.actions
-            .iter()
-            .cloned()
-            .filter_map(|action| match action {
-                Action::Protocol(protocol) => Some(protocol),
-                _ => None,
-            })
-            .collect()
+    pub fn app_level_transactions(&self) -> impl Iterator<Item = &str> + '_ {
+        self.actions.iter().filter_map(|action| match action {
+            Action::Txn(txn) => Some(txn.app_id.as_str()),
+            _ => None,
+        })
     }
 
-    pub fn domain_metadata_domains(&self) -> HashSet<String> {
-        self.actions
-            .iter()
-            .cloned()
-            .filter_map(|action| match action {
-                Action::DomainMetadata(domain_metadata) => Some(domain_metadata.domain),
-                _ => None,
-            })
-            .collect()
+    pub fn protocols(&self) -> impl Iterator<Item = &Protocol> + '_ {
+        self.actions.iter().filter_map(|action| match action {
+            Action::Protocol(protocol) => Some(protocol),
+            _ => None,
+        })
     }
 
-    pub fn removed_files(&self) -> Vec<Remove> {
-        self.actions
-            .iter()
-            .cloned()
-            .filter_map(|action| match action {
-                Action::Remove(remove) => Some(remove),
-                _ => None,
-            })
-            .collect()
+    pub fn domain_metadata_domains(&self) -> impl Iterator<Item = &str> + '_ {
+        self.actions.iter().filter_map(|action| match action {
+            Action::DomainMetadata(domain_metadata) => Some(domain_metadata.domain.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn removed_files(&self) -> impl Iterator<Item = &Remove> + '_ {
+        self.actions.iter().filter_map(|action| match action {
+            Action::Remove(remove) => Some(remove),
+            _ => None,
+        })
     }
 
     pub fn added_files(&self) -> Vec<Add> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Add(add) => Some(add),
+                Action::Add(add) => Some(add.clone()),
                 _ => None,
             })
             .collect()
     }
 
-    pub fn blind_append_added_files(&self) -> Vec<Add> {
-        if self.is_blind_append().unwrap_or(false) {
-            self.added_files()
-        } else {
-            vec![]
-        }
-    }
-
-    pub fn changed_data_added_files(&self) -> Vec<Add> {
-        if self.is_blind_append().unwrap_or(false) {
-            vec![]
-        } else {
-            self.added_files()
-        }
-    }
-
-    pub fn is_blind_append(&self) -> Option<bool> {
+    pub fn is_blind_append(&self) -> bool {
         self.commit_info
             .as_ref()
-            .map(|opt| opt.is_blind_append.unwrap_or(false))
+            .and_then(|info| info.is_blind_append)
+            .unwrap_or(false)
     }
 }
 
-/// Checks if a failed commit may be committed after a conflicting winning commit
-pub(crate) struct ConflictChecker<'a> {
-    /// transaction information for current transaction at start of check
-    txn_info: TransactionInfo<'a>,
-    /// Summary of the transaction, that has been committed ahead of the current transaction
-    winning_commit_summary: WinningCommitSummary,
-    /// Isolation level for the current transaction
-    isolation_level: IsolationLevel,
+/// Pre-resolved read scope compiled once per transaction before checking one or more
+/// intervening winning commits.
+enum ResolvedReadScope<'a> {
+    None,
+    WholeTable,
+    Files(&'a HashSet<LogicalFileKey>),
+    PartitionExpr {
+        expr: Expr,
+        read_files: Option<HashSet<LogicalFileKey>>,
+    },
+    PartitionKeys {
+        keys: &'a HashSet<Vec<ScalarValue>>,
+        read_files: Option<HashSet<LogicalFileKey>>,
+    },
 }
 
-impl<'a> ConflictChecker<'a> {
-    pub fn new(
-        transaction_info: TransactionInfo<'a>,
-        winning_commit_summary: WinningCommitSummary,
-        operation: Option<&DeltaOperation>,
-    ) -> ConflictChecker<'a> {
-        let isolation_level = operation
-            .and_then(|op| {
-                if can_downgrade_to_snapshot_isolation(
-                    &winning_commit_summary.actions,
-                    op,
-                    &transaction_info
-                        .read_snapshot
-                        .table_properties()
-                        .isolation_level(),
-                ) {
-                    Some(IsolationLevel::SnapshotIsolation)
-                } else {
-                    None
+impl<'a> ResolvedReadScope<'a> {
+    fn resolve(read_snapshot: &DeltaSnapshot, scope: &'a CommitReadScope) -> Self {
+        match scope {
+            CommitReadScope::None => Self::None,
+            CommitReadScope::WholeTable => Self::WholeTable,
+            CommitReadScope::Files(files) => Self::Files(files),
+            CommitReadScope::Predicate(predicate_sql) => {
+                match extract_partition_predicate(read_snapshot, predicate_sql) {
+                    Some(expr) => {
+                        let read_files = read_snapshot
+                            .load_config()
+                            .require_files
+                            .then(|| read_files_matching_partition_expr(read_snapshot, &expr));
+                        Self::PartitionExpr { expr, read_files }
+                    }
+                    // Conservatively treat unpartitioned tables or unprunable predicates as WholeTable.
+                    None => Self::WholeTable,
                 }
-            })
-            .unwrap_or_else(|| {
-                transaction_info
-                    .read_snapshot
-                    .table_properties()
-                    .isolation_level()
-            });
+            }
+            CommitReadScope::PartitionKeys(keys) => {
+                let read_files = read_snapshot
+                    .load_config()
+                    .require_files
+                    .then(|| read_files_matching_partition_keys(read_snapshot, keys));
+                Self::PartitionKeys { keys, read_files }
+            }
+        }
+    }
+}
+
+/// Precompiled conflict checker for a transaction.
+///
+/// Precomputes the transaction's effective isolation level, partition predicate, read-file set,
+/// deleted-file set, app-transaction dependencies, and domain-metadata domains once so checking
+/// across multiple intervening commits avoids redundant SQL parsing, snapshot scans, and allocations.
+pub(crate) struct PreparedConflictChecker<'a> {
+    read_snapshot: &'a DeltaSnapshot,
+    actions: &'a [CommitAction],
+    operation: Option<&'a DeltaOperation>,
+    isolation_level: IsolationLevel,
+    metadata_changed: bool,
+    has_protocol_action: bool,
+    read_app_ids: HashSet<&'a str>,
+    txn_domains: HashSet<&'a str>,
+    txn_deleted_files: HashSet<LogicalFileKey>,
+    resolved_scope: ResolvedReadScope<'a>,
+}
+
+impl<'a> PreparedConflictChecker<'a> {
+    pub fn new(
+        read_snapshot: &'a DeltaSnapshot,
+        actions: &'a [CommitAction],
+        read_scope: &'a CommitReadScope,
+        operation: Option<&'a DeltaOperation>,
+    ) -> Self {
+        let table_isolation_level =
+            effective_protocol_and_metadata_for_commit(actions, Some(read_snapshot))
+                .map(|(_, metadata)| {
+                    crate::spec::TableProperties::from(metadata.configuration().iter())
+                        .isolation_level()
+                })
+                .unwrap_or_else(|| read_snapshot.table_properties().isolation_level());
+        let isolation_level = operation
+            .map(|op| effective_isolation_level(actions, op, table_isolation_level))
+            .unwrap_or(table_isolation_level);
+
+        let mut metadata_changed = false;
+        let mut has_protocol_action = false;
+        let mut read_app_ids = HashSet::new();
+        let mut txn_domains = HashSet::new();
+        let mut txn_deleted_files = HashSet::new();
+
+        for action in actions {
+            match action {
+                CommitAction::Metadata(_) => metadata_changed = true,
+                CommitAction::Protocol(_) => has_protocol_action = true,
+                CommitAction::Txn(Transaction { app_id, .. }) => {
+                    read_app_ids.insert(app_id.as_str());
+                }
+                CommitAction::DomainMetadata(dm) => {
+                    txn_domains.insert(dm.domain.as_str());
+                }
+                CommitAction::Remove(remove) => {
+                    txn_deleted_files.insert(logical_file_key(
+                        &remove.path,
+                        remove.deletion_vector.as_ref(),
+                    ));
+                }
+                CommitAction::CommitInfo(_) | CommitAction::Add(_) | CommitAction::Cdc(_) => {}
+            }
+        }
+
+        let resolved_scope = ResolvedReadScope::resolve(read_snapshot, read_scope);
 
         Self {
-            txn_info: transaction_info,
-            winning_commit_summary,
+            read_snapshot,
+            actions,
+            operation,
             isolation_level,
+            metadata_changed,
+            has_protocol_action,
+            read_app_ids,
+            txn_domains,
+            txn_deleted_files,
+            resolved_scope,
         }
     }
 
-    /// This function checks conflict of the `initial_current_transaction_info` against the
-    /// `winning_commit_version` and returns an updated [`TransactionInfo`] that represents
-    /// the transaction as if it had started while reading the `winning_commit_version`.
-    pub fn check_conflicts(&self) -> Result<(), CommitConflictError> {
-        self.check_protocol_compatibility()?;
-        self.check_no_metadata_updates()?;
-        self.check_no_domain_metadata_conflicts()?;
-        self.check_for_added_files_that_should_have_been_read_by_current_txn()?;
-        self.check_for_deleted_files_against_current_txn_read_files()?;
-        self.check_for_deleted_files_against_current_txn_deleted_files()?;
-        self.check_for_updated_application_transaction_ids_that_current_txn_depends_on()?;
+    /// Check conflicts of this transaction against a single winning commit.
+    pub fn check_winning_commit(
+        &self,
+        winning: &WinningCommitSummary,
+    ) -> Result<(), CommitConflictError> {
+        self.check_protocol_compatibility(winning)?;
+        self.check_no_metadata_updates(winning)?;
+        self.check_no_domain_metadata_conflicts(winning)?;
+        self.check_app_transaction_conflicts(winning)?;
+        self.check_added_files(winning)?;
+        self.check_deleted_read_files(winning)?;
+        self.check_deleted_deleted_files(winning)?;
         Ok(())
     }
 
-    /// Asserts that the client is up to date with the protocol and is allowed
-    /// to read and write against the protocol set by the committed transaction.
-    fn check_protocol_compatibility(&self) -> Result<(), CommitConflictError> {
-        for p in self.winning_commit_summary.protocol() {
-            let (win_read, curr_read) = (
-                p.min_reader_version(),
-                self.txn_info.read_snapshot.protocol().min_reader_version(),
-            );
-            let (win_write, curr_write) = (
-                p.min_writer_version(),
-                self.txn_info.read_snapshot.protocol().min_writer_version(),
-            );
-            if curr_read < win_read || win_write < curr_write {
+    fn check_protocol_compatibility(
+        &self,
+        winning: &WinningCommitSummary,
+    ) -> Result<(), CommitConflictError> {
+        let mut saw_protocol = false;
+        let read_protocol = self.read_snapshot.protocol();
+        for p in winning.protocols() {
+            saw_protocol = true;
+            if let Err(err) = PROTOCOL.can_write_to_protocol(p) {
+                return Err(CommitConflictError::ProtocolChanged(err.to_string()));
+            }
+            let (win_read, curr_read) =
+                (p.min_reader_version(), read_protocol.min_reader_version());
+            let (win_write, curr_write) =
+                (p.min_writer_version(), read_protocol.min_writer_version());
+            if curr_read < win_read || curr_write < win_write {
                 return Err(CommitConflictError::ProtocolChanged(format!(
                     "required read/write {win_read}/{win_write}, current read/write {curr_read}/{curr_write}"
                 )));
-            };
-        }
-        if !self.winning_commit_summary.protocol().is_empty() {
-            if let Some(txn_protocol) = self.txn_info.protocol_action() {
-                let wins = self.winning_commit_summary.protocol();
-                if wins.iter().any(|p| p != txn_protocol) {
-                    return Err(CommitConflictError::ProtocolChanged(
-                        "protocol changed".into(),
-                    ));
-                }
-            } else {
+            }
+            if self.has_protocol_action || p != read_protocol {
                 return Err(CommitConflictError::ProtocolChanged(
                     "protocol changed".into(),
                 ));
             }
-        };
+        }
+        let _ = saw_protocol;
         Ok(())
     }
 
-    /// Check if the committed transaction has changed metadata.
-    fn check_no_metadata_updates(&self) -> Result<(), CommitConflictError> {
-        // Fail if the metadata is different than what the txn read.
-        if !self.winning_commit_summary.metadata_updates().is_empty() {
-            if let Some(txn_metadata) = self.txn_info.metadata_action() {
-                let wins = self.winning_commit_summary.metadata_updates();
-                if wins.iter().any(|m| m != txn_metadata) {
-                    return Err(CommitConflictError::MetadataChanged);
-                }
-            } else {
-                return Err(CommitConflictError::MetadataChanged);
+    fn check_no_metadata_updates(
+        &self,
+        winning: &WinningCommitSummary,
+    ) -> Result<(), CommitConflictError> {
+        // Any metadata update in a winning commit conflicts with concurrent transactions
+        // (including when both transactions update metadata, e.g. identity high-water marks).
+        if winning.has_metadata_updates() {
+            return Err(CommitConflictError::MetadataChanged);
+        }
+        Ok(())
+    }
+
+    fn check_no_domain_metadata_conflicts(
+        &self,
+        winning: &WinningCommitSummary,
+    ) -> Result<(), CommitConflictError> {
+        let mut winning_has_clustering = false;
+        for domain in winning.domain_metadata_domains() {
+            if self.txn_domains.contains(domain) {
+                return Err(CommitConflictError::ConcurrentDomainMetadata(
+                    domain.to_owned(),
+                ));
+            }
+            if domain == CLUSTERING_DOMAIN_NAME {
+                winning_has_clustering = true;
             }
         }
+
+        if winning_has_clustering {
+            self.check_clustering_domain_metadata_conflict(winning)?;
+        }
+
         Ok(())
     }
 
-    fn check_no_domain_metadata_conflicts(&self) -> Result<(), CommitConflictError> {
-        let txn_domains = self.txn_info.domain_metadata_domains();
-        if txn_domains.is_empty() {
+    fn check_clustering_domain_metadata_conflict(
+        &self,
+        winning: &WinningCommitSummary,
+    ) -> Result<(), CommitConflictError> {
+        let read_snapshot = self.read_snapshot;
+        let Some((protocol, metadata)) =
+            effective_protocol_and_metadata_for_commit(self.actions, Some(read_snapshot))
+        else {
             return Ok(());
+        };
+        let is_clustered = read_snapshot
+            .protocol()
+            .supports_writer_feature(&TableFeature::Clustering)
+            || protocol.supports_writer_feature(&TableFeature::Clustering);
+        let local_adds_files_to_clustered_table = is_clustered
+            && self
+                .actions
+                .iter()
+                .any(|action| matches!(action, CommitAction::Add(_)));
+        if local_adds_files_to_clustered_table {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                CLUSTERING_DOMAIN_NAME.to_string(),
+            ));
         }
 
-        let winning_domains = self.winning_commit_summary.domain_metadata_domains();
-        if let Some(domain) = txn_domains.intersection(&winning_domains).next() {
-            Err(CommitConflictError::ConcurrentDomainMetadata(
-                (*domain).clone(),
-            ))
+        let Some(operation) = self.operation else {
+            return Ok(());
+        };
+        if is_clustered && matches!(operation, DeltaOperation::Create { .. }) {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                CLUSTERING_DOMAIN_NAME.to_string(),
+            ));
+        }
+        let Ok(schema) = metadata.parse_schema() else {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                CLUSTERING_DOMAIN_NAME.to_string(),
+            ));
+        };
+        let existing_schema = read_snapshot.metadata().parse_schema().ok();
+        let existing_mode = read_snapshot.effective_column_mapping_mode();
+        let check_plan = |ctx: &ExistingClusteringContext<'_>| {
+            if matches!(
+                clustering::plan_clustering_commit(
+                    Some(ctx),
+                    self.actions,
+                    protocol,
+                    metadata,
+                    &schema,
+                    operation,
+                ),
+                Ok(ClusteringCommitPlan::KeepExisting)
+            ) {
+                Ok(())
+            } else {
+                Err(CommitConflictError::ConcurrentDomainMetadata(
+                    CLUSTERING_DOMAIN_NAME.to_string(),
+                ))
+            }
+        };
+
+        let read_ctx = ExistingClusteringContext {
+            protocol: read_snapshot.protocol(),
+            domain_metadata: read_snapshot.domain_metadata(),
+            schema: existing_schema.as_ref().map(|s| (s, existing_mode)),
+        };
+        check_plan(&read_ctx)?;
+
+        let mut post_winning_domains = read_snapshot.domain_metadata().clone();
+        for action in &winning.actions {
+            if let Action::DomainMetadata(domain) = action
+                && domain.domain == CLUSTERING_DOMAIN_NAME
+            {
+                if domain.removed {
+                    post_winning_domains.remove(&domain.domain);
+                } else {
+                    post_winning_domains.insert(domain.domain.clone(), domain.clone());
+                }
+            }
+        }
+        let winning_protocol = winning
+            .protocols()
+            .last()
+            .unwrap_or_else(|| read_snapshot.protocol());
+        let winning_ctx = ExistingClusteringContext {
+            protocol: winning_protocol,
+            domain_metadata: &post_winning_domains,
+            schema: existing_schema.as_ref().map(|s| (s, existing_mode)),
+        };
+        check_plan(&winning_ctx)
+    }
+
+    fn check_app_transaction_conflicts(
+        &self,
+        winning: &WinningCommitSummary,
+    ) -> Result<(), CommitConflictError> {
+        if self.read_app_ids.is_empty() {
+            return Ok(());
+        }
+        if winning
+            .app_level_transactions()
+            .any(|app_id| self.read_app_ids.contains(app_id))
+        {
+            Err(CommitConflictError::ConcurrentTransaction)
         } else {
             Ok(())
         }
     }
 
-    /// Check if the new files added by the already committed transactions
-    /// should have been read by the current transaction.
-    fn check_for_added_files_that_should_have_been_read_by_current_txn(
-        &self,
-    ) -> Result<(), CommitConflictError> {
-        // Skip check, if the operation can be downgraded to snapshot isolation
-        if matches!(self.isolation_level, IsolationLevel::SnapshotIsolation) {
+    fn check_added_files(&self, winning: &WinningCommitSummary) -> Result<(), CommitConflictError> {
+        if matches!(self.isolation_level, IsolationLevel::SnapshotIsolation)
+            || matches!(self.resolved_scope, ResolvedReadScope::None)
+        {
             return Ok(());
         }
 
-        // Fail if new files have been added that the txn should have read.
-        let added_files_to_check = match self.isolation_level {
-            IsolationLevel::WriteSerializable if !self.txn_info.metadata_changed() => {
-                // don't conflict with blind appends
-                self.winning_commit_summary.changed_data_added_files()
+        // Under WriteSerializable (when metadata didn't change), blind appends do not conflict.
+        if matches!(self.isolation_level, IsolationLevel::WriteSerializable)
+            && !self.metadata_changed
+            && winning.is_blind_append()
+        {
+            return Ok(());
+        }
+
+        let added_files = winning.added_files();
+        if added_files.is_empty() {
+            return Ok(());
+        }
+
+        let has_matching_added_file = match &self.resolved_scope {
+            ResolvedReadScope::None => false,
+            ResolvedReadScope::WholeTable | ResolvedReadScope::Files(_) => true,
+            ResolvedReadScope::PartitionExpr { expr, .. } => {
+                any_add_matches_partition_expr(self.read_snapshot, &added_files, expr)
             }
-            IsolationLevel::Serializable | IsolationLevel::WriteSerializable => {
-                let mut files = self.winning_commit_summary.changed_data_added_files();
-                files.extend(self.winning_commit_summary.blind_append_added_files());
-                files
+            ResolvedReadScope::PartitionKeys { keys, .. } => {
+                any_add_matches_partition_keys(self.read_snapshot, &added_files, keys)
             }
-            IsolationLevel::SnapshotIsolation => vec![],
         };
 
-        // TODO: properly handle predicate
-        // let added_files_matching_predicates = if let (Some(predicate), false) = (
-        //     &self.txn_info.read_predicates,
-        //     self.txn_info.read_whole_table(),
-        // ) {
-        //     let arrow_schema = self.txn_info.read_snapshot.arrow_schema().map_err(|err| {
-        //         CommitConflictError::CorruptedState {
-        //             source: Box::new(err),
-        //         }
-        //     })?;
-        //     let partition_columns = &self.txn_info.read_snapshot.metadata().partition_columns();
-        //     AddContainer::new(&added_files_to_check, partition_columns, arrow_schema)
-        //         .predicate_matches(predicate.clone())
-        //         .map_err(|err| CommitConflictError::Predicate {
-        //             source: Box::new(err),
-        //         })?
-        //         .cloned()
-        //         .collect::<Vec<_>>()
-        // } else if self.txn_info.read_whole_table() {
-        //     added_files_to_check
-        // } else {
-        //     vec![]
-        // };
-
-        let added_files_matching_predicates = if self.txn_info.read_whole_table() {
-            added_files_to_check
-        } else {
-            vec![]
-        };
-
-        if !added_files_matching_predicates.is_empty() {
+        if has_matching_added_file {
             Err(CommitConflictError::ConcurrentAppend)
         } else {
             Ok(())
         }
     }
 
-    /// Check if [Remove] actions added by already committed transactions
-    /// conflicts with files read by the current transaction.
-    fn check_for_deleted_files_against_current_txn_read_files(
+    fn check_deleted_read_files(
         &self,
+        winning: &WinningCommitSummary,
     ) -> Result<(), CommitConflictError> {
-        // Fail if files have been deleted that the txn read.
-        let read_file_keys: HashSet<LogicalFileKey> = self
-            .txn_info
-            .read_files()?
-            .map(|f| logical_file_key(&f.path, f.deletion_vector.as_ref()))
-            .collect();
-        let deleted_read_overlap = self
-            .winning_commit_summary
-            .removed_files()
-            .iter()
-            .find(|&f| {
+        let mut removed = winning.removed_files().peekable();
+        if removed.peek().is_none() {
+            return Ok(());
+        }
+
+        let conflict = match &self.resolved_scope {
+            ResolvedReadScope::None => false,
+            ResolvedReadScope::WholeTable => true,
+            ResolvedReadScope::Files(read_file_keys) => removed.any(|f| {
                 read_file_keys.contains(&logical_file_key(&f.path, f.deletion_vector.as_ref()))
-            })
-            .cloned();
-        if deleted_read_overlap.is_some()
-            || (!self.winning_commit_summary.removed_files().is_empty()
-                && self.txn_info.read_whole_table())
-        {
+            }),
+            ResolvedReadScope::PartitionExpr {
+                expr,
+                read_files: Some(read_file_keys),
+            } => {
+                let _ = expr;
+                removed.any(|f| {
+                    read_file_keys.contains(&logical_file_key(&f.path, f.deletion_vector.as_ref()))
+                })
+            }
+            ResolvedReadScope::PartitionExpr {
+                expr,
+                read_files: None,
+            } => {
+                let removed_refs: Vec<&Remove> = removed.collect();
+                any_remove_matches_partition_expr(self.read_snapshot, &removed_refs, expr)
+            }
+            ResolvedReadScope::PartitionKeys {
+                read_files: Some(read_file_keys),
+                ..
+            } => removed.any(|f| {
+                read_file_keys.contains(&logical_file_key(&f.path, f.deletion_vector.as_ref()))
+            }),
+            ResolvedReadScope::PartitionKeys {
+                read_files: None, ..
+            } => true,
+        };
+
+        if conflict {
             Err(CommitConflictError::ConcurrentDeleteRead)
         } else {
             Ok(())
         }
     }
 
-    /// Check if [Remove] actions added by already committed transactions conflicts
-    /// with [Remove] actions this transaction is trying to add.
-    fn check_for_deleted_files_against_current_txn_deleted_files(
+    fn check_deleted_deleted_files(
         &self,
+        winning: &WinningCommitSummary,
     ) -> Result<(), CommitConflictError> {
-        // Fail if a file is deleted twice.
-        let txn_deleted_files: HashSet<LogicalFileKey> = self
-            .txn_info
-            .actions
-            .iter()
-            .cloned()
-            .filter_map(|action| match action {
-                CommitAction::Remove(remove) => Some(logical_file_key(
-                    &remove.path,
-                    remove.deletion_vector.as_ref(),
-                )),
-                _ => None,
-            })
-            .collect();
-        let winning_deleted_files: HashSet<LogicalFileKey> = self
-            .winning_commit_summary
-            .removed_files()
-            .iter()
-            .map(|r| logical_file_key(&r.path, r.deletion_vector.as_ref()))
-            .collect();
-        let intersection: HashSet<&LogicalFileKey> = txn_deleted_files
-            .intersection(&winning_deleted_files)
-            .collect();
-
-        if !intersection.is_empty() {
-            Err(CommitConflictError::ConcurrentDeleteDelete)
-        } else {
-            Ok(())
+        if self.txn_deleted_files.is_empty() {
+            return Ok(());
         }
-    }
-
-    /// Checks if the winning transaction corresponds to some AppId on which
-    /// current transaction also depends.
-    fn check_for_updated_application_transaction_ids_that_current_txn_depends_on(
-        &self,
-    ) -> Result<(), CommitConflictError> {
-        // Fail if the appIds seen by the current transaction has been updated by the winning
-        // transaction i.e. the winning transaction have [Txn] corresponding to
-        // some appId on which current transaction depends on. Example - This can happen when
-        // multiple instances of the same streaming query are running at the same time.
-        let winning_txns = self.winning_commit_summary.app_level_transactions();
-        let txn_overlap: HashSet<&String> = winning_txns
-            .intersection(&self.txn_info.read_app_ids)
-            .collect();
-        if !txn_overlap.is_empty() {
-            Err(CommitConflictError::ConcurrentTransaction)
+        if winning.removed_files().any(|r| {
+            self.txn_deleted_files
+                .contains(&logical_file_key(&r.path, r.deletion_vector.as_ref()))
+        }) {
+            Err(CommitConflictError::ConcurrentDeleteDelete)
         } else {
             Ok(())
         }
     }
 }
 
-// implementation and comments adopted from
-// https://github.com/delta-io/delta/blob/1c18c1d972e37d314711b3a485e6fb7c98fce96d/core/src/main/scala/org/apache/spark/sql/delta/OptimisticTransaction.scala#L1268
+/// Compute the effective isolation level for a transaction, downgrading to
+/// `SnapshotIsolation` when safe (e.g., no-data-change operations like `OPTIMIZE`
+/// or empty commits without metadata/protocol/txn/domainMetadata actions).
+pub(crate) fn effective_isolation_level(
+    actions: &[CommitAction],
+    operation: &DeltaOperation,
+    table_isolation_level: IsolationLevel,
+) -> IsolationLevel {
+    if can_downgrade_to_snapshot_isolation(actions, operation, &table_isolation_level) {
+        IsolationLevel::SnapshotIsolation
+    } else {
+        table_isolation_level
+    }
+}
+
+// Implementation and comments adopted from Delta Spark:
+// `OptimisticTransaction.scala` / `TransactionHelper.scala` (`canDowngradeToSnapshotIsolation`).
 //
 // For no-data-change transactions such as OPTIMIZE/Auto Compaction/ZorderBY, we can
 // change the isolation level to SnapshotIsolation. SnapshotIsolation allows reduced conflict
-// detection by skipping the
-// [ConflictChecker::check_for_added_files_that_should_have_been_read_by_current_txn] check i.e.
-// don't worry about concurrent appends.
+// detection by skipping the concurrent-append check.
 //
-// We can also use SnapshotIsolation for empty transactions. e.g. consider a commit:
-// t0 - Initial state of table
-// t1 - Q1, Q2 starts
-// t2 - Q1 commits
-// t3 - Q2 is empty and wants to commit.
-// In this scenario, we can always allow Q2 to commit without worrying about new files
-// generated by Q1.
-//
-// The final order which satisfies both Serializability and WriteSerializability is: Q2, Q1
-// Note that Metadata only update transactions shouldn't be considered empty. If Q2 above has
-// a Metadata update (say schema change/identity column high watermark update), then Q2 can't
-// be moved above Q1 in the final SERIALIZABLE order. This is because if Q2 is moved above Q1,
-// then Q1 should see the updates from Q2 - which actually didn't happen.
+// We can also use SnapshotIsolation for empty transactions. Metadata-only update transactions
+// are NOT considered empty because moving them before a concurrent write changes what schema or
+// properties the concurrent write should have observed.
 pub(super) fn can_downgrade_to_snapshot_isolation<'a>(
-    actions: impl IntoIterator<Item = &'a Action>,
+    actions: impl IntoIterator<Item = &'a CommitAction>,
     operation: &DeltaOperation,
     isolation_level: &IsolationLevel,
 ) -> bool {
@@ -561,20 +642,506 @@ pub(super) fn can_downgrade_to_snapshot_isolation<'a>(
     let mut has_non_file_actions = false;
     for action in actions {
         match action {
-            Action::Add(act) if act.data_change => data_changed = true,
-            Action::Remove(rem) if rem.data_change => data_changed = true,
-            _ => has_non_file_actions = true,
+            CommitAction::CommitInfo(_) => {}
+            CommitAction::Add(act) => data_changed |= act.data_change,
+            CommitAction::Remove(rem) => data_changed |= rem.data_change,
+            CommitAction::Cdc(cdc) => data_changed |= cdc.data_change,
+            CommitAction::Protocol(_)
+            | CommitAction::Metadata(_)
+            | CommitAction::Txn(_)
+            | CommitAction::DomainMetadata(_) => {
+                has_non_file_actions = true;
+            }
         }
     }
 
     if has_non_file_actions {
-        // if Non-file-actions are present (e.g. METADATA etc.), then don't downgrade the isolation level.
         return false;
     }
 
     match isolation_level {
         IsolationLevel::Serializable => !data_changed,
         IsolationLevel::WriteSerializable => !data_changed && !operation.changes_data(),
-        IsolationLevel::SnapshotIsolation => false, // already at snapshot isolation; no downgrade needed
+        IsolationLevel::SnapshotIsolation => false, // already at snapshot isolation
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use object_store::memory::InMemory;
+    use url::Url;
+
+    use super::*;
+    use crate::delta_log::{StorageConfig, default_logstore};
+    use crate::spec::{DataType, Metadata, StructField, StructType, TableFeature};
+    use crate::transaction::CommitBuilder;
+
+    async fn create_test_snapshot(
+        partition_columns: Vec<String>,
+        isolation_level: IsolationLevel,
+        adds: Vec<Add>,
+    ) -> Arc<DeltaSnapshot> {
+        let store = Arc::new(InMemory::new());
+        let log_store = default_logstore(
+            store.clone(),
+            store,
+            &Url::parse("memory:///").unwrap(),
+            &StorageConfig,
+        );
+        let mut fields = vec![StructField::not_null("id", DataType::LONG)];
+        for col_name in &partition_columns {
+            fields.push(StructField::nullable(col_name.clone(), DataType::INTEGER));
+        }
+        let mut config = HashMap::new();
+        config.insert(
+            "delta.isolationLevel".to_string(),
+            isolation_level.as_ref().to_string(),
+        );
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new(fields).unwrap(),
+            partition_columns,
+            0,
+            config,
+        )
+        .unwrap();
+        let protocol = Protocol::new(1, 2, None, None);
+        let mut actions = vec![
+            CommitAction::Protocol(protocol.clone()),
+            CommitAction::Metadata(metadata.clone()),
+        ];
+        actions.extend(adds.into_iter().map(CommitAction::Add));
+        CommitBuilder::default()
+            .with_actions(actions)
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: "memory:///".to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await
+            .unwrap()
+            .snapshot
+            .unwrap();
+        Arc::new(
+            DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), Some(0), None)
+                .await
+                .unwrap(),
+        )
+    }
+
+    fn test_add(path: &str, p: Option<&str>, data_change: bool) -> Add {
+        let mut partition_values = HashMap::new();
+        if let Some(p_val) = p {
+            partition_values.insert("p".to_string(), Some(p_val.to_string()));
+        }
+        Add {
+            path: path.to_string(),
+            partition_values,
+            size: 100,
+            modification_time: 1,
+            data_change,
+            stats: None,
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+            commit_version: None,
+            commit_timestamp: None,
+        }
+    }
+
+    fn test_remove(path: &str, p: Option<&str>, data_change: bool) -> Remove {
+        let mut partition_values = HashMap::new();
+        if let Some(p_val) = p {
+            partition_values.insert("p".to_string(), Some(p_val.to_string()));
+        }
+        Remove {
+            path: path.to_string(),
+            data_change,
+            deletion_timestamp: Some(1),
+            extended_file_metadata: Some(true),
+            partition_values: (!partition_values.is_empty()).then_some(partition_values),
+            size: Some(100),
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            stats: None,
+        }
+    }
+
+    fn winning_summary(actions: Vec<Action>, is_blind_append: bool) -> WinningCommitSummary {
+        let commit_info = CommitInfo {
+            is_blind_append: Some(is_blind_append),
+            ..Default::default()
+        };
+        WinningCommitSummary {
+            actions,
+            commit_info: Some(commit_info),
+        }
+    }
+
+    #[test]
+    fn downgrade_to_snapshot_isolation_ignores_commit_info_and_handles_optimize() {
+        let optimize_op = DeltaOperation::Optimize { predicate: None };
+        let actions = vec![
+            CommitAction::CommitInfo(CommitInfo::default()),
+            CommitAction::Add(test_add("compacted.parquet", None, false)),
+            CommitAction::Remove(test_remove("old.parquet", None, false)),
+        ];
+        assert_eq!(
+            effective_isolation_level(&actions, &optimize_op, IsolationLevel::Serializable),
+            IsolationLevel::SnapshotIsolation
+        );
+        assert_eq!(
+            effective_isolation_level(&actions, &optimize_op, IsolationLevel::WriteSerializable),
+            IsolationLevel::SnapshotIsolation
+        );
+
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap(),
+            vec![],
+            0,
+            HashMap::new(),
+        )
+        .unwrap();
+        let actions_with_meta = vec![
+            CommitAction::CommitInfo(CommitInfo::default()),
+            CommitAction::Metadata(metadata),
+        ];
+        assert_eq!(
+            effective_isolation_level(
+                &actions_with_meta,
+                &optimize_op,
+                IsolationLevel::Serializable
+            ),
+            IsolationLevel::Serializable
+        );
+    }
+
+    #[tokio::test]
+    async fn protocol_upgrade_conflicts_on_writer_version_and_features() {
+        let snapshot = create_test_snapshot(vec![], IsolationLevel::Serializable, vec![]).await;
+        let current_actions = vec![CommitAction::Add(test_add("a.parquet", None, true))];
+        let scope = CommitReadScope::None;
+        let checker = PreparedConflictChecker::new(&snapshot, &current_actions, &scope, None);
+
+        let winning = winning_summary(
+            vec![Action::Protocol(Protocol::new(1, 5, None, None))],
+            false,
+        );
+        assert!(matches!(
+            checker.check_winning_commit(&winning),
+            Err(CommitConflictError::ProtocolChanged(_))
+        ));
+
+        let winning_v7 = winning_summary(
+            vec![Action::Protocol(Protocol::new(
+                3,
+                7,
+                Some(vec![TableFeature::DeletionVectors]),
+                Some(vec![TableFeature::DeletionVectors]),
+            ))],
+            false,
+        );
+        assert!(matches!(
+            checker.check_winning_commit(&winning_v7),
+            Err(CommitConflictError::ProtocolChanged(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn identical_metadata_updates_still_conflict() {
+        let snapshot =
+            create_test_snapshot(vec![], IsolationLevel::SnapshotIsolation, vec![]).await;
+        let same_metadata = snapshot.metadata().clone();
+        let current_actions = vec![
+            CommitAction::Metadata(same_metadata.clone()),
+            CommitAction::Add(test_add("a.parquet", None, true)),
+        ];
+        let scope = CommitReadScope::None;
+        let checker = PreparedConflictChecker::new(&snapshot, &current_actions, &scope, None);
+        let winning = winning_summary(vec![Action::Metadata(same_metadata)], false);
+        assert!(matches!(
+            checker.check_winning_commit(&winning),
+            Err(CommitConflictError::MetadataChanged)
+        ));
+    }
+
+    #[tokio::test]
+    async fn partitioned_delete_allows_disjoint_and_rejects_overlapping_by_isolation_level() {
+        let f1 = test_add("p=1/f1.parquet", Some("1"), true);
+        let f2 = test_add("p=2/f2.parquet", Some("2"), true);
+        let delete_p1 = DeltaOperation::Delete {
+            predicate: Some("p = 1".to_string()),
+        };
+        let current_actions = vec![CommitAction::Remove(test_remove(
+            "p=1/f1.parquet",
+            Some("1"),
+            true,
+        ))];
+        let scope = CommitReadScope::Predicate("p = 1".to_string());
+
+        for isolation in [
+            IsolationLevel::Serializable,
+            IsolationLevel::WriteSerializable,
+            IsolationLevel::SnapshotIsolation,
+        ] {
+            let snapshot = create_test_snapshot(
+                vec!["p".to_string()],
+                isolation,
+                vec![f1.clone(), f2.clone()],
+            )
+            .await;
+            let checker =
+                PreparedConflictChecker::new(&snapshot, &current_actions, &scope, Some(&delete_p1));
+
+            // 1. Disjoint blind append to p=2 -> always OK.
+            let win_append_p2 = winning_summary(
+                vec![Action::Add(test_add("p=2/new.parquet", Some("2"), true))],
+                true,
+            );
+            assert!(
+                checker.check_winning_commit(&win_append_p2).is_ok(),
+                "isolation={isolation:?}"
+            );
+
+            // 2. Overlapping blind append to p=1 -> conflict only under Serializable.
+            let win_append_p1 = winning_summary(
+                vec![Action::Add(test_add("p=1/new.parquet", Some("1"), true))],
+                true,
+            );
+            match isolation {
+                IsolationLevel::Serializable => assert!(matches!(
+                    checker.check_winning_commit(&win_append_p1),
+                    Err(CommitConflictError::ConcurrentAppend)
+                )),
+                IsolationLevel::WriteSerializable | IsolationLevel::SnapshotIsolation => {
+                    assert!(
+                        checker.check_winning_commit(&win_append_p1).is_ok(),
+                        "isolation={isolation:?}"
+                    );
+                }
+            }
+
+            // 3. Overlapping non-blind add to p=1 -> conflict under Serializable and WriteSerializable.
+            let win_changed_p1 = winning_summary(
+                vec![Action::Add(test_add(
+                    "p=1/rewritten.parquet",
+                    Some("1"),
+                    true,
+                ))],
+                false,
+            );
+            match isolation {
+                IsolationLevel::Serializable | IsolationLevel::WriteSerializable => {
+                    assert!(matches!(
+                        checker.check_winning_commit(&win_changed_p1),
+                        Err(CommitConflictError::ConcurrentAppend)
+                    ));
+                }
+                IsolationLevel::SnapshotIsolation => {
+                    assert!(checker.check_winning_commit(&win_changed_p1).is_ok());
+                }
+            }
+
+            // 4. Disjoint delete on p=2 -> always OK!
+            let win_delete_p2 = winning_summary(
+                vec![Action::Remove(test_remove(
+                    "p=2/f2.parquet",
+                    Some("2"),
+                    true,
+                ))],
+                false,
+            );
+            assert!(
+                checker.check_winning_commit(&win_delete_p2).is_ok(),
+                "isolation={isolation:?}"
+            );
+
+            // 5. Overlapping delete on p=1 (same file) -> always conflicts!
+            let win_delete_p1 = winning_summary(
+                vec![Action::Remove(test_remove(
+                    "p=1/f1.parquet",
+                    Some("1"),
+                    true,
+                ))],
+                false,
+            );
+            assert!(matches!(
+                checker.check_winning_commit(&win_delete_p1),
+                Err(CommitConflictError::ConcurrentDeleteRead
+                    | CommitConflictError::ConcurrentDeleteDelete)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_and_disjunctive_partition_predicates_behave_conservatively() {
+        let f1 = test_add("p=1/f1.parquet", Some("1"), true);
+        let f2 = test_add("p=2/f2.parquet", Some("2"), true);
+        let snapshot = create_test_snapshot(
+            vec!["p".to_string()],
+            IsolationLevel::Serializable,
+            vec![f1, f2],
+        )
+        .await;
+        let current_actions = vec![CommitAction::Remove(test_remove(
+            "p=1/f1.parquet",
+            Some("1"),
+            true,
+        ))];
+        let win_p2 = winning_summary(
+            vec![Action::Add(test_add("p=2/new.parquet", Some("2"), true))],
+            true,
+        );
+
+        let conj_scope = CommitReadScope::Predicate("p = 1 AND id > 5".to_string());
+        let conj_op = DeltaOperation::Delete {
+            predicate: Some("p = 1 AND id > 5".to_string()),
+        };
+        let conj_checker =
+            PreparedConflictChecker::new(&snapshot, &current_actions, &conj_scope, Some(&conj_op));
+        assert!(conj_checker.check_winning_commit(&win_p2).is_ok());
+
+        let disj_scope = CommitReadScope::Predicate("p = 1 OR id > 5".to_string());
+        let disj_op = DeltaOperation::Delete {
+            predicate: Some("p = 1 OR id > 5".to_string()),
+        };
+        let disj_checker =
+            PreparedConflictChecker::new(&snapshot, &current_actions, &disj_scope, Some(&disj_op));
+        assert!(matches!(
+            disj_checker.check_winning_commit(&win_p2),
+            Err(CommitConflictError::ConcurrentAppend)
+        ));
+    }
+
+    #[tokio::test]
+    async fn dynamic_partition_overwrite_allows_disjoint_and_rejects_overlapping_partitions() {
+        let f1 = test_add("p=1/f1.parquet", Some("1"), true);
+        let f2 = test_add("p=2/f2.parquet", Some("2"), true);
+        let snapshot = create_test_snapshot(
+            vec!["p".to_string()],
+            IsolationLevel::Serializable,
+            vec![f1, f2],
+        )
+        .await;
+        let op = DeltaOperation::DynamicPartitionOverwrite {
+            partition_by: Some(vec!["p".to_string()]),
+        };
+        let current_actions = vec![
+            CommitAction::Remove(test_remove("p=1/f1.parquet", Some("1"), true)),
+            CommitAction::Add(test_add("p=1/new1.parquet", Some("1"), true)),
+        ];
+        let mut keys = HashSet::new();
+        keys.insert(vec![ScalarValue::Int32(Some(1))]);
+        let scope = CommitReadScope::PartitionKeys(keys);
+        let checker = PreparedConflictChecker::new(&snapshot, &current_actions, &scope, Some(&op));
+
+        let win_p2 = winning_summary(
+            vec![
+                Action::Remove(test_remove("p=2/f2.parquet", Some("2"), true)),
+                Action::Add(test_add("p=2/new2.parquet", Some("2"), true)),
+            ],
+            false,
+        );
+        assert!(checker.check_winning_commit(&win_p2).is_ok());
+
+        let win_p1 = winning_summary(
+            vec![Action::Add(test_add("p=1/other.parquet", Some("1"), true))],
+            true,
+        );
+        assert!(matches!(
+            checker.check_winning_commit(&win_p1),
+            Err(CommitConflictError::ConcurrentAppend)
+        ));
+    }
+
+    #[test]
+    fn infer_read_scope_treats_replace_create_and_self_read_writes_as_whole_table() {
+        let replace_op = DeltaOperation::Create {
+            mode: SaveMode::Overwrite,
+            location: "memory:///".to_string(),
+            protocol: Box::new(Protocol::new(1, 2, None, None)),
+            metadata: Box::new(
+                crate::spec::Metadata::try_new(
+                    None,
+                    None,
+                    StructType::try_new([StructField::nullable("id", DataType::LONG)]).unwrap(),
+                    vec![],
+                    0,
+                    HashMap::new(),
+                )
+                .unwrap(),
+            ),
+        };
+        assert!(matches!(
+            CommitReadScope::infer(&[], &replace_op, false),
+            CommitReadScope::WholeTable
+        ));
+
+        let replace_where_op = DeltaOperation::Write {
+            mode: SaveMode::Overwrite,
+            partition_by: Some(vec!["p".to_string()]),
+            predicate: Some("p = 1".to_string()),
+            overwrite_scope: None,
+        };
+        assert!(matches!(
+            CommitReadScope::infer(&[], &replace_where_op, true),
+            CommitReadScope::WholeTable
+        ));
+        assert!(matches!(
+            CommitReadScope::infer(&[], &replace_where_op, false),
+            CommitReadScope::Predicate(ref pred) if pred == "p = 1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn replacement_upgrading_isolation_level_checks_conflicts_with_effective_metadata() {
+        let snapshot =
+            create_test_snapshot(vec![], IsolationLevel::SnapshotIsolation, vec![]).await;
+        let serializable_metadata = crate::spec::Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::nullable("id", DataType::LONG)]).unwrap(),
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.isolationLevel".to_string(),
+                "Serializable".to_string(),
+            )]),
+        )
+        .unwrap();
+        let replace_op = DeltaOperation::Create {
+            mode: SaveMode::Overwrite,
+            location: "memory:///".to_string(),
+            protocol: Box::new(snapshot.protocol().clone()),
+            metadata: Box::new(serializable_metadata.clone()),
+        };
+        let current_actions = vec![CommitAction::Metadata(serializable_metadata)];
+        let scope = CommitReadScope::infer(&current_actions, &replace_op, false);
+        let checker =
+            PreparedConflictChecker::new(&snapshot, &current_actions, &scope, Some(&replace_op));
+        let concurrent_append = winning_summary(
+            vec![Action::Add(test_add("concurrent.parquet", None, true))],
+            true,
+        );
+        assert!(matches!(
+            checker.check_winning_commit(&concurrent_append),
+            Err(CommitConflictError::ConcurrentAppend)
+        ));
     }
 }

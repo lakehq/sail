@@ -365,6 +365,9 @@ impl PlanResolver<'_> {
                     && relation.time_travel() == LakeRelationTimeTravel::Unsupported
                     && temporal.is_some()
                 {
+                    if let Some(reason) = relation.time_travel_error() {
+                        return Err(PlanError::invalid(reason));
+                    }
                     return Err(PlanError::unsupported(format!(
                         "SQL time travel is not supported for lake relation '{}'",
                         relation.name()
@@ -378,6 +381,9 @@ impl PlanResolver<'_> {
                     let is_global = reads.is_global();
                     let lake_source = data_source_registry.get_lake_source_if_supported(format)?;
                     let is_pinned_version = has_temporal
+                        || lake_relation
+                            .as_ref()
+                            .is_some_and(|(_, relation)| relation.selects_table_version())
                         || match lake_source {
                             Some(source) => source.selects_table_version(&options),
                             None => has_time_travel_option(&options),
@@ -556,6 +562,7 @@ impl PlanResolver<'_> {
                 session_catalog,
                 resolved.execution.clone(),
                 access_purpose,
+                resolved.initial_credentials.clone(),
             )
             .await?;
         let info = SourceInfo {
@@ -583,7 +590,10 @@ impl PlanResolver<'_> {
             ],
             read_case_sensitive,
             snapshot_pins: (lake_pins_snapshot
-                && lake_relation.is_none()
+                && lake_relation.as_ref().is_none_or(|(_, relation)| {
+                    relation.access() == LakeRelationAccess::DataRead
+                        && !relation.selects_table_version()
+                })
                 && temporal_options.is_empty())
             .then(|| state.lake_snapshot_pins()),
         };

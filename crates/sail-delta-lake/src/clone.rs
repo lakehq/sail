@@ -114,7 +114,11 @@ pub(crate) async fn prepare(
     .await
     {
         Ok(table) => Some(table),
-        Err(DeltaTableError::TableNotFound(_) | DeltaTableError::FileNotFound(_)) => None,
+        Err(
+            DeltaTableError::InvalidTableLocation(_)
+            | DeltaTableError::FileNotFound(_)
+            | DeltaTableError::MissingDeltaLog,
+        ) => None,
         Err(error) => return Err(error.into()),
     };
     let old = destination_table
@@ -173,9 +177,13 @@ pub(crate) async fn prepare(
             "SHALLOW CLONE source and destination must be distinct, non-overlapping locations"
         );
     }
+    let source_store = runtime
+        .object_store_registry
+        .get_store(&source_url)
+        .map_err(external)?;
     let source_table = open_table_with_object_store_and_table_config(
         source_url.clone(),
-        store.clone(),
+        source_store,
         Default::default(),
         DeltaSnapshotConfig::default(),
     )

@@ -34,6 +34,25 @@ pub struct RemoteError {
     pub cause: CommonErrorCause,
 }
 
+/// An error indicating that an upstream task stream ended without committing.
+#[derive(Debug, Clone)]
+pub struct StreamAbortedError(pub Option<RemoteError>);
+
+impl fmt::Display for StreamAbortedError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(e) => write!(f, "task stream aborted: {e}"),
+            None => write!(f, "task stream aborted"),
+        }
+    }
+}
+
+impl std::error::Error for StreamAbortedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.as_ref().map(|e| e as _)
+    }
+}
+
 /// A mutation may have committed and must not be retried automatically.
 #[derive(Debug, Error)]
 pub struct CommitStateUnknownError {
@@ -77,6 +96,27 @@ impl fmt::Display for CommitStateUnknownError {
 #[derive(Debug, Error)]
 #[error("commit requires replanning: {0}")]
 pub struct CommitRequiresReplanningError(pub String);
+
+/// Marks an error as non-retryable by the distributed job scheduler while
+/// preserving the underlying error message and Spark exception class.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct NonRetryableError(#[source] pub Box<dyn std::error::Error + Send + Sync + 'static>);
+
+impl NonRetryableError {
+    pub fn wrap(error: DataFusionError) -> DataFusionError {
+        if matches!(
+            &error,
+            DataFusionError::External(e)
+                if e.is::<CommitStateUnknownError>()
+                    || e.is::<CommitRequiresReplanningError>()
+                    || e.is::<Self>()
+        ) {
+            return error;
+        }
+        DataFusionError::External(Box::new(Self(Box::new(error))))
+    }
+}
 
 /// Extracts the message string slice from a caught panic payload if it is a `&str` or `String`.
 pub fn panic_payload_str(panic: &(dyn std::any::Any + Send)) -> Option<&str> {
@@ -141,6 +181,10 @@ pub enum CommonErrorCause {
     CommitStateUnknown(String),
     CommitRequiresReplanning(String),
     ReadPath(ReadPathError),
+    /// A producer task stream ended without committing (optionally carrying the producer's cause).
+    StreamAborted(Option<Box<CommonErrorCause>>),
+    /// Wraps an error cause whose operation cannot be safely retried by the scheduler.
+    NonRetryable(Box<CommonErrorCause>),
 }
 
 impl fmt::Display for CommonErrorCause {
@@ -177,16 +221,24 @@ impl fmt::Display for CommonErrorCause {
             CommonErrorCause::Python(PythonErrorCause { summary, .. }) => {
                 write!(f, "{summary}")
             }
+            CommonErrorCause::StreamAborted(Some(cause)) => {
+                write!(f, "task stream aborted: {cause}")
+            }
+            CommonErrorCause::StreamAborted(None) => write!(f, "task stream aborted"),
+            CommonErrorCause::NonRetryable(cause) => write!(f, "{cause}"),
         }
     }
 }
 
 impl CommonErrorCause {
     pub fn is_retryable(&self) -> bool {
-        !matches!(
-            self,
-            Self::CommitStateUnknown(_) | Self::CommitRequiresReplanning(_)
-        )
+        match self {
+            Self::CommitStateUnknown(_)
+            | Self::CommitRequiresReplanning(_)
+            | Self::NonRetryable(_) => false,
+            Self::StreamAborted(Some(cause)) => cause.is_retryable(),
+            _ => true,
+        }
     }
 
     fn build<Py: PythonErrorCauseExtractor>(
@@ -269,8 +321,22 @@ impl CommonErrorCause {
             return Self::ReadPath(error.clone());
         }
 
+        if let Some(e) = error.downcast_ref::<object_store::Error>() {
+            return Self::Io(e.to_string());
+        }
+
         if let Some(cause) = Py::extract(error) {
             return Self::Python(cause);
+        }
+
+        if let Some(e) = error.downcast_ref::<StreamAbortedError>() {
+            return match &e.0 {
+                Some(RemoteError {
+                    cause: Self::StreamAborted(inner),
+                }) => Self::StreamAborted(inner.clone()),
+                Some(RemoteError { cause }) => Self::StreamAborted(Some(Box::new(cause.clone()))),
+                None => Self::StreamAborted(None),
+            };
         }
 
         if let Some(e) = error.downcast_ref::<RemoteError>() {
@@ -283,6 +349,16 @@ impl CommonErrorCause {
 
         if let Some(e) = error.downcast_ref::<CommitRequiresReplanningError>() {
             return Self::CommitRequiresReplanning(e.to_string());
+        }
+
+        if let Some(e) = error.downcast_ref::<NonRetryableError>() {
+            let inner = Self::build::<Py>(e.0.as_ref(), seen);
+            return match inner {
+                Self::CommitStateUnknown(_)
+                | Self::CommitRequiresReplanning(_)
+                | Self::NonRetryable(_) => inner,
+                other => Self::NonRetryable(Box::new(other)),
+            };
         }
 
         if let Some(e) = error.source() {
@@ -310,7 +386,7 @@ mod tests {
     struct NoPythonError;
 
     impl PythonErrorCauseExtractor for NoPythonError {
-        fn extract(_: &(dyn Error + 'static)) -> Option<PythonErrorCause> {
+        fn extract(_: &(dyn std::error::Error + 'static)) -> Option<PythonErrorCause> {
             None
         }
     }
@@ -419,5 +495,112 @@ mod tests {
         assert_eq!(panic_message(owned.as_ref()), "owned panic");
         assert_eq!(panic_payload_str(non_str.as_ref()), None);
         assert_eq!(panic_message(non_str.as_ref()), "unknown panic");
+    }
+
+    #[test]
+    fn non_retryable_wrapper_preserves_inner_cause_and_prevents_retry() {
+        let io_err = NonRetryableError::wrap(DataFusionError::IoError(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "permission denied",
+        )));
+        let cause = CommonErrorCause::new::<NoPythonError>(&io_err);
+        assert!(!cause.is_retryable());
+        assert_eq!(cause.to_string(), "permission denied");
+        assert!(matches!(
+            cause,
+            CommonErrorCause::NonRetryable(inner)
+                if matches!(*inner, CommonErrorCause::Io(ref m) if m == "permission denied")
+        ));
+
+        let unknown = NonRetryableError::wrap(DataFusionError::External(Box::new(
+            CommitStateUnknownError::from("may have published".to_string()),
+        )));
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&unknown),
+            CommonErrorCause::CommitStateUnknown(_)
+        ));
+    }
+
+    #[test]
+    fn stream_aborted_delegates_retryability() {
+        let retryable = CommonErrorCause::StreamAborted(None);
+        assert!(retryable.is_retryable());
+        assert_eq!(retryable.to_string(), "task stream aborted");
+
+        let with_io = CommonErrorCause::StreamAborted(Some(Box::new(CommonErrorCause::Io(
+            "disk full".into(),
+        ))));
+        assert!(with_io.is_retryable());
+        assert_eq!(with_io.to_string(), "task stream aborted: disk full");
+
+        let non_retryable =
+            CommonErrorCause::StreamAborted(Some(Box::new(CommonErrorCause::NonRetryable(
+                Box::new(CommonErrorCause::Execution("permanent".into())),
+            ))));
+        assert!(!non_retryable.is_retryable());
+    }
+
+    #[test]
+    fn stream_aborted_error_preserves_stream_aborted_cause_through_wrappers() {
+        let bare = DataFusionError::External(Box::new(StreamAbortedError(None)));
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&bare),
+            CommonErrorCause::StreamAborted(None)
+        ));
+
+        let with_cause =
+            DataFusionError::External(Box::new(StreamAbortedError(Some(RemoteError {
+                cause: CommonErrorCause::Execution("upstream failed".into()),
+            }))));
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&with_cause),
+            CommonErrorCause::StreamAborted(Some(inner))
+                if matches!(inner.as_ref(), CommonErrorCause::Execution(msg) if msg == "upstream failed")
+        ));
+    }
+
+    #[test]
+    fn object_store_error_downcasts_preserving_outer_message_and_source_chain() {
+        #[derive(Debug, Error)]
+        #[error("outer context ({0})")]
+        struct WrappedSource(#[source] io::Error);
+
+        let wrapped = WrappedSource(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "inner denied",
+        ));
+        assert!(wrapped.source().is_some());
+
+        let os_err = object_store::Error::Generic {
+            store: "S3",
+            source: Box::new(wrapped),
+        };
+        let expected = os_err.to_string();
+        assert!(expected.contains("outer context"));
+        assert!(expected.contains("inner denied"));
+
+        let df_external = DataFusionError::External(Box::new(os_err));
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&df_external),
+            CommonErrorCause::Io(ref msg) if msg == &expected
+        ));
+
+        let arrow_external = DataFusionError::ArrowError(
+            Box::new(ArrowError::ExternalError(Box::new(
+                object_store::Error::PermissionDenied {
+                    path: "bucket/key".to_string(),
+                    source: Box::new(WrappedSource(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "access denied",
+                    ))),
+                },
+            ))),
+            None,
+        );
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&arrow_external),
+            CommonErrorCause::Io(ref msg)
+                if msg.contains("outer context") && msg.contains("access denied")
+        ));
     }
 }

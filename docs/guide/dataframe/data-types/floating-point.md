@@ -7,14 +7,14 @@ rank: 4
 
 ## Special Values
 
-Floating point types in Spark have a few special values that can be cast from string literals.
+Floating-point types in Spark have a few special values that you can obtain by casting string literals.
 For example, `double('NaN')` produces a **DoubleType** NaN value,
 and `'inf'::float` produces a **FloatType** positive infinity value.
 
 - **Positive Infinity**
   - String literals: `'Inf'`, `'+Inf'`, `'Infinity'`, or `'+Infinity'` (case-insensitive)
 - **Negative Infinity**
-  - String literals: `'Inf'` or `'Infinity'` (case-insensitive)
+  - String literals: `'-Inf'` or `'-Infinity'` (case-insensitive)
 - **NaN (Not a Number)**
   - String literal: `'NaN'` (case-insensitive)
 
@@ -31,8 +31,8 @@ The special values are stored as their corresponding IEEE-754 representations in
 - Positive infinity values are grouped together in aggregations.
 - Negative infinity values are grouped together in aggregations.
 - Positive infinity and negative infinity are treated as normal values in join keys.
-- Positive infinity are considered less than NaN and greater than any other values.
-- Negative infinity are considered less than any other values.
+- Positive infinity is less than NaN and greater than any other value.
+- Negative infinity is less than any other value.
 
 ## NaN Semantics
 

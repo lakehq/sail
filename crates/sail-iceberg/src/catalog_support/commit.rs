@@ -122,6 +122,66 @@ impl IcebergCatalogCommitMode {
     }
 }
 
+pub(crate) async fn commit_catalog_updates(
+    manager: &CatalogManager,
+    catalog_table: &[String],
+    lakehouse_table: &LakehouseExecutionContext,
+    requirements: Vec<TableRequirement>,
+    updates: Vec<TableUpdate>,
+) -> Result<CatalogCommitOutcome> {
+    let requirements = requirements
+        .into_iter()
+        .map(serde_json::to_value)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let updates = updates
+        .into_iter()
+        .map(serde_json::to_value)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    match manager
+        .commit_lakehouse_table(
+            catalog_table,
+            LakehouseCommitRequest {
+                context: lakehouse_table.clone(),
+                format: "iceberg".to_string(),
+                requirements,
+                updates,
+                payload: None,
+            },
+        )
+        .await
+    {
+        Ok(outcome) => match outcome {
+            LakehouseCommitOutcome::Committed { payload, .. } => Ok(
+                CatalogCommitOutcome::Committed(CatalogCommittedTable::from_payload(payload)),
+            ),
+            LakehouseCommitOutcome::Noop { .. } => Ok(CatalogCommitOutcome::Committed(
+                CatalogCommittedTable::from_payload(None),
+            )),
+            LakehouseCommitOutcome::RetryableConflict { message } => {
+                log::warn!("Iceberg catalog commit conflict: {message}");
+                Ok(CatalogCommitOutcome::Conflict)
+            }
+            LakehouseCommitOutcome::StateUnknown { message } => Err(DataFusionError::External(
+                Box::new(CatalogError::CommitStateUnknown(message.into())),
+            )),
+            LakehouseCommitOutcome::Rejected { message } => Err(DataFusionError::External(
+                Box::new(CatalogError::CommitRejected(message)),
+            )),
+        },
+        Err(CatalogError::NotSupported(err) | CatalogError::UnsupportedCapability(err)) => {
+            log::debug!("Iceberg catalog commit is not supported: {err}");
+            Ok(CatalogCommitOutcome::NotSupported)
+        }
+        Err(CatalogError::Conflict(err)) => {
+            log::warn!("Iceberg catalog commit conflict: {err}");
+            Ok(CatalogCommitOutcome::Conflict)
+        }
+        Err(err) => Err(DataFusionError::External(Box::new(err))),
+    }
+}
+
 pub(crate) struct IcebergCatalogCommitCoordinator<'a, C: SessionExtensionAccessor + ?Sized> {
     context: &'a C,
     catalog_table: &'a [String],
@@ -207,57 +267,14 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         updates: Vec<TableUpdate>,
     ) -> Result<CatalogCommitOutcome> {
         let manager = self.context.extension::<CatalogManager>()?;
-        let requirements = requirements
-            .into_iter()
-            .map(serde_json::to_value)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let updates = updates
-            .into_iter()
-            .map(serde_json::to_value)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        match manager
-            .commit_lakehouse_table(
-                self.catalog_table,
-                LakehouseCommitRequest {
-                    context: lakehouse_table.clone(),
-                    format: "iceberg".to_string(),
-                    requirements,
-                    updates,
-                    payload: None,
-                },
-            )
-            .await
-        {
-            Ok(outcome) => match outcome {
-                LakehouseCommitOutcome::Committed { payload, .. } => Ok(
-                    CatalogCommitOutcome::Committed(CatalogCommittedTable::from_payload(payload)),
-                ),
-                LakehouseCommitOutcome::Noop { .. } => Ok(CatalogCommitOutcome::Committed(
-                    CatalogCommittedTable::from_payload(None),
-                )),
-                LakehouseCommitOutcome::RetryableConflict { message } => {
-                    log::warn!("Iceberg catalog commit conflict: {message}");
-                    Ok(CatalogCommitOutcome::Conflict)
-                }
-                LakehouseCommitOutcome::StateUnknown { message } => Err(DataFusionError::External(
-                    Box::new(CatalogError::CommitStateUnknown(message.into())),
-                )),
-                LakehouseCommitOutcome::Rejected { message } => Err(DataFusionError::External(
-                    Box::new(CatalogError::CommitRejected(message)),
-                )),
-            },
-            Err(CatalogError::NotSupported(err) | CatalogError::UnsupportedCapability(err)) => {
-                log::debug!("Iceberg catalog commit is not supported: {err}");
-                Ok(CatalogCommitOutcome::NotSupported)
-            }
-            Err(CatalogError::Conflict(err)) => {
-                log::warn!("Iceberg catalog commit conflict: {err}");
-                Ok(CatalogCommitOutcome::Conflict)
-            }
-            Err(err) => Err(DataFusionError::External(Box::new(err))),
-        }
+        commit_catalog_updates(
+            &manager,
+            self.catalog_table,
+            lakehouse_table,
+            requirements,
+            updates,
+        )
+        .await
     }
 
     pub(crate) async fn update_metadata_location(

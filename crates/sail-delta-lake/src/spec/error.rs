@@ -14,6 +14,15 @@ use crate::spec::protocol::TableFeature;
 
 pub type DeltaResult<T> = Result<T, DeltaError>;
 
+/// Returns the names of the table features as the Delta protocol declares them.
+pub(crate) fn table_feature_names(features: &[TableFeature]) -> String {
+    features
+        .iter()
+        .map(TableFeature::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Conflict during commit due to concurrent changes.
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
@@ -96,13 +105,13 @@ pub enum TransactionError {
     )]
     DeltaTableAppendOnly,
 
-    #[error("Unsupported table features required: {0:?}")]
+    #[error("Unsupported table features required: [{}]", table_feature_names(.0))]
     UnsupportedTableFeatures(Vec<TableFeature>),
 
     #[error("Invalid Delta protocol: {0}")]
     InvalidProtocol(String),
 
-    #[error("Table features must be specified, please specify: {0:?}")]
+    #[error("Table features must be specified, please specify: {}", .0.as_str())]
     TableFeaturesRequired(TableFeature),
 
     #[error("Transaction failed: {msg}")]
@@ -125,6 +134,12 @@ pub enum DeltaError {
     #[error("Delta table `{0}` doesn't exist.")]
     TableNotFound(String),
 
+    #[error("No commit files found in _delta_log")]
+    MissingDeltaLog,
+
+    #[error("Invalid table location: {0}")]
+    InvalidTableLocation(String),
+
     #[error("File not found: {0}")]
     FileNotFound(String),
 
@@ -146,7 +161,7 @@ pub enum DeltaError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
-    #[error(transparent)]
+    #[error("{0}")]
     ObjectStore(#[from] ObjectStoreError),
 
     #[error(transparent)]
@@ -250,9 +265,15 @@ impl From<DeltaError> for DataFusionError {
             DeltaError::TableNotFound(path) => {
                 sail_common_datafusion::error::ReadPathError::DeltaTableNotFound(path).into()
             }
+            DeltaError::InvalidTableLocation(location) => {
+                DataFusionError::Configuration(format!("Invalid table location: {location}"))
+            }
             DeltaError::MissingVersion => {
                 DataFusionError::Execution("No table version found.".to_string())
             }
+            DeltaError::MissingDeltaLog => DataFusionError::Configuration(
+                "Invalid table location: No commit files found in _delta_log".to_string(),
+            ),
             DeltaError::Unsupported(msg) => DataFusionError::NotImplemented(msg),
             DeltaError::Generic(msg) | DeltaError::Schema(msg) => DataFusionError::Execution(msg),
             DeltaError::External(source) => DataFusionError::External(source),

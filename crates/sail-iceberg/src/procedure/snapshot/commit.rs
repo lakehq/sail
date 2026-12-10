@@ -4,6 +4,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use object_store::path::Path;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
 use crate::catalog_support::commit::{
@@ -23,6 +24,7 @@ use crate::operations::snapshot::CreatedPathCleanup;
 use crate::procedure::cherrypick::CherryPick;
 use crate::procedure::expire_snapshots::{Expiration, ExpireSnapshots};
 use crate::procedure::rewrite_manifests::RewriteManifests;
+use crate::procedure::rewrite_position_delete_files::RewritePositionDeleteFiles;
 use crate::spec::TableMetadata;
 use crate::table::metadata_loader::{
     load_registered_metadata, metadata_file_version_from_path,
@@ -38,6 +40,7 @@ pub(crate) enum ProcedureCommitOperation {
     CherryPick(CherryPick),
     AddFiles(crate::procedure::add_files::AddFiles),
     RewriteManifests(RewriteManifests),
+    RewritePositionDeleteFiles(RewritePositionDeleteFiles),
     ExpireSnapshots(ExpireSnapshots),
 }
 
@@ -77,6 +80,12 @@ impl From<RewriteManifests> for ProcedureCommitOperation {
     }
 }
 
+impl From<RewritePositionDeleteFiles> for ProcedureCommitOperation {
+    fn from(operation: RewritePositionDeleteFiles) -> Self {
+        Self::RewritePositionDeleteFiles(operation)
+    }
+}
+
 pub(crate) async fn commit_snapshot_operation(
     ctx: &TaskContext,
     table_url: &url::Url,
@@ -92,7 +101,8 @@ pub(crate) async fn commit_snapshot_operation(
         .object_store_registry
         .get_store(table_url)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let store_context = StoreContext::new(object_store.clone(), table_url)?;
+    let store_context =
+        StoreContext::new(object_store.clone(), table_url)?.with_runtime(ctx.try_runtime_handle());
     let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
 
     let mut initial_catalog = None;
@@ -233,6 +243,8 @@ pub(crate) async fn commit_snapshot_operation(
             metadata.ensure_required_format_fields();
         }
         let mut expiration: Option<Expiration> = None;
+        let mut staged_delete_cleanup: Option<CreatedPathCleanup> = None;
+        let mut _staged_delete_guard = None;
         let prepared = match &mut operation {
             ProcedureCommitOperation::Stats(operation) => {
                 operation
@@ -301,6 +313,20 @@ pub(crate) async fn commit_snapshot_operation(
                     output: prepared.output,
                 }
             }
+            ProcedureCommitOperation::RewritePositionDeleteFiles(operation) => {
+                let prepared = operation
+                    .prepare(
+                        ctx,
+                        &store_context,
+                        table_url,
+                        &metadata,
+                        output_schema.clone(),
+                    )
+                    .await?;
+                staged_delete_cleanup = Some(prepared.cleanup);
+                _staged_delete_guard = Some(prepared.cleanup_guard);
+                prepared.operation
+            }
         };
         if !prepared.changed {
             return Ok(prepared.output);
@@ -331,6 +357,8 @@ pub(crate) async fn commit_snapshot_operation(
                 store_context.statistics_object(ctx, path)
             })
             .await?
+        } else if let Some(cleanup) = staged_delete_cleanup.take() {
+            cleanup
         } else {
             stage_manifests(&store_context, &prepared.staged_files).await?
         };

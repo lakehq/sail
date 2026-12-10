@@ -2,7 +2,10 @@
 
 use sail_common::actor::{Actor, ActorAction, ActorContext};
 
-use crate::task_runner::{TaskRunnerActor, TaskRunnerComponents, TaskRunnerMessage};
+use crate::task_runner::{
+    TaskRunnerActor, TaskRunnerComponents, TaskRunnerMessage, TaskRunnerPlacement,
+};
+use crate::worker::WorkerStorageState;
 
 impl Actor for TaskRunnerActor {
     type Message = TaskRunnerMessage;
@@ -15,14 +18,25 @@ impl Actor for TaskRunnerActor {
     fn new(options: Self::Options) -> Self {
         let TaskRunnerComponents {
             session_id,
+            runtime,
             extensions,
             placement,
         } = options;
+        let storage_session = match &placement {
+            TaskRunnerPlacement::Driver { .. } => None,
+            TaskRunnerPlacement::Worker { driver, .. } => Some(WorkerStorageState::new(
+                runtime.clone(),
+                driver.core.clone(),
+            )),
+        };
         Self {
             session_id,
+            runtime,
             signals: Default::default(),
+            deferred_running: Default::default(),
             tasks: Default::default(),
             job_contexts: Default::default(),
+            storage_session,
             extensions,
             placement,
         }
@@ -48,14 +62,19 @@ impl Actor for TaskRunnerActor {
                 let _ = result.send(output);
                 ActorAction::Continue
             }
-            TaskRunnerMessage::StopTask { key } => self.handle_stop_task(key),
+            TaskRunnerMessage::StopTask { key } => self.handle_stop_task(ctx, key),
             TaskRunnerMessage::ReportTaskStatus {
                 key,
                 status,
                 message,
                 cause,
-                commit_messages,
-            } => self.handle_report_task_status(ctx, key, status, message, cause, commit_messages),
+            } => self.handle_report_task_status(ctx, key, status, message, cause),
+            TaskRunnerMessage::FlushFailedStorageRoutes { reply } => {
+                self.handle_flush_failed_storage_routes(ctx, reply)
+            }
+            TaskRunnerMessage::FailPendingLocalStream { key, cause } => {
+                self.handle_fail_pending_local_stream(key, cause)
+            }
             TaskRunnerMessage::ProbePendingLocalStream { key, probe } => {
                 self.handle_probe_pending_local_stream(key, probe)
             }
@@ -66,7 +85,8 @@ impl Actor for TaskRunnerActor {
                 bounded,
                 schema,
                 result,
-            } => self.handle_create_local_stream(key, channels, replicas, bounded, schema, result),
+            } => self
+                .handle_create_local_stream(ctx, key, channels, replicas, bounded, schema, result),
             TaskRunnerMessage::CreateStorageStream {
                 key,
                 schema,
