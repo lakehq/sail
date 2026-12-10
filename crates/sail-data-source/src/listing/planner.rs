@@ -28,7 +28,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
-use datafusion_common::{DFSchema, ScalarValue, Statistics, internal_err, plan_err};
+use datafusion_common::{DFSchema, Statistics, internal_err, plan_err};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
     FileScanConfig, output_range_partitioning_from_split_points,
@@ -50,9 +50,10 @@ use uuid::Uuid;
 use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::delete::FileDeleteExec;
 use crate::listing::helpers::{
-    filter_partitioned_file, pruned_partition_list_with_fields, validate_partition_directory,
+    GlobPartitionMatcher, filter_partitioned_file, pruned_partition_list_with_fields,
+    validate_partition_directory,
 };
-use crate::listing::partition::{qualified_partition_path, url_partition_columns};
+use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
@@ -497,44 +498,6 @@ fn derive_common_ordering_from_files(file_groups: &[FileGroup]) -> Option<LexOrd
     }
 }
 
-// [CREDIT]: https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/helpers.rs#L346-L376
-fn glob_partitioned_file(
-    object: object_store::ObjectMeta,
-    root: &ListingTableUrl,
-    columns: &[arrow::datatypes::FieldRef],
-    null_partition: &str,
-) -> datafusion_common::Result<Option<PartitionedFile>> {
-    let mut file = PartitionedFile::from(object).with_table_reference(root.get_table_ref().clone());
-    if columns.is_empty() {
-        return Ok(Some(file));
-    }
-    let values = url_partition_columns(root, &file.object_meta.location)?;
-    if values.len() < columns.len()
-        || values
-            .iter()
-            .zip(columns)
-            .any(|((name, _), expected)| name.as_ref() != expected.name())
-    {
-        return Ok(None);
-    }
-    file.partition_values = values
-        .into_iter()
-        .zip(columns)
-        .map(|((_, raw), field)| {
-            let ty = field.data_type();
-            let value = percent_encoding::percent_decode_str(raw)
-                .decode_utf8()
-                .unwrap_or(raw.into());
-            if !null_partition.is_empty() && value == null_partition {
-                ScalarValue::try_new_null(ty)
-            } else {
-                ScalarValue::try_from_string(value.into_owned(), ty)
-            }
-        })
-        .collect::<datafusion_common::Result<_>>()?;
-    Ok(Some(file))
-}
-
 async fn list_files_for_scan<'a>(
     source: &'a ListingTableSource,
     ctx: &'a dyn Session,
@@ -578,105 +541,111 @@ async fn list_files_for_scan<'a>(
         (filters, &partition_fields[..])
     };
     let partition_time_zone = source.config().partition_time_zone.as_deref();
+    let glob_matcher = table_paths
+        .iter()
+        .any(|(root, values)| values.is_none() && root.has_alternatives())
+        .then(|| {
+            GlobPartitionMatcher::try_new(ctx, partition_fields, filters, partition_time_zone)
+                .map(Arc::new)
+        })
+        .transpose()?;
     let meta_fetch_concurrency: usize =
         ctx.config_options().execution.meta_fetch_concurrency.into();
     let file_list = stream::iter(table_paths.iter())
-        .map(|(root, registered_values)| async move {
-            let table_path = &root.url;
-            if let Some(values) = registered_values {
-                let files = list_partition_files(table_path, store_ref, path_glob_filter)
+        .map(|(root, registered_values)| {
+            let glob_matcher = glob_matcher.clone();
+            async move {
+                let table_path = &root.url;
+                if let Some(values) = registered_values {
+                    let files = list_partition_files(table_path, store_ref, path_glob_filter)
+                        .await?
+                        .try_filter_map(move |object| async move {
+                            if (object.size == 0 && !reads_empty_files)
+                                || object.location.filename().is_some_and(is_metadata_file)
+                            {
+                                return Ok(None);
+                            }
+                            let mut file = PartitionedFile::from(object)
+                                .with_table_reference(table_path.get_table_ref().clone());
+                            file.partition_values.clone_from(values);
+                            Ok(Some(file))
+                        })
+                        .boxed();
+                    return Ok(files);
+                }
+                if root.has_alternatives() {
+                    let matcher = glob_matcher.ok_or_else(|| {
+                        datafusion_common::internal_datafusion_err!(
+                            "missing glob partition matcher for {table_path}"
+                        )
+                    })?;
+                    // Ordinary directories may precede any Hive column in a URL glob.
+                    // Apply partition predicates after resolving the actual leaf path.
+                    let files = list_all_files(
+                        root,
+                        ctx,
+                        store_ref,
+                        path_glob_filter,
+                        partition_directories_only,
+                    )
                     .await?
-                    .try_filter_map(move |object| async move {
-                        if (object.size == 0 && !reads_empty_files)
-                            || object.location.filename().is_some_and(is_metadata_file)
-                        {
-                            return Ok(None);
+                    .try_filter_map(move |object| {
+                        let matcher = Arc::clone(&matcher);
+                        async move {
+                            if (object.size == 0 && !reads_empty_files)
+                                || object.location.filename().is_some_and(is_metadata_file)
+                            {
+                                return Ok(None);
+                            }
+                            matcher.match_file(table_path, object)
                         }
-                        let mut file = PartitionedFile::from(object)
-                            .with_table_reference(table_path.get_table_ref().clone());
-                        file.partition_values.clone_from(values);
-                        Ok(Some(file))
                     })
                     .boxed();
-                return Ok(files);
-            }
-            if root.has_alternatives() {
-                // Ordinary directories may precede any Hive column in a URL glob.
-                // Apply partition predicates after resolving the actual leaf path.
-                let files = list_all_files(
-                    root,
+                    return Ok(files);
+                }
+                // Exclude sidecars and hidden files before interpreting their parent directories.
+                let include_file = move |location: &object_store::path::Path| {
+                    (!direct_only || is_direct_input(table_path, location))
+                        && !location.filename().is_some_and(is_metadata_file)
+                        && (!partition_directories_only
+                            || in_partition_directories(table_path, location))
+                        && !has_hidden_path_component(table_path, location)
+                        && matches_path_glob_filter(path_glob_filter, location)
+                };
+                let files = pruned_partition_list_with_fields(
                     ctx,
                     store_ref,
-                    path_glob_filter,
-                    partition_directories_only,
+                    table_path,
+                    listing_filters,
+                    include_file,
+                    listing_fields,
+                    partition_time_zone,
                 )
-                .await?
-                .try_filter_map(move |object| async move {
-                    if (object.size == 0 && !reads_empty_files)
-                        || object.location.filename().is_some_and(is_metadata_file)
-                    {
-                        return Ok(None);
-                    }
-                    let null_partition = &ctx
-                        .config_options()
-                        .execution
-                        .listing_table_hive_default_partition_name;
-                    let Some(file) = glob_partitioned_file(
-                        object,
-                        table_path,
-                        &partition_fields[..],
-                        null_partition,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    filter_partitioned_file(file, predicate, partition_schema)
-                })
-                .boxed();
-                return Ok(files);
+                .await?;
+                let files = if let Some(base_path) = base_path {
+                    files
+                        .try_filter_map(move |mut file| async move {
+                            let Some(values) = file.object_meta.location.parent().and_then(|dir| {
+                                base_path.get(&qualified_partition_path(table_path, dir.as_ref()))
+                            }) else {
+                                return Ok(None);
+                            };
+                            file.partition_values.clone_from(values);
+                            filter_partitioned_file(file, predicate, partition_schema)
+                        })
+                        .boxed()
+                } else if listing_fields.is_empty() && !source.config().recursive_file_lookup {
+                    files
+                        .and_then(move |file| async move {
+                            validate_partition_directory(table_path, &file.object_meta.location)?;
+                            Ok(file)
+                        })
+                        .boxed()
+                } else {
+                    files.boxed()
+                };
+                Ok::<_, datafusion_common::DataFusionError>(files)
             }
-            // Exclude sidecars and hidden files before interpreting their parent directories.
-            let include_file = move |location: &object_store::path::Path| {
-                (!direct_only || is_direct_input(table_path, location))
-                    && !location.filename().is_some_and(is_metadata_file)
-                    && (!partition_directories_only
-                        || in_partition_directories(table_path, location))
-                    && !has_hidden_path_component(table_path, location)
-                    && matches_path_glob_filter(path_glob_filter, location)
-            };
-            let files = pruned_partition_list_with_fields(
-                ctx,
-                store_ref,
-                table_path,
-                listing_filters,
-                include_file,
-                listing_fields,
-                partition_time_zone,
-            )
-            .await?;
-            let files = if let Some(base_path) = base_path {
-                files
-                    .try_filter_map(move |mut file| async move {
-                        let Some(values) = file.object_meta.location.parent().and_then(|dir| {
-                            base_path.get(&qualified_partition_path(table_path, dir.as_ref()))
-                        }) else {
-                            return Ok(None);
-                        };
-                        file.partition_values.clone_from(values);
-                        filter_partitioned_file(file, predicate, partition_schema)
-                    })
-                    .boxed()
-            } else if listing_fields.is_empty() && !source.config().recursive_file_lookup {
-                files
-                    .and_then(move |file| async move {
-                        validate_partition_directory(table_path, &file.object_meta.location)?;
-                        Ok(file)
-                    })
-                    .boxed()
-            } else {
-                files.boxed()
-            };
-            Ok::<_, datafusion_common::DataFusionError>(files)
         })
         .buffered(meta_fetch_concurrency)
         .try_flatten_unordered(meta_fetch_concurrency);
