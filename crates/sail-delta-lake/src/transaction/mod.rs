@@ -459,6 +459,7 @@ impl OperationMetrics {
             // tableSizeAfterRestore. Requires the restore exec to aggregate these
             // counts from the snapshot diff it produces.
             DeltaOperation::Clone { .. }
+            | DeltaOperation::Convert { .. }
             | DeltaOperation::Restore { .. }
             | DeltaOperation::Write { .. }
             | DeltaOperation::DynamicPartitionOverwrite { .. }
@@ -1748,7 +1749,10 @@ impl std::future::IntoFuture for PreparedCommit {
 
                 if let Some(latest_version) = latest_version {
                     if creation_intent
-                        && matches!(this.data.operation, DeltaOperation::Clone { .. })
+                        && matches!(
+                            this.data.operation,
+                            DeltaOperation::Clone { .. } | DeltaOperation::Convert { .. }
+                        )
                     {
                         return Err(TransactionError::CommitConflict(
                             CommitConflictError::MetadataChanged,
@@ -2011,6 +2015,14 @@ impl std::future::IntoFuture for PreparedCommit {
                             return Err(DeltaError::External(Box::new(
                                 sail_common_datafusion::error::CommitStateUnknownError::with_source(
                                     "SHALLOW CLONE publication failed; inspect the destination log before retrying",
+                                    err,
+                                ),
+                            )));
+                        }
+                        if matches!(this.data.operation, DeltaOperation::Convert { .. }) {
+                            return Err(DeltaError::External(Box::new(
+                                sail_common_datafusion::error::CommitStateUnknownError::with_source(
+                                    "CONVERT TO DELTA publication failed; inspect the destination log before retrying",
                                     err,
                                 ),
                             )));

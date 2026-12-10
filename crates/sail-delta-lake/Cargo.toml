@@ -61,6 +61,7 @@ educe = { workspace = true }
 
 [dev-dependencies]
 parquet-variant-json = { workspace = true }
+sail-object-store = { path = "../sail-object-store" }
 
 [build-dependencies]
 sail-build-scripts = { path = "../sail-build-scripts" }

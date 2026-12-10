@@ -827,7 +827,7 @@ where
         Some(lakehouse_table) => {
             try_open_resolved_table(ctx, lakehouse_table, log_store, config, version, false).await
         }
-        None => match load_table_snapshot(log_store, config, version, false).await {
+        None => match load_table_snapshot(ctx, log_store, config, version, false, None).await {
             Ok(table) => Ok(Some(table)),
             Err(DeltaTableError::MissingDeltaLog | DeltaTableError::FileNotFound(_)) => Ok(None),
             Err(error) => Err(open_table_error(error)),
@@ -856,7 +856,7 @@ where
             try_open_resolved_table_inner(ctx, lakehouse_table, log_store, config, version, false)
                 .await
         }
-        None => match load_table_snapshot(log_store, config, version, false).await {
+        None => match load_table_snapshot(ctx, log_store, config, version, false, None).await {
             Ok(table) => Ok(Some(table)),
             Err(
                 DeltaTableError::MissingVersion
@@ -975,24 +975,29 @@ where
     open_catalog_table_inner(ctx, lakehouse_table, log_store, config, version, true).await
 }
 
-async fn load_table_snapshot(
+async fn load_table_snapshot<C>(
+    ctx: &C,
     log_store: LogStoreRef,
     config: DeltaSnapshotConfig,
     version: Option<i64>,
     authoritative: bool,
-) -> DeltaResult<DeltaTable> {
-    if authoritative {
-        let snapshot =
-            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), config.clone(), version)
-                .await?;
-        let mut table = DeltaTable::new(log_store, config);
-        table.state = Some(Arc::new(snapshot));
-        Ok(table)
-    } else {
-        let mut table = DeltaTable::new(log_store, config);
-        table.update_incremental(version).await?;
-        Ok(table)
-    }
+    table_id: Option<&str>,
+) -> DeltaResult<DeltaTable>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    let snapshot = crate::snapshot::cache::load_cached_delta_snapshot(
+        ctx,
+        &log_store,
+        &config,
+        version,
+        authoritative,
+        table_id,
+    )
+    .await?;
+    let mut table = DeltaTable::new(log_store, config);
+    table.state = Some(snapshot);
+    Ok(table)
 }
 
 async fn open_catalog_table_inner<C>(
@@ -1025,7 +1030,7 @@ where
             Ok(None) => Err(DeltaTableError::MissingDeltaLog),
             Err(error) => Err(DeltaTableError::from(error)),
         },
-        None => load_table_snapshot(log_store, config, version, authoritative).await,
+        None => load_table_snapshot(ctx, log_store, config, version, authoritative, None).await,
     }
 }
 
@@ -1119,10 +1124,12 @@ where
         }
     };
     match load_table_snapshot(
+        ctx,
         log_store.clone(),
         detect_config,
         detect_version,
         authoritative,
+        lakehouse_table.table_identity.table_id.as_deref(),
     )
     .await
     {
@@ -1150,9 +1157,16 @@ where
             {
                 Ok(Some(table))
             } else {
-                let table = load_table_snapshot(log_store, config, version, authoritative)
-                    .await
-                    .map_err(open_table_error)?;
+                let table = load_table_snapshot(
+                    ctx,
+                    log_store,
+                    config,
+                    version,
+                    authoritative,
+                    lakehouse_table.table_identity.table_id.as_deref(),
+                )
+                .await
+                .map_err(open_table_error)?;
                 Ok(Some(table))
             }
         }
@@ -1248,11 +1262,14 @@ where
         catalog_managed_commits: Some(commits),
         ..config
     };
+    let table_id = lakehouse_table.table_identity.table_id.as_deref();
     match load_table_snapshot(
+        ctx,
         log_store.clone(),
         snapshot_config.clone(),
         version,
         authoritative,
+        table_id,
     )
     .await
     {
@@ -1262,9 +1279,16 @@ where
                 && bootstrap_catalog_managed_delta_table(ctx, lakehouse_table, log_store.clone())
                     .await?
             {
-                let table = load_table_snapshot(log_store, snapshot_config, version, authoritative)
-                    .await
-                    .map_err(open_table_error)?;
+                let table = load_table_snapshot(
+                    ctx,
+                    log_store,
+                    snapshot_config,
+                    version,
+                    authoritative,
+                    table_id,
+                )
+                .await
+                .map_err(open_table_error)?;
                 return Ok(Some(table));
             }
             Ok(None)

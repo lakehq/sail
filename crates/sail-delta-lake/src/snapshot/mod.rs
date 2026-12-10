@@ -46,6 +46,7 @@ use crate::table::{
     ChangeDataFeedSupport, ChangeDataFeedToken, ColumnMappingToken, DeletionVectorToken,
 };
 
+pub(crate) mod cache;
 mod config;
 pub(crate) mod materialize;
 mod metadata_aggregate;

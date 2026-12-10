@@ -536,6 +536,26 @@ pub(crate) fn align_plan_to_target_schema(
     Ok(Arc::new(ProjectionExec::try_new(projections, plan)?))
 }
 
+pub fn align_schemas_for_union(
+    new_data_plan: Arc<dyn ExecutionPlan>,
+    old_data_plan: Arc<dyn ExecutionPlan>,
+    target_schema: &Schema,
+    session_timezone: Option<&str>,
+) -> Result<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
+    let target_schema = Arc::new(target_schema.clone());
+    let session_tz = session_timezone.map(Arc::<str>::from);
+    let config_options = Arc::new(datafusion::config::ConfigOptions::default());
+    let aligned_new = align_plan_to_target_schema(
+        new_data_plan,
+        &target_schema,
+        session_tz.clone(),
+        Arc::clone(&config_options),
+    )?;
+    let aligned_old =
+        align_plan_to_target_schema(old_data_plan, &target_schema, session_tz, config_options)?;
+    Ok((aligned_new, aligned_old))
+}
+
 /// Build the standard log replay pipeline:
 /// `Union(DataSourceExec)` -> `Projection(payload + replay_keys)` -> `Repartition(Hash replay_path)`
 /// -> `[optional Sort(replay_path, log_version desc, preserve_partitioning)]`
@@ -1129,5 +1149,275 @@ mod tests {
         assert!(plain.field_with_name("baseRowId").is_err());
         assert!(plain.field_with_name("defaultRowCommitVersion").is_err());
         assert!(plain.field_with_name("clusteringProvider").is_err());
+    }
+
+    fn string_map_type(entries_name: &str, value_nullable: bool) -> DataType {
+        DataType::Map(
+            Arc::new(Field::new(
+                entries_name,
+                DataType::Struct(Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", DataType::Utf8, value_nullable)),
+                ])),
+                false,
+            )),
+            false,
+        )
+    }
+
+    fn nested_map_type(entries_name: &str, value_nullable: bool) -> DataType {
+        DataType::Map(
+            Arc::new(Field::new(
+                entries_name,
+                DataType::Struct(Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new(
+                        "value",
+                        string_map_type(entries_name, value_nullable),
+                        true,
+                    )),
+                ])),
+                false,
+            )),
+            false,
+        )
+    }
+
+    fn list_of_map_type(item_name: &str, entries_name: &str, value_nullable: bool) -> DataType {
+        DataType::List(Arc::new(Field::new(
+            item_name,
+            string_map_type(entries_name, value_nullable),
+            true,
+        )))
+    }
+
+    #[tokio::test]
+    async fn align_schemas_for_union_casts_map_entries_and_nested_types_to_target_schema() {
+        use datafusion::arrow::array::{
+            Array, ArrayRef, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+        };
+        use datafusion::arrow::buffer::OffsetBuffer;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::collect;
+
+        let make_string_map = |entries_name: &str,
+                               value_nullable: bool,
+                               key: &str,
+                               value: Option<&str>|
+         -> MapArray {
+            let keys: ArrayRef = Arc::new(StringArray::from(vec![key]));
+            let values: ArrayRef = Arc::new(StringArray::from(vec![value]));
+            let entries = StructArray::try_new(
+                Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", DataType::Utf8, value_nullable)),
+                ]),
+                vec![keys, values],
+                None,
+            )
+            .unwrap();
+            MapArray::try_new(
+                Arc::new(Field::new(entries_name, entries.data_type().clone(), false)),
+                OffsetBuffer::new(vec![0i32, 1].into()),
+                entries,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+
+        let make_batch = |entries_name: &str,
+                          list_item_name: &str,
+                          value_nullable: bool,
+                          val: Option<&str>,
+                          dt: &str|
+         -> RecordBatch {
+            let m = make_string_map(entries_name, value_nullable, "k", val);
+
+            let inner_map: ArrayRef =
+                Arc::new(make_string_map(entries_name, value_nullable, "ik", val));
+            let outer_keys: ArrayRef = Arc::new(StringArray::from(vec!["ok"]));
+            let outer_entries = StructArray::try_new(
+                Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", inner_map.data_type().clone(), true)),
+                ]),
+                vec![outer_keys, inner_map],
+                None,
+            )
+            .unwrap();
+            let nested_m = MapArray::try_new(
+                Arc::new(Field::new(
+                    entries_name,
+                    outer_entries.data_type().clone(),
+                    false,
+                )),
+                OffsetBuffer::new(vec![0i32, 1].into()),
+                outer_entries,
+                None,
+                false,
+            )
+            .unwrap();
+
+            let list_elem: ArrayRef =
+                Arc::new(make_string_map(entries_name, value_nullable, "ak", val));
+            let arr_m = ListArray::try_new(
+                Arc::new(Field::new(
+                    list_item_name,
+                    list_elem.data_type().clone(),
+                    true,
+                )),
+                OffsetBuffer::new(vec![0i32, 1].into()),
+                list_elem,
+                None,
+            )
+            .unwrap();
+
+            let dt_arr: ArrayRef = Arc::new(StringArray::from(vec![dt]));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("m", m.data_type().clone(), true),
+                Field::new("nested_m", nested_m.data_type().clone(), true),
+                Field::new("arr_m", arr_m.data_type().clone(), true),
+                Field::new("dt", DataType::Utf8, true),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(m), Arc::new(nested_m), Arc::new(arr_m), dt_arr],
+            )
+            .unwrap()
+        };
+
+        // New batch uses "entries" / "item" and non-nullable map values (as from from_json/literals).
+        let new_batch = make_batch("entries", "item", false, Some("new_v"), "2026-12-03");
+        // Old batch uses Delta's "key_value" / "element" and has a NULL map value in a surviving row.
+        let old_batch = make_batch("key_value", "element", true, None, "2026-12-02");
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("m", string_map_type("key_value", true), true),
+            Field::new("nested_m", nested_map_type("key_value", true), true),
+            Field::new(
+                "arr_m",
+                list_of_map_type("element", "key_value", true),
+                true,
+            ),
+            Field::new("dt", DataType::Utf8, true),
+        ]));
+
+        let new_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![new_batch.clone()]], new_batch.schema(), None)
+                .unwrap();
+        let old_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![old_batch.clone()]], old_batch.schema(), None)
+                .unwrap();
+
+        let (aligned_new, aligned_old) =
+            align_schemas_for_union(new_plan, old_plan, target_schema.as_ref(), None).unwrap();
+        let union_plan: Arc<dyn ExecutionPlan> =
+            UnionExec::try_new(vec![aligned_new, aligned_old]).unwrap();
+
+        assert_eq!(union_plan.schema().as_ref(), target_schema.as_ref());
+
+        let batches = collect(union_plan, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn align_schemas_for_union_preserves_session_timezone_for_timestamp_casts() {
+        use datafusion::arrow::array::{RecordBatch, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::TimeUnit;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::collect;
+
+        // 2024-01-15 10:00:00 in America/Los_Angeles (UTC-8) == 2024-01-15 18:00:00 UTC.
+        let local_10_00_us: i64 = 1_705_312_800_000_000;
+        let utc_18_00_us: i64 = 1_705_341_600_000_000;
+
+        let ntz_type = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let la_type = DataType::Timestamp(
+            TimeUnit::Microsecond,
+            Some(Arc::from("America/Los_Angeles")),
+        );
+        let utc_type = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
+
+        let new_schema = Arc::new(Schema::new(vec![
+            Field::new("ts_from_ntz", ntz_type, true),
+            Field::new("ts_from_la", la_type, true),
+        ]));
+        let new_batch = RecordBatch::try_new(
+            new_schema.clone(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![local_10_00_us])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![utc_18_00_us])
+                        .with_timezone("America/Los_Angeles"),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("ts_from_ntz", utc_type.clone(), true),
+            Field::new("ts_from_la", utc_type, true),
+        ]));
+        let old_batch = RecordBatch::try_new(
+            target_schema.clone(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![utc_18_00_us]).with_timezone("UTC")),
+                Arc::new(TimestampMicrosecondArray::from(vec![utc_18_00_us]).with_timezone("UTC")),
+            ],
+        )
+        .unwrap();
+
+        let new_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![new_batch]], new_schema, None).unwrap();
+        let old_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![old_batch]], target_schema.clone(), None)
+                .unwrap();
+
+        let (aligned_new, aligned_old) = align_schemas_for_union(
+            new_plan,
+            old_plan,
+            target_schema.as_ref(),
+            Some("America/Los_Angeles"),
+        )
+        .unwrap();
+        let union_plan: Arc<dyn ExecutionPlan> =
+            UnionExec::try_new(vec![aligned_new, aligned_old]).unwrap();
+
+        let batches = collect(union_plan, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let from_ntz_values: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let from_la_values: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+
+        assert_eq!(from_ntz_values, vec![utc_18_00_us, utc_18_00_us]);
+        assert_eq!(from_la_values, vec![utc_18_00_us, utc_18_00_us]);
     }
 }

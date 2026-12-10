@@ -40,7 +40,7 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeatures};
 use tokio::sync::OnceCell;
 
-use self::delta_api::{DeltaCommitApi, ResolvedDeltaCommitApi};
+use self::delta_api::{DeltaCommitApi, ProbedTable, ResolvedDeltaCommitApi};
 use self::staging::validate_user_supplied_unity_delta_properties;
 use crate::data_type::{
     contains_variant_type, field_to_unity_column_type, normalize_unity_delta_column_type,
@@ -526,6 +526,49 @@ impl UnityCatalogProvider {
             },
             catalog_metadata,
         })
+    }
+
+    async fn resolve_lakehouse_table_with_prefetched(
+        &self,
+        database: &Namespace,
+        table: &str,
+        status: &TableStatus,
+        request: ResolveLakehouseTableRequest,
+        prefetched_table: Option<ProbedTable>,
+    ) -> CatalogResult<LakehouseResolvedTable> {
+        ensure_table_access(status)?;
+        let mut resolved = resolve_lakehouse_table_status(
+            self.get_name(),
+            request.catalog_table,
+            status,
+            request.operation,
+            &self.lakehouse_capabilities(),
+        );
+        // A managed Delta table of Unity Catalog may be catalog-managed, which is decided
+        // here once for the statement.
+        if resolved.execution.commit == CommitAuthority::DeltaRatifiedCommit {
+            let state = self
+                .get_delta_catalog_state_with_probed(database, table, &resolved, prefetched_table)
+                .await?;
+            if state.catalog_managed == DeltaCatalogManaged::No {
+                resolved.execution.commit = CommitAuthority::Filesystem;
+                resolved.execution.pointer = MetadataPointerAuthority::StorageDiscovery;
+                if let LakehouseAuthority::CatalogAuthoritative { lifecycle, .. } =
+                    resolved.execution.authority
+                {
+                    resolved.execution.authority = LakehouseAuthority::CatalogRegistered {
+                        lifecycle,
+                        pointer: MetadataPointerAuthority::StorageDiscovery,
+                        commit: CommitAuthority::Filesystem,
+                    };
+                }
+            }
+            resolved.execution.delta = Some(state);
+            if self.options.vended_credentials {
+                resolved.initial_credentials = TableStorageCredentialsUpdate::FetchOnDemand;
+            }
+        }
+        Ok(resolved)
     }
 }
 
@@ -1099,6 +1142,67 @@ impl CatalogProvider for UnityCatalogProvider {
         ]
     }
 
+    async fn get_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
+        if let Ok((catalog_name, schema_name)) = self.get_catalog_and_schema_name(database)
+            && self.is_delta_v1_latched(&catalog_name)
+        {
+            let mut get_fut = std::pin::pin!(self.get_table(database, table));
+            let mut load_fut = std::pin::pin!(self.send_delta_with_resends(|client| {
+                let catalog_name = catalog_name.clone();
+                let schema_name = schema_name.clone();
+                let table = table.to_string();
+                async move { client.load_table(catalog_name, schema_name, table).await }
+            }));
+            let mut prefetched_res = None;
+            let status = loop {
+                tokio::select! {
+                    res = &mut get_fut => break res?,
+                    res = &mut load_fut, if prefetched_res.is_none() => {
+                        prefetched_res = Some(res);
+                    }
+                }
+            };
+            ensure_table_access(&status)?;
+            let preview = resolve_lakehouse_table_status(
+                self.get_name(),
+                request.catalog_table.clone(),
+                &status,
+                request.operation,
+                &self.lakehouse_capabilities(),
+            );
+            if preview.execution.commit != CommitAuthority::DeltaRatifiedCommit {
+                // Drop `load_fut` immediately without awaiting it for non-Delta or external tables.
+                return Ok((status, preview));
+            }
+            let load_res = match prefetched_res {
+                Some(res) => res,
+                None => load_fut.await,
+            };
+            let prefetched = match load_res {
+                Ok(Ok(response)) => Some(ProbedTable::Response(Box::new(response.inner))),
+                Ok(Err(err)) => Some(ProbedTable::Error(Box::new(err))),
+                Err(_) => None,
+            };
+            let resolved = self
+                .resolve_lakehouse_table_with_prefetched(
+                    database, table, &status, request, prefetched,
+                )
+                .await?;
+            return Ok((status, resolved));
+        }
+
+        let status = self.get_table(database, table).await?;
+        let resolved = self
+            .resolve_lakehouse_table_with_prefetched(database, table, &status, request, None)
+            .await?;
+        Ok((status, resolved))
+    }
+
     async fn resolve_lakehouse_table(
         &self,
         database: &Namespace,
@@ -1106,39 +1210,8 @@ impl CatalogProvider for UnityCatalogProvider {
         status: &TableStatus,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<LakehouseResolvedTable> {
-        ensure_table_access(status)?;
-        let mut resolved = resolve_lakehouse_table_status(
-            self.get_name(),
-            request.catalog_table,
-            status,
-            request.operation,
-            &self.lakehouse_capabilities(),
-        );
-        // A managed Delta table of Unity Catalog may be catalog-managed, which is decided
-        // here once for the statement.
-        if resolved.execution.commit == CommitAuthority::DeltaRatifiedCommit {
-            let state = self
-                .get_delta_catalog_state(database, table, &resolved)
-                .await?;
-            if state.catalog_managed == DeltaCatalogManaged::No {
-                resolved.execution.commit = CommitAuthority::Filesystem;
-                resolved.execution.pointer = MetadataPointerAuthority::StorageDiscovery;
-                if let LakehouseAuthority::CatalogAuthoritative { lifecycle, .. } =
-                    resolved.execution.authority
-                {
-                    resolved.execution.authority = LakehouseAuthority::CatalogRegistered {
-                        lifecycle,
-                        pointer: MetadataPointerAuthority::StorageDiscovery,
-                        commit: CommitAuthority::Filesystem,
-                    };
-                }
-            }
-            resolved.execution.delta = Some(state);
-            if self.options.vended_credentials {
-                resolved.initial_credentials = TableStorageCredentialsUpdate::FetchOnDemand;
-            }
-        }
-        Ok(resolved)
+        self.resolve_lakehouse_table_with_prefetched(database, table, status, request, None)
+            .await
     }
 
     async fn get_table_storage_credentials(

@@ -44,8 +44,6 @@ pub struct JobGraph {
     options: JobGraphOptions,
     /// The range shuffles of the job, in the order of their writer stages.
     range_shuffles: Vec<RangeShuffle>,
-    /// The stage barriers of the job, ordering precondition stages before dependent stages.
-    stage_barriers: Vec<StageBarrier>,
 }
 
 /// A range shuffle, whose channels are the partitions of Spark's `RangePartitioner` for
@@ -102,101 +100,6 @@ impl RangeShuffle {
     }
 }
 
-/// A stage-level barrier created by a [`BarrierExec`] whose actual plan spawns child stages.
-///
-/// Precondition stages (and the stages they read) must finish before dependent stages inside
-/// the barrier's actual plan run, while sibling stages outside the barrier remain unaffected.
-#[derive(Debug, Clone)]
-pub struct StageBarrier {
-    precondition_stages: Vec<usize>,
-    dependent_stages: Vec<usize>,
-    before: Vec<bool>,
-    after: Vec<bool>,
-}
-
-impl StageBarrier {
-    pub(crate) fn new(precondition_stages: Vec<usize>, dependent_stages: Vec<usize>) -> Self {
-        Self {
-            precondition_stages,
-            dependent_stages,
-            before: vec![],
-            after: vec![],
-        }
-    }
-
-    pub(crate) fn add_dependent_stage(&mut self, stage: usize) {
-        if !self.dependent_stages.contains(&stage) {
-            self.dependent_stages.push(stage);
-        }
-    }
-
-    pub fn before_stages(&self) -> impl Iterator<Item = usize> + '_ {
-        self.before
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &flag)| flag.then_some(idx))
-    }
-
-    pub fn after_stages(&self) -> impl Iterator<Item = usize> + '_ {
-        self.after
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &flag)| flag.then_some(idx))
-    }
-
-    pub(crate) fn find_stages(&mut self, stages: &[Stage]) {
-        let mut before = vec![false; stages.len()];
-        let mut pending = self.precondition_stages.clone();
-        while let Some(stage_idx) = pending.pop() {
-            if let Some(slot) = before.get_mut(stage_idx)
-                && !*slot
-            {
-                *slot = true;
-                if let Some(stage) = stages.get(stage_idx) {
-                    pending.extend(stage.inputs.iter().map(|input| input.stage));
-                }
-            }
-        }
-        let mut after = vec![false; stages.len()];
-        for (s, stage) in stages.iter().enumerate() {
-            let is_dep = self.dependent_stages.contains(&s);
-            let reads_after = stage
-                .inputs
-                .iter()
-                .any(|input| after.get(input.stage).copied().unwrap_or(false));
-            if let Some(slot) = after.get_mut(s) {
-                *slot = is_dep || reads_after;
-            }
-        }
-        // Any non-`before` stage (such as a `SharedCte` hoisted outside `BarrierExec`) whose
-        // consumers are non-empty and ALL belong to `after` exists solely to feed post-barrier
-        // execution and must also wait for the barrier preconditions.
-        let mut consumers = vec![Vec::new(); stages.len()];
-        for (consumer_idx, stage) in stages.iter().enumerate() {
-            for input in &stage.inputs {
-                if let Some(list) = consumers.get_mut(input.stage) {
-                    list.push(consumer_idx);
-                }
-            }
-        }
-        for s in (0..stages.len()).rev() {
-            if !before.get(s).copied().unwrap_or(false)
-                && !after.get(s).copied().unwrap_or(false)
-                && let Some(stage_consumers) = consumers.get(s)
-                && !stage_consumers.is_empty()
-                && stage_consumers
-                    .iter()
-                    .all(|&c| after.get(c).copied().unwrap_or(false))
-                && let Some(slot) = after.get_mut(s)
-            {
-                *slot = true;
-            }
-        }
-        self.before = before;
-        self.after = after;
-    }
-}
-
 impl JobGraph {
     pub fn stages(&self) -> &[Stage] {
         &self.stages
@@ -214,10 +117,6 @@ impl JobGraph {
         &self.range_shuffles
     }
 
-    pub fn stage_barriers(&self) -> &[StageBarrier] {
-        &self.stage_barriers
-    }
-
     /// Whether the stage waits for the split points of the given range shuffle.
     pub fn waits_for_range_shuffle(&self, stage: usize, shuffle: usize) -> bool {
         self.range_shuffles[shuffle].after[stage]
@@ -231,20 +130,6 @@ impl JobGraph {
         self.range_shuffles
             .iter()
             .any(|shuffle| shuffle.before[producer] && !shuffle.before[consumer])
-    }
-
-    /// Whether the edge from `producer` to `consumer` crosses a stage-barrier boundary
-    /// (`before -> !before` or `!after -> after`), cutting pipelined task regions so
-    /// pre-barrier stages complete before post-barrier stages and sibling stages outside
-    /// the barrier remain decoupled from post-barrier execution.
-    pub fn reads_after_stage_barrier(&self, producer: usize, consumer: usize) -> bool {
-        self.stage_barriers.iter().any(|barrier| {
-            let before_p = barrier.before.get(producer).copied().unwrap_or(false);
-            let before_c = barrier.before.get(consumer).copied().unwrap_or(false);
-            let after_p = barrier.after.get(producer).copied().unwrap_or(false);
-            let after_c = barrier.after.get(consumer).copied().unwrap_or(false);
-            (before_p && !before_c) || (!after_p && after_c)
-        })
     }
 
     /// Gives the range shuffle its number of partitions, and changes the partitions of the
@@ -397,12 +282,7 @@ impl JobGraph {
                 .map(move |input| (r, reader, input))
         });
         match (readers.next(), readers.next()) {
-            (Some((r, _, _)), None)
-                if self.reads_after_range_split_points(stage, r)
-                    || self.reads_after_stage_barrier(stage, r) =>
-            {
-                false
-            }
+            (Some((r, _, _)), None) if self.reads_after_range_split_points(stage, r) => false,
             (Some((_, reader, input)), None) => match input.mode {
                 InputMode::Forward | InputMode::Shuffle | InputMode::Rescale { .. } => {
                     reads_inputs_in_fixed_order(&reader.plan)

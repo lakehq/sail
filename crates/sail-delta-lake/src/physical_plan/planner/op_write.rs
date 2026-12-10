@@ -239,7 +239,6 @@ async fn build_overwrite_if_plan(
         session_tz.clone(),
         Arc::clone(&config_options),
     )?;
-
     let union_plan = if single_stream_cdf {
         use sail_common_datafusion::datasource::RowLevelOperationType;
 

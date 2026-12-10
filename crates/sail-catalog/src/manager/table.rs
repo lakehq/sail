@@ -85,10 +85,18 @@ impl CatalogManager {
         &self,
         name: &'a [T],
     ) -> CatalogResult<Option<&'a str>> {
+        self.format_table_path(name, "delta").await
+    }
+
+    pub async fn format_table_path<'a, T: AsRef<str>>(
+        &self,
+        name: &'a [T],
+        expected_format: &str,
+    ) -> CatalogResult<Option<&'a str>> {
         let [format, path] = name else {
             return Ok(None);
         };
-        if !format.as_ref().eq_ignore_ascii_case("delta") {
+        if !format.as_ref().eq_ignore_ascii_case(expected_format) {
             return Ok(None);
         }
         let path = path.as_ref();

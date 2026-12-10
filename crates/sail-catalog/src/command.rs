@@ -61,6 +61,12 @@ pub enum CloneTarget {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum ConvertTarget {
+    Path(String),
+    Table(Vec<String>),
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum CatalogCommand {
     CurrentCatalog,
     SetCurrentCatalog {
@@ -104,6 +110,11 @@ pub enum CatalogCommand {
         location: Option<String>,
         mode: sail_common::spec::CreateTableMode,
         is_external: bool,
+    },
+    ConvertToDelta {
+        target: ConvertTarget,
+        collect_stats: bool,
+        partition_by: Vec<CreateTableColumnOptions>,
     },
     TableExists {
         table: Vec<String>,
@@ -236,6 +247,7 @@ impl CatalogCommand {
             CatalogCommand::DropDatabase { .. } => "DropDatabase",
             CatalogCommand::CreateTable { .. } => "CreateTable",
             CatalogCommand::CloneTable { .. } => "CloneTable",
+            CatalogCommand::ConvertToDelta { .. } => "ConvertToDelta",
             CatalogCommand::TableExists { .. } => "TableExists",
             CatalogCommand::GetTable { .. } => "GetTable",
             CatalogCommand::ShowTables { .. } => "ShowTables",
@@ -295,7 +307,8 @@ impl CatalogCommand {
             | CatalogCommand::SetCurrentDatabase { .. }
             | CatalogCommand::SetCurrentNamespace { .. }
             | CatalogCommand::RegisterFunction { .. }
-            | CatalogCommand::RegisterTableFunction { .. } => display.empty().schema()?,
+            | CatalogCommand::RegisterTableFunction { .. }
+            | CatalogCommand::ConvertToDelta { .. } => display.empty().schema()?,
             CatalogCommand::CurrentCatalog | CatalogCommand::CurrentDatabase => {
                 display.strings().schema()?
             }
@@ -689,6 +702,15 @@ impl CatalogCommand {
                     metrics.as_slice(),
                     clone_result_schema()?,
                 )?
+            }
+            CatalogCommand::ConvertToDelta {
+                target,
+                collect_stats,
+                partition_by,
+            } => {
+                super::convert::convert_to_delta(ctx, manager, target, collect_stats, partition_by)
+                    .await?;
+                display.empty().to_record_batch(vec![])?
             }
             CatalogCommand::TableExists { table } => {
                 let value = match manager.get_table_or_view(&table).await {

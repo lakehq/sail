@@ -205,6 +205,7 @@ pub(crate) async fn collect_live_files_for_snapshot<T: Send>(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn collect_live_entries<T: Send>(
     store: &StoreContext,
     metadata: &TableMetadata,

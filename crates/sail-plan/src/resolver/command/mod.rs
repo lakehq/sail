@@ -182,6 +182,14 @@ impl PlanResolver<'_> {
                 self.resolve_catalog_clone_table(table, source, definition)
                     .await
             }
+            CommandNode::ConvertToDelta {
+                table,
+                collect_stats,
+                partition_by,
+            } => {
+                self.resolve_catalog_convert_to_delta(table, collect_stats, partition_by, state)
+                    .await
+            }
             CommandNode::CreateTableAsSelect {
                 table,
                 definition,

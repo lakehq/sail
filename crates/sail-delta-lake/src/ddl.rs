@@ -984,6 +984,35 @@ fn reject_required_children_of_field(field: &datafusion::arrow::datatypes::Field
     Ok(())
 }
 
+pub(crate) fn validate_unmapped_names(fields: &datafusion::arrow::datatypes::Fields) -> Result<()> {
+    use datafusion::arrow::datatypes::DataType;
+    fn nested(ty: &DataType) -> Result<()> {
+        match ty {
+            DataType::Struct(fields) => validate_unmapped_names(fields),
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::ListView(field)
+            | DataType::LargeListView(field)
+            | DataType::Map(field, _) => nested(field.data_type()),
+            _ => Ok(()),
+        }
+    }
+    for field in fields {
+        if field
+            .name()
+            .contains([' ', ',', ';', '{', '}', '(', ')', '\n', '\t', '='])
+        {
+            return plan_err!(
+                "Invalid Delta column name '{}'; enable column mapping to use special characters",
+                field.name()
+            );
+        }
+        nested(field.data_type())?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn open_table<C>(
     ctx: &C,
     path: &str,

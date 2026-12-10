@@ -7,7 +7,7 @@
 
 mod object_sink;
 mod partitioning;
-mod stats;
+pub(crate) mod stats;
 pub(crate) mod variant_shredding;
 
 use std::borrow::Cow;
