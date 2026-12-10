@@ -83,10 +83,14 @@ impl LakeProcedureProvider for IcebergLakeSource {
                 ))
             })?;
         if matches!(procedure_type, IcebergProcedureType::RewriteDataFiles) {
-            let LakeProcedurePlanningTarget::Table { info, .. } = target else {
+            let LakeProcedurePlanningTarget::Table {
+                info, predicates, ..
+            } = target
+            else {
                 return plan_err!("Iceberg system procedures require a table target");
             };
-            let (worker_plan, rewrite_plan) = plan_rewrite_data_files(session, *info, call).await?;
+            let (worker_plan, rewrite_plan) =
+                plan_rewrite_data_files(session, *info, predicates, call).await?;
             let implementation = LogicalPlan::Extension(Extension {
                 node: Arc::new(IcebergProcedureNode::try_new_with_input(
                     call.clone(),
@@ -268,15 +272,15 @@ pub(crate) async fn execute_iceberg_procedure(
                     &invocation,
                     predicate,
                 )?;
-            commit_snapshot_operation(
-                ctx,
-                &table_url,
-                table_properties,
-                lakehouse_table.as_ref(),
-                operation,
-                invocation.procedure.schema(),
-            )
-            .await
+            operation
+                .execute(
+                    ctx,
+                    &table_url,
+                    table_properties,
+                    lakehouse_table.as_ref(),
+                    invocation.procedure.schema(),
+                )
+                .await
         }
         IcebergProcedureType::RewriteManifests => {
             let operation = rewrite_manifests::RewriteManifests::from_invocation(&invocation)?;

@@ -77,6 +77,10 @@ pub enum StageTableOptions {
         source: Box<sail_common_datafusion::catalog::TableKind>,
         backup: sail_common_datafusion::catalog::MigrationBackup,
     },
+    DeltaConvert {
+        definition: CreateTableOptions,
+        source: Box<sail_common_datafusion::catalog::TableKind>,
+    },
     ShallowClone {
         default_location: String,
         location: Option<String>,

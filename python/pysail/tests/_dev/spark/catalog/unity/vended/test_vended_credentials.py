@@ -1317,3 +1317,49 @@ def test_cold_shallow_clone_fetches_vended_read_credentials_for_non_cm_managed_d
             assert proxy.snapshot_credential_requests() == [], proxy.snapshot_credential_requests()
     finally:
         spark.sql(f"DROP SCHEMA IF EXISTS {db} CASCADE")
+
+
+def test_optimize_upgrades_readonly_vended_route_and_commits(
+    spark: SparkSession, new_session: SparkSession, vended_storage: VendedStorage, vended_unity_url: str
+):
+    table = _table()
+    spark.sql(f"CREATE TABLE {table} (id INT, val STRING) USING DELTA")
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
+    spark.sql(f"INSERT INTO {table} VALUES (3, 'c'), (4, 'd')")
+    prefix = _prefix(vended_unity_url, table)
+
+    # First read in a fresh session installs a read-only vended credential route.
+    read_mark = _mark(vended_storage)
+    assert new_session.sql(f"SELECT id, val FROM {table} ORDER BY id").collect() == [
+        (1, "a"),
+        (2, "b"),
+        (3, "c"),
+        (4, "d"),
+    ]
+    read_issued, _ = _usage(vended_storage, prefix, read_mark)
+    assert read_issued
+    assert all(actions <= READ for _, actions, _ in read_issued), read_issued
+
+    # OPTIMIZE on the same session must upgrade to ReadWrite credentials, upload the
+    # rewritten file and staged commit, and commit through the catalog.
+    opt_mark = _mark(vended_storage)
+    metrics = new_session.sql(f"OPTIMIZE {table}").collect()[0]["metrics"]
+    assert metrics["numFilesRemoved"] == 2
+    assert metrics["numFilesAdded"] == 1
+
+    opt_issued, opt_sent = _usage(vended_storage, prefix, opt_mark)
+    assert any(not (actions <= READ) for _, actions, _ in opt_issued), opt_issued
+    issued_keys = {key for key, _, _ in read_issued + opt_issued}
+    for operation, path, status, key in opt_sent:
+        assert key in issued_keys, (operation, path, status)
+        assert status != requests.codes.forbidden, (operation, path)
+    assert {op for op, _, _, _ in opt_sent} >= {"PutObject", "GetObject"}
+
+    history = new_session.sql(f"DESCRIBE HISTORY {table}").collect()
+    assert history[0]["operation"] == "OPTIMIZE"
+    assert new_session.sql(f"SELECT id, val FROM {table} ORDER BY id").collect() == [
+        (1, "a"),
+        (2, "b"),
+        (3, "c"),
+        (4, "d"),
+    ]

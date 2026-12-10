@@ -54,6 +54,7 @@ For row changes, Sail can rewrite affected files (copy-on-write) or use deletion
 | `DataFrame.mergeInto` | :white_check_mark: | PySpark 4 or later.                                                                                                                                                                                                  |
 | `TRUNCATE TABLE`      | :white_check_mark: | Removes all current rows and retains historical files.                                                                                                                                                               |
 | `SHALLOW CLONE`       | :warning:          | Clones the current snapshot into an independent log referencing the source files. Supports path and Memory catalog targets on the same storage authority, for reader v1 / writer v1–2 tables without table features. |
+| `CONVERT TO DELTA`    | :white_check_mark: | Converts unpartitioned and Hive-partitioned Parquet directories or Parquet catalog tables in-place into Delta tables, with optional `NO STATISTICS` and `PARTITIONED BY`.                                            |
 
 ## Table Features
 
