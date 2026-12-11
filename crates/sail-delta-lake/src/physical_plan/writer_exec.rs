@@ -491,7 +491,16 @@ impl ExecutionPlan for DeltaWriterExec {
         for name in &self.partition_columns {
             let idx = match self.input.schema().index_of(name) {
                 Ok(i) => i,
-                Err(_) => return vec![None],
+                Err(_) => match self
+                    .input
+                    .schema()
+                    .fields()
+                    .iter()
+                    .position(|f| f.name().eq_ignore_ascii_case(name))
+                {
+                    Some(i) => i,
+                    None => return vec![None],
+                },
             };
             sort_exprs.push(PhysicalSortExpr {
                 expr: Arc::new(Column::new(name, idx)),
@@ -854,6 +863,7 @@ impl DeltaWriterExec {
                             logical_cdc_schema.as_ref(),
                             kernel_mode,
                             timezone.as_ref().map(|tz| tz.as_str()),
+                            &partition_columns,
                         )?;
                         change_writer
                             .write(&change)
@@ -898,6 +908,7 @@ impl DeltaWriterExec {
                     logical_schema_for_mapping.as_ref(),
                     kernel_mode,
                     timezone.as_ref().map(|tz| tz.as_str()),
+                    &partition_columns,
                 )?;
 
                 writer
@@ -1291,6 +1302,7 @@ impl DeltaWriterExec {
         logical_schema: Option<&SchemaRef>,
         column_mapping_mode: ColumnMappingMode,
         timezone: Option<&str>,
+        partition_columns: &[String],
     ) -> Result<RecordBatch> {
         let batch_schema = batch.schema();
         if column_mapping_mode != ColumnMappingMode::None {
@@ -1308,8 +1320,24 @@ impl DeltaWriterExec {
             }
         }
 
-        // If schemas are identical, no adaptation needed
-        if batch_schema.as_ref() == final_schema.as_ref()
+        let has_string_partition = !partition_columns.is_empty()
+            && final_schema.fields().iter().enumerate().any(|(i, field)| {
+                let name = logical_schema
+                    .and_then(|s| s.fields().get(i))
+                    .map(|f| f.name().as_str())
+                    .unwrap_or_else(|| field.name().as_str());
+                partition_columns
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(name))
+                    && matches!(
+                        field.data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    )
+            });
+
+        // If schemas are identical and no string partition normalization is needed, skip adaptation
+        if !has_string_partition
+            && batch_schema.as_ref() == final_schema.as_ref()
             && batch
                 .columns()
                 .iter()
@@ -1434,9 +1462,85 @@ impl DeltaWriterExec {
             }
         }
 
+        // Normalize empty string partition values to NULL before NOT NULL validation & partitioning
+        // so Hive/Delta empty-partition semantics are enforced consistently.
+        if has_string_partition {
+            for (index, final_field) in final_schema.fields().iter().enumerate() {
+                let name = logical_schema
+                    .and_then(|s| s.fields().get(index))
+                    .map(|f| f.name().as_str())
+                    .unwrap_or_else(|| final_field.name().as_str());
+                if !partition_columns
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                if let Some(normalized) =
+                    normalize_empty_string_partition_array(&adapted_columns[index])
+                {
+                    if !final_field.is_nullable() && normalized.null_count() > 0 {
+                        return Err(DataFusionError::Execution(format!(
+                            "[DELTA_NOT_NULL_CONSTRAINT_VIOLATED] NOT NULL constraint violated for column: {name}"
+                        )));
+                    }
+                    adapted_columns[index] = normalized;
+                }
+            }
+        }
+
         // Create new RecordBatch with adapted columns
         RecordBatch::try_new(final_schema.clone(), adapted_columns)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    }
+}
+
+fn normalize_empty_string_partition_array(array: &ArrayRef) -> Option<ArrayRef> {
+    use datafusion::arrow::array::{LargeStringArray, StringArray, StringViewArray};
+    match array.data_type() {
+        DataType::Utf8 => {
+            let arr = array.as_any().downcast_ref::<StringArray>()?;
+            if !arr.iter().any(|v| v == Some("")) {
+                return None;
+            }
+            let normalized: StringArray = arr
+                .iter()
+                .map(|v| match v {
+                    Some("") => None,
+                    other => other,
+                })
+                .collect();
+            Some(Arc::new(normalized))
+        }
+        DataType::LargeUtf8 => {
+            let arr = array.as_any().downcast_ref::<LargeStringArray>()?;
+            if !arr.iter().any(|v| v == Some("")) {
+                return None;
+            }
+            let normalized: LargeStringArray = arr
+                .iter()
+                .map(|v| match v {
+                    Some("") => None,
+                    other => other,
+                })
+                .collect();
+            Some(Arc::new(normalized))
+        }
+        DataType::Utf8View => {
+            let arr = array.as_any().downcast_ref::<StringViewArray>()?;
+            if !arr.iter().any(|v| v == Some("")) {
+                return None;
+            }
+            let normalized: StringViewArray = arr
+                .iter()
+                .map(|v| match v {
+                    Some("") => None,
+                    other => other,
+                })
+                .collect();
+            Some(Arc::new(normalized))
+        }
+        _ => None,
     }
 }
 
@@ -1638,6 +1742,7 @@ mod tests {
             Some(&logical_schema),
             ColumnMappingMode::Name,
             None,
+            &[],
         )?;
         let details = adapted
             .column(0)

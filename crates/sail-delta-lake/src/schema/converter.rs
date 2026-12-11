@@ -313,8 +313,15 @@ fn adapt_array_to_physical_field_inner(
             let arrays = logical_fields
                 .iter()
                 .zip(physical_fields)
-                .map(
-                    |(logical, physical)| match source_struct.column_by_name(logical.name()) {
+                .map(|(logical, physical)| {
+                    let matched = source_struct.column_by_name(logical.name()).or_else(|| {
+                        source_struct
+                            .fields()
+                            .iter()
+                            .position(|f| f.name().eq_ignore_ascii_case(logical.name()))
+                            .map(|idx| source_struct.column(idx))
+                    });
+                    match matched {
                         Some(source) => adapt_array_to_physical_field_inner(
                             source,
                             logical.as_ref(),
@@ -332,8 +339,8 @@ fn adapt_array_to_physical_field_inner(
                             "required nested field '{}' is missing from input",
                             logical.name()
                         ),
-                    },
-                )
+                    }
+                })
                 .collect::<Result<Vec<_>>>()?;
             Ok(Arc::new(StructArray::new(
                 physical_fields.clone(),
