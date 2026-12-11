@@ -823,7 +823,8 @@ impl ExecutionPlan for IcebergCommitExec {
         let future = async move {
             let object_store = get_object_store_from_context(&context, &table_url)?;
             let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
-                .with_runtime(context.try_runtime_handle());
+                .with_runtime(context.try_runtime_handle())
+                .with_task_cache(&context, &table_url);
 
             // Read writer result as Arrow-native action batches (may be empty for IgnoreIfExists).
             let mut data = input_stream;

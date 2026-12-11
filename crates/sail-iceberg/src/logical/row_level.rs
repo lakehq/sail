@@ -33,6 +33,13 @@ impl From<&TableMetadata> for IcebergRowLevelOptions {
 }
 
 impl IcebergRowLevelOptions {
+    pub(crate) fn isolation_level(
+        &self,
+        command: RowLevelCommand,
+    ) -> Result<crate::operations::conflict::IsolationLevel> {
+        crate::operations::conflict::IsolationLevel::for_command(&self.properties, command)
+    }
+
     pub(crate) fn mode(&self, command: RowLevelCommand) -> Result<RowLevelWriteMode> {
         crate::properties::validate_write_properties(&self.properties)?;
         crate::operations::conflict::IsolationLevel::for_command(&self.properties, command)?;

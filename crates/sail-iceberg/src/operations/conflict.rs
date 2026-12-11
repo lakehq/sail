@@ -641,8 +641,17 @@ pub(crate) async fn validate_row_level_conflict(
         .map(String::as_str)
         .collect();
 
+    let has_removal_op = intervening.iter().any(|snapshot| {
+        matches!(
+            snapshot.summary().operation,
+            Operation::Overwrite | Operation::Delete | Operation::Replace
+        )
+    });
     validate_deleted_data_files(store_ctx, &intervening, &touched_data_files).await?;
-    validate_touched_data_files_live(store_ctx, table_meta, target, &touched_data_files).await?;
+    if has_removal_op {
+        validate_touched_data_files_live(store_ctx, table_meta, target, &touched_data_files)
+            .await?;
+    }
 
     if changes.snapshot_update_kind == SnapshotUpdateKind::RowDelta {
         // Matches Apache Iceberg SparkPositionDeltaWrite + BaseRowDelta:
@@ -685,7 +694,137 @@ pub(crate) async fn validate_row_level_conflict(
             validation.conflict_detection_filter.as_ref(),
         )
         .await?;
+        if validation.command == RowLevelCommand::Merge {
+            validate_deleted_data_files_for_filter(
+                store_ctx,
+                table_meta,
+                target,
+                starting_snapshot_id,
+                &intervening,
+                &partition_specs,
+                validation.conflict_detection_filter.as_ref(),
+            )
+            .await?;
+        }
     }
+    Ok(())
+}
+
+/// Under `Serializable` isolation, validate that no intervening `Delete` or `Overwrite` snapshot
+/// removed data files matching `conflict_detection_filter` (including full-table overwrites that
+/// drop parent manifests without emitting `ManifestStatus::Deleted` entries). This prevents
+/// non-serializable outcomes such as an insert-only `MERGE` rebasing over a concurrent `DELETE`.
+async fn validate_deleted_data_files_for_filter(
+    store_ctx: &StoreContext,
+    table_meta: &TableMetadata,
+    target: &crate::wap::SnapshotCommitTarget,
+    starting_snapshot_id: Option<i64>,
+    intervening: &[&Snapshot],
+    partition_specs: &HashMap<i32, &PartitionSpec>,
+    conflict_detection_filter: Option<&Predicate>,
+) -> Result<()> {
+    let mut had_overwrite_or_delete_without_explicit_deletes = false;
+    for snapshot in intervening {
+        if !matches!(
+            snapshot.summary().operation,
+            Operation::Overwrite | Operation::Delete
+        ) {
+            continue;
+        }
+        if snapshot.manifest_list().is_empty() && snapshot.manifests().is_none() {
+            had_overwrite_or_delete_without_explicit_deletes = true;
+            continue;
+        }
+        let manifest_list = load_snapshot_manifest_list(store_ctx, snapshot).await?;
+        let mut saw_explicit_delete = false;
+        for manifest_file in manifest_list.into_entries() {
+            if manifest_file.added_snapshot_id != snapshot.snapshot_id
+                || manifest_file.content != ManifestContentType::Data
+            {
+                continue;
+            }
+            if manifest_file.deleted_files_count == Some(0) {
+                continue;
+            }
+            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+            let format_version = manifest.metadata.format_version;
+            let mut entries: Vec<_> = manifest
+                .entries
+                .into_iter()
+                .map(Arc::unwrap_or_clone)
+                .collect();
+            inherit_manifest_entries(&manifest_file, format_version, &mut entries)?;
+            for entry in &entries {
+                if entry.snapshot_id == Some(snapshot.snapshot_id)
+                    && entry.status == ManifestStatus::Deleted
+                {
+                    saw_explicit_delete = true;
+                    let spec = partition_specs
+                        .get(&entry.data_file.partition_spec_id)
+                        .copied();
+                    let matches = match conflict_detection_filter {
+                        Some(predicate) => predicate.file(&entry.data_file, spec).may_match(),
+                        None => true,
+                    };
+                    if matches {
+                        return plan_err!(
+                            "Iceberg commit conflict: found conflicting deleted data file '{}' in snapshot {} under serializable isolation",
+                            entry.data_file.file_path,
+                            snapshot.snapshot_id
+                        );
+                    }
+                }
+            }
+        }
+        if !saw_explicit_delete {
+            had_overwrite_or_delete_without_explicit_deletes = true;
+        }
+    }
+
+    // If an intervening Overwrite/Delete dropped parent manifests without writing explicit
+    // `Deleted` entries (e.g. full-table INSERT OVERWRITE or TRUNCATE), verify that every
+    // matching live data file from the starting snapshot is still live in the current snapshot.
+    if had_overwrite_or_delete_without_explicit_deletes
+        && let Some(start_id) = starting_snapshot_id.filter(|id| *id >= 0)
+        && let Some(start_snapshot) = table_meta
+            .snapshots
+            .iter()
+            .find(|s| s.snapshot_id == start_id)
+        && (!start_snapshot.manifest_list().is_empty() || start_snapshot.manifests().is_some())
+    {
+        let mut starting_matching_paths = Vec::new();
+        let manifest_list = load_snapshot_manifest_list(store_ctx, start_snapshot).await?;
+        for manifest_file in manifest_list.into_entries() {
+            if manifest_file.content != ManifestContentType::Data {
+                continue;
+            }
+            if manifest_file.added_files_count == Some(0)
+                && manifest_file.existing_files_count == Some(0)
+            {
+                continue;
+            }
+            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+            for entry in &manifest.entries {
+                if entry.status != ManifestStatus::Deleted {
+                    let spec = partition_specs
+                        .get(&entry.data_file.partition_spec_id)
+                        .copied();
+                    let matches = match conflict_detection_filter {
+                        Some(predicate) => predicate.file(&entry.data_file, spec).may_match(),
+                        None => true,
+                    };
+                    if matches {
+                        starting_matching_paths.push(entry.data_file.file_path.clone());
+                    }
+                }
+            }
+        }
+        if !starting_matching_paths.is_empty() {
+            let refs: HashSet<&str> = starting_matching_paths.iter().map(String::as_str).collect();
+            validate_touched_data_files_live(store_ctx, table_meta, target, &refs).await?;
+        }
+    }
+
     Ok(())
 }
 

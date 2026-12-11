@@ -388,10 +388,13 @@ fn build_row_level_conflict_validation(
             }
         }
     };
-    let isolation_level = crate::operations::conflict::IsolationLevel::for_command(
-        &table_meta.properties,
-        node.command(),
-    )?;
+    let isolation_level = match crate::logical::row_level::target_scan(node.raw_target()) {
+        Ok(scan) => scan.row_level_options.isolation_level(node.command())?,
+        Err(_) => crate::operations::conflict::IsolationLevel::for_command(
+            &table_meta.properties,
+            node.command(),
+        )?,
+    };
     Ok(
         RowLevelConflictValidation::new(node.command(), conflict_detection_filter)
             .with_isolation_level(isolation_level),

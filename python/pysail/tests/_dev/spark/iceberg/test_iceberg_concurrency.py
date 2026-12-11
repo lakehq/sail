@@ -770,3 +770,50 @@ def test_row_level_serializable_update_not_downgraded_by_concurrent_alter_proper
         assert rows == [(1, 10, "p1"), (2, 20, "p1")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_row_level_serializable_insert_only_merge_conflicts_with_concurrent_delete(
+    spark: SparkSession,
+    tmp_path: Path,
+) -> None:
+    """Under serializable isolation, an insert-only MERGE must conflict with a concurrent DELETE."""
+    table_name = "iceberg_merge_insert_only_vs_delete"
+    location = escape_sql_string_literal(str(tmp_path / table_name))
+    gate_arrived = tmp_path / f"{table_name}_arrived"
+    gate_release = tmp_path / f"{table_name}_release"
+    udf_name = f"gate_{table_name}"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT)
+        USING iceberg
+        LOCATION '{location}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.merge.isolation-level' = 'serializable'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1)")
+        _register_gate_udf(spark, udf_name, str(gate_arrived), str(gate_release))
+
+        merge_sql = f"""
+            MERGE INTO {table_name} AS t
+            USING (SELECT {udf_name}(1L) AS id UNION ALL SELECT 2L AS id) AS s
+            ON t.id = s.id
+            WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)
+        """
+        error = _run_gated_concurrent_sql(
+            lambda: spark.sql(merge_sql).collect(),
+            lambda: spark.sql(f"DELETE FROM {table_name} WHERE id IN (1, 2)").collect(),
+            gate_arrived,
+            gate_release,
+        )
+
+        assert error is not None, "Insert-only MERGE under serializable isolation must conflict with concurrent DELETE"
+        assert "conflict" in str(error).lower(), f"unexpected error: {error}"
+        rows = sorted(r["id"] for r in spark.table(table_name).collect())
+        assert rows == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
