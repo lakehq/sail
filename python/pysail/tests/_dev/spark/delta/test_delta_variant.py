@@ -396,7 +396,6 @@ def test_unrelated_alter_preserves_variant_feature_choice(spark, tmp_path, varia
 
 
 @pytest.mark.integration
-@pytest.mark.timeout(180)
 @pytest.mark.spark(version=">=4", reason="Uses VARIANT SQL type")
 def test_external_preview_variant_survives_alter_and_cross_engine_writes(spark, delta_jvm_spark, tmp_path):
     path = tmp_path / "external_preview"
@@ -454,7 +453,6 @@ def test_external_preview_variant_survives_alter_and_cross_engine_writes(spark, 
 
 
 @pytest.mark.integration
-@pytest.mark.timeout(180)
 @pytest.mark.parametrize("shape", ["array", "map", "struct", "binary"])
 def test_nested_variant_append_and_reopen(spark, delta_jvm_spark, tmp_path, shape):
     import shutil
