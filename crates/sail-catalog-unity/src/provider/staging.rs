@@ -37,7 +37,7 @@ use super::{
     UnityCatalogProvider, ensure_table_access, is_already_exists_error, legacy_error_code,
     request_error,
 };
-use crate::data_type::validate_unity_column_type;
+use crate::data_type::{normalize_unity_delta_column_type, validate_unity_column_type};
 use crate::legacy_commit::{DeltaStructSchema, preview_table_columns};
 use crate::{delta_gen, r#gen};
 
@@ -160,16 +160,22 @@ impl UnityCatalogProvider {
         // storage files so unsupported Arrow types are rejected identically across V1,
         // Preview staged creates, and non-staged creates without leaving orphaned staging
         // directories or catalog registrations.
+        let is_delta = request.options.format.eq_ignore_ascii_case("delta");
         for column in &request.options.columns {
+            let effective_type = if is_delta {
+                normalize_unity_delta_column_type(&column.data_type, &column.metadata)
+            } else {
+                column.data_type.clone()
+            };
             validate_unity_column_type(
-                &column.data_type,
+                &effective_type,
                 column
                     .metadata
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str())),
             )?;
         }
-        if request.options.format.eq_ignore_ascii_case("delta") {
+        if is_delta {
             validate_user_supplied_unity_delta_properties(
                 &request.options.properties,
                 !request.options.is_external,
@@ -323,8 +329,10 @@ impl UnityCatalogProvider {
         }
         self.create_table_metadata_requirement(&definition)?;
         for column in &definition.columns {
+            let effective_type =
+                normalize_unity_delta_column_type(&column.data_type, &column.metadata);
             validate_unity_column_type(
-                &column.data_type,
+                &effective_type,
                 column
                     .metadata
                     .iter()
