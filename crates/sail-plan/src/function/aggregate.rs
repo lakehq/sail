@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, Field};
 use datafusion::functions::expr_fn::isnan;
 use datafusion::functions_aggregate::{
     approx_distinct, correlation, count, covariance, grouping, percentile_cont, stddev, sum,
@@ -160,8 +160,10 @@ fn spark_sum(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     } else {
         arguments
     };
+    let (arguments, decimal_result) =
+        widen_decimal_sum_arguments(arguments, function_context.schema.as_ref())?;
 
-    Ok(expr::Expr::AggregateFunction(AggregateFunction {
+    let sum = expr::Expr::AggregateFunction(AggregateFunction {
         func: sum::sum_udaf(),
         params: AggregateFunctionParams {
             args: arguments,
@@ -170,7 +172,57 @@ fn spark_sum(input: AggFunctionInput) -> PlanResult<expr::Expr> {
             order_by,
             null_treatment: get_null_treatment(ignore_nulls),
         },
-    }))
+    });
+    Ok(narrow_decimal_sum(
+        sum,
+        decimal_result,
+        function_context.plan_config.ansi_mode,
+    ))
+}
+
+/// The digits of precision that Spark adds to a decimal for `SUM`.
+const SUM_DECIMAL_EXTRA_PRECISION: u8 = 10;
+
+/// Widens a decimal argument of `SUM` whose total may not fit the result type.
+///
+/// Spark sums a decimal into a decimal with 10 more digits of precision, capped at 38, and
+/// returns NULL when the total does not fit, or fails in ANSI mode. Once the precision is
+/// capped, a total summed in the result type can exceed that precision or wrap around, so such
+/// an argument is summed as a 256-bit decimal, which holds the exact total. The returned type is
+/// the type to narrow the total to.
+pub(super) fn widen_decimal_sum_arguments(
+    arguments: Vec<expr::Expr>,
+    schema: &DFSchema,
+) -> PlanResult<(Vec<expr::Expr>, Option<DataType>)> {
+    let [argument] = arguments.as_slice() else {
+        return Ok((arguments, None));
+    };
+    match argument.get_type(schema)? {
+        DataType::Decimal128(precision, scale)
+            if precision + SUM_DECIMAL_EXTRA_PRECISION > DECIMAL128_MAX_PRECISION =>
+        {
+            let argument = cast(argument.clone(), DataType::Decimal256(precision, scale));
+            Ok((
+                vec![argument],
+                Some(DataType::Decimal128(DECIMAL128_MAX_PRECISION, scale)),
+            ))
+        }
+        _ => Ok((arguments, None)),
+    }
+}
+
+/// Narrows a widened decimal total to the Spark result type: NULL when it does not fit, or an
+/// error in ANSI mode.
+pub(super) fn narrow_decimal_sum(
+    sum: expr::Expr,
+    result_type: Option<DataType>,
+    ansi_mode: bool,
+) -> expr::Expr {
+    match result_type {
+        Some(data_type) if ansi_mode => cast(sum, data_type),
+        Some(data_type) => try_cast(sum, data_type),
+        None => sum,
+    }
 }
 
 pub(super) fn coerce_string_sum_arguments(

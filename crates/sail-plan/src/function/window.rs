@@ -48,7 +48,9 @@ use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark_ntile_udwf};
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::aggregate::coerce_string_sum_arguments;
+use crate::function::aggregate::{
+    coerce_string_sum_arguments, narrow_decimal_sum, widen_decimal_sum_arguments,
+};
 use crate::function::common::{
     WinFunction, WinFunctionInput, count_min_sketch_args, get_arguments_and_null_treatment,
     get_null_treatment, hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
@@ -148,7 +150,9 @@ fn spark_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         function_context.schema.as_ref(),
         function_context.plan_config.ansi_mode,
     )?;
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
+    let (arguments, decimal_result) =
+        widen_decimal_sum_arguments(arguments, function_context.schema.as_ref())?;
+    let sum = expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(sum::sum_udaf()),
         params: WindowFunctionParams {
             args: arguments,
@@ -159,7 +163,12 @@ fn spark_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             null_treatment: get_null_treatment(ignore_nulls),
             distinct,
         },
-    })))
+    }));
+    Ok(narrow_decimal_sum(
+        sum,
+        decimal_result,
+        function_context.plan_config.ansi_mode,
+    ))
 }
 
 fn vector_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
