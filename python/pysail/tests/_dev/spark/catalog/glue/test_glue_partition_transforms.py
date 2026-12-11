@@ -1,15 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for partition transforms using PySpark's DataFrameWriterV2 API with Glue catalog.
-
-NOTE: These tests are currently skipped because moto does not support the AWS Glue
-OpenTableFormatInput API which is required for creating Iceberg tables. The Rust
-integration tests for Glue partition transforms are also skipped for the same reason.
-
-Tracking issue: https://github.com/getmoto/moto/issues/9705
-
-To run these tests, you need a real AWS Glue endpoint or a mock that supports Iceberg.
-"""
+"""Tests for partition transforms using the PySpark DataFrameWriterV2 API with Glue catalog."""
 
 import platform
 
@@ -23,11 +14,7 @@ from pyiceberg.partitioning import (
     YearTransform,
 )
 
-# Skip reason for Glue Iceberg tests
-MOTO_ICEBERG_SKIP = "moto does not support Glue OpenTableFormatInput API for Iceberg tables"
 
-
-@pytest.mark.skip(reason=MOTO_ICEBERG_SKIP)
 @pytest.mark.skipif(platform.system() == "Windows", reason="may not work on Windows")
 @pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark does not handle v1 and v2 tables properly")
 @pytest.mark.spark(version=">=4", reason="Uses pyspark.sql.functions.partitioning")
@@ -42,12 +29,13 @@ MOTO_ICEBERG_SKIP = "moto does not support Glue OpenTableFormatInput API for Ice
     ids=["years", "months", "days", "hours"],
 )
 def test_glue_partition_transform_time_based(
-    spark, moto_endpoint, transform_name, transform_func, expected_transform_type
+    spark, moto_endpoint, tmp_path, transform_name, transform_func, expected_transform_type
 ):
     """Test time-based partition transforms via PySpark V2 API with Glue catalog."""
     from pyspark.sql.functions import partitioning
 
     table_name = f"t_{transform_name}"
+    location = (tmp_path / table_name).as_uri()
 
     # Create dataframe with timestamp data
     df = spark.createDataFrame(
@@ -57,8 +45,13 @@ def test_glue_partition_transform_time_based(
     df = df.selectExpr("id", "to_date(ts) as dt", "to_timestamp(ts) as ts")
 
     # Create table with partition transform
-    # Note: Glue catalog doesn't support OPTIONS, so we don't use .option("location", ...)
-    df.writeTo(f"test_db.{table_name}").using("iceberg").partitionedBy(transform_func(partitioning)).create()
+    (
+        df.writeTo(f"test_db.{table_name}")
+        .using("iceberg")
+        .option("path", location)
+        .partitionedBy(transform_func(partitioning))
+        .create()
+    )
 
     try:
         # Verify with pyiceberg
@@ -86,23 +79,28 @@ def test_glue_partition_transform_time_based(
         spark.sql(f"DROP TABLE IF EXISTS test_db.{table_name}")
 
 
-@pytest.mark.skip(reason=MOTO_ICEBERG_SKIP)
 @pytest.mark.skipif(platform.system() == "Windows", reason="may not work on Windows")
 @pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark does not handle v1 and v2 tables properly")
 @pytest.mark.spark(version=">=4", reason="Uses pyspark.sql.functions.partitioning")
-def test_glue_partition_transform_bucket(spark, moto_endpoint):
+def test_glue_partition_transform_bucket(spark, moto_endpoint, tmp_path):
     """Test bucket partition transform via PySpark V2 API with Glue catalog."""
     from pyspark.sql.functions import partitioning
 
     table_name = "t_bucket"
     num_buckets = 10
+    location = (tmp_path / table_name).as_uri()
 
     # Create dataframe
     df = spark.createDataFrame([(1, "a"), (2, "b"), (3, "c"), (4, "d")], schema="id INT, name STRING")
 
     # Create table with bucket partition
-    # Note: Glue catalog doesn't support OPTIONS, so we don't specify a location
-    df.writeTo(f"test_db.{table_name}").using("iceberg").partitionedBy(partitioning.bucket(num_buckets, "id")).create()
+    (
+        df.writeTo(f"test_db.{table_name}")
+        .using("iceberg")
+        .option("path", location)
+        .partitionedBy(partitioning.bucket(num_buckets, "id"))
+        .create()
+    )
 
     try:
         # Verify with pyiceberg

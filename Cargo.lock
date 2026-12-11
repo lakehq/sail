@@ -7039,7 +7039,6 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-glue",
- "aws-smithy-types",
  "regex",
  "sail-catalog",
  "sail-common-datafusion",

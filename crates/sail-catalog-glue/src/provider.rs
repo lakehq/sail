@@ -149,10 +149,6 @@ impl GlueCatalogProvider {
             .await
     }
 
-    pub(super) fn has_custom_endpoint(&self) -> bool {
-        self.config.endpoint_url.is_some()
-    }
-
     /// Returns the configured AWS Glue Data Catalog ID.
     pub(super) fn catalog_id(&self) -> Option<String> {
         self.config.catalog_id.clone()

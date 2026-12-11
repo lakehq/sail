@@ -25,9 +25,9 @@ use crate::provider::{
 // staged create/register/abort state machines; typed Delta, Iceberg REST,
 // metadata-location CAS, and provider-native commit recovery; operation-scoped
 // credentials and remote signing; REST server-side scan planning; Delta
-// ratified-version bounds and protocol profiles; separate classic Glue CAS from
-// Glue OpenTableFormat; versioned catalog authority; cross-format virtual
-// metadata and governance; and migration shim removal after conformance coverage.
+// ratified-version bounds and protocol profiles; versioned catalog authority;
+// cross-format virtual metadata and governance; and migration shim removal
+// after conformance coverage.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum LakehouseCapability {
     TableAccessSessions,
@@ -178,7 +178,7 @@ pub struct LakehouseCreatePlan {
 
 // TODO: Replace this compatibility materialization shape with protocol-specific
 // staged create/register/commit/abort state machines for UC Delta, Iceberg REST,
-// Spark CTAS/RTAS staging, and provider-native Glue OpenTableFormat flows.
+// and Spark CTAS/RTAS staging flows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LakehouseCreateMaterialization {
     None,
