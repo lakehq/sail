@@ -9882,6 +9882,36 @@ mod tests {
                 )
                 .is_err()
         );
+
+        // Listing Parquet scans (`SchemaEvolutionCastMode::Parquet`) must encode
+        // `immutable_files = false` so remote workers enforce strong validator checks.
+        let listing_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(TableSchema::from(Arc::new(
+                Schema::new(vec![Field::new("id", DataType::Int64, false)]),
+            )))),
+        )
+        .with_file_groups(vec![FileGroup::from(vec![make_file(
+            "listing.parquet",
+            Some("etag-listing"),
+            None,
+        )])])
+        .with_expr_adapter(Some(Arc::new(
+            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::with_cast_mode(
+                StructFieldMatching::Name,
+                SchemaEvolutionCastMode::Parquet,
+            ),
+        )))
+        .build();
+        let listing_scan = DataSourceExec::from_data_source(listing_config);
+        let listing_remote = Arc::new(RemoteDataSourceExec::new(listing_scan.as_ref()));
+        let mut listing_bytes = Vec::new();
+        codec.try_encode(listing_remote, &mut listing_bytes, &converter)?;
+        let listing_node = try_decode_message::<ExtendedPhysicalPlanNode>(&listing_bytes)?;
+        let Some(NodeKind::Parquet(listing_parquet)) = listing_node.node_kind.as_ref() else {
+            return plan_err!("Expected Parquet codec node");
+        };
+        assert!(!listing_parquet.immutable_files);
         Ok(())
     }
 
