@@ -451,6 +451,7 @@ impl LakeSource for IcebergLakeSource {
         path: &str,
         lakehouse_table: Option<LakehouseExecutionContext>,
         metadata_location: Option<String>,
+        include_columns: bool,
     ) -> Result<Option<LakeSourceMetadata>> {
         let Some(context) =
             lakehouse_table.filter(|c| c.pointer == MetadataPointerAuthority::CatalogPropertyCas)
@@ -461,13 +462,21 @@ impl LakeSource for IcebergLakeSource {
         let url = Self::parse_table_url(vec![path.to_owned()]).await?;
         let table = Table::load_with_task_context(ctx, url, pointer).await?;
         let metadata = table.metadata();
-        let schema = metadata
-            .current_schema()
-            .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
+        let (schema, partition_by) = if include_columns {
+            let schema = metadata
+                .current_schema()
+                .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
+            (
+                iceberg_schema_to_arrow(schema)?,
+                Some(partition_columns_from_table_metadata(metadata)?),
+            )
+        } else {
+            (ArrowSchema::empty(), None)
+        };
         Ok(Some(LakeSourceMetadata {
-            schema: Arc::new(iceberg_schema_to_arrow(schema)?),
+            schema: Arc::new(schema),
             properties: metadata.properties.clone().into_iter().collect(),
-            partition_by: Some(partition_columns_from_table_metadata(metadata)?),
+            partition_by,
         }))
     }
 

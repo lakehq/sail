@@ -1781,72 +1781,17 @@ impl CatalogProvider for GlueCatalogProvider {
                 .await
             {
                 Ok(_) => Ok(()),
-                Err(sdk_err) => {
-                    let service_err = sdk_err.into_service_error();
-                    let readback = client
-                        .get_table()
-                        .set_catalog_id(self.catalog_id())
-                        .database_name(&database_name)
-                        .name(table)
-                        .send()
-                        .await;
-                    match readback {
-                        Ok(output) => {
-                            let observed = output
-                                .table()
-                                .and_then(iceberg::observed_metadata_location);
-                            if output.table().is_some_and(|table| iceberg::confirms_metadata_location(table, &new_metadata_location)) {
-                                Ok(())
-                            } else if observed.as_deref() == Some(expected.as_str()) {
-                                if service_err.is_concurrent_modification_exception() {
-                                    Err(CatalogError::Conflict(format!(
-                                        "Concurrent Glue replacement for table '{database_name}.{table}': {service_err}"
-                                    )))
-                                } else if service_err.is_invalid_input_exception() {
-                                    Err(CatalogError::InvalidArgument(format!(
-                                        "Failed to replace Glue table: {service_err}"
-                                    )))
-                                } else {
-                                    Err(CatalogError::External(format!(
-                                        "Failed to replace Glue table: {service_err}"
-                                    )))
-                                }
-                            } else {
-                                Err(CatalogError::CommitStateUnknown(
-                                    format!(
-                                        "Could not confirm Glue replacement for '{database_name}.{table}': update failed ({service_err}) and readback observed metadata location '{}'",
-                                        observed.unwrap_or_else(|| "<none>".to_string())
-                                    )
-                                    .into(),
-                                ))
-                            }
-                        }
-                        Err(readback_err)
-                            if readback_err
-                                .as_service_error()
-                                .is_some_and(|e| e.is_entity_not_found_exception()) =>
-                        {
-                            if service_err.is_entity_not_found_exception() {
-                                Err(CatalogError::NotFound(
-                                    CatalogObject::Table,
-                                    table.to_string(),
-                                ))
-                            } else {
-                                Err(CatalogError::CommitStateUnknown(
-                                    format!(
-                                        "Could not confirm Glue replacement for '{database_name}.{table}': update failed ({service_err}) and table was not found on readback"
-                                    )
-                                    .into(),
-                                ))
-                            }
-                        }
-                        Err(readback_err) => Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Could not confirm Glue replacement for '{database_name}.{table}': update failed ({service_err}) and readback failed ({readback_err})"
-                            )
-                            .into(),
-                        )),
-                    }
+                Err(error) => {
+                    iceberg::publication_failure(
+                        self,
+                        client,
+                        &database_name,
+                        table,
+                        &new_metadata_location,
+                        error,
+                        CatalogObject::Table,
+                    )
+                    .await
                 }
             }
         } else {
@@ -2470,75 +2415,20 @@ impl CatalogProvider for GlueCatalogProvider {
         match result {
             Ok(_) => Ok(()),
             Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if metadata_location_changed
-                    && let Some(target_location) = new_metadata_location.as_deref()
+                if metadata_location_changed && let Some(target) = new_metadata_location.as_deref()
                 {
-                    let readback = client
-                        .get_table()
-                        .set_catalog_id(self.catalog_id())
-                        .database_name(&database_name)
-                        .name(table)
-                        .send()
-                        .await;
-                    return match readback {
-                        Ok(output) => {
-                            let observed = output
-                                .table()
-                                .and_then(iceberg::observed_metadata_location);
-                            if output.table().is_some_and(|table| iceberg::confirms_metadata_location(table, target_location)) {
-                                Ok(())
-                            } else if service_err.is_concurrent_modification_exception() {
-                                Err(CatalogError::Conflict(format!(
-                                    "Concurrent Glue update for table '{database_name}.{table}': {service_err}"
-                                )))
-                            } else if observed == expected_metadata_location {
-                                if service_err.is_invalid_input_exception() {
-                                    Err(CatalogError::InvalidArgument(format!(
-                                        "Failed to update table: {service_err}"
-                                    )))
-                                } else {
-                                    Err(CatalogError::External(format!(
-                                        "Failed to update table: {service_err}"
-                                    )))
-                                }
-                            } else {
-                                Err(CatalogError::CommitStateUnknown(
-                                    format!(
-                                        "Could not confirm Glue update for '{database_name}.{table}': update failed ({service_err}) and readback observed metadata location '{}'",
-                                        observed.unwrap_or_else(|| "<none>".to_string())
-                                    )
-                                    .into(),
-                                ))
-                            }
-                        }
-                        Err(readback_err)
-                            if readback_err
-                                .as_service_error()
-                                .is_some_and(|e| e.is_entity_not_found_exception()) =>
-                        {
-                            if service_err.is_entity_not_found_exception() {
-                                Err(CatalogError::NotFound(
-                                    CatalogObject::Table,
-                                    table.to_string(),
-                                ))
-                            } else {
-                                Err(CatalogError::CommitStateUnknown(
-                                    format!(
-                                        "Could not confirm Glue update for '{database_name}.{table}': update failed ({service_err}) and table was not found on readback"
-                                    )
-                                    .into(),
-                                ))
-                            }
-                        }
-                        Err(readback_err) => Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Could not confirm Glue update for '{database_name}.{table}': update failed ({service_err}) and readback failed ({readback_err})"
-                            )
-                            .into(),
-                        )),
-                    };
+                    return iceberg::publication_failure(
+                        self,
+                        client,
+                        &database_name,
+                        table,
+                        target,
+                        sdk_err,
+                        CatalogObject::Table,
+                    )
+                    .await;
                 }
+                let service_err = sdk_err.into_service_error();
                 if service_err.is_entity_not_found_exception() {
                     Err(CatalogError::NotFound(
                         CatalogObject::Table,

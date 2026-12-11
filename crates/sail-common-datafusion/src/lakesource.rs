@@ -308,6 +308,7 @@ pub trait LakeSource: DataSource {
         _path: &str,
         _lakehouse_table: Option<LakehouseExecutionContext>,
         _metadata_location: Option<String>,
+        _include_columns: bool,
     ) -> Result<Option<LakeSourceMetadata>> {
         Ok(None)
     }

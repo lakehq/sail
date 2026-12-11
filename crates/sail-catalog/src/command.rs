@@ -1868,7 +1868,13 @@ async fn hydrate_lakehouse_table_metadata(
     .map(str::to_owned);
     let location = resolved.status.location.as_deref().unwrap_or(location);
     let Some(metadata) = lake_source
-        .infer_table_metadata(ctx, location, Some(resolved.execution), pointer)
+        .infer_table_metadata(
+            ctx,
+            location,
+            Some(resolved.execution),
+            pointer,
+            include_columns,
+        )
         .await
         .map_err(|e| CatalogError::External(e.to_string()))?
     else {
@@ -1892,6 +1898,9 @@ async fn hydrate_lakehouse_table_metadata(
             .map(|(_, value)| value.clone());
         *properties = metadata.properties;
         properties.sort();
+    }
+    if !include_columns {
+        return Ok(());
     }
     if (use_iceberg_metadata || partition_by.is_empty())
         && let Some(inferred) = metadata.partition_by
@@ -3753,6 +3762,7 @@ mod tests {
                     sail_common_datafusion::catalog::LakehouseExecutionContext,
                 >,
                 _metadata_location: Option<String>,
+                _include_columns: bool,
             ) -> datafusion_common::Result<Option<LakeSourceMetadata>> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 let mut meta = std::collections::HashMap::new();

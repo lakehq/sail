@@ -102,6 +102,26 @@ def test_list_tables_keeps_entries_with_unreadable_metadata(spark, moto_endpoint
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
 
 
+def test_table_listing_with_unknown_partition_transform(spark, moto_endpoint, tmp_path):
+    table = "test_db.future_transform"
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg PARTITIONED BY (id) LOCATION '{tmp_path.as_uri()}'")
+        params = _glue_parameters(moto_endpoint, "test_db", "future_transform")
+        metadata = _load_metadata_json(params["metadata_location"])
+        metadata["partition-specs"][0]["fields"][0]["transform"] = "future_transform"
+        metadata["properties"]["comment"] = "future transform"
+        path = tmp_path / "future.metadata.json"
+        path.write_text(json.dumps(metadata))
+        params["metadata_location"] = path.as_uri()
+        _update_glue_parameters(moto_endpoint, "test_db", "future_transform", params)
+        assert spark.catalog.getTable(table).description == "future transform"
+        assert next(t.description for t in spark.catalog.listTables("test_db") if t.name == "future_transform") == (
+            "future transform"
+        )
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_positional_insert_follows_iceberg_schema_order(spark, moto_endpoint, tmp_path):
     table = "test_db.variant_first"
     try:
@@ -1145,7 +1165,17 @@ def test_glue_iceberg_ctas_with_explicit_branch(spark, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "fault", ["post_create_lookup", "lost_create_response", "adopt_ddl", "adopt_ctas", "deny_get_database"]
+    "fault",
+    [
+        "post_create_lookup",
+        "lost_create_response",
+        "adopt_ddl",
+        "adopt_ctas",
+        "deny_get_database",
+        "deny_create",
+        "timeout_update",
+        "timeout_replace",
+    ],
 )
 def test_glue_iceberg_registration_outcomes(spark, moto_endpoint, tmp_path, fault):
     import threading
@@ -1167,6 +1197,11 @@ def test_glue_iceberg_registration_outcomes(spark, moto_endpoint, tmp_path, faul
             op = self.headers["X-Amz-Target"]
             if op == "AWSGlue.GetDatabase" and fault == "deny_get_database":
                 status, payload = 400, b'{"__type":"AccessDeniedException","message":"no GetDatabase permission"}'
+            elif op == "AWSGlue.CreateTable" and fault == "deny_create":
+                creates.append(400)
+                status, payload = 400, b'{"__type":"AccessDeniedException","message":"no CreateTable permission"}'
+            elif op == "AWSGlue.UpdateTable" and fault.startswith("timeout_"):
+                status, payload = 400, b'{"__type":"OperationTimeoutException","message":"timed out"}'
             elif op == "AWSGlue.GetTable" and fault == "post_create_lookup" and original_pointer:
                 status, payload = 400, b'{"__type":"AccessDeniedException","message":"injected lookup failure"}'
             else:
@@ -1214,6 +1249,21 @@ def test_glue_iceberg_registration_outcomes(spark, moto_endpoint, tmp_path, faul
                 storage = f"USING ICEBERG LOCATION '{tmp_path.as_uri()}'"
                 if fault == "deny_get_database":
                     session.sql(f"{create} {storage} AS SELECT 1 AS id").collect()
+                elif fault == "deny_create":
+                    with pytest.raises(Exception, match=r"forbidden.*no CreateTable permission"):
+                        session.sql(f"{create} (id INT) {storage}").collect()
+                    assert creates == [400]
+                    assert not spark.catalog.tableExists(table)
+                    return
+                elif fault.startswith("timeout_"):
+                    session.sql(f"{create} (id INT) {storage}").collect()
+                    update = (
+                        f"INSERT INTO {table} VALUES (1)"
+                        if fault == "timeout_update"
+                        else f"CREATE OR REPLACE TABLE {table} {storage} AS SELECT 1 AS id"
+                    )
+                    with pytest.raises(Exception, match="commit state unknown"):
+                        session.sql(update).collect()
                 elif fault == "adopt_ctas":
                     session.sql(f"CREATE TABLE IF NOT EXISTS {table} {storage} AS SELECT 1 AS id").collect()
                 elif fault == "adopt_ddl":

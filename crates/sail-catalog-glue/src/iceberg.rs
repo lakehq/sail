@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use arrow::datatypes::{DataType, Field};
 use aws_sdk_glue::Client;
+use aws_sdk_glue::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use aws_sdk_glue::types::{Column, StorageDescriptor, TableInput};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::provider::{
@@ -226,26 +227,81 @@ pub(crate) async fn register_iceberg_table(
     else {
         return Ok(());
     };
+    publication_failure(
+        provider,
+        client,
+        database,
+        table,
+        metadata_location,
+        error,
+        CatalogObject::Database,
+    )
+    .await
+}
+
+/// Glue mutations use a single SDK attempt. A service rejection is conclusive,
+/// while a timed-out request may still commit after a read observes the old pointer.
+pub(crate) async fn publication_failure<E>(
+    provider: &GlueCatalogProvider,
+    client: &Client,
+    database: &str,
+    table: &str,
+    metadata_location: &str,
+    error: SdkError<E>,
+    missing_object: CatalogObject,
+) -> CatalogResult<()>
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    let message = format!(
+        "Glue publication for '{database}.{table}': {}",
+        DisplayErrorContext(&error)
+    );
+    if matches!(error, SdkError::ConstructionFailure(_)) {
+        return Err(CatalogError::External(message));
+    }
     if let Some(service) = error.as_service_error() {
-        if service.is_already_exists_exception() {
-            return Err(CatalogError::AlreadyExists(
+        let rejection = match service.code() {
+            Some("AlreadyExistsException") => Some(CatalogError::AlreadyExists(
                 CatalogObject::Table,
                 table.into(),
-            ));
-        }
-        if service.is_entity_not_found_exception() {
-            return Err(CatalogError::NotFound(
-                CatalogObject::Database,
-                database.into(),
-            ));
-        }
-        if service.is_invalid_input_exception() {
-            return Err(CatalogError::InvalidArgument(format!(
-                "Failed to create Glue table: {service}"
-            )));
+            )),
+            Some("EntityNotFoundException") => {
+                let name = if missing_object == CatalogObject::Database {
+                    database
+                } else {
+                    table
+                };
+                Some(CatalogError::NotFound(missing_object, name.into()))
+            }
+            Some("AccessDeniedException" | "AccessDenied") => {
+                Some(CatalogError::Forbidden(message.clone()))
+            }
+            Some("InvalidInputException" | "ValidationException") => {
+                Some(CatalogError::InvalidArgument(message.clone()))
+            }
+            Some("ConcurrentModificationException") => {
+                Some(CatalogError::Conflict(message.clone()))
+            }
+            Some("ResourceNumberLimitExceededException") => {
+                Some(CatalogError::ResourceExhausted(message.clone()))
+            }
+            Some("OperationTimeoutException" | "RequestTimeout" | "RequestTimeoutException") => {
+                None
+            }
+            _ if error.raw_response().is_some_and(|r| {
+                let status = r.status().as_u16();
+                (400..500).contains(&status) && status != 408
+            }) =>
+            {
+                Some(CatalogError::External(message.clone()))
+            }
+            _ => None,
+        };
+        if let Some(rejection) = rejection {
+            return Err(rejection);
         }
     }
-    // After a lost response, a concurrent commit may already have advanced the pointer.
     let readback = client
         .get_table()
         .set_catalog_id(provider.catalog_id())
@@ -261,10 +317,9 @@ pub(crate) async fn register_iceberg_table(
     {
         return Ok(());
     }
-    Err(CatalogError::CommitStateUnknown(format!(
-        "Could not confirm creation of Glue table '{database}.{table}' at '{metadata_location}': {}",
-        aws_sdk_glue::error::DisplayErrorContext(&error)
-    ).into()))
+    Err(CatalogError::CommitStateUnknown(
+        format!("Could not confirm publication of '{metadata_location}': {message}").into(),
+    ))
 }
 
 /// The predecessor is also proof of publication if another writer advanced the pointer.
