@@ -228,6 +228,7 @@ pub fn create_catalog_manager(
                 CatalogType::HiveMetastore {
                     name,
                     uris,
+                    version,
                     thrift_transport,
                     auth,
                     kerberos_service_principal,
@@ -238,6 +239,7 @@ pub fn create_catalog_manager(
                 } => {
                     let config = HmsCatalogConfig {
                         uris: uris.clone(),
+                        version: version.clone(),
                         thrift_transport: thrift_transport.clone(),
                         auth: auth.clone(),
                         kerberos_service_principal: kerberos_service_principal.clone(),
@@ -408,6 +410,7 @@ mod tests {
         config.catalog.list = vec![CatalogType::HiveMetastore {
             name: "hms".to_string(),
             uris: vec!["localhost:9083".to_string()],
+            version: None,
             thrift_transport: None,
             auth: None,
             kerberos_service_principal: None,
