@@ -256,12 +256,9 @@ impl JobTopology {
         }
 
         let num_regions = regions.len();
-        let mut in_degree = vec![0usize; num_regions];
+        let mut in_degree: Vec<usize> = regions.iter().map(|r| r.dependencies.len()).collect();
         let mut dependents = vec![Vec::<usize>::new(); num_regions];
         for (r, region) in regions.iter().enumerate() {
-            if let Some(deg) = in_degree.get_mut(r) {
-                *deg = region.dependencies.len();
-            }
             for &dep in &region.dependencies {
                 if dep == r {
                     return Err(ExecutionError::InternalError(format!(

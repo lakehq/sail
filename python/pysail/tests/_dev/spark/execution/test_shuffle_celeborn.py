@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 from urllib.request import urlopen
@@ -13,7 +12,7 @@ from urllib.request import urlopen
 import pyspark.sql.functions as F  # noqa: N812
 import pytest
 from pyspark.errors import PySparkException
-from pyspark.sql.types import LongType, Row
+from pyspark.sql.types import Row
 
 from pysail.testing._dev.containers.celeborn import CelebornFrame, CelebornMessageType
 from pysail.testing._dev.utils.proxy import (
@@ -30,16 +29,16 @@ from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.execution.cluster_write_utils import (
     LAKEHOUSE_FORMATS,
     NON_LAKEHOUSE_FORMATS,
-    assert_causal_stage_ordering,
-    assert_failed_precondition_gated_stages,
     ctas_stage_preconditions,
     ctas_write_topology,
-    max_job_id,
-    parse_distributed_plan,
     read_ids,
+    register_call_recording_udf,
     server_session_id,
     single_stage_write_topology,
-    stages_and_tasks_since,
+    verify_delta_add_constraint_barrier,
+    verify_failed_ctas_query,
+    verify_iceberg_metadata_only_driver_commits,
+    verify_single_partition_non_lakehouse_writes,
     verify_write_execution,
 )
 
@@ -189,15 +188,6 @@ def test_cancelled_chunk_fetch_does_not_leave_its_reply(
         assert proxy.events.count(ConnectionOpened) == 2
 
 
-def _server_session_id(spark: SparkSession) -> str:
-    rows = spark.sql(
-        "select session_id from system.session.sessions where client_session_id = :id",
-        args={"id": spark.session_id},
-    ).collect()
-    assert len(rows) == 1
-    return rows[0].session_id
-
-
 def _master_shuffle_ids(master: MasterService) -> list[str]:
     with urlopen(f"http://{master.host}:{master.http_port}/api/v1/shuffles", timeout=5) as response:
         return json.load(response)["shuffleIds"]
@@ -245,7 +235,7 @@ def test_consumed_celeborn_shuffle_data_is_removed(spark, celeborn_master: Maste
         time.sleep(2)
         return value
 
-    session_id = _server_session_id(spark)
+    session_id = server_session_id(spark, spark)
     assert _application_shuffle_ids(celeborn_master, session_id) == []
 
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -402,14 +392,9 @@ def test_celeborn_single_partition_lakehouse_ctas(
     loc = escape_sql_string_literal((tmp_path / table).as_uri())
     bad_dir = tmp_path / f"{table}_bad"
     bad_loc = escape_sql_string_literal(bad_dir.as_uri())
-    marker_file = tmp_path / f"{table}_marker"
-    udf_name = f"celeborn_marker_{table_format}_{uuid.uuid4().hex[:8]}"
+    calls_dir = tmp_path / f"{table}_calls"
+    udf_name = register_call_recording_udf(spark, f"celeborn_marker_{table_format}", calls_dir)
 
-    def mark(val: int) -> int:
-        marker_file.write_text(str(val))
-        return val
-
-    spark.udf.register(udf_name, F.udf(mark, LongType()))
     spark.sql(f"CREATE VIEW {conflict_view} AS SELECT 1 AS id")
     try:
         planned = verify_write_execution(
@@ -423,9 +408,6 @@ def test_celeborn_single_partition_lakehouse_ctas(
             expected_preconditions=ctas_stage_preconditions("celeborn"),
         )
         assert "CatalogCommandExec" in planned[0].body
-        assert planned[0].preconditions == []
-        assert planned[1].preconditions == [0]
-        assert planned[2].preconditions == [0]
         assert "BarrierExec" in planned[-1].body
         assert read_ids(spark, table) == [1]
 
@@ -433,22 +415,15 @@ def test_celeborn_single_partition_lakehouse_ctas(
             f"CREATE TABLE {conflict_view} USING {table_format} LOCATION '{bad_loc}' "  # noqa: S608
             f"AS SELECT {udf_name}(id) AS id, 100 DIV id AS bad FROM range(0, 4, 1, 2)"
         )
-        fail_planned = parse_distributed_plan(spark.sql(f"EXPLAIN CODEGEN {fail_sql}").first().plan)
-        before_fail = max_job_id(observer_spark, session_id)
-        with pytest.raises(PySparkException, match=r"(?i)already exists") as exc_info:
-            spark.sql(fail_sql)
-        lowered = str(exc_info.value).lower()
-        assert "divide" not in lowered, exc_info.value
-        assert "by zero" not in lowered, exc_info.value
-        assert_failed_precondition_gated_stages(
+        verify_failed_ctas_query(
+            spark,
             observer_spark,
             session_id,
-            before_fail,
-            precondition_stage_ids=0,
-            gated_stages=[s.stage_id for s in fail_planned if s.stage_id != 0],
+            fail_sql,
+            expected_error_re=r"(?i)already exists",
+            calls_dir=calls_dir,
+            target_dir=bad_dir,
         )
-        assert not marker_file.exists()
-        assert not bad_dir.exists() or not any(bad_dir.rglob("*"))
     finally:
         spark.sql(f"DROP VIEW IF EXISTS {conflict_view}")
         spark.sql(f"DROP TABLE IF EXISTS {table}")
@@ -457,114 +432,33 @@ def test_celeborn_single_partition_lakehouse_ctas(
 def test_celeborn_delta_add_constraint_worker_precondition_gates_driver_alter(
     spark, observer_spark, session_id, tmp_path
 ):
-    table = "celeborn_delta_add_constraint_barrier"
-    loc = escape_sql_string_literal((tmp_path / table).as_uri())
-    alter_sql = f"ALTER TABLE {table} ADD CONSTRAINT positive_id CHECK (id > 0)"
-
-    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING delta LOCATION '{loc}'")
-    try:
-        spark.sql(f"INSERT INTO {table} SELECT id - 1 FROM range(0, 4, 1, 4)")  # noqa: S608
-
-        explain = spark.sql(f"EXPLAIN CODEGEN {alter_sql}").first().plan
-        planned = parse_distributed_plan(explain)
-        driver_stage = planned[-1]
-        assert driver_stage.placement == "Driver", explain
-        assert "CatalogCommandExec" in driver_stage.body, explain
-        assert len(driver_stage.preconditions) == 1, explain
-        pre_stage_id = driver_stage.preconditions[0]
-        pre_stage = planned[pre_stage_id]
-        assert pre_stage.placement == "Worker", explain
-        assert pre_stage.mode == "Blocking", explain
-
-        precondition_stages = [s.stage_id for s in planned if not s.preconditions]
-        assert pre_stage_id in precondition_stages, explain
-        assert [s.stage_id for s in planned if s.preconditions] == [driver_stage.stage_id], explain
-
-        before_fail = max_job_id(observer_spark, session_id)
-        with pytest.raises(PySparkException, match="DELTA_NEW_CHECK_CONSTRAINT_VIOLATION"):
-            spark.sql(alter_sql)
-        assert_failed_precondition_gated_stages(
-            observer_spark,
-            session_id,
-            before_fail,
-            precondition_stage_ids=precondition_stages,
-            gated_stages=[driver_stage.stage_id],
-        )
-
-        spark.sql(f"INSERT OVERWRITE {table} SELECT id + 1 FROM range(0, 4, 1, 4)")  # noqa: S608
-        before_ok = max_job_id(observer_spark, session_id)
-        spark.sql(alter_sql)
-        _stages, ok_tasks = stages_and_tasks_since(observer_spark, session_id, before_ok)
-        alter_job = max(t.job_id for t in ok_tasks)
-        job_tasks = [t for t in ok_tasks if t.job_id == alter_job]
-        assert all(t.status == "SUCCEEDED" for t in job_tasks), job_tasks
-        assert_causal_stage_ordering(job_tasks, {driver_stage.stage_id: [pre_stage_id]})
-
-        with pytest.raises(PySparkException, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
-            spark.sql(f"INSERT INTO {table} VALUES (0)")  # noqa: S608
-    finally:
-        spark.sql(f"DROP TABLE IF EXISTS {table}")
+    verify_delta_add_constraint_barrier(
+        spark,
+        observer_spark,
+        session_id,
+        tmp_path,
+        shuffle_backend="celeborn",
+        table="celeborn_delta_add_constraint_barrier",
+        check_tblproperties=False,
+    )
 
 
 def test_celeborn_iceberg_metadata_only_commits_stay_on_driver(spark, observer_spark, session_id, tmp_path):
-    table = "celeborn_iceberg_metadata_driver_commits"
-    loc = escape_sql_string_literal((tmp_path / table).as_uri())
-    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{loc}'")
-    try:
-        spark.sql(f"INSERT INTO {table} VALUES (1), (2)")  # noqa: S608
-
-        verify_write_execution(
-            spark,
-            observer_spark,
-            session_id,
-            f"DELETE FROM {table} WHERE false",  # noqa: S608
-            writer_op="IcebergWriterExec",
-            commit_op="IcebergCommitExec",
-            expected_stages=[("Driver", "Pipelined", 1, [])],
-            expect_writer=False,
-        )
-        assert read_ids(spark, table) == [1, 2]
-
-        verify_write_execution(
-            spark,
-            observer_spark,
-            session_id,
-            f"TRUNCATE TABLE {table}",
-            writer_op="IcebergWriterExec",
-            commit_op="IcebergCommitExec",
-            expected_stages=[
-                ("Driver", "Pipelined", 1, []),
-                ("Worker", "Pipelined", 1, [0]),
-            ],
-            expected_preconditions=[[], [0]],
-            expect_writer=False,
-            commit_stage_index=0,
-        )
-        assert read_ids(spark, table) == []
-    finally:
-        spark.sql(f"DROP TABLE IF EXISTS {table}")
+    verify_iceberg_metadata_only_driver_commits(
+        spark, observer_spark, session_id, tmp_path, table="celeborn_iceberg_metadata_driver_commits"
+    )
 
 
 @NON_LAKEHOUSE_FORMATS
 def test_celeborn_single_partition_non_lakehouse_writes_separate_worker_and_driver_stages(
     spark, observer_spark, session_id, tmp_path, case
 ):
-    table = f"celeborn_{case.table_format}_single_partition_writes"
-    loc = escape_sql_string_literal((tmp_path / table).as_uri())
-    spark.sql(
-        f"CREATE TABLE {table} ({case.schema_ddl}) USING {case.table_format} {case.partition_clause} LOCATION '{loc}'"
+    verify_single_partition_non_lakehouse_writes(
+        spark,
+        observer_spark,
+        session_id,
+        tmp_path,
+        case,
+        shuffle_backend="celeborn",
+        table=f"celeborn_{case.table_format}_single_partition_writes",
     )
-    try:
-        for insert_sql in [case.insert_row_sql, case.insert_empty_sql]:
-            verify_write_execution(
-                spark,
-                observer_spark,
-                session_id,
-                f"INSERT INTO {table} {insert_sql}",
-                writer_op=case.writer_op,
-                commit_op=case.commit_op,
-                expected_stages=single_stage_write_topology("celeborn", 1),
-            )
-        assert read_ids(spark, table) == [42]
-    finally:
-        spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -1125,7 +1125,7 @@ fn build_scalar_subquery_job_graph(
                 DriverStageHandling::CreateStage,
                 None,
             )?;
-            let plan = create_scalar_subquery_input(&plan.plan, graph)?;
+            let plan = create_worker_broadcast_input(&plan.plan, graph)?;
             Ok(ScalarSubqueryLink {
                 plan,
                 index: link.index,
@@ -1159,13 +1159,11 @@ fn attach_unwrapped_scalar_subqueries(
     subqueries: Vec<ScalarSubqueryLink>,
     results: ScalarSubqueryResults,
 ) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
-    let coop_child = plan
-        .downcast_ref::<CooperativeExec>()
-        .map(|coop| Arc::clone(coop.input()));
-    if let Some(child) = coop_child
-        && child.exists(|node| Ok(node.is::<BarrierExec>()))?
+    if let Some(coop) = plan.downcast_ref::<CooperativeExec>()
+        && coop.input().exists(|node| Ok(node.is::<BarrierExec>()))?
     {
-        let child = attach_unwrapped_scalar_subqueries(child, subqueries, results)?;
+        let child =
+            attach_unwrapped_scalar_subqueries(Arc::clone(coop.input()), subqueries, results)?;
         return Ok(replace_children_if_necessary(plan, vec![child])?);
     }
     if let Some(barrier) = plan.downcast_ref::<BarrierExec>() {
@@ -1432,7 +1430,8 @@ fn plan_barrier_precondition(
     ) {
         Ok(planned.plan)
     } else {
-        create_worker_precondition_stage(planned, graph, scalar_context)
+        let plan = wrap_pending_scalar_subqueries(planned, scalar_context);
+        create_worker_broadcast_input(&plan, graph)
     }
 }
 
@@ -1487,46 +1486,13 @@ fn create_driver_precondition_stage(
     graph: &mut JobGraph,
     scalar_context: Option<ScalarSubqueryContext<'_>>,
 ) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
-    let plan = wrap_pending_scalar_subqueries(plan, scalar_context);
-    let stage = push_stage(
-        plan,
-        graph,
-        OutputDistribution::RoundRobinBatch { channels: 1 },
-        TaskPlacement::Driver,
-        OutputMode::Pipelined,
-    )?;
-    let stage_plan = &graph
-        .stages
-        .get(stage)
-        .ok_or_else(|| ExecutionError::InternalError(format!("driver stage {stage} not found")))?
-        .plan;
-    if target_partitions == 1 && stage_plan.output_partitioning().partition_count() == 1 {
-        Ok(stage_input_exec(
-            stage,
-            InputMode::Forward,
-            stage_plan.properties().clone(),
-        ))
+    let (stage, properties) = push_driver_stage(plan, graph, scalar_context)?;
+    if target_partitions == 1 && properties.output_partitioning().partition_count() == 1 {
+        Ok(stage_input_exec(stage, InputMode::Forward, properties))
     } else {
         let properties = stage_properties_with_unknown_partitioning(graph, stage, 1)?;
         Ok(stage_input_exec(stage, InputMode::Broadcast, properties))
     }
-}
-
-fn create_worker_precondition_stage(
-    plan: PlannedSubtree,
-    graph: &mut JobGraph,
-    scalar_context: Option<ScalarSubqueryContext<'_>>,
-) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
-    let plan = wrap_pending_scalar_subqueries(plan, scalar_context);
-    let stage = push_stage(
-        plan,
-        graph,
-        OutputDistribution::RoundRobinBatch { channels: 1 },
-        TaskPlacement::Worker,
-        scalar_subquery_output_mode(graph),
-    )?;
-    let properties = stage_properties_with_unknown_partitioning(graph, stage, 1)?;
-    Ok(stage_input_exec(stage, InputMode::Broadcast, properties))
 }
 
 fn is_root_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -1685,7 +1651,7 @@ fn create_merge_input(
     Ok(stage_input_exec(stage, InputMode::Merge, properties))
 }
 
-fn create_scalar_subquery_input(
+fn create_worker_broadcast_input(
     plan: &Arc<dyn ExecutionPlan>,
     graph: &mut JobGraph,
 ) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
@@ -1696,8 +1662,8 @@ fn create_scalar_subquery_input(
         TaskPlacement::Worker,
         scalar_subquery_output_mode(graph),
     )?;
-    // ScalarSubqueryExec reads the link as a scalar value on every output
-    // partition, so the materialized stage is exposed as one broadcast input.
+    // Scalar subqueries and multi-partition barrier preconditions read the materialized
+    // worker stage on every consumer partition as one broadcast input.
     let properties = stage_properties_with_unknown_partitioning(graph, stage, 1)?;
     Ok(stage_input_exec(stage, InputMode::Broadcast, properties))
 }
@@ -1915,11 +1881,11 @@ fn stage_properties_with_unknown_partitioning(
     )))
 }
 
-fn create_driver_stage(
+fn push_driver_stage(
     plan: PlannedSubtree,
     graph: &mut JobGraph,
     scalar_context: Option<ScalarSubqueryContext<'_>>,
-) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+) -> ExecutionResult<(usize, Arc<PlanProperties>)> {
     let plan = wrap_pending_scalar_subqueries(plan, scalar_context);
     let stage = push_stage(
         plan,
@@ -1935,6 +1901,15 @@ fn create_driver_stage(
         .plan
         .properties()
         .clone();
+    Ok((stage, properties))
+}
+
+fn create_driver_stage(
+    plan: PlannedSubtree,
+    graph: &mut JobGraph,
+    scalar_context: Option<ScalarSubqueryContext<'_>>,
+) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+    let (stage, properties) = push_driver_stage(plan, graph, scalar_context)?;
     Ok(stage_input_exec(stage, InputMode::Forward, properties))
 }
 
@@ -2050,7 +2025,7 @@ fn find_stage_barriers(stages: &[Stage]) -> ExecutionResult<Vec<StageBarrier>> {
                 )));
             }
         }
-        if stage.plan.exists(|node| Ok(node.is::<BarrierExec>()))? {
+        if !has_barrier && stage.plan.exists(|node| Ok(node.is::<BarrierExec>()))? {
             has_barrier = true;
         }
     }
@@ -2219,7 +2194,7 @@ mod tests {
     use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
     use sail_physical_plan::repartition::ExplicitRepartitionExec;
 
-    use super::{JobGraph, JobGraphOptions, create_scalar_subquery_input};
+    use super::{JobGraph, JobGraphOptions, create_worker_broadcast_input};
     use crate::job_graph::{
         InputMode, OutputDistribution, OutputMode, Stage, StageInput, TaskPlacement,
         reads_inputs_in_fixed_order,
@@ -3945,7 +3920,7 @@ mod tests {
                 range_shuffles: vec![],
                 barriers: vec![],
             };
-            let input = create_scalar_subquery_input(&empty_plan(), &mut graph).unwrap();
+            let input = create_worker_broadcast_input(&empty_plan(), &mut graph).unwrap();
 
             assert_eq!(
                 matches!(graph.stages()[0].mode, OutputMode::Blocking),

@@ -64,8 +64,8 @@ pub struct RangeShuffle {
     pub split_points: usize,
     /// The stage that writes the shuffle, with one channel per partition.
     pub writer: usize,
-    /// For each stage, whether it runs before the split points are known. These are
-    /// the split points and the stages that they read, directly or not.
+    /// For each stage, whether it runs before the split points are known (the split
+    /// points and the stages they transitively depend on via inputs or barriers).
     before: Vec<bool>,
     /// For each stage, whether it waits for the split points. These are the shuffle and
     /// the stages that read it, directly or not.
@@ -126,8 +126,7 @@ impl RangeShuffle {
     /// Whether `producer` runs before the split points of this range shuffle while
     /// `consumer` runs outside that pre-split-points set.
     pub fn separates(&self, producer: usize, consumer: usize) -> bool {
-        self.before.get(producer).copied().unwrap_or(false)
-            && !self.before.get(consumer).copied().unwrap_or(true)
+        self.before.get(producer) == Some(&true) && self.before.get(consumer) == Some(&false)
     }
 }
 
@@ -186,8 +185,7 @@ impl StageBarrier {
 
     /// Whether `producer` runs before this barrier cut while `consumer` runs outside it.
     pub fn separates(&self, producer: usize, consumer: usize) -> bool {
-        self.before.get(producer).copied().unwrap_or(false)
-            && !self.before.get(consumer).copied().unwrap_or(true)
+        self.before.get(producer) == Some(&true) && self.before.get(consumer) == Some(&false)
     }
 }
 

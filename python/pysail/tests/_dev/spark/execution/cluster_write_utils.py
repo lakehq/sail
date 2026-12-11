@@ -5,13 +5,20 @@
 from __future__ import annotations
 
 import re
+import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import pyspark.sql.functions as F  # noqa: N812
 import pytest
+from pyspark.errors import PySparkException
+from pyspark.sql.types import LongType
+
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from pathlib import Path
 
 _STAGE_HEADER_RE = re.compile(r"^=== stage (\d+) ===$", re.MULTILINE)
 
@@ -135,6 +142,13 @@ def stages_and_tasks_since(observer_spark, session_id: str, prev_job_id: int):
         args={"id": session_id, "prev": prev_job_id},
     ).collect()
     return stages, tasks
+
+
+def latest_job_stages_and_tasks(observer_spark, session_id: str, prev_job_id: int):
+    stages, tasks = stages_and_tasks_since(observer_spark, session_id, prev_job_id)
+    assert stages, f"No execution stages recorded after job {prev_job_id}"
+    latest_job = max(s.job_id for s in stages)
+    return [s for s in stages if s.job_id == latest_job], [t for t in tasks if t.job_id == latest_job]
 
 
 def job_and_task_attempts_since(observer_spark, session_id: str, prev_job_id: int):
@@ -282,12 +296,7 @@ def verify_write_execution(
 
     before_job = max_job_id(observer_spark, session_id)
     spark.sql(sql)
-    stages, tasks = stages_and_tasks_since(observer_spark, session_id, before_job)
-    assert stages, f"No execution stages recorded for SQL: {sql}"
-
-    write_job = max(s.job_id for s in stages)
-    job_stages = [s for s in stages if s.job_id == write_job]
-    job_tasks = [t for t in tasks if t.job_id == write_job]
+    job_stages, job_tasks = latest_job_stages_and_tasks(observer_spark, session_id, before_job)
 
     assert len(job_stages) == len(planned_stages), (job_stages, planned_stages)
     for actual, planned in zip(job_stages, planned_stages, strict=True):
@@ -298,7 +307,7 @@ def verify_write_execution(
             planned.partitions,
         ), (job_stages, planned_stages)
 
-    assert job_tasks, f"No execution tasks recorded for job {write_job}"
+    assert job_tasks, f"No execution tasks recorded for SQL: {sql}"
     assert all(t.status == "SUCCEEDED" for t in job_tasks), job_tasks
 
     preconditions_by_stage = {s.stage_id: s.preconditions for s in planned_stages if s.preconditions}
@@ -368,3 +377,191 @@ def ctas_stage_preconditions(shuffle_backend: str) -> list[list[int]]:
         return [[], [0], [0]]
     msg = f"unsupported shuffle backend: {shuffle_backend}"
     raise ValueError(msg)
+
+
+def register_call_recording_udf(spark, prefix: str, calls_dir: Path, *, nondeterministic: bool = False) -> str:
+    calls_dir.mkdir(parents=True, exist_ok=True)
+    name = f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+    def record(val: int | None) -> int | None:
+        if val is not None:
+            (calls_dir / f"{val}_{uuid.uuid4().hex}").write_text(str(val))
+        return val
+
+    fn = F.udf(record, LongType())
+    if nondeterministic:
+        fn = fn.asNondeterministic()
+    spark.udf.register(name, fn)
+    return name
+
+
+def verify_failed_ctas_query(
+    spark,
+    observer_spark,
+    session_id: str,
+    sql: str,
+    *,
+    expected_error_re: str,
+    calls_dir: Path,
+    target_dir: Path,
+) -> None:
+    explain_text = spark.sql(f"EXPLAIN CODEGEN {sql}").first().plan
+    planned = parse_distributed_plan(explain_text)
+    create_stages = [s.stage_id for s in planned if "CatalogCommandExec" in s.body]
+    assert len(create_stages) == 1, explain_text
+    create_stage = create_stages[0]
+    gated_stages = [s.stage_id for s in planned if s.stage_id != create_stage]
+    for stage in planned:
+        if stage.stage_id != create_stage:
+            assert create_stage in stage.preconditions, (stage, explain_text)
+
+    before_job = max_job_id(observer_spark, session_id)
+    with pytest.raises(PySparkException, match=expected_error_re) as exc_info:
+        spark.sql(sql)
+    lowered = str(exc_info.value).lower()
+    assert "divide" not in lowered, exc_info.value
+    assert "by zero" not in lowered, exc_info.value
+
+    assert_failed_precondition_gated_stages(
+        observer_spark,
+        session_id,
+        before_job,
+        precondition_stage_ids=create_stage,
+        gated_stages=gated_stages,
+    )
+    assert list(calls_dir.iterdir()) == []
+    assert not target_dir.exists() or not any(target_dir.rglob("*"))
+
+
+def verify_iceberg_metadata_only_driver_commits(
+    spark, observer_spark, session_id: str, tmp_path: Path, *, table: str
+) -> None:
+    loc = escape_sql_string_literal((tmp_path / table).as_uri())
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{loc}'")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1), (2)")
+
+        verify_write_execution(
+            spark,
+            observer_spark,
+            session_id,
+            f"DELETE FROM {table} WHERE false",
+            writer_op="IcebergWriterExec",
+            commit_op="IcebergCommitExec",
+            expected_stages=[("Driver", "Pipelined", 1, [])],
+            expect_writer=False,
+        )
+        assert read_ids(spark, table) == [1, 2]
+
+        verify_write_execution(
+            spark,
+            observer_spark,
+            session_id,
+            f"TRUNCATE TABLE {table}",
+            writer_op="IcebergWriterExec",
+            commit_op="IcebergCommitExec",
+            expected_stages=[
+                ("Driver", "Pipelined", 1, []),
+                ("Worker", "Pipelined", 1, [0]),
+            ],
+            expected_preconditions=[[], [0]],
+            expect_writer=False,
+            commit_stage_index=0,
+        )
+        assert read_ids(spark, table) == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def verify_single_partition_non_lakehouse_writes(
+    spark,
+    observer_spark,
+    session_id: str,
+    tmp_path: Path,
+    case: NonLakehouseWriteCase,
+    *,
+    shuffle_backend: str,
+    table: str,
+) -> None:
+    loc = escape_sql_string_literal((tmp_path / table).as_uri())
+    spark.sql(
+        f"CREATE TABLE {table} ({case.schema_ddl}) USING {case.table_format} {case.partition_clause} LOCATION '{loc}'"
+    )
+    try:
+        for insert_sql in [case.insert_row_sql, case.insert_empty_sql]:
+            verify_write_execution(
+                spark,
+                observer_spark,
+                session_id,
+                f"INSERT INTO {table} {insert_sql}",
+                writer_op=case.writer_op,
+                commit_op=case.commit_op,
+                expected_stages=single_stage_write_topology(shuffle_backend, 1),
+            )
+        assert read_ids(spark, table) == [42]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def verify_delta_add_constraint_barrier(
+    spark,
+    observer_spark,
+    session_id: str,
+    tmp_path: Path,
+    *,
+    shuffle_backend: str,
+    table: str,
+    num_partitions: int = 4,
+    check_tblproperties: bool = True,
+) -> None:
+    loc = escape_sql_string_literal((tmp_path / table).as_uri())
+    alter_sql = f"ALTER TABLE {table} ADD CONSTRAINT positive_id CHECK (id > 0)"
+
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING delta LOCATION '{loc}'")
+    try:
+        spark.sql(f"INSERT INTO {table} SELECT id - 1 FROM range(0, 4, 1, {num_partitions})")
+
+        explain = spark.sql(f"EXPLAIN CODEGEN {alter_sql}").first().plan
+        planned = parse_distributed_plan(explain)
+        driver_stage = planned[-1]
+        assert driver_stage.placement == "Driver", explain
+        assert "CatalogCommandExec" in driver_stage.body, explain
+        assert len(driver_stage.preconditions) == 1, explain
+        pre_stage_id = driver_stage.preconditions[0]
+        pre_stage = planned[pre_stage_id]
+        assert pre_stage.placement == "Worker", explain
+        if shuffle_backend in {"storage", "celeborn"}:
+            assert pre_stage.mode == "Blocking", explain
+
+        precondition_stages = [s.stage_id for s in planned if not s.preconditions]
+        assert pre_stage_id in precondition_stages, explain
+        assert [s.stage_id for s in planned if s.preconditions] == [driver_stage.stage_id], explain
+
+        before_fail = max_job_id(observer_spark, session_id)
+        with pytest.raises(PySparkException, match="DELTA_NEW_CHECK_CONSTRAINT_VIOLATION"):
+            spark.sql(alter_sql)
+        assert_failed_precondition_gated_stages(
+            observer_spark,
+            session_id,
+            before_fail,
+            precondition_stage_ids=precondition_stages,
+            gated_stages=[driver_stage.stage_id],
+        )
+        if check_tblproperties:
+            props_after_fail = {row.key for row in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}
+            assert "delta.constraints.positive_id" not in props_after_fail
+
+        spark.sql(f"INSERT OVERWRITE {table} SELECT id + 1 FROM range(0, 4, 1, {num_partitions})")
+        before_ok = max_job_id(observer_spark, session_id)
+        spark.sql(alter_sql)
+        _stages, job_tasks = latest_job_stages_and_tasks(observer_spark, session_id, before_ok)
+        assert all(t.status == "SUCCEEDED" for t in job_tasks), job_tasks
+        assert_causal_stage_ordering(job_tasks, {driver_stage.stage_id: [pre_stage_id]})
+
+        if check_tblproperties:
+            props_after_ok = {row.key for row in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}
+            assert "delta.constraints.positive_id" in props_after_ok
+        with pytest.raises(PySparkException, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+            spark.sql(f"INSERT INTO {table} VALUES (0)")
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

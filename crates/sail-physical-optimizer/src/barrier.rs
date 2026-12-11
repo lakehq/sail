@@ -158,16 +158,15 @@ fn push_scalar_scope_into(
 impl PhysicalOptimizerRule for EnforceBarrierPartitioning {
     fn optimize(
         &self,
-        plan: Arc<dyn ExecutionPlan>,
+        mut plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let plan = if plan.exists(|node| Ok(node.is::<BarrierExec>()))?
-            && plan.exists(|node| Ok(node.is::<ScalarSubqueryExec>()))?
-        {
-            push_down_scalar_subqueries(plan)?
-        } else {
-            plan
-        };
+        if !plan.exists(|node| Ok(node.is::<BarrierExec>()))? {
+            return Ok(plan);
+        }
+        if plan.exists(|node| Ok(node.is::<ScalarSubqueryExec>()))? {
+            plan = push_down_scalar_subqueries(plan)?;
+        }
 
         let result = plan.transform_up(|node: Arc<dyn ExecutionPlan>| {
             let Some(barrier) = node.downcast_ref::<BarrierExec>() else {

@@ -407,50 +407,31 @@ impl SharedCteExec {
         &self.ctes
     }
 
-    /// Sets the plans that produce the shared CTEs, which is done when the node is
-    /// executed, or before that if a reference is read before the plan is executed (see
-    /// [`crate::range_repartition::resolve_range_partitions`]).
-    pub fn produce(&self, context: &Arc<TaskContext>) -> Result<()> {
-        for (((cte, plan), references), rereadable) in
-            self.ctes.iter().zip(&self.references).zip(&self.rereadable)
-        {
-            cte.produce(
-                self.exec_id,
-                plan,
-                context,
-                &self.metrics,
-                *references,
-                *rereadable,
-            )?;
+    fn produce(&self, context: &Arc<TaskContext>) -> Result<()> {
+        for (index, (_, plan)) in self.ctes.iter().enumerate() {
+            self.produce_cte(index, plan, context)?;
         }
         Ok(())
     }
 
+    /// Sets the plan that produces the shared CTE at `index`, which is done when the
+    /// node is executed or during [`crate::range_repartition::resolve_range_partitions`].
     pub(crate) fn produce_cte(
         &self,
         index: usize,
         plan: &Arc<dyn ExecutionPlan>,
         context: &Arc<TaskContext>,
     ) -> Result<()> {
-        let Some((cte, _)) = self.ctes.get(index) else {
+        let Some((((cte, _), &references), &rereadable)) = self
+            .ctes
+            .get(index)
+            .zip(self.references.get(index))
+            .zip(self.rereadable.get(index))
+        else {
             return internal_err!(
                 "{}: CTE index {index} out of range ({})",
                 self.name(),
                 self.ctes.len()
-            );
-        };
-        let Some(&references) = self.references.get(index) else {
-            return internal_err!(
-                "{}: CTE references index {index} out of range ({})",
-                self.name(),
-                self.references.len()
-            );
-        };
-        let Some(&rereadable) = self.rereadable.get(index) else {
-            return internal_err!(
-                "{}: CTE rereadable index {index} out of range ({})",
-                self.name(),
-                self.rereadable.len()
             );
         };
         cte.produce(

@@ -480,9 +480,9 @@ async fn repartition_by_sample(
 /// partitions of Spark's `RangePartitioner`, before the plan is executed in this
 /// process. The partitions of a plan cannot change once it runs.
 ///
-/// The sample can read scalar subqueries, whose values a [`ScalarSubqueryExec`] above
-/// the range repartitioning gives when it runs. So such a node runs its subqueries
-/// here first, and is then left out, since it only passes its input through.
+/// The sample can read scalar subqueries or follow [`BarrierExec`] preconditions; nodes
+/// above a range repartitioning run their subqueries and preconditions here first, and
+/// are then left out, since they only pass their input through.
 ///
 /// The sample of a range repartitioning that reads another one is planned with the
 /// partitions asked for of the other one. Its empty partitions add no sampled keys, but
@@ -662,13 +662,12 @@ fn resolve(
             let resolved_input = resolve(post_barrier_input, Arc::clone(&context)).await?;
             let mut children = Vec::with_capacity(shared.ctes().len().saturating_add(1));
             children.push(resolved_input);
-            for (idx, (_, original_cte)) in shared.ctes().iter().enumerate() {
-                let cte_plan = resolved_ctes
-                    .get_mut(idx)
-                    .and_then(Option::take)
-                    .unwrap_or_else(|| Arc::clone(original_cte));
-                children.push(cte_plan);
-            }
+            children.extend(
+                resolved_ctes
+                    .into_iter()
+                    .zip(shared.ctes())
+                    .map(|(resolved, (_, orig))| resolved.unwrap_or_else(|| Arc::clone(orig))),
+            );
             return replace_children_if_necessary(plan, children);
         }
         let mut children = vec![];
