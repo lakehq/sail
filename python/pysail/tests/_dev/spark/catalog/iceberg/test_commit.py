@@ -1094,7 +1094,8 @@ def test_stale_write_catalog_conflict_cleans_only_commit_owned_artifacts(
             finally:
                 gate.release.set()
 
-            with pytest.raises(Exception, match="expected snapshot"):
+            expected_error = "expected snapshot" if operation == "rewrite" else "commit conflict"
+            with pytest.raises(Exception, match=expected_error):
                 future.result(timeout=60)
 
     assert gate.completed.wait(timeout=10)

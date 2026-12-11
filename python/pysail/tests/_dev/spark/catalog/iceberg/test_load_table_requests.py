@@ -351,8 +351,8 @@ def test_write_loads_the_target_table_once_to_plan_the_statement(
 
 # The error of a commit of a version of a table that changed since the statement read it.
 CONFLICT = (
-    r"Iceberg commit failed(: reference '\w+' expected snapshot .* but found "
-    r"| after \d+ retries due to concurrent)"
+    r"Iceberg commit (?:failed(?:: reference '\w+' expected snapshot .* but found "
+    r"| after \d+ retries due to concurrent)|conflict:)"
 )
 
 
@@ -369,7 +369,7 @@ def test_write_keeps_a_change_made_to_the_table_after_the_statement_is_planned(
             spark.sql(pending.pop()).collect()
 
     def rows():
-        return [(row.id, row.v) for row in spark.table(name).orderBy("id").collect()]
+        return [(row.id, row.v) for row in spark.table(name).orderBy("id", "v").collect()]
 
     try:
         spark.sql(f"CREATE TABLE {name} (id BIGINT, v BIGINT) USING iceberg")
@@ -382,20 +382,26 @@ def test_write_keeps_a_change_made_to_the_table_after_the_statement_is_planned(
             session = sessions.create()
             # The target of each statement shares the table load of the statement, which
             # is older than the added row. The commit loads the table again and sees the row.
-            # The statements that rewrite data files fail since the table changed, and the
-            # statement that only adds files is applied to the table with the added row, with the
-            # rows that it adds for the version that it read.
+            # Under serializable isolation, row-level statements conflict when a concurrent
+            # insert matches their filter, and rebase when the concurrent insert is disjoint.
+            # Statements that only add files rebase over the concurrent insert.
             statements = [
-                (f"UPDATE {name} SET v = 0 WHERE id = 1", None),
-                (f"DELETE FROM {name} WHERE id = 2", None),
+                (f"UPDATE {name} SET v = 0 WHERE id = 1", (1, 99), None),
+                (
+                    f"UPDATE {name} SET v = 0 WHERE id = 1",
+                    (100, 0),
+                    lambda before: [(1, 0) if i == 1 else (i, v) for i, v in before],
+                ),
+                (f"DELETE FROM {name} WHERE id = 2", (2, 99), None),
                 (
                     f"INSERT INTO {name} SELECT id + 10, v FROM sail.{name} WHERE id < 100",
+                    (102, 0),
                     lambda before: [*before, *((i + 10, v) for i, v in before if i < 100)],
                 ),
             ]
-            for added, (sql, change) in enumerate(statements, start=100):
+            for sql, (added_id, added_v), change in statements:
                 before = rows()
-                pending.append(f"INSERT INTO {name} VALUES ({added}, 0)")
+                pending.append(f"INSERT INTO {name} VALUES ({added_id}, {added_v})")
                 try:
                     session.sql(sql).collect()
                     error = None
@@ -403,13 +409,13 @@ def test_write_keeps_a_change_made_to_the_table_after_the_statement_is_planned(
                     error = str(e)
                 assert not pending, sql
                 if change is None:
-                    # The catalog rejects the commit of the version that the statement read.
+                    # The commit conflicts with the concurrent insert matching the filter.
                     assert error is not None, sql
                     assert re.search(CONFLICT, error), error
-                    assert rows() == sorted([*before, (added, 0)]), sql
+                    assert rows() == sorted([*before, (added_id, added_v)]), sql
                 else:
                     assert error is None, error
-                    assert rows() == sorted([*change(before), (added, 0)]), sql
+                    assert rows() == sorted([*change(before), (added_id, added_v)]), sql
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
