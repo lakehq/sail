@@ -2123,15 +2123,24 @@ impl PlanResolver<'_> {
         let lookup = Self::lookup_catalog_table(&manager, &catalog_table, state).await;
         let (lookup, write_options) = match lookup {
             Ok(x) => (x, Vec::new()),
-            Err(CatalogError::NotFound(_, _)) => {
+            Err(error @ CatalogError::NotFound(_, _))
+            | Err(error @ CatalogError::NotSupported(_))
+            | Err(error @ CatalogError::InvalidArgument(_)) => {
+                let fallback_miss = |error: CatalogError| -> PlanResult<Option<ResolvedTableInfo>> {
+                    if matches!(error, CatalogError::NotFound(_, _)) {
+                        Ok(None)
+                    } else {
+                        Err(error.into())
+                    }
+                };
                 if !allow_lake_relation {
-                    return Ok(None);
+                    return fallback_miss(error);
                 }
                 let Some((candidate_name, base_reference)) = catalog_table.split_last() else {
-                    return Ok(None);
+                    return fallback_miss(error);
                 };
                 if base_reference.is_empty() {
-                    return Ok(None);
+                    return fallback_miss(error);
                 }
                 let base_lookup =
                     match Self::lookup_catalog_table(&manager, base_reference, state).await {
@@ -2140,22 +2149,22 @@ impl PlanResolver<'_> {
                             CatalogError::NotFound(_, _)
                             | CatalogError::NotSupported(_)
                             | CatalogError::InvalidArgument(_),
-                        ) => return Ok(None),
+                        ) => return fallback_miss(error),
                         Err(e) => return Err(e.into()),
                     };
                 let TableKind::Table { format, .. } = &base_lookup.0.kind else {
-                    return Ok(None);
+                    return fallback_miss(error);
                 };
                 let registry = self.ctx.extension::<DataSourceRegistry>()?;
                 let Some(lake_source) = registry.get_lake_source_if_supported(format)? else {
-                    return Ok(None);
+                    return fallback_miss(error);
                 };
                 let Some(relation_provider) = lake_source.relation_provider() else {
-                    return Ok(None);
+                    return fallback_miss(error);
                 };
                 match relation_provider.resolve_relation(candidate_name) {
                     sail_common_datafusion::lakerelation::LakeRelationResolution::Unrecognized => {
-                        return Ok(None);
+                        return fallback_miss(error);
                     }
                     sail_common_datafusion::lakerelation::LakeRelationResolution::Unsupported {
                         reason,

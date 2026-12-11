@@ -77,7 +77,8 @@ impl PlanResolver<'_> {
             }
             Err(CatalogError::NotFound(_, _)) if path_format.is_some() => table,
             Err(error @ CatalogError::NotFound(_, _))
-            | Err(error @ CatalogError::NotSupported(_)) => {
+            | Err(error @ CatalogError::NotSupported(_))
+            | Err(error @ CatalogError::InvalidArgument(_)) => {
                 if let Some((candidate_name, base_reference)) = reference.split_last()
                     && !base_reference.is_empty()
                     && let Ok(base_lookup) =

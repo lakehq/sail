@@ -134,7 +134,8 @@ impl PlanResolver<'_> {
         let (lookup, table_name, relation_write_options) = match lookup {
             Ok(lookup) => (lookup, table_name, Vec::new()),
             Err(error @ CatalogError::NotFound(_, _))
-            | Err(error @ CatalogError::NotSupported(_)) => {
+            | Err(error @ CatalogError::NotSupported(_))
+            | Err(error @ CatalogError::InvalidArgument(_)) => {
                 let Some((candidate_name, base_reference)) = table_name.split_last() else {
                     return Err(error.into());
                 };

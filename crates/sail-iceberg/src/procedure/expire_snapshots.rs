@@ -775,8 +775,9 @@ pub(crate) fn output(schema: SchemaRef, counts: [i64; 6]) -> Result<RecordBatch>
 }
 
 pub(super) fn strip_trailing_slashes(mut location: &str) -> &str {
-    while !location.ends_with("://")
+    while location.len() > 1
         && let Some(prefix) = location.strip_suffix('/')
+        && !prefix.ends_with("://")
     {
         location = prefix;
     }

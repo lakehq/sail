@@ -1461,6 +1461,10 @@ fn same_table_location_ignores_trailing_slashes() {
         "s3://bucket/warehouse/table///",
         "s3://bucket/warehouse/table"
     ));
+    assert_eq!(strip_trailing_slashes("/"), "/");
+    assert_eq!(strip_trailing_slashes("///"), "/");
+    assert_eq!(strip_trailing_slashes("file:///"), "file:///");
+    assert_eq!(strip_trailing_slashes(""), "");
     assert!(!same_table_location(
         "s3://bucket/warehouse/table1",
         "s3://bucket/warehouse/table2"

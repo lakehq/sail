@@ -224,7 +224,9 @@ async fn current_pointer(
     let fresh =
         IcebergCatalogCommitCoordinator::load_gc_table(ctx, context.catalog_table()).await?;
     if !LakehouseTableBinding::from_execution(&fresh.execution).matches_access_context(context)
-        || fresh.status.location.as_deref() != Some(&table.table_location)
+        || !fresh.status.location.as_deref().is_some_and(|location| {
+            super::expire_snapshots::same_table_location(location, &table.table_location)
+        })
         || !Arc::ptr_eq(
             &ctx.runtime_env().object_store_registry.get_store(url)?,
             &store.base,
