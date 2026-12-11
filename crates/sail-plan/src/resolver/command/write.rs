@@ -1342,7 +1342,12 @@ impl PlanResolver<'_> {
                 sink_info.mode = if let Some(replacement) = table_replacement {
                     SinkMode::ReplaceTable {
                         replacement: Box::new(replacement),
-                        append: matches!(mode, WriteMode::Append { .. }),
+                        mode: match mode {
+                            WriteMode::Append { .. } => spec::SaveMode::Append,
+                            WriteMode::ErrorIfExists => spec::SaveMode::ErrorIfExists,
+                            WriteMode::IgnoreIfExists => spec::SaveMode::IgnoreIfExists,
+                            _ => spec::SaveMode::Overwrite,
+                        },
                     }
                 } else if let Some(info) = staged_create {
                     SinkMode::CreateStagedTable {

@@ -1117,7 +1117,7 @@ pub struct SaveBucketBy {
     pub num_buckets: usize,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SaveMode {
     Append,

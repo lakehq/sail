@@ -54,10 +54,7 @@ def _update_glue_parameters(moto_endpoint: str, database: str, table: str, param
 
 def _metadata_location(moto_endpoint: str, database: str, table: str) -> str:
     properties = _glue_parameters(moto_endpoint, database, table)
-    for key in ("metadata-location", "metadata_location"):
-        if key in properties:
-            return properties[key]
-    raise AssertionError(properties)
+    return properties["metadata_location"]
 
 
 def _metadata_filename(location: str) -> str:
@@ -100,6 +97,40 @@ def test_list_tables_keeps_entries_with_unreadable_metadata(spark, moto_endpoint
         assert rows["unreadable"].tableType is None
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+@pytest.mark.parametrize("mode", ["append", "error", "ignore"])
+@pytest.mark.parametrize("merge", [False, True])
+def test_glue_staged_create_validates_schema_options(spark, tmp_path, mode, merge):
+    table = "test_db.invalid_schema_options"
+    try:
+        writer = spark.range(1).write.format("iceberg").mode(mode).option("path", tmp_path.as_uri())
+        message = "Cannot set both" if merge else "overwriteSchema option can only be used with overwrite mode"
+        with pytest.raises(Exception, match=message):
+            writer.option("overwriteSchema", True).option("mergeSchema", merge).saveAsTable(table)
+        assert not spark.catalog.tableExists(table)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_glue_uses_java_metadata_pointer_with_conflicting_alias(spark, tmp_path, moto_endpoint):
+    table = "test_db.canonical_pointer"
+    key = "canonical_pointer"
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+        original = _metadata_location(moto_endpoint, "test_db", key)
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        params = _glue_parameters(moto_endpoint, "test_db", key)
+        params["metadata-location"] = original
+        _update_glue_parameters(moto_endpoint, "test_db", key, params)
+        assert spark.table(table).collect() == [(1,)]
+        spark.sql(f"INSERT INTO {table} VALUES (2)")
+        assert spark.table(table).orderBy("id").collect() == [(1,), (2,)]
+        spark.sql(f"CREATE OR REPLACE TABLE {table} USING iceberg AS SELECT 3 AS id")
+        assert spark.table(table).collect() == [(3,)]
+        assert _glue_parameters(moto_endpoint, "test_db", key)["metadata-location"] == original
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
 def test_table_listing_with_unknown_partition_transform(spark, moto_endpoint, tmp_path):

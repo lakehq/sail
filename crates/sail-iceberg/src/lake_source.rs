@@ -1046,7 +1046,12 @@ pub(crate) async fn plan_iceberg_write(
         _ => None,
     };
     let mut mode = match mode {
-        SinkMode::ReplaceTable { append: false, .. } => PhysicalSinkMode::Overwrite,
+        SinkMode::ReplaceTable { mode, .. } => match mode {
+            sail_common::spec::SaveMode::Append => PhysicalSinkMode::Append,
+            sail_common::spec::SaveMode::Overwrite => PhysicalSinkMode::Overwrite,
+            sail_common::spec::SaveMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
+            sail_common::spec::SaveMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
+        },
         SinkMode::CreateStagedTable { .. } => {
             return not_impl_err!("staged table creation is not supported for Iceberg");
         }
@@ -1055,7 +1060,7 @@ pub(crate) async fn plan_iceberg_write(
         }
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
-        SinkMode::Append | SinkMode::ReplaceTable { append: true, .. } => PhysicalSinkMode::Append,
+        SinkMode::Append => PhysicalSinkMode::Append,
         SinkMode::Overwrite => PhysicalSinkMode::Overwrite,
         SinkMode::OverwriteIf { condition } => PhysicalSinkMode::OverwriteIf {
             source: condition.source.clone(),
@@ -1373,7 +1378,11 @@ pub(crate) async fn plan_iceberg_write(
         })
         .transpose()?;
     if let Some(replacement) = &replacement {
-        // Replacement owns the definition irrespective of ordinary write schema options.
+        // A staged create still validates options against the requested save mode.
+        if !matches!(mode, PhysicalSinkMode::Overwrite) {
+            crate::physical_plan::write_context::get_schema_mode(&options, &mode)?;
+        }
+        // The staged table definition supplies the schema used by the writer.
         options.merge_schema = false;
         options.overwrite_schema = false;
         options.table_properties = replacement.catalog.properties.clone();

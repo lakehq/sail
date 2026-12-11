@@ -331,6 +331,20 @@ impl GlueCatalogProvider {
             .parameters()
             .map(|p| p.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
+        // Expose only the authoritative pointer to generic catalog resolution. Other
+        // spellings remain ordinary Glue parameters when the Java pointer is present.
+        if is_iceberg
+            && table
+                .parameters()
+                .is_some_and(|p| p.contains_key("metadata_location"))
+        {
+            properties.retain(|(key, _)| {
+                key == "metadata_location"
+                    || !sail_common_datafusion::catalog::managed::is_metadata_location_key(
+                        key.trim(),
+                    )
+            });
+        }
         if let Some(serde_params) = storage
             .and_then(|sd| sd.serde_info())
             .and_then(|si| si.parameters())
@@ -1539,16 +1553,7 @@ impl CatalogProvider for GlueCatalogProvider {
                         "relocating an Iceberg table during replacement".into(),
                     ));
                 }
-                let existing_metadata_location = glue_table
-                    .parameters()
-                    .and_then(|parameters| {
-                        sail_common_datafusion::catalog::managed::metadata_location_value(
-                            parameters
-                                .iter()
-                                .map(|(key, value)| (key.as_str(), value.as_str())),
-                        )
-                        .map(ToString::to_string)
-                    })
+                let existing_metadata_location = iceberg::observed_metadata_location(glue_table)
                     .ok_or_else(|| {
                         CatalogError::InvalidArgument(
                             "Existing Iceberg table has no metadata location".into(),
@@ -1744,14 +1749,7 @@ impl CatalogProvider for GlueCatalogProvider {
                     "Cannot replace Iceberg table '{database_name}.{table}' because the catalog entry is no longer an Iceberg table"
                 )));
             }
-            let current = table_value.parameters().and_then(|parameters| {
-                sail_common_datafusion::catalog::managed::metadata_location_value(
-                    parameters
-                        .iter()
-                        .map(|(key, value)| (key.as_str(), value.as_str())),
-                )
-                .map(ToString::to_string)
-            });
+            let current = iceberg::observed_metadata_location(&table_value);
             if current.as_deref() != Some(expected.as_str()) {
                 return Err(CatalogError::Conflict(format!(
                     "Cannot replace Iceberg table '{database_name}.{table}' because base metadata location '{expected}' does not match current Glue metadata location '{}'",
@@ -2378,14 +2376,10 @@ impl CatalogProvider for GlueCatalogProvider {
             input
         };
         let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
-        let new_metadata_location = table_input.parameters().and_then(|parameters| {
-            sail_common_datafusion::catalog::managed::metadata_location_value(
-                parameters
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str())),
-            )
-            .map(ToString::to_string)
-        });
+        let new_metadata_location = table_input
+            .parameters()
+            .and_then(iceberg::glue_metadata_location)
+            .map(str::to_owned);
         let metadata_location_changed = is_iceberg
             && new_metadata_location.is_some()
             && new_metadata_location != expected_metadata_location;

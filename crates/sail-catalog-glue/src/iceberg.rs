@@ -332,14 +332,24 @@ pub(crate) fn confirms_metadata_location(table: &aws_sdk_glue::types::Table, tar
 }
 
 pub(crate) fn observed_metadata_location(table: &aws_sdk_glue::types::Table) -> Option<String> {
-    table.parameters().and_then(|parameters| {
-        sail_common_datafusion::catalog::managed::metadata_location_value(
-            parameters
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        )
-        .map(ToString::to_string)
-    })
+    table
+        .parameters()
+        .and_then(glue_metadata_location)
+        .map(str::to_owned)
+}
+
+/// Iceberg Java reads the exact, underscore-separated Glue parameter.
+pub(crate) fn glue_metadata_location(parameters: &HashMap<String, String>) -> Option<&str> {
+    parameters
+        .get("metadata_location")
+        .map(String::as_str)
+        .or_else(|| {
+            sail_common_datafusion::catalog::managed::metadata_location_value(
+                parameters
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+        })
 }
 
 pub(crate) fn is_historical_column(column: &Column) -> bool {

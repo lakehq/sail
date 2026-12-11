@@ -7,7 +7,7 @@ use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::provider::AlterTableOptions;
 use sail_common_datafusion::catalog::iceberg::WRITE_LOCATION_PROPERTIES;
 use sail_common_datafusion::catalog::managed::{
-    metadata_location_update, metadata_location_value, previous_metadata_location_update,
+    metadata_location_update, previous_metadata_location_update,
 };
 use sail_common_datafusion::column_features::ColumnFeatureKey;
 
@@ -252,16 +252,11 @@ pub(crate) fn validate_metadata_location_precondition(
     if metadata_location_update(properties).is_none() {
         return Ok(());
     }
-    let current = metadata_location_value(
-        parameters
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    )
-    .map(ToString::to_string);
-    if current.as_deref() != Some(expected) {
+    let current = crate::iceberg::glue_metadata_location(parameters);
+    if current != Some(expected) {
         return Err(CatalogError::Conflict(format!(
             "Cannot commit catalog-managed table '{database}.{table}' because base metadata location '{expected}' does not match current Glue metadata location '{}'",
-            current.unwrap_or_else(|| "<none>".to_string())
+            current.unwrap_or("<none>")
         )));
     }
     Ok(())
