@@ -818,3 +818,120 @@ def test_write_to_table_property_location_glue_iceberg(
         assert sorted(spark.table(table).collect()) == [(1, "a"), (2, "b")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_glue_iceberg_table_input_matches_iceberg_java(
+    spark: SparkSession,
+    moto_endpoint: str,
+    tmp_path: Path,
+) -> None:
+    database = "glue_iceberg_java_parity_db"
+    table = "orders"
+    table_fqn = f"{database}.{table}"
+    db_location = (tmp_path / "db_root").as_uri()
+    data_location = (tmp_path / "custom_data").as_uri()
+    meta_location = (tmp_path / "custom_meta").as_uri()
+
+    spark.sql(f"CREATE DATABASE IF NOT EXISTS {database} LOCATION '{db_location}'")
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+        spark.sql(
+            f"""
+            CREATE TABLE {table_fqn} (
+              id BIGINT NOT NULL COMMENT 'primary key',
+              note STRING
+            )
+            USING ICEBERG
+            COMMENT 'orders table'
+            TBLPROPERTIES (
+              'write.data.path' = '{data_location}',
+              'write.metadata.path' = '{meta_location}'
+            )
+            """
+        )
+
+        stored = _glue_client(moto_endpoint).get_table(DatabaseName=database, Name=table)["Table"]
+        assert stored.get("TableType") == "EXTERNAL_TABLE"
+        assert stored.get("Description") == "orders table"
+        assert stored.get("PartitionKeys", []) == []
+
+        params = stored.get("Parameters", {})
+        assert params.get("table_type") == "ICEBERG"
+        assert "EXTERNAL" not in params
+        assert "classification" not in params
+        assert "comment" not in params
+        assert params["metadata_location"].startswith(f"{db_location}/{table}/metadata/")
+
+        sd = stored["StorageDescriptor"]
+        assert sd["Location"].rstrip("/") == f"{db_location}/{table}"
+        assert "InputFormat" not in sd
+        assert "OutputFormat" not in sd
+        assert "SerdeInfo" not in sd
+        assert sd.get("AdditionalLocations") == [data_location, meta_location]
+
+        columns = {col["Name"]: col for col in sd["Columns"]}
+        assert columns["id"]["Type"] == "bigint"
+        assert columns["id"]["Parameters"]["iceberg.field.id"] == "1"
+        assert columns["id"]["Parameters"]["iceberg.field.optional"] == "false"
+        assert columns["id"]["Parameters"]["iceberg.field.current"] == "true"
+        assert columns["note"]["Type"] == "string"
+        assert columns["note"]["Parameters"]["iceberg.field.id"] == "2"
+        assert columns["note"]["Parameters"]["iceberg.field.optional"] == "true"
+        assert columns["note"]["Parameters"]["iceberg.field.current"] == "true"
+
+        metadata = _load_metadata_json(params["metadata_location"])
+        assert metadata["properties"].get("comment") == "orders table"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+        spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+def test_glue_iceberg_failed_ctas_leaves_no_glue_table(
+    spark: SparkSession,
+    moto_endpoint: str,
+    tmp_path: Path,
+) -> None:
+    database = "glue_iceberg_failed_ctas_db"
+    table = "failing_ctas"
+    table_fqn = f"{database}.{table}"
+    location = (tmp_path / table).as_uri()
+
+    spark.sql(f"CREATE DATABASE IF NOT EXISTS {database}")
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+        with pytest.raises(Exception, match="boom"):
+            spark.sql(
+                f"""
+                CREATE TABLE {table_fqn}
+                USING ICEBERG
+                LOCATION '{location}'
+                AS SELECT assert_true(false, 'boom') AS ok
+                """
+            ).collect()
+
+        assert not spark.catalog.tableExists(table_fqn)
+        tables = _glue_client(moto_endpoint).get_tables(DatabaseName=database).get("TableList", [])
+        assert all(t["Name"] != table for t in tables)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+        spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+def test_glue_iceberg_failed_create_cleans_up_uncommitted_metadata(
+    spark: SparkSession,
+    tmp_path: Path,
+) -> None:
+    table_path = tmp_path / "missing_db_table"
+    with pytest.raises(Exception, match="nonexistent_glue_db_for_cleanup"):
+        spark.sql(
+            f"""
+            CREATE TABLE nonexistent_glue_db_for_cleanup.items (id INT)
+            USING ICEBERG
+            LOCATION '{table_path.as_uri()}'
+            """
+        ).collect()
+
+    metadata_files = (
+        list((table_path / "metadata").glob("*.metadata.json")) if (table_path / "metadata").exists() else []
+    )
+    assert metadata_files == []

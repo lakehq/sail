@@ -345,6 +345,14 @@ pub(crate) fn prepare_replacement(
     );
     catalog.properties = effective_properties.into_iter().collect();
     catalog.properties.sort();
+    for (name, _, _, metadata) in &mut catalog.columns {
+        if let Some(field) = schema.field_by_name(name) {
+            metadata.insert(
+                parquet::arrow::PARQUET_FIELD_ID_META_KEY.into(),
+                field.id.to_string(),
+            );
+        }
+    }
     Ok(IcebergTableReplacement {
         catalog,
         base_metadata_file,

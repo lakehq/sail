@@ -502,14 +502,19 @@ impl LakeSource for IcebergLakeSource {
         let LakeSourceCreateTableInfo {
             path,
             columns,
-            comment: _,
+            comment,
             partition_by,
             cluster_by,
-            properties,
+            mut properties,
             replace,
             lakehouse_table,
             delta_create: _,
         } = info;
+        if let Some(comment) = comment
+            && !properties.iter().any(|(key, _)| key == "comment")
+        {
+            properties.push(("comment".to_string(), comment));
+        }
         if cluster_by.is_some() {
             return not_impl_err!("CLUSTER BY for Iceberg format");
         }
@@ -619,8 +624,9 @@ impl LakeSource for IcebergLakeSource {
             properties: vec![(
                 sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
                     .to_string(),
-                metadata_location,
+                metadata_location.clone(),
             )],
+            created_metadata_location: Some(metadata_location),
             ..Default::default()
         })
     }

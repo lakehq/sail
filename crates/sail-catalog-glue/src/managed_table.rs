@@ -90,12 +90,27 @@ pub(crate) fn apply_alter_table_input(
                 }
                 _ => None,
             };
-            input.parameters = Some(apply_alter_table_options(
+            let is_iceberg = crate::iceberg::is_iceberg_parameters(input.parameters.as_ref());
+            let mut parameters = apply_alter_table_options(
                 database,
                 table,
                 input.parameters.take().unwrap_or_default(),
                 options,
-            )?);
+            )?;
+            let is_iceberg = is_iceberg || crate::iceberg::is_iceberg_parameters(Some(&parameters));
+            if is_iceberg {
+                parameters.remove("comment");
+                if let Some(storage) = input.storage_descriptor.as_mut() {
+                    let additional_locations =
+                        crate::iceberg::extract_additional_locations(&parameters);
+                    storage.additional_locations = if additional_locations.is_empty() {
+                        None
+                    } else {
+                        Some(additional_locations)
+                    };
+                }
+            }
+            input.parameters = Some(parameters);
             if let Some(comment) = comment {
                 input.description = comment;
             }
@@ -103,6 +118,7 @@ pub(crate) fn apply_alter_table_input(
         }
     };
     validate_column_path(name)?;
+    let is_iceberg = crate::iceberg::is_iceberg_parameters(input.parameters.as_ref());
     let is_delta = input.parameters.as_ref().is_some_and(|parameters| {
         ["spark.sql.sources.provider", "classification"]
             .iter()
@@ -128,8 +144,18 @@ pub(crate) fn apply_alter_table_input(
         )));
     };
     match options {
-        AlterTableOptions::AlterColumnType { data_type, .. } => {
-            column.r#type = Some(crate::data_type::arrow_to_glue_type(&data_type)?);
+        AlterTableOptions::AlterColumnType {
+            data_type,
+            metadata,
+            ..
+        } => {
+            column.r#type = Some(if is_iceberg {
+                let field = arrow::datatypes::Field::new(&column.name, data_type, true)
+                    .with_metadata(metadata.into_iter().collect::<arrow::datatypes::Metadata>());
+                crate::iceberg::iceberg_arrow_field_to_glue_type(&field)
+            } else {
+                crate::data_type::arrow_to_glue_type(&data_type)?
+            });
         }
         AlterTableOptions::AlterColumnDefault { default, .. } => {
             let parameters = column.parameters.get_or_insert_with(HashMap::new);
@@ -312,21 +338,48 @@ fn replace_columns_with_partitions(
     use aws_sdk_glue::types::Column;
 
     use crate::data_type::arrow_to_glue_type;
+    let is_iceberg = crate::iceberg::is_iceberg_parameters(input.parameters.as_ref());
     let mut columns = Vec::new();
     let mut partition_slots: Vec<Option<Column>> = vec![None; partition_names.len()];
-    for field in updated.fields() {
+    for (idx, field) in updated.fields().iter().enumerate() {
+        let glue_type = if is_iceberg {
+            crate::iceberg::iceberg_arrow_field_to_glue_type(field)
+        } else {
+            arrow_to_glue_type(field.data_type())?
+        };
+        let mut column_params: HashMap<String, String> = field
+            .metadata()
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "comment" | "doc" | crate::iceberg::PARQUET_FIELD_ID_META_KEY
+                )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if is_iceberg {
+            let field_id = field
+                .metadata()
+                .get(crate::iceberg::PARQUET_FIELD_ID_META_KEY)
+                .or_else(|| field.metadata().get(crate::iceberg::ICEBERG_FIELD_ID_KEY))
+                .cloned()
+                .unwrap_or_else(|| (idx + 1).to_string());
+            column_params.insert(crate::iceberg::ICEBERG_FIELD_ID_KEY.to_string(), field_id);
+            column_params.insert(
+                crate::iceberg::ICEBERG_FIELD_OPTIONAL_KEY.to_string(),
+                field.is_nullable().to_string(),
+            );
+            column_params.insert(
+                crate::iceberg::ICEBERG_FIELD_CURRENT_KEY.to_string(),
+                "true".to_string(),
+            );
+        }
         let column = Column::builder()
             .name(field.name())
-            .r#type(arrow_to_glue_type(field.data_type())?)
+            .r#type(glue_type)
             .set_comment(field.metadata().get("comment").cloned())
-            .set_parameters(Some(
-                field
-                    .metadata()
-                    .iter()
-                    .filter(|(key, _)| !matches!(key.as_str(), "comment" | "doc"))
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect(),
-            ))
+            .set_parameters(Some(column_params))
             .build()
             .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
         if let Some(index) = partition_names

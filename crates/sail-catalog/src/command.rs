@@ -592,6 +592,7 @@ impl CatalogCommand {
                     options,
                     create_plan,
                     created_metadata,
+                    created_metadata_location,
                     mut cleanup_guard,
                 }) = prepare_create_table_storage_metadata(
                     ctx,
@@ -650,6 +651,12 @@ impl CatalogCommand {
                     (registered?, TableStorageCredentialsUpdate::NotLoaded)
                 } else {
                     let created = manager.create_table_with_credentials(&table, options).await;
+                    if let Err(err) = &created
+                        && !matches!(err, CatalogError::CommitStateUnknown(_))
+                        && let Some(location) = created_metadata_location.as_deref()
+                    {
+                        cleanup_uncommitted_metadata_file(ctx, location).await;
+                    }
                     cleanup_guard.run_now();
                     created?
                 };
@@ -1572,7 +1579,34 @@ struct PreparedTableCreate {
     options: CreateTableOptions,
     create_plan: LakehouseCreatePlan,
     created_metadata: Option<DeltaCreatedVersion>,
+    created_metadata_location: Option<String>,
     cleanup_guard: TableAccessCleanupGuard,
+}
+
+async fn cleanup_uncommitted_metadata_file(ctx: &TaskContext, location: &str) {
+    use object_store::ObjectStoreExt;
+
+    let Ok(url) = url::Url::parse(location) else {
+        return;
+    };
+    let path = if url.scheme() == "file" {
+        let Ok(file_path) = url.to_file_path() else {
+            return;
+        };
+        let Ok(object_path) = object_store::path::Path::from_filesystem_path(file_path) else {
+            return;
+        };
+        object_path
+    } else {
+        let Ok(object_path) = object_store::path::Path::from_url_path(url.path()) else {
+            return;
+        };
+        object_path
+    };
+    let Ok(store) = ctx.runtime_env().object_store_registry.get_store(&url) else {
+        return;
+    };
+    let _ = store.delete(&path).await;
 }
 
 async fn execute_empty_table_replacement(
@@ -1645,6 +1679,7 @@ async fn prepare_create_table_storage_metadata(
             options,
             create_plan,
             created_metadata: None,
+            created_metadata_location: None,
             cleanup_guard,
         }));
     };
@@ -1671,6 +1706,7 @@ async fn prepare_create_table_storage_metadata(
     )?;
     let metadata = materialize_lake_source_create_metadata(ctx, &options.format, info).await?;
     let created_metadata = metadata.created_metadata;
+    let created_metadata_location = metadata.created_metadata_location;
     if options.columns.is_empty() {
         if let Some(schema) = metadata.schema {
             options.columns = schema
@@ -1688,6 +1724,7 @@ async fn prepare_create_table_storage_metadata(
         options,
         create_plan,
         created_metadata,
+        created_metadata_location,
         cleanup_guard,
     }))
 }
