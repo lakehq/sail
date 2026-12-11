@@ -20,7 +20,12 @@ from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
 from testcontainers.core.wait_strategies import HttpWaitStrategy
 
-from pysail.testing._dev.spark.utils.jvm import classic_spark_mode, delta_spark_maven_coordinate
+from pysail.testing._dev.spark.utils.jvm import (
+    avro_spark_maven_coordinate,
+    classic_spark_mode,
+    delta_spark_maven_coordinate,
+    iceberg_spark_maven_coordinate,
+)
 from pysail.testing.resources import resource
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 
@@ -340,21 +345,9 @@ def _wait_for_hms_catalog(remote: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-# Derive the Spark/Scala-specific runtime jar coordinates from the installed
-# pyspark version so this works across the Spark matrix (3.5.x uses Scala 2.12,
-# 4.x uses Scala 2.13) instead of hardcoding a single Spark minor.
 import pyspark as _pyspark  # noqa: E402
 
 _SPARK_VERSION = _pyspark.__version__
-_SPARK_MAJOR, _SPARK_MINOR_PART = _SPARK_VERSION.split(".")[:2]
-_SCALA_BINARY = "2.12" if _SPARK_MAJOR == "3" else "2.13"
-_SPARK_MINOR = f"{_SPARK_MAJOR}.{_SPARK_MINOR_PART}"
-# Avro is a built-in but *external* datasource in Spark 2.4+: the runtime jar must
-# be on the classpath for `USING AVRO`.
-_AVRO_SPARK_PACKAGE = f"org.apache.spark:spark-avro_{_SCALA_BINARY}:{_SPARK_VERSION}"
-# Iceberg runtime (latest stable 1.11.0); the artifact encodes the Spark minor and
-# Scala binary versions. Resolved cleanly from Maven Central for Spark 4.1.
-_ICEBERG_SPARK_PACKAGE = f"org.apache.iceberg:iceberg-spark-runtime-{_SPARK_MINOR}_{_SCALA_BINARY}:1.11.0"
 
 
 @pytest.fixture(scope="session")
@@ -401,8 +394,8 @@ def jvm_spark(
         _hadoop_aws_package(),
         # Avro is a built-in but *external* datasource in Spark 2.4+: the runtime jar
         # must be on the classpath for `USING AVRO`.
-        _AVRO_SPARK_PACKAGE,
-        _ICEBERG_SPARK_PACKAGE,
+        avro_spark_maven_coordinate(_SPARK_VERSION),
+        iceberg_spark_maven_coordinate(_SPARK_VERSION),
     ]
 
     with classic_spark_mode():
