@@ -308,38 +308,17 @@ fn ensure_worker_input_for_driver_commit(
         if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
             return has_exchange(cooperative.input());
         }
-        plan.is::<CoalescePartitionsExec>()
-            || plan.is::<SortPreservingMergeExec>()
-            || is_plain_exchange(plan.as_ref())
-    }
-
-    fn is_driver_local_commit_payload(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
-            return is_driver_local_commit_payload(cooperative.input());
-        }
-        plan.is::<EmptyExec>()
-            || plan.downcast_ref::<DataSourceExec>().is_some_and(|source| {
-                source
-                    .data_source()
-                    .downcast_ref::<MemorySourceConfig>()
-                    .is_some()
-            })
+        plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>()
     }
 
     Ok(plan
         .transform_up(|plan| {
-            let is_lakehouse_commit =
-                plan.is::<DeltaCommitExec>() || plan.is::<IcebergCommitExec>();
             let input = if let Some(procedure) = plan.downcast_ref::<IcebergProcedureExec>() {
                 procedure.input()
             } else if let Some(procedure) =
                 plan.downcast_ref::<sail_delta_lake::physical_plan::DeltaMaintenanceExec>()
             {
                 procedure.input()
-            } else if let Some(commit) = plan.downcast_ref::<DeltaCommitExec>() {
-                Some(commit.input())
-            } else if let Some(commit) = plan.downcast_ref::<IcebergCommitExec>() {
-                Some(commit.input())
             } else if let Some(commit) = plan.downcast_ref::<FileWriteCommitExec>() {
                 Some(commit.input())
             } else {
@@ -349,8 +328,7 @@ fn ensure_worker_input_for_driver_commit(
             let Some(input) = input else {
                 return Ok(Transformed::no(plan));
             };
-            if has_exchange(input) || (is_lakehouse_commit && is_driver_local_commit_payload(input))
-            {
+            if has_exchange(input) {
                 return Ok(Transformed::no(plan));
             }
             // A single writer partition still belongs on a worker. Insert the exchange after
