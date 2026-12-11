@@ -72,7 +72,7 @@ async fn build_full_overwrite_plan(
 
     let writer_schema = plan.schema();
     let write_context =
-        ctx.prepare_write_context(&writer_schema, &PhysicalSinkMode::Overwrite, None)?;
+        ctx.prepare_write_context(&input_schema, &PhysicalSinkMode::Overwrite, None)?;
     let writer: Arc<dyn ExecutionPlan> = Arc::new(DeltaWriterExec::new(
         plan,
         ctx.table_url().clone(),

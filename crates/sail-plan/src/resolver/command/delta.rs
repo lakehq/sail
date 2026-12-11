@@ -290,15 +290,8 @@ impl PlanResolver<'_> {
                     "[DELTA_OVERWRITE_SCHEMA_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot use overwriteSchema with dynamic partition overwrite mode",
                 ));
             }
-            let effective_partition_by: Vec<String> = if !info.partition_by.is_empty() {
-                info.partition_by.iter().map(|p| p.column.clone()).collect()
-            } else {
-                metadata
-                    .partition_by
-                    .as_ref()
-                    .map(|parts| parts.iter().map(|p| p.column.clone()).collect())
-                    .unwrap_or_default()
-            };
+            let effective_partition_by: Vec<String> =
+                info.partition_by.iter().map(|p| p.column.clone()).collect();
             return self
                 .apply_retained_delta_check_constraints(
                     input,

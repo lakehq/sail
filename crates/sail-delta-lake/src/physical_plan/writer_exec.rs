@@ -502,8 +502,9 @@ impl ExecutionPlan for DeltaWriterExec {
                     None => return vec![None],
                 },
             };
+            let field_name = self.input.schema().field(idx).name().clone();
             sort_exprs.push(PhysicalSortExpr {
-                expr: Arc::new(Column::new(name, idx)),
+                expr: Arc::new(Column::new(&field_name, idx)),
                 options: SortOptions {
                     descending: false,
                     nulls_first: false,
@@ -1320,8 +1321,11 @@ impl DeltaWriterExec {
             }
         }
 
-        let has_string_partition = !partition_columns.is_empty()
+        let has_non_null_string_partition = !partition_columns.is_empty()
             && final_schema.fields().iter().enumerate().any(|(i, field)| {
+                if field.is_nullable() {
+                    return false;
+                }
                 let name = logical_schema
                     .and_then(|s| s.fields().get(i))
                     .map(|f| f.name().as_str())
@@ -1335,8 +1339,8 @@ impl DeltaWriterExec {
                     )
             });
 
-        // If schemas are identical and no string partition normalization is needed, skip adaptation
-        if !has_string_partition
+        // If schemas are identical and no NOT NULL string partition check is needed, skip adaptation
+        if !has_non_null_string_partition
             && batch_schema.as_ref() == final_schema.as_ref()
             && batch
                 .columns()
@@ -1466,7 +1470,7 @@ impl DeltaWriterExec {
         // partition serialization normalizes `""` to `NULL` in `Add.partition_values`. Do not
         // rewrite nullable partition arrays in-place here because upstream `SortExec` groups `""`
         // and `NULL` separately before `DeltaWriterExec`.
-        if has_string_partition {
+        if has_non_null_string_partition {
             for (index, final_field) in final_schema.fields().iter().enumerate() {
                 if final_field.is_nullable() {
                     continue;
