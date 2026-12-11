@@ -72,6 +72,9 @@ def test_glue_partition_transform_time_based(
             f"Expected {expected_transform_type.__name__}, got {type(spec.fields[0].transform).__name__}"
         )
 
+        with pytest.raises(Exception, match="partition transform"):
+            spark.catalog.listColumns(f"test_db.{table_name}")
+
         # Verify data can be read back via table name
         result = spark.table(f"test_db.{table_name}").select("id").orderBy("id").collect()
         assert [r[0] for r in result] == [1, 2]
@@ -98,7 +101,7 @@ def test_glue_partition_transform_bucket(spark, moto_endpoint, tmp_path):
         df.writeTo(f"test_db.{table_name}")
         .using("iceberg")
         .option("path", location)
-        .partitionedBy(partitioning.bucket(num_buckets, "id"))
+        .partitionedBy("name", partitioning.bucket(num_buckets, "id"))
         .create()
     )
 
@@ -116,11 +119,13 @@ def test_glue_partition_transform_bucket(spark, moto_endpoint, tmp_path):
         table = catalog.load_table("test_db." + table_name)
         spec = table.spec()
 
-        assert len(spec.fields) == 1, f"Expected 1 partition field, got {len(spec.fields)}"
-        assert isinstance(spec.fields[0].transform, BucketTransform), (
-            f"Expected BucketTransform, got {type(spec.fields[0].transform).__name__}"
-        )
-        assert spec.fields[0].transform.num_buckets == num_buckets
+        assert len(spec.fields) == 2
+        assert isinstance(spec.fields[1].transform, BucketTransform)
+        assert spec.fields[1].transform.num_buckets == num_buckets
+        assert [(c.name, c.isPartition, c.isBucket) for c in spark.catalog.listColumns(f"test_db.{table_name}")] == [
+            ("id", False, True),
+            ("name", True, False),
+        ]
 
         # Verify data can be read back via table name
         result = spark.table(f"test_db.{table_name}").select("id").orderBy("id").collect()

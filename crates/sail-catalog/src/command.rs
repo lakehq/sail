@@ -8,8 +8,8 @@ use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
 use sail_common_datafusion::catalog::display::TableListing;
 use sail_common_datafusion::catalog::{
-    FunctionStatus, LakehouseExecutionContext, LakehouseOperation, TableAccessCleanupGuard,
-    TableKind,
+    FunctionStatus, LakehouseExecutionContext, LakehouseOperation, PartitionTransform,
+    TableAccessCleanupGuard, TableKind,
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -724,7 +724,13 @@ impl CatalogCommand {
             CatalogCommand::GetTable { table } => {
                 // We are supposed to return an error if the table or view does not exist.
                 let mut row = manager.get_table_or_view(&table).await?;
-                hydrate_lakehouse_table_metadata(ctx, manager, &mut row, false).await?;
+                hydrate_lakehouse_table_metadata(
+                    ctx,
+                    manager,
+                    &mut row,
+                    TableMetadataRequest::Properties,
+                )
+                .await?;
                 display
                     .tables()
                     .to_record_batch(vec![TableListing::from_status(row, true)])?
@@ -750,7 +756,13 @@ impl CatalogCommand {
                 let formatter = service.plan_formatter();
                 let mut out = Vec::with_capacity(rows.len());
                 for mut row in rows {
-                    hydrate_lakehouse_table_metadata(ctx, manager, &mut row, true).await?;
+                    hydrate_lakehouse_table_metadata(
+                        ctx,
+                        manager,
+                        &mut row,
+                        TableMetadataRequest::Schema,
+                    )
+                    .await?;
                     out.push(ShowTableExtendedRow {
                         database: quote_names_if_needed(&row.database),
                         table_name: row.name.clone(),
@@ -790,7 +802,10 @@ impl CatalogCommand {
                 let mut tables = Vec::with_capacity(rows.len());
                 for mut row in rows {
                     let resolved = match hydrate_lakehouse_table_metadata(
-                        ctx, manager, &mut row, false,
+                        ctx,
+                        manager,
+                        &mut row,
+                        TableMetadataRequest::Properties,
                     )
                     .await
                     {
@@ -1252,13 +1267,25 @@ impl CatalogCommand {
             }
             CatalogCommand::ListColumns { table } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_lakehouse_table_metadata(ctx, manager, &mut table_status, true).await?;
+                hydrate_lakehouse_table_metadata(
+                    ctx,
+                    manager,
+                    &mut table_status,
+                    TableMetadataRequest::ListColumns,
+                )
+                .await?;
                 let rows = table_status.kind.columns();
                 display.table_columns().to_record_batch(rows)?
             }
             CatalogCommand::DescribeTable { table, extended } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_lakehouse_table_metadata(ctx, manager, &mut table_status, true).await?;
+                hydrate_lakehouse_table_metadata(
+                    ctx,
+                    manager,
+                    &mut table_status,
+                    TableMetadataRequest::Schema,
+                )
+                .await?;
                 let formatter = service.plan_formatter();
                 let serializer = ArrowSerializer::default();
 
@@ -1809,12 +1836,20 @@ async fn prepare_created_table_storage_metadata(
     .map(|_| ())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableMetadataRequest {
+    Properties,
+    Schema,
+    ListColumns,
+}
+
 async fn hydrate_lakehouse_table_metadata(
     ctx: &TaskContext,
     manager: &CatalogManager,
     table_status: &mut sail_common_datafusion::catalog::TableStatus,
-    include_columns: bool,
+    request: TableMetadataRequest,
 ) -> CatalogResult<()> {
+    let include_columns = request != TableMetadataRequest::Properties;
     let TableKind::Table {
         columns,
         location: Some(location),
@@ -1913,10 +1948,29 @@ async fn hydrate_lakehouse_table_metadata(
     {
         *partition_by = inferred;
     }
-    let partition_names: std::collections::HashSet<&str> = partition_by
-        .iter()
-        .map(|field| field.column.as_str())
-        .collect();
+    let mut partition_names = std::collections::HashSet::new();
+    let mut bucket_names = std::collections::HashSet::new();
+    for field in partition_by.iter() {
+        if !use_iceberg_metadata
+            || matches!(field.transform, None | Some(PartitionTransform::Identity))
+        {
+            partition_names.insert(field.column.as_str());
+        } else if matches!(field.transform, Some(PartitionTransform::Bucket(_))) {
+            if request == TableMetadataRequest::ListColumns && !bucket_names.is_empty() {
+                return Err(CatalogError::NotSupported(
+                    "listColumns with multiple bucket transforms".into(),
+                ));
+            }
+            bucket_names.insert(field.column.as_str());
+        } else if request == TableMetadataRequest::ListColumns
+            && let Some(transform) = &field.transform
+        {
+            return Err(CatalogError::NotSupported(format!(
+                "listColumns with partition transform {transform:?} on '{}'",
+                field.column
+            )));
+        }
+    }
     *columns = metadata
         .schema
         .fields()
@@ -1935,7 +1989,7 @@ async fn hydrate_lakehouse_table_metadata(
             generated_always_as: None,
             identity: None,
             is_partition: partition_names.contains(field.name().as_str()),
-            is_bucket: false,
+            is_bucket: bucket_names.contains(field.name().as_str()),
             is_cluster: false,
         })
         .collect();
