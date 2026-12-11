@@ -803,3 +803,43 @@ def test_dotted_name_extracts_map_value(spark):
     assert source.alias("t").select("t.m.a").collect() == [("x",)]
     assert source.select(source["m.a"]).collect() == [("x",)]
     assert source.filter(f.col("m.a") == "x").collect() == [(1, {"a": "x"})]
+
+
+def test_renamed_columns_keep_qualifier_of_created_dataframe(spark):
+    df = spark.createDataFrame([(1, "a")], "id int, k string").alias("t")
+    assert df.withColumnRenamed("k", "k2").select("t.id").collect() == [(1,)]
+
+
+@pytest.mark.parametrize(
+    ("operation", "kept", "renamed"),
+    [
+        ("rename", ["id", "v"], "k2"),
+        ("rename_many", ["id"], "k2"),
+        # Spark aliases a matched column even when the new name is the same.
+        ("rename_same", ["id", "v"], "k"),
+        ("rename_missing", ["id", "k", "v"], None),
+        # Renames apply in order, so `id` ends up as a second `k` and then both as `id`.
+        ("rename_chain", ["v"], None),
+    ],
+)
+def test_renamed_columns_keep_qualifier_of_others(spark, operation, kept, renamed):
+    source = spark.sql("SELECT * FROM VALUES (1, 'a', 10) AS t(id, k, v)").alias("t1")
+    result = {
+        "rename": lambda: source.withColumnRenamed("k", "k2"),
+        "rename_many": lambda: source.withColumnsRenamed({"k": "k2", "v": "v2"}),
+        "rename_same": lambda: source.withColumnRenamed("k", "k"),
+        "rename_missing": lambda: source.withColumnRenamed("x", "k2"),
+        "rename_chain": lambda: source.withColumnsRenamed({"id": "k", "k": "id"}),
+    }[operation]()
+
+    values = {"id": 1, "k": "a", "v": 10}
+    assert result.select(f"t1.{kept[0]}").collect() == [(values[kept[0]],)]
+    expanded = result.select("t1.*")
+    assert expanded.columns == kept
+    assert expanded.collect() == [tuple(values[name] for name in kept)]
+
+    # A renamed column is a new unqualified attribute on both engines.
+    if renamed is not None:
+        assert result.select(renamed).collect() == [("a",)]
+        with pytest.raises(PySparkException, match=r"(?i)(cannot resolve|missing|unresolved|not found)"):
+            result.select(f"t1.{renamed}").collect()
