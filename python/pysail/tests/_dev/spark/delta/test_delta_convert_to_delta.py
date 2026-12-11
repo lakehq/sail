@@ -588,3 +588,157 @@ def test_convert_schema_edge_cases(spark, tmp_path):
         assert actual_ts == expected_ts == 0
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {tz_table}")
+
+
+def test_convert_to_delta_strips_protocol_properties_and_respects_stats_config(spark, tmp_path):
+    # 1. Protocol directives are applied to protocol action and stripped from metaData.configuration,
+    #    while delta.dataSkippingNumIndexedCols limits collected per-file statistics.
+    num_table = f"convert_proto_stats_{uuid.uuid4().hex}"
+    num_path = tmp_path / num_table
+    num_path.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "a": pa.array([1, 10], type=pa.int64()),
+                "b": pa.array([20, 30], type=pa.int64()),
+                "c": pa.array(["x", "z"], type=pa.string()),
+            }
+        ),
+        num_path / "part-0.parquet",
+    )
+    try:
+        spark.sql(
+            f"CREATE TABLE {num_table} (a BIGINT, b BIGINT, c STRING) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(num_path))}' "
+            f"TBLPROPERTIES ("
+            f"'delta.minReaderVersion' = '1', "
+            f"'delta.minWriterVersion' = '7', "
+            f"'delta.feature.domainMetadata' = 'supported', "
+            f"'delta.dataSkippingNumIndexedCols' = '1'"
+            f")"
+        )
+        spark.sql(f"CONVERT TO DELTA {num_table}").collect()
+
+        actions = _actions(num_path)
+        protocol = next(a["protocol"] for a in actions if "protocol" in a)
+        metadata = next(a["metaData"] for a in actions if "metaData" in a)
+        add = next(a["add"] for a in actions if "add" in a)
+
+        assert protocol["minWriterVersion"] == 7
+        assert "domainMetadata" in protocol.get("writerFeatures", [])
+        config = metadata["configuration"]
+        assert "delta.minReaderVersion" not in config
+        assert "delta.minWriterVersion" not in config
+        assert "delta.feature.domainMetadata" not in config
+        assert config["delta.dataSkippingNumIndexedCols"] == "1"
+
+        detail = spark.sql(f"DESCRIBE DETAIL {num_table}").first()
+        assert detail.minReaderVersion == 1
+        assert detail.minWriterVersion == 7
+        assert "domainMetadata" in detail.tableFeatures
+        assert detail.properties == {"delta.dataSkippingNumIndexedCols": "1"}
+
+        shown_props = {row.key: row.value for row in spark.sql(f"SHOW TBLPROPERTIES {num_table}").collect()}
+        assert shown_props.get("delta.dataSkippingNumIndexedCols") == "1"
+        assert shown_props.get("delta.minReaderVersion") == "1"
+        assert shown_props.get("delta.minWriterVersion") == "7"
+        assert shown_props.get("delta.feature.domainMetadata") == "supported"
+
+        stats = json.loads(add["stats"])
+        assert set(stats["minValues"].keys()) == {"a"}
+        assert set(stats["maxValues"].keys()) == {"a"}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {num_table}")
+
+    # 2. delta.dataSkippingStatsColumns overrides delta.dataSkippingNumIndexedCols during conversion.
+    cols_table = f"convert_stats_cols_{uuid.uuid4().hex}"
+    cols_path = tmp_path / cols_table
+    cols_path.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "a": pa.array([1, 10], type=pa.int64()),
+                "b": pa.array([20, 30], type=pa.int64()),
+                "c": pa.array(["x", "z"], type=pa.string()),
+            }
+        ),
+        cols_path / "part-0.parquet",
+    )
+    try:
+        spark.sql(
+            f"CREATE TABLE {cols_table} (a BIGINT, b BIGINT, c STRING) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(cols_path))}' "
+            f"TBLPROPERTIES ("
+            f"'delta.dataSkippingNumIndexedCols' = '1', "
+            f"'delta.dataSkippingStatsColumns' = 'b'"
+            f")"
+        )
+        spark.sql(f"CONVERT TO DELTA {cols_table}").collect()
+
+        add = next(a["add"] for a in _actions(cols_path) if "add" in a)
+        stats = json.loads(add["stats"])
+        assert set(stats["minValues"].keys()) == {"b"}
+        assert set(stats["maxValues"].keys()) == {"b"}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {cols_table}")
+
+    # 3. Reordered Parquet columns (b, a) with catalog schema (a, b) and numIndexedCols = '1'
+    #    collects stats for `a` (table schema order), not `b` (Parquet file order).
+    reordered_table = f"convert_reordered_{uuid.uuid4().hex}"
+    reordered_path = tmp_path / reordered_table
+    reordered_path.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "b": pa.array([20, 30], type=pa.int64()),
+                "a": pa.array([1, 10], type=pa.int64()),
+            }
+        ),
+        reordered_path / "part-0.parquet",
+    )
+    try:
+        spark.sql(
+            f"CREATE TABLE {reordered_table} (a BIGINT, b BIGINT) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(reordered_path))}' "
+            f"TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '1')"
+        )
+        spark.sql(f"CONVERT TO DELTA {reordered_table}").collect()
+
+        add = next(a["add"] for a in _actions(reordered_path) if "add" in a)
+        stats = json.loads(add["stats"])
+        assert set(stats["minValues"].keys()) == {"a"}
+        assert set(stats["maxValues"].keys()) == {"a"}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {reordered_table}")
+
+    # 4. MAP<STRING, INT> counts as 1 Delta column slot (not 2 Parquet leaf columns),
+    #    so with numIndexedCols = '2' on (m MAP<STRING, INT>, b BIGINT), `b` still gets stats.
+    map_table = f"convert_map_slot_{uuid.uuid4().hex}"
+    map_path = tmp_path / map_table
+    map_path.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "m": pa.array(
+                    [[("k1", 1)], [("k2", 2)]],
+                    type=pa.map_(pa.string(), pa.int32()),
+                ),
+                "b": pa.array([100, 200], type=pa.int64()),
+            }
+        ),
+        map_path / "part-0.parquet",
+    )
+    try:
+        spark.sql(
+            f"CREATE TABLE {map_table} (m MAP<STRING, INT>, b BIGINT) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(map_path))}' "
+            f"TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '2')"
+        )
+        spark.sql(f"CONVERT TO DELTA {map_table}").collect()
+
+        add = next(a["add"] for a in _actions(map_path) if "add" in a)
+        stats = json.loads(add["stats"])
+        assert stats["minValues"].get("b") == 100
+        assert stats["maxValues"].get("b") == 200
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {map_table}")

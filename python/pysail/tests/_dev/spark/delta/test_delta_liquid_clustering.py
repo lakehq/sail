@@ -399,3 +399,41 @@ def test_common_prefix_string_clustering_layout(spark, tmp_path, request):
     ranges.sort()
     for (_, prev_max), (next_min, _) in itertools.pairwise(ranges):
         assert prev_max <= next_min
+
+
+def test_alter_table_cluster_by_none_on_non_clustered_table_is_noop(spark, tmp_path, request):
+    path = tmp_path / "cluster_by_none_noop"
+    name = "lc_cluster_by_none_noop"
+    spark.sql(
+        f"CREATE TABLE {name} (a INT, b STRING) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'x')").collect()  # noqa: S608
+
+    commits_before = sorted(_commits(path).keys())
+    detail_before = spark.sql(f"DESCRIBE DETAIL {name}").first()
+    assert detail_before.minWriterVersion < 7
+    assert "clustering" not in detail_before.tableFeatures
+
+    # CLUSTER BY NONE on a non-clustered table must be a no-op (no new commit or protocol upgrade).
+    spark.sql(f"ALTER TABLE {name} CLUSTER BY NONE").collect()
+
+    commits_after = sorted(_commits(path).keys())
+    detail_after = spark.sql(f"DESCRIBE DETAIL {name}").first()
+    assert commits_after == commits_before
+    assert detail_after.minWriterVersion == detail_before.minWriterVersion
+    assert "clustering" not in detail_after.tableFeatures
+    assert "domainMetadata" not in detail_after.tableFeatures
+    assert "delta.clustering" not in _domain_metadata(path)
+    history_ops = [row.operation for row in spark.sql(f"DESCRIBE HISTORY {name}").collect()]
+    assert "CLUSTER BY" not in history_ops
+
+    # Partitioned tables still reject ALTER TABLE ... CLUSTER BY NONE.
+    part_name = "lc_cluster_by_none_part"
+    spark.sql(
+        f"CREATE TABLE {part_name} (id INT, p STRING) USING delta PARTITIONED BY (p) "
+        f"LOCATION '{escape_sql_string_literal(str(tmp_path / 'cluster_by_none_part'))}'"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {part_name}").collect())
+    with pytest.raises(Exception, match=r"(?i)partitioned"):
+        spark.sql(f"ALTER TABLE {part_name} CLUSTER BY NONE").collect()
