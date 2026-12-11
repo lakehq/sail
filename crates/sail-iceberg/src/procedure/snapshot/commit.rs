@@ -349,7 +349,7 @@ pub(crate) async fn commit_snapshot_operation(
                 }
             }
             ProcedureCommitOperation::Snapshot(operation) => {
-                operation.prepare(&metadata, output_schema.clone())?
+                operation.prepare(table_url, &metadata, output_schema.clone())?
             }
             ProcedureCommitOperation::RewriteManifests(operation) => {
                 let prepared = operation
@@ -802,7 +802,8 @@ pub(crate) async fn stage_manifests(
     files: &[(String, Vec<u8>)],
 ) -> Result<CreatedPathCleanup> {
     stage_files(store, files, |path| {
-        Ok((store.prefixed.clone(), Path::from(path)))
+        let (base, object_path) = store.resolve(path)?;
+        Ok((base.clone(), object_path))
     })
     .await
 }

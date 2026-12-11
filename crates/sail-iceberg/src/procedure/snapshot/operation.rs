@@ -64,12 +64,13 @@ pub(crate) struct PreparedSnapshotOperation {
 impl SnapshotOperation {
     pub(super) fn prepare(
         &self,
+        table_url: &url::Url,
         metadata: &TableMetadata,
         schema: datafusion::arrow::datatypes::SchemaRef,
     ) -> Result<PreparedSnapshotOperation> {
         match self {
             Self::AlterReference(operation) => {
-                super::reference::prepare_reference(metadata, operation, schema)
+                super::reference::prepare_reference(table_url, metadata, operation, schema)
             }
             Self::RollbackToSnapshot(snapshot_id) => {
                 let previous = required_current_snapshot(metadata)?;
@@ -412,9 +413,13 @@ mod tests {
         let Some(rollback_procedure) = IcebergProcedureType::RollbackToSnapshot.descriptor() else {
             return plan_err!("rollback_to_snapshot should be supported");
         };
-        let Err(error) = SnapshotOperation::RollbackToSnapshot(4)
-            .prepare(&metadata, rollback_procedure.schema())
-        else {
+        let table_url = url::Url::parse("s3://bucket/table/")
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let Err(error) = SnapshotOperation::RollbackToSnapshot(4).prepare(
+            &table_url,
+            &metadata,
+            rollback_procedure.schema(),
+        ) else {
             return plan_err!("sibling snapshot cannot be a rollback target");
         };
         assert!(error.to_string().contains("not an ancestor"));
@@ -427,7 +432,7 @@ mod tests {
             snapshot_id: Some(4),
             reference: None,
         }
-        .prepare(&metadata, set_current_procedure.schema())?;
+        .prepare(&table_url, &metadata, set_current_procedure.schema())?;
         assert!(matches!(
             prepared.updates.as_slice(),
             [TableUpdate::SetSnapshotRef { reference, .. }] if reference.snapshot_id == 4
@@ -460,12 +465,14 @@ mod tests {
         let Some(procedure) = IcebergProcedureType::FastForward.descriptor() else {
             return plan_err!("fast_forward should be supported");
         };
+        let table_url = url::Url::parse("s3://bucket/table/")
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
         let schema = procedure.schema();
         let prepared = SnapshotOperation::FastForward {
             branch: "audit".to_string(),
             to: "tip".to_string(),
         }
-        .prepare(&metadata, schema.clone())?;
+        .prepare(&table_url, &metadata, schema.clone())?;
         assert!(matches!(
             prepared.updates.as_slice(),
             [TableUpdate::SetSnapshotRef { reference, .. }]
@@ -476,7 +483,7 @@ mod tests {
             branch: "tip".to_string(),
             to: "audit".to_string(),
         }
-        .prepare(&metadata, schema) else {
+        .prepare(&table_url, &metadata, schema) else {
             return plan_err!("a branch cannot be moved backward by fast-forward");
         };
         assert!(error.to_string().contains("not an ancestor"));

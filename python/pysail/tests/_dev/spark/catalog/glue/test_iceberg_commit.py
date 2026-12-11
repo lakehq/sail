@@ -1150,9 +1150,11 @@ def test_glue_iceberg_table_input_matches_iceberg_java(
             "AdditionalLocations"
         ] == [data_location, meta_location]
         spark.sql(f"ALTER TABLE {table_fqn} UNSET TBLPROPERTIES ('write.data.path')")
-        assert client.get_table(DatabaseName=database, Name=table)["Table"]["StorageDescriptor"][
-            "AdditionalLocations"
-        ] == [meta_location]
+        altered = client.get_table(DatabaseName=database, Name=table)["Table"]
+        assert altered["StorageDescriptor"]["AdditionalLocations"] == [meta_location]
+        assert altered["Parameters"]["metadata_location"].startswith(f"{meta_location}/"), altered["Parameters"][
+            "metadata_location"
+        ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
@@ -1473,17 +1475,36 @@ def test_glue_iceberg_metadata_tables_and_write_metadata_path(spark, moto_endpoi
             """
         )
         pointer0 = _metadata_location(moto_endpoint, "test_db", name)
-        assert pointer0.startswith(meta_path), pointer0
+        assert pointer0.startswith(f"{meta_path}/"), pointer0
 
         spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
         pointer1 = _metadata_location(moto_endpoint, "test_db", name)
-        assert pointer1.startswith(meta_path), pointer1
+        assert pointer1.startswith(f"{meta_path}/"), pointer1
         assert pointer1 != pointer0
 
-        assert spark.sql(f"SELECT count(*) FROM {table}.snapshots").first()[0] == 1
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('custom.flag' = 'true')")
+        pointer2 = _metadata_location(moto_endpoint, "test_db", name)
+        assert pointer2.startswith(f"{meta_path}/"), pointer2
+        assert pointer2 != pointer1
+
+        assert not (tmp_path / "table" / "metadata" / "version-hint.text").exists()
+
+        snapshots = spark.sql(f"SELECT manifest_list FROM {table}.snapshots").collect()
+        assert len(snapshots) == 1
+        assert snapshots[0].manifest_list.startswith(f"{meta_path}/"), snapshots[0].manifest_list
         assert spark.sql(f"SELECT count(*) FROM {table}.history").first()[0] == 1
         assert spark.sql(f"SELECT count(*) FROM {table}.files").first()[0] == 1
-        assert spark.sql(f"SELECT count(*) FROM {table}.manifests").first()[0] == 1
+        manifests = spark.sql(f"SELECT path FROM {table}.manifests").collect()
+        assert len(manifests) == 1
+        assert manifests[0].path.startswith(f"{meta_path}/"), manifests[0].path
         assert spark.sql(f"SELECT count(*) FROM {table}.refs").first()[0] >= 1
+
+        # Branch DML fallback and disallowed metadata-table writes on Glue.
+        spark.sql(f"ALTER TABLE {table} CREATE BRANCH dev")
+        spark.sql(f"INSERT INTO {table}.branch_dev VALUES (3, 'c')")
+        assert [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()] == [1, 2]
+        assert [r.id for r in spark.sql(f"SELECT id FROM {table}.branch_dev ORDER BY id").collect()] == [1, 2, 3]
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql(f"INSERT INTO {table}.snapshots VALUES (4, 'd')").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

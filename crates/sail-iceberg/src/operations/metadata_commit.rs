@@ -256,6 +256,9 @@ impl MetadataFileCommit {
     }
 
     pub(crate) async fn write_hint(&self, store: &StoreContext) {
+        if self.use_base {
+            return;
+        }
         write_version_hint(&store.prefixed, &self.version_hint).await;
     }
 }
@@ -782,8 +785,71 @@ mod tests {
         );
         assert!(base.head(commit.path()).await.is_ok());
 
+        // Custom metadata paths skip writing a table-local version-hint.text.
+        commit.write_hint(&store).await;
+        assert!(
+            store
+                .prefixed
+                .head(&Path::from("metadata/version-hint.text"))
+                .await
+                .is_err()
+        );
+
         commit.delete(&store).await?;
         assert!(base.head(commit.path()).await.is_err());
+
+        // Also cover a path outside table_url, a relative path, and a file:// path.
+        for (table_str, configured_path, expected_prefix) in [
+            (
+                "s3://bucket/warehouse/table/",
+                "s3://bucket/external-meta",
+                "s3://bucket/external-meta/00001-",
+            ),
+            (
+                "s3://bucket/warehouse/table/",
+                "relative-meta",
+                "s3://bucket/warehouse/table/relative-meta/00001-",
+            ),
+            (
+                "file:///tmp/iceberg/table/",
+                "file:///tmp/iceberg/external-meta",
+                "file:///tmp/iceberg/external-meta/00001-",
+            ),
+        ] {
+            let table_url = Url::parse(table_str)?;
+            let mut case_metadata = metadata.clone();
+            case_metadata.location = table_url.to_string();
+            case_metadata.properties.insert(
+                "write.metadata.path".to_string(),
+                configured_path.to_string(),
+            );
+            let case_base = Arc::new(object_store::memory::InMemory::new());
+            let case_store = StoreContext::new(case_base.clone(), &table_url)?;
+            let case_commit = MetadataFileCommit::prepare(
+                &table_url,
+                &case_metadata,
+                1,
+                MetadataFileStyle::Unique,
+            )?;
+            assert!(
+                case_commit.location().starts_with(expected_prefix),
+                "expected prefix {expected_prefix}, got {}",
+                case_commit.location()
+            );
+            assert_eq!(
+                case_commit.write_replacement(&case_store).await?,
+                MetadataWriteOutcome::Written
+            );
+            assert!(case_base.head(case_commit.path()).await.is_ok());
+            case_commit.write_hint(&case_store).await;
+            assert!(
+                case_store
+                    .prefixed
+                    .head(&Path::from("metadata/version-hint.text"))
+                    .await
+                    .is_err()
+            );
+        }
         Ok(())
     }
 }

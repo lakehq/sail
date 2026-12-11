@@ -1277,12 +1277,18 @@ impl ExecutionPlan for IcebergCommitExec {
                         &partition_spec_for_commit,
                         table_meta.format_version,
                     );
+                    let metadata_location =
+                        crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties(
+                            &table_meta.properties,
+                            &table_url,
+                        )?;
                     SnapshotProducer::new(
                         &tx,
                         commit_info.data_files.clone(),
                         Some(store_ctx.clone()),
                         Some(manifest_meta),
                     )
+                    .with_metadata_location(metadata_location)
                     .with_snapshot_properties(commit_info.snapshot_properties.clone())
                     .with_action_summary_properties(
                         commit_info

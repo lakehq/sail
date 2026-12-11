@@ -15,6 +15,7 @@ use crate::spec::{
 };
 
 pub(super) fn prepare_reference(
+    table_url: &url::Url,
     metadata: &TableMetadata,
     operation: &SnapshotReferenceOperation,
     schema: SchemaRef,
@@ -110,7 +111,7 @@ pub(super) fn prepare_reference(
                     id
                 }
                 None => {
-                    let snapshot = empty_snapshot(metadata, &mut prepared)?;
+                    let snapshot = empty_snapshot(table_url, metadata, &mut prepared)?;
                     let id = snapshot.snapshot_id;
                     prepared.updates.push(TableUpdate::AddSnapshot { snapshot });
                     if name != MAIN_BRANCH {
@@ -187,11 +188,18 @@ fn empty_retention(kind: Kind) -> SnapshotRetention {
 }
 
 fn empty_snapshot(
+    table_url: &url::Url,
     metadata: &TableMetadata,
     prepared: &mut PreparedSnapshotOperation,
 ) -> Result<Snapshot> {
     let id = crate::utils::snapshot_id::generate_unique_snapshot_id(metadata);
-    let path = format!("metadata/snap-{id}-{}.avro", uuid::Uuid::new_v4());
+    let filename = format!("snap-{id}-{}.avro", uuid::Uuid::new_v4());
+    let (staging_path, manifest_list) =
+        crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+            &metadata.properties,
+            table_url,
+            &filename,
+        )?;
     let sequence_number = if metadata.format_version == FormatVersion::V1 {
         0
     } else {
@@ -208,7 +216,7 @@ fn empty_snapshot(
             first_row_id,
         })
         .map_err(DataFusionError::Execution)?;
-    prepared.staged_files.push((path.clone(), bytes));
+    prepared.staged_files.push((staging_path, bytes));
     let mut summary = Summary::new(Operation::Append);
     for key in [
         crate::spec::snapshots::summary::TOTAL_RECORDS,
@@ -225,7 +233,7 @@ fn empty_snapshot(
         parent_snapshot_id: None,
         sequence_number,
         timestamp_ms: crate::utils::timestamp::monotonic_timestamp_ms(),
-        manifest_list: format!("{}/{path}", metadata.location.trim_end_matches('/')),
+        manifest_list,
         manifests: None,
         summary,
         schema_id: Some(metadata.current_schema_id),

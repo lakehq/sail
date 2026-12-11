@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
-use object_store::{PutMode, PutOptions};
 use sail_catalog::lakehouse::{
     LakehouseCapability, PublishIcebergTableMode, PublishIcebergTableRequest,
 };
@@ -16,14 +15,18 @@ use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
 
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::datasource::type_converter::arrow_field_to_iceberg;
+use crate::io::StoreContext;
 use crate::lake_source::{IcebergLakeSource, metadata_location_from_properties};
-use crate::operations::metadata_commit::{PreviousMetadataFile, previous_metadata_log_entry};
+use crate::operations::metadata_commit::{
+    MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
+    previous_metadata_log_entry,
+};
 use crate::spec::{
     FormatVersion, Literal, NestedField, PrimitiveType, Schema, TableMetadata, Type,
 };
 use crate::table::metadata_loader::{
-    encode_metadata_file, load_metadata_file_bytes, metadata_file_extension_from_properties,
-    metadata_file_version_from_path, metadata_location_to_object_path_string,
+    load_metadata_file_bytes, metadata_file_version_from_path,
+    metadata_location_to_object_path_string,
 };
 
 pub(crate) async fn alter_catalog_table(
@@ -79,29 +82,16 @@ pub(crate) async fn alter_catalog_table(
     metadata.metadata_log.push(previous_entry);
     metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     let version = metadata_file_version_from_path(&previous).unwrap_or(0) + 1;
-    let extension = metadata_file_extension_from_properties(&metadata.properties)?;
-    let next = table_url
-        .join(&format!(
-            "metadata/{version:05}-{}{extension}",
-            uuid::Uuid::new_v4()
-        ))
-        .map_err(|error| DataFusionError::External(Box::new(error)))?
-        .to_string();
-    let json = metadata
-        .to_json()
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let bytes = encode_metadata_file(&next, &json)
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    store
-        .put_opts(
-            &object_store::path::Path::from(metadata_location_to_object_path_string(&next)?),
-            bytes.into(),
-            PutOptions {
-                mode: PutMode::Create,
-                ..Default::default()
-            },
-        )
-        .await?;
+    let store_ctx = StoreContext::new(store, &table_url)?;
+    let publication =
+        MetadataFileCommit::prepare(&table_url, &metadata, version, MetadataFileStyle::Unique)?;
+    if publication.write_replacement(&store_ctx).await? != MetadataWriteOutcome::Written {
+        return plan_err!(
+            "Iceberg metadata file already exists at {}",
+            publication.location()
+        );
+    }
+    let next = publication.location().to_string();
     // Leave the file on an ambiguous failure: the catalog may already have published it.
     if let Some(display) = display {
         manager

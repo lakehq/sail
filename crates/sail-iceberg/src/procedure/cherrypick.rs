@@ -27,7 +27,6 @@ use crate::spec::{
     TableRequirement, TableUpdate,
 };
 use crate::table::files::inherit_manifest_entries;
-use crate::table::metadata_loader::table_metadata_location;
 
 const STAGED_WAP_ID: &str = "wap.id";
 
@@ -149,6 +148,7 @@ pub(super) async fn prepare(
     let mut prepared = prepare_main_reference_update(metadata, current, snapshot_id, output)?;
     let mut replay = Replay::new(
         url,
+        &metadata.properties,
         ManifestListWriteContext {
             version: metadata.format_version,
             snapshot_id,
@@ -184,12 +184,18 @@ pub(super) async fn prepare(
     if let Some(wap) = props.get(STAGED_WAP_ID) {
         summary = summary.with_property(keys::PUBLISHED_WAP_ID, wap);
     }
-    let list_path = format!("metadata/snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+    let list_filename = format!("snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+    let (list_path, manifest_list_uri) =
+        crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+            &metadata.properties,
+            url,
+            &list_filename,
+        )?;
     let mut snapshot = SnapshotBuilder::new()
         .with_snapshot_id(snapshot_id)
         .with_schema_id(metadata.current_schema_id)
         .with_sequence_number(sequence_number)
-        .with_manifest_list(table_metadata_location(url, &list_path)?)
+        .with_manifest_list(manifest_list_uri)
         .with_summary(summary);
     if let Some(parent) = current {
         snapshot = snapshot.with_parent_snapshot_id(parent);
@@ -246,6 +252,7 @@ pub(super) async fn prepare(
 
 struct Replay<'a> {
     url: &'a Url,
+    properties: &'a HashMap<String, String>,
     context: ManifestListWriteContext,
     input: ManifestReadBudget,
     remaining_output_bytes: usize,
@@ -260,9 +267,15 @@ struct Replay<'a> {
 }
 
 impl<'a> Replay<'a> {
-    fn new(url: &'a Url, context: ManifestListWriteContext, partition_limit: usize) -> Self {
+    fn new(
+        url: &'a Url,
+        properties: &'a HashMap<String, String>,
+        context: ManifestListWriteContext,
+        partition_limit: usize,
+    ) -> Self {
         Self {
             url,
+            properties,
             context,
             partition_limit,
             input: ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES),
@@ -481,13 +494,19 @@ impl<'a> Replay<'a> {
     }
 
     fn write_manifest(&mut self, writer: ManifestWriter) -> Result<()> {
-        let path = format!("metadata/{}.avro", uuid::Uuid::new_v4());
+        let filename = format!("{}.avro", uuid::Uuid::new_v4());
+        let (path, manifest_uri) =
+            crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                self.properties,
+                self.url,
+                &filename,
+            )?;
         let bytes = writer
             .to_avro_bytes_with_limit(self.remaining_output_bytes)
             .map_err(DataFusionError::Execution)?;
         let mut descriptor = writer
             .into_manifest_file(
-                table_metadata_location(self.url, &path)?,
+                manifest_uri,
                 self.context.sequence_number,
                 self.context.snapshot_id,
             )
@@ -668,8 +687,11 @@ mod tests {
     use crate::procedure::rewrite_manifests::tests::{entry, rewrite_fixture};
 
     fn replay(url: &Url, version: FormatVersion) -> Replay<'_> {
+        static EMPTY_PROPERTIES: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
         Replay::new(
             url,
+            &EMPTY_PROPERTIES,
             ManifestListWriteContext {
                 version,
                 snapshot_id: 20,
