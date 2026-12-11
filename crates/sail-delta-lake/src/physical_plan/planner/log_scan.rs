@@ -30,8 +30,8 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::schema::types::Type as ParquetType;
-use sail_cache::scope::{ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher};
-use sail_common_datafusion::scan::{ParquetMetadataFetcher, with_parquet_options};
+use sail_cache::scope::{ScopedParquetFileReaderFactory, fetch_scoped_parquet_metadata};
+use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema::{clear_metadata, mark_partially_present_fields_nullable};
 
 use super::context::PlannerContext;
@@ -255,18 +255,21 @@ async fn infer_parquet_checkpoint_schema(
     let metadata_size_hint = format.metadata_size_hint();
     let enable_rle_to_dictionary = format.options().global.enable_rle_to_dictionary;
 
-    let metadata_fetcher =
-        ScopedParquetMetadataFetcher::new(object_store_url, state, Arc::clone(file_metadata_cache))
-            .with_immutable_files(true);
-
     let per_file: Vec<_> = futures::stream::iter(objects)
         .map(|object| {
             let coerce_int96_tz = coerce_int96_tz.clone();
-            let metadata_fetcher = metadata_fetcher.clone();
             async move {
-                let metadata = metadata_fetcher
-                    .fetch_metadata(store, object, metadata_size_hint, page_index_policy)
-                    .await?;
+                let metadata = fetch_scoped_parquet_metadata(
+                    store.as_ref(),
+                    object_store_url,
+                    state,
+                    file_metadata_cache.as_ref(),
+                    object,
+                    metadata_size_hint,
+                    page_index_policy,
+                    None,
+                )
+                .await?;
                 let file_metadata = metadata.file_metadata();
                 let schema = parquet_to_arrow_schema(
                     file_metadata.schema_descr(),
@@ -726,15 +729,12 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         parquet_options.global.coerce_int96 = Some(DFTimeUnit::Microsecond);
         let mut source =
             with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
-                .with_parquet_file_reader_factory(Arc::new(
-                    ScopedParquetFileReaderFactory::new(
-                        Arc::clone(&store),
-                        &object_store_url,
-                        ctx.session(),
-                        metadata_cache,
-                    )
-                    .with_immutable_files(true),
-                ));
+                .with_parquet_file_reader_factory(Arc::new(ScopedParquetFileReaderFactory::new(
+                    Arc::clone(&store),
+                    &object_store_url,
+                    ctx.session(),
+                    metadata_cache,
+                )));
         if let Some(predicate) = &options.parquet_predicate {
             source = source.with_predicate(Arc::clone(predicate));
         }

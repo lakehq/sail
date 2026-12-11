@@ -925,6 +925,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         }
                     }
                 }
+                if immutable_files {
+                    for group in &mut source.file_groups {
+                        for idx in 0..group.len() {
+                            group[idx]
+                                .extensions
+                                .insert(sail_common_datafusion::scan::ImmutableParquetFile);
+                        }
+                    }
+                }
                 let struct_field_matching =
                     Self::try_decode_struct_field_matching(struct_field_matching)?;
                 let adapter_factory =
@@ -3292,10 +3301,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .transpose()?;
                     let (struct_field_matching, cast_mode) =
                         Self::parquet_schema_evolution_modes(file_scan)?;
-                    // Listing Parquet scans use `SchemaEvolutionCastMode::Parquet` and can
-                    // observe in-place overwrites; table-format scans (Delta/Iceberg) and
-                    // checkpoints use protocol-immutable data file paths.
-                    let immutable_files = cast_mode != SchemaEvolutionCastMode::Parquet;
+                    // Only opt into remote caching without object validators when every
+                    // file in the scan is explicitly marked protocol-immutable.
+                    let has_files = file_scan.file_groups.iter().any(|group| !group.is_empty());
+                    let immutable_files = has_files
+                        && file_scan.file_groups.iter().all(|group| {
+                            group.files().iter().all(|file| {
+                                file.extensions
+                                    .get::<sail_common_datafusion::scan::ImmutableParquetFile>()
+                                    .is_some()
+                            })
+                        });
                     let has_validators = file_scan.file_groups.iter().any(|group| {
                         group.files().iter().any(|file| {
                             file.object_meta.e_tag.is_some() || file.object_meta.version.is_some()
@@ -9850,7 +9866,8 @@ mod tests {
         let Some(NodeKind::Parquet(orig_parquet)) = node.node_kind.as_ref() else {
             return plan_err!("Expected Parquet codec node");
         };
-        assert!(orig_parquet.immutable_files);
+        // Unmarked scans must default to `immutable_files = false` even under Strict cast mode.
+        assert!(!orig_parquet.immutable_files);
 
         let mut bad_groups = node.clone();
         if let Some(NodeKind::Parquet(parquet)) = bad_groups.node_kind.as_mut() {
@@ -9883,35 +9900,33 @@ mod tests {
                 .is_err()
         );
 
-        // Listing Parquet scans (`SchemaEvolutionCastMode::Parquet`) must encode
-        // `immutable_files = false` so remote workers enforce strong validator checks.
-        let listing_config = FileScanConfigBuilder::new(
+        // Explicitly marked protocol-immutable files must round-trip `immutable_files = true`.
+        let mut imm_file = make_file("immutable.parquet", None, None);
+        imm_file
+            .extensions
+            .insert(sail_common_datafusion::scan::ImmutableParquetFile);
+        let imm_config = FileScanConfigBuilder::new(
             ObjectStoreUrl::local_filesystem(),
             Arc::new(ParquetSource::new(TableSchema::from(Arc::new(
                 Schema::new(vec![Field::new("id", DataType::Int64, false)]),
             )))),
         )
-        .with_file_groups(vec![FileGroup::from(vec![make_file(
-            "listing.parquet",
-            Some("etag-listing"),
-            None,
-        )])])
-        .with_expr_adapter(Some(Arc::new(
-            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::with_cast_mode(
-                StructFieldMatching::Name,
-                SchemaEvolutionCastMode::Parquet,
-            ),
-        )))
+        .with_file_groups(vec![FileGroup::from(vec![imm_file])])
         .build();
-        let listing_scan = DataSourceExec::from_data_source(listing_config);
-        let listing_remote = Arc::new(RemoteDataSourceExec::new(listing_scan.as_ref()));
-        let mut listing_bytes = Vec::new();
-        codec.try_encode(listing_remote, &mut listing_bytes, &converter)?;
-        let listing_node = try_decode_message::<ExtendedPhysicalPlanNode>(&listing_bytes)?;
-        let Some(NodeKind::Parquet(listing_parquet)) = listing_node.node_kind.as_ref() else {
-            return plan_err!("Expected Parquet codec node");
-        };
-        assert!(!listing_parquet.immutable_files);
+        let imm_scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(imm_config);
+        let imm_bytes = crate::proto::encode_remote_physical_plan(&codec, Arc::clone(&imm_scan))?;
+        let imm_decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &imm_bytes)?;
+        let imm_decoded_config = imm_decoded
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|s| s.data_source().downcast_ref::<FileScanConfig>())
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a Parquet file scan"))?;
+        assert!(
+            imm_decoded_config.file_groups[0].files()[0]
+                .extensions
+                .get::<sail_common_datafusion::scan::ImmutableParquetFile>()
+                .is_some()
+        );
         Ok(())
     }
 

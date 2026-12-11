@@ -539,6 +539,9 @@ impl IcebergScan {
                     &self.partition_specs,
                     &self.schema,
                 )?);
+            partitioned_file
+                .extensions
+                .insert(sail_common_datafusion::scan::ImmutableParquetFile);
 
             partitioned_files.push(partitioned_file);
         }
