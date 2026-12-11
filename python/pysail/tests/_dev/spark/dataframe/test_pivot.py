@@ -484,9 +484,9 @@ def test_pivot_grouped_by_column_and_its_cast(spark):
 
 
 def test_unpivot_mixed_parquet_and_literal_string_columns(spark, tmp_path):
-    import pyarrow as pa  # noqa: PLC0415
-    import pyarrow.parquet as pq  # noqa: PLC0415
-    import pyspark.sql.functions as F  # noqa: N812, PLC0415
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import pyspark.sql.functions as F  # noqa: N812
 
     path = tmp_path / "strings.parquet"
     pq.write_table(pa.table({"s": ["a", "b"]}), path)

@@ -160,8 +160,11 @@ fn scan_partition_budget(plan: &Arc<dyn ExecutionPlan>, min_size: usize) -> Opti
         }
     }
     let count = plan.output_partitioning().partition_count();
-    let by_size =
-        usize::try_from(total_size.div_ceil(min_size.max(1) as u64).max(1)).unwrap_or(usize::MAX);
+    let by_size = if total_size < MIN_SCAN_BYTES_FOR_ROUND_ROBIN {
+        count
+    } else {
+        usize::try_from(total_size.div_ceil(min_size.max(1) as u64).max(1)).unwrap_or(usize::MAX)
+    };
     Some((count, by_size))
 }
 
@@ -376,6 +379,60 @@ mod tests {
         let large_opt = OptimizeScanPartitions.optimize(large_outer, &large_config)?;
         assert!(large_opt.is::<FilterExec>());
         assert_eq!(large_opt.output_partitioning().partition_count(), 64);
+
+        // Below the 32 MiB cutoff (e.g. 20 MiB total with 2 row groups and 4 MiB min size),
+        // an outer RoundRobin(64) must be removed rather than resized to RoundRobin(5).
+        let small_rg = 10 * 1024 * 1024; // 10 MiB each -> 20 MiB total (< 32 MiB)
+        let small_meta = ParquetScanMetadata {
+            row_groups: vec![
+                ParquetRowGroup {
+                    offset: 0,
+                    compressed_size: small_rg,
+                    num_rows: 100_000,
+                },
+                ParquetRowGroup {
+                    offset: small_rg as i64,
+                    compressed_size: small_rg,
+                    num_rows: 100_000,
+                },
+            ],
+        };
+        let mut small_file = PartitionedFile::from(ObjectMeta {
+            location: Path::from("small.parquet"),
+            last_modified: Default::default(),
+            size: small_rg * 2,
+            e_tag: None,
+            version: None,
+        });
+        small_file.extensions.insert(small_meta);
+        let small_groups: Vec<FileGroup> = (0..64)
+            .map(|i| {
+                let mut f = small_file.clone();
+                if i > 0 {
+                    f.range = Some(FileRange {
+                        start: (small_rg * 2) as i64,
+                        end: (small_rg * 2) as i64,
+                    });
+                }
+                FileGroup::new(vec![f])
+            })
+            .collect();
+        let small_scan = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(Arc::clone(&schema))),
+        )
+        .with_file_groups(small_groups)
+        .build();
+        let small_source: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(small_scan);
+        let small_filter: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(lit(true), small_source)?);
+        let small_outer: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            small_filter,
+            Partitioning::RoundRobinBatch(64),
+        )?);
+        let small_opt = OptimizeScanPartitions.optimize(small_outer, &config)?;
+        assert!(small_opt.is::<FilterExec>());
+        assert_eq!(small_opt.output_partitioning().partition_count(), 2);
         Ok(())
     }
 }

@@ -117,6 +117,10 @@ fn is_late_materialization_profitable(
 
 /// Enables Parquet row-level filter pushdown (late materialization) on filtered scans
 /// with sufficient non-filter payload columns when `parquet.pushdown_filters` is globally `false`.
+///
+/// Scans feeding the probe side of an unfiltered `HashJoinExec` are skipped so that
+/// post-optimization join dynamic filters do not trigger redundant per-row hash probes
+/// while preserving row-group/page min/max metadata pruning.
 fn enable_wide_scan_filter_pushdown(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
@@ -124,24 +128,47 @@ fn enable_wide_scan_filter_pushdown(
     if config.execution.parquet.pushdown_filters {
         return Ok(plan);
     }
-    let transformed = plan.transform_up(|node| {
+    fn rewrite(
+        node: Arc<dyn ExecutionPlan>,
+        under_unfiltered_join_probe: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+            let build_unfiltered = !build_side_is_selective(join.left());
+            let left = rewrite(Arc::clone(join.left()), under_unfiltered_join_probe)?;
+            let right = rewrite(
+                Arc::clone(join.right()),
+                under_unfiltered_join_probe || build_unfiltered,
+            )?;
+            return replace_children_if_necessary(node, vec![left, right]);
+        }
+
+        let children = node
+            .children()
+            .into_iter()
+            .map(|child| rewrite(Arc::clone(child), under_unfiltered_join_probe))
+            .collect::<Result<Vec<_>>>()?;
+        let node = replace_children_if_necessary(node, children)?;
+
+        if under_unfiltered_join_probe {
+            return Ok(node);
+        }
         let Some(filter) = node.downcast_ref::<FilterExec>() else {
-            return Ok(Transformed::no(node));
+            return Ok(node);
         };
         let Some(source_exec) = filter.input().downcast_ref::<DataSourceExec>() else {
-            return Ok(Transformed::no(node));
+            return Ok(node);
         };
         let Some(scan) = source_exec.data_source().downcast_ref::<FileScanConfig>() else {
-            return Ok(Transformed::no(node));
+            return Ok(node);
         };
         let Some(parquet) = scan.file_source.downcast_ref::<ParquetSource>() else {
-            return Ok(Transformed::no(node));
+            return Ok(node);
         };
         if parquet.table_parquet_options().global.pushdown_filters {
-            return Ok(Transformed::no(node));
+            return Ok(node);
         }
         if !is_late_materialization_profitable(scan, filter.predicate(), true, 2, 3) {
-            return Ok(Transformed::no(node));
+            return Ok(node);
         }
         let updated_parquet = Arc::new(
             parquet
@@ -153,10 +180,10 @@ fn enable_wide_scan_filter_pushdown(
             .with_source(updated_parquet)
             .build();
         let updated_source: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(updated_scan);
-        let updated_filter = replace_children_if_necessary(node, vec![updated_source])?;
-        Ok(Transformed::yes(updated_filter))
-    })?;
-    Ok(transformed.data)
+        replace_children_if_necessary(node, vec![updated_source])
+    }
+
+    rewrite(plan, false)
 }
 
 /// Wraps DataFusion's pre-optimization `FilterPushdown` to adaptively enable
