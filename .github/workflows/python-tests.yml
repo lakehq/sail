@@ -49,6 +49,15 @@ jobs:
           distribution: "corretto"
           java-version: "17"
 
+      - uses: actions/cache@v6
+        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
+        name: Cache Ivy
+        with:
+          path: ~/.ivy2
+          key: ${{ format('python-tests-ivy-{0}-{1}-{2}-{3}', inputs.spark_version, runner.os, runner.arch, hashFiles('python/pysail/testing/_dev/spark/utils/jvm.py', 'python/pysail/tests/_dev/spark/delta/conftest.py', 'python/pysail/tests/_dev/spark/catalog/hms/conftest.py')) }}
+          restore-keys: |
+            python-tests-ivy-${{ inputs.spark_version }}-${{ runner.os }}-${{ runner.arch }}-
+
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"

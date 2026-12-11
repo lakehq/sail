@@ -432,6 +432,9 @@ def jvm_spark(
             )
             .config("spark.jars.packages", ",".join(spark_packages))
             .config("spark.sql.warehouse.dir", warehouse_uri)
+            .config("spark.databricks.delta.snapshotPartitions", "1")
+            .config("spark.sql.shuffle.partitions", "1")
+            .config("spark.ui.enabled", "false")
             .config(
                 "spark.hadoop.javax.jdo.option.ConnectionURL",
                 f"jdbc:derby:;databaseName={hms_warehouse_dir}/metastore_s3_db;create=true",
