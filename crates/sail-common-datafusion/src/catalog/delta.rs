@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use super::managed;
 use crate::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
-use crate::uuid::is_uuid_field;
 use crate::variant::{is_variant_storage_field, variant_metadata_field};
 
 pub const DELTA_TABLE_TYPE_VALUE: &str = "delta";
@@ -277,10 +276,6 @@ fn strip_sail_write_metadata(mut field: Field) -> Field {
 
 /// Shared Arrow-level Delta field normalization.
 pub fn normalize_delta_arrow_field(field: &Field) -> Field {
-    if let DataType::Dictionary(_, value_type) = field.data_type() {
-        let unwrapped = field.clone().with_data_type((**value_type).clone());
-        return normalize_delta_arrow_field(&unwrapped);
-    }
     if is_variant_storage_field(field) {
         let normalized = field
             .clone()
@@ -292,23 +287,20 @@ pub fn normalize_delta_arrow_field(field: &Field) -> Field {
         DataType::Timestamp(_, Some(_)) => {
             DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::<str>::from("UTC")))
         }
-        DataType::Timestamp(
-            TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Nanosecond,
-            None,
-        ) => DataType::Timestamp(TimeUnit::Microsecond, None),
-        DataType::Date64 => DataType::Date32,
-        DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
-        DataType::LargeBinary | DataType::BinaryView => DataType::Binary,
-        DataType::FixedSizeBinary(_) if !is_uuid_field(field) => DataType::Binary,
-        DataType::UInt8 => DataType::Int16,
-        DataType::UInt16 => DataType::Int32,
-        DataType::UInt32 => DataType::Int64,
-        DataType::List(elem)
-        | DataType::LargeList(elem)
-        | DataType::FixedSizeList(elem, _)
-        | DataType::ListView(elem)
-        | DataType::LargeListView(elem) => {
+        DataType::List(elem) => {
             DataType::List(Arc::new(normalize_delta_arrow_field(elem.as_ref())))
+        }
+        DataType::LargeList(elem) => {
+            DataType::LargeList(Arc::new(normalize_delta_arrow_field(elem.as_ref())))
+        }
+        DataType::ListView(elem) => {
+            DataType::ListView(Arc::new(normalize_delta_arrow_field(elem.as_ref())))
+        }
+        DataType::LargeListView(elem) => {
+            DataType::LargeListView(Arc::new(normalize_delta_arrow_field(elem.as_ref())))
+        }
+        DataType::FixedSizeList(elem, size) => {
+            DataType::FixedSizeList(Arc::new(normalize_delta_arrow_field(elem.as_ref())), *size)
         }
         DataType::Struct(fields) => DataType::Struct(
             fields
