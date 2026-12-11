@@ -53,7 +53,9 @@ jobs:
         if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
         name: Cache Ivy
         with:
-          path: ~/.ivy2
+          path: |
+            ~/.ivy2
+            ~/.ivy2.5.2
           key: ${{ format('python-tests-ivy-{0}-{1}-{2}-{3}', inputs.spark_version, runner.os, runner.arch, hashFiles('python/pysail/testing/_dev/spark/utils/jvm.py')) }}
 
       - uses: actions/setup-python@v6
