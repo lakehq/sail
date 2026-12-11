@@ -8,6 +8,7 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::Result;
 use datafusion_common::DataFusionError;
 use indexmap::IndexMap;
+use sail_common::utils::string::spark_case_insensitive_name_key;
 use sail_common_datafusion::variant::is_variant_storage_field;
 
 /// Shared type conversion utilities for Delta Lake operations.
@@ -22,7 +23,7 @@ impl DeltaTypeConverter {
     pub fn validate_no_duplicate_fields(fields: &Fields) -> Result<()> {
         let mut seen: HashSet<String> = HashSet::with_capacity(fields.len());
         for field in fields {
-            let key = field.name().to_ascii_lowercase();
+            let key = spark_case_insensitive_name_key(field.name());
             if !seen.insert(key) {
                 return Err(DataFusionError::Plan(format!(
                     "[DELTA_DUPLICATE_COLUMNS_FOUND] Found duplicate column(s) in schema: {}",
@@ -100,10 +101,15 @@ impl DeltaTypeConverter {
                 Self::validate_no_duplicate_fields(input_fields)?;
                 let mut merged_fields: IndexMap<String, Field> = table_fields
                     .iter()
-                    .map(|f| (f.name().to_ascii_lowercase(), f.as_ref().clone()))
+                    .map(|f| {
+                        (
+                            spark_case_insensitive_name_key(f.name()),
+                            f.as_ref().clone(),
+                        )
+                    })
                     .collect();
                 for inf in input_fields {
-                    let key = inf.name().to_ascii_lowercase();
+                    let key = spark_case_insensitive_name_key(inf.name());
                     if let Some(existing) = merged_fields.get(&key).cloned() {
                         let merged_child = Self::promote_field_types(&existing, inf.as_ref())?;
                         merged_fields.insert(key, merged_child);

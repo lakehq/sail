@@ -872,13 +872,13 @@ fn merge_schemas(table_schema: &Schema, input_schema: &Schema) -> Result<SchemaR
     let mut field_order: Vec<String> = Vec::new();
 
     for field in table_schema.fields() {
-        let key = field.name().to_ascii_lowercase();
+        let key = sail_common::utils::string::spark_case_insensitive_name_key(field.name());
         field_map.insert(key.clone(), field.as_ref().clone());
         field_order.push(key);
     }
 
     for input_field in input_schema.fields() {
-        let key = input_field.name().to_ascii_lowercase();
+        let key = sail_common::utils::string::spark_case_insensitive_name_key(input_field.name());
         if let Some(existing_field) = field_map.get(&key) {
             let promoted_field =
                 DeltaTypeConverter::promote_field_types(existing_field, input_field)?;
@@ -906,11 +906,9 @@ fn merge_schemas(table_schema: &Schema, input_schema: &Schema) -> Result<SchemaR
 fn validate_schema_compatibility(table_schema: &Schema, input_schema: &Schema) -> Result<()> {
     DeltaTypeConverter::validate_no_duplicate_fields(input_schema.fields())?;
     for input_field in input_schema.fields() {
-        match table_schema
-            .fields()
-            .iter()
-            .find(|f| f.name().eq_ignore_ascii_case(input_field.name()))
-        {
+        match table_schema.fields().iter().find(|f| {
+            sail_common::utils::string::spark_case_insensitive_name_eq(f.name(), input_field.name())
+        }) {
             Some(table_field) => {
                 if table_field.data_type() != input_field.data_type()
                     && DeltaTypeConverter::validate_cast_safety(
