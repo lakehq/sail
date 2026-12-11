@@ -12,8 +12,7 @@ use sail_catalog::provider::{
     CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
     LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat, PartitionTransform,
-    StageTableOptions, TableAlterations, TablePublication,
-    plain_lakehouse_create_table_metadata_requirement,
+    StageTableOptions, TablePublication, plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableKind, TableReplacement,
@@ -1307,7 +1306,6 @@ impl CatalogProvider for HmsCatalogProvider {
                 migration_backup: None,
                 catalog_table,
                 authority: ReplacementAuthority::IcebergMetadataLocationCas {
-                    iceberg_display: None,
                     ignore_if_exists: false,
                     metadata_location,
                     execution,
@@ -1757,10 +1755,10 @@ impl CatalogProvider for HmsCatalogProvider {
         &self,
         database: &Namespace,
         table: &str,
-        alterations: TableAlterations,
+        options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
         let db_name = validate_namespace(database)?;
-        managed_table::alter_table_with_lock(self, &db_name, table, alterations.options).await
+        managed_table::alter_table_with_lock(self, &db_name, table, options).await
     }
 
     async fn create_view(
@@ -2053,7 +2051,6 @@ mod tests {
             mode: super::CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: true,
-            iceberg_display: None,
             is_write_precondition: true,
         };
         assert!(matches!(

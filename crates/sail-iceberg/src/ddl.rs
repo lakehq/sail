@@ -5,8 +5,11 @@ use std::sync::Arc;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
 use object_store::{PutMode, PutOptions};
+use sail_catalog::lakehouse::{
+    LakehouseCapability, PublishIcebergTableMode, PublishIcebergTableRequest,
+};
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::{AlterTableOptions, TableAlterations};
+use sail_catalog::provider::AlterTableOptions;
 use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
@@ -61,10 +64,18 @@ pub(crate) async fn alter_catalog_table(
         metadata.last_updated_ms,
     )?;
     apply_operation(&mut metadata, operation)?;
-    let alterations = TableAlterations {
-        options: catalog_alter_options(operation)?,
-        iceberg_display: Some(Box::new(crate::catalog_support::table_display(&metadata)?)),
-    };
+    let use_iceberg_display = manager
+        .has_lakehouse_capability(
+            context.catalog_table(),
+            LakehouseCapability::IcebergTableDisplay,
+        )
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    let display = use_iceberg_display
+        .then(|| crate::catalog_support::table_display(&metadata))
+        .transpose()?;
+    let changes = (!use_iceberg_display)
+        .then(|| catalog_alter_options(operation))
+        .transpose()?;
     metadata.metadata_log.push(previous_entry);
     metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     let version = metadata_file_version_from_path(&previous).unwrap_or(0) + 1;
@@ -91,10 +102,31 @@ pub(crate) async fn alter_catalog_table(
             },
         )
         .await?;
-    // Leave the file on an ambiguous failure: HMS may already have published it.
-    IcebergCatalogCommitCoordinator::new(ctx, context.catalog_table())
-        .update_metadata_location_with_alter(&properties, &previous, &next, alterations)
-        .await
+    // Leave the file on an ambiguous failure: the catalog may already have published it.
+    if let Some(display) = display {
+        manager
+            .publish_iceberg_table(
+                context.catalog_table(),
+                PublishIcebergTableRequest {
+                    mode: PublishIcebergTableMode::Update {
+                        expected_metadata_location: Some(previous),
+                    },
+                    metadata_location: next,
+                    display,
+                },
+            )
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))
+    } else {
+        IcebergCatalogCommitCoordinator::new(ctx, context.catalog_table())
+            .update_metadata_location_with_alter(
+                &properties,
+                &previous,
+                &next,
+                changes.unwrap_or_default(),
+            )
+            .await
+    }
 }
 
 fn catalog_alter_options(

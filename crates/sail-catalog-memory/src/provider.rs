@@ -12,7 +12,7 @@ use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
     CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions, CreateViewColumnOptions,
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
-    StageTableOptions, TableAlterations, plain_lakehouse_create_table_metadata_requirement,
+    StageTableOptions, plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
@@ -549,7 +549,6 @@ impl CatalogProvider for MemoryCatalogProvider {
             mode,
             properties,
             is_external,
-            iceberg_display: _,
             is_write_precondition: _,
         } = options;
         validate_create_table_options(&format, &partition_by)?;
@@ -793,15 +792,8 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        self.alter_table_atomically(
-            database,
-            table,
-            TableAlterations {
-                options: vec![options],
-                ..Default::default()
-            },
-        )
-        .await
+        self.alter_table_atomically(database, table, vec![options])
+            .await
     }
 
     async fn alter_table_with_schema(
@@ -819,10 +811,10 @@ impl CatalogProvider for MemoryCatalogProvider {
         &self,
         database: &Namespace,
         table: &str,
-        alterations: TableAlterations,
+        options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
         let _access = self.table_access(database, table).await;
-        self.apply_table_alterations(database, table, alterations.options, None)
+        self.apply_table_alterations(database, table, options, None)
     }
 
     async fn create_view(

@@ -2,9 +2,12 @@
 
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{LakehouseCommitOutcome, LakehouseCommitRequest};
+use sail_catalog::lakehouse::{
+    LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, PublishIcebergTableMode,
+    PublishIcebergTableRequest,
+};
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::{AlterTableOptions, TableAlterations};
+use sail_catalog::provider::AlterTableOptions;
 use sail_common_datafusion::catalog::managed::{
     METADATA_LOCATION_UNDERSCORE_KEY, PREVIOUS_METADATA_LOCATION_KEY,
     existing_metadata_location_key,
@@ -294,16 +297,20 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             && manager
                 .has_lakehouse_capability(
                     self.catalog_table,
-                    sail_catalog::lakehouse::LakehouseCapability::IcebergTableDisplay,
+                    LakehouseCapability::IcebergTableDisplay,
                 )
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
         {
             return manager
-                .alter_table_atomically(
+                .publish_iceberg_table(
                     self.catalog_table,
-                    TableAlterations {
-                        options: vec![options],
-                        iceberg_display: Some(Box::new(super::table_display(metadata)?)),
+                    PublishIcebergTableRequest {
+                        mode: PublishIcebergTableMode::Update {
+                            expected_metadata_location: previous_metadata_location
+                                .map(str::to_owned),
+                        },
+                        metadata_location: new_metadata_location.to_owned(),
+                        display: super::table_display(metadata)?,
                     },
                 )
                 .await
@@ -385,19 +392,17 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         existing_properties: &[(String, String)],
         previous_metadata_location: &str,
         new_metadata_location: &str,
-        mut alterations: TableAlterations,
+        changes: Vec<AlterTableOptions>,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
-        alterations.options.insert(
-            0,
-            metadata_location_update_options(
-                existing_properties,
-                Some(previous_metadata_location),
-                new_metadata_location,
-            ),
-        );
+        let mut options = vec![metadata_location_update_options(
+            existing_properties,
+            Some(previous_metadata_location),
+            new_metadata_location,
+        )];
+        options.extend(changes);
         manager
-            .alter_table_atomically(self.catalog_table, alterations)
+            .alter_table_atomically(self.catalog_table, options)
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }

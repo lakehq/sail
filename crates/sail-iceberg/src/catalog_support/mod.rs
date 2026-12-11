@@ -2,7 +2,7 @@
 
 pub(crate) mod commit;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use datafusion_common::{Result, plan_datafusion_err};
 use sail_common_datafusion::catalog::iceberg::{
@@ -38,14 +38,19 @@ pub(crate) fn table_display(metadata: &TableMetadata) -> Result<IcebergTableDisp
             }
         }
     }
-    let additional_locations: BTreeSet<_> = WRITE_LOCATION_PROPERTIES
-        .iter()
-        .filter_map(|key| metadata.properties.get(*key).cloned())
-        .collect();
+    let mut seen_locations = HashSet::new();
+    let mut additional_locations = Vec::new();
+    for key in WRITE_LOCATION_PROPERTIES {
+        if let Some(value) = metadata.properties.get(*key)
+            && seen_locations.insert(value.as_str())
+        {
+            additional_locations.push(value.clone());
+        }
+    }
     Ok(IcebergTableDisplay {
         location: metadata.location.clone(),
         description: metadata.properties.get("comment").cloned(),
-        additional_locations: additional_locations.into_iter().collect(),
+        additional_locations,
         columns,
     })
 }

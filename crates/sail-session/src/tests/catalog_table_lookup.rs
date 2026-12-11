@@ -717,7 +717,6 @@ fn create_table_options(columns: &[&str]) -> CreateTableOptions {
         mode: CreateTableMode::Create,
         properties: vec![],
         is_external: false,
-        iceberg_display: None,
         is_write_precondition: false,
     }
 }

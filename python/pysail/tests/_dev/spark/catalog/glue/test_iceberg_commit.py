@@ -1372,8 +1372,7 @@ def test_glue_iceberg_registration_outcomes(spark, moto_endpoint, tmp_path, faul
                 elif fault == "lost_create_response":
                     session.sql(f"{create} {storage} AS SELECT 1 AS id").collect()
                 else:
-                    with pytest.raises(Exception, match="fetching its status failed"):
-                        session.sql(f"{create} (id INT) {storage}").collect()
+                    session.sql(f"{create} (id INT) {storage}").collect()
             assert creates == ([400] if fault.startswith("adopt_") else [200])
             assert original_pointer
             assert _load_metadata_json(original_pointer)["table-uuid"]

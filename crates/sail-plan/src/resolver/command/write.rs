@@ -935,7 +935,6 @@ impl PlanResolver<'_> {
                         mode: create_mode,
                         properties,
                         is_external: table_is_external || write_options_had_location,
-                        iceberg_display: None,
                         is_write_precondition: true,
                     };
                     let data_source = self

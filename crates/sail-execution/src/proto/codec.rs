@@ -8924,7 +8924,6 @@ mod tests {
                 ScanAuthority::ClientLakeSource,
             );
             cas.catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
-                iceberg_display: None,
                 ignore_if_exists: false,
                 metadata_location: existing.then(|| {
                     "file:///tmp/replacement-codec/metadata/00001-base.metadata.json".into()

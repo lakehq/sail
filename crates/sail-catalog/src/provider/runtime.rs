@@ -12,7 +12,7 @@ use tokio::runtime::Handle;
 use super::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, RegisteredIcebergSnapshot, StageTableOptions, TableAlterations,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -20,9 +20,9 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate,
+    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 
 pub struct RuntimeAwareCatalogProvider<P: CatalogProvider> {
@@ -257,6 +257,22 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.run_write("stage_table_replacement", move |inner| async move {
             inner
                 .stage_table_replacement(&database, &table, options)
+                .await
+        })
+        .await
+    }
+
+    async fn publish_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_commit(move |inner| async move {
+            inner
+                .publish_iceberg_table(&database, &table, request)
                 .await
         })
         .await
@@ -576,13 +592,13 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         &self,
         database: &Namespace,
         table: &str,
-        alterations: TableAlterations,
+        options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
         let database = database.clone();
         let table = table.to_string();
         self.run_write("alter_table_atomically", move |inner| async move {
             inner
-                .alter_table_atomically(&database, &table, alterations)
+                .alter_table_atomically(&database, &table, options)
                 .await
         })
         .await
@@ -917,7 +933,6 @@ mod tests {
             mode,
             properties: vec![],
             is_external: false,
-            iceberg_display: None,
             is_write_precondition: false,
         }
     }

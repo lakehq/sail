@@ -331,6 +331,26 @@ pub struct RegisterStagedDeltaTableRequest {
     pub if_not_exists: bool,
 }
 
+/// Mode for publishing an Iceberg metadata pointer and display metadata to a catalog.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub enum PublishIcebergTableMode {
+    /// Register a new table entry. Ignore an existing table when `if_not_exists` is true.
+    Create { if_not_exists: bool },
+    /// Advance an existing table entry with an optional compare-and-swap precondition.
+    Update {
+        expected_metadata_location: Option<String>,
+    },
+}
+
+/// Request to publish an Iceberg metadata pointer together with display metadata derived
+/// from committed Iceberg table metadata.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct PublishIcebergTableRequest {
+    pub mode: PublishIcebergTableMode,
+    pub metadata_location: String,
+    pub display: sail_common_datafusion::catalog::iceberg::IcebergTableDisplay,
+}
+
 /// Pre-resolved existing table state passed to [`crate::provider::CatalogProvider::prepare_delta_in_place_replace`]
 /// when the caller has already looked up the table in the catalog.
 #[derive(Debug, Clone)]

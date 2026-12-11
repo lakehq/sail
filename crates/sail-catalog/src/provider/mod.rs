@@ -19,10 +19,10 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate, plan_lakehouse_create_from_requirement,
-    resolve_lakehouse_table_status,
+    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
 };
 
 /// Storage publication performed only after the catalog has reserved and prevalidated the
@@ -34,13 +34,6 @@ pub type TablePublication =
 pub struct RegisteredIcebergSnapshot {
     pub id: i64,
     pub summary: std::collections::HashMap<String, String>,
-}
-
-/// Catalog changes published together with the storage metadata they describe.
-#[derive(Default)]
-pub struct TableAlterations {
-    pub options: Vec<AlterTableOptions>,
-    pub iceberg_display: Option<Box<sail_common_datafusion::catalog::iceberg::IcebergTableDisplay>>,
 }
 
 /// A trait that defines the interface for a catalog.
@@ -136,6 +129,20 @@ pub trait CatalogProvider: Send + Sync {
         self.create_table(database, table, options)
             .await
             .map(|status| (status, TableStorageCredentialsUpdate::NotLoaded))
+    }
+
+    /// Publishes an Iceberg metadata pointer together with display metadata derived from
+    /// committed Iceberg table metadata.
+    async fn publish_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let _ = (database, table, request);
+        Err(CatalogError::UnsupportedCapability(
+            "Iceberg table publication".to_string(),
+        ))
     }
 
     /// Register a metadata file on the catalog server and return its current snapshot summary.
@@ -446,7 +453,7 @@ pub trait CatalogProvider: Send + Sync {
         &self,
         _database: &Namespace,
         _table: &str,
-        _alterations: TableAlterations,
+        _options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
         Err(CatalogError::NotSupported(
             "Atomic table alterations are not supported by this catalog".to_string(),

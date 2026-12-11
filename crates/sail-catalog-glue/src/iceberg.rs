@@ -8,6 +8,7 @@ use aws_sdk_glue::Client;
 use aws_sdk_glue::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use aws_sdk_glue::types::{Column, StorageDescriptor, TableInput};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
+use sail_catalog::lakehouse::{PublishIcebergTableMode, PublishIcebergTableRequest};
 use sail_catalog::provider::{
     CatalogProvider, CreateTableColumnOptions, CreateTableOptions, Namespace,
 };
@@ -142,6 +143,124 @@ pub(crate) struct ValidatedIcebergOptions {
     pub properties: Vec<(String, String)>,
 }
 
+/// Publishes an Iceberg metadata pointer and display metadata to AWS Glue.
+pub(crate) async fn publish_iceberg_table(
+    provider: &GlueCatalogProvider,
+    client: &Client,
+    database: &Namespace,
+    table: &str,
+    request: PublishIcebergTableRequest,
+) -> CatalogResult<()> {
+    let database_name = GlueCatalogProvider::database_name(database)?;
+    let PublishIcebergTableRequest {
+        mode,
+        metadata_location,
+        display,
+    } = request;
+    match mode {
+        PublishIcebergTableMode::Create { if_not_exists } => {
+            let table_input =
+                table_input_from_metadata(table, &display, &metadata_location, None, None)?;
+            match register_iceberg_table(
+                provider,
+                client,
+                &database_name,
+                table,
+                table_input,
+                &metadata_location,
+            )
+            .await
+            {
+                Err(CatalogError::AlreadyExists(_, _)) if if_not_exists => {
+                    provider.get_table(database, table).await.map(|_| ())
+                }
+                result => result,
+            }
+        }
+        PublishIcebergTableMode::Update {
+            expected_metadata_location,
+        } => {
+            let result = client
+                .get_table()
+                .set_catalog_id(provider.catalog_id())
+                .database_name(&database_name)
+                .name(table)
+                .send()
+                .await;
+            let table_value = match result {
+                Ok(output) => output
+                    .table()
+                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
+                    .clone(),
+                Err(sdk_err) => {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception() {
+                        return Err(CatalogError::NotFound(
+                            CatalogObject::Table,
+                            table.to_string(),
+                        ));
+                    }
+                    return Err(CatalogError::External(format!(
+                        "Failed to get table for update: {service_err}"
+                    )));
+                }
+            };
+            if table_value.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
+                || !is_iceberg_parameters(table_value.parameters())
+            {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot update Iceberg table '{database_name}.{table}' because the catalog entry is no longer an Iceberg table"
+                )));
+            }
+            let current = observed_metadata_location(&table_value);
+            if let Some(expected) = expected_metadata_location.as_deref()
+                && current.as_deref() != Some(expected)
+            {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot commit catalog-managed table '{database_name}.{table}' because base metadata location '{expected}' does not match current Glue metadata location '{}'",
+                    current.as_deref().unwrap_or("<none>")
+                )));
+            }
+            let table_input = table_input_from_metadata(
+                table,
+                &display,
+                &metadata_location,
+                current.as_deref(),
+                Some(&table_value),
+            )?;
+            let mut update_table = client
+                .update_table()
+                .set_catalog_id(provider.catalog_id())
+                .database_name(&database_name)
+                .skip_archive(true)
+                .table_input(table_input);
+            if let Some(version_id) = table_value.version_id() {
+                update_table = update_table.version_id(version_id.to_string());
+            }
+            match update_table
+                .customize()
+                .config_override(crate::no_retry_config())
+                .send()
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    publication_failure(
+                        provider,
+                        client,
+                        &database_name,
+                        table,
+                        &metadata_location,
+                        error,
+                        CatalogObject::Table,
+                    )
+                    .await
+                }
+            }
+        }
+    }
+}
+
 /// Creates an Iceberg table in AWS Glue using the TableInput API.
 ///
 /// This matches the Apache Iceberg Java Glue catalog implementation
@@ -156,8 +275,6 @@ pub(crate) async fn create_iceberg_table(
     options: CreateTableOptions,
 ) -> CatalogResult<TableStatus> {
     let database_name = GlueCatalogProvider::database_name(database)?;
-    let mut options = options;
-    let display = options.iceberg_display.take();
     let options = validate_iceberg_options(options)?;
     let new_metadata_location = sail_common_datafusion::catalog::managed::metadata_location_value(
         options
@@ -169,18 +286,13 @@ pub(crate) async fn create_iceberg_table(
         CatalogError::InvalidArgument("Missing metadata location for Glue Iceberg creation".into())
     })?
     .to_owned();
-    let table_input = match display {
-        Some(display) => {
-            table_input_from_metadata(table, &display, &new_metadata_location, None, None)?
-        }
-        None => build_iceberg_table_input(
-            table,
-            options.columns,
-            options.location,
-            options.comment,
-            options.properties,
-        )?,
-    };
+    let table_input = build_iceberg_table_input(
+        table,
+        options.columns,
+        options.location,
+        options.comment,
+        options.properties,
+    )?;
 
     match register_iceberg_table(
         provider,
@@ -538,7 +650,6 @@ fn validate_iceberg_options(options: CreateTableOptions) -> CatalogResult<Valida
         mode,
         properties,
         is_external: _,
-        iceberg_display: _,
         is_write_precondition: _,
     } = options;
 
@@ -584,7 +695,6 @@ mod tests {
             mode: CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: false,
-            iceberg_display: None,
             is_write_precondition: true,
         };
         assert!(matches!(
@@ -610,7 +720,6 @@ mod tests {
             mode: CreateTableMode::Create,
             properties: vec![("comment".into(), "property comment".into())],
             is_external: true,
-            iceberg_display: None,
             is_write_precondition: false,
         })?;
         assert_eq!(from_clause.comment.as_deref(), Some("clause comment"));
@@ -628,7 +737,6 @@ mod tests {
             mode: CreateTableMode::Create,
             properties: vec![("comment".into(), "property comment".into())],
             is_external: true,
-            iceberg_display: None,
             is_write_precondition: false,
         })?;
         assert_eq!(from_property.comment.as_deref(), Some("property comment"));
@@ -650,7 +758,6 @@ mod tests {
             mode: CreateTableMode::Create,
             properties: vec![],
             is_external: false,
-            iceberg_display: None,
             is_write_precondition: false,
         };
         assert!(validate_iceberg_create_table_options(&options, false).is_ok());

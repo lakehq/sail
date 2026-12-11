@@ -2186,7 +2186,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             mode,
             properties,
             is_external: _,
-            iceberg_display: _,
             is_write_precondition,
         } = options;
 
@@ -4164,7 +4163,6 @@ mod tests {
             mode: spec::CreateTableMode::Create,
             properties: vec![],
             is_external: false,
-            iceberg_display: None,
             is_write_precondition: true,
         }
     }

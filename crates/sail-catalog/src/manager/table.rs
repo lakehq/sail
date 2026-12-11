@@ -12,13 +12,14 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest,
     LakehouseResolvedTable, LakehouseScanPlanningRequest, LakehouseScanPlanningResponse,
-    RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest, StagedTableReplacement,
-    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    PublishIcebergTableRequest, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
+    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
-    DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions, TableAlterations,
+    DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 use crate::utils::match_pattern;
 
@@ -218,6 +219,17 @@ impl CatalogManager {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .create_table_with_credentials(&database, &table, options)
+            .await
+    }
+
+    pub async fn publish_iceberg_table<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .publish_iceberg_table(&database, &table, request)
             .await
     }
 
@@ -524,11 +536,11 @@ impl CatalogManager {
     pub async fn alter_table_atomically<T: AsRef<str>>(
         &self,
         table: &[T],
-        alterations: TableAlterations,
+        options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .alter_table_atomically(&database, &table, alterations)
+            .alter_table_atomically(&database, &table, options)
             .await
     }
 

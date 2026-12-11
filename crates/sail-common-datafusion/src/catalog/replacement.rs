@@ -67,8 +67,6 @@ pub enum ReplacementAuthority {
         /// A concurrent create satisfies CREATE TABLE IF NOT EXISTS.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ignore_if_exists: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        iceberg_display: Option<Box<super::iceberg::IcebergTableDisplay>>,
         metadata_location: Option<String>,
         execution: LakehouseExecutionContext,
     },

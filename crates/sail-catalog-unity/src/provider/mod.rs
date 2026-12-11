@@ -761,7 +761,6 @@ impl CatalogProvider for UnityCatalogProvider {
             mode,
             properties,
             is_external,
-            iceberg_display: _,
             is_write_precondition,
         } = options;
 

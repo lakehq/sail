@@ -8,6 +8,9 @@ use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
 use object_store::ObjectStoreExt;
 use sail_catalog::error::CatalogError;
+use sail_catalog::lakehouse::{
+    LakehouseCapability, PublishIcebergTableMode, PublishIcebergTableRequest,
+};
 use sail_catalog::manager::CatalogManager;
 use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::{ReplacementAuthority, TableReplacement};
@@ -609,20 +612,30 @@ async fn commit_metadata_location_cas_replacement(
         }
     }
     let mut catalog = replacement.catalog;
-    set_cas_publication_info(
+    let manager = context.extension::<CatalogManager>()?;
+    let publish_request = prepare_cas_publication(
+        &manager,
         &mut catalog,
         &metadata,
         publication.location(),
         previous_location,
     )?;
-    let manager = context.extension::<CatalogManager>()?;
     // A schema-less create can already have registered the initial metadata by location.
     let replacing_existing = catalog.existing;
     snapshot.publication_started();
-    match manager
-        .publish_table_replacement(catalog, Box::pin(async { Ok(()) }))
-        .await
-    {
+    let result = match publish_request {
+        Some(request) => {
+            manager
+                .publish_iceberg_table(&catalog.catalog_table, request)
+                .await
+        }
+        None => {
+            manager
+                .publish_table_replacement(catalog, Box::pin(async { Ok(()) }))
+                .await
+        }
+    };
+    match result {
         Ok(()) => {
             snapshot.commit_succeeded();
             Ok(())
@@ -638,12 +651,45 @@ async fn commit_metadata_location_cas_replacement(
     }
 }
 
-fn set_cas_publication_info(
+fn prepare_cas_publication(
+    manager: &CatalogManager,
     catalog: &mut TableReplacement,
     metadata: &TableMetadata,
     location: &str,
     previous_location: Option<String>,
-) -> Result<()> {
+) -> Result<Option<PublishIcebergTableRequest>> {
+    if manager
+        .has_lakehouse_capability(
+            &catalog.catalog_table,
+            LakehouseCapability::IcebergTableDisplay,
+        )
+        .map_err(|error| DataFusionError::External(Box::new(error)))?
+    {
+        let mode = if catalog.existing {
+            let expected = previous_location.ok_or_else(|| {
+                DataFusionError::Plan(
+                    "Missing expected metadata location for existing Iceberg replacement".into(),
+                )
+            })?;
+            PublishIcebergTableMode::Update {
+                expected_metadata_location: Some(expected),
+            }
+        } else {
+            let if_not_exists = matches!(
+                catalog.authority,
+                ReplacementAuthority::IcebergMetadataLocationCas {
+                    ignore_if_exists: true,
+                    ..
+                }
+            );
+            PublishIcebergTableMode::Create { if_not_exists }
+        };
+        return Ok(Some(PublishIcebergTableRequest {
+            mode,
+            metadata_location: location.into(),
+            display: crate::catalog_support::table_display(metadata)?,
+        }));
+    }
     catalog.properties.retain(|(key, _)| {
         !sail_common_datafusion::catalog::managed::is_metadata_location_key(key.trim())
             && !key.trim().eq_ignore_ascii_case(
@@ -654,19 +700,13 @@ fn set_cas_publication_info(
         sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY.into(),
         location.into(),
     ));
-    if let ReplacementAuthority::IcebergMetadataLocationCas {
-        iceberg_display, ..
-    } = &mut catalog.authority
-    {
-        *iceberg_display = Some(Box::new(crate::catalog_support::table_display(metadata)?));
-    }
     if let Some(previous_location) = previous_location {
         catalog.properties.push((
             sail_common_datafusion::catalog::managed::PREVIOUS_METADATA_LOCATION_KEY.into(),
             previous_location,
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn is_definitely_unpublished_catalog_error(error: &CatalogError) -> bool {
@@ -684,6 +724,7 @@ fn is_definitely_unpublished_catalog_error(error: &CatalogError) -> bool {
             | CatalogError::Forbidden(_)
             | CatalogError::AuthExpired(_)
             | CatalogError::ReadOnly(_)
+            | CatalogError::ResourceExhausted(_)
     )
 }
 
@@ -1385,18 +1426,28 @@ pub(crate) async fn commit_empty_replacement(
                 Err(error) => return Err(error),
             }
             let mut catalog = replacement.catalog;
-            set_cas_publication_info(
+            let manager = context.extension::<CatalogManager>()?;
+            let publish_request = prepare_cas_publication(
+                &manager,
                 &mut catalog,
                 &metadata,
                 publication.location(),
                 previous_location,
             )?;
-            let manager = context.extension::<CatalogManager>()?;
             let replacing_existing = catalog.existing;
-            match manager
-                .publish_table_replacement(catalog, Box::pin(async { Ok(()) }))
-                .await
-            {
+            let result = match publish_request {
+                Some(request) => {
+                    manager
+                        .publish_iceberg_table(&catalog.catalog_table, request)
+                        .await
+                }
+                None => {
+                    manager
+                        .publish_table_replacement(catalog, Box::pin(async { Ok(()) }))
+                        .await
+                }
+            };
+            match result {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     if replacing_existing && is_definitely_unpublished_catalog_error(&error) {
@@ -2128,7 +2179,6 @@ mod tests {
                     mode: CreateTableMode::CreateOrReplace,
                     properties: vec![],
                     is_external: true,
-                    iceberg_display: None,
                     is_write_precondition: true,
                 };
                 let input =
@@ -2442,7 +2492,6 @@ mod tests {
                 mode: CreateTableMode::CreateOrReplace,
                 properties: vec![],
                 is_external: true,
-                iceberg_display: None,
                 is_write_precondition: true,
             };
             provider
@@ -2798,7 +2847,6 @@ mod tests {
         create_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
         create_catalog.location = url.to_string();
         create_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
-            iceberg_display: None,
             ignore_if_exists: false,
             metadata_location: None,
             execution: execution.clone(),
@@ -2864,7 +2912,6 @@ mod tests {
         replace_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
         replace_catalog.location = url.to_string();
         replace_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
-            iceberg_display: None,
             ignore_if_exists: false,
             metadata_location: Some(loc1.clone()),
             execution: execution.clone(),
@@ -2924,7 +2971,6 @@ mod tests {
         conflict_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
         conflict_catalog.location = url.to_string();
         conflict_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
-            iceberg_display: None,
             ignore_if_exists: false,
             metadata_location: Some(loc2.clone()),
             execution: execution.clone(),
@@ -2957,7 +3003,6 @@ mod tests {
         uncertain_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
         uncertain_catalog.location = url.to_string();
         uncertain_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
-            iceberg_display: None,
             ignore_if_exists: false,
             metadata_location: Some(loc2.clone()),
             execution: execution.clone(),

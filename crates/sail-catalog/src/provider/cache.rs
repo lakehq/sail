@@ -17,14 +17,14 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate,
+    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, RegisteredIcebergSnapshot, StageTableOptions, TableAlterations,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 
 #[derive(Clone)]
@@ -312,6 +312,29 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             c.invalidate(database).await;
         }
         result
+    }
+
+    async fn publish_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner
+                .publish_iceberg_table(&database, &table, request)
+                .await;
+            if let Some(cache) = cache {
+                cache.invalidate(&database).await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn register_iceberg_table(
@@ -665,11 +688,11 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         &self,
         database: &Namespace,
         table: &str,
-        alterations: TableAlterations,
+        options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
         let result = self
             .inner
-            .alter_table_atomically(database, table, alterations)
+            .alter_table_atomically(database, table, options)
             .await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
@@ -1145,7 +1168,6 @@ mod tests {
             mode: crate::provider::CreateTableMode::Create,
             properties: vec![],
             is_external: false,
-            iceberg_display: None,
             is_write_precondition: false,
         };
         provider.create_table(&ns, "t2", options).await.unwrap();
@@ -1407,7 +1429,6 @@ mod tests {
             mode: crate::provider::CreateTableMode::Create,
             properties: vec![],
             is_external: false,
-            iceberg_display: None,
             is_write_precondition: false,
         };
 

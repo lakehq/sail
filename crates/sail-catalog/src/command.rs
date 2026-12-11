@@ -22,8 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
-    DeltaInPlaceReplaceRequest, LakehouseCreateMaterialization, LakehouseCreatePlan,
-    LakehouseCreateRequest, RegisterStagedDeltaTableRequest, TableStorageCredentialsUpdate,
+    DeltaInPlaceReplaceRequest, LakehouseCapability, LakehouseCreateMaterialization,
+    LakehouseCreatePlan, LakehouseCreateRequest, PublishIcebergTableMode,
+    PublishIcebergTableRequest, RegisterStagedDeltaTableRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
@@ -597,6 +598,7 @@ impl CatalogCommand {
                     options,
                     create_plan,
                     created_metadata,
+                    iceberg_publication,
                     mut cleanup_guard,
                 }) = prepare_create_table_storage_metadata(
                     ctx,
@@ -609,6 +611,28 @@ impl CatalogCommand {
                 else {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
+                if let Some((metadata_location, table_display)) = iceberg_publication
+                    && manager.has_lakehouse_capability(
+                        &table,
+                        LakehouseCapability::IcebergTableDisplay,
+                    )?
+                {
+                    let published = manager
+                        .publish_iceberg_table(
+                            &table,
+                            PublishIcebergTableRequest {
+                                mode: PublishIcebergTableMode::Create {
+                                    if_not_exists: options.mode.ignore_if_exists(),
+                                },
+                                metadata_location,
+                                display: *table_display,
+                            },
+                        )
+                        .await;
+                    cleanup_guard.run_now();
+                    published?;
+                    return Ok(display.bools().to_record_batch(vec![true])?);
+                }
                 let is_write_precondition = options.is_write_precondition;
                 let original_columns = options.columns.clone();
                 let original_cluster_by = options.cluster_by.clone();
@@ -1638,6 +1662,10 @@ struct PreparedTableCreate {
     options: CreateTableOptions,
     create_plan: LakehouseCreatePlan,
     created_metadata: Option<DeltaCreatedVersion>,
+    iceberg_publication: Option<(
+        String,
+        Box<sail_common_datafusion::catalog::iceberg::IcebergTableDisplay>,
+    )>,
     cleanup_guard: TableAccessCleanupGuard,
 }
 
@@ -1711,6 +1739,7 @@ async fn prepare_create_table_storage_metadata(
             options,
             create_plan,
             created_metadata: None,
+            iceberg_publication: None,
             cleanup_guard,
         }));
     };
@@ -1736,13 +1765,20 @@ async fn prepare_create_table_storage_metadata(
         delta_create,
     )?;
     let metadata = materialize_lake_source_create_metadata(ctx, &options.format, info).await?;
-    if metadata.iceberg_display.is_some() {
-        // Publish the pointer issued by Iceberg, including when registering an existing location.
+    let materialized_pointer = sail_common_datafusion::catalog::managed::metadata_location_value(
+        metadata
+            .properties
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
+    .map(str::to_owned);
+    if materialized_pointer.is_some() {
+        // Publish the pointer issued by the lake source, including when registering an existing location.
         options.properties.retain(|(key, _)| {
             !sail_common_datafusion::catalog::managed::is_metadata_location_key(key.trim())
         });
     }
-    options.iceberg_display = metadata.iceberg_display;
+    let iceberg_publication = materialized_pointer.zip(metadata.iceberg_display);
     let created_metadata = metadata.created_metadata;
     if options.columns.is_empty() {
         if let Some(schema) = metadata.schema {
@@ -1761,6 +1797,7 @@ async fn prepare_create_table_storage_metadata(
         options,
         create_plan,
         created_metadata,
+        iceberg_publication,
         cleanup_guard,
     }))
 }
@@ -1895,15 +1932,7 @@ async fn hydrate_lakehouse_table_metadata(
         return Ok(());
     };
     let resolved = manager
-        .resolve_lakehouse_table(
-            &table,
-            crate::lakehouse::ResolveLakehouseTableRequest {
-                catalog_table: table.to_vec(),
-                operation: sail_common_datafusion::catalog::LakehouseOperation::Read,
-                requested_format: None,
-                options: vec![],
-            },
-        )
+        .resolve_lakehouse_table_status(&table, table_status, LakehouseOperation::Read)
         .await?;
     install_table_storage_credentials(ctx, &table, &resolved, resolved.initial_credentials.clone())
         .await?;

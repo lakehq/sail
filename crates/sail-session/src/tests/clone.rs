@@ -243,7 +243,6 @@ async fn shallow_clone_rejects_reregistered_target_during_preparation() -> TestR
                 mode: CreateTableMode::Create,
                 properties: vec![],
                 is_external: false,
-                iceberg_display: None,
                 is_write_precondition: false,
             },
         )

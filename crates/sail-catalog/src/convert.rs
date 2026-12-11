@@ -242,7 +242,6 @@ pub(crate) async fn convert_to_delta(
                 mode: CreateTableMode::Replace,
                 properties: filtered_properties.clone(),
                 is_external: *is_external,
-                iceberg_display: None,
                 is_write_precondition: false,
             };
             let mut access_cleanups = TableAccessCleanupGuard::default();
