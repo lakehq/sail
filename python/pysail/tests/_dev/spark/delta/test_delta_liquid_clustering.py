@@ -408,7 +408,7 @@ def test_alter_table_cluster_by_none_on_non_clustered_table_is_noop(spark, tmp_p
         f"CREATE TABLE {name} (a INT, b STRING) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
     ).collect()
     request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
-    spark.sql(f"INSERT INTO {name} VALUES (1, 'x')").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'x')").collect()  # noqa: S608
 
     commits_before = sorted(_commits(path).keys())
     detail_before = spark.sql(f"DESCRIBE DETAIL {name}").first()
