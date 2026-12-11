@@ -380,7 +380,7 @@ pub(crate) fn partition_filter_mask(
         let column = if values.is_empty() {
             new_empty_array(field.data_type())
         } else {
-            canonicalize_float_stat_array(ScalarValue::iter_to_array(values)?)
+            canonicalize_float_nan_array(ScalarValue::iter_to_array(values)?)
         };
         fields.push(field.clone().with_nullable(true));
         columns.push(column);
@@ -390,7 +390,12 @@ pub(crate) fn partition_filter_mask(
         columns,
         &RecordBatchOptions::new().with_row_count(Some(adds.len())),
     )?;
-    let predicate = session.create_physical_expr(predicate, &batch.schema().to_dfschema()?)?;
+    let df_schema = batch.schema().to_dfschema()?;
+    let predicate =
+        crate::physical_plan::planner::metadata_predicate::canonicalize_float_comparisons(
+            predicate, &df_schema,
+        )?;
+    let predicate = session.create_physical_expr(predicate, &df_schema)?;
     let predicate = canonicalize_physical_predicate_floats(predicate)?;
     let values = predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
     values

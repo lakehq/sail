@@ -129,7 +129,7 @@ fn canonicalize_float_operand(
 /// Canonicalizes floating-point operands (`-0.0 -> +0.0`, `NaN -> canonical NaN`) only inside
 /// comparison, `IN`, and `BETWEEN` expressions so sign-sensitive casts/functions such as
 /// `CAST(p AS STRING)` still observe the original `-0.0` value.
-fn canonicalize_float_comparisons(
+pub(crate) fn canonicalize_float_comparisons(
     predicate: Expr,
     df_schema: &datafusion::common::DFSchema,
 ) -> Result<Expr> {
