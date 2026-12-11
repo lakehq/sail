@@ -721,11 +721,6 @@ fn rewrite_options(
             "Invalid rewrite_data_files sizing options: min-file-size-bytes must be less than the positive target-file-size-bytes, target-file-size-bytes must be less than max-file-size-bytes, and min-input-files must be positive"
         );
     }
-    if delete_file_threshold == 0 {
-        return plan_err!(
-            "Invalid rewrite_data_files option 'delete-file-threshold=0': must be > 0"
-        );
-    }
     if !delete_ratio_threshold.is_finite()
         || delete_ratio_threshold <= 0.0
         || delete_ratio_threshold > 1.0
@@ -1196,37 +1191,39 @@ mod tests {
     }
 
     #[test]
-    fn delete_file_threshold_zero_is_rejected() -> Result<()> {
+    fn delete_file_threshold_accepts_zero_and_rejects_negative() -> Result<()> {
         use sail_common_datafusion::lakeprocedure::{
             LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedureValue,
         };
 
         use crate::procedure::IcebergProcedureType;
 
-        let procedure = IcebergProcedureType::RewriteDataFiles
-            .descriptor()
-            .ok_or_else(|| datafusion_common::plan_datafusion_err!("missing descriptor"))?;
-        let options_arg = LakeProcedureValue::StringMap(BTreeMap::from([(
-            "delete-file-threshold".to_string(),
-            "0".to_string(),
-        )]));
-        let invocation = LakeProcedureInvocation {
-            procedure,
-            arguments: vec![
-                LakeProcedureValue::Utf8("t".to_string()),
-                LakeProcedureValue::Null,
-                LakeProcedureValue::Null,
-                options_arg,
-                LakeProcedureValue::Null,
-            ],
-        };
-        let call = LakeProcedureCall {
-            invocation_id: LakeProcedureInvocationId("test".to_string()),
-            catalog: "default".to_string(),
-            namespace: vec!["system".to_string()],
-            lake_source: "iceberg".to_string(),
-            target: None,
-            invocation,
+        let make_call = |threshold: &str| -> Result<LakeProcedureCall> {
+            let procedure = IcebergProcedureType::RewriteDataFiles
+                .descriptor()
+                .ok_or_else(|| datafusion_common::plan_datafusion_err!("missing descriptor"))?;
+            let options_arg = LakeProcedureValue::StringMap(BTreeMap::from([(
+                "delete-file-threshold".to_string(),
+                threshold.to_string(),
+            )]));
+            let invocation = LakeProcedureInvocation {
+                procedure,
+                arguments: vec![
+                    LakeProcedureValue::Utf8("t".to_string()),
+                    LakeProcedureValue::Null,
+                    LakeProcedureValue::Null,
+                    options_arg,
+                    LakeProcedureValue::Null,
+                ],
+            };
+            Ok(LakeProcedureCall {
+                invocation_id: LakeProcedureInvocationId("test".to_string()),
+                catalog: "default".to_string(),
+                namespace: vec!["system".to_string()],
+                lake_source: "iceberg".to_string(),
+                target: None,
+                invocation,
+            })
         };
         let metadata = crate::spec::TableMetadata {
             format_version: crate::spec::FormatVersion::V2,
@@ -1253,15 +1250,19 @@ mod tests {
             encryption_keys: vec![],
             next_row_id: None,
         };
-        match rewrite_options(&call, &metadata) {
+
+        let zero_options = rewrite_options(&make_call("0")?, &metadata)?;
+        assert_eq!(zero_options.delete_file_threshold, 0);
+
+        match rewrite_options(&make_call("-1")?, &metadata) {
             Err(err) => {
                 assert!(
-                    err.to_string().contains("delete-file-threshold=0"),
+                    err.to_string().contains("delete-file-threshold=-1"),
                     "unexpected error: {err}"
                 );
                 Ok(())
             }
-            Ok(_) => plan_err!("delete-file-threshold=0 must fail"),
+            Ok(_) => plan_err!("delete-file-threshold=-1 must fail"),
         }
     }
 }
