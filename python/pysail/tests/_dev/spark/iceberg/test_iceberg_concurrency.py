@@ -606,7 +606,7 @@ def test_row_level_concurrent_inserts_and_disjoint_updates_snapshot_isolation(
         def run_op(idx: int) -> str | None:
             try:
                 if idx < 4:
-                    spark.sql(f"UPDATE {table_name} SET val = val + 1 WHERE part = 'p{idx}'").collect()
+                    spark.sql(f"UPDATE {table_name} SET val = val + 1 WHERE part = 'p{idx}' AND id < 100").collect()
                 else:
                     p = idx - 4
                     spark.sql(f"INSERT INTO {table_name} VALUES ({100 + p}, {1000 + p}, 'p{p}')").collect()
@@ -630,5 +630,54 @@ def test_row_level_concurrent_inserts_and_disjoint_updates_snapshot_isolation(
             (102, 1002, "p2"),
             (103, 1003, "p3"),
         ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_row_level_mor_update_rebases_over_concurrent_rewrite_position_delete_files(
+    spark: SparkSession,
+    tmp_path: Path,
+) -> None:
+    """Concurrent rewrite_position_delete_files (Operation::Replace) does not conflict with MoR UPDATE."""
+    table_name = "iceberg_mor_upd_vs_rewrite_pos_deletes"
+    location = escape_sql_string_literal(str(tmp_path / table_name))
+    gate_arrived = tmp_path / f"{table_name}_arrived"
+    gate_release = tmp_path / f"{table_name}_release"
+    udf_name = f"gate_{table_name}"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val BIGINT, part STRING)
+        USING iceberg
+        PARTITIONED BY (part)
+        LOCATION '{location}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'merge-on-read',
+            'write.update.mode' = 'merge-on-read',
+            'write.update.isolation-level' = 'snapshot'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 10, 'p1'), (2, 20, 'p1'), (3, 30, 'p1'), (4, 40, 'p1')")
+        # Produce two position delete files so rewrite_position_delete_files compacts them via Operation::Replace.
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 2")
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 3")
+        _register_gate_udf(spark, udf_name, str(gate_arrived), str(gate_release))
+
+        error = _run_gated_concurrent_sql(
+            lambda: spark.sql(f"UPDATE {table_name} SET val = {udf_name}(val) + 1 WHERE id = 1").collect(),
+            lambda: spark.sql(
+                f"CALL system.rewrite_position_delete_files(table => '{table_name}', "
+                "options => map('rewrite-all', 'true'))"
+            ).collect(),
+            gate_arrived,
+            gate_release,
+        )
+
+        assert error is None, f"MoR UPDATE should rebase over rewrite_position_delete_files, got: {error}"
+        rows = sorted((r["id"], r["val"], r["part"]) for r in spark.table(table_name).collect())
+        assert rows == [(1, 11, "p1"), (4, 40, "p1")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")

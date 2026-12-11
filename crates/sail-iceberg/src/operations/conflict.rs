@@ -81,7 +81,7 @@ impl IsolationLevel {
 }
 
 /// Configuration for Apache Iceberg row-level concurrency isolation validation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RowLevelConflictValidation {
     /// Row-level command (`Delete`, `Update`, `Merge`, `Truncate`) used to resolve
     /// `write.<op>.isolation-level` from table properties at commit time.
@@ -760,7 +760,7 @@ pub(crate) async fn validate_no_conflicting_delete_files(
     for snapshot in intervening {
         if !matches!(
             snapshot.summary().operation,
-            Operation::Overwrite | Operation::Delete | Operation::Replace
+            Operation::Overwrite | Operation::Delete
         ) {
             continue;
         }

@@ -322,14 +322,31 @@ async fn plan_metadata_delete(
         lakehouse_table: writer_options.lakehouse_table.clone(),
         ..Default::default()
     })?;
-    let row_level_conflict = build_row_level_conflict_validation(node, table.metadata())?;
+    let is_truncate = node.command() == RowLevelCommand::Truncate;
+    let is_new_non_main_branch = matches!(
+        &commit_target,
+        crate::wap::SnapshotCommitTarget::Branch { name, .. }
+            if name != crate::spec::snapshots::MAIN_BRANCH
+                && !table.metadata().refs.contains_key(name)
+    );
+    let row_level_conflict = if is_truncate {
+        None
+    } else {
+        Some(build_row_level_conflict_validation(node, table.metadata())?)
+    };
+    let commit_expected_snapshot_id = if is_truncate && is_new_non_main_branch {
+        // Both main and missing-branch RefSnapshotIdMatch requirements are already recorded above.
+        None
+    } else {
+        commit_expected_snapshot_id
+    };
     let input = MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)?;
     Ok(Some(Arc::new(
         IcebergCommitExec::new(
             input,
             table_url.clone(),
             writer_options.lakehouse_table,
-            if node.command() == RowLevelCommand::Truncate {
+            if is_truncate {
                 SnapshotUpdateKind::Truncate
             } else {
                 SnapshotUpdateKind::RowLevelRewrite
@@ -338,7 +355,7 @@ async fn plan_metadata_delete(
         .with_output(node.output())
         .with_commit_target(commit_target)
         .with_expected_snapshot_id(commit_expected_snapshot_id)
-        .with_row_level_conflict(Some(row_level_conflict)),
+        .with_row_level_conflict(row_level_conflict),
     )))
 }
 
