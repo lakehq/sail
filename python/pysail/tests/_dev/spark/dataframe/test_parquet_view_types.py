@@ -3,6 +3,7 @@
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pyspark.sql.functions as F  # noqa: N812
+import pytest
 
 
 def test_parquet_view_types_hash_concat_try_subtract_and_sketches(spark, tmp_path):
@@ -29,8 +30,8 @@ def test_parquet_view_types_hash_concat_try_subtract_and_sketches(spark, tmp_pat
     assert concat_df.schema.fields[0].dataType.simpleString() == "binary"
     assert sorted(bytes(row.c) for row in concat_df.collect()) == [b"abcdef", b"\xff\x01\xfe\x02"]
 
-    # try_subtract(Utf8View, Int32)
-    dates = sorted(str(row.d) for row in df.selectExpr("try_subtract(s, 1) AS d").collect())
+    # try_subtract(DATE, Int32) from Parquet Utf8View input
+    dates = sorted(str(row.d) for row in df.selectExpr("try_subtract(CAST(s AS DATE), 1) AS d").collect())
     assert dates == ["2024-01-01", "2024-01-04"]
 
     # Mixed BinaryView and Binary unpivot
@@ -80,3 +81,15 @@ def test_parquet_view_types_hash_concat_try_subtract_and_sketches(spark, tmp_pat
     txt_out = str(tmp_path / "text_out")
     cdf.select("line").write.text(txt_out)
     assert sorted(r[0] for r in spark.read.text(txt_out).collect()) == ["1,foo", "2,bar"]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Tests Sail's implicit Utf8View-to-date subtraction via try_subtract(Utf8View, Int32)",
+)
+def test_parquet_view_types_try_subtract_utf8view_date_coercion(spark, tmp_path):
+    path = tmp_path / "view_types_try_subtract.parquet"
+    pq.write_table(pa.table({"s": ["2024-01-02", "2024-01-05"]}), path)
+    df = spark.read.parquet(str(path))
+    dates = sorted(str(row.d) for row in df.selectExpr("try_subtract(s, 1) AS d").collect())
+    assert dates == ["2024-01-01", "2024-01-04"]
