@@ -243,6 +243,7 @@ pub(super) async fn plan_rewrite_data_files(
             metadata.format_version,
             table.store_context(),
             &manifests,
+            crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY,
         )
         .await?
     } else {
@@ -1187,5 +1188,81 @@ mod tests {
         let lanes = assign_groups_to_lanes(&files_desc, 1, RewriteJobOrder::FilesDesc);
         assert_eq!(lanes, vec![vec![0, 1, 2]]);
         Ok(())
+    }
+
+    #[test]
+    fn delete_file_threshold_accepts_zero_and_rejects_negative() -> Result<()> {
+        use sail_common_datafusion::lakeprocedure::{
+            LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedureValue,
+        };
+
+        use crate::procedure::IcebergProcedureType;
+
+        let make_call = |threshold: &str| -> Result<LakeProcedureCall> {
+            let procedure = IcebergProcedureType::RewriteDataFiles
+                .descriptor()
+                .ok_or_else(|| datafusion_common::plan_datafusion_err!("missing descriptor"))?;
+            let options_arg = LakeProcedureValue::StringMap(BTreeMap::from([(
+                "delete-file-threshold".to_string(),
+                threshold.to_string(),
+            )]));
+            let invocation = LakeProcedureInvocation {
+                procedure,
+                arguments: vec![
+                    LakeProcedureValue::Utf8("t".to_string()),
+                    LakeProcedureValue::Null,
+                    LakeProcedureValue::Null,
+                    options_arg,
+                    LakeProcedureValue::Null,
+                ],
+            };
+            Ok(LakeProcedureCall {
+                invocation_id: LakeProcedureInvocationId("test".to_string()),
+                catalog: "default".to_string(),
+                namespace: vec!["system".to_string()],
+                lake_source: "iceberg".to_string(),
+                target: None,
+                invocation,
+            })
+        };
+        let metadata = crate::spec::TableMetadata {
+            format_version: crate::spec::FormatVersion::V2,
+            table_uuid: None,
+            location: "memory://bucket/t".to_string(),
+            last_sequence_number: 0,
+            last_updated_ms: 0,
+            last_column_id: 0,
+            schemas: vec![],
+            current_schema_id: 0,
+            partition_specs: vec![],
+            default_spec_id: 0,
+            last_partition_id: 0,
+            properties: HashMap::new(),
+            current_snapshot_id: None,
+            snapshots: vec![],
+            snapshot_log: vec![],
+            metadata_log: vec![],
+            sort_orders: vec![],
+            default_sort_order_id: None,
+            refs: HashMap::new(),
+            statistics: vec![],
+            partition_statistics: vec![],
+            encryption_keys: vec![],
+            next_row_id: None,
+        };
+
+        let zero_options = rewrite_options(&make_call("0")?, &metadata)?;
+        assert_eq!(zero_options.delete_file_threshold, 0);
+
+        match rewrite_options(&make_call("-1")?, &metadata) {
+            Err(err) => {
+                assert!(
+                    err.to_string().contains("delete-file-threshold=-1"),
+                    "unexpected error: {err}"
+                );
+                Ok(())
+            }
+            Ok(_) => plan_err!("delete-file-threshold=-1 must fail"),
+        }
     }
 }

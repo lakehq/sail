@@ -178,7 +178,7 @@ def test_vended_credentials_are_replaced_before_they_expire(
             _, sent = _usage(vended_storage, prefix, mark)
             keys = {x[3] for x in sent}
             # The session keeps the credential that it has until the new one arrives.
-            if first[0][0] not in keys or time.monotonic() > deadline:
+            if (keys and first[0][0] not in keys) or time.monotonic() > deadline:
                 break
             time.sleep(1)
         assert keys
@@ -218,7 +218,12 @@ def test_split_rbac_warm_read_survives_declined_explain_insert_and_check_constra
             read_write_override=_FORBIDDEN_403,
             strip_table_constraints_from_metadata=True,
         ) as proxy,
-        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as proxy_remote,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            extra_envs={"SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none"},
+        ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
     ):
         session = sessions.create()
@@ -267,7 +272,12 @@ def test_split_rbac_cold_explain_insert_preserves_check_constraints_via_read_fal
             read_write_override=_FORBIDDEN_403,
             strip_table_constraints_from_metadata=True,
         ) as proxy,
-        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as proxy_remote,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            extra_envs={"SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none"},
+        ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
     ):
         session = sessions.create()
@@ -318,6 +328,7 @@ def test_split_rbac_warm_read_preserves_secondary_s3_endpoint_after_write_declin
             mode=sail_mode,
             aws_endpoint=ambient_proxy.endpoint,
             ambient_credentials=("invalid-ambient-key", "invalid-ambient-secret"),
+            extra_envs={"SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none"},
         ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
     ):
@@ -354,7 +365,12 @@ def test_cold_insert_decline_does_not_poison_subsequent_select(
 
     with (
         unity_rbac_proxy(vended_unity_url, read_write_override=_FORBIDDEN_403) as proxy,
-        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as proxy_remote,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            extra_envs={"SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none"},
+        ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
     ):
         session = sessions.create()
@@ -503,7 +519,12 @@ def test_split_rbac_write_escalation_direct_rw_and_negative_cache_invalidation(
 
     with (
         unity_rbac_proxy(vended_unity_url) as proxy,
-        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as proxy_remote,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            extra_envs={"SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none"},
+        ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
     ):
         session = sessions.create()
@@ -1549,3 +1570,49 @@ def test_cold_optimize_and_vacuum_read_write_purpose_and_501_ambient_fallback(
         assert ("READ_WRITE", 501) in vac_calls_501, vac_calls_501
         assert ("READ", 200) in vac_calls_501, vac_calls_501
         assert vac_sess_501.sql(f"SELECT id, val FROM {tbl_split} ORDER BY id").collect() == [(10, "x"), (20, "y")]
+
+
+def test_optimize_upgrades_readonly_vended_route_and_commits(
+    spark: SparkSession, new_session: SparkSession, vended_storage: VendedStorage, vended_unity_url: str
+):
+    table = _table()
+    spark.sql(f"CREATE TABLE {table} (id INT, val STRING) USING DELTA")
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
+    spark.sql(f"INSERT INTO {table} VALUES (3, 'c'), (4, 'd')")
+    prefix = _prefix(vended_unity_url, table)
+
+    # First read in a fresh session installs a read-only vended credential route.
+    read_mark = _mark(vended_storage)
+    assert new_session.sql(f"SELECT id, val FROM {table} ORDER BY id").collect() == [
+        (1, "a"),
+        (2, "b"),
+        (3, "c"),
+        (4, "d"),
+    ]
+    read_issued, _ = _usage(vended_storage, prefix, read_mark)
+    assert read_issued
+    assert all(actions <= READ for _, actions, _ in read_issued), read_issued
+
+    # OPTIMIZE on the same session must upgrade to ReadWrite credentials, upload the
+    # rewritten file and staged commit, and commit through the catalog.
+    opt_mark = _mark(vended_storage)
+    metrics = new_session.sql(f"OPTIMIZE {table}").collect()[0]["metrics"]
+    assert metrics["numFilesRemoved"] == 2
+    assert metrics["numFilesAdded"] == 1
+
+    opt_issued, opt_sent = _usage(vended_storage, prefix, opt_mark)
+    assert any(not (actions <= READ) for _, actions, _ in opt_issued), opt_issued
+    issued_keys = {key for key, _, _ in read_issued + opt_issued}
+    for operation, path, status, key in opt_sent:
+        assert key in issued_keys, (operation, path, status)
+        assert status != requests.codes.forbidden, (operation, path)
+    assert {op for op, _, _, _ in opt_sent} >= {"PutObject", "GetObject"}
+
+    history = new_session.sql(f"DESCRIBE HISTORY {table}").collect()
+    assert history[0]["operation"] == "OPTIMIZE"
+    assert new_session.sql(f"SELECT id, val FROM {table} ORDER BY id").collect() == [
+        (1, "a"),
+        (2, "b"),
+        (3, "c"),
+        (4, "d"),
+    ]

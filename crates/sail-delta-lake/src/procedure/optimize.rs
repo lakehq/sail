@@ -16,7 +16,9 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::expressions::PhysicalSortExpr;
 use datafusion_physical_expr::utils::reassign_expr_columns;
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 use sail_data_source::options::ResolveOptions;
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,7 @@ use super::maintenance::{
 use super::rewrite_exec::DeltaOptimizeRewriteExec;
 use super::{optional_bool, optional_string};
 use crate::DeltaLakeSource;
+use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
 use crate::delta_log::LogStoreRef;
 use crate::options::r#gen::DeltaWriteOptions;
 use crate::physical_plan::{
@@ -39,7 +42,10 @@ use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
     Action, Add, CommitAction, DeltaError, DeltaOperation, RemoveOptions, TableFeature,
 };
-use crate::table::{DeltaPinAccess, load_delta_read_state};
+use crate::table::{
+    DeltaPinAccess, is_catalog_managed_commit, load_delta_read_state,
+    resolved_delta_catalog_context,
+};
 use crate::transaction::{CommitBuilder, CommitProperties};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,7 +82,7 @@ pub(crate) async fn plan(
         DeltaPinAccess::None,
     )
     .await?;
-    super::maintenance::validate_snapshot(&snapshot, invocation)?;
+    super::maintenance::validate_snapshot(&snapshot, invocation, node.lakehouse_table.as_ref())?;
     let is_full = optional_bool(invocation, "full")?.unwrap_or(false);
     let has_zorder = optional_string(invocation, "zorder")?.is_some();
     let is_clustered = crate::clustering::is_liquid_clustered(&snapshot);
@@ -445,14 +451,19 @@ pub(crate) async fn plan(
         .with_optimize(input, rewrite_plan)
 }
 
-pub(super) async fn finish(
+pub(super) async fn finish<C>(
+    ctx: &C,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
     snapshot: Arc<DeltaSnapshot>,
     log_store: LogStoreRef,
     invocation: &LakeProcedureInvocation,
     plan: &DeltaOptimizePlan,
     added: Vec<Add>,
     started: i64,
-) -> Result<RecordBatch> {
+) -> Result<RecordBatch>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
     let DeltaOptimizePlan {
         removed,
         considered,
@@ -521,10 +532,35 @@ pub(super) async fn finish(
         ] {
             metrics.insert(key.to_string(), json!(value));
         }
-        CommitBuilder::from(CommitProperties::default().with_operation_metrics(metrics))
-            .with_actions(actions)
-            .build(Some(snapshot.clone()), log_store, operation)
-            .await?;
+        let commit_properties = CommitProperties::from_session_config(&ctx.session_config())?
+            .with_operation_metrics(metrics);
+        if is_catalog_managed_commit(Some(snapshot.as_ref()), &actions) {
+            let Some(lakehouse) = resolved_delta_catalog_context(lakehouse_table) else {
+                return plan_err!(
+                    "catalog-managed Delta writes require a managed catalog table reference"
+                );
+            };
+            let Some(table) = DeltaCatalogManagedTable::from_context(lakehouse) else {
+                return plan_err!(
+                    "Missing catalog table identity for catalog-managed Delta commit"
+                );
+            };
+            DeltaCatalogCommitCoordinator::new(ctx, lakehouse)
+                .commit_actions(
+                    &table,
+                    &log_store,
+                    Some(snapshot.clone()),
+                    &actions,
+                    &operation,
+                    commit_properties,
+                )
+                .await?;
+        } else {
+            CommitBuilder::from(commit_properties)
+                .with_actions(actions)
+                .build(Some(snapshot.clone()), log_store, operation)
+                .await?;
+        }
     }
     let dvs = removed
         .iter()
@@ -1047,7 +1083,10 @@ mod tests {
                 ],
                 procedure,
             };
+            let session = datafusion::prelude::SessionContext::new();
             let result = finish(
+                &session,
+                None,
                 snapshot,
                 log_store.clone(),
                 &invocation,

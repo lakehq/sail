@@ -325,6 +325,10 @@ impl IcebergScan {
         &self.schema
     }
 
+    pub(super) fn partition_specs(&self) -> &[PartitionSpec] {
+        &self.partition_specs
+    }
+
     /// Get the current snapshot
     pub fn current_snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
@@ -346,10 +350,12 @@ impl IcebergScan {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))?;
         let object_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(object_store, &table_url)?;
+        let store_ctx =
+            StoreContext::new(object_store, &table_url)?.with_session_cache(session, &table_url);
+        let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
         let manifests = self.load_manifest_list(&store_ctx).await?;
         let files = self
-            .load_data_files_with_seq(&[], &store_ctx, &manifests)
+            .load_data_files_with_seq(&[], &store_ctx, &manifests, concurrency)
             .await?;
         let selected = crate::datasource::copy_on_write::select_copy_on_write_files(
             predicate,
@@ -422,10 +428,12 @@ impl IcebergScan {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))?;
         let object_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(object_store, &table_url)?;
+        let store_ctx =
+            StoreContext::new(object_store, &table_url)?.with_session_cache(session, &table_url);
+        let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
         let manifest_list = self.load_manifest_list(&store_ctx).await?;
         if !self
-            .build_delete_file_index(&store_ctx, &manifest_list)
+            .build_delete_file_index(&store_ctx, &manifest_list, concurrency)
             .await?
             .is_empty()
         {
@@ -434,7 +442,7 @@ impl IcebergScan {
             );
         }
         let files = self
-            .load_data_files_with_seq(&[], &store_ctx, &manifest_list)
+            .load_data_files_with_seq(&[], &store_ctx, &manifest_list, concurrency)
             .await?
             .into_iter()
             .map(|file| file.data_file)
@@ -464,7 +472,7 @@ impl IcebergScan {
     }
 
     /// Each data file is paired with the ID of the snapshot that added it.
-    fn create_partitioned_files(
+    pub(super) fn create_partitioned_files(
         &self,
         store_ctx: &StoreContext,
         data_files: Vec<(DataFile, i64)>,
@@ -577,7 +585,10 @@ impl IcebergScan {
     }
 
     /// Create file groups from partitioned files
-    fn create_file_groups(&self, partitioned_files: Vec<PartitionedFile>) -> Vec<FileGroup> {
+    pub(super) fn create_file_groups(
+        &self,
+        partitioned_files: Vec<PartitionedFile>,
+    ) -> Vec<FileGroup> {
         // Group files by partition values
         let mut file_groups: HashMap<Vec<ScalarValue>, Vec<PartitionedFile>> = HashMap::new();
 
@@ -593,14 +604,14 @@ impl IcebergScan {
 
     /// Compute the object-store URL for this table, to be passed to
     /// `FileScanConfigBuilder`.
-    fn object_store_url(&self) -> Result<ObjectStoreUrl> {
+    pub(super) fn object_store_url(&self) -> Result<ObjectStoreUrl> {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
         ObjectStoreUrl::parse(&table_url[..url::Position::BeforePath])
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))
     }
 
-    fn equality_scan(&self, deletes: &[DeleteFileRef]) -> Result<Self> {
+    pub(super) fn equality_scan(&self, deletes: &[DeleteFileRef]) -> Result<Self> {
         let mut read_scan = self.clone();
         read_scan.schema = crate::equality_schema::equality_read_schema(
             &self.schema,
@@ -620,7 +631,7 @@ impl IcebergScan {
         Ok(read_scan)
     }
 
-    fn project_scan_schema(
+    pub(super) fn project_scan_schema(
         &self,
         input: Arc<dyn ExecutionPlan>,
         target: &Arc<ArrowSchema>,
@@ -668,7 +679,7 @@ impl IcebergScan {
             })
     }
 
-    fn build_parquet_source(
+    pub(super) fn build_parquet_source(
         &self,
         session: &dyn Session,
         nan_free: bool,

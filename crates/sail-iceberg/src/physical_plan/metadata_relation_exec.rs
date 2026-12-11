@@ -154,8 +154,12 @@ impl ExecutionPlan for IcebergMetadataRelationExec {
         let batch_size = context.session_config().batch_size().max(1);
         let stream = async_stream::try_stream! {
             if scan.limit != Some(0) {
-                let table = Table::load_with_metadata_location(context.runtime_env().as_ref(), table_url,
-                    Some(scan.metadata_location.clone())).await?;
+                let table = Table::load_with_task_context(
+                    &context,
+                    table_url,
+                    Some(scan.metadata_location.clone()),
+                )
+                .await?;
                 let mut remaining = scan.limit.unwrap_or(usize::MAX);
                 if let MetadataScanSource::ManifestEntries { groups, selection } = &scan.source {
                     let projection = files::FilesProjection::try_new(table.metadata(), &scan.projection)?;

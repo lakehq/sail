@@ -14,6 +14,8 @@ use object_store::path::Path as ObjectPath;
 use sail_common_datafusion::error::ReadPathError;
 use url::Url;
 
+use crate::table::cache::FileFingerprint;
+
 const METADATA_COMPRESSION_PROPERTY: &str = "write.metadata.compression-codec";
 const METADATA_COMPRESSION_NONE: &str = "none";
 const METADATA_COMPRESSION_GZIP: &str = "gzip";
@@ -208,27 +210,50 @@ pub(crate) async fn load_registered_metadata(
     location: Option<&str>,
     object_path: &str,
 ) -> Result<Vec<u8>> {
+    load_registered_metadata_with_meta(runtime, table_store, location, object_path)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+pub(crate) async fn load_registered_metadata_with_meta(
+    runtime: &datafusion::execution::runtime_env::RuntimeEnv,
+    table_store: &Arc<dyn object_store::ObjectStore>,
+    location: Option<&str>,
+    object_path: &str,
+) -> Result<(Vec<u8>, object_store::ObjectMeta)> {
     let store = match location.and_then(crate::utils::parse_absolute_url) {
         Some(url) => runtime.object_store_registry.get_store(&url)?,
         None => table_store.clone(),
     };
-    load_metadata_file_bytes(&store, object_path).await
+    load_metadata_file_bytes_with_meta(&store, object_path).await
 }
 
 pub(crate) async fn load_metadata_file_bytes(
     object_store: &Arc<dyn object_store::ObjectStore>,
     metadata_location: &str,
 ) -> Result<Vec<u8>> {
+    load_metadata_file_bytes_with_meta(object_store, metadata_location)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+async fn load_metadata_file_bytes_with_meta(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    metadata_location: &str,
+) -> Result<(Vec<u8>, object_store::ObjectMeta)> {
     let metadata_path = metadata_location_to_object_path(metadata_location)?;
-    let metadata_data = object_store
+    let result = object_store
         .get(&metadata_path)
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let meta = result.meta.clone();
+    let metadata_data = result
         .bytes()
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    decode_metadata_file(metadata_location, &metadata_data)
-        .map_err(|e| DataFusionError::External(Box::new(e)))
+    let decoded = decode_metadata_file(metadata_location, &metadata_data)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok((decoded, meta))
 }
 
 pub(crate) fn is_missing_table_metadata(error: &DataFusionError) -> bool {
@@ -236,11 +261,26 @@ pub(crate) fn is_missing_table_metadata(error: &DataFusionError) -> bool {
         if matches!(cause.downcast_ref::<ReadPathError>(), Some(ReadPathError::IcebergTableNotFound(_))))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LatestMetadataFile {
+    pub path: String,
+    pub fingerprint: FileFingerprint,
+}
+
 pub async fn find_latest_metadata_file(
     object_store: &Arc<dyn object_store::ObjectStore>,
     table_url: &Url,
 ) -> Result<String> {
-    latest_metadata_file(object_store, table_url)
+    find_latest_metadata_file_with_fingerprint(object_store, table_url)
+        .await
+        .map(|latest| latest.path)
+}
+
+pub(crate) async fn find_latest_metadata_file_with_fingerprint(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    table_url: &Url,
+) -> Result<LatestMetadataFile> {
+    latest_metadata_file_with_fingerprint(object_store, table_url)
         .await?
         .ok_or_else(|| ReadPathError::IcebergTableNotFound(table_url.to_string()).into())
 }
@@ -249,6 +289,17 @@ pub(crate) async fn latest_metadata_file(
     object_store: &Arc<dyn object_store::ObjectStore>,
     table_url: &Url,
 ) -> Result<Option<String>> {
+    Ok(
+        latest_metadata_file_with_fingerprint(object_store, table_url)
+            .await?
+            .map(|latest| latest.path),
+    )
+}
+
+async fn latest_metadata_file_with_fingerprint(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    table_url: &Url,
+) -> Result<Option<LatestMetadataFile>> {
     use futures::TryStreamExt;
 
     log::trace!("Finding latest metadata file");
@@ -258,14 +309,22 @@ pub(crate) async fn latest_metadata_file(
     let metadata_prefix = base_path.join("metadata");
 
     let objects = object_store.list(Some(&metadata_prefix));
+    let metadata_prefix_ref = &metadata_prefix;
 
     let metadata_files: Result<Vec<_>, _> = objects
         .try_filter_map(|obj| async move {
-            let path_str = obj.location.to_string();
-            if let Some(filename) = path_str.split('/').next_back()
-                && let Some(metadata_file) = parse_metadata_file_name(filename)
-            {
-                return Ok(Some((metadata_file.version, path_str)));
+            let Some(mut parts) = obj.location.prefix_match(metadata_prefix_ref) else {
+                return Ok(None);
+            };
+            let (Some(part), None) = (parts.next(), parts.next()) else {
+                return Ok(None);
+            };
+            if let Some(metadata_file) = parse_metadata_file_name(part.as_ref()) {
+                return Ok(Some((
+                    metadata_file.version,
+                    obj.location.to_string(),
+                    FileFingerprint::from_meta(&obj),
+                )));
             }
             Ok(None)
         })
@@ -275,7 +334,7 @@ pub(crate) async fn latest_metadata_file(
     match metadata_files {
         Ok(mut files) => {
             log::trace!("find_latest_metadata_file: found files: {:?}", files);
-            files.sort();
+            files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             // Neither modification time nor the advisory hint establishes commit authority.
             // Leave ambiguous publications intact for explicit recovery, including old versions.
             if let Some(pair) = files.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -287,13 +346,16 @@ pub(crate) async fn latest_metadata_file(
                 );
             }
 
-            if let Some((version, latest_file)) = files.last() {
+            if let Some((version, latest_file, fingerprint)) = files.pop() {
                 log::trace!(
                     "find_latest_metadata_file: selected version {} path={}",
                     version,
                     latest_file
                 );
-                Ok(Some(latest_file.clone()))
+                Ok(Some(LatestMetadataFile {
+                    path: latest_file,
+                    fingerprint,
+                }))
             } else {
                 Ok(None)
             }

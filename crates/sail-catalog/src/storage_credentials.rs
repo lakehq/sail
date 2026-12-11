@@ -281,14 +281,23 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
     Ok(())
 }
 
-fn required_storage_access(operation: LakehouseOperation) -> StorageAccess {
-    match operation {
-        LakehouseOperation::Write
-        | LakehouseOperation::WritePrecondition
-        | LakehouseOperation::Create
-        | LakehouseOperation::Register
-        | LakehouseOperation::Alter => StorageAccess::ReadWrite,
-        LakehouseOperation::Read | LakehouseOperation::Maintenance => StorageAccess::Read,
+fn required_storage_access(
+    operation: LakehouseOperation,
+    purpose: Option<TableAccessPurpose>,
+) -> StorageAccess {
+    match (operation, purpose) {
+        (
+            LakehouseOperation::Write
+            | LakehouseOperation::WritePrecondition
+            | LakehouseOperation::Create
+            | LakehouseOperation::Register
+            | LakehouseOperation::Alter,
+            _,
+        )
+        | (_, Some(TableAccessPurpose::DataWrite | TableAccessPurpose::Commit)) => {
+            StorageAccess::ReadWrite
+        }
+        (LakehouseOperation::Read | LakehouseOperation::Maintenance, _) => StorageAccess::Read,
     }
 }
 
@@ -299,7 +308,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
     execution: &LakehouseExecutionContext,
     session_catalog: Option<&Arc<dyn CatalogProvider>>,
     staging_table_id: Option<String>,
-    access_override: Option<StorageAccess>,
+    purpose: Option<TableAccessPurpose>,
     update: TableStorageCredentialsUpdate,
 ) -> CatalogResult<Option<InstalledTableRoutes>> {
     enum InstallAction {
@@ -425,8 +434,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             let Some(target) = storage_route_target(location, &execution.format) else {
                 return Ok(None);
             };
-            let requested_access =
-                access_override.unwrap_or_else(|| required_storage_access(execution.operation));
+            let requested_access = required_storage_access(execution.operation, purpose);
             if stores.contains_access(&owner, &target, requested_access)
                 || stores.is_not_issued(&owner, &target, requested_access)
             {
@@ -586,19 +594,10 @@ pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAcces
             manager.begin_table_access(table, request).await
         }
     };
-    let (context, session_credentials, fallback_access) = match session {
-        Ok(session) => (session.context, session.initial_credentials, None),
+    let (context, session_credentials) = match session {
+        Ok(session) => (session.context, session.initial_credentials),
         Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            let fallback_access = matches!(
-                purpose,
-                TableAccessPurpose::Commit | TableAccessPurpose::DataWrite
-            )
-            .then_some(StorageAccess::ReadWrite);
-            (
-                execution,
-                TableStorageCredentialsUpdate::NotLoaded,
-                fallback_access,
-            )
+            (execution, TableStorageCredentialsUpdate::NotLoaded)
         }
         Err(error) => return Err(error),
     };
@@ -610,7 +609,7 @@ pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAcces
         &context,
         session_catalog,
         None,
-        fallback_access,
+        Some(purpose),
         update,
     )
     .await?;
@@ -1065,5 +1064,102 @@ mod tests {
         );
         assert!(provider.requests.lock().unwrap().is_empty());
         assert_eq!(vended.routes_version(), 0);
+    }
+
+    #[tokio::test]
+    async fn maintenance_access_purpose_controls_requested_credentials() {
+        let mut resolved = test_resolved_table();
+        resolved.execution.operation = LakehouseOperation::Maintenance;
+        let reference = vec!["default".to_string(), "items".to_string()];
+
+        let provider = Arc::new(TtlCatalog {
+            response: || {
+                Ok(Some(TableStorageCredentials {
+                    credential: StorageCredential::GcsOauth {
+                        token: "vended-token".to_string(),
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::Read,
+                }))
+            },
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: true,
+        });
+        let (ctx, manager, vended) = test_session(Arc::clone(&provider));
+        let (_, owner, _) = table_owner(&manager, &reference).unwrap();
+        let target = storage_route_target(LOCATION, &LakehouseFormat::Delta).unwrap();
+
+        // MetadataRead installs a Read route only.
+        begin_table_access_and_install_credentials(
+            &ctx,
+            &reference,
+            None,
+            resolved.execution.clone(),
+            TableAccessPurpose::MetadataRead,
+            TableStorageCredentialsUpdate::FetchOnDemand,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *provider.requests.lock().unwrap(),
+            vec![StorageAccess::Read]
+        );
+        assert!(vended.contains_access(&owner, &target, StorageAccess::Read));
+        assert!(!vended.contains_access(&owner, &target, StorageAccess::ReadWrite));
+
+        // Commit on a session that already has a Read-only route upgrades it to ReadWrite.
+        let upgrade_provider = Arc::new(TtlCatalog {
+            response: || {
+                Ok(Some(TableStorageCredentials {
+                    credential: StorageCredential::GcsOauth {
+                        token: "vended-rw-token".to_string(),
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::ReadWrite,
+                }))
+            },
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: true,
+        });
+        let (ctx_upgrade, _, vended_upgrade) = test_session(Arc::clone(&upgrade_provider));
+        // Seed a Read-only route directly via MetadataRead using a Read-only credential first.
+        let read_only = ScopedTableStorageCredentials::vended(
+            LOCATION,
+            TableStorageCredentials {
+                credential: StorageCredential::GcsOauth {
+                    token: "vended-read-token".to_string(),
+                },
+                expires_at_ms: None,
+                access: StorageAccess::Read,
+            },
+        );
+        begin_table_access_and_install_credentials(
+            &ctx_upgrade,
+            &reference,
+            None,
+            resolved.execution.clone(),
+            TableAccessPurpose::MetadataRead,
+            TableStorageCredentialsUpdate::Provided(vec![read_only]),
+        )
+        .await
+        .unwrap();
+        assert!(vended_upgrade.contains_access(&owner, &target, StorageAccess::Read));
+        assert!(!vended_upgrade.contains_access(&owner, &target, StorageAccess::ReadWrite));
+
+        begin_table_access_and_install_credentials(
+            &ctx_upgrade,
+            &reference,
+            None,
+            resolved.execution,
+            TableAccessPurpose::Commit,
+            TableStorageCredentialsUpdate::FetchOnDemand,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *upgrade_provider.requests.lock().unwrap(),
+            vec![StorageAccess::ReadWrite]
+        );
+        assert!(vended_upgrade.contains_access(&owner, &target, StorageAccess::ReadWrite));
     }
 }

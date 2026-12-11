@@ -2,7 +2,7 @@
 
 //! Bounded LRU cache for immutable Parquet byte ranges fetched from object storage.
 //!
-//! Entries are keyed by `(scoped_path, file_size, last_modified_nanos, e_tag, start, end)`
+//! Entries are keyed by `(scoped_path, file_size, last_modified_nanos, e_tag, version, start, end)`
 //! so any file modification, session boundary, or vended-credential rotation automatically
 //! isolates or invalidates cached ranges.
 
@@ -23,6 +23,7 @@ pub(crate) struct FileRangeCacheKey {
     file_size: u64,
     last_modified_nanos: i64,
     e_tag: Option<String>,
+    version: Option<String>,
     start: u64,
     end: u64,
 }
@@ -38,6 +39,7 @@ impl FileRangeCacheKey {
                     .saturating_mul(1_000_000)
             }),
             e_tag: meta.e_tag.clone(),
+            version: meta.version.clone(),
             start: range.start,
             end: range.end,
         }
@@ -73,7 +75,7 @@ impl MokaFileRangeCache {
             );
             builder = builder
                 .weigher(|_key: &FileRangeCacheKey, value: &Bytes| -> u32 {
-                    u32::try_from(value.len()).unwrap_or(u32::MAX)
+                    u32::try_from(value.len()).unwrap_or(u32::MAX).max(1)
                 })
                 .max_capacity(size_limit);
         } else {
@@ -97,5 +99,55 @@ impl MokaFileRangeCache {
             // a larger backing allocation beyond what the cache weigher accounts for.
             self.cache.insert(key, Bytes::copy_from_slice(&bytes));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+
+    fn meta_with(e_tag: Option<&str>, version: Option<&str>) -> ObjectMeta {
+        ObjectMeta {
+            location: Path::from("warehouse/t/part-0.parquet"),
+            last_modified: Utc::now(),
+            size: 16,
+            e_tag: e_tag.map(str::to_string),
+            version: version.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn key_distinguishes_version_and_etag() {
+        let path = Path::from("s3://bucket/warehouse/t/part-0.parquet");
+        let meta_v1 = meta_with(None, Some("v1"));
+        let mut meta_v2 = meta_v1.clone();
+        meta_v2.version = Some("v2".to_string());
+        let mut meta_etag = meta_v1.clone();
+        meta_etag.e_tag = Some("e1".to_string());
+
+        let k1 = FileRangeCacheKey::new(&path, &meta_v1, &(0..4));
+        let k2 = FileRangeCacheKey::new(&path, &meta_v2, &(0..4));
+        let k3 = FileRangeCacheKey::new(&path, &meta_etag, &(0..4));
+
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k2, k3);
+    }
+
+    #[test]
+    fn zero_byte_entries_have_positive_weight() {
+        let cache = MokaFileRangeCache::new(None, Some(2), None);
+        let path = Path::from("s3://bucket/warehouse/t/part-0.parquet");
+        let meta = meta_with(Some("e1"), None);
+
+        for start in 0..5u64 {
+            let key = FileRangeCacheKey::new(&path, &meta, &(start..start));
+            cache.insert(key, Bytes::new());
+        }
+        cache.cache.run_pending_tasks();
+        assert!(cache.cache.weighted_size() <= 2);
+        assert!(cache.cache.entry_count() <= 2);
     }
 }

@@ -476,8 +476,8 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
         warm_v0_heads = s3_proxy.count(method="HEAD", key=ncm_v0_key)
         warm_v0_gets = s3_proxy.count(method="GET", key=ncm_v0_key)
         assert warm_v0_heads == 1, f"expected 1 log-scan HEAD (0 from DeltaTableCache hit), got {warm_v0_heads}"
-        assert warm_v0_gets == cold_v0_gets - 2, (
-            f"expected DeltaSnapshotCache + DeltaTableCache hit ({cold_v0_gets - 2} GETs), got {warm_v0_gets}"
+        assert warm_v0_gets == 1, (
+            f"expected DeltaSnapshotCache + DeltaTableCache hit (1 log-scan GET, cold={cold_v0_gets}), got {warm_v0_gets}"
         )
 
 
@@ -908,9 +908,9 @@ def test_uc_vended_cache_ttl_expiry_revocation_and_bg_refresh(
         warm_hit_crc_gets = s3_proxy.count(method="GET", key=hit_crc_key)
         warm_hit_v1_gets = s3_proxy.count(method="GET", key_prefix=hit_staged_prefix)
         assert warm_hit_crc_gets == 0, s3_proxy.records()
-        assert warm_hit_v1_gets == cold_hit_v1_gets - 2, (
-            f"expected DeltaSnapshotCache + DeltaTableCache hit ({cold_hit_v1_gets - 2} staged v1 GETs), "
-            f"got {warm_hit_v1_gets}"
+        assert warm_hit_v1_gets == 1, (
+            f"expected DeltaSnapshotCache + DeltaTableCache hit (1 staged v1 GET, cold={cold_hit_v1_gets}),"
+            f" got {warm_hit_v1_gets}"
         )
         assert _parquet_gets(s3_proxy, hit_prefix) == 0, s3_proxy.records()
         assert _cred_call_count(uc_proxy, "t_hit") == hit_creds_before, uc_proxy.snapshot_credential_requests()

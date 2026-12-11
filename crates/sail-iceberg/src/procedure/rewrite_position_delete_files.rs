@@ -688,6 +688,71 @@ pub(crate) struct RewritePositionDeleteFiles {
     memory_tracker: Option<Arc<CoordinatorMemoryTracker>>,
 }
 
+#[derive(Default)]
+struct PartialProgressSummary {
+    total_rewritten_files: usize,
+    total_added_files: usize,
+    total_rewritten_bytes: u64,
+    total_added_bytes: u64,
+    succeeded_batches: usize,
+    first_error: Option<DataFusionError>,
+}
+
+impl PartialProgressSummary {
+    fn record_success(
+        &mut self,
+        rewritten_files: usize,
+        added_files: usize,
+        rewritten_bytes: u64,
+        added_bytes: u64,
+    ) -> Result<()> {
+        self.total_rewritten_files = self
+            .total_rewritten_files
+            .checked_add(rewritten_files)
+            .ok_or_else(|| {
+                DataFusionError::Execution("Rewritten delete file count overflow".into())
+            })?;
+        self.total_added_files = self
+            .total_added_files
+            .checked_add(added_files)
+            .ok_or_else(|| DataFusionError::Execution("Added delete file count overflow".into()))?;
+        self.total_rewritten_bytes = self
+            .total_rewritten_bytes
+            .checked_add(rewritten_bytes)
+            .ok_or_else(|| {
+                DataFusionError::Execution("Rewritten delete byte count overflow".into())
+            })?;
+        self.total_added_bytes = self
+            .total_added_bytes
+            .checked_add(added_bytes)
+            .ok_or_else(|| DataFusionError::Execution("Added delete byte count overflow".into()))?;
+        if rewritten_files > 0 || added_files > 0 {
+            self.succeeded_batches += 1;
+        }
+        Ok(())
+    }
+
+    fn record_failure(&mut self, error: DataFusionError) {
+        if self.first_error.is_none() {
+            self.first_error = Some(error);
+        }
+    }
+
+    fn finish(self) -> Result<(usize, usize, u64, u64)> {
+        if self.succeeded_batches == 0
+            && let Some(error) = self.first_error
+        {
+            return Err(error);
+        }
+        Ok((
+            self.total_rewritten_files,
+            self.total_added_files,
+            self.total_rewritten_bytes,
+            self.total_added_bytes,
+        ))
+    }
+}
+
 struct TrackedPartialProgressBatches {
     batches: VecDeque<(Vec<Vec<DeleteFileIdentity>>, usize)>,
     guard: MemoryGuard,
@@ -811,12 +876,7 @@ impl RewritePositionDeleteFiles {
         if planned.is_empty() {
             return build_output(output_schema, 0, 0, 0, 0);
         }
-        let mut total_rewritten_files: usize = 0;
-        let mut total_added_files: usize = 0;
-        let mut total_rewritten_bytes: u64 = 0;
-        let mut total_added_bytes: u64 = 0;
-        let mut succeeded_batches: usize = 0;
-        let mut first_error: Option<DataFusionError> = None;
+        let mut summary = PartialProgressSummary::default();
 
         while let Some((batch_groups, batch_bytes)) = planned.batches.pop_front() {
             let batch_op = Self {
@@ -839,29 +899,12 @@ impl RewritePositionDeleteFiles {
                 Ok(batch_output) => {
                     let (rewritten_files, added_files, rewritten_bytes, added_bytes) =
                         extract_output_counts(&batch_output)?;
-                    total_rewritten_files = total_rewritten_files
-                        .checked_add(rewritten_files)
-                        .ok_or_else(|| {
-                            DataFusionError::Execution(
-                                "Rewritten delete file count overflow".into(),
-                            )
-                        })?;
-                    total_added_files =
-                        total_added_files.checked_add(added_files).ok_or_else(|| {
-                            DataFusionError::Execution("Added delete file count overflow".into())
-                        })?;
-                    total_rewritten_bytes = total_rewritten_bytes
-                        .checked_add(rewritten_bytes)
-                        .ok_or_else(|| {
-                            DataFusionError::Execution(
-                                "Rewritten delete byte count overflow".into(),
-                            )
-                        })?;
-                    total_added_bytes =
-                        total_added_bytes.checked_add(added_bytes).ok_or_else(|| {
-                            DataFusionError::Execution("Added delete byte count overflow".into())
-                        })?;
-                    succeeded_batches += 1;
+                    summary.record_success(
+                        rewritten_files,
+                        added_files,
+                        rewritten_bytes,
+                        added_bytes,
+                    )?;
                 }
                 Err(error) => {
                     if is_fatal_partial_progress_error(&error) {
@@ -870,18 +913,13 @@ impl RewritePositionDeleteFiles {
                     log::warn!(
                         "rewrite_position_delete_files partial-progress batch failed and will be skipped: {error}"
                     );
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
+                    summary.record_failure(error);
                 }
             }
         }
         drop(planned);
-        if succeeded_batches == 0
-            && let Some(error) = first_error
-        {
-            return Err(error);
-        }
+        let (total_rewritten_files, total_added_files, total_rewritten_bytes, total_added_bytes) =
+            summary.finish()?;
         build_output(
             output_schema,
             total_rewritten_files,
@@ -5298,6 +5336,34 @@ mod tests {
         assert_eq!(
             after_paths, before_paths,
             "staged files uploaded before the error must be removed and original table objects preserved"
+        );
+    }
+
+    #[test]
+    fn partial_progress_noop_batch_does_not_mask_prior_batch_failure() {
+        let mut summary = PartialProgressSummary::default();
+        summary.record_failure(DataFusionError::Execution("batch 1 corrupted".into()));
+        // A subsequent 0-file no-op batch must not count as a succeeded batch.
+        summary.record_success(0, 0, 0, 0).expect("record noop");
+        let err = summary
+            .finish()
+            .expect_err("noop batch must not mask prior failure");
+        assert!(
+            err.to_string().contains("batch 1 corrupted"),
+            "unexpected error: {err}"
+        );
+
+        let mut summary_with_real_success = PartialProgressSummary::default();
+        summary_with_real_success
+            .record_failure(DataFusionError::Execution("batch 1 corrupted".into()));
+        summary_with_real_success
+            .record_success(2, 1, 200, 100)
+            .expect("record real batch");
+        assert_eq!(
+            summary_with_real_success
+                .finish()
+                .expect("real batch should allow partial progress"),
+            (2, 1, 200, 100)
         );
     }
 }

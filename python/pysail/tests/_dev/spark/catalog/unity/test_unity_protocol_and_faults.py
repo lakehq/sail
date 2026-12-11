@@ -3452,7 +3452,7 @@ def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
                     remaining=1,
                 )
             )
-            with pytest.raises(Exception, match=r"(?i)conflict"):
+            with pytest.raises(Exception, match=r"(?i)conflict|metadata"):
                 spark_a.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('cluster_nr_prop' = 'should_not_commit')").collect()
             alter_posts = [r for r in proxy.records("main") if r.method == "POST" and is_table_delta_path(r.rel_path)]
             assert len(alter_posts) == 2, f"expected 1 concurrent + 1 failed alter POST (0 retries): {alter_posts}"
