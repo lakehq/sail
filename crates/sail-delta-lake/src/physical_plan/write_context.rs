@@ -265,6 +265,7 @@ pub fn prepare_delta_write_context(
             ),
             &options.target_nullability,
         )));
+    DeltaTypeConverter::validate_no_duplicate_fields(input_schema.fields())?;
     let mut initial_actions: Vec<Action> = Vec::new();
     let mut domain_metadata_actions: Vec<DomainMetadata> = Vec::new();
     let mut schema_actions: Vec<Action> = Vec::new();
