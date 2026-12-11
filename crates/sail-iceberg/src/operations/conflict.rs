@@ -2263,21 +2263,12 @@ mod tests {
             &ctx,
             &url,
             SnapshotUpdateKind::RowLevelRewrite,
-            vec![make_data_file(
-                &url,
-                "upd-p1.parquet",
-                Some("p1"),
-                0,
-                true,
-            )],
+            vec![make_data_file(&url, "upd-p1.parquet", Some("p1"), 0, true)],
             vec![],
             vec![format!("{url}data/seed-p1.parquet")],
             vec![],
             Some(base_snap),
-            RowLevelConflictValidation::new(
-                RowLevelCommand::Update,
-                Some(part_eq_predicate("p1")),
-            ),
+            RowLevelConflictValidation::new(RowLevelCommand::Update, Some(part_eq_predicate("p1"))),
         )
         .await
         .expect("CoW update under snapshot isolation must rebase over concurrent insert");
@@ -2307,10 +2298,7 @@ mod tests {
             vec![],
             vec![format!("{url}data/seed-p2.parquet")],
             Some(base_snap),
-            RowLevelConflictValidation::new(
-                RowLevelCommand::Delete,
-                Some(part_eq_predicate("p2")),
-            ),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p2"))),
         )
         .await
         .expect("MoR delete under snapshot isolation must rebase over concurrent insert + update");
@@ -2393,10 +2381,7 @@ mod tests {
             vec![format!("{url}data/seed-p1.parquet")],
             vec![],
             Some(base_snap),
-            RowLevelConflictValidation::new(
-                RowLevelCommand::Delete,
-                Some(part_eq_predicate("p1")),
-            ),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
         )
         .await
         .expect_err("DELETE matching concurrent insert must conflict under serializable");
@@ -2410,13 +2395,7 @@ mod tests {
             &ctx,
             &url,
             SnapshotUpdateKind::RowDelta,
-            vec![make_data_file(
-                &url,
-                "upd-p1.parquet",
-                Some("p1"),
-                0,
-                true,
-            )],
+            vec![make_data_file(&url, "upd-p1.parquet", Some("p1"), 0, true)],
             vec![make_scoped_position_delete_file(
                 &url,
                 "del-p1.parquet",
@@ -2427,10 +2406,7 @@ mod tests {
             vec![],
             vec![format!("{url}data/seed-p1.parquet")],
             Some(base_snap),
-            RowLevelConflictValidation::new(
-                RowLevelCommand::Update,
-                Some(part_eq_predicate("p1")),
-            ),
+            RowLevelConflictValidation::new(RowLevelCommand::Update, Some(part_eq_predicate("p1"))),
         )
         .await
         .expect_err("MoR UPDATE matching concurrent insert must conflict under serializable");
@@ -2520,10 +2496,7 @@ mod tests {
             vec![format!("{url}data/seed-p1.parquet")],
             vec![],
             Some(base_snap),
-            RowLevelConflictValidation::new(
-                RowLevelCommand::Delete,
-                Some(part_eq_predicate("p1")),
-            ),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
         )
         .await
         .expect("disjoint partition DELETE under serializable must rebase");
@@ -2862,7 +2835,8 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_insert_plus_insert_all_succeed_via_rebase() {
-        let (url, memory, ctx) = setup_table("concurrent_inserts", partitioned_spec(), vec![]).await;
+        let (url, memory, ctx) =
+            setup_table("concurrent_inserts", partitioned_spec(), vec![]).await;
         let barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut handles = Vec::new();
         for i in 0..8 {
@@ -2911,7 +2885,8 @@ mod tests {
                 "snapshot".to_string(),
             ),
         ];
-        let (url, memory, ctx) = setup_table("concurrent_ins_upd_del", partitioned_spec(), props).await;
+        let (url, memory, ctx) =
+            setup_table("concurrent_ins_upd_del", partitioned_spec(), props).await;
         // Seed 4 files to be updated/deleted concurrently while 4 INSERTs also race
         run_commit(
             &ctx,
@@ -3065,10 +3040,7 @@ mod tests {
             vec![],
             vec![f1_path.clone()],
             Some(base_snap),
-            RowLevelConflictValidation::new(
-                RowLevelCommand::Delete,
-                Some(part_eq_predicate("p1")),
-            ),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
         )
         .await
         .expect("first v2 MoR delete");
@@ -3088,10 +3060,7 @@ mod tests {
             vec![],
             vec![f1_path.clone()],
             Some(base_snap),
-            RowLevelConflictValidation::new(
-                RowLevelCommand::Delete,
-                Some(part_eq_predicate("p1")),
-            ),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
         )
         .await
         .expect("second concurrent v2 MoR delete on same file must compose via rebase");
@@ -3152,10 +3121,7 @@ mod tests {
             vec![],
             vec![v3_f1_path.clone()],
             Some(v3_base_snap),
-            RowLevelConflictValidation::new(
-                RowLevelCommand::Delete,
-                Some(part_eq_predicate("p1")),
-            ),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
         )
         .await
         .expect("first v3 DV delete");
@@ -3169,10 +3135,7 @@ mod tests {
             vec![],
             vec![v3_f1_path.clone()],
             Some(v3_base_snap),
-            RowLevelConflictValidation::new(
-                RowLevelCommand::Delete,
-                Some(part_eq_predicate("p1")),
-            ),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
         )
         .await
         .expect_err("concurrent v3 DV for same data file must conflict");

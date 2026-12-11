@@ -435,7 +435,14 @@ fn apply_row_level_expected_snapshot_requirements(
                 requirements.push(main_req);
             }
         }
-        return Some(None);
+        let branch_req = crate::spec::TableRequirement::RefSnapshotIdMatch {
+            r#ref: branch.clone(),
+            snapshot_id: None,
+        };
+        if !requirements.contains(&branch_req) {
+            requirements.push(branch_req);
+        }
+        return node_expected_snapshot_id;
     }
     node_expected_snapshot_id
 }
