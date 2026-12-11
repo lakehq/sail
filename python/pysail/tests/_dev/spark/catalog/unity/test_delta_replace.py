@@ -381,35 +381,20 @@ def test_sql_replace_keeps_the_unity_required_properties(
     properties = _delta_api_table_properties(unity_rest_url, table)
     assert _RETAINED_REPLACE_PROPERTIES.items() <= properties.items()
 
-    # Enabling `delta.enableIcebergCompatV2 = 'true'` exempts `delta.enableDeletionVectors = 'true'`
-    # and omits `deletionVectors` from protocol features; disabling `enableIcebergCompatV2` via ALTER
-    # without re-enabling `enableDeletionVectors` is rejected before staging, while REPLACE without
-    # `enableIcebergCompatV2` restores `enableDeletionVectors = 'true'`.
+    # Enabling `delta.enableIcebergCompatV2 = 'true'` is rejected until the required
+    # `icebergCompatV2` writer feature, column mapping, and writer guarantees are supported.
     compat_table = f"{database}.iceberg_compat_v2_t"
-    spark.sql(
-        f"CREATE TABLE {compat_table} (id BIGINT) USING delta "
-        "TBLPROPERTIES ('delta.enableIcebergCompatV2' = 'true', 'delta.enableDeletionVectors' = 'false')"
-    )
-    compat_loc = _location_to_path(_table_location(spark, compat_table))
-    _, compat_actions = _latest_commit(compat_loc)
-    (compat_proto,) = _actions(compat_actions, "protocol")
-    assert "deletionVectors" not in (compat_proto.get("readerFeatures") or [])
-    assert "deletionVectors" not in (compat_proto.get("writerFeatures") or [])
-    (compat_meta,) = _actions(compat_actions, "metaData")
-    assert compat_meta["configuration"]["delta.enableIcebergCompatV2"] == "true"
-    assert compat_meta["configuration"]["delta.checkpoint.writeStatsAsJson"] == "true"
-    assert compat_meta["configuration"].get("delta.enableDeletionVectors") == "false"
-
-    staged_before = sorted((compat_loc / "_delta_log" / "_staged_commits").glob("*.json"))
-    with pytest.raises(Exception, match=r"(?i)enableDeletionVectors|requires the table property"):
-        spark.sql(f"ALTER TABLE {compat_table} SET TBLPROPERTIES ('delta.enableIcebergCompatV2' = 'false')")
-    assert sorted((compat_loc / "_delta_log" / "_staged_commits").glob("*.json")) == staged_before
-
-    spark.sql(f"REPLACE TABLE {compat_table} (id BIGINT) USING delta")
-    _, compat_rep_actions = _latest_commit(compat_loc)
-    (compat_rep_meta,) = _actions(compat_rep_actions, "metaData")
-    assert compat_rep_meta["configuration"]["delta.enableDeletionVectors"] == "true"
-    assert "delta.enableIcebergCompatV2" not in compat_rep_meta["configuration"]
+    with pytest.raises(Exception, match=r"(?i)enableIcebergCompatV2|not supported"):
+        spark.sql(
+            f"CREATE TABLE {compat_table} (id BIGINT) USING delta "
+            "TBLPROPERTIES ('delta.enableIcebergCompatV2' = 'true', 'delta.enableDeletionVectors' = 'false')"
+        )
+    with pytest.raises(Exception, match=r"(?i)enableIcebergCompatV2|not supported"):
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableIcebergCompatV2' = 'true')")
+    with pytest.raises(Exception, match=r"(?i)enableIcebergCompatV2|not supported"):
+        spark.sql(
+            f"REPLACE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ('delta.enableIcebergCompatV2' = 'true')"
+        )
 
     # Caller-supplied `io.unitycatalog.tableId` (even matching existing table_id) and reserved
     # `is_managed_location` are rejected on REPLACE TABLE.

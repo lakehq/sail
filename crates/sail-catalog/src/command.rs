@@ -1958,7 +1958,9 @@ fn catalog_sync_alter_options(
                 if_exists: true,
             })
         }
-        AlterTableOptions::AddCheckConstraint { name, expression } => {
+        AlterTableOptions::AddCheckConstraint {
+            name, expression, ..
+        } => {
             if !format.eq_ignore_ascii_case("delta") {
                 return Err(CatalogError::NotSupported(format!(
                     "CHECK constraints are not supported for {format} tables"

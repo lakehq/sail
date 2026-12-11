@@ -192,7 +192,16 @@ fn cast_struct_array(src: &ArrayRef, target_fields: &Fields) -> Result<ArrayRef>
 
     let mut new_children: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
     for target_field in target_fields.iter() {
-        if let Some(child) = struct_array.column_by_name(target_field.name()) {
+        let child = struct_array
+            .column_by_name(target_field.name())
+            .or_else(|| {
+                struct_array
+                    .fields()
+                    .iter()
+                    .position(|f| f.name().eq_ignore_ascii_case(target_field.name()))
+                    .map(|idx| struct_array.column(idx))
+            });
+        if let Some(child) = child {
             new_children.push(cast_array_recursively(child, target_field.data_type())?);
         } else if target_field.is_nullable() {
             new_children.push(new_null_array(target_field.data_type(), struct_array.len()));

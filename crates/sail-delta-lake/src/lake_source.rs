@@ -351,6 +351,36 @@ impl LakeSource for DeltaLakeSource {
         Some(self)
     }
 
+    async fn current_table_version(
+        &self,
+        ctx: &dyn Session,
+        info: SourceInfo,
+    ) -> Result<Option<i64>> {
+        let SourceInfo {
+            paths,
+            lakehouse_table,
+            schema,
+            options,
+            read_case_sensitive,
+            snapshot_pins,
+            ..
+        } = info;
+        let table_url = Self::parse_table_url(ctx, paths).await?;
+        let options = DeltaReadOptions::resolve(ctx, options)?;
+        let (snapshot, _, _) = crate::table::load_delta_read_state(
+            ctx,
+            table_url,
+            schema,
+            options,
+            true,
+            read_case_sensitive,
+            lakehouse_table,
+            crate::table::DeltaPinAccess::read_only(snapshot_pins.as_deref()),
+        )
+        .await?;
+        Ok(Some(snapshot.version()))
+    }
+
     async fn table_properties(
         &self,
         ctx: &dyn Session,
@@ -577,9 +607,20 @@ impl LakeSource for DeltaLakeSource {
                 )
                 .await
             }
-            LakeSourceAlterTableOperation::AddCheckConstraint { name, expression } => {
-                self.add_check_constraint(ctx, path, lakehouse_table.as_ref(), &name, &expression)
-                    .await
+            LakeSourceAlterTableOperation::AddCheckConstraint {
+                name,
+                expression,
+                validated_version,
+            } => {
+                self.add_check_constraint(
+                    ctx,
+                    path,
+                    lakehouse_table.as_ref(),
+                    &name,
+                    &expression,
+                    validated_version,
+                )
+                .await
             }
             LakeSourceAlterTableOperation::ClusterBy {
                 columns,
@@ -1888,25 +1929,20 @@ impl DeltaLakeSource {
                 "Cannot set or unset table property '{key}' on a catalog-managed Delta table"
             );
         }
+        if validated_sets
+            .iter()
+            .any(|(k, v)| {
+                k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")
+                    && v.trim().eq_ignore_ascii_case("true")
+            })
+        {
+            return not_impl_err!("Enabling 'delta.enableIcebergCompatV2' is not supported");
+        }
         if is_catalog_managed {
-            let iceberg_compat_v2 = match validated_sets.get("delta.enableIcebergCompatV2") {
-                Some(val) => val.trim().eq_ignore_ascii_case("true"),
-                None if canonical_unsets
-                    .iter()
-                    .any(|k| k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")) =>
-                {
-                    false
-                }
-                None => existing_config
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("delta.enableIcebergCompatV2"))
-                    .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("true")),
-            };
             validate_uc_managed_required_properties(
                 &existing_config,
                 &mut validated_sets,
                 &canonical_unsets,
-                iceberg_compat_v2,
                 false,
             )?;
         }
@@ -2020,6 +2056,7 @@ impl DeltaLakeSource {
         lakehouse_table: Option<&LakehouseExecutionContext>,
         name: &str,
         expression: &str,
+        validated_version: Option<i64>,
     ) -> Result<bool> {
         if name.eq_ignore_ascii_case("__CHAR_VARCHAR_STRING_LENGTH_CHECK__") {
             return plan_err!(
@@ -2032,6 +2069,17 @@ impl DeltaLakeSource {
             .snapshot()
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .clone();
+        if let Some(expected_version) = validated_version
+            && snapshot.version() != expected_version
+        {
+            return Err(DataFusionError::External(Box::new(
+                DeltaTableError::Generic(format!(
+                    "Concurrent modification detected while adding CHECK constraint '{name}': \
+                     validated snapshot version {expected_version}, but current table version is {}",
+                    snapshot.version()
+                )),
+            )));
+        }
         if resolved_delta_catalog_context(lakehouse_table).is_none() {
             ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE ADD CONSTRAINT")?;
         }
@@ -3232,10 +3280,15 @@ fn delta_replace_configuration(
         }
         .iter(),
     );
-    let iceberg_compat_v2 = configuration
+    if configuration
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("delta.enableIcebergCompatV2"))
-        .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("true"));
+        .any(|(k, v)| {
+            k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")
+                && v.trim().eq_ignore_ascii_case("true")
+        })
+    {
+        return not_impl_err!("Enabling 'delta.enableIcebergCompatV2' is not supported");
+    }
     for &key in conditional_retained_keys {
         if !configuration
             .keys()
@@ -3245,7 +3298,6 @@ fn delta_replace_configuration(
                 .find(|(existing_key, _)| existing_key.eq_ignore_ascii_case(key))
         {
             if is_catalog_managed
-                && !iceberg_compat_v2
                 && key.eq_ignore_ascii_case("delta.enableDeletionVectors")
                 && !value.trim().eq_ignore_ascii_case("true")
             {
@@ -3267,15 +3319,10 @@ fn delta_replace_configuration(
     }
 
     if is_catalog_managed {
-        let iceberg_compat_v2 = configuration
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("delta.enableIcebergCompatV2"))
-            .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("true"));
         validate_uc_managed_required_properties(
             existing_config,
             &mut configuration,
             &[],
-            iceberg_compat_v2,
             true,
         )?;
     }
@@ -3304,15 +3351,11 @@ fn validate_uc_managed_required_properties(
     existing_config: &HashMap<String, String>,
     target: &mut HashMap<String, String>,
     unsets: &[String],
-    iceberg_compat_v2: bool,
     retain_missing_for_replace: bool,
 ) -> Result<()> {
     let has_uc_id = existing_config.keys().any(|k| is_unity_table_id_key(k));
     for &(req_key, _) in &UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
         if !retain_missing_for_replace && req_key == "delta.enableInCommitTimestamps" {
-            continue;
-        }
-        if iceberg_compat_v2 && req_key.eq_ignore_ascii_case("delta.enableDeletionVectors") {
             continue;
         }
         let Some(required) = uc_managed_required_property_value(req_key) else {

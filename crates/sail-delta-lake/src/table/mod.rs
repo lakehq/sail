@@ -1246,7 +1246,7 @@ pub(crate) enum DeltaPinAccess<'a> {
 }
 
 impl<'a> DeltaPinAccess<'a> {
-    fn read_only(pins: Option<&'a LakeSnapshotPins>) -> Self {
+    pub(crate) fn read_only(pins: Option<&'a LakeSnapshotPins>) -> Self {
         pins.map_or(Self::None, Self::ReadOnly)
     }
 

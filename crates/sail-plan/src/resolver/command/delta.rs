@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion_common::{Column, DFSchema, DFSchemaRef};
+use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{
     EmptyRelation, Expr, ExprSchemable, Extension, LogicalPlan, LogicalPlanBuilder, ScalarUDF, col,
@@ -351,7 +351,12 @@ impl PlanResolver<'_> {
         if merge_schema && !has_column_expressions && !Self::plan_has_default_column_value(&input)?
         {
             return self
-                .apply_delta_check_constraints(input, constraints, state)
+                .apply_delta_check_constraints_with_table_columns(
+                    input,
+                    constraints,
+                    Some(&table_info.columns),
+                    state,
+                )
                 .await;
         }
         info.identity_columns_to_track
@@ -430,7 +435,7 @@ impl PlanResolver<'_> {
                 &self.ctx.state(),
                 SourceInfo {
                     paths: vec![location.to_string()],
-                    lakehouse_table: Some(lakehouse_table),
+                    lakehouse_table: Some(lakehouse_table.clone()),
                     schema: None,
                     constraints: Default::default(),
                     partition_by: vec![],
@@ -508,12 +513,38 @@ impl PlanResolver<'_> {
             ])?
             .build()?;
 
+        let validated_version = match lake_source
+            .current_table_version(
+                &self.ctx.state(),
+                SourceInfo {
+                    paths: vec![location.to_string()],
+                    lakehouse_table: Some(lakehouse_table),
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: vec![OptionLayer::TablePropertyList {
+                        items: properties.clone(),
+                    }],
+                    read_case_sensitive: self.config.case_sensitive,
+                    snapshot_pins: state.existing_lake_snapshot_pins(),
+                },
+            )
+            .await
+        {
+            Ok(version) => version,
+            Err(err) if is_missing_lake_path_error(&err) => None,
+            Err(err) => return Err(err.into()),
+        };
+
         let command = self.resolve_catalog_command(CatalogCommand::AlterTable {
             table: table.into(),
             if_exists,
             options: AlterTableOptions::AddCheckConstraint {
                 name,
                 expression: expression_source,
+                validated_version,
             },
         })?;
         Ok(LogicalPlan::Extension(Extension {
@@ -663,6 +694,17 @@ impl PlanResolver<'_> {
         constraints: Vec<DeltaCheckConstraint>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        self.apply_delta_check_constraints_with_table_columns(input, constraints, None, state)
+            .await
+    }
+
+    async fn apply_delta_check_constraints_with_table_columns(
+        &self,
+        input: LogicalPlan,
+        constraints: Vec<DeltaCheckConstraint>,
+        table_columns: Option<&[TableColumnStatus]>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
         if constraints.is_empty() {
             return Ok(input);
         }
@@ -672,13 +714,29 @@ impl PlanResolver<'_> {
             .iter()
             .map(|field| state.register_field_name(field.name().clone()))
             .collect::<Vec<_>>();
-        let intermediate_exprs = input
+        let mut intermediate_exprs = input
             .schema()
             .columns()
             .into_iter()
             .zip(field_ids.iter())
             .map(|(column, field_id)| col(column).alias(field_id.clone()))
             .collect::<Vec<_>>();
+        if let Some(table_columns) = table_columns {
+            for table_col in table_columns {
+                let present = original_schema.fields().iter().any(|field| {
+                    if self.config.case_sensitive {
+                        field.name() == &table_col.name
+                    } else {
+                        field.name().eq_ignore_ascii_case(&table_col.name)
+                    }
+                });
+                if !present {
+                    let omitted_id = state.register_field_name(table_col.name.clone());
+                    let null_val = ScalarValue::try_from(&table_col.data_type)?;
+                    intermediate_exprs.push(lit(null_val).alias(omitted_id));
+                }
+            }
+        }
         let intermediate = LogicalPlanBuilder::new(input)
             .project(intermediate_exprs)?
             .build()?;

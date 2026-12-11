@@ -23,6 +23,12 @@ impl DeltaTypeConverter {
             is_variant_storage_field(input_field),
         ) {
             (true, true) => return Ok(table_field.clone()),
+            (true, false) if matches!(input_type, DataType::Null) => {
+                return Ok(table_field.clone());
+            }
+            (false, true) if matches!(table_type, DataType::Null) => {
+                return Ok(input_field.clone());
+            }
             (true, false) | (false, true) => {
                 return Err(DataFusionError::Plan(format!(
                     "[DELTA_MERGE_INCOMPATIBLE_DATATYPE] Failed to merge incompatible data types {:?} and {:?} for field '{}'",

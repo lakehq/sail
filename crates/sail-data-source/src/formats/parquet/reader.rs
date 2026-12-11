@@ -293,7 +293,7 @@ fn sanitize_float_parquet_metadata(metadata: Arc<ParquetMetaData>) -> Result<Arc
         let filtered_sorting = group.sorting_columns().map(|sorting| {
             sorting
                 .iter()
-                .filter(|sc| {
+                .take_while(|sc| {
                     usize::try_from(sc.column_idx)
                         .ok()
                         .is_none_or(|idx| float_columns.binary_search(&idx).is_err())

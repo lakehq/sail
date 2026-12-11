@@ -72,6 +72,13 @@ fn validate_user_supplied_unity_delta_properties(
                 "Table property `{key}` is reserved by Unity Catalog and cannot be specified"
             )));
         }
+        if canonicalize_uc_contract_property_key(bare) == Some("delta.enableIcebergCompatV2")
+            && value.trim().eq_ignore_ascii_case("true")
+        {
+            return Err(CatalogError::NotSupported(
+                "Enabling 'delta.enableIcebergCompatV2' is not supported".to_string(),
+            ));
+        }
         let lower = bare.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -273,6 +280,14 @@ impl UnityCatalogProvider {
                 context: Some(Box::new(plan.table.execution.clone())),
             };
             return Ok(plan);
+        } else if !request.options.is_external && request.options.is_write_precondition {
+            // Managed non-Delta CTAS allocates a catalog staging location upfront.
+            let (table_id, location) = self
+                .create_managed_staging_table(&catalog_name, &schema_name, table)
+                .await?;
+            plan.table.status.location = Some(location.clone());
+            plan.table.execution.table_identity.table_id = Some(table_id);
+            plan.table.execution.table_identity.table_uri = Some(location);
         }
         Ok(plan)
     }
@@ -576,30 +591,7 @@ impl UnityCatalogProvider {
                     .map(|value| (key, value))
             })
             .collect();
-        let effective_bool = |target_key: &str| {
-            properties
-                .iter()
-                .rfind(|(k, _)| {
-                    !k.starts_with("option.")
-                        && canonicalize_uc_contract_property_key(k) == Some(target_key)
-                })
-                .or_else(|| {
-                    properties.iter().rfind(|(k, _)| {
-                        k.strip_prefix("option.")
-                            .and_then(canonicalize_uc_contract_property_key)
-                            == Some(target_key)
-                    })
-                })
-                .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("true"))
-        };
-        let iceberg_compat_v2 = effective_bool("delta.enableIcebergCompatV2");
-        let explicit_dv_enabled = effective_bool("delta.enableDeletionVectors");
-        let strip_dv_from_required_protocol = iceberg_compat_v2 && !explicit_dv_enabled;
         for (canonical_key, required) in UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
-            if canonical_key == "delta.enableDeletionVectors" && iceberg_compat_v2 {
-                required_properties.retain(|k, _| !k.eq_ignore_ascii_case(canonical_key));
-                continue;
-            }
             required_properties.retain(|k, _| !k.eq_ignore_ascii_case(canonical_key));
             required_properties.insert(canonical_key.to_string(), required.to_string());
         }
@@ -636,24 +628,11 @@ impl UnityCatalogProvider {
             }
         };
         properties.push((DELTA_UNITY_TABLE_ID_KEY.to_string(), table_id.clone()));
-        let required_protocol = required_protocol.map(|protocol| {
-            let filter_features = |features: Option<Vec<String>>| -> Option<Vec<String>> {
-                features.map(|list| {
-                    if strip_dv_from_required_protocol {
-                        list.into_iter()
-                            .filter(|f| !f.eq_ignore_ascii_case("deletionVectors"))
-                            .collect()
-                    } else {
-                        list
-                    }
-                })
-            };
-            DeltaProtocolInfo {
-                min_reader_version: protocol.min_reader_version,
-                min_writer_version: protocol.min_writer_version,
-                reader_features: filter_features(protocol.reader_features),
-                writer_features: filter_features(protocol.writer_features),
-            }
+        let required_protocol = required_protocol.map(|protocol| DeltaProtocolInfo {
+            min_reader_version: protocol.min_reader_version,
+            min_writer_version: protocol.min_writer_version,
+            reader_features: protocol.reader_features,
+            writer_features: protocol.writer_features,
         });
         Ok(Some(DeltaStagedTable {
             table_id,

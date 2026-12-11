@@ -224,7 +224,7 @@ pub fn apply_lake_source_metadata_to_table_status(
         }
     }
     let mut matched_old: HashSet<usize> = HashSet::with_capacity(old_columns.len());
-    let mut refreshed_with_old_idx: Vec<(Option<usize>, TableColumnStatus)> = metadata
+    let refreshed: Vec<TableColumnStatus> = metadata
         .schema
         .fields()
         .iter()
@@ -269,35 +269,23 @@ pub fn apply_lake_source_metadata_to_table_status(
                 .or_else(|| existing.and_then(|c| c.comment.clone()));
             let is_partition = partition_exact.contains(field.name().as_str())
                 || (!case_sensitive && partition_ci.contains(&field.name().to_ascii_lowercase()));
-            (
-                matched_idx,
-                TableColumnStatus {
-                    metadata: filtered_metadata,
-                    name: field.name().clone(),
-                    data_type: field.data_type().clone(),
-                    nullable: field.is_nullable(),
-                    comment: col_comment,
-                    default: features.current_default(),
-                    generated_always_as: features.generation_expression(),
-                    identity: features.identity(),
-                    is_partition,
-                    is_bucket: existing.is_some_and(|c| c.is_bucket),
-                    is_cluster: existing.is_some_and(|c| c.is_cluster),
-                },
-            )
+            TableColumnStatus {
+                metadata: filtered_metadata,
+                name: field.name().clone(),
+                data_type: field.data_type().clone(),
+                nullable: field.is_nullable(),
+                comment: col_comment,
+                default: features.current_default(),
+                generated_always_as: features.generation_expression(),
+                identity: features.identity(),
+                is_partition,
+                is_bucket: existing.is_some_and(|c| c.is_bucket),
+                is_cluster: existing.is_some_and(|c| c.is_cluster),
+            }
         })
         .collect();
 
-    if !old_columns.is_empty()
-        && matched_old.len() == old_columns.len()
-        && refreshed_with_old_idx.len() == old_columns.len()
-    {
-        refreshed_with_old_idx.sort_by_key(|(old_idx, _)| old_idx.unwrap_or(usize::MAX));
-    }
-    *columns = refreshed_with_old_idx
-        .into_iter()
-        .map(|(_, col)| col)
-        .collect();
+    *columns = refreshed;
 
     if refresh_properties {
         let authoritative_lower: HashSet<String> = metadata
@@ -403,6 +391,7 @@ pub enum LakeSourceAlterTableOperation {
     AddCheckConstraint {
         name: String,
         expression: String,
+        validated_version: Option<i64>,
     },
     DropCheckConstraint {
         name: String,
@@ -467,6 +456,15 @@ pub trait LakeSource: DataSource {
     }
 
     /// Returns public table properties from the current storage metadata.
+    /// Returns the current pinned or latest table version for optimistic concurrency checks.
+    async fn current_table_version(
+        &self,
+        _ctx: &dyn Session,
+        _info: SourceInfo,
+    ) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
     async fn table_properties(
         &self,
         ctx: &dyn Session,

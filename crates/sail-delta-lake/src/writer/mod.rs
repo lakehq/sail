@@ -565,6 +565,7 @@ impl PartitionWriter {
                     let child_nulls_for_typed_value;
                     let child_nulls = if in_variant
                         && field.name() == "typed_value"
+                        && !matches!(field.data_type(), DataType::Struct(_))
                         && let Some(val_col) = variant_value_col
                     {
                         child_nulls_for_typed_value =
