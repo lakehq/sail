@@ -256,6 +256,14 @@ impl PositionDeleteAccumulator {
         .await
     }
 
+    pub(crate) fn referenced_data_file_paths(&self) -> Vec<String> {
+        let mut paths = std::collections::BTreeSet::new();
+        for rows in self.rows_by_group.values() {
+            paths.extend(rows.positions_by_file.keys().cloned());
+        }
+        paths.into_iter().collect()
+    }
+
     pub(crate) async fn finish(
         self,
         data_store_ctx: &StoreContext,

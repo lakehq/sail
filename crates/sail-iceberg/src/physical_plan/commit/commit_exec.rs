@@ -39,8 +39,9 @@ use crate::operations::bootstrap::{
     NewTableMetadataStyle, bootstrap_new_table_with_style, prepare_bootstrap_snapshot,
 };
 use crate::operations::conflict::{
-    CommitRetryPolicy, OverwriteFilter, canonical_partition_key,
-    validate_dynamic_partition_overwrite, validate_predicate_overwrite,
+    CommitRetryPolicy, OverwriteFilter, RowLevelCommitChanges, RowLevelConflictValidation,
+    canonical_partition_key, validate_dynamic_partition_overwrite, validate_predicate_overwrite,
+    validate_row_level_conflict,
 };
 use crate::operations::helpers::format_version_for_schema;
 use crate::operations::metadata_commit::{
@@ -163,8 +164,10 @@ pub struct IcebergCommitExec {
     expected_snapshot_id: Option<Option<i64>>,
     table_replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
     removed_data_file_paths: Vec<String>,
+    referenced_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
     overwrite_filter: Option<OverwriteFilter>,
+    row_level_conflict: Option<RowLevelConflictValidation>,
     output: CommitOutput,
     cache: Arc<PlanProperties>,
 }
@@ -196,8 +199,10 @@ impl IcebergCommitExec {
             expected_snapshot_id: None,
             table_replacement: None,
             removed_data_file_paths: Vec::new(),
+            referenced_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
             overwrite_filter: None,
+            row_level_conflict: None,
             output: CommitOutput::Command(CommandOutput::Count),
             cache,
         }
@@ -251,6 +256,11 @@ impl IcebergCommitExec {
         self
     }
 
+    pub fn with_referenced_data_file_paths(mut self, paths: Vec<String>) -> Self {
+        self.referenced_data_file_paths = paths;
+        self
+    }
+
     pub fn with_dynamic_partition_overwrite(mut self, enabled: bool) -> Self {
         self.dynamic_partition_overwrite = enabled;
         self
@@ -258,6 +268,14 @@ impl IcebergCommitExec {
 
     pub fn with_overwrite_filter(mut self, overwrite_filter: Option<OverwriteFilter>) -> Self {
         self.overwrite_filter = overwrite_filter;
+        self
+    }
+
+    pub fn with_row_level_conflict(
+        mut self,
+        row_level_conflict: Option<RowLevelConflictValidation>,
+    ) -> Self {
+        self.row_level_conflict = row_level_conflict;
         self
     }
 
@@ -292,6 +310,14 @@ impl IcebergCommitExec {
 
     pub fn overwrite_filter(&self) -> Option<&OverwriteFilter> {
         self.overwrite_filter.as_ref()
+    }
+
+    pub fn row_level_conflict(&self) -> Option<&RowLevelConflictValidation> {
+        self.row_level_conflict.as_ref()
+    }
+
+    pub fn referenced_data_file_paths(&self) -> &[String] {
+        &self.referenced_data_file_paths
     }
 
     pub fn table_url(&self) -> &Url {
@@ -659,9 +685,13 @@ impl IcebergCommitExec {
         incoming.action_summary.clone_from(&existing.action_summary);
         let incoming_row_count = incoming.row_count;
         let incoming_removals = std::mem::take(&mut incoming.removed_data_file_paths);
+        let incoming_references = std::mem::take(&mut incoming.referenced_data_file_paths);
         incoming
             .removed_data_file_paths
             .clone_from(&existing.removed_data_file_paths);
+        incoming
+            .referenced_data_file_paths
+            .clone_from(&existing.referenced_data_file_paths);
         incoming.row_count = existing.row_count;
         if existing != &incoming {
             return Err(DataFusionError::Internal(
@@ -670,6 +700,9 @@ impl IcebergCommitExec {
         }
         existing.action_summary = action_summary;
         existing.removed_data_file_paths.extend(incoming_removals);
+        existing
+            .referenced_data_file_paths
+            .extend(incoming_references);
         existing.row_count = existing
             .row_count
             .checked_add(incoming_row_count)
@@ -733,8 +766,10 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_expected_snapshot_id(self.expected_snapshot_id)
         .with_table_replacement(self.table_replacement.clone())
         .with_removed_data_file_paths(self.removed_data_file_paths.clone())
+        .with_referenced_data_file_paths(self.referenced_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
-        .with_overwrite_filter(self.overwrite_filter.clone());
+        .with_overwrite_filter(self.overwrite_filter.clone())
+        .with_row_level_conflict(self.row_level_conflict.clone());
         if let CommitOutput::Command(output) = &self.output {
             commit = commit.with_output(*output);
         }
@@ -779,14 +814,17 @@ impl ExecutionPlan for IcebergCommitExec {
         let expected_snapshot_id = self.expected_snapshot_id;
         let table_replacement = self.table_replacement.clone();
         let planned_removed_data_file_paths = self.removed_data_file_paths.clone();
+        let planned_referenced_data_file_paths = self.referenced_data_file_paths.clone();
         let dynamic_partition_overwrite = self.dynamic_partition_overwrite;
         let overwrite_filter = self.overwrite_filter.clone();
+        let row_level_conflict = self.row_level_conflict.clone();
         let output = self.output.clone();
         let schema = self.schema();
         let future = async move {
             let object_store = get_object_store_from_context(&context, &table_url)?;
             let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
-                .with_runtime(context.try_runtime_handle());
+                .with_runtime(context.try_runtime_handle())
+                .with_task_cache(&context, &table_url);
 
             // Read writer result as Arrow-native action batches (may be empty for IgnoreIfExists).
             let mut data = input_stream;
@@ -825,6 +863,15 @@ impl ExecutionPlan for IcebergCommitExec {
             removed_data_file_paths.extend(commit_meta.removed_data_file_paths);
             removed_data_file_paths.sort();
             removed_data_file_paths.dedup();
+            let mut referenced_data_file_paths = planned_referenced_data_file_paths;
+            referenced_data_file_paths.extend(commit_meta.referenced_data_file_paths);
+            referenced_data_file_paths.extend(
+                added_delete_files
+                    .iter()
+                    .filter_map(|df| df.referenced_data_file.clone()),
+            );
+            referenced_data_file_paths.sort();
+            referenced_data_file_paths.dedup();
 
             let mut commit_info = IcebergCommitInfo {
                 table_uri: commit_meta.table_uri,
@@ -862,8 +909,9 @@ impl ExecutionPlan for IcebergCommitExec {
                     0,
                 );
             }
-            let uses_conflict_validation =
-                dynamic_partition_overwrite || overwrite_filter.is_some();
+            let uses_conflict_validation = dynamic_partition_overwrite
+                || overwrite_filter.is_some()
+                || row_level_conflict.is_some();
             if !uses_conflict_validation
                 && let Some(requirement) =
                     expected_snapshot_requirement(expected_snapshot_id, &commit_target)
@@ -1111,6 +1159,23 @@ impl ExecutionPlan for IcebergCommitExec {
                         filter,
                         default_spec,
                         current_schema,
+                    )
+                    .await?;
+                } else if let Some(row_level) = row_level_conflict.as_ref()
+                    && let Some(starting_snapshot_id) = expected_snapshot_id
+                {
+                    validate_row_level_conflict(
+                        &store_ctx,
+                        &table_meta,
+                        &commit_target,
+                        starting_snapshot_id,
+                        row_level,
+                        &RowLevelCommitChanges {
+                            snapshot_update_kind,
+                            removed_data_file_paths: &removed_data_file_paths,
+                            referenced_data_file_paths: &referenced_data_file_paths,
+                            added_delete_files: &commit_info.delete_files,
+                        },
                     )
                     .await?;
                 }
@@ -1622,6 +1687,7 @@ mod tests {
                 row_count: 0,
                 action_summary: None,
                 removed_data_file_paths: vec![],
+                referenced_data_file_paths: vec![],
                 skip_empty_commit: false,
                 requirements: vec![],
                 table_properties,
@@ -2296,6 +2362,7 @@ mod tests {
                     row_count: 0,
                     action_summary: None,
                     removed_data_file_paths: vec![],
+                    referenced_data_file_paths: vec![],
                     skip_empty_commit,
                     requirements: vec![],
                     table_properties,
@@ -2757,6 +2824,7 @@ mod tests {
                         row_count: 1,
                         action_summary: None,
                         removed_data_file_paths: vec![],
+                        referenced_data_file_paths: vec![],
                         skip_empty_commit: false,
                         requirements: vec![],
                         table_properties,

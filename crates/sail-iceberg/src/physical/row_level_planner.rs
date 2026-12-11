@@ -7,18 +7,22 @@ use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::simplify::SimplifyContextBuilder;
+use datafusion::logical_expr::utils::conjunction;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::PhysicalPlanner;
 use sail_common_datafusion::datasource::{PhysicalSinkMode, RowLevelCommand, RowLevelWriteMode};
+use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_data_source::options::ResolveOptions;
-use sail_logical_plan::row_level::RowLevelWriteNode;
+use sail_logical_plan::row_level::{RowLevelWriteNode, rewrite_row_level_target_condition};
 
+use crate::datasource::predicate::Predicate;
 use crate::lake_source::{
     IcebergLakeSource, catalog_managed_iceberg_from_options, metadata_location_from_options,
     resolve_iceberg_metadata_location, split_iceberg_write_options_and_table_properties,
 };
 use crate::operations::SnapshotUpdateKind;
+use crate::operations::conflict::RowLevelConflictValidation;
 use crate::options::r#gen::IcebergWriteOptions;
 use crate::physical_plan::action_schema::{CommitMeta, encode_commit_meta};
 use crate::physical_plan::merge_row_projection::IcebergMergeRowProjection;
@@ -121,6 +125,7 @@ async fn plan_iceberg_merge_on_read(
         writer_options.clone(),
         write_context,
     )?);
+    let row_level_conflict = build_row_level_conflict_validation(node, table.metadata())?;
 
     Ok(Arc::new(
         IcebergCommitExec::new(
@@ -131,7 +136,8 @@ async fn plan_iceberg_merge_on_read(
         )
         .with_output(node.output())
         .with_commit_target(commit_target)
-        .with_expected_snapshot_id(commit_expected_snapshot_id),
+        .with_expected_snapshot_id(commit_expected_snapshot_id)
+        .with_row_level_conflict(Some(row_level_conflict)),
     ))
 }
 
@@ -215,6 +221,7 @@ async fn plan_iceberg_copy_on_write(
         writer_options.clone(),
         write_context,
     )?);
+    let row_level_conflict = build_row_level_conflict_validation(node, table.metadata())?;
     Ok(Arc::new(
         IcebergCommitExec::new(
             writer,
@@ -224,7 +231,8 @@ async fn plan_iceberg_copy_on_write(
         )
         .with_output(node.output())
         .with_commit_target(commit_target)
-        .with_expected_snapshot_id(commit_expected_snapshot_id),
+        .with_expected_snapshot_id(commit_expected_snapshot_id)
+        .with_row_level_conflict(Some(row_level_conflict)),
     ))
 }
 
@@ -314,13 +322,31 @@ async fn plan_metadata_delete(
         lakehouse_table: writer_options.lakehouse_table.clone(),
         ..Default::default()
     })?;
+    let is_truncate = node.command() == RowLevelCommand::Truncate;
+    let is_new_non_main_branch = matches!(
+        &commit_target,
+        crate::wap::SnapshotCommitTarget::Branch { name, .. }
+            if name != crate::spec::snapshots::MAIN_BRANCH
+                && !table.metadata().refs.contains_key(name)
+    );
+    let row_level_conflict = if is_truncate {
+        None
+    } else {
+        Some(build_row_level_conflict_validation(node, table.metadata())?)
+    };
+    let commit_expected_snapshot_id = if is_truncate && is_new_non_main_branch {
+        // Both main and missing-branch RefSnapshotIdMatch requirements are already recorded above.
+        None
+    } else {
+        commit_expected_snapshot_id
+    };
     let input = MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)?;
     Ok(Some(Arc::new(
         IcebergCommitExec::new(
             input,
             table_url.clone(),
             writer_options.lakehouse_table,
-            if node.command() == RowLevelCommand::Truncate {
+            if is_truncate {
                 SnapshotUpdateKind::Truncate
             } else {
                 SnapshotUpdateKind::RowLevelRewrite
@@ -328,8 +354,51 @@ async fn plan_metadata_delete(
         )
         .with_output(node.output())
         .with_commit_target(commit_target)
-        .with_expected_snapshot_id(commit_expected_snapshot_id),
+        .with_expected_snapshot_id(commit_expected_snapshot_id)
+        .with_row_level_conflict(row_level_conflict),
     )))
+}
+
+fn build_row_level_conflict_validation(
+    node: &RowLevelWriteNode,
+    table_meta: &crate::spec::TableMetadata,
+) -> Result<RowLevelConflictValidation> {
+    let current_schema = table_meta.current_schema().ok_or_else(|| {
+        datafusion_common::plan_datafusion_err!("Iceberg table metadata is missing current schema")
+    })?;
+    let conflict_detection_filter = match node.command() {
+        RowLevelCommand::Truncate => None,
+        RowLevelCommand::Delete | RowLevelCommand::Update => node
+            .condition()
+            .map(|condition| Predicate::new(current_schema, &condition.expr)),
+        RowLevelCommand::Merge => {
+            if let Some(options) = node.merge_options()
+                && options.not_matched_by_source_clauses.is_empty()
+                && let Some(target_expr) = conjunction(options.target_only_predicates.clone())
+            {
+                let rewritten = rewrite_row_level_target_condition(
+                    Some(ExprWithSource::new(target_expr, None)),
+                    &options.resolved_target_schema,
+                    node.raw_target().schema(),
+                    &options.resolved_target_field_names,
+                )?;
+                rewritten.map(|predicate| Predicate::new(current_schema, &predicate.expr))
+            } else {
+                None
+            }
+        }
+    };
+    let isolation_level = match crate::logical::row_level::target_scan(node.raw_target()) {
+        Ok(scan) => scan.row_level_options.isolation_level(node.command())?,
+        Err(_) => crate::operations::conflict::IsolationLevel::for_command(
+            &table_meta.properties,
+            node.command(),
+        )?,
+    };
+    Ok(
+        RowLevelConflictValidation::new(node.command(), conflict_detection_filter)
+            .with_isolation_level(isolation_level),
+    )
 }
 
 fn ensure_current_row_level_mode(table: &Table, node: &RowLevelWriteNode) -> Result<()> {
@@ -390,7 +459,14 @@ fn apply_row_level_expected_snapshot_requirements(
                 requirements.push(main_req);
             }
         }
-        return Some(None);
+        let branch_req = crate::spec::TableRequirement::RefSnapshotIdMatch {
+            r#ref: branch.clone(),
+            snapshot_id: None,
+        };
+        if !requirements.contains(&branch_req) {
+            requirements.push(branch_req);
+        }
+        return node_expected_snapshot_id;
     }
     node_expected_snapshot_id
 }

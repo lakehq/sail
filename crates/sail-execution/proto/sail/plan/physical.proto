@@ -1423,6 +1423,8 @@ message IcebergCommitExecNode {
   // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
   bool create_branch_if_missing = 14;
   optional IcebergOverwriteFilter overwrite_filter = 15;
+  repeated string referenced_data_file_paths = 16;
+  optional string row_level_conflict_json = 17;
 }
 
 message IcebergOverwriteFilter {
