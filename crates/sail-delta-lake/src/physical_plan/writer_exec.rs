@@ -491,13 +491,9 @@ impl ExecutionPlan for DeltaWriterExec {
         for name in &self.partition_columns {
             let idx = match self.input.schema().index_of(name) {
                 Ok(i) => i,
-                Err(_) => match self
-                    .input
-                    .schema()
-                    .fields()
-                    .iter()
-                    .position(|f| f.name().eq_ignore_ascii_case(name))
-                {
+                Err(_) => match self.input.schema().fields().iter().position(|f| {
+                    sail_common::utils::string::spark_case_insensitive_name_eq(f.name(), name)
+                }) {
                     Some(i) => i,
                     None => return vec![None],
                 },
@@ -1365,7 +1361,12 @@ impl DeltaWriterExec {
                     .fields()
                     .iter()
                     .enumerate()
-                    .find(|(_, field)| field.name().eq_ignore_ascii_case(lookup_name))
+                    .find(|(_, field)| {
+                        sail_common::utils::string::spark_case_insensitive_name_eq(
+                            field.name(),
+                            lookup_name,
+                        )
+                    })
                     .map(|(index, field)| (index, field.as_ref()))
             });
             match batch_column_match {

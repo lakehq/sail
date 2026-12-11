@@ -198,7 +198,12 @@ fn cast_struct_array(src: &ArrayRef, target_fields: &Fields) -> Result<ArrayRef>
                 struct_array
                     .fields()
                     .iter()
-                    .position(|f| f.name().eq_ignore_ascii_case(target_field.name()))
+                    .position(|f| {
+                        sail_common::utils::string::spark_case_insensitive_name_eq(
+                            f.name(),
+                            target_field.name(),
+                        )
+                    })
                     .map(|idx| struct_array.column(idx))
             });
         if let Some(child) = child {

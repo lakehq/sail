@@ -275,10 +275,12 @@ impl DeltaTypeConverter {
             }
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
                 for source_field in source_fields {
-                    let Some(target_field) = target_fields
-                        .iter()
-                        .find(|field| field.name().eq_ignore_ascii_case(source_field.name()))
-                    else {
+                    let Some(target_field) = target_fields.iter().find(|field| {
+                        sail_common::utils::string::spark_case_insensitive_name_eq(
+                            field.name(),
+                            source_field.name(),
+                        )
+                    }) else {
                         return Err(DataFusionError::Plan(format!(
                             "Unsafe cast for field '{field_name}': source field '{}' is not present in target struct",
                             source_field.name()

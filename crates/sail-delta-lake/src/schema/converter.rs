@@ -318,7 +318,12 @@ fn adapt_array_to_physical_field_inner(
                         source_struct
                             .fields()
                             .iter()
-                            .position(|f| f.name().eq_ignore_ascii_case(logical.name()))
+                            .position(|f| {
+                                sail_common::utils::string::spark_case_insensitive_name_eq(
+                                    f.name(),
+                                    logical.name(),
+                                )
+                            })
                             .map(|idx| source_struct.column(idx))
                     });
                     match matched {
