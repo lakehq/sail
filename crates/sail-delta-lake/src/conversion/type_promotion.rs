@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::compute::can_cast_types;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::Result;
 use datafusion_common::DataFusionError;
 use indexmap::IndexMap;
@@ -14,6 +15,48 @@ use sail_common_datafusion::variant::is_variant_storage_field;
 pub struct DeltaTypeConverter;
 
 impl DeltaTypeConverter {
+    /// Reject case-insensitive duplicate field names anywhere in `fields` (including nested
+    /// structs, lists, and maps). Delta Lake column resolution is case-insensitive, so duplicate
+    /// names differing only in case would otherwise collapse and silently discard data during
+    /// schema merging or column adaptation.
+    pub fn validate_no_duplicate_fields(fields: &Fields) -> Result<()> {
+        let mut seen: HashSet<String> = HashSet::with_capacity(fields.len());
+        for field in fields {
+            let key = field.name().to_ascii_lowercase();
+            if !seen.insert(key) {
+                return Err(DataFusionError::Plan(format!(
+                    "[DELTA_DUPLICATE_COLUMNS_FOUND] Found duplicate column(s) in schema: {}",
+                    field.name()
+                )));
+            }
+            Self::validate_no_duplicate_fields_in_type(field.data_type())?;
+        }
+        Ok(())
+    }
+
+    fn validate_no_duplicate_fields_in_type(data_type: &DataType) -> Result<()> {
+        match data_type {
+            DataType::Struct(children) => Self::validate_no_duplicate_fields(children),
+            DataType::List(elem)
+            | DataType::LargeList(elem)
+            | DataType::FixedSizeList(elem, _)
+            | DataType::ListView(elem)
+            | DataType::LargeListView(elem) => {
+                Self::validate_no_duplicate_fields_in_type(elem.data_type())
+            }
+            DataType::Map(entries, _) => {
+                if let DataType::Struct(kv) = entries.data_type() {
+                    for child in kv {
+                        Self::validate_no_duplicate_fields_in_type(child.data_type())?;
+                    }
+                }
+                Ok(())
+            }
+            DataType::Dictionary(_, value) => Self::validate_no_duplicate_fields_in_type(value),
+            _ => Ok(()),
+        }
+    }
+
     pub fn promote_field_types(table_field: &Field, input_field: &Field) -> Result<Field> {
         let table_type = table_field.data_type();
         let input_type = input_field.data_type();
@@ -54,6 +97,7 @@ impl DeltaTypeConverter {
                 return Self::promote_field_types(table_field, &unwrapped_input);
             }
             (DataType::Struct(table_fields), DataType::Struct(input_fields)) => {
+                Self::validate_no_duplicate_fields(input_fields)?;
                 let mut merged_fields: IndexMap<String, Field> = table_fields
                     .iter()
                     .map(|f| (f.name().to_ascii_lowercase(), f.as_ref().clone()))

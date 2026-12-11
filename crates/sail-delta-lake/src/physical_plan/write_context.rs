@@ -866,6 +866,7 @@ fn handle_schema_evolution(
 }
 
 fn merge_schemas(table_schema: &Schema, input_schema: &Schema) -> Result<SchemaRef> {
+    DeltaTypeConverter::validate_no_duplicate_fields(input_schema.fields())?;
     let mut field_map: HashMap<String, Field> = HashMap::new();
     let mut field_order: Vec<String> = Vec::new();
 
@@ -902,6 +903,7 @@ fn merge_schemas(table_schema: &Schema, input_schema: &Schema) -> Result<SchemaR
 }
 
 fn validate_schema_compatibility(table_schema: &Schema, input_schema: &Schema) -> Result<()> {
+    DeltaTypeConverter::validate_no_duplicate_fields(input_schema.fields())?;
     for input_field in input_schema.fields() {
         match table_schema
             .fields()
