@@ -318,10 +318,8 @@ fn ensure_worker_input_for_driver_commit(
 
     fn is_driver_local_commit_payload(plan: &Arc<dyn ExecutionPlan>) -> bool {
         let plan = unwrap_cooperative(plan);
-        // Lakehouse commit inputs are pre-encoded action streams rather than raw data rows
-        // (e.g., Iceberg metadata-only DELETE/TRUNCATE via a single-partition
-        // `MemorySourceConfig`). Single-partition empty or in-memory payloads stay on the
-        // driver, while `FileWriteCommitExec` / `StagedFileWriteCommitExec` are not exempted.
+        // Identifies single-partition empty or in-memory pre-encoded action streams
+        // (e.g., Iceberg metadata-only DELETE/TRUNCATE via `MemorySourceConfig`).
         plan.output_partitioning().partition_count() == 1
             && (plan.is::<EmptyExec>() || is_memory_source(plan))
     }
@@ -345,6 +343,9 @@ fn ensure_worker_input_for_driver_commit(
             let Some((input, is_lakehouse_commit)) = target else {
                 return Ok(Transformed::no(plan));
             };
+            // Only lakehouse commits (`DeltaCommitExec`, `IcebergCommitExec`) take pre-encoded
+            // action streams and may stay driver-local; non-lakehouse commits
+            // (`FileWriteCommitExec`, `StagedFileWriteCommitExec`, etc.) are not exempted.
             if has_exchange(input) || (is_lakehouse_commit && is_driver_local_commit_payload(input))
             {
                 return Ok(Transformed::no(plan));
@@ -4595,12 +4596,42 @@ mod tests {
         ))
     }
 
+    type PlanBuilder = fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>;
+    type PlanPredicate = fn(&Arc<dyn ExecutionPlan>) -> bool;
+
+    struct LakehouseFormat {
+        build_writer: PlanBuilder,
+        build_commit: PlanBuilder,
+        is_writer: PlanPredicate,
+        is_commit: PlanPredicate,
+    }
+
+    fn lakehouse_formats() -> [LakehouseFormat; 2] {
+        use sail_delta_lake::physical_plan::{DeltaCommitExec, DeltaWriterExec};
+        use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergWriterExec};
+
+        [
+            LakehouseFormat {
+                build_writer: delta_writer_plan,
+                build_commit: delta_commit_plan,
+                is_writer: |p| p.is::<DeltaWriterExec>(),
+                is_commit: |p| p.is::<DeltaCommitExec>(),
+            },
+            LakehouseFormat {
+                build_writer: iceberg_writer_plan,
+                build_commit: iceberg_commit_plan,
+                is_writer: |p| p.is::<IcebergWriterExec>(),
+                is_commit: |p| p.is::<IcebergCommitExec>(),
+            },
+        ]
+    }
+
     fn assert_separated_worker_to_driver_commit(
         graph: &JobGraph,
         options: &JobGraphOptions,
         expected_worker_partitions: usize,
-        has_worker_node: fn(&Arc<dyn ExecutionPlan>) -> bool,
-        is_commit_node: fn(&Arc<dyn ExecutionPlan>) -> bool,
+        has_worker_node: PlanPredicate,
+        is_commit_node: PlanPredicate,
     ) {
         use datafusion::common::tree_node::TreeNode;
 
@@ -4608,20 +4639,7 @@ mod tests {
         match &options.shuffle_backend {
             ShuffleBackendKind::Flight { .. } => {
                 assert_eq!(stages.len(), 2);
-                assert_eq!(stages[0].placement, TaskPlacement::Worker);
                 assert!(matches!(stages[0].mode, OutputMode::Pipelined));
-                assert!(stages[0].inputs.is_empty());
-                assert_eq!(
-                    stages[0].plan.output_partitioning().partition_count(),
-                    expected_worker_partitions
-                );
-                assert!(stages[0].plan.exists(|p| Ok(has_worker_node(p))).unwrap());
-
-                assert_eq!(stages[1].placement, TaskPlacement::Driver);
-                assert!(matches!(stages[1].mode, OutputMode::Pipelined));
-                assert_eq!(stages[1].plan.output_partitioning().partition_count(), 1);
-                assert!(is_commit_node(&stages[1].plan));
-                assert!(!stages[1].plan.exists(|p| Ok(has_worker_node(p))).unwrap());
                 assert!(matches!(
                     stages[1].inputs.as_slice(),
                     [StageInput {
@@ -4632,15 +4650,7 @@ mod tests {
             }
             ShuffleBackendKind::Storage { .. } => {
                 assert_eq!(stages.len(), 3);
-                assert_eq!(stages[0].placement, TaskPlacement::Worker);
                 assert!(matches!(stages[0].mode, OutputMode::Pipelined));
-                assert!(stages[0].inputs.is_empty());
-                assert_eq!(
-                    stages[0].plan.output_partitioning().partition_count(),
-                    expected_worker_partitions
-                );
-                assert!(stages[0].plan.exists(|p| Ok(has_worker_node(p))).unwrap());
-
                 assert_eq!(stages[1].placement, TaskPlacement::Worker);
                 assert!(matches!(stages[1].mode, OutputMode::Blocking));
                 assert_eq!(stages[1].plan.output_partitioning().partition_count(), 1);
@@ -4651,12 +4661,6 @@ mod tests {
                         mode: InputMode::Shuffle,
                     }]
                 ));
-
-                assert_eq!(stages[2].placement, TaskPlacement::Driver);
-                assert!(matches!(stages[2].mode, OutputMode::Pipelined));
-                assert_eq!(stages[2].plan.output_partitioning().partition_count(), 1);
-                assert!(is_commit_node(&stages[2].plan));
-                assert!(!stages[2].plan.exists(|p| Ok(has_worker_node(p))).unwrap());
                 assert!(matches!(
                     stages[2].inputs.as_slice(),
                     [StageInput {
@@ -4667,20 +4671,7 @@ mod tests {
             }
             ShuffleBackendKind::Celeborn { .. } => {
                 assert_eq!(stages.len(), 2);
-                assert_eq!(stages[0].placement, TaskPlacement::Worker);
                 assert!(matches!(stages[0].mode, OutputMode::Blocking));
-                assert!(stages[0].inputs.is_empty());
-                assert_eq!(
-                    stages[0].plan.output_partitioning().partition_count(),
-                    expected_worker_partitions
-                );
-                assert!(stages[0].plan.exists(|p| Ok(has_worker_node(p))).unwrap());
-
-                assert_eq!(stages[1].placement, TaskPlacement::Driver);
-                assert!(matches!(stages[1].mode, OutputMode::Pipelined));
-                assert_eq!(stages[1].plan.output_partitioning().partition_count(), 1);
-                assert!(is_commit_node(&stages[1].plan));
-                assert!(!stages[1].plan.exists(|p| Ok(has_worker_node(p))).unwrap());
                 assert!(matches!(
                     stages[1].inputs.as_slice(),
                     [StageInput {
@@ -4690,32 +4681,32 @@ mod tests {
                 ));
             }
         }
+
+        assert_eq!(stages[0].placement, TaskPlacement::Worker);
+        assert!(stages[0].inputs.is_empty());
+        assert_eq!(
+            stages[0].plan.output_partitioning().partition_count(),
+            expected_worker_partitions
+        );
+        assert!(stages[0].plan.exists(|p| Ok(has_worker_node(p))).unwrap());
+
+        let final_stage = stages.last().unwrap();
+        assert_eq!(final_stage.placement, TaskPlacement::Driver);
+        assert!(matches!(final_stage.mode, OutputMode::Pipelined));
+        assert_eq!(final_stage.plan.output_partitioning().partition_count(), 1);
+        assert!(is_commit_node(&final_stage.plan));
+        assert!(!final_stage.plan.exists(|p| Ok(has_worker_node(p))).unwrap());
     }
 
     #[test]
     fn test_job_graph_separates_single_partition_lakehouse_writes() {
-        use sail_delta_lake::physical_plan::{DeltaCommitExec, DeltaWriterExec};
-        use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergWriterExec};
-
-        type PlanBuilder = fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>;
-        type PlanPredicate = fn(&Arc<dyn ExecutionPlan>) -> bool;
-
-        let formats: [(PlanBuilder, PlanBuilder, PlanPredicate, PlanPredicate); 2] = [
-            (
-                delta_writer_plan,
-                delta_commit_plan,
-                |p| p.is::<DeltaWriterExec>(),
-                |p| p.is::<DeltaCommitExec>(),
-            ),
-            (
-                iceberg_writer_plan,
-                iceberg_commit_plan,
-                |p| p.is::<IcebergWriterExec>(),
-                |p| p.is::<IcebergCommitExec>(),
-            ),
-        ];
-
-        for (build_writer, build_commit, is_writer, is_commit) in formats {
+        for LakehouseFormat {
+            build_writer,
+            build_commit,
+            is_writer,
+            is_commit,
+        } in lakehouse_formats()
+        {
             let cases: [(Arc<dyn ExecutionPlan>, usize); 3] = [
                 // 1-partition direct writer -> commit
                 (build_commit(build_writer(empty_plan())), 1),
@@ -4753,17 +4744,14 @@ mod tests {
         use sail_delta_lake::physical_plan::DeltaCommitExec;
         use sail_iceberg::physical_plan::IcebergCommitExec;
 
-        type PlanBuilder = fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>;
-        type PlanPredicate = fn(&Arc<dyn ExecutionPlan>) -> bool;
-
-        let lakehouse_commits: [(PlanBuilder, PlanPredicate); 2] = [
-            (delta_commit_plan, |p| p.is::<DeltaCommitExec>()),
-            (iceberg_commit_plan, |p| p.is::<IcebergCommitExec>()),
-        ];
-
         // Single-partition EmptyExec and MemorySourceConfig (direct or CooperativeExec-wrapped)
         // stay on the driver for DeltaCommitExec and IcebergCommitExec.
-        for (build_commit, is_commit) in lakehouse_commits {
+        for LakehouseFormat {
+            build_commit,
+            is_commit,
+            ..
+        } in lakehouse_formats()
+        {
             let local_inputs: [Arc<dyn ExecutionPlan>; 4] = [
                 empty_plan(),
                 memory_source_plan(1),
@@ -4881,28 +4869,14 @@ mod tests {
     #[test]
     fn test_job_graph_barrier_with_single_partition_lakehouse_commit() {
         use datafusion::common::tree_node::TreeNode;
-        use sail_delta_lake::physical_plan::{DeltaCommitExec, DeltaWriterExec};
-        use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergWriterExec};
 
-        type PlanBuilder = fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>;
-        type PlanPredicate = fn(&Arc<dyn ExecutionPlan>) -> bool;
-
-        let formats: [(PlanBuilder, PlanBuilder, PlanPredicate, PlanPredicate); 2] = [
-            (
-                delta_writer_plan,
-                delta_commit_plan,
-                |p| p.is::<DeltaWriterExec>(),
-                |p| p.is::<DeltaCommitExec>(),
-            ),
-            (
-                iceberg_writer_plan,
-                iceberg_commit_plan,
-                |p| p.is::<IcebergWriterExec>(),
-                |p| p.is::<IcebergCommitExec>(),
-            ),
-        ];
-
-        for (build_writer, build_commit, is_writer, is_commit) in formats {
+        for LakehouseFormat {
+            build_writer,
+            build_commit,
+            is_writer,
+            is_commit,
+        } in lakehouse_formats()
+        {
             let precondition: Arc<dyn ExecutionPlan> = Arc::new(CatalogCommandExec::new(
                 CatalogCommand::CurrentCatalog,
                 Arc::new(Schema::empty()),

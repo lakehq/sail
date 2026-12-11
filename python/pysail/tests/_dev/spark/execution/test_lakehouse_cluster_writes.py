@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+# ruff: noqa: S608
+
 from __future__ import annotations
 
 import re
@@ -13,6 +15,13 @@ from pysail.testing.spark.utils.sql import escape_sql_string_literal
 pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail local-cluster mode only")
 
 _STAGE_HEADER_RE = re.compile(r"^=== stage (\d+) ===$", re.MULTILINE)
+_LAKEHOUSE_FORMATS = pytest.mark.parametrize(
+    ("table_format", "writer_op", "commit_op"),
+    [
+        ("delta", "DeltaWriterExec", "DeltaCommitExec"),
+        ("iceberg", "IcebergWriterExec", "IcebergCommitExec"),
+    ],
+)
 
 
 @dataclass(frozen=True)
@@ -150,7 +159,7 @@ def _verify_write_execution(
     expected_stages: list[tuple[str, str, int, list[int]]] | None = None,
     expect_writer: bool = True,
     commit_stage_index: int = -1,
-) -> tuple[list[PlannedStage], list]:
+) -> None:
     explain_text = spark.sql(f"EXPLAIN CODEGEN {sql}").first().plan
     planned_stages = _parse_distributed_plan(explain_text)
 
@@ -158,7 +167,6 @@ def _verify_write_execution(
     if expect_writer:
         assert writer_stages, f"Expected {writer_op} in Worker stage:\n{explain_text}"
         assert all(s.placement == "Worker" for s in writer_stages), explain_text
-        assert not any(writer_op in s.body for s in planned_stages if s.placement == "Driver"), explain_text
     else:
         assert not writer_stages, f"Unexpected {writer_op} in plan:\n{explain_text}"
 
@@ -192,7 +200,9 @@ def _verify_write_execution(
         actual_topology = [(s.placement, s.mode, s.partitions, list(s.input_stages)) for s in job_stages]
         assert actual_topology == expected_stages, (actual_topology, explain_text)
 
-    return planned_stages, job_stages
+
+def _read_ids(spark, table: str) -> list[int]:
+    return [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()]
 
 
 def _single_stage_write_topology(shuffle_backend: str, writer_partitions: int) -> list[tuple[str, str, int, list[int]]]:
@@ -208,13 +218,7 @@ def _single_stage_write_topology(shuffle_backend: str, writer_partitions: int) -
     ]
 
 
-@pytest.mark.parametrize(
-    ("table_format", "writer_op", "commit_op"),
-    [
-        ("delta", "DeltaWriterExec", "DeltaCommitExec"),
-        ("iceberg", "IcebergWriterExec", "IcebergCommitExec"),
-    ],
-)
+@_LAKEHOUSE_FORMATS
 def test_single_partition_lakehouse_writes_separate_worker_and_driver_stages(
     spark, observer_spark, session_id, shuffle_backend, tmp_path, table_format, writer_op, commit_op
 ):
@@ -261,8 +265,7 @@ def test_single_partition_lakehouse_writes_separate_worker_and_driver_stages(
                 expected_stages=repartition_1p_expected,
             )
 
-        rows = [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()]
-        assert rows == [0, 1, 2, 3, 4, 5, 6, 7, 42, 100, 101, 102, 103, 104, 105, 106, 107]
+        assert _read_ids(spark, table) == [0, 1, 2, 3, 4, 5, 6, 7, 42, 100, 101, 102, 103, 104, 105, 106, 107]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
@@ -284,7 +287,7 @@ def test_iceberg_metadata_only_commits_stay_on_driver(spark, observer_spark, ses
             expected_stages=[("Driver", "Pipelined", 1, [])],
             expect_writer=False,
         )
-        assert [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()] == [1, 2]
+        assert _read_ids(spark, table) == [1, 2]
 
         _verify_write_execution(
             spark,
@@ -300,18 +303,12 @@ def test_iceberg_metadata_only_commits_stay_on_driver(spark, observer_spark, ses
             expect_writer=False,
             commit_stage_index=0,
         )
-        assert spark.sql(f"SELECT id FROM {table}").collect() == []
+        assert _read_ids(spark, table) == []
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-@pytest.mark.parametrize(
-    ("table_format", "writer_op", "commit_op"),
-    [
-        ("delta", "DeltaWriterExec", "DeltaCommitExec"),
-        ("iceberg", "IcebergWriterExec", "IcebergCommitExec"),
-    ],
-)
+@_LAKEHOUSE_FORMATS
 def test_single_partition_ctas_and_insert_overwrite(
     spark, observer_spark, session_id, tmp_path, table_format, writer_op, commit_op
 ):
@@ -326,7 +323,7 @@ def test_single_partition_ctas_and_insert_overwrite(
             writer_op=writer_op,
             commit_op=commit_op,
         )
-        assert [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()] == [1]
+        assert _read_ids(spark, table) == [1]
 
         _verify_write_execution(
             spark,
@@ -336,18 +333,12 @@ def test_single_partition_ctas_and_insert_overwrite(
             writer_op=writer_op,
             commit_op=commit_op,
         )
-        assert [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()] == [99]
+        assert _read_ids(spark, table) == [99]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-@pytest.mark.parametrize(
-    ("table_format", "writer_op", "commit_op"),
-    [
-        ("delta", "DeltaWriterExec", "DeltaCommitExec"),
-        ("iceberg", "IcebergWriterExec", "IcebergCommitExec"),
-    ],
-)
+@_LAKEHOUSE_FORMATS
 def test_single_partition_row_level_dml_separates_worker_and_driver(
     spark, observer_spark, session_id, tmp_path, table_format, writer_op, commit_op
 ):
@@ -365,11 +356,7 @@ def test_single_partition_row_level_dml_separates_worker_and_driver(
             writer_op=writer_op,
             commit_op=commit_op,
         )
-        assert [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()] == [
-            1,
-            3,
-            12,
-        ]
+        assert _read_ids(spark, table) == [1, 3, 12]
 
         _verify_write_execution(
             spark,
@@ -379,7 +366,7 @@ def test_single_partition_row_level_dml_separates_worker_and_driver(
             writer_op=writer_op,
             commit_op=commit_op,
         )
-        assert [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()] == [3, 12]
+        assert _read_ids(spark, table) == [3, 12]
 
         _verify_write_execution(
             spark,
@@ -395,22 +382,12 @@ def test_single_partition_row_level_dml_separates_worker_and_driver(
             writer_op=writer_op,
             commit_op=commit_op,
         )
-        assert [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()] == [
-            4,
-            12,
-            30,
-        ]
+        assert _read_ids(spark, table) == [4, 12, 30]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-@pytest.mark.parametrize(
-    ("table_format", "writer_op", "commit_op"),
-    [
-        ("delta", "DeltaWriterExec", "DeltaCommitExec"),
-        ("iceberg", "IcebergWriterExec", "IcebergCommitExec"),
-    ],
-)
+@_LAKEHOUSE_FORMATS
 def test_multi_partition_lakehouse_writes_keep_exact_stage_topology(
     spark, observer_spark, session_id, shuffle_backend, tmp_path, table_format, writer_op, commit_op
 ):
@@ -427,7 +404,6 @@ def test_multi_partition_lakehouse_writes_keep_exact_stage_topology(
             commit_op=commit_op,
             expected_stages=_single_stage_write_topology(shuffle_backend, 4),
         )
-        rows = [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()]
-        assert rows == list(range(8))
+        assert _read_ids(spark, table) == list(range(8))
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
