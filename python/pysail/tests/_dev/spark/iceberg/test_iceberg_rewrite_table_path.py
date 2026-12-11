@@ -536,7 +536,7 @@ def test_rewrite_table_path_missing_historical_metadata_log_file(spark, tmp_path
 
         # Matching Apache Iceberg RewriteTablePathSparkAction, full rewrite fails when a referenced
         # metadata_log version file is missing on disk.
-        with pytest.raises(Exception, match="Version file .* doesn't exist"):
+        with pytest.raises(Exception, match=r"Version file .* doesn't exist"):
             spark.sql(
                 f"""
                 CALL system.rewrite_table_path(

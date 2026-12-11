@@ -1001,10 +1001,10 @@ def test_create_changelog_view_compute_updates_pure_delete_duplicate_identifiers
         """
     )
     try:
-        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (1, 'b'), (2, 'c')")
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (1, 'b'), (2, 'c')")  # noqa: S608
         s1 = _snapshots(spark, table_name)[-1].snapshot_id
         # Pure DELETE of duplicate identifier rows (del_count=2, ins_count=0) must succeed and emit DELETE rows.
-        spark.sql(f"DELETE FROM {table_name} WHERE id = 1")
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 1")  # noqa: S608
         s2 = _snapshots(spark, table_name)[-1].snapshot_id
 
         spark.sql(
@@ -1027,9 +1027,9 @@ def test_create_changelog_view_compute_updates_pure_delete_duplicate_identifiers
         ]
 
         # Updating duplicate identifier rows (del_count > 0 and ins_count > 0 with count > 1) must still fail.
-        spark.sql(f"INSERT INTO {table_name} VALUES (3, 'x'), (3, 'y')")
+        spark.sql(f"INSERT INTO {table_name} VALUES (3, 'x'), (3, 'y')")  # noqa: S608
         s3 = _snapshots(spark, table_name)[-1].snapshot_id
-        spark.sql(f"UPDATE {table_name} SET val = 'z' WHERE id = 3")
+        spark.sql(f"UPDATE {table_name} SET val = 'z' WHERE id = 3")  # noqa: S608
         s4 = _snapshots(spark, table_name)[-1].snapshot_id
         spark.sql(
             f"""
