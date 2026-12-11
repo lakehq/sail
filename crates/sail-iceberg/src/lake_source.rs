@@ -393,57 +393,7 @@ impl LakeSource for IcebergLakeSource {
             catalog_managed_iceberg_from_options(&info.options),
         )?;
         let table = Table::load_with_session(ctx, table_url, metadata_location).await?;
-        let metadata = table.metadata();
-        let mut properties = metadata.properties.clone();
-        let file_format = properties
-            .get("write.format.default")
-            .map(String::as_str)
-            .unwrap_or("parquet");
-        properties.insert("format".to_string(), format!("iceberg/{file_format}"));
-        properties.insert(
-            "format-version".to_string(),
-            (metadata.format_version as u8).to_string(),
-        );
-        properties.insert(
-            "current-snapshot-id".to_string(),
-            metadata
-                .current_snapshot()
-                .map(|snapshot| snapshot.snapshot_id().to_string())
-                .unwrap_or_else(|| "none".to_string()),
-        );
-        // These properties describe the schema and sort order, not user properties.
-        properties.remove("sort-order");
-        properties.remove("identifier-fields");
-        let schema = metadata.current_schema().ok_or_else(|| {
-            DataFusionError::Plan("Iceberg table has no current schema".to_string())
-        })?;
-        if let Some(order) = metadata
-            .sort_orders
-            .iter()
-            .find(|order| order.order_id == i64::from(metadata.default_sort_order_id.unwrap_or(0)))
-            && !order.is_unsorted()
-        {
-            properties.insert(
-                "sort-order".to_string(),
-                describe_sort_order(order, schema)?,
-            );
-        }
-        let mut identifiers = schema
-            .identifier_field_ids()
-            .map(|id| {
-                schema.name_by_field_id(id).ok_or_else(|| {
-                    DataFusionError::Plan(format!("Iceberg identifier field {id} does not exist"))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if !identifiers.is_empty() {
-            identifiers.sort_unstable();
-            properties.insert(
-                "identifier-fields".to_string(),
-                format!("[{}]", identifiers.join(",")),
-            );
-        }
-        Ok(properties.into_iter().collect())
+        spark_table_properties(table.metadata())
     }
 
     async fn infer_table_metadata(
@@ -476,7 +426,16 @@ impl LakeSource for IcebergLakeSource {
         };
         Ok(Some(LakeSourceMetadata {
             schema: Arc::new(schema),
-            properties: metadata.properties.clone().into_iter().collect(),
+            properties: if matches!(request, TableMetadataRequest::Schema { extended: true }) {
+                spark_table_properties(metadata)?
+            } else {
+                metadata
+                    .properties
+                    .get("comment")
+                    .map(|comment| ("comment".to_owned(), comment.clone()))
+                    .into_iter()
+                    .collect()
+            },
             partition_by,
         }))
     }
@@ -823,6 +782,59 @@ impl UserDefinedLogicalNodeCore for IcebergWriteNode {
             schema: self.schema.clone(),
         })
     }
+}
+
+fn spark_table_properties(metadata: &TableMetadata) -> Result<Vec<(String, String)>> {
+    let mut properties = metadata.properties.clone();
+    let file_format = properties
+        .get("write.format.default")
+        .map(String::as_str)
+        .unwrap_or("parquet");
+    properties.insert("format".to_string(), format!("iceberg/{file_format}"));
+    properties.insert(
+        "format-version".to_string(),
+        (metadata.format_version as u8).to_string(),
+    );
+    properties.insert(
+        "current-snapshot-id".to_string(),
+        metadata
+            .current_snapshot()
+            .map(|snapshot| snapshot.snapshot_id().to_string())
+            .unwrap_or_else(|| "none".to_string()),
+    );
+    // These properties describe the schema and sort order, not user properties.
+    properties.remove("sort-order");
+    properties.remove("identifier-fields");
+    let schema = metadata
+        .current_schema()
+        .ok_or_else(|| DataFusionError::Plan("Iceberg table has no current schema".to_string()))?;
+    if let Some(order) = metadata
+        .sort_orders
+        .iter()
+        .find(|order| order.order_id == i64::from(metadata.default_sort_order_id.unwrap_or(0)))
+        && !order.is_unsorted()
+    {
+        properties.insert(
+            "sort-order".to_string(),
+            describe_sort_order(order, schema)?,
+        );
+    }
+    let mut identifiers = schema
+        .identifier_field_ids()
+        .map(|id| {
+            schema.name_by_field_id(id).ok_or_else(|| {
+                DataFusionError::Plan(format!("Iceberg identifier field {id} does not exist"))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !identifiers.is_empty() {
+        identifiers.sort_unstable();
+        properties.insert(
+            "identifier-fields".to_string(),
+            format!("[{}]", identifiers.join(",")),
+        );
+    }
+    Ok(properties.into_iter().collect())
 }
 
 fn describe_sort_order(order: &SortOrder, schema: &Schema) -> Result<String> {
@@ -1826,7 +1838,9 @@ fn catalog_partition_columns(
     for field in spec.fields() {
         match field.transform {
             Transform::Void => continue,
-            Transform::Unknown if request == Some(TableMetadataRequest::Schema) => continue,
+            Transform::Unknown if matches!(request, Some(TableMetadataRequest::Schema { .. })) => {
+                continue;
+            }
             _ => {}
         }
         if request == Some(TableMetadataRequest::ListColumns) {

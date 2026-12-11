@@ -6,7 +6,7 @@ use datafusion::execution::TaskContext;
 use sail_cache::scope::{ListingCacheInvalidation, ListingCacheScope};
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
-use sail_common_datafusion::catalog::display::TableListing;
+use sail_common_datafusion::catalog::display::{PropertyRedaction, TableListing};
 use sail_common_datafusion::catalog::{
     FunctionStatus, LakehouseExecutionContext, LakehouseOperation, PartitionTransform,
     TableAccessCleanupGuard, TableKind,
@@ -130,6 +130,8 @@ pub enum CatalogCommand {
     ShowTableExtended {
         database: Vec<String>,
         pattern: String,
+        #[serde(default)]
+        redaction: PropertyRedaction,
     },
     ShowFunctions {
         database: Vec<String>,
@@ -216,6 +218,8 @@ pub enum CatalogCommand {
     DescribeTable {
         table: Vec<String>,
         extended: bool,
+        #[serde(default)]
+        redaction: PropertyRedaction,
     },
     TruncateTable {
         table: Vec<String>,
@@ -749,7 +753,12 @@ impl CatalogCommand {
                     .collect::<Vec<_>>();
                 ArrowSerializer::default().build_record_batch(&rows)?
             }
-            CatalogCommand::ShowTableExtended { database, pattern } => {
+            CatalogCommand::ShowTableExtended {
+                database,
+                pattern,
+                redaction,
+            } => {
+                let redactor = redaction.compile()?;
                 let rows = manager
                     .list_tables_and_views(&database, Some(pattern.as_str()))
                     .await?;
@@ -760,14 +769,14 @@ impl CatalogCommand {
                         ctx,
                         manager,
                         &mut row,
-                        TableMetadataRequest::Schema,
+                        TableMetadataRequest::Schema { extended: true },
                     )
                     .await?;
                     out.push(ShowTableExtendedRow {
                         database: quote_names_if_needed(&row.database),
                         table_name: row.name.clone(),
                         is_temporary: row.kind.is_temporary(),
-                        information: row.show_table_extended_information(formatter)?,
+                        information: row.show_table_extended_information(formatter, &redactor)?,
                     });
                 }
                 ArrowSerializer::default().build_record_batch(&out)?
@@ -1277,13 +1286,17 @@ impl CatalogCommand {
                 let rows = table_status.kind.columns();
                 display.table_columns().to_record_batch(rows)?
             }
-            CatalogCommand::DescribeTable { table, extended } => {
+            CatalogCommand::DescribeTable {
+                table,
+                extended,
+                redaction,
+            } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
                 hydrate_lakehouse_table_metadata(
                     ctx,
                     manager,
                     &mut table_status,
-                    TableMetadataRequest::Schema,
+                    TableMetadataRequest::Schema { extended },
                 )
                 .await?;
                 let formatter = service.plan_formatter();
@@ -1336,7 +1349,9 @@ impl CatalogCommand {
                         comment: None,
                     });
 
-                    for (key, value) in table_status.describe_extended_metadata() {
+                    for (key, value) in
+                        table_status.describe_extended_metadata(&redaction.compile()?)?
+                    {
                         rows.push(DescribeTableRow {
                             col_name: key,
                             data_type: value,
@@ -1925,6 +1940,9 @@ async fn hydrate_lakehouse_table_metadata(
             .find(|(key, _)| key == "comment")
             .map(|(_, value)| value.clone());
         *properties = metadata.properties;
+        properties.retain(|(key, _)| {
+            sail_common_datafusion::catalog::display::is_user_table_property(key)
+        });
         properties.sort();
     }
     if !include_columns {
@@ -4038,6 +4056,7 @@ mod tests {
 
         // Populated catalog columns must bypass storage inference.
         let _ = CatalogCommand::DescribeTable {
+            redaction: Default::default(),
             table: vec!["dbo".to_string(), "populated_cols".to_string()],
             extended: false,
         }
@@ -4056,6 +4075,7 @@ mod tests {
 
         // DESCRIBE TABLE recovers nested types, comments, and partition columns.
         let desc = CatalogCommand::DescribeTable {
+            redaction: Default::default(),
             table: vec!["dbo".to_string(), "empty_cols".to_string()],
             extended: true,
         }
@@ -4091,6 +4111,7 @@ mod tests {
         // SHOW TABLE EXTENDED hydrates empty-column tables and leaves populated ones untouched.
         let calls_before_show = calls.load(Ordering::SeqCst);
         let extended = CatalogCommand::ShowTableExtended {
+            redaction: Default::default(),
             database: vec!["dbo".to_string()],
             pattern: "*".to_string(),
         }

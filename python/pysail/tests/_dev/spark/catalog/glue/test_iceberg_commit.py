@@ -130,6 +130,35 @@ def test_glue_create_publishes_materialized_pointer(spark, tmp_path, moto_endpoi
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_glue_detailed_properties_match_spark_projection(spark, tmp_path):
+    table = "test_db.detailed_properties"
+    setting = "spark.sql.redaction.options.regex"
+    previous = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, "maskme")
+        spark.sql(
+            f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}' "
+            "TBLPROPERTIES ('format-version'='3', 'password'='dummy-value', 'custom'='maskme-value')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        expected = {row.key: row.value for row in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}
+        assert expected["format-version"] == "3"
+        assert expected["format"] == "iceberg/parquet"
+        assert expected["current-snapshot-id"].isdigit()
+        assert [expected[key] for key in ("password", "custom")] == ["*********(redacted)"] * 2
+        desc = spark.sql(f"DESCRIBE TABLE EXTENDED {table}").collect()
+        properties = next(row.data_type for row in desc if row.col_name == "Table Properties")
+        extended = spark.sql("SHOW TABLE EXTENDED IN test_db LIKE 'detailed_properties'").first().information
+        for key, value in expected.items():
+            assert f"{key}={value}" in properties
+            assert f"{key}={value}" in extended
+        assert "dummy-value" not in properties + extended
+        assert "maskme-value" not in properties + extended
+    finally:
+        spark.conf.set(setting, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_glue_iceberg_metadata_scan_option_is_per_read(spark, tmp_path, capsys):
     table = "test_db.scan_option"
     try:

@@ -274,10 +274,10 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             }
         }
         if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_REDACTION_OPTIONS_REGEX) {
-            output.redaction_options_regex = value.to_string();
+            output.property_redaction.options_regex = value.to_string();
         }
         if let Some(value) = config.get_option("spark.redaction.regex") {
-            output.redaction_regex = value.to_string();
+            output.property_redaction.regex = value.to_string();
         }
 
         if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_SHUFFLE_PARTITIONS) {

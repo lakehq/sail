@@ -23,7 +23,7 @@ use crate::lakerelation::LakeRelationProvider;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableMetadataRequest {
     Properties,
-    Schema,
+    Schema { extended: bool },
     ListColumns,
 }
 
