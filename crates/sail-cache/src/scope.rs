@@ -331,6 +331,17 @@ pub fn read_route_cache_policy_with_version<C: CacheScopeContext + ?Sized>(
     sample_read_policy(vended.as_deref(), object_store_url, path)
 }
 
+/// Returns `(policy_version, RouteCachePolicy)` for listing `prefix` in the object store at
+/// `object_store_url` in `ctx`, sampling `policy_version()` before `listing_route_cache_policy`.
+pub fn listing_route_cache_policy_with_version<C: CacheScopeContext + ?Sized>(
+    object_store_url: &ObjectStoreUrl,
+    ctx: &C,
+    prefix: &Path,
+) -> (u64, RouteCachePolicy) {
+    let vended = ctx.vended_object_stores();
+    sample_listing_policy(vended.as_deref(), object_store_url, prefix)
+}
+
 /// Returns `(policy_version, RouteCachePolicy, Option<Path>)` for `path` in the object store at
 /// `object_store_url` in `ctx`, sampling `policy_version()` before `read_route_cache_policy`.
 ///
@@ -1171,9 +1182,14 @@ struct ScopedParquetFileReader {
     range_cache: Option<Arc<MokaFileRangeCache>>,
 }
 
-fn should_bypass_range_cache(url: &ObjectStoreUrl) -> bool {
+fn should_bypass_range_cache(url: &ObjectStoreUrl, object_meta: &ObjectMeta) -> bool {
     let url = url.as_str();
-    url.starts_with("memory://") || url.starts_with("file://")
+    let has_object_validator = object_meta.e_tag.as_deref().is_some_and(|s| !s.is_empty())
+        || object_meta
+            .version
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+    url.starts_with("memory://") || url.starts_with("file://") || !has_object_validator
 }
 
 impl AsyncFileReader for ScopedParquetFileReader {
@@ -1182,7 +1198,7 @@ impl AsyncFileReader for ScopedParquetFileReader {
             let Some(cache) = self.range_cache.as_ref() else {
                 return self.inner.get_bytes(range).await;
             };
-            if should_bypass_range_cache(&self.scope.object_store_url) {
+            if should_bypass_range_cache(&self.scope.object_store_url, &self.object_meta) {
                 return self.inner.get_bytes(range).await;
             }
             let (pre_version, pre_policy, pre_cold) =
@@ -1227,7 +1243,9 @@ impl AsyncFileReader for ScopedParquetFileReader {
             let Some(cache) = self.range_cache.as_ref() else {
                 return self.inner.get_byte_ranges(ranges).await;
             };
-            if ranges.is_empty() || should_bypass_range_cache(&self.scope.object_store_url) {
+            if ranges.is_empty()
+                || should_bypass_range_cache(&self.scope.object_store_url, &self.object_meta)
+            {
                 return self.inner.get_byte_ranges(ranges).await;
             }
             let (pre_version, pre_policy, pre_cold) =
@@ -2633,7 +2651,7 @@ mod tests {
             assert_eq!(batch2, batch);
             assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_mixed);
 
-            // 3. Changed object metadata prevents reuse.
+            // 3. Changed object metadata (e_tag or version) prevents reuse.
             let mut changed_meta = meta.clone();
             changed_meta.e_tag = Some("new-etag".to_string());
             let mut changed_reader =
@@ -2643,6 +2661,69 @@ mod tests {
                 Bytes::from_static(b"0123")
             );
             assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_mixed + 1);
+
+            let mut versioned_meta = meta.clone();
+            versioned_meta.e_tag = None;
+            versioned_meta.version = Some("v1".to_string());
+            let mut versioned_reader_v1 = factory.create_reader(
+                0,
+                PartitionedFile::from(versioned_meta.clone()),
+                None,
+                &metrics,
+            )?;
+            assert_eq!(
+                versioned_reader_v1.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            let calls_after_v1 = get_calls.load(Ordering::SeqCst);
+            assert_eq!(
+                versioned_reader_v1.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_v1);
+            versioned_meta.version = Some("v2".to_string());
+            let mut versioned_reader_v2 =
+                factory.create_reader(0, PartitionedFile::from(versioned_meta), None, &metrics)?;
+            assert_eq!(
+                versioned_reader_v2.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_v1 + 1);
+
+            // 3b. Missing both e_tag and version (e.g. after cluster FileScanConfig proto
+            // serialization) bypasses the range cache so stale bytes are never served.
+            let mut unvalidated_meta = meta.clone();
+            unvalidated_meta.e_tag = None;
+            unvalidated_meta.version = None;
+            let calls_before_unvalidated = get_calls.load(Ordering::SeqCst);
+            let mut unvalidated_reader = factory.create_reader(
+                0,
+                PartitionedFile::from(unvalidated_meta.clone()),
+                None,
+                &metrics,
+            )?;
+            assert_eq!(
+                unvalidated_reader.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(
+                unvalidated_reader.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(
+                get_calls.load(Ordering::SeqCst),
+                calls_before_unvalidated + 2
+            );
+            let batch_unvalidated = unvalidated_reader.get_byte_ranges(vec![0..4, 4..8]).await?;
+            assert_eq!(
+                batch_unvalidated,
+                vec![Bytes::from_static(b"0123"), Bytes::from_static(b"4567")]
+            );
+            let calls_after_unvalidated_batch = get_calls.load(Ordering::SeqCst);
+            assert!(calls_after_unvalidated_batch > calls_before_unvalidated + 2);
+            let batch_unvalidated_2 = unvalidated_reader.get_byte_ranges(vec![0..4, 4..8]).await?;
+            assert_eq!(batch_unvalidated_2, batch_unvalidated);
+            assert!(get_calls.load(Ordering::SeqCst) > calls_after_unvalidated_batch);
 
             // 4. Route rotation during a miss discards earlier hits and refetches the full batch.
             let registry = Arc::new(DefaultObjectStoreRegistry::new());
@@ -2750,16 +2831,43 @@ mod tests {
     }
 
     #[test]
-    fn file_range_cache_bypasses_local_and_memory_stores() -> Result<()> {
-        assert!(should_bypass_range_cache(&ObjectStoreUrl::parse(
-            "file:///"
-        )?));
-        assert!(should_bypass_range_cache(&ObjectStoreUrl::parse(
-            "memory:///"
-        )?));
-        assert!(!should_bypass_range_cache(&ObjectStoreUrl::parse(
-            "s3://bucket/"
-        )?));
+    fn file_range_cache_bypasses_local_memory_and_unvalidated_objects() -> Result<()> {
+        let with_etag = ObjectMeta {
+            location: Path::from("warehouse/t/part-0.parquet"),
+            last_modified: chrono::Utc::now(),
+            size: 16,
+            e_tag: Some("etag-1".to_string()),
+            version: None,
+        };
+        let with_version = ObjectMeta {
+            e_tag: None,
+            version: Some("v1".to_string()),
+            ..with_etag.clone()
+        };
+        let unvalidated = ObjectMeta {
+            e_tag: None,
+            version: None,
+            ..with_etag.clone()
+        };
+        let empty_validators = ObjectMeta {
+            e_tag: Some(String::new()),
+            version: Some(String::new()),
+            ..with_etag.clone()
+        };
+
+        let s3 = ObjectStoreUrl::parse("s3://bucket/")?;
+        assert!(should_bypass_range_cache(
+            &ObjectStoreUrl::parse("file:///")?,
+            &with_etag
+        ));
+        assert!(should_bypass_range_cache(
+            &ObjectStoreUrl::parse("memory:///")?,
+            &with_etag
+        ));
+        assert!(!should_bypass_range_cache(&s3, &with_etag));
+        assert!(!should_bypass_range_cache(&s3, &with_version));
+        assert!(should_bypass_range_cache(&s3, &unvalidated));
+        assert!(should_bypass_range_cache(&s3, &empty_validators));
         Ok(())
     }
 }
