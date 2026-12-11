@@ -263,15 +263,18 @@ impl ScanByDataFilesState {
             table_reference: None,
         };
         let object_store_url = self.object_store_url()?;
-        let reader = Arc::new(ScopedParquetFileReaderFactory::new(
-            store,
-            &object_store_url,
-            &self.context,
-            self.context
-                .runtime_env()
-                .cache_manager
-                .get_file_metadata_cache(),
-        ));
+        let reader = Arc::new(
+            ScopedParquetFileReaderFactory::new(
+                store,
+                &object_store_url,
+                &self.context,
+                self.context
+                    .runtime_env()
+                    .cache_manager
+                    .get_file_metadata_cache(),
+            )
+            .with_immutable_files(true),
+        );
         let source = with_parquet_options(
             ParquetSource::new(table_schema),
             crate::datasource::parquet::parquet_options(
@@ -550,7 +553,8 @@ impl ScanByDataFilesState {
             object_store_url,
             context,
             Arc::clone(&metadata_cache),
-        );
+        )
+        .with_immutable_files(true);
         let file_groups = load_parquet_scan_metadata(
             file_groups,
             &object_store,
@@ -564,12 +568,15 @@ impl ScanByDataFilesState {
                 .into(),
         )
         .await?;
-        let reader_factory = Arc::new(ScopedParquetFileReaderFactory::new(
-            object_store,
-            object_store_url,
-            context,
-            metadata_cache,
-        ));
+        let reader_factory = Arc::new(
+            ScopedParquetFileReaderFactory::new(
+                object_store,
+                object_store_url,
+                context,
+                metadata_cache,
+            )
+            .with_immutable_files(true),
+        );
         let mut parquet_source =
             with_parquet_options(ParquetSource::new(Arc::clone(file_schema)), parquet_options)
                 .with_parquet_file_reader_factory(reader_factory);

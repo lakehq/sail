@@ -51,6 +51,8 @@ pub fn partitioned_file_from_action(
             ))
         })?;
 
+    let mut extensions = Extensions::default();
+    extensions.insert(sail_common_datafusion::scan::ImmutableParquetFile);
     Ok(PartitionedFile {
         object_meta: ObjectMeta {
             last_modified,
@@ -60,7 +62,7 @@ pub fn partitioned_file_from_action(
             version: None,
         },
         partition_values,
-        extensions: Extensions::default(),
+        extensions,
         range: None,
         statistics: None,
         ordering: None,
