@@ -528,7 +528,10 @@ pub(crate) async fn commit_snapshot_operation(
         match prepared_metadata.write(&store_context).await {
             Ok(MetadataWriteOutcome::Written) => {
                 if use_metadata_location_fallback {
-                    cleanup.register(prepared_metadata.path().clone());
+                    cleanup.register_at(
+                        std::sync::Arc::clone(prepared_metadata.target_store(&store_context)),
+                        prepared_metadata.path().clone(),
+                    );
                 }
             }
             Ok(MetadataWriteOutcome::Conflict) => {
@@ -693,7 +696,17 @@ fn validate_expiration_binding(
     fresh: &sail_catalog::lakehouse::LakehouseResolvedTable,
 ) -> Result<()> {
     validate_expiration_context(&expected.execution, &fresh.execution)?;
-    if expected.status.location != fresh.status.location {
+    if expected
+        .status
+        .location
+        .as_deref()
+        .map(crate::procedure::expire_snapshots::strip_trailing_slashes)
+        != fresh
+            .status
+            .location
+            .as_deref()
+            .map(crate::procedure::expire_snapshots::strip_trailing_slashes)
+    {
         return plan_err!("Iceberg expiration catalog storage location changed");
     }
     Ok(())
@@ -729,7 +742,12 @@ fn validate_expiration_response(
                 .map_err(|error| DataFusionError::External(Box::new(error)))?,
         )
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        if current.table_uuid != base.table_uuid || current.location != base.location {
+        if current.table_uuid != base.table_uuid
+            || !crate::procedure::expire_snapshots::same_table_location(
+                &current.location,
+                &base.location,
+            )
+        {
             return plan_err!("Expiration response changed the table identity");
         }
         use crate::spec::TableUpdate;

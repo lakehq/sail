@@ -1083,7 +1083,7 @@ def test_glue_iceberg_table_input_matches_iceberg_java(
         assert "EXTERNAL" not in params
         assert "classification" not in params
         assert "comment" not in params
-        assert params["metadata_location"].startswith(f"{db_location}/{table}/metadata/")
+        assert params["metadata_location"].startswith(f"{meta_location}/")
 
         sd = stored["StorageDescriptor"]
         assert sd["Location"] == f"{db_location}/{table}"
@@ -1106,12 +1106,36 @@ def test_glue_iceberg_table_input_matches_iceberg_java(
         assert metadata["properties"].get("comment") == "orders table"
 
         registered = f"{database}.registered"
-        spark.sql(f"CREATE TABLE {registered} USING ICEBERG LOCATION '{db_location}/{table}'")
+        spark.sql(
+            f"CALL system.register_table(table => '{registered}', metadata_file => '{params['metadata_location']}')"
+        )
         adopted = _glue_client(moto_endpoint).get_table(DatabaseName=database, Name="registered")["Table"]
         assert adopted["Description"] == "orders table"
         assert adopted["StorageDescriptor"]["AdditionalLocations"] == [data_location, meta_location]
         assert adopted["Parameters"]["metadata_location"] == params["metadata_location"]
         spark.sql(f"DROP TABLE {registered}")
+
+        # Verify path-based adoption when metadata lives under the default table metadata directory.
+        default_table = f"{database}.orders_default"
+        default_loc = (tmp_path / "default_table").as_uri()
+        spark.sql(
+            f"""
+            CREATE TABLE {default_table} (id BIGINT NOT NULL)
+            USING ICEBERG
+            LOCATION '{default_loc}'
+            COMMENT 'default table'
+            TBLPROPERTIES ('write.data.path' = '{data_location}')
+            """
+        )
+        default_meta = _metadata_location(moto_endpoint, database, "orders_default")
+        assert default_meta.startswith(f"{default_loc}/metadata/")
+        spark.sql(f"CREATE TABLE {registered} USING ICEBERG LOCATION '{default_loc}'")
+        adopted_default = _glue_client(moto_endpoint).get_table(DatabaseName=database, Name="registered")["Table"]
+        assert adopted_default["Description"] == "default table"
+        assert adopted_default["StorageDescriptor"]["AdditionalLocations"] == [data_location]
+        assert adopted_default["Parameters"]["metadata_location"] == default_meta
+        spark.sql(f"DROP TABLE {registered}")
+        spark.sql(f"DROP TABLE {default_table}")
 
         # External clients can store the location properties only in Iceberg metadata.
         _update_glue_parameters(
@@ -1432,3 +1456,34 @@ def test_glue_iceberg_registration_outcomes(spark, moto_endpoint, tmp_path, faul
             proxy.shutdown()
             thread.join()
             spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_glue_iceberg_metadata_tables_and_write_metadata_path(spark, moto_endpoint, tmp_path):
+    name = "meta_tables_and_path"
+    table = f"test_db.{name}"
+    location = (tmp_path / "table").as_uri()
+    meta_path = (tmp_path / "custom_meta").as_uri()
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {table} (id INT, val STRING)
+            USING iceberg
+            LOCATION '{location}'
+            TBLPROPERTIES ('write.metadata.path' = '{meta_path}')
+            """
+        )
+        pointer0 = _metadata_location(moto_endpoint, "test_db", name)
+        assert pointer0.startswith(meta_path), pointer0
+
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
+        pointer1 = _metadata_location(moto_endpoint, "test_db", name)
+        assert pointer1.startswith(meta_path), pointer1
+        assert pointer1 != pointer0
+
+        assert spark.sql(f"SELECT count(*) FROM {table}.snapshots").first()[0] == 1
+        assert spark.sql(f"SELECT count(*) FROM {table}.history").first()[0] == 1
+        assert spark.sql(f"SELECT count(*) FROM {table}.files").first()[0] == 1
+        assert spark.sql(f"SELECT count(*) FROM {table}.manifests").first()[0] == 1
+        assert spark.sql(f"SELECT count(*) FROM {table}.refs").first()[0] >= 1
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

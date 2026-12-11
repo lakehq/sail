@@ -797,6 +797,9 @@ impl IcebergRestCatalogProvider {
                     quote_name_if_needed(table),
                     self.sanitized_api_error(&error)
                 );
+                if error.status() == Some(reqwest::StatusCode::BAD_REQUEST) {
+                    return CatalogError::InvalidArgument(message);
+                }
                 Self::map_http_status_error(error.status(), message)
             })?;
         if self.options.vended_credentials && access_delegation.is_some() {
@@ -812,7 +815,7 @@ impl IcebergRestCatalogProvider {
         error_type: &str,
     ) -> Option<CatalogError> {
         match error_type.trim() {
-            "NoSuchTableException" => Some(CatalogError::NotFound(
+            "NoSuchTableException" | "EntityNotFoundException" => Some(CatalogError::NotFound(
                 CatalogObject::Table,
                 format!(
                     "{}.{}",
@@ -1521,7 +1524,7 @@ impl IcebergRestCatalogProvider {
         .await?
         .map(|response| response.inner)
         .map_err(|e| match e.status().map(|status| status.as_u16()) {
-            Some(405 | 501) => CatalogError::NotSupported("get view".to_string()),
+            Some(405 | 406 | 501) => CatalogError::NotSupported("get view".to_string()),
             Some(404) => CatalogError::NotFound(
                 CatalogObject::View,
                 format!(
@@ -2100,14 +2103,15 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 // which applies the canonical if_exists handling below.
                 Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
                 // The views endpoint is optional in the Iceberg REST spec, so a catalog
-                // that does not implement it answers 405 or 501. There are then no views
+                // that does not implement it answers 405, 406, or 501. There are then no views
                 // to cascade, so tolerate it and continue to the namespace drop. The tables
                 // endpoint is mandatory, so the list_tables arm above does not tolerate these
-                // statuses and a 405 or 501 there is surfaced as a genuine failure.
+                // statuses and a 405, 406, or 501 there is surfaced as a genuine failure.
                 Err(e)
                     if matches!(
                         e.status(),
                         Some(reqwest::StatusCode::METHOD_NOT_ALLOWED)
+                            | Some(reqwest::StatusCode::NOT_ACCEPTABLE)
                             | Some(reqwest::StatusCode::NOT_IMPLEMENTED)
                     ) => {}
                 Err(e) => {
@@ -3255,6 +3259,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 e if matches!(
                     e.status(),
                     Some(reqwest::StatusCode::METHOD_NOT_ALLOWED)
+                        | Some(reqwest::StatusCode::NOT_ACCEPTABLE)
                         | Some(reqwest::StatusCode::NOT_IMPLEMENTED)
                 ) =>
                 {
@@ -4781,18 +4786,80 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_views_unsupported_endpoint() {
+        for status in [405, 406, 501] {
+            let ctx = TestContext::new(None).await;
+
+            Mock::given(method("GET"))
+                .and(path(ctx.path("/namespaces/ns1/views")))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&ctx.server)
+                .await;
+
+            let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+            let error = ctx.catalog.list_views(&namespace).await.unwrap_err();
+
+            assert!(matches!(error, CatalogError::NotSupported(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_view_unsupported_406() {
         let ctx = TestContext::new(None).await;
 
         Mock::given(method("GET"))
-            .and(path(ctx.path("/namespaces/ns1/views")))
-            .respond_with(ResponseTemplate::new(405))
+            .and(path(ctx.path("/namespaces/ns1/views/v1")))
+            .respond_with(ResponseTemplate::new(406))
             .mount(&ctx.server)
             .await;
 
         let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
-        let error = ctx.catalog.list_views(&namespace).await.unwrap_err();
+        let error = ctx.catalog.get_view(&namespace, "v1").await.unwrap_err();
 
         assert!(matches!(error, CatalogError::NotSupported(_)));
+    }
+
+    #[tokio::test]
+    async fn test_get_table_glue_rest_error_mapping() {
+        let ctx = TestContext::new(None).await;
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1/tables/missing")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 404,
+                    "type": "EntityNotFoundException",
+                    "message": "Table missing not found."
+                }
+            })))
+            .mount(&ctx.server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1%1Ftbl1/tables/snapshots")))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "type": "IllegalArgumentException",
+                    "message": "Invalid namespace name."
+                }
+            })))
+            .mount(&ctx.server)
+            .await;
+
+        let db1 = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let missing_err = ctx.catalog.get_table(&db1, "missing").await.unwrap_err();
+        assert!(matches!(
+            missing_err,
+            CatalogError::NotFound(CatalogObject::Table, _)
+        ));
+
+        let nested = Namespace::try_from(vec!["db1".to_string(), "tbl1".to_string()]).unwrap();
+        let invalid_err = ctx
+            .catalog
+            .get_table(&nested, "snapshots")
+            .await
+            .unwrap_err();
+        assert!(matches!(invalid_err, CatalogError::InvalidArgument(_)));
     }
 
     async fn test_drop_database_impl(name: Option<&str>) {

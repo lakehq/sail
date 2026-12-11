@@ -614,10 +614,7 @@ impl LakeSource for IcebergLakeSource {
             )
             .await?
         };
-        let metadata_location = table_url
-            .join(&bootstrap.metadata_file)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .to_string();
+        let metadata_location = bootstrap.metadata_location;
 
         Ok(LakeSourceCreateTableResult {
             iceberg_display: Some(Box::new(crate::catalog_support::table_display(

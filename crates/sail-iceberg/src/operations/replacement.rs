@@ -6,7 +6,6 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::Schema as ArrowSchema;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
-use object_store::ObjectStoreExt;
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{
     LakehouseCapability, PublishIcebergTableMode, PublishIcebergTableRequest,
@@ -648,7 +647,7 @@ async fn commit_metadata_location_cas_replacement(
         Err(error) => {
             if replacing_existing && is_definitely_unpublished_catalog_error(&error) {
                 snapshot.publication_did_not_happen();
-                let _ = store.prefixed.delete(publication.path()).await;
+                let _ = publication.delete(store).await;
                 snapshot.cleanup().await;
             }
             Err(replacement_catalog_error(error))
@@ -1459,7 +1458,7 @@ pub(crate) async fn commit_empty_replacement(
                 Ok(()) => Ok(()),
                 Err(error) => {
                     if replacing_existing && is_definitely_unpublished_catalog_error(&error) {
-                        let _ = store.prefixed.delete(publication.path()).await;
+                        let _ = publication.delete(&store).await;
                     }
                     Err(replacement_catalog_error(error))
                 }

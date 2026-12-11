@@ -24,6 +24,14 @@ pub(crate) fn resolve_data_location_from_property_value(
     value: Option<&str>,
     table_url: &Url,
 ) -> Result<Option<Url>> {
+    resolve_storage_location_from_property_value("data", value, table_url)
+}
+
+fn resolve_storage_location_from_property_value(
+    kind: &str,
+    value: Option<&str>,
+    table_url: &Url,
+) -> Result<Option<Url>> {
     let Some(raw) = value.map(str::trim) else {
         return Ok(None);
     };
@@ -32,31 +40,42 @@ pub(crate) fn resolve_data_location_from_property_value(
     }
 
     let normalized_path = raw.replace('\\', "/");
-    let mut data_url = match (
+    let mut resolved_url = match (
         crate::utils::parse_absolute_url(raw),
         crate::utils::file_url_from_absolute_path(&normalized_path),
     ) {
         (Some(property_url), _) => property_url,
         (None, Some(file_url)) => file_url,
         (None, None) => table_url.join(&normalized_path).map_err(|error| {
-            DataFusionError::Plan(format!("Invalid Iceberg data path: {error}"))
+            DataFusionError::Plan(format!("Invalid Iceberg {kind} path: {error}"))
         })?,
     };
 
     let schemes_are_compatible =
-        sail_common_datafusion::catalog::canonical_storage_scheme(data_url.scheme())
+        sail_common_datafusion::catalog::canonical_storage_scheme(resolved_url.scheme())
             == sail_common_datafusion::catalog::canonical_storage_scheme(table_url.scheme());
-    if !schemes_are_compatible || data_url.authority() != table_url.authority() {
+    if !schemes_are_compatible || resolved_url.authority() != table_url.authority() {
         return Err(DataFusionError::Plan(format!(
-            "Iceberg data path {data_url} must use the same object store as table location \
+            "Iceberg {kind} path {resolved_url} must use the same object store as table location \
              {table_url}"
         )));
     }
 
-    if !data_url.path().ends_with('/') {
-        data_url.set_path(&format!("{}/", data_url.path()));
+    if !resolved_url.path().ends_with('/') {
+        resolved_url.set_path(&format!("{}/", resolved_url.path()));
     }
-    Ok(Some(data_url))
+    Ok(Some(resolved_url))
+}
+
+pub(crate) fn resolve_metadata_location_from_properties(
+    properties: &HashMap<String, String>,
+    table_url: &Url,
+) -> Result<Option<Url>> {
+    resolve_storage_location_from_property_value(
+        "metadata",
+        properties.get("write.metadata.path").map(String::as_str),
+        table_url,
+    )
 }
 
 pub(crate) fn resolve_data_location_from_properties(

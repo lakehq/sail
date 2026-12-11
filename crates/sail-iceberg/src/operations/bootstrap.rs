@@ -48,6 +48,7 @@ pub enum NewTableMetadataStyle {
 pub struct BootstrapResult {
     pub table_metadata: TableMetadata,
     pub metadata_file: String,
+    pub metadata_location: String,
 }
 
 struct PreparedMetadataVersion {
@@ -129,6 +130,7 @@ async fn publish_metadata_version(
     Ok(BootstrapResult {
         table_metadata,
         metadata_file: publication.path().to_string(),
+        metadata_location: publication.location().to_string(),
     })
 }
 
