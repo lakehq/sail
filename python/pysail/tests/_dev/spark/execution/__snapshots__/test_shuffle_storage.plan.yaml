@@ -450,6 +450,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[(#13@0, asc)], dist_by=SinglePartition
       SortPreservingMergeExec: [#13@0 ASC]

@@ -628,6 +628,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -1239,6 +1242,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -1865,6 +1871,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -2785,6 +2794,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -3519,6 +3531,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#12@0, asc), (#13@1, asc)], dist_by=SinglePartition
@@ -4083,6 +4098,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#3@0, asc)], dist_by=SinglePartition
@@ -4613,6 +4631,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -5191,6 +5212,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -5798,6 +5822,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#8@0, asc)], dist_by=SinglePartition
@@ -6362,6 +6389,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#5@0, asc)], dist_by=SinglePartition
@@ -6898,6 +6928,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -7494,6 +7527,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -8072,6 +8108,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -8635,6 +8674,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -9181,6 +9223,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -9753,6 +9798,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -10382,6 +10430,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#7@0, asc)], dist_by=SinglePartition
@@ -10989,6 +11040,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -11550,6 +11604,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -12091,6 +12148,9 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(CASE WHEN scalar_subquery(<pending>) = 2 THEN #2@0 ELSE negative(#2@0) END, desc)], dist_by=SinglePartition
@@ -12612,6 +12672,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -13146,6 +13209,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -13684,6 +13750,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -14250,6 +14319,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
