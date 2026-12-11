@@ -467,33 +467,9 @@ impl LakeSource for IcebergLakeSource {
             let schema = metadata
                 .current_schema()
                 .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
-            if request == TableMetadataRequest::ListColumns
-                && let Some(spec) = metadata.default_partition_spec()
-            {
-                // Spark listColumns accepts top-level identities and one bucket transform.
-                let mut has_bucket = false;
-                for field in spec.fields() {
-                    use crate::spec::Transform;
-                    match field.transform {
-                        Transform::Void => {}
-                        Transform::Identity
-                            if schema.as_struct().field_by_id(field.source_id).is_some() => {}
-                        Transform::Bucket(_) if !has_bucket => has_bucket = true,
-                        Transform::Bucket(_) => {
-                            return plan_err!("listColumns with multiple bucket transforms");
-                        }
-                        transform => {
-                            return plan_err!(
-                                "Unsupported partition transform {transform} on field '{}' in listColumns",
-                                field.name
-                            );
-                        }
-                    }
-                }
-            }
             (
                 iceberg_schema_to_arrow(schema)?,
-                Some(partition_columns_from_table_metadata(metadata)?),
+                Some(catalog_partition_columns(metadata, Some(request))?),
             )
         } else {
             (ArrowSchema::empty(), None)
@@ -1824,6 +1800,15 @@ impl IcebergLakeSource {
 pub(crate) fn partition_columns_from_table_metadata(
     metadata: &TableMetadata,
 ) -> Result<Vec<CatalogPartitionField>> {
+    catalog_partition_columns(metadata, None)
+}
+
+fn catalog_partition_columns(
+    metadata: &TableMetadata,
+    request: Option<TableMetadataRequest>,
+) -> Result<Vec<CatalogPartitionField>> {
+    use crate::spec::Transform;
+
     let spec = match metadata.default_partition_spec() {
         Some(spec) => spec,
         None => return Ok(vec![]),
@@ -1837,9 +1822,29 @@ pub(crate) fn partition_columns_from_table_metadata(
     })?;
 
     let mut columns = Vec::with_capacity(spec.fields().len());
+    let mut has_bucket = false;
     for field in spec.fields() {
-        if field.transform == crate::spec::Transform::Void {
-            continue;
+        match field.transform {
+            Transform::Void => continue,
+            Transform::Unknown if request == Some(TableMetadataRequest::Schema) => continue,
+            _ => {}
+        }
+        if request == Some(TableMetadataRequest::ListColumns) {
+            // Spark listColumns accepts top-level identities and one bucket transform.
+            match field.transform {
+                Transform::Identity
+                    if schema.as_struct().field_by_id(field.source_id).is_some() => {}
+                Transform::Bucket(_) if !has_bucket => has_bucket = true,
+                Transform::Bucket(_) => {
+                    return plan_err!("listColumns with multiple bucket transforms");
+                }
+                transform => {
+                    return plan_err!(
+                        "Unsupported partition transform {transform} on field '{}' in listColumns",
+                        field.name
+                    );
+                }
+            }
         }
         let col_name = schema
             .name_by_field_id(field.source_id)

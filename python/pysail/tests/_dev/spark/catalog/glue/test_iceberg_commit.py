@@ -184,6 +184,11 @@ def test_table_listing_with_unknown_partition_transform(spark, moto_endpoint, tm
         assert next(t.description for t in spark.catalog.listTables("test_db") if t.name == "future_transform") == (
             "future transform"
         )
+        assert ("id", "int", None) in spark.sql(f"DESCRIBE TABLE {table}").collect()
+        extended = spark.sql("SHOW TABLE EXTENDED IN test_db LIKE 'future_transform'").first()
+        assert "id" in extended.information
+        with pytest.raises(Exception, match="partition transform"):
+            spark.catalog.listColumns(table)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
