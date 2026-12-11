@@ -22,7 +22,7 @@ use crate::resolver::state::{FieldInfo, PlanResolverState};
 
 /// Distinguish an absent root from a matching root whose extraction is not yet
 /// supported. The latter must still shadow deeper attributes.
-enum FieldResolution {
+pub(in crate::resolver) enum FieldResolution {
     Resolved(String, expr::Expr),
     Missing,
     Unsupported,
@@ -364,7 +364,7 @@ impl PlanResolver<'_> {
         })
     }
 
-    fn resolve_field_or_nested_field(
+    pub(in crate::resolver) fn resolve_field_or_nested_field(
         &self,
         name: &spec::ObjectName,
         plan_id: Option<i64>,
