@@ -19,10 +19,10 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
-    CreateFilePartitionOptions, CreateTableColumnOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions,
-    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace,
-    PartitionFileFormat, StageTableOptions, TableAlterations, TablePublication,
+    CreateFilePartitionOptions, CreateTableMetadataRequirement, CreateTableOptions,
+    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+    DropViewOptions, LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat,
+    StageTableOptions, TableAlterations, TablePublication,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
@@ -1215,7 +1215,10 @@ impl CatalogProvider for GlueCatalogProvider {
     }
 
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        vec![LakehouseCapability::CatalogManagedCreate]
+        vec![
+            LakehouseCapability::CatalogManagedCreate,
+            LakehouseCapability::IcebergTableDisplay,
+        ]
     }
 
     async fn create_database(
@@ -1620,6 +1623,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 migration_backup: None,
                 catalog_table,
                 authority: ReplacementAuthority::IcebergMetadataLocationCas {
+                    iceberg_display: None,
                     metadata_location,
                     ignore_if_exists: options.mode.ignore_if_exists(),
                     execution,
@@ -1670,6 +1674,7 @@ impl CatalogProvider for GlueCatalogProvider {
         publication.await?;
         let ReplacementAuthority::IcebergMetadataLocationCas {
             metadata_location: expected_metadata_location,
+            iceberg_display,
             ignore_if_exists,
             ..
         } = replacement.authority
@@ -1686,29 +1691,6 @@ impl CatalogProvider for GlueCatalogProvider {
         let database = Namespace::try_from(namespace)?;
         let database_name = Self::database_name(&database)?;
         let client = self.get_client().await?;
-        let columns: Vec<CreateTableColumnOptions> = replacement
-            .columns
-            .into_iter()
-            .map(|(name, data_type, nullable, metadata)| {
-                let comment = metadata.get("comment").cloned();
-                let default = metadata
-                    .get(
-                        sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
-                            .as_str(),
-                    )
-                    .cloned();
-                CreateTableColumnOptions {
-                    name,
-                    data_type,
-                    nullable,
-                    comment,
-                    default,
-                    generated_always_as: None,
-                    identity: None,
-                    metadata,
-                }
-            })
-            .collect();
         let new_metadata_location =
             sail_common_datafusion::catalog::managed::metadata_location_value(
                 replacement
@@ -1722,20 +1704,9 @@ impl CatalogProvider for GlueCatalogProvider {
                 )
             })?
             .to_string();
-        let comment = replacement
-            .properties
-            .iter()
-            .rev()
-            .find(|(key, _)| key == "comment")
-            .map(|(_, value)| value.clone());
-        let table_input = iceberg::build_iceberg_table_input(
-            table,
-            columns,
-            replacement.location,
-            comment,
-            replacement.properties,
-        )?;
-
+        let display = iceberg_display.ok_or_else(|| {
+            CatalogError::InvalidArgument("Missing Iceberg metadata for Glue publication".into())
+        })?;
         if replacement.existing {
             let expected = expected_metadata_location.ok_or_else(|| {
                 CatalogError::InvalidArgument(
@@ -1787,6 +1758,13 @@ impl CatalogProvider for GlueCatalogProvider {
                     current.unwrap_or_else(|| "<none>".to_string())
                 )));
             }
+            let table_input = iceberg::table_input_from_metadata(
+                table,
+                &display,
+                &new_metadata_location,
+                Some(&expected),
+                Some(&table_value),
+            )?;
             let mut update_table = client
                 .update_table()
                 .set_catalog_id(self.catalog_id())
@@ -1817,7 +1795,7 @@ impl CatalogProvider for GlueCatalogProvider {
                             let observed = output
                                 .table()
                                 .and_then(iceberg::observed_metadata_location);
-                            if observed.as_deref() == Some(new_metadata_location.as_str()) {
+                            if output.table().is_some_and(|table| iceberg::confirms_metadata_location(table, &new_metadata_location)) {
                                 Ok(())
                             } else if observed.as_deref() == Some(expected.as_str()) {
                                 if service_err.is_concurrent_modification_exception() {
@@ -1872,6 +1850,13 @@ impl CatalogProvider for GlueCatalogProvider {
                 }
             }
         } else {
+            let table_input = iceberg::table_input_from_metadata(
+                table,
+                &display,
+                &new_metadata_location,
+                None,
+                None,
+            )?;
             let result = iceberg::register_iceberg_table(
                 self,
                 client,
@@ -2412,17 +2397,41 @@ impl CatalogProvider for GlueCatalogProvider {
 
         let parameters = table_value.parameters().cloned().unwrap_or_default();
         let expected_metadata_location = iceberg::observed_metadata_location(&table_value);
-        let mut table_input = Self::table_input_with_parameters(&table_value, parameters)?;
-        for options in alterations.options {
-            managed_table::apply_alter_table_input(
+        let table_input = if let Some(display) = alterations.iceberg_display {
+            // The first change is the CAS pointer update. The remaining DDL is already
+            // reflected in the committed Iceberg metadata.
+            let Some(AlterTableOptions::SetTableProperties { properties }) =
+                alterations.options.first()
+            else {
+                return Err(CatalogError::Internal(
+                    "Missing Iceberg pointer update".into(),
+                ));
+            };
+            managed_table::validate_metadata_location_precondition(
                 &database_name,
                 table,
-                &mut table_input,
-                options,
-                alterations.schema_change.as_ref(),
-                alterations.properties.as_ref(),
+                &parameters,
+                properties,
             )?;
-        }
+            let next =
+                sail_common_datafusion::catalog::managed::metadata_location_update(properties)
+                    .ok_or_else(|| {
+                        CatalogError::Internal("Missing Iceberg metadata location".into())
+                    })?;
+            iceberg::table_input_from_metadata(
+                table,
+                &display,
+                next,
+                expected_metadata_location.as_deref(),
+                Some(&table_value),
+            )?
+        } else {
+            let mut input = Self::table_input_with_parameters(&table_value, parameters)?;
+            for options in alterations.options {
+                managed_table::apply_alter_table_input(&database_name, table, &mut input, options)?;
+            }
+            input
+        };
         let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
         let new_metadata_location = table_input.parameters().and_then(|parameters| {
             sail_common_datafusion::catalog::managed::metadata_location_value(
@@ -2477,7 +2486,7 @@ impl CatalogProvider for GlueCatalogProvider {
                             let observed = output
                                 .table()
                                 .and_then(iceberg::observed_metadata_location);
-                            if observed.as_deref() == Some(target_location) {
+                            if output.table().is_some_and(|table| iceberg::confirms_metadata_location(table, target_location)) {
                                 Ok(())
                             } else if service_err.is_concurrent_modification_exception() {
                                 Err(CatalogError::Conflict(format!(

@@ -654,6 +654,7 @@ fn validate_hive_options(options: CreateTableOptions) -> CatalogResult<Validated
         mode,
         properties,
         is_external,
+        iceberg_display: _,
         is_write_precondition: _,
     } = options;
 
@@ -871,6 +872,7 @@ mod tests {
             mode: CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: true,
+            iceberg_display: None,
             is_write_precondition: false,
         };
         assert!(validate_hive_create_table_options(&base).is_err());

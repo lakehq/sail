@@ -251,6 +251,7 @@ async fn operation(f: &Fixture, writer: Writer, codec: &str) -> TestResult<Opera
                 mode: CreateTableMode::CreateOrReplace,
                 properties: vec![],
                 is_external: true,
+                iceberg_display: None,
                 is_write_precondition: true,
             };
             provider
@@ -604,6 +605,7 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
                 mode: CreateTableMode::Create,
                 properties: vec![("metadata-location".into(), location(2)?)],
                 is_external: true,
+                iceberg_display: None,
                 is_write_precondition: false,
             },
         )

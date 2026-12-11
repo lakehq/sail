@@ -6,7 +6,7 @@ use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
 use object_store::{PutMode, PutOptions};
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::{AlterTableOptions, TableAlterations, TableSchemaChange};
+use sail_catalog::provider::{AlterTableOptions, TableAlterations};
 use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
@@ -60,36 +60,10 @@ pub(crate) async fn alter_catalog_table(
         PreviousMetadataFile::CatalogLocation(&previous),
         metadata.last_updated_ms,
     )?;
-    let previous_schema_id = metadata.current_schema_id;
     apply_operation(&mut metadata, operation)?;
-    let schema_change = if matches!(
-        operation,
-        LakeSourceAlterTableOperation::AlterColumns { .. }
-            | LakeSourceAlterTableOperation::ReplaceColumns { .. }
-    ) {
-        let schema = |id| {
-            let schema = metadata
-                .schemas
-                .iter()
-                .find(|schema| schema.schema_id() == id)
-                .ok_or_else(|| DataFusionError::Plan(format!("Missing Iceberg schema {id}")))?;
-            crate::datasource::type_converter::iceberg_schema_to_arrow(schema).map(Arc::new)
-        };
-        Some(TableSchemaChange {
-            previous: schema(previous_schema_id)?,
-            current: schema(metadata.current_schema_id)?,
-        })
-    } else {
-        None
-    };
     let alterations = TableAlterations {
         options: catalog_alter_options(operation)?,
-        schema_change,
-        properties: matches!(
-            operation,
-            LakeSourceAlterTableOperation::SetTableProperties { .. }
-        )
-        .then(|| metadata.properties.clone()),
+        iceberg_display: Some(Box::new(crate::catalog_support::table_display(&metadata)?)),
     };
     metadata.metadata_log.push(previous_entry);
     metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();

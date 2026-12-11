@@ -549,6 +549,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             mode,
             properties,
             is_external,
+            iceberg_display: _,
             is_write_precondition: _,
         } = options;
         validate_create_table_options(&format, &partition_by)?;

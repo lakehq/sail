@@ -104,6 +104,26 @@ def test_expiration_rejects_glue_without_mutation(spark, moto_endpoint, tmp_path
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
 
 
+@pytest.mark.parametrize("rows", [0, 3])
+def test_append_to_new_glue_table_records_insert_count(spark, moto_endpoint, tmp_path, rows):
+    table = "test_db.append_to_new"
+    try:
+        (
+            spark.range(rows)
+            .write.format("iceberg")
+            .mode("append")
+            .option("path", tmp_path.as_uri())
+            .option("snapshot-property.spark.insert.num-inserted-rows", "999")
+            .saveAsTable(table)
+        )
+        metadata = _load_metadata_json(_metadata_location(moto_endpoint, "test_db", "append_to_new"))
+        (snapshot,) = metadata["snapshots"]
+        assert snapshot["summary"]["spark.insert.num-inserted-rows"] == str(rows)
+        assert spark.table(table).count() == rows
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_ctas_records_glue_iceberg_metadata_location(
     spark: SparkSession,
     moto_endpoint: str,
@@ -616,8 +636,9 @@ def test_create_or_replace_table_as_select_glue_iceberg(
         assert second_location != first_location
         _assert_uuid_metadata_location(second_location, 1)
         assert second_params.get("previous_metadata_location") == first_location
-        assert second_params.get("custom.prop") == "v2"
+        assert "custom.prop" not in second_params
         second_metadata = _load_metadata_json(second_location)
+        assert second_metadata["properties"]["custom.prop"] == "v2"
         assert second_metadata["table-uuid"] == first_metadata["table-uuid"]
         assert _current_schema_field_names(second_metadata) == ["id", "p", "label"]
         assert len(second_metadata["snapshots"]) == 2
@@ -809,9 +830,10 @@ def test_write_to_table_property_location_glue_iceberg(
         assert "location" not in metadata["properties"]
         assert metadata["properties"]["custom.owner"] == "sail"
         assert metadata_location.startswith(f"{location}/metadata/"), metadata_location
-        assert params.get("custom.owner") == "sail", params
+        assert "custom.owner" not in params
         assert "location" not in params, params
-        assert metadata["properties"]["path"] == params["path"] == "annotation"
+        assert metadata["properties"]["path"] == "annotation"
+        assert "path" not in params
         with pytest.raises(Exception, match="table path cannot be empty"):
             empty.replace()
         assert _metadata_location(moto_endpoint, "test_db", table_name) == metadata_location
@@ -864,7 +886,7 @@ def test_glue_iceberg_table_input_matches_iceberg_java(
         assert params["metadata_location"].startswith(f"{db_location}/{table}/metadata/")
 
         sd = stored["StorageDescriptor"]
-        assert sd["Location"].rstrip("/") == f"{db_location}/{table}"
+        assert sd["Location"] == f"{db_location}/{table}"
         assert "InputFormat" not in sd
         assert "OutputFormat" not in sd
         assert "SerdeInfo" not in sd
@@ -994,19 +1016,14 @@ def test_glue_iceberg_schema_evolution_column_parameters(spark, moto_endpoint, t
         client = _glue_client(moto_endpoint)
         original = client.get_table(DatabaseName="test_db", Name="evolved_columns")["Table"]
         descriptor = original["StorageDescriptor"]
-        # Older Sail versions wrote Glue column defaults without Iceberg field IDs.
-        descriptor["Columns"][0]["Parameters"] = {"CURRENT_DEFAULT": "7", "owner": "analytics"}
         descriptor["Columns"][0]["Comment"] = "maintained in Glue"
-        historical = {
-            "Name": "retired",
-            "Type": "int",
-            "Parameters": {"iceberg.field.id": "12", "iceberg.field.current": "false"},
-        }
-        descriptor["Columns"].append(historical)
+        original["Parameters"]["external.annotation"] = "preserved"
         client.update_table(
             DatabaseName="test_db",
             TableInput={
-                key: original[key] for key in ("Name", "StorageDescriptor", "TableType", "Parameters", "PartitionKeys")
+                key: original[key]
+                for key in ("Name", "StorageDescriptor", "TableType", "Parameters", "PartitionKeys")
+                if key in original
             },
         )
         spark.sql(f"ALTER TABLE {table} RENAME COLUMN id TO identifier")
@@ -1015,20 +1032,44 @@ def test_glue_iceberg_schema_evolution_column_parameters(spark, moto_endpoint, t
         metadata = _load_metadata_json(stored["Parameters"]["metadata_location"])
         schema = next(schema for schema in metadata["schemas"] if schema["schema-id"] == metadata["current-schema-id"])
         fields = {f["name"]: f for f in schema["fields"]}
-        active = stored["StorageDescriptor"]["Columns"]
-        assert active[0]["Name"] == "identifier"
-        assert active[0]["Parameters"]["CURRENT_DEFAULT"] == "7"
-        assert active[0]["Parameters"]["owner"] == "analytics"
-        assert active[0]["Comment"] == "maintained in Glue"
-        assert active[-1] == historical
-        assert [col["Name"] for col in active[:-1]] == list(fields)
-        for column in active[:-1]:
+        active = stored["StorageDescriptor"]["Columns"][:-1]
+        retired = stored["StorageDescriptor"]["Columns"][-1]
+        assert retired == {
+            "Name": "id",
+            "Type": "int",
+            "Comment": "maintained in Glue",
+            "Parameters": {
+                "iceberg.field.id": "1",
+                "iceberg.field.optional": "false",
+                "iceberg.field.current": "false",
+            },
+        }
+        assert "Comment" not in active[0]
+        assert stored["Parameters"]["external.annotation"] == "preserved"
+        assert [col["Name"] for col in active] == list(fields)
+        for column in active:
             field = fields[column["Name"]]
-            assert column["Parameters"]["iceberg.field.id"] == str(field["id"])
-            assert column["Parameters"]["iceberg.field.optional"] == str(not field["required"]).lower()
-        spark.sql(f"COMMENT ON COLUMN {table}.identifier IS NULL")
+            assert column["Parameters"] == {
+                "iceberg.field.id": str(field["id"]),
+                "iceberg.field.optional": str(not field["required"]).lower(),
+                "iceberg.field.current": "true",
+            }
+        spark.sql(f"CREATE TABLE test_db.registered_evolution USING ICEBERG LOCATION '{tmp_path.as_uri()}'")
+        try:
+            registered = client.get_table(DatabaseName="test_db", Name="registered_evolution")["Table"]
+            history = registered["StorageDescriptor"]["Columns"][-1]
+            assert history["Name"] == "id"
+            assert history["Parameters"] == retired["Parameters"]
+            assert "Comment" not in history
+            assert spark.table("test_db.registered_evolution").columns == list(fields)
+        finally:
+            spark.sql("DROP TABLE IF EXISTS test_db.registered_evolution")
+        spark.sql(f"ALTER TABLE {table} ADD COLUMN id BIGINT")
         updated = client.get_table(DatabaseName="test_db", Name="evolved_columns")["Table"]
-        assert "Comment" not in updated["StorageDescriptor"]["Columns"][0]
+        (reused,) = [c for c in updated["StorageDescriptor"]["Columns"] if c["Name"] == "id"]
+        assert reused["Type"] == "bigint"
+        assert reused["Parameters"]["iceberg.field.current"] == "true"
+        assert reused["Parameters"]["iceberg.field.id"] != "1"
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
@@ -1146,14 +1187,11 @@ def test_glue_iceberg_registration_outcomes(spark, moto_endpoint, tmp_path, faul
                 elif fault == "adopt_ddl":
                     with pytest.raises(Exception, match="already exists"):
                         session.sql(f"{create} (id INT) {storage}").collect()
+                elif fault == "lost_create_response":
+                    session.sql(f"{create} {storage} AS SELECT 1 AS id").collect()
                 else:
-                    query = (
-                        f"{create} (id INT) {storage}"
-                        if fault == "post_create_lookup"
-                        else f"{create} {storage} AS SELECT 1 AS id"
-                    )
-                    with pytest.raises(Exception, match=r"(?i)could not confirm|fetching its status failed"):
-                        session.sql(query).collect()
+                    with pytest.raises(Exception, match="fetching its status failed"):
+                        session.sql(f"{create} (id INT) {storage}").collect()
             assert creates == ([400] if fault.startswith("adopt_") else [200])
             assert original_pointer
             assert _load_metadata_json(original_pointer)["table-uuid"]

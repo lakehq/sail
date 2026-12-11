@@ -184,6 +184,7 @@ impl PyCatalogProvider {
             },
             properties: properties.unwrap_or_default(),
             is_external,
+            iceberg_display: None,
             is_write_precondition: false,
         };
         let catalog = self.catalog.clone();

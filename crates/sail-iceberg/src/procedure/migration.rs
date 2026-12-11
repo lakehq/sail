@@ -218,6 +218,7 @@ pub(crate) async fn execute(
         },
         properties,
         is_external: !migrate || *is_external,
+        iceberg_display: None,
         is_write_precondition: false,
     };
     let backup = if migrate {

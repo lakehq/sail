@@ -47,6 +47,8 @@ pub struct CreateTableOptions {
     pub is_external: bool,
     #[serde(default)]
     pub is_write_precondition: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iceberg_display: Option<Box<sail_common_datafusion::catalog::iceberg::IcebergTableDisplay>>,
 }
 
 /// The state of a table that the catalog stages before the table is created.

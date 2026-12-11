@@ -154,6 +154,7 @@ fn registration_options(
             ),
         ],
         is_external: true,
+        iceberg_display: Some(Box::new(crate::catalog_support::table_display(metadata)?)),
         is_write_precondition: false,
     })
 }

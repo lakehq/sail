@@ -1307,6 +1307,7 @@ impl CatalogProvider for HmsCatalogProvider {
                 migration_backup: None,
                 catalog_table,
                 authority: ReplacementAuthority::IcebergMetadataLocationCas {
+                    iceberg_display: None,
                     ignore_if_exists: false,
                     metadata_location,
                     execution,
@@ -2052,6 +2053,7 @@ mod tests {
             mode: super::CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: true,
+            iceberg_display: None,
             is_write_precondition: true,
         };
         assert!(matches!(

@@ -282,17 +282,35 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         existing_properties: &[(String, String)],
         previous_metadata_location: Option<&str>,
         new_metadata_location: &str,
+        metadata: Option<&TableMetadata>,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
+        let options = metadata_location_update_options(
+            existing_properties,
+            previous_metadata_location,
+            new_metadata_location,
+        );
+        if let Some(metadata) = metadata
+            && manager
+                .has_lakehouse_capability(
+                    self.catalog_table,
+                    sail_catalog::lakehouse::LakehouseCapability::IcebergTableDisplay,
+                )
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        {
+            return manager
+                .alter_table_atomically(
+                    self.catalog_table,
+                    TableAlterations {
+                        options: vec![options],
+                        iceberg_display: Some(Box::new(super::table_display(metadata)?)),
+                    },
+                )
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+        }
         manager
-            .alter_table(
-                self.catalog_table,
-                metadata_location_update_options(
-                    existing_properties,
-                    previous_metadata_location,
-                    new_metadata_location,
-                ),
-            )
+            .alter_table(self.catalog_table, options)
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }
@@ -348,7 +366,12 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 }
             }
             match self
-                .update_metadata_location(&properties, recorded.as_deref(), new_metadata_location)
+                .update_metadata_location(
+                    &properties,
+                    recorded.as_deref(),
+                    new_metadata_location,
+                    None,
+                )
                 .await
             {
                 Err(error) if is_catalog_conflict(&error) && attempt < max_attempts => continue,

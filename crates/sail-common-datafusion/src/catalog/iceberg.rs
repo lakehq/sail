@@ -1,6 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use serde::{Deserialize, Serialize};
+
 use super::managed;
+
+/// Iceberg metadata displayed in an external catalog.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct IcebergTableDisplay {
+    pub location: String,
+    pub description: Option<String>,
+    pub additional_locations: Vec<String>,
+    pub columns: Vec<IcebergDisplayColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct IcebergDisplayColumn {
+    pub name: String,
+    pub type_name: String,
+    pub field_id: i32,
+    pub optional: bool,
+    pub current: bool,
+    pub doc: Option<String>,
+}
 
 /// File-table backups share a root with Iceberg metadata and newly written data.
 pub const MIGRATION_BACKUP_PROPERTY: &str = "__sail.iceberg.migration-backup";
@@ -21,10 +42,6 @@ pub const WRITE_LOCATION_PROPERTIES: &[&str] = &[
     "write.object-storage.path",
     "write.folder-storage.path",
 ];
-
-pub fn is_table_description_or_location(key: &str) -> bool {
-    key == "comment" || WRITE_LOCATION_PROPERTIES.contains(&key)
-}
 
 pub fn is_iceberg_table_marker(key: &str, value: &str) -> bool {
     managed::is_lake_source_marker(key, value, ICEBERG_TABLE_TYPE_VALUE)

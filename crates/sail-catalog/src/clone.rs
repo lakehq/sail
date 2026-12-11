@@ -119,6 +119,7 @@ impl StageTableOptions {
             mode,
             properties: vec![],
             is_external: external,
+            iceberg_display: None,
             is_write_precondition: false,
         })
     }

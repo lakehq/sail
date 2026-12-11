@@ -38,6 +38,7 @@ pub enum LakehouseCapability {
     IcebergRestCommit,
     IcebergRestScanPlanning,
     IcebergImportRegistration,
+    IcebergTableDisplay,
     VersionedCatalogReferences,
     CrossFormatMetadata,
     GovernancePolicies,

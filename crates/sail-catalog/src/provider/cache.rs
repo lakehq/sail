@@ -1145,6 +1145,7 @@ mod tests {
             mode: crate::provider::CreateTableMode::Create,
             properties: vec![],
             is_external: false,
+            iceberg_display: None,
             is_write_precondition: false,
         };
         provider.create_table(&ns, "t2", options).await.unwrap();
@@ -1406,6 +1407,7 @@ mod tests {
             mode: crate::provider::CreateTableMode::Create,
             properties: vec![],
             is_external: false,
+            iceberg_display: None,
             is_write_precondition: false,
         };
 

@@ -917,6 +917,7 @@ mod tests {
             mode,
             properties: vec![],
             is_external: false,
+            iceberg_display: None,
             is_write_precondition: false,
         }
     }

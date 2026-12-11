@@ -554,6 +554,7 @@ pub(crate) async fn commit_snapshot_operation(
                     table_properties,
                     recorded_metadata_location.as_deref(),
                     prepared_metadata.location(),
+                    use_metadata_location_fallback.then_some(&metadata),
                 )
                 .await
         {

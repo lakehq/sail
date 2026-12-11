@@ -833,6 +833,7 @@ mod tests {
             mode: sail_catalog::provider::CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: false,
+            iceberg_display: None,
             is_write_precondition: true,
         });
         let staged = provider

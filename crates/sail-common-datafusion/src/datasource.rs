@@ -203,7 +203,11 @@ pub struct TableDefinitionReplace {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
-    ReplaceTable(Box<crate::catalog::TableReplacement>),
+    ReplaceTable {
+        replacement: Box<crate::catalog::TableReplacement>,
+        /// An append can stage the initial snapshot when the target table is absent.
+        append: bool,
+    },
     /// Creates a catalog-staged table with the first commit of the write and registers
     /// it in the catalog after the commit succeeds.
     CreateStagedTable {

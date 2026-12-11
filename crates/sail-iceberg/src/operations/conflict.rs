@@ -1451,6 +1451,7 @@ mod tests {
                     cluster_by: None,
                     mode: CreateTableMode::default(),
                     is_external: false,
+                    iceberg_display: None,
                     is_write_precondition: false,
                     properties: vec![
                         ("table_type".to_string(), "ICEBERG".to_string()),

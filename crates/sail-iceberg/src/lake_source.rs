@@ -14,9 +14,7 @@ use datafusion_expr::expr::Sort;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
 use log::warn;
-use sail_common_datafusion::catalog::iceberg::{
-    is_iceberg_table_marker, is_table_description_or_location,
-};
+use sail_common_datafusion::catalog::iceberg::is_iceberg_table_marker;
 use sail_common_datafusion::catalog::managed::{
     METADATA_LOCATION_UNDERSCORE_KEY, metadata_location_value,
 };
@@ -447,6 +445,32 @@ impl LakeSource for IcebergLakeSource {
         Ok(properties.into_iter().collect())
     }
 
+    async fn infer_table_metadata(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        path: &str,
+        lakehouse_table: Option<LakehouseExecutionContext>,
+        metadata_location: Option<String>,
+    ) -> Result<Option<LakeSourceMetadata>> {
+        let Some(context) =
+            lakehouse_table.filter(|c| c.pointer == MetadataPointerAuthority::CatalogPropertyCas)
+        else {
+            return Ok(None);
+        };
+        let pointer = resolve_iceberg_metadata_location(Some(&context), metadata_location, true)?;
+        let url = Self::parse_table_url(vec![path.to_owned()]).await?;
+        let table = Table::load_with_task_context(ctx, url, pointer).await?;
+        let metadata = table.metadata();
+        let schema = metadata
+            .current_schema()
+            .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
+        Ok(Some(LakeSourceMetadata {
+            schema: Arc::new(iceberg_schema_to_arrow(schema)?),
+            properties: metadata.properties.clone().into_iter().collect(),
+            partition_by: Some(partition_columns_from_table_metadata(metadata)?),
+        }))
+    }
+
     async fn infer_metadata(
         &self,
         ctx: &dyn Session,
@@ -540,22 +564,18 @@ impl LakeSource for IcebergLakeSource {
                 let schema = metadata
                     .current_schema()
                     .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".to_string()))?;
-                let mut properties: Vec<_> = metadata
-                    .properties
-                    .iter()
-                    .filter(|(key, _)| is_table_description_or_location(key))
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-                properties.push((
-                    METADATA_LOCATION_UNDERSCORE_KEY.to_string(),
-                    metadata_location,
-                ));
                 return Ok(LakeSourceCreateTableResult {
+                    iceberg_display: Some(Box::new(crate::catalog_support::table_display(
+                        &metadata,
+                    )?)),
                     schema: Some(Arc::new(
                         crate::datasource::type_converter::iceberg_schema_to_arrow(schema)?,
                     )),
                     partition_by: Some(partition_columns_from_table_metadata(&metadata)?),
-                    properties,
+                    properties: vec![(
+                        METADATA_LOCATION_UNDERSCORE_KEY.to_string(),
+                        metadata_location,
+                    )],
                     ..Default::default()
                 });
             }
@@ -630,6 +650,9 @@ impl LakeSource for IcebergLakeSource {
             .to_string();
 
         Ok(LakeSourceCreateTableResult {
+            iceberg_display: Some(Box::new(crate::catalog_support::table_display(
+                &bootstrap.table_metadata,
+            )?)),
             properties: vec![(
                 METADATA_LOCATION_UNDERSCORE_KEY.to_string(),
                 metadata_location,
@@ -1010,11 +1033,11 @@ pub(crate) async fn plan_iceberg_write(
     } = node.options().clone();
 
     let replacement = match &mode {
-        SinkMode::ReplaceTable(replacement) => Some((**replacement).clone()),
+        SinkMode::ReplaceTable { replacement, .. } => Some((**replacement).clone()),
         _ => None,
     };
     let mut mode = match mode {
-        SinkMode::ReplaceTable(_) => PhysicalSinkMode::Overwrite,
+        SinkMode::ReplaceTable { append: false, .. } => PhysicalSinkMode::Overwrite,
         SinkMode::CreateStagedTable { .. } => {
             return not_impl_err!("staged table creation is not supported for Iceberg");
         }
@@ -1023,7 +1046,7 @@ pub(crate) async fn plan_iceberg_write(
         }
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
-        SinkMode::Append => PhysicalSinkMode::Append,
+        SinkMode::Append | SinkMode::ReplaceTable { append: true, .. } => PhysicalSinkMode::Append,
         SinkMode::Overwrite => PhysicalSinkMode::Overwrite,
         SinkMode::OverwriteIf { condition } => PhysicalSinkMode::OverwriteIf {
             source: condition.source.clone(),

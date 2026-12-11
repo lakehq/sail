@@ -154,6 +154,7 @@ impl LakeSourceCreateTableInfo {
 /// Storage metadata created by a lake source before catalog registration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LakeSourceCreateTableResult {
+    pub iceberg_display: Option<Box<crate::catalog::iceberg::IcebergTableDisplay>>,
     pub properties: Vec<(String, String)>,
     /// Authoritative schema and partitioning when registering an existing table.
     pub schema: Option<SchemaRef>,
@@ -306,6 +307,7 @@ pub trait LakeSource: DataSource {
         _ctx: &TaskContext,
         _path: &str,
         _lakehouse_table: Option<LakehouseExecutionContext>,
+        _metadata_location: Option<String>,
     ) -> Result<Option<LakeSourceMetadata>> {
         Ok(None)
     }

@@ -418,6 +418,7 @@ impl PlanResolver<'_> {
                 mode,
                 properties,
                 is_external,
+                iceberg_display: None,
                 is_write_precondition: false,
             },
         };

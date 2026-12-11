@@ -350,6 +350,7 @@ mod tests {
             mode: CreateTableMode::CreateOrReplace,
             properties: vec![("owner".into(), "new".into())],
             is_external: true,
+            iceberg_display: None,
             is_write_precondition: true,
         }
     }

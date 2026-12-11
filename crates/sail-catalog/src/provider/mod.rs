@@ -40,13 +40,7 @@ pub struct RegisteredIcebergSnapshot {
 #[derive(Default)]
 pub struct TableAlterations {
     pub options: Vec<AlterTableOptions>,
-    pub schema_change: Option<TableSchemaChange>,
-    pub properties: Option<std::collections::HashMap<String, String>>,
-}
-
-pub struct TableSchemaChange {
-    pub previous: SchemaRef,
-    pub current: SchemaRef,
+    pub iceberg_display: Option<Box<sail_common_datafusion::catalog::iceberg::IcebergTableDisplay>>,
 }
 
 /// A trait that defines the interface for a catalog.

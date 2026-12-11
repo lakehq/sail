@@ -79,7 +79,12 @@ def test_glue_column_changes(spark, tmp_path, moto_endpoint, fmt):
         spark.sql(f"CREATE TABLE {name} (id INT, value STRING) USING {fmt} LOCATION '{tmp_path.as_uri()}' {properties}")
         exercise_lakehouse_column_changes(spark, name)
         stored = _glue_client(moto_endpoint).get_table(DatabaseName="test_db", Name=table)["Table"]
-        assert [c["Name"] for c in stored["StorageDescriptor"]["Columns"]] == ["renamed", "id"]
+        columns = stored["StorageDescriptor"]["Columns"]
+        if fmt == "iceberg":
+            assert [c["Name"] for c in columns] == ["renamed", "id", "value", "extra"]
+            assert [c["Parameters"]["iceberg.field.current"] for c in columns] == ["true", "true", "false", "false"]
+        else:
+            assert [c["Name"] for c in columns] == ["renamed", "id"]
         assert stored["StorageDescriptor"]["Columns"][0]["Comment"] == "renamed column"
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")

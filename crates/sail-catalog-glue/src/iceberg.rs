@@ -8,12 +8,12 @@ use aws_sdk_glue::Client;
 use aws_sdk_glue::types::{Column, StorageDescriptor, TableInput};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, ColumnChange, CreateTableColumnOptions, CreateTableOptions,
-    Namespace, TableSchemaChange,
+    CatalogProvider, CreateTableColumnOptions, CreateTableOptions, Namespace,
 };
 use sail_common_datafusion::catalog::TableStatus;
 use sail_common_datafusion::catalog::iceberg::{
-    ICEBERG_TABLE_TYPE_KEY, WRITE_LOCATION_PROPERTIES, is_iceberg_table_properties,
+    ICEBERG_TABLE_TYPE_KEY, IcebergTableDisplay, WRITE_LOCATION_PROPERTIES,
+    is_iceberg_table_properties,
 };
 
 use crate::GlueCatalogProvider;
@@ -43,7 +43,6 @@ pub(crate) fn extract_additional_locations(parameters: &HashMap<String, String>)
     let mut locations = Vec::new();
     for key in WRITE_LOCATION_PROPERTIES {
         if let Some(value) = parameters.get(*key)
-            && !value.is_empty()
             && seen.insert(value.as_str())
         {
             locations.push(value.clone());
@@ -58,12 +57,17 @@ pub(crate) fn iceberg_arrow_field_to_glue_type(field: &Field) -> String {
     if sail_common_datafusion::uuid::is_uuid_field(field) {
         return "string".to_string();
     }
+    if sail_common_datafusion::variant::is_variant_arrow_field(field)
+        || sail_common_datafusion::variant::is_marked_variant_storage_type(field.data_type())
+    {
+        return "variant".to_string();
+    }
     iceberg_arrow_type_to_glue_type(field.data_type())
 }
 
 pub(crate) fn iceberg_arrow_type_to_glue_type(data_type: &DataType) -> String {
     match data_type {
-        DataType::Null => "void".to_string(),
+        DataType::Null => "unknown".to_string(),
         DataType::Boolean => "boolean".to_string(),
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16 => {
             "int".to_string()
@@ -81,6 +85,9 @@ pub(crate) fn iceberg_arrow_type_to_glue_type(data_type: &DataType) -> String {
         | DataType::Utf8
         | DataType::LargeUtf8
         | DataType::Utf8View => "string".to_string(),
+        DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, _) => {
+            "timestamp_nano".to_string()
+        }
         DataType::Timestamp(_, _) => "timestamp".to_string(),
         DataType::Binary
         | DataType::LargeBinary
@@ -148,6 +155,8 @@ pub(crate) async fn create_iceberg_table(
     options: CreateTableOptions,
 ) -> CatalogResult<TableStatus> {
     let database_name = GlueCatalogProvider::database_name(database)?;
+    let mut options = options;
+    let display = options.iceberg_display.take();
     let options = validate_iceberg_options(options)?;
     let new_metadata_location = sail_common_datafusion::catalog::managed::metadata_location_value(
         options
@@ -159,13 +168,18 @@ pub(crate) async fn create_iceberg_table(
         CatalogError::InvalidArgument("Missing metadata location for Glue Iceberg creation".into())
     })?
     .to_owned();
-    let table_input = build_iceberg_table_input(
-        table,
-        options.columns,
-        options.location,
-        options.comment,
-        options.properties,
-    )?;
+    let table_input = match display {
+        Some(display) => {
+            table_input_from_metadata(table, &display, &new_metadata_location, None, None)?
+        }
+        None => build_iceberg_table_input(
+            table,
+            options.columns,
+            options.location,
+            options.comment,
+            options.properties,
+        )?,
+    };
 
     match register_iceberg_table(
         provider,
@@ -243,9 +257,7 @@ pub(crate) async fn register_iceberg_table(
         .as_ref()
         .ok()
         .and_then(|output| output.table())
-        .and_then(observed_metadata_location)
-        .as_deref()
-        == Some(metadata_location)
+        .is_some_and(|table| confirms_metadata_location(table, metadata_location))
     {
         return Ok(());
     }
@@ -253,6 +265,15 @@ pub(crate) async fn register_iceberg_table(
         "Could not confirm creation of Glue table '{database}.{table}' at '{metadata_location}': {}",
         aws_sdk_glue::error::DisplayErrorContext(&error)
     ).into()))
+}
+
+/// The predecessor is also proof of publication if another writer advanced the pointer.
+pub(crate) fn confirms_metadata_location(table: &aws_sdk_glue::types::Table, target: &str) -> bool {
+    observed_metadata_location(table).as_deref() == Some(target)
+        || table
+            .parameters()
+            .and_then(|params| params.get("previous_metadata_location"))
+            .is_some_and(|previous| previous == target)
 }
 
 pub(crate) fn observed_metadata_location(table: &aws_sdk_glue::types::Table) -> Option<String> {
@@ -273,120 +294,80 @@ pub(crate) fn is_historical_column(column: &Column) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("false"))
 }
 
-fn build_column(
-    field: &Field,
-    id: String,
-    comment: Option<String>,
-    mut parameters: HashMap<String, String>,
-) -> CatalogResult<Column> {
-    parameters.insert(ICEBERG_FIELD_ID_KEY.into(), id);
+/// Build the Glue display and pointer together, as IcebergToGlueConverter and GlueTableOperations do.
+pub(crate) fn table_input_from_metadata(
+    name: &str,
+    display: &IcebergTableDisplay,
+    metadata_location: &str,
+    previous_metadata_location: Option<&str>,
+    existing: Option<&aws_sdk_glue::types::Table>,
+) -> CatalogResult<TableInput> {
+    let mut comments = HashMap::new();
+    for column in existing
+        .and_then(|t| t.storage_descriptor())
+        .into_iter()
+        .flat_map(|sd| sd.columns())
+    {
+        if let Some(comment) = column.comment() {
+            comments.entry(column.name()).or_insert(comment);
+        }
+    }
+    let columns = display
+        .columns
+        .iter()
+        .map(|field| {
+            Column::builder()
+                .name(&field.name)
+                .r#type(&field.type_name)
+                .set_comment(field.doc.clone().or_else(|| {
+                    comments
+                        .get(field.name.as_str())
+                        .map(|value| (*value).to_string())
+                }))
+                .parameters(ICEBERG_FIELD_ID_KEY, field.field_id.to_string())
+                .parameters(ICEBERG_FIELD_CURRENT_KEY, field.current.to_string())
+                .parameters(ICEBERG_FIELD_OPTIONAL_KEY, field.optional.to_string())
+                .build()
+                .map_err(|error| CatalogError::InvalidArgument(error.to_string()))
+        })
+        .collect::<CatalogResult<Vec<_>>>()?;
+    // TableMetadata in Java strips trailing slashes without removing a URI scheme delimiter.
+    let mut location = display.location.as_str();
+    while !location.ends_with("://")
+        && let Some(prefix) = location.strip_suffix('/')
+    {
+        location = prefix;
+    }
+    let storage = StorageDescriptor::builder()
+        .location(location)
+        .set_columns(Some(columns))
+        .set_additional_locations(Some(display.additional_locations.clone()))
+        .build();
+    let mut parameters = existing
+        .and_then(|t| t.parameters())
+        .cloned()
+        .unwrap_or_default();
     parameters.insert(
-        ICEBERG_FIELD_OPTIONAL_KEY.into(),
-        field.is_nullable().to_string(),
+        ICEBERG_TABLE_TYPE_KEY.into(),
+        GLUE_ICEBERG_TABLE_TYPE_VALUE.into(),
     );
-    parameters.insert(ICEBERG_FIELD_CURRENT_KEY.into(), "true".into());
-    Column::builder()
-        .name(field.name())
-        .r#type(iceberg_arrow_field_to_glue_type(field))
-        .set_comment(comment)
+    parameters.insert("metadata_location".into(), metadata_location.into());
+    if let Some(previous) = previous_metadata_location {
+        parameters.insert("previous_metadata_location".into(), previous.into());
+    }
+    TableInput::builder()
+        .name(name)
+        .table_type("EXTERNAL_TABLE")
+        .set_description(
+            display
+                .description
+                .clone()
+                .or_else(|| existing.and_then(|t| t.description().map(str::to_owned))),
+        )
+        .storage_descriptor(storage)
         .set_parameters(Some(parameters))
         .build()
         .map_err(|error| CatalogError::InvalidArgument(error.to_string()))
-}
-
-fn unchanged_glue_comment<'a>(column: &'a Column, options: &AlterTableOptions) -> Option<&'a str> {
-    let comment = column.comment()?;
-    let AlterTableOptions::AlterColumns {
-        changes,
-        case_sensitive,
-    } = options
-    else {
-        return None;
-    };
-    let mut name = column.name();
-    for change in changes {
-        if let [target] = change.path()
-            && (target == name || (!case_sensitive && target.eq_ignore_ascii_case(name)))
-        {
-            match change {
-                ColumnChange::Rename { name: new_name, .. } => name = new_name,
-                ColumnChange::Comment { .. } => return None,
-                _ => {}
-            }
-        }
-    }
-    Some(comment)
-}
-
-/// Rebuild current Glue columns from Iceberg. Older Glue entries can include historical
-/// names or omit field IDs. Keep catalog-only parameters on the corresponding current field.
-pub(crate) fn sync_schema(
-    input: &mut TableInput,
-    change: &TableSchemaChange,
-    options: &AlterTableOptions,
-) -> CatalogResult<()> {
-    let storage = input
-        .storage_descriptor
-        .as_mut()
-        .ok_or_else(|| CatalogError::InvalidArgument("Missing Glue storage descriptor".into()))?;
-    let previous = storage.columns();
-    let mut by_id = HashMap::new();
-    let previous_ids: HashMap<_, _> = change
-        .previous
-        .fields()
-        .iter()
-        .filter_map(|field| {
-            Some((
-                field.name().as_str(),
-                field.metadata().get(PARQUET_FIELD_ID_META_KEY)?,
-            ))
-        })
-        .collect();
-    for column in previous
-        .iter()
-        .filter(|column| !is_historical_column(column))
-    {
-        if let Some(id) = column
-            .parameters()
-            .and_then(|p| p.get(ICEBERG_FIELD_ID_KEY))
-            .or_else(|| previous_ids.get(column.name()).copied())
-        {
-            by_id.insert(id.as_str(), column);
-        }
-    }
-    let mut columns = Vec::with_capacity(change.current.fields().len());
-    let mut names = HashSet::new();
-    for field in change.current.fields() {
-        let id = field
-            .metadata()
-            .get(PARQUET_FIELD_ID_META_KEY)
-            .ok_or_else(|| {
-                CatalogError::InvalidArgument(format!(
-                    "Missing Iceberg field ID on '{}'",
-                    field.name()
-                ))
-            })?;
-        let previous_column = by_id.get(id.as_str());
-        let parameters = previous_column
-            .and_then(|c| c.parameters())
-            .cloned()
-            .unwrap_or_default();
-        let comment = field.metadata().get("doc").cloned().or_else(|| {
-            previous_column
-                .and_then(|column| unchanged_glue_comment(column, options))
-                .map(str::to_owned)
-        });
-        columns.push(build_column(field, id.clone(), comment, parameters)?);
-        names.insert(field.name().as_str());
-    }
-    columns.extend(
-        previous
-            .iter()
-            .filter(|c| is_historical_column(c) && !names.contains(c.name()))
-            .cloned(),
-    );
-    storage.columns = Some(columns);
-    Ok(())
 }
 
 pub(crate) fn build_iceberg_table_input(
@@ -396,55 +377,50 @@ pub(crate) fn build_iceberg_table_input(
     comment: Option<String>,
     properties: Vec<(String, String)>,
 ) -> CatalogResult<TableInput> {
-    let mut regular_columns = Vec::with_capacity(columns.len());
-    for (idx, column) in columns.into_iter().enumerate() {
-        let field = Field::new(&column.name, column.data_type.clone(), column.nullable)
-            .with_metadata(
-                column
-                    .metadata
-                    .iter()
-                    .collect::<arrow::datatypes::Metadata>(),
-            );
-        let field_id = column
-            .metadata
+    // The low-level catalog API accepts a caller-supplied pointer and schema directly.
+    let pointer = sail_common_datafusion::catalog::managed::metadata_location_value(
+        properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+    .ok_or_else(|| CatalogError::InvalidArgument("Missing Iceberg metadata location".into()))?
+    .to_owned();
+    let mut fields = Vec::with_capacity(columns.len());
+    for (index, column) in columns.into_iter().enumerate() {
+        let field = Field::new(&column.name, column.data_type, column.nullable).with_metadata(
+            column
+                .metadata
+                .into_iter()
+                .collect::<arrow::datatypes::Metadata>(),
+        );
+        let field_id = field
+            .metadata()
             .get(PARQUET_FIELD_ID_META_KEY)
-            .or_else(|| column.metadata.get(ICEBERG_FIELD_ID_KEY))
-            .cloned()
-            .unwrap_or_else(|| (idx + 1).to_string());
-        let mut parameters = HashMap::new();
-        if let Some(default) = column.default {
-            parameters.insert("CURRENT_DEFAULT".into(), default);
-        }
-        let glue_column = build_column(&field, field_id, column.comment, parameters)?;
-        regular_columns.push(glue_column);
+            .or_else(|| field.metadata().get(ICEBERG_FIELD_ID_KEY))
+            .map(|value| {
+                value
+                    .parse::<i32>()
+                    .map_err(|e| CatalogError::InvalidArgument(e.to_string()))
+            })
+            .transpose()?
+            .unwrap_or((index + 1) as i32);
+        fields.push(
+            sail_common_datafusion::catalog::iceberg::IcebergDisplayColumn {
+                name: column.name,
+                type_name: iceberg_arrow_field_to_glue_type(&field),
+                field_id,
+                optional: column.nullable,
+                current: true,
+                doc: column.comment.filter(|doc| !doc.is_empty()),
+            },
+        );
     }
-
-    let mut parameters: HashMap<String, String> = properties.into_iter().collect();
-    let description = comment.or_else(|| parameters.get("comment").cloned());
-    parameters.remove("comment");
-    parameters.insert(
-        ICEBERG_TABLE_TYPE_KEY.to_string(),
-        GLUE_ICEBERG_TABLE_TYPE_VALUE.to_string(),
-    );
-
-    let additional_locations = extract_additional_locations(&parameters);
-    let mut storage_descriptor = StorageDescriptor::builder()
-        .set_columns(Some(regular_columns))
-        .location(location);
-    if !additional_locations.is_empty() {
-        storage_descriptor =
-            storage_descriptor.set_additional_locations(Some(additional_locations));
-    }
-
-    TableInput::builder()
-        .name(table)
-        .set_description(description)
-        .table_type("EXTERNAL_TABLE")
-        .storage_descriptor(storage_descriptor.build())
-        .set_partition_keys(Some(Vec::new()))
-        .set_parameters(Some(parameters))
-        .build()
-        .map_err(|e| CatalogError::InvalidArgument(format!("Failed to build table input: {e}")))
+    let properties: HashMap<_, _> = properties.into_iter().collect();
+    let display = IcebergTableDisplay {
+        columns: fields,
+        location,
+        description: comment.or_else(|| properties.get("comment").cloned()),
+        additional_locations: extract_additional_locations(&properties),
+    };
+    table_input_from_metadata(table, &display, &pointer, None, None)
 }
 
 /// Validates CreateTableOptions for Iceberg tables.
@@ -497,6 +473,7 @@ fn validate_iceberg_options(options: CreateTableOptions) -> CatalogResult<Valida
         mode,
         properties,
         is_external: _,
+        iceberg_display: _,
         is_write_precondition: _,
     } = options;
 
@@ -542,6 +519,7 @@ mod tests {
             mode: CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: false,
+            iceberg_display: None,
             is_write_precondition: true,
         };
         assert!(matches!(
@@ -567,6 +545,7 @@ mod tests {
             mode: CreateTableMode::Create,
             properties: vec![("comment".into(), "property comment".into())],
             is_external: true,
+            iceberg_display: None,
             is_write_precondition: false,
         })?;
         assert_eq!(from_clause.comment.as_deref(), Some("clause comment"));
@@ -584,6 +563,7 @@ mod tests {
             mode: CreateTableMode::Create,
             properties: vec![("comment".into(), "property comment".into())],
             is_external: true,
+            iceberg_display: None,
             is_write_precondition: false,
         })?;
         assert_eq!(from_property.comment.as_deref(), Some("property comment"));
@@ -605,6 +585,7 @@ mod tests {
             mode: CreateTableMode::Create,
             properties: vec![],
             is_external: false,
+            iceberg_display: None,
             is_write_precondition: false,
         };
         assert!(validate_iceberg_create_table_options(&options, false).is_ok());
@@ -757,10 +738,7 @@ mod tests {
             params.get("metadata_location").map(String::as_str),
             Some("s3://warehouse/db/orders/metadata/00001-new.metadata.json")
         );
-        assert_eq!(
-            params.get("previous_metadata_location").map(String::as_str),
-            Some("s3://warehouse/db/orders/metadata/00000-old.metadata.json")
-        );
+        assert!(!params.contains_key("previous_metadata_location"));
         Ok(())
     }
 }

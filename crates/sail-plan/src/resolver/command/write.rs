@@ -935,6 +935,7 @@ impl PlanResolver<'_> {
                         mode: create_mode,
                         properties,
                         is_external: table_is_external || write_options_had_location,
+                        iceberg_display: None,
                         is_write_precondition: true,
                     };
                     let data_source = self
@@ -1339,7 +1340,10 @@ impl PlanResolver<'_> {
                 }
 
                 sink_info.mode = if let Some(replacement) = table_replacement {
-                    SinkMode::ReplaceTable(Box::new(replacement))
+                    SinkMode::ReplaceTable {
+                        replacement: Box::new(replacement),
+                        append: matches!(mode, WriteMode::Append { .. }),
+                    }
                 } else if let Some(info) = staged_create {
                     SinkMode::CreateStagedTable {
                         info: Box::new(info),
