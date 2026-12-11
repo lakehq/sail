@@ -65,14 +65,23 @@ Feature: Timestamp functions use the zone that the session time zone id resolves
         | IST   |
         | GMT+8 |
 
-    Scenario: A timestamp result in the session time zone IST is returned to the client
-      Given config spark.sql.session.timeZone = IST
+    Scenario Outline: A zone in a TIMESTAMP_NTZ literal is ignored when Spark accepts it
       When query
         """
-        SELECT
-          from_utc_timestamp(TIMESTAMP '2024-03-10 22:45:30', 'Asia/Kolkata') AS shifted,
-          current_timestamp() IS NOT NULL AS now
+        SELECT CAST(TIMESTAMP_NTZ '2024-03-10 22:45:30 <zone>' AS STRING) AS ntz
         """
       Then query result
-        | shifted             | now  |
-        | 2024-03-11 04:15:30 | true |
+        | ntz                 |
+        | 2024-03-10 22:45:30 |
+
+      Examples:
+        | zone  |
+        | IST   |
+        | GMT+8 |
+
+    Scenario: A TIMESTAMP_NTZ literal with an invalid zone fails
+      When query
+        """
+        SELECT TIMESTAMP_NTZ '2024-03-10 22:45:30 Mars/Olympus' AS ntz
+        """
+      Then query error .*

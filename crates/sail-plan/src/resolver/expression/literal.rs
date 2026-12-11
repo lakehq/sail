@@ -64,18 +64,22 @@ impl PlanResolver<'_> {
     ) -> PlanResult<NamedExpr> {
         let (datetime, timezone) = parse_timestamp(&value).and_then(|x| x.into_naive())?;
         // Zones in the literal and the session zone are resolved as Spark resolves them, so
-        // aliases such as `IST` and offsets such as `+5:30` or `GMT+8` are accepted.
-        let localize = |zone: &str| -> PlanResult<_> {
-            Ok(match SparkZone::parse(zone)? {
+        // aliases such as `IST` and offsets such as `+5:30` or `GMT+8` are accepted. A zone in
+        // the literal must be valid even when the timestamp type ignores it.
+        let localize = |zone: SparkZone| -> PlanResult<_> {
+            Ok(match zone {
                 SparkZone::Fixed(offset) => localize_with_fallback(&offset, &datetime)?,
                 SparkZone::Named(tz) => localize_with_fallback(&tz, &datetime)?,
             })
         };
-        let timezone = (!timezone.is_empty()).then_some(timezone);
+        let timezone = (!timezone.is_empty())
+            .then(|| SparkZone::parse(timezone))
+            .transpose()?;
         let (datetime, timestamp_type) = match (timestamp_type, timezone, self.config.default_timestamp_type) {
             (spec::TimestampType::Configured, None, DefaultTimestampType::TimestampLtz)
             | (spec::TimestampType::WithLocalTimeZone, None, _) => {
-                (localize(&self.config.session_timezone)?, spec::TimestampType::WithLocalTimeZone)
+                let zone = SparkZone::parse(&self.config.session_timezone)?;
+                (localize(zone)?, spec::TimestampType::WithLocalTimeZone)
             }
             (spec::TimestampType::Configured, Some(tz), _)
             | (spec::TimestampType::WithLocalTimeZone, Some(tz), _) => {
