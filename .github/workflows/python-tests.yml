@@ -49,6 +49,18 @@ jobs:
           distribution: "corretto"
           java-version: "17"
 
+      - uses: actions/cache/restore@v6
+        id: ivy-cache
+        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
+        name: Restore Ivy Cache
+        with:
+          path: |
+            ~/.ivy2
+            ~/.ivy2.5.2
+          key: ${{ format('python-tests-ivy-{0}-{1}-{2}-{3}-delta-hms', inputs.spark_version, runner.os, runner.arch, hashFiles('python/pysail/testing/_dev/spark/utils/jvm.py')) }}
+          restore-keys: |
+            ${{ format('python-tests-ivy-{0}-{1}-{2}-{3}-', inputs.spark_version, runner.os, runner.arch, hashFiles('python/pysail/testing/_dev/spark/utils/jvm.py')) }}
+
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
@@ -105,6 +117,23 @@ jobs:
             # Pytest exits with code 5 when this version has no assigned tests.
             test "$status" -eq 5
           }
+
+      - name: Resolve Ivy Cache Save Key
+        id: ivy-cache-save
+        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
+        env:
+          CACHE_PREFIX: ${{ format('python-tests-ivy-{0}-{1}-{2}-{3}', inputs.spark_version, runner.os, runner.arch, hashFiles('python/pysail/testing/_dev/spark/utils/jvm.py')) }}
+          MATCHED_KEY: ${{ steps.ivy-cache.outputs.cache-matched-key }}
+        run: .github/scripts/resolve-ivy-cache-key.sh >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/save@v6
+        if: ${{ steps.ivy-cache-save.outputs.save == 'true' }}
+        name: Save Ivy Cache
+        with:
+          path: |
+            ~/.ivy2
+            ~/.ivy2.5.2
+          key: ${{ steps.ivy-cache-save.outputs.key }}
 
       # Generate coverage report after Python tests
       - name: Generate coverage report
