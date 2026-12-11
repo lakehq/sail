@@ -1099,6 +1099,8 @@ def test_iceberg_v2_mor_delete_sequential_granularity_and_dml_interactions(spark
                 lower = df.lower_bounds[2147483546].decode()
                 upper = df.upper_bounds[2147483546].decode()
                 assert lower == upper
+                assert 2147483545 in (df.lower_bounds or {})
+                assert 2147483545 in (df.upper_bounds or {})
                 referenced_paths.add(lower)
             assert len(referenced_paths) == 2
         else:
@@ -1106,6 +1108,8 @@ def test_iceberg_v2_mor_delete_sequential_granularity_and_dml_interactions(spark
             df = entries[0].data_file
             assert 2147483546 not in (df.lower_bounds or {})
             assert 2147483546 not in (df.upper_bounds or {})
+            assert 2147483545 not in (df.lower_bounds or {})
+            assert 2147483545 not in (df.upper_bounds or {})
 
         # Second consecutive MOR DELETE on an already-deleted data file in partition p1
         spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()  # noqa: S608

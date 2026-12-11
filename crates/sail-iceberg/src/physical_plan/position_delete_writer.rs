@@ -777,10 +777,9 @@ mod tests {
 
         // File granularity: 3 delete files, each with referenced_data_file set
         let mut base_file = base_partition;
-        base_file.properties.insert(
-            "write.delete.granularity".to_string(),
-            "file".to_string(),
-        );
+        base_file
+            .properties
+            .insert("write.delete.granularity".to_string(), "file".to_string());
         let mut acc_file = PositionDeleteAccumulator::try_new(&base_file)?;
         acc_file.add_batch(&base_file, &batch, "file", "pos")?;
         let per_file = acc_file.finish(&store, &url).await?;
@@ -796,8 +795,14 @@ mod tests {
                 PrimitiveType::String,
                 PrimitiveLiteral::String(expected_path.clone()),
             );
-            assert_eq!(df.lower_bounds.get(&DELETE_FILE_PATH_ID), Some(&expected_datum));
-            assert_eq!(df.upper_bounds.get(&DELETE_FILE_PATH_ID), Some(&expected_datum));
+            assert_eq!(
+                df.lower_bounds.get(&DELETE_FILE_PATH_ID),
+                Some(&expected_datum)
+            );
+            assert_eq!(
+                df.upper_bounds.get(&DELETE_FILE_PATH_ID),
+                Some(&expected_datum)
+            );
         }
 
         Ok(())
