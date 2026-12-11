@@ -515,15 +515,26 @@ pub(crate) fn table_input_from_metadata(
     {
         location = prefix;
     }
-    let storage = StorageDescriptor::builder()
-        .location(location)
-        .set_columns(Some(columns))
-        .set_additional_locations(Some(display.additional_locations.clone()))
-        .build();
-    let mut parameters = existing
-        .and_then(|t| t.parameters())
-        .cloned()
-        .unwrap_or_default();
+    let mut input = match existing {
+        Some(table) => GlueCatalogProvider::table_input(table)?,
+        None => TableInput::builder()
+            .name(name)
+            .build()
+            .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?,
+    };
+    input.table_type = Some("EXTERNAL_TABLE".into());
+    if let Some(description) = &display.description {
+        input.description = Some(description.clone());
+    }
+    input.partition_keys = None;
+    let storage = input
+        .storage_descriptor
+        .get_or_insert_with(|| StorageDescriptor::builder().build());
+    storage.location = Some(location.into());
+    storage.columns = Some(columns);
+    storage.additional_locations = Some(display.additional_locations.clone());
+
+    let parameters = input.parameters.get_or_insert_with(HashMap::new);
     parameters.insert(
         ICEBERG_TABLE_TYPE_KEY.into(),
         GLUE_ICEBERG_TABLE_TYPE_VALUE.into(),
@@ -532,19 +543,7 @@ pub(crate) fn table_input_from_metadata(
     if let Some(previous) = previous_metadata_location {
         parameters.insert("previous_metadata_location".into(), previous.into());
     }
-    TableInput::builder()
-        .name(name)
-        .table_type("EXTERNAL_TABLE")
-        .set_description(
-            display
-                .description
-                .clone()
-                .or_else(|| existing.and_then(|t| t.description().map(str::to_owned))),
-        )
-        .storage_descriptor(storage)
-        .set_parameters(Some(parameters))
-        .build()
-        .map_err(|error| CatalogError::InvalidArgument(error.to_string()))
+    Ok(input)
 }
 
 pub(crate) fn build_iceberg_table_input(

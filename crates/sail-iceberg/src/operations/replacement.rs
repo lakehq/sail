@@ -34,7 +34,9 @@ use crate::spec::{
     TableMetadata, TableRequirement, TableUpdate, Transform,
 };
 use crate::table::find_latest_metadata_file;
-use crate::table::metadata_loader::{is_missing_table_metadata, metadata_file_version_from_path};
+use crate::table::metadata_loader::{
+    ensure_new_table_location, is_missing_table_metadata, metadata_file_version_from_path,
+};
 
 /// Coordinator-only private replacement state. Workers receive only the resulting writer schema,
 /// spec, properties and order, not the table's history or a live catalog reservation.
@@ -551,6 +553,9 @@ async fn commit_metadata_location_cas_replacement(
         } => metadata_location.clone(),
         _ => return plan_err!("expected Iceberg metadata-location CAS replacement authority"),
     };
+    if previous_location.is_none() {
+        ensure_new_table_location(&store.base, table_url).await?;
+    }
     let mut metadata = replacement.metadata;
     let mut snapshot = prepare_bootstrap_snapshot(table_url, store, commit, &metadata).await?;
     let previous = previous_location
@@ -1416,6 +1421,9 @@ pub(crate) async fn commit_empty_replacement(
                 .get_store(&table_url)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             let store = StoreContext::new(object_store, &table_url)?;
+            if previous_location.is_none() {
+                ensure_new_table_location(&store.base, &table_url).await?;
+            }
             match publication.write(&store).await {
                 Ok(MetadataWriteOutcome::Written) => {}
                 Ok(MetadataWriteOutcome::Conflict) => {

@@ -135,17 +135,22 @@ def test_glue_partition_transform_bucket(spark, moto_endpoint, tmp_path):
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_list_columns_identity_partition_uses_field_id(spark, tmp_path, nested):
-    table = "test_db.identity_source"
+@pytest.mark.parametrize("bucket", [False, True], ids=["identity", "bucket"])
+def test_list_columns_with_dotted_partition_source(spark, tmp_path, nested, bucket):
+    table = "test_db.partition_source"
     column, source = ("payload STRUCT<id: INT>", "payload.id") if nested else ("`payload.id` INT", "`payload.id`")
+    partition = f"bucket(10, {source})" if bucket else source
     try:
         spark.sql(
-            f"CREATE TABLE {table} ({column}) USING iceberg PARTITIONED BY ({source}) LOCATION '{tmp_path.as_uri()}'"
+            f"CREATE TABLE {table} ({column}) USING iceberg PARTITIONED BY ({partition}) LOCATION '{tmp_path.as_uri()}'"
         )
-        if nested:
+        if nested and not bucket:
             with pytest.raises(Exception, match="partition transform"):
                 spark.catalog.listColumns(table)
         else:
-            assert [(c.name, c.isPartition) for c in spark.catalog.listColumns(table)] == [("payload.id", True)]
+            # Spark matches bucket source paths against top-level column names.
+            assert [(c.name, c.isPartition, c.isBucket) for c in spark.catalog.listColumns(table)] == [
+                ("payload" if nested else "payload.id", not bucket, bucket and not nested)
+            ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -69,8 +69,9 @@ use crate::spec::{
     NullOrder, PartitionSpec, Schema, Snapshot, SortDirection, SortOrder, TableMetadata, Transform,
 };
 use crate::table::metadata_loader::{
-    is_missing_table_metadata, load_metadata_file_bytes, metadata_file_version_from_path,
-    metadata_location_to_object_path_string, table_metadata_location,
+    ensure_new_table_location, is_missing_table_metadata, load_metadata_file_bytes,
+    metadata_file_version_from_path, metadata_location_to_object_path_string,
+    table_metadata_location,
 };
 use crate::table::{Table, find_latest_metadata_file};
 use crate::utils::metadata::metadata_files_for_version;
@@ -1140,11 +1141,13 @@ pub(crate) async fn plan_iceberg_write(
         // REST metadata is authoritative; no path discovery or metadata-file read is needed.
         None
     } else if is_replacement_cas {
-        // Catalog metadata_location is authoritative; never discover storage files for a
-        // staged create or override the captured catalog pointer on replacement.
+        // A replacement reads the captured catalog pointer. A new table needs an unused location.
         match replacement_cas_metadata_location.as_deref() {
             Some(location) => Some(metadata_location_to_object_path_string(location)?),
-            None => None,
+            None => {
+                ensure_new_table_location(&store, &table_url).await?;
+                None
+            }
         }
     } else {
         let resolved = match planned_metadata_location

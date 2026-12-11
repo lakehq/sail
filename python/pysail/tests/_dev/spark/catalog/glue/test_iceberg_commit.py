@@ -80,6 +80,54 @@ def _current_schema_field_names(metadata: dict) -> list[str]:
     return [field["name"] for field in current_schema["fields"]]
 
 
+@pytest.mark.parametrize("second_create", ["CREATE TABLE", "CREATE OR REPLACE TABLE"])
+def test_ctas_rejects_an_occupied_location(spark, tmp_path, second_create):
+    location = tmp_path.as_uri()
+    original = "test_db.original_ctas"
+    other = "test_db.other_ctas"
+    try:
+        spark.sql(f"CREATE TABLE {original} USING iceberg LOCATION '{location}' AS SELECT 1 AS id")
+        files = set(tmp_path.rglob("*"))
+        with pytest.raises(Exception, match="Iceberg metadata already exists"):
+            spark.sql(f"{second_create} {other} USING iceberg LOCATION '{location}' AS SELECT 2 AS id")
+        assert not spark.catalog.tableExists(other)
+        assert set(tmp_path.rglob("*")) == files
+        assert spark.read.format("iceberg").load(location).collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {other}")
+        spark.sql(f"DROP TABLE IF EXISTS {original}")
+
+
+def test_insert_preserves_glue_catalog_fields(spark, moto_endpoint, tmp_path):
+    client = _glue_client(moto_endpoint)
+    name = "catalog_fields"
+    table = f"test_db.{name}"
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+        stored = client.get_table(DatabaseName="test_db", Name=name)["Table"]
+        descriptor = stored["StorageDescriptor"]
+        descriptor["Parameters"] = {"custom": "value"}
+        client.update_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": name,
+                "TableType": stored["TableType"],
+                "Parameters": stored["Parameters"],
+                "StorageDescriptor": descriptor,
+                "Owner": "analytics",
+                "Retention": 30,
+            },
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        updated = client.get_table(DatabaseName="test_db", Name=name)["Table"]
+        assert updated["Parameters"]["previous_metadata_location"] == stored["Parameters"]["metadata_location"]
+        assert updated["Owner"] == "analytics"
+        assert updated["Retention"] == 30
+        assert updated["StorageDescriptor"]["Parameters"] == {"custom": "value"}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_list_tables_keeps_entries_with_unreadable_metadata(spark, moto_endpoint, tmp_path):
     database = "glue_listing_db"
     spark.sql(f"CREATE DATABASE {database}")

@@ -484,10 +484,7 @@ impl GlueCatalogProvider {
         })
     }
 
-    fn table_input_with_parameters(
-        table: &Table,
-        parameters: HashMap<String, String>,
-    ) -> CatalogResult<TableInput> {
+    pub(super) fn table_input(table: &Table) -> CatalogResult<TableInput> {
         TableInput::builder()
             .name(table.name())
             .set_description(table.description.clone())
@@ -500,7 +497,8 @@ impl GlueCatalogProvider {
             .set_view_original_text(table.view_original_text.clone())
             .set_view_expanded_text(table.view_expanded_text.clone())
             .set_table_type(table.table_type.clone())
-            .set_parameters(Some(parameters))
+            .set_parameters(table.parameters.clone())
+            .set_federated_table(table.federated_table.clone())
             .set_target_table(table.target_table.clone())
             .build()
             .map_err(|e| {
@@ -2193,9 +2191,8 @@ impl CatalogProvider for GlueCatalogProvider {
             }
         };
 
-        let parameters = table_value.parameters().cloned().unwrap_or_default();
         let expected_metadata_location = iceberg::observed_metadata_location(&table_value);
-        let mut table_input = Self::table_input_with_parameters(&table_value, parameters)?;
+        let mut table_input = Self::table_input(&table_value)?;
         for option in options {
             managed_table::apply_alter_table_input(
                 &database_name,

@@ -273,6 +273,16 @@ pub(crate) async fn latest_metadata_file(
     )
 }
 
+pub(crate) async fn ensure_new_table_location(
+    store: &Arc<dyn object_store::ObjectStore>,
+    table_url: &Url,
+) -> Result<()> {
+    if latest_metadata_file(store, table_url).await?.is_some() {
+        return plan_err!("Iceberg metadata already exists at {table_url}");
+    }
+    Ok(())
+}
+
 async fn latest_metadata_file_with_fingerprint(
     object_store: &Arc<dyn object_store::ObjectStore>,
     table_url: &Url,
