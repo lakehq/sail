@@ -1069,6 +1069,7 @@ def test_local_cluster_two_session_isolation_shadowed_owners_and_akid_rotation(
                 "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
                 "SAIL_CATALOG__LIST": catalog_list,
                 "SAIL_CLUSTER__WORKER_INITIAL_COUNT": "2",
+                "SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none",
             },
         ) as server,
         spark_session_factory(server.remote) as sessions,

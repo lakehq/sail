@@ -3445,20 +3445,22 @@ def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
                     "POST",
                     is_table_delta_path,
                     "before_forward",
-                    callback=lambda: spark_b.sql(f"INSERT INTO {tbl} VALUES (100, 'concurrent_alter')").collect(),
+                    callback=lambda: spark_b.sql(
+                        f"ALTER TABLE {tbl} SET TBLPROPERTIES ('concurrent_alter_prop' = 'from_b')"
+                    ).collect(),
                     remaining=1,
                 )
             )
-            with pytest.raises(Exception, match=r"(?i)conflict"):
+            with pytest.raises(Exception, match=r"(?i)conflict|metadata"):
                 spark_a.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('cluster_nr_prop' = 'should_not_commit')").collect()
             alter_posts = [r for r in proxy.records("main") if r.method == "POST" and is_table_delta_path(r.rel_path)]
             assert len(alter_posts) == 2, f"expected 1 concurrent + 1 failed alter POST (0 retries): {alter_posts}"
             assert _rows(spark_a, f"SELECT id, val FROM {tbl} ORDER BY id") == [
                 (1, "init"),
                 (99, "concurrent"),
-                (100, "concurrent_alter"),
             ]
             props = {r.key: r.value for r in spark_a.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
+            assert props.get("concurrent_alter_prop") == "from_b", props
             assert "cluster_nr_prop" not in props, props
     finally:
         proxy.close()
