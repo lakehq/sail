@@ -1145,7 +1145,13 @@ impl PlanResolver<'_> {
                             if stage_iceberg_write {
                                 let mut stage_options = create_options.clone();
                                 if !is_replace {
-                                    stage_options.mode = CreateTableMode::Create;
+                                    stage_options.mode = if !is_iceberg_rest
+                                        && matches!(mode, WriteMode::IgnoreIfExists)
+                                    {
+                                        CreateTableMode::CreateIfNotExists
+                                    } else {
+                                        CreateTableMode::Create
+                                    };
                                 }
                                 if info.is_none() && !write_options_had_location && is_iceberg_rest
                                 {

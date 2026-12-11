@@ -623,10 +623,8 @@ impl LakeSource for IcebergLakeSource {
             properties: vec![(
                 sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
                     .to_string(),
-                metadata_location.clone(),
+                metadata_location,
             )],
-            created_metadata_location: (metadata_style == NewTableMetadataStyle::Uuid)
-                .then_some(metadata_location),
             ..Default::default()
         })
     }

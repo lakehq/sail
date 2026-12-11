@@ -65,19 +65,24 @@ pub(crate) fn apply_alter_table_input(
         }
         return Ok(());
     }
+    if let Some(schema) = schema
+        && matches!(
+            options,
+            AlterTableOptions::AlterColumns { .. } | AlterTableOptions::ReplaceColumns { .. }
+        )
+        && crate::iceberg::is_iceberg_parameters(input.parameters.as_ref())
+    {
+        return crate::iceberg::sync_schema(input, schema);
+    }
     if let AlterTableOptions::ReplaceColumns { fields, .. } = &options {
-        return replace_columns(
-            input,
-            &arrow::datatypes::Schema::new(fields.clone()),
-            schema,
-        );
+        return replace_columns(input, &arrow::datatypes::Schema::new(fields.clone()));
     }
     if let AlterTableOptions::AlterColumns {
         changes,
         case_sensitive,
     } = &options
     {
-        return alter_columns(input, changes, *case_sensitive, schema);
+        return alter_columns(input, changes, *case_sensitive);
     }
     let name = match &options {
         AlterTableOptions::AlterColumnType { name, .. }
@@ -279,7 +284,6 @@ fn alter_columns(
     input: &mut TableInput,
     changes: &[sail_catalog::provider::ColumnChange<arrow::datatypes::DataType>],
     case_sensitive: bool,
-    committed_schema: Option<&arrow::datatypes::Schema>,
 ) -> CatalogResult<()> {
     use arrow::datatypes::{Field, Schema};
 
@@ -333,86 +337,42 @@ fn alter_columns(
             }
         }
     }
-    replace_columns_with_partitions(input, &updated, partition_names, committed_schema)
+    replace_columns_with_partitions(input, &updated, partition_names)
 }
 
-fn replace_columns(
-    input: &mut TableInput,
-    schema: &arrow::datatypes::Schema,
-    committed_schema: Option<&arrow::datatypes::Schema>,
-) -> CatalogResult<()> {
+fn replace_columns(input: &mut TableInput, schema: &arrow::datatypes::Schema) -> CatalogResult<()> {
     let partition_names = input
         .partition_keys
         .iter()
         .flatten()
         .map(|c| c.name.clone())
         .collect();
-    replace_columns_with_partitions(input, schema, partition_names, committed_schema)
+    replace_columns_with_partitions(input, schema, partition_names)
 }
 
 fn replace_columns_with_partitions(
     input: &mut TableInput,
     updated: &arrow::datatypes::Schema,
     partition_names: Vec<String>,
-    committed_schema: Option<&arrow::datatypes::Schema>,
 ) -> CatalogResult<()> {
     use aws_sdk_glue::types::Column;
 
     use crate::data_type::arrow_to_glue_type;
-    let is_iceberg = crate::iceberg::is_iceberg_parameters(input.parameters.as_ref());
     let mut columns = Vec::new();
     let mut partition_slots: Vec<Option<Column>> = vec![None; partition_names.len()];
     for field in updated.fields() {
-        let committed_field = committed_schema
-            .map(|schema| schema.field_with_name(field.name()))
-            .transpose()
-            .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?
-            .unwrap_or(field);
-        let glue_type = if is_iceberg {
-            crate::iceberg::iceberg_arrow_field_to_glue_type(committed_field)
-        } else {
-            arrow_to_glue_type(field.data_type())?
-        };
-        let mut column_params: HashMap<String, String> = field
-            .metadata()
-            .iter()
-            .filter(|(key, _)| {
-                !matches!(
-                    key.as_str(),
-                    "comment" | "doc" | crate::iceberg::PARQUET_FIELD_ID_META_KEY
-                )
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        if is_iceberg {
-            if let Some(field_id) = committed_field
-                .metadata()
-                .get(crate::iceberg::PARQUET_FIELD_ID_META_KEY)
-                .or_else(|| {
-                    committed_field
-                        .metadata()
-                        .get(crate::iceberg::ICEBERG_FIELD_ID_KEY)
-                })
-            {
-                column_params.insert(
-                    crate::iceberg::ICEBERG_FIELD_ID_KEY.to_string(),
-                    field_id.clone(),
-                );
-            }
-            column_params.insert(
-                crate::iceberg::ICEBERG_FIELD_OPTIONAL_KEY.to_string(),
-                committed_field.is_nullable().to_string(),
-            );
-            column_params.insert(
-                crate::iceberg::ICEBERG_FIELD_CURRENT_KEY.to_string(),
-                "true".to_string(),
-            );
-        }
         let column = Column::builder()
             .name(field.name())
-            .r#type(glue_type)
+            .r#type(arrow_to_glue_type(field.data_type())?)
             .set_comment(field.metadata().get("comment").cloned())
-            .set_parameters(Some(column_params))
+            .set_parameters(Some(
+                field
+                    .metadata()
+                    .iter()
+                    .filter(|(key, _)| !matches!(key.as_str(), "comment" | "doc"))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            ))
             .build()
             .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
         if let Some(index) = partition_names

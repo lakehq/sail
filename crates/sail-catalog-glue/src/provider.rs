@@ -13,15 +13,16 @@ use aws_sdk_glue::types::{
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat};
 use sail_catalog::lakehouse::{
-    LakehouseCapability, LakehouseResolvedTable, RegisteredFileTable, ResolveLakehouseTableRequest,
-    StagedTableReplacement, resolve_lakehouse_table_status,
+    LakehouseCapability, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
+    RegisteredFileTable, ResolveLakehouseTableRequest, StagedTableReplacement,
+    plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
     CreateFilePartitionOptions, CreateTableColumnOptions, CreateTableMetadataRequirement,
-    CreateTableMode, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
-    DropDatabaseOptions, DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode,
-    Namespace, PartitionFileFormat, StageTableOptions, TableAlterations, TablePublication,
+    CreateTableOptions, CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace,
+    PartitionFileFormat, StageTableOptions, TableAlterations, TablePublication,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
@@ -228,7 +229,7 @@ impl GlueCatalogProvider {
         }
     }
 
-    pub(crate) fn table_to_status(
+    fn table_to_status(
         &self,
         database: &Namespace,
         table: &aws_sdk_glue::types::Table,
@@ -265,6 +266,7 @@ impl GlueCatalogProvider {
             .map(|sd| sd.columns())
             .unwrap_or_default()
             .iter()
+            .filter(|col| !is_iceberg || !iceberg::is_historical_column(col))
             .filter(|col| {
                 !partition_keys
                     .iter()
@@ -1422,6 +1424,34 @@ impl CatalogProvider for GlueCatalogProvider {
         }
     }
 
+    async fn plan_lakehouse_create(
+        &self,
+        database: &Namespace,
+        _table: &str,
+        request: LakehouseCreateRequest,
+    ) -> CatalogResult<LakehouseCreatePlan> {
+        let requirement = self.create_table_metadata_requirement(&request.options)?;
+        // Check for a missing database before exposing discoverable Iceberg metadata. Glue can
+        // authorize CreateTable independently of GetDatabase, so let creation decide otherwise.
+        if matches!(
+            requirement,
+            CreateTableMetadataRequirement::LakeSource {
+                mode: LakeSourceCreateMetadataMode::CatalogCoordinated
+            }
+        ) && let Err(error @ CatalogError::NotFound(CatalogObject::Database, _)) =
+            self.get_database(database).await
+        {
+            return Err(error);
+        }
+        Ok(plan_lakehouse_create_from_requirement(
+            self.get_name(),
+            request.catalog_table,
+            &request.options,
+            requirement,
+            &self.lakehouse_capabilities(),
+        ))
+    }
+
     async fn stage_table_replacement(
         &self,
         database: &Namespace,
@@ -1434,7 +1464,6 @@ impl CatalogProvider for GlueCatalogProvider {
             ));
         };
         if !options.format.eq_ignore_ascii_case("iceberg")
-            || !(options.mode.is_replace() || options.mode == CreateTableMode::Create)
             || options.bucket_by.is_some()
             || !options.constraints.is_empty()
             || options
@@ -1567,7 +1596,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 )
                 .table
                 .execution
-                .for_operation(if options.mode == CreateTableMode::Create {
+                .for_operation(if !options.mode.is_replace() {
                     LakehouseOperation::Create
                 } else {
                     LakehouseOperation::Write
@@ -1587,6 +1616,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 catalog_table,
                 authority: ReplacementAuthority::IcebergMetadataLocationCas {
                     metadata_location,
+                    ignore_if_exists: options.mode.ignore_if_exists(),
                     execution,
                 },
                 require_existing: options.mode.replace_requires_existing(),
@@ -1635,6 +1665,7 @@ impl CatalogProvider for GlueCatalogProvider {
         publication.await?;
         let ReplacementAuthority::IcebergMetadataLocationCas {
             metadata_location: expected_metadata_location,
+            ignore_if_exists,
             ..
         } = replacement.authority
         else {
@@ -1836,7 +1867,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 }
             }
         } else {
-            iceberg::register_iceberg_table(
+            let result = iceberg::register_iceberg_table(
                 self,
                 client,
                 &database_name,
@@ -1844,7 +1875,13 @@ impl CatalogProvider for GlueCatalogProvider {
                 table_input,
                 &new_metadata_location,
             )
-            .await
+            .await;
+            match result {
+                Err(CatalogError::AlreadyExists(_, _)) if ignore_if_exists => {
+                    self.get_table(&database, table).await.map(|_| ())
+                }
+                result => result,
+            }
         }
     }
 

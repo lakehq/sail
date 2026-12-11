@@ -1307,6 +1307,7 @@ impl CatalogProvider for HmsCatalogProvider {
                 migration_backup: None,
                 catalog_table,
                 authority: ReplacementAuthority::IcebergMetadataLocationCas {
+                    ignore_if_exists: false,
                     metadata_location,
                     execution,
                 },

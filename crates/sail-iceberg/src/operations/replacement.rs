@@ -626,6 +626,8 @@ async fn commit_metadata_location_cas_replacement(
         ));
     }
     let manager = context.extension::<CatalogManager>()?;
+    // A schema-less create can already have registered the initial metadata by location.
+    let replacing_existing = catalog.existing;
     snapshot.publication_started();
     match manager
         .publish_table_replacement(catalog, Box::pin(async { Ok(()) }))
@@ -636,7 +638,7 @@ async fn commit_metadata_location_cas_replacement(
             Ok(())
         }
         Err(error) => {
-            if is_definitely_unpublished_catalog_error(&error) {
+            if replacing_existing && is_definitely_unpublished_catalog_error(&error) {
                 snapshot.publication_did_not_happen();
                 let _ = store.prefixed.delete(publication.path()).await;
                 snapshot.cleanup().await;
@@ -1379,13 +1381,14 @@ pub(crate) async fn commit_empty_replacement(
                 ));
             }
             let manager = context.extension::<CatalogManager>()?;
+            let replacing_existing = catalog.existing;
             match manager
                 .publish_table_replacement(catalog, Box::pin(async { Ok(()) }))
                 .await
             {
                 Ok(()) => Ok(()),
                 Err(error) => {
-                    if is_definitely_unpublished_catalog_error(&error) {
+                    if replacing_existing && is_definitely_unpublished_catalog_error(&error) {
                         let _ = store.prefixed.delete(publication.path()).await;
                     }
                     Err(replacement_catalog_error(error))
@@ -2782,6 +2785,7 @@ mod tests {
         create_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
         create_catalog.location = url.to_string();
         create_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+            ignore_if_exists: false,
             metadata_location: None,
             execution: execution.clone(),
         };
@@ -2846,6 +2850,7 @@ mod tests {
         replace_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
         replace_catalog.location = url.to_string();
         replace_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+            ignore_if_exists: false,
             metadata_location: Some(loc1.clone()),
             execution: execution.clone(),
         };
@@ -2904,6 +2909,7 @@ mod tests {
         conflict_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
         conflict_catalog.location = url.to_string();
         conflict_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+            ignore_if_exists: false,
             metadata_location: Some(loc2.clone()),
             execution: execution.clone(),
         };
@@ -2935,6 +2941,7 @@ mod tests {
         uncertain_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
         uncertain_catalog.location = url.to_string();
         uncertain_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+            ignore_if_exists: false,
             metadata_location: Some(loc2.clone()),
             execution: execution.clone(),
         };

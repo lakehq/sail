@@ -935,7 +935,7 @@ def test_glue_iceberg_failed_ctas_leaves_no_glue_table(
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
 
 
-def test_glue_iceberg_failed_create_cleans_up_uncommitted_metadata(
+def test_glue_iceberg_create_in_missing_database_writes_no_metadata(
     spark: SparkSession,
     tmp_path: Path,
 ) -> None:
@@ -955,16 +955,58 @@ def test_glue_iceberg_failed_create_cleans_up_uncommitted_metadata(
     assert metadata_files == []
 
 
+def test_glue_parquet_schema_evolution_preserves_field_id(spark, moto_endpoint, tmp_path):
+    table = "test_db.parquet_field_ids"
+    client = _glue_client(moto_endpoint)
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet LOCATION '{tmp_path.as_uri()}'")
+    try:
+        stored = client.get_table(DatabaseName="test_db", Name="parquet_field_ids")["Table"]
+        stored["StorageDescriptor"]["Columns"][0]["Parameters"] = {"PARQUET:field_id": "17"}
+        client.update_table(
+            DatabaseName="test_db",
+            TableInput={
+                key: stored[key]
+                for key in ("Name", "StorageDescriptor", "TableType", "Parameters", "PartitionKeys")
+                if key in stored
+            },
+        )
+        spark.sql(f"ALTER TABLE {table} ADD COLUMNS (extra INT)")
+        columns = client.get_table(DatabaseName="test_db", Name="parquet_field_ids")["Table"]["StorageDescriptor"][
+            "Columns"
+        ]
+        assert columns[0]["Parameters"]["PARQUET:field_id"] == "17"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_glue_iceberg_schema_evolution_column_parameters(spark, moto_endpoint, tmp_path):
     table = "test_db.evolved_columns"
     spark.sql(f"CREATE TABLE {table} (id INT NOT NULL, a STRUCT<x: INT>) USING ICEBERG LOCATION '{tmp_path.as_uri()}'")
     try:
+        client = _glue_client(moto_endpoint)
+        original = client.get_table(DatabaseName="test_db", Name="evolved_columns")["Table"]
+        descriptor = original["StorageDescriptor"]
+        historical = {
+            "Name": "retired",
+            "Type": "int",
+            "Parameters": {"iceberg.field.id": "12", "iceberg.field.current": "false"},
+        }
+        descriptor["Columns"].append(historical)
+        client.update_table(
+            DatabaseName="test_db",
+            TableInput={
+                key: original[key] for key in ("Name", "StorageDescriptor", "TableType", "Parameters", "PartitionKeys")
+            },
+        )
         spark.sql(f"ALTER TABLE {table} ADD COLUMNS (b INT)")
         stored = _glue_client(moto_endpoint).get_table(DatabaseName="test_db", Name="evolved_columns")["Table"]
         metadata = _load_metadata_json(stored["Parameters"]["metadata_location"])
         schema = next(schema for schema in metadata["schemas"] if schema["schema-id"] == metadata["current-schema-id"])
         fields = {f["name"]: f for f in schema["fields"]}
-        for column in stored["StorageDescriptor"]["Columns"]:
+        active = stored["StorageDescriptor"]["Columns"]
+        assert active[-1] == historical
+        assert [col["Name"] for col in active[:-1]] == list(fields)
+        for column in active[:-1]:
             field = fields[column["Name"]]
             assert column["Parameters"]["iceberg.field.id"] == str(field["id"])
             assert column["Parameters"]["iceberg.field.optional"] == str(not field["required"]).lower()
@@ -1010,7 +1052,7 @@ def test_glue_iceberg_ctas_with_explicit_branch(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-@pytest.mark.parametrize("fault", ["post_create_lookup", "lost_create_response"])
+@pytest.mark.parametrize("fault", ["post_create_lookup", "lost_create_response", "adopt_ddl", "adopt_ctas"])
 def test_glue_iceberg_uncertain_create_preserves_metadata(spark, moto_endpoint, tmp_path, fault):
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1033,6 +1075,10 @@ def test_glue_iceberg_uncertain_create_preserves_metadata(spark, moto_endpoint, 
                 status, payload = 400, b'{"__type":"AccessDeniedException","message":"injected lookup failure"}'
             else:
                 headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "content-length"}}
+                if op == "AWSGlue.CreateTable" and fault.startswith("adopt_") and not original_pointer:
+                    # The metadata is discoverable by location before the first catalog registration.
+                    spark.sql(f"CREATE TABLE {table} USING ICEBERG LOCATION '{tmp_path.as_uri()}'").collect()
+                    original_pointer = _metadata_location(moto_endpoint, "test_db", name)
                 response = requests.post(moto_endpoint + self.path, data=body, headers=headers, timeout=30)
                 status, payload = response.status_code, response.content
                 if op == "AWSGlue.CreateTable":
@@ -1070,17 +1116,23 @@ def test_glue_iceberg_uncertain_create_preserves_metadata(spark, moto_endpoint, 
                 session = sessions.create()
                 create = f"CREATE TABLE {table}"
                 storage = f"USING ICEBERG LOCATION '{tmp_path.as_uri()}'"
-                query = (
-                    f"{create} (id INT) {storage}"
-                    if fault == "post_create_lookup"
-                    else f"{create} {storage} AS SELECT 1 AS id"
-                )
-                with pytest.raises(Exception, match=r"(?i)could not confirm|fetching its status failed"):
-                    session.sql(query).collect()
-            assert creates == [200]
+                if fault == "adopt_ctas":
+                    session.sql(f"CREATE TABLE IF NOT EXISTS {table} {storage} AS SELECT 1 AS id").collect()
+                elif fault == "adopt_ddl":
+                    with pytest.raises(Exception, match="already exists"):
+                        session.sql(f"{create} (id INT) {storage}").collect()
+                else:
+                    query = (
+                        f"{create} (id INT) {storage}"
+                        if fault == "post_create_lookup"
+                        else f"{create} {storage} AS SELECT 1 AS id"
+                    )
+                    with pytest.raises(Exception, match=r"(?i)could not confirm|fetching its status failed"):
+                        session.sql(query).collect()
+            assert creates == ([400] if fault.startswith("adopt_") else [200])
             assert original_pointer
             assert _load_metadata_json(original_pointer)["table-uuid"]
-            expected = [] if fault == "post_create_lookup" else [(1,), (2,)]
+            expected = {"lost_create_response": [(1,), (2,)], "adopt_ctas": [(1,)]}.get(fault, [])
             assert spark.table(table).orderBy("id").collect() == expected
         finally:
             proxy.shutdown()

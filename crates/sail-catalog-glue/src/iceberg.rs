@@ -3,9 +3,9 @@
 /// Iceberg table creation logic for AWS Glue Data Catalog.
 use std::collections::{HashMap, HashSet};
 
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, Schema};
 use aws_sdk_glue::Client;
-use aws_sdk_glue::types::{StorageDescriptor, TableInput};
+use aws_sdk_glue::types::{Column, StorageDescriptor, TableInput};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::provider::{
     CatalogProvider, CreateTableColumnOptions, CreateTableOptions, Namespace,
@@ -274,6 +274,94 @@ pub(crate) fn observed_metadata_location(table: &aws_sdk_glue::types::Table) -> 
     })
 }
 
+pub(crate) fn is_historical_column(column: &Column) -> bool {
+    column
+        .parameters()
+        .and_then(|p| p.get(ICEBERG_FIELD_CURRENT_KEY))
+        .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+}
+
+fn build_column(
+    field: &Field,
+    id: String,
+    comment: Option<String>,
+    mut parameters: HashMap<String, String>,
+) -> CatalogResult<Column> {
+    parameters.insert(ICEBERG_FIELD_ID_KEY.into(), id);
+    parameters.insert(
+        ICEBERG_FIELD_OPTIONAL_KEY.into(),
+        field.is_nullable().to_string(),
+    );
+    parameters.insert(ICEBERG_FIELD_CURRENT_KEY.into(), "true".into());
+    Column::builder()
+        .name(field.name())
+        .r#type(iceberg_arrow_field_to_glue_type(field))
+        .set_comment(comment)
+        .set_parameters(Some(parameters))
+        .build()
+        .map_err(|error| CatalogError::InvalidArgument(error.to_string()))
+}
+
+/// Rebuild current Glue columns from Iceberg. Older Glue entries can include historical
+/// names or omit field IDs. Keep catalog-only parameters on the corresponding current field.
+pub(crate) fn sync_schema(input: &mut TableInput, schema: &Schema) -> CatalogResult<()> {
+    let storage = input
+        .storage_descriptor
+        .as_mut()
+        .ok_or_else(|| CatalogError::InvalidArgument("Missing Glue storage descriptor".into()))?;
+    let previous = storage.columns();
+    let mut by_id = HashMap::new();
+    let mut legacy = HashMap::new();
+    for column in previous
+        .iter()
+        .filter(|column| !is_historical_column(column))
+    {
+        if let Some(id) = column
+            .parameters()
+            .and_then(|p| p.get(ICEBERG_FIELD_ID_KEY))
+        {
+            by_id.insert(id.as_str(), column);
+        } else {
+            legacy.insert(column.name(), column);
+        }
+    }
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    let mut names = HashSet::new();
+    for field in schema.fields() {
+        let id = field
+            .metadata()
+            .get(PARQUET_FIELD_ID_META_KEY)
+            .ok_or_else(|| {
+                CatalogError::InvalidArgument(format!(
+                    "Missing Iceberg field ID on '{}'",
+                    field.name()
+                ))
+            })?;
+        let previous_column = by_id
+            .get(id.as_str())
+            .or_else(|| legacy.get(field.name().as_str()));
+        let parameters = previous_column
+            .and_then(|c| c.parameters())
+            .cloned()
+            .unwrap_or_default();
+        columns.push(build_column(
+            field,
+            id.clone(),
+            field.metadata().get("doc").cloned(),
+            parameters,
+        )?);
+        names.insert(field.name().as_str());
+    }
+    columns.extend(
+        previous
+            .iter()
+            .filter(|c| is_historical_column(c) && !names.contains(c.name()))
+            .cloned(),
+    );
+    storage.columns = Some(columns);
+    Ok(())
+}
+
 pub(crate) fn build_iceberg_table_input(
     table: &str,
     columns: Vec<CreateTableColumnOptions>,
@@ -290,31 +378,17 @@ pub(crate) fn build_iceberg_table_input(
                     .iter()
                     .collect::<arrow::datatypes::Metadata>(),
             );
-        let glue_type = iceberg_arrow_field_to_glue_type(&field);
         let field_id = column
             .metadata
             .get(PARQUET_FIELD_ID_META_KEY)
             .or_else(|| column.metadata.get(ICEBERG_FIELD_ID_KEY))
             .cloned()
             .unwrap_or_else(|| (idx + 1).to_string());
-        let mut column_params = HashMap::from([
-            (ICEBERG_FIELD_ID_KEY.to_string(), field_id),
-            (
-                ICEBERG_FIELD_OPTIONAL_KEY.to_string(),
-                column.nullable.to_string(),
-            ),
-            (ICEBERG_FIELD_CURRENT_KEY.to_string(), "true".to_string()),
-        ]);
-        if let Some(value) = column.default.as_ref() {
-            column_params.insert("CURRENT_DEFAULT".to_string(), value.clone());
+        let mut parameters = HashMap::new();
+        if let Some(default) = column.default {
+            parameters.insert("CURRENT_DEFAULT".into(), default);
         }
-        let glue_column = aws_sdk_glue::types::Column::builder()
-            .name(&column.name)
-            .r#type(glue_type)
-            .set_comment(column.comment.clone())
-            .set_parameters(Some(column_params))
-            .build()
-            .map_err(|e| CatalogError::External(format!("Failed to build column: {e}")))?;
+        let glue_column = build_column(&field, field_id, column.comment, parameters)?;
         regular_columns.push(glue_column);
     }
 

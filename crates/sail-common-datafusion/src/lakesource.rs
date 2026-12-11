@@ -160,8 +160,6 @@ pub struct LakeSourceCreateTableResult {
     pub partition_by: Option<Vec<CatalogPartitionField>>,
     /// The first version of the Delta log created for a table that the catalog staged.
     pub created_metadata: Option<DeltaCreatedVersion>,
-    /// Newly written Iceberg metadata file URL to remove if catalog registration fails.
-    pub created_metadata_location: Option<String>,
 }
 
 #[derive(Debug, Default)]
