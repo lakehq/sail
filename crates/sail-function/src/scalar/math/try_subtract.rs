@@ -248,7 +248,9 @@ impl ScalarUDFImpl for TrySubtract {
                 DataType::Timestamp(Microsecond, None),
                 DataType::Duration(Microsecond),
             ]),
-            (DataType::Utf8, DataType::Int32) => Ok(vec![DataType::Date32, DataType::Int32]),
+            (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Int32) => {
+                Ok(vec![DataType::Date32, DataType::Int32])
+            }
 
             _ => Err(unsupported_data_types_exec_err(
                 "spark_try_subtract",

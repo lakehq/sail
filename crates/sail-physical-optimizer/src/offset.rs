@@ -9,9 +9,18 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::OrderingRequirements;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
-use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
+use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    PlanProperties, replace_children_if_necessary,
+};
 
 /// DataFusion's sort enforcement treats an offset as an order-preserving unary node, and
 /// pushes a sort below an offset with a fetch whose input reports no ordering. Changing
@@ -41,7 +50,7 @@ impl PhysicalOptimizerRule for OffsetSafeRequirements {
             })?
             .data;
         let plan = EnsureRequirements::new().optimize(plan, config)?;
-        Ok(plan
+        let plan = plan
             .transform_up(|plan| {
                 if let Some(boundary) = plan.downcast_ref::<OffsetBoundary>() {
                     Ok(Transformed::yes(Arc::clone(&boundary.0)))
@@ -49,7 +58,8 @@ impl PhysicalOptimizerRule for OffsetSafeRequirements {
                     Ok(Transformed::no(plan))
                 }
             })?
-            .data)
+            .data;
+        remove_post_sort_output_repartition(plan)
     }
 
     fn name(&self) -> &str {
@@ -58,6 +68,52 @@ impl PhysicalOptimizerRule for OffsetSafeRequirements {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// Removes a `RoundRobinBatch` repartition with `maintains_sort_order=true` inserted
+/// above a single-partition globally ordered root (e.g., to parallelize an output
+/// `CAST(... AS LargeUtf8)` projection above `SortPreservingMergeExec`).
+/// Without a final ordered merge above it, splitting a globally ordered single-partition
+/// stream into multiple round-robin partitions causes multi-batch `ORDER BY` results
+/// to arrive out of order when coalesced by `execute_stream`.
+fn remove_post_sort_output_repartition(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if let Some(exchange) = plan.downcast_ref::<RepartitionExec>()
+        && matches!(exchange.partitioning(), Partitioning::RoundRobinBatch(_))
+        && exchange.input().output_partitioning().partition_count() == 1
+        && exchange.input().output_ordering().is_some()
+    {
+        return Ok(Arc::clone(exchange.input()));
+    }
+    if plan.is::<ScalarSubqueryExec>() {
+        let mut children: Vec<Arc<dyn ExecutionPlan>> =
+            plan.children().into_iter().cloned().collect();
+        if let Some(first) = children.first() {
+            let rewritten = remove_post_sort_output_repartition(Arc::clone(first))?;
+            if !Arc::ptr_eq(&rewritten, first) {
+                children[0] = rewritten;
+                return replace_children_if_necessary(plan, children);
+            }
+        }
+        return Ok(plan);
+    }
+    if plan.is::<OutputRequirementExec>()
+        || plan.is::<ProjectionExec>()
+        || plan.is::<FilterExec>()
+        || plan.is::<CooperativeExec>()
+        || plan.is::<GlobalLimitExec>()
+        || plan.is::<LocalLimitExec>()
+    {
+        let children = plan.children();
+        if let [child] = children.as_slice() {
+            let rewritten = remove_post_sort_output_repartition(Arc::clone(child))?;
+            if !Arc::ptr_eq(&rewritten, child) {
+                return replace_children_if_necessary(plan, vec![rewritten]);
+            }
+        }
+    }
+    Ok(plan)
 }
 
 /// Temporary optimizer node, removed before execution and serialization.

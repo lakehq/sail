@@ -351,6 +351,7 @@ message ExtendedScalarUdf {
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
+    FastAnchoredRegexpReplaceUdf fast_anchored_regexp_replace = 47;
   }
 }
 
@@ -481,6 +482,10 @@ message SparkMapFromEntriesUdf {
 
 message StrToMapUdf {
   bool last_value_wins = 1;
+}
+
+message FastAnchoredRegexpReplaceUdf {
+  string pattern = 1;
 }
 
 message StructFunctionUdf {

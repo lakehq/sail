@@ -93,6 +93,11 @@ impl CountMinSketchState {
                     self.add_binary(v);
                 }
             }
+            DataType::BinaryView => {
+                for v in values.as_binary_view().iter().flatten() {
+                    self.add_binary(v);
+                }
+            }
             DataType::Utf8 => {
                 for v in values.as_string::<i32>().iter().flatten() {
                     self.add_binary(v.as_bytes());

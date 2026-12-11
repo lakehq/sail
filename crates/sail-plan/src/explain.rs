@@ -23,7 +23,9 @@ use crate::config::PlanConfig;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::plan::NamedPlan;
-use crate::shared_cte::{optimize_and_plan_shared_ctes, session_state_for_restart};
+use crate::shared_cte::{
+    optimize_and_plan_shared_ctes, session_state_for_restart, session_state_for_shared_cte_body,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplainKind {
@@ -322,7 +324,7 @@ async fn collect_plan_with(
         plan,
         &mut |plan, query| {
             if !query {
-                return session_state.optimize(&plan);
+                return session_state_for_shared_cte_body(&session_state).optimize(&plan);
             }
             // The query is optimized again after a CTE reference is replaced by its definition.
             let restarted;

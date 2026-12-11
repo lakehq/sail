@@ -404,17 +404,61 @@ impl PlanResolver<'_> {
 
         let variable_column_name = unpivot.variable_column_name.as_ref();
         let value_column_name = unpivot.value_column_names[0].as_ref();
+        let any_value_nullable = values
+            .iter()
+            .map(|(value, _)| value.nullable(input.schema()))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .any(|nullable| nullable);
+        let common_value_type =
+            datafusion_expr_common::type_coercion::binary::type_union_resolution(&values_types)
+                .or_else(|| {
+                    if values_types.iter().all(|dt| {
+                        matches!(
+                            dt,
+                            DataType::Binary
+                                | DataType::LargeBinary
+                                | DataType::BinaryView
+                                | DataType::Null
+                        )
+                    }) {
+                        Some(DataType::Binary)
+                    } else {
+                        None
+                    }
+                });
+        let target_struct_type = common_value_type.map(|dt| {
+            DataType::Struct(
+                vec![
+                    datafusion::arrow::datatypes::Field::new(
+                        variable_column_name,
+                        DataType::Utf8,
+                        false,
+                    ),
+                    datafusion::arrow::datatypes::Field::new(
+                        value_column_name,
+                        dt,
+                        any_value_nullable,
+                    ),
+                ]
+                .into(),
+            )
+        });
 
         let structs = values
             .into_iter()
             .map(|(value, name)| {
-                ScalarUDF::from(StructFromFields::new(vec![
+                let expr = ScalarUDF::from(StructFromFields::new(vec![
                     variable_column_name.to_string(),
                     value_column_name.to_string(),
                 ]))
-                .call(vec![lit(name), value])
+                .call(vec![lit(name), value]);
+                match &target_struct_type {
+                    Some(dt) => expr.cast_to(dt, input.schema()),
+                    None => Ok(expr),
+                }
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
 
         let structs_arr = nested_fn::make_array(structs);
         let inline_expr = ScalarUDF::from(explode::Explode::new(explode::ExplodeKind::Inline))
@@ -586,14 +630,17 @@ fn types_are_coercible(data_types: &[DataType]) -> bool {
         .iter()
         .skip(1)
         .try_fold(data_types[0].clone(), |acc, dt| match (&acc, dt) {
-            (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8 | DataType::LargeUtf8)
-            | (DataType::Null, _)
-            | (_, DataType::Null)
-            | (_, _)
-                if (&acc == dt) || (acc.is_numeric() && dt.is_numeric()) =>
-            {
-                Some(acc)
-            }
+            (
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            ) => Some(acc),
+            (
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+            ) => Some(acc),
+            (DataType::Null, _) => Some(dt.clone()),
+            (_, DataType::Null) => Some(acc),
+            (_, _) if (&acc == dt) || (acc.is_numeric() && dt.is_numeric()) => Some(acc),
             _ => None,
         })
         .is_some()

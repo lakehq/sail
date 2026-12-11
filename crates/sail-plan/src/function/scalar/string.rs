@@ -14,7 +14,6 @@ use datafusion_spark::function::math::expr_fn as math_fn;
 use datafusion_spark::function::string::elt::SparkElt;
 use datafusion_spark::function::string::expr_fn as string_fn;
 use datafusion_spark::function::string::format_string::FormatStringFunc;
-use datafusion_spark::function::string::length::SparkLengthFunc;
 use regex_syntax::hir::Look;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
@@ -26,7 +25,7 @@ use sail_function::scalar::string::concat_ws::ConcatWs;
 use sail_function::scalar::string::encode_decode::{Decode, Encode};
 use sail_function::scalar::string::format_number::FormatNumber;
 use sail_function::scalar::string::jaro_winkler::JaroWinklerSimilarity;
-use sail_function::scalar::string::length::{BitLength, OctetLength};
+use sail_function::scalar::string::length::{BitLength, CharLength, OctetLength};
 use sail_function::scalar::string::levenshtein::Levenshtein;
 use sail_function::scalar::string::lower::LowerFunc;
 use sail_function::scalar::string::ltrim::LtrimFunc;
@@ -36,6 +35,7 @@ use sail_function::scalar::string::quote::Quote;
 use sail_function::scalar::string::randstr::Randstr;
 use sail_function::scalar::string::regexp_extract_all::{RegexpExtract, RegexpExtractAll};
 use sail_function::scalar::string::regexp_instr::RegexpInstr;
+use sail_function::scalar::string::regexp_replace::FastAnchoredRegexpReplace;
 use sail_function::scalar::string::replace::ReplaceFunc;
 use sail_function::scalar::string::rtrim::RtrimFunc;
 use sail_function::scalar::string::sentences::Sentences;
@@ -80,6 +80,16 @@ fn is_single_capture_extract(pattern: &expr::Expr, replacement: &expr::Expr) -> 
 
 fn regexp_replace(string: expr::Expr, pattern: expr::Expr, replacement: expr::Expr) -> expr::Expr {
     if is_single_capture_extract(&pattern, &replacement) {
+        if let expr::Expr::Literal(
+            ScalarValue::Utf8(Some(pat))
+            | ScalarValue::LargeUtf8(Some(pat))
+            | ScalarValue::Utf8View(Some(pat)),
+            _,
+        ) = &pattern
+            && let Some(fast_udf) = FastAnchoredRegexpReplace::try_new(pat)
+        {
+            return ScalarUDF::from(fast_udf).call(vec![string, pattern, lit("${1}")]);
+        }
         regex_fn::regexp_replace(string, pattern, lit("${1}"), None)
     } else {
         regex_fn::regexp_replace(string, pattern, replacement, Some(lit("g")))
@@ -321,7 +331,7 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<expr::E
 
 fn length(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let arg = length_argument(input, "length")?;
-    Ok(ScalarUDF::from(SparkLengthFunc::new()).call(vec![arg]))
+    Ok(ScalarUDF::from(CharLength::new()).call(vec![arg]))
 }
 
 fn bit_length(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {

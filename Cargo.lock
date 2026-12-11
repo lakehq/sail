@@ -7550,6 +7550,7 @@ dependencies = [
  "rand 0.10.4",
  "rand_distr",
  "regex",
+ "regex-syntax 0.8.12",
  "reqwest 0.12.28",
  "ryu",
  "sail-common",

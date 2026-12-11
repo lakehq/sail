@@ -131,7 +131,6 @@ impl ScalarUDFImpl for Concat {
                 | DataType::Utf8View
                 | DataType::Binary
                 | DataType::LargeBinary
-                | DataType::BinaryView
                 | DataType::List(_)
         ) {
             Ok(ExprSimplifyResult::Simplified(arg))
@@ -475,13 +474,15 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
         Ok(expr_type.unwrap_or_else(|| arg_types[0].clone()))
     } else if arg_types
         .iter()
-        .all(|arg_type| matches!(arg_type, DataType::Binary))
+        .all(|arg_type| matches!(arg_type, DataType::Binary | DataType::BinaryView))
     {
         Ok(DataType::Binary)
-    } else if arg_types
-        .iter()
-        .all(|arg_type| matches!(arg_type, DataType::Binary | DataType::LargeBinary))
-    {
+    } else if arg_types.iter().all(|arg_type| {
+        matches!(
+            arg_type,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        )
+    }) {
         Ok(DataType::LargeBinary)
     } else {
         Ok(arg_types
