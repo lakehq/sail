@@ -1304,33 +1304,57 @@ impl PlanResolver<'_> {
                                         sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
                                     )
                                 });
-                            // Stage Iceberg replacements and credential-vending Iceberg REST CTAS
-                            // before physical planning so authoritative server metadata, location,
-                            // and vended storage credentials are available before write stages
-                            // execute in both local and cluster modes. Skip CTAS staging when WAP or
-                            // an explicit branch target is configured so `plan_iceberg_write`
-                            // preserves `spark.wap.id`, `spark.wap.branch`, and branch validation.
-                            let supports_staged_ctas =
-                                if !is_replace && is_iceberg_rest && is_iceberg {
-                                    match data_source
-                                        .as_ref()
-                                        .cloned()
-                                        .and_then(|ds| ds.as_lake_source())
-                                    {
-                                        Some(lake_source) => lake_source.supports_staged_ctas(
-                                            &self.ctx.state(),
-                                            &sink_info.options,
-                                        )?,
-                                        None => false,
-                                    }
-                                } else {
-                                    false
-                                };
+                            // Glue can publish the initial snapshot and its WAP target in one create.
+                            // REST staging currently supports only the default write target.
+                            let supports_catalog_managed_ctas =
+                                sink_info.lakehouse_table.as_ref().is_some_and(|binding| {
+                                    manager
+                                        .catalog_capabilities(&binding.catalog_provider_id.0)
+                                        .ok()
+                                        .is_some_and(|capabilities| {
+                                            if is_iceberg_rest {
+                                                manager
+                                                    .catalog_vended_credentials_enabled(
+                                                        &binding.catalog_provider_id.0,
+                                                    )
+                                                    .unwrap_or(false)
+                                                    && capabilities.contains(
+                                                        &LakehouseCapability::CredentialVending,
+                                                    )
+                                                    && capabilities.contains(
+                                                        &LakehouseCapability::CatalogManagedCreate,
+                                                    )
+                                            } else {
+                                                capabilities.contains(
+                                                    &LakehouseCapability::CatalogManagedCreate,
+                                                )
+                                            }
+                                        })
+                                });
+                            let supports_staged_ctas = if !is_replace
+                                && supports_catalog_managed_ctas
+                                && is_iceberg
+                                && is_iceberg_rest
+                            {
+                                match data_source
+                                    .as_ref()
+                                    .cloned()
+                                    .and_then(|ds| ds.as_lake_source())
+                                {
+                                    Some(lake_source) => lake_source.supports_staged_ctas(
+                                        &self.ctx.state(),
+                                        &sink_info.options,
+                                    )?,
+                                    None => false,
+                                }
+                            } else {
+                                false
+                            };
                             let stage_iceberg_write = is_iceberg
                                 && (is_replace
-                                    || (is_iceberg_rest
+                                    || (supports_catalog_managed_ctas
                                         && create_options.bucket_by.is_none()
-                                        && supports_staged_ctas
+                                        && (!is_iceberg_rest || supports_staged_ctas)
                                         && matches!(
                                             mode,
                                             WriteMode::ErrorIfExists
@@ -1338,33 +1362,18 @@ impl PlanResolver<'_> {
                                                 | WriteMode::Append {
                                                     error_if_absent: false
                                                 }
-                                        )
-                                        && sink_info.lakehouse_table.as_ref().is_some_and(
-                                            |binding| {
-                                                manager
-                                                    .catalog_vended_credentials_enabled(
-                                                        &binding.catalog_provider_id.0,
-                                                    )
-                                                    .unwrap_or(false)
-                                                    && manager
-                                                        .catalog_capabilities(
-                                                            &binding.catalog_provider_id.0,
-                                                        )
-                                                        .ok()
-                                                        .is_some_and(|capabilities| {
-                                                            capabilities.contains(
-                                                                &LakehouseCapability::CredentialVending,
-                                                            ) && capabilities.contains(
-                                                                &LakehouseCapability::CatalogManagedCreate,
-                                                            )
-                                                        })
-                                            },
                                         )));
                             let mut existing_append = false;
                             if stage_iceberg_write {
                                 let mut stage_options = create_options.clone();
                                 if !is_replace {
-                                    stage_options.mode = CreateTableMode::Create;
+                                    stage_options.mode = if !is_iceberg_rest
+                                        && matches!(mode, WriteMode::IgnoreIfExists)
+                                    {
+                                        CreateTableMode::CreateIfNotExists
+                                    } else {
+                                        CreateTableMode::Create
+                                    };
                                 }
                                 if info.is_none() && !write_options_had_location && is_iceberg_rest
                                 {
@@ -1555,7 +1564,15 @@ impl PlanResolver<'_> {
                 }
 
                 sink_info.mode = if let Some(replacement) = table_replacement {
-                    SinkMode::ReplaceTable(Box::new(replacement))
+                    SinkMode::ReplaceTable {
+                        replacement: Box::new(replacement),
+                        mode: match mode {
+                            WriteMode::Append { .. } => spec::SaveMode::Append,
+                            WriteMode::ErrorIfExists => spec::SaveMode::ErrorIfExists,
+                            WriteMode::IgnoreIfExists => spec::SaveMode::IgnoreIfExists,
+                            _ => spec::SaveMode::Overwrite,
+                        },
+                    }
                 } else if let Some(info) = staged_create {
                     SinkMode::CreateStagedTable {
                         info: Box::new(info),

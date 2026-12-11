@@ -64,6 +64,9 @@ pub enum ReplacementAuthority {
         execution: LakehouseExecutionContext,
     },
     IcebergMetadataLocationCas {
+        /// A concurrent create satisfies CREATE TABLE IF NOT EXISTS.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_if_exists: bool,
         metadata_location: Option<String>,
         execution: LakehouseExecutionContext,
     },

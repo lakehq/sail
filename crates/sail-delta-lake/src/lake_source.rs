@@ -193,7 +193,7 @@ impl DataSource for DeltaLakeSource {
             overwrite_static_partition: _,
             catalog_commit: _,
         } = info;
-        if matches!(mode, SinkMode::ReplaceTable(_)) {
+        if matches!(mode, SinkMode::ReplaceTable { .. }) {
             return plan_err!("staged table replacement is not supported for Delta format");
         }
         if bucket_by.is_some() {
@@ -445,6 +445,8 @@ impl LakeSource for DeltaLakeSource {
         ctx: &datafusion::execution::TaskContext,
         path: &str,
         lakehouse_table: Option<LakehouseExecutionContext>,
+        _metadata_location: Option<String>,
+        _request: sail_common_datafusion::lakesource::TableMetadataRequest,
     ) -> Result<Option<LakeSourceMetadata>> {
         let table_url = resolve_table_url(path.to_string())?;
         let object_store = ctx
@@ -768,7 +770,7 @@ pub(crate) async fn plan_delta_write(
             }
         }
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
-        SinkMode::ReplaceTable(_) => {
+        SinkMode::ReplaceTable { .. } => {
             return plan_err!("staged table replacement is not supported for Delta format");
         }
         SinkMode::CreateStagedTable {

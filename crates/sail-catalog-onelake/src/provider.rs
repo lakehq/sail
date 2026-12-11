@@ -10,9 +10,9 @@ use sail_catalog::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate,
+    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
@@ -323,6 +323,17 @@ impl CatalogProvider for OneLakeCatalogProvider {
             .create_table_with_credentials(database, table, options)
             .await?;
         Ok((self.normalize_table_status(status), credentials))
+    }
+
+    async fn publish_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        self.inner
+            .publish_iceberg_table(database, table, request)
+            .await
     }
 
     async fn register_iceberg_table(

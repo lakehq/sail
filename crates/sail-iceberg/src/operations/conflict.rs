@@ -9,14 +9,19 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion_common::{DataFusionError, Result, ScalarValue, plan_err};
+use sail_common_datafusion::datasource::RowLevelCommand;
+use serde::{Deserialize, Serialize};
 
+use crate::datasource::predicate::Predicate;
 use crate::io::{StoreContext, load_manifest, load_snapshot_manifest_list};
+use crate::operations::SnapshotUpdateKind;
 use crate::spec::manifest::ManifestStatus;
 use crate::spec::manifest_list::ManifestContentType;
 use crate::spec::transform::Transform;
+use crate::spec::types::values::{Datum, PrimitiveLiteral};
 use crate::spec::{
-    DataFile, Literal, Operation, PartitionKey, PartitionSpec, Schema as IcebergSchema, Snapshot,
-    StructType, TableMetadata, Type,
+    DataContentType, DataFile, Literal, Operation, PartitionKey, PartitionSpec,
+    Schema as IcebergSchema, Snapshot, StructType, TableMetadata, Type,
 };
 use crate::table::files::inherit_manifest_entries;
 use crate::utils::conversions::to_scalar;
@@ -25,6 +30,97 @@ pub(crate) const COMMIT_NUM_RETRIES: &str = "commit.retry.num-retries";
 pub(crate) const COMMIT_MIN_RETRY_WAIT_MS: &str = "commit.retry.min-wait-ms";
 pub(crate) const COMMIT_MAX_RETRY_WAIT_MS: &str = "commit.retry.max-wait-ms";
 pub(crate) const COMMIT_TOTAL_RETRY_TIME_MS: &str = "commit.retry.total-timeout-ms";
+
+pub(crate) const WRITE_DELETE_ISOLATION_LEVEL: &str = "write.delete.isolation-level";
+pub(crate) const WRITE_UPDATE_ISOLATION_LEVEL: &str = "write.update.isolation-level";
+pub(crate) const WRITE_MERGE_ISOLATION_LEVEL: &str = "write.merge.isolation-level";
+
+/// Field ID of the `file_path` column in Iceberg position delete files (spec v2).
+const POSITION_DELETE_FILE_PATH_FIELD_ID: i32 = 2_147_483_546;
+
+/// Apache Iceberg row-level concurrency isolation level (`serializable` vs `snapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IsolationLevel {
+    Serializable,
+    Snapshot,
+}
+
+impl IsolationLevel {
+    pub fn parse(property: &str, value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("serializable") {
+            Ok(Self::Serializable)
+        } else if value.eq_ignore_ascii_case("snapshot") {
+            Ok(Self::Snapshot)
+        } else {
+            plan_err!(
+                "Unknown Iceberg isolation level for `{property}`: {value}; expected `serializable` or `snapshot`"
+            )
+        }
+    }
+
+    pub fn property_for_command(command: RowLevelCommand) -> &'static str {
+        match command {
+            RowLevelCommand::Truncate | RowLevelCommand::Delete => WRITE_DELETE_ISOLATION_LEVEL,
+            RowLevelCommand::Update => WRITE_UPDATE_ISOLATION_LEVEL,
+            RowLevelCommand::Merge => WRITE_MERGE_ISOLATION_LEVEL,
+        }
+    }
+
+    /// Resolve the effective isolation level for a row-level command from table properties.
+    /// Defaults to `Serializable` per the Apache Iceberg specification.
+    pub fn for_command(
+        properties: &HashMap<String, String>,
+        command: RowLevelCommand,
+    ) -> Result<Self> {
+        let property = Self::property_for_command(command);
+        match properties.get(property) {
+            Some(value) => Self::parse(property, value),
+            None => Ok(Self::Serializable),
+        }
+    }
+}
+
+/// Configuration for Apache Iceberg row-level concurrency isolation validation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RowLevelConflictValidation {
+    /// Row-level command (`Delete`, `Update`, `Merge`, `Truncate`) used to resolve
+    /// `write.<op>.isolation-level` from table properties at commit time.
+    pub command: RowLevelCommand,
+    /// Optional explicit isolation level override; when `None`, resolved from table properties.
+    pub isolation_level: Option<IsolationLevel>,
+    /// Conflict detection filter evaluated against concurrently added data files under
+    /// `Serializable` isolation (and partition-scoped delete files). `None` means unfiltered
+    /// (matches every row/file).
+    pub(crate) conflict_detection_filter: Option<Predicate>,
+}
+
+impl RowLevelConflictValidation {
+    pub(crate) fn new(
+        command: RowLevelCommand,
+        conflict_detection_filter: Option<Predicate>,
+    ) -> Self {
+        Self {
+            command,
+            isolation_level: None,
+            conflict_detection_filter,
+        }
+    }
+
+    pub fn with_isolation_level(mut self, isolation_level: IsolationLevel) -> Self {
+        self.isolation_level = Some(isolation_level);
+        self
+    }
+
+    pub fn resolve_isolation_level(
+        &self,
+        properties: &HashMap<String, String>,
+    ) -> Result<IsolationLevel> {
+        match self.isolation_level {
+            Some(level) => Ok(level),
+            None => IsolationLevel::for_command(properties, self.command),
+        }
+    }
+}
 
 pub(crate) const DEFAULT_COMMIT_NUM_RETRIES: usize = 20;
 pub(crate) const DEFAULT_COMMIT_MIN_RETRY_WAIT_MS: u64 = 100;
@@ -492,6 +588,607 @@ where
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a row-level operation (`DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`) against all
+/// intervening snapshots committed since `starting_snapshot_id`, according to the table's
+/// configured isolation level (`serializable` vs `snapshot`).
+///
+/// - Under **snapshot** isolation:
+///   - Validates that no intervening snapshot deleted any data file removed or referenced by this
+///     operation (`validate_deleted_data_files`).
+///   - Validates that no intervening snapshot added conflicting delete files (position deletes,
+///     deletion vectors, or equality deletes) affecting data files removed or referenced by this
+///     operation (`validate_no_conflicting_delete_files`).
+///   - Does **not** fail on concurrent appends of new data files.
+/// - Under **serializable** isolation:
+///   - Performs both checks above, **plus** validates that no intervening snapshot added data
+///     files that may match `validation.conflict_detection_filter` (`validate_added_data_files`).
+pub(crate) struct RowLevelCommitChanges<'a> {
+    pub snapshot_update_kind: SnapshotUpdateKind,
+    pub removed_data_file_paths: &'a [String],
+    pub referenced_data_file_paths: &'a [String],
+    pub added_delete_files: &'a [DataFile],
+}
+
+pub(crate) async fn validate_row_level_conflict(
+    store_ctx: &StoreContext,
+    table_meta: &TableMetadata,
+    target: &crate::wap::SnapshotCommitTarget,
+    starting_snapshot_id: Option<i64>,
+    validation: &RowLevelConflictValidation,
+    changes: &RowLevelCommitChanges<'_>,
+) -> Result<()> {
+    let isolation_level = validation.resolve_isolation_level(&table_meta.properties)?;
+    let intervening = snapshots_since(table_meta, target, starting_snapshot_id)?;
+    if intervening.is_empty() {
+        return Ok(());
+    }
+
+    let partition_specs: HashMap<i32, &PartitionSpec> = table_meta
+        .partition_specs
+        .iter()
+        .map(|spec| (spec.spec_id(), spec))
+        .collect();
+    let touched_data_files: HashSet<&str> = changes
+        .removed_data_file_paths
+        .iter()
+        .chain(changes.referenced_data_file_paths.iter())
+        .map(String::as_str)
+        .collect();
+
+    let has_removal_op = intervening.iter().any(|snapshot| {
+        matches!(
+            snapshot.summary().operation,
+            Operation::Overwrite | Operation::Delete | Operation::Replace
+        )
+    });
+    validate_deleted_data_files(store_ctx, &intervening, &touched_data_files).await?;
+    if has_removal_op {
+        validate_touched_data_files_live(store_ctx, table_meta, target, &touched_data_files)
+            .await?;
+    }
+
+    if changes.snapshot_update_kind == SnapshotUpdateKind::RowDelta {
+        // Matches Apache Iceberg SparkPositionDeltaWrite + BaseRowDelta:
+        // - UPDATE/MERGE validate no conflicting delete files matching touched files or filter.
+        // - DELETE only validates concurrently added deletion vectors (v2 position deletes are
+        //   composable across concurrent DELETEs).
+        if matches!(
+            validation.command,
+            RowLevelCommand::Update | RowLevelCommand::Merge
+        ) {
+            validate_no_conflicting_delete_files(
+                store_ctx,
+                &intervening,
+                &partition_specs,
+                &touched_data_files,
+                validation.conflict_detection_filter.as_ref(),
+                true,
+            )
+            .await?;
+        }
+        validate_added_dvs(store_ctx, &intervening, changes.added_delete_files).await?;
+    } else {
+        // Copy-on-Write (BaseOverwriteFiles): validate no new deletes apply to replaced data files.
+        validate_no_conflicting_delete_files(
+            store_ctx,
+            &intervening,
+            &partition_specs,
+            &touched_data_files,
+            validation.conflict_detection_filter.as_ref(),
+            false,
+        )
+        .await?;
+    }
+
+    if isolation_level == IsolationLevel::Serializable {
+        validate_added_data_files(
+            store_ctx,
+            &intervening,
+            &partition_specs,
+            validation.conflict_detection_filter.as_ref(),
+        )
+        .await?;
+        if validation.command == RowLevelCommand::Merge {
+            validate_deleted_data_files_for_filter(
+                store_ctx,
+                table_meta,
+                target,
+                starting_snapshot_id,
+                &intervening,
+                &partition_specs,
+                validation.conflict_detection_filter.as_ref(),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Under `Serializable` isolation, validate that no intervening `Delete` or `Overwrite` snapshot
+/// removed data files matching `conflict_detection_filter` (including full-table overwrites that
+/// drop parent manifests without emitting `ManifestStatus::Deleted` entries). This prevents
+/// non-serializable outcomes such as an insert-only `MERGE` rebasing over a concurrent `DELETE`.
+async fn validate_deleted_data_files_for_filter(
+    store_ctx: &StoreContext,
+    table_meta: &TableMetadata,
+    target: &crate::wap::SnapshotCommitTarget,
+    starting_snapshot_id: Option<i64>,
+    intervening: &[&Snapshot],
+    partition_specs: &HashMap<i32, &PartitionSpec>,
+    conflict_detection_filter: Option<&Predicate>,
+) -> Result<()> {
+    let mut had_overwrite_or_delete_without_explicit_deletes = false;
+    for snapshot in intervening {
+        if !matches!(
+            snapshot.summary().operation,
+            Operation::Overwrite | Operation::Delete
+        ) {
+            continue;
+        }
+        if snapshot.manifest_list().is_empty() && snapshot.manifests().is_none() {
+            had_overwrite_or_delete_without_explicit_deletes = true;
+            continue;
+        }
+        let manifest_list = load_snapshot_manifest_list(store_ctx, snapshot).await?;
+        let mut saw_explicit_delete = false;
+        for manifest_file in manifest_list.into_entries() {
+            if manifest_file.added_snapshot_id != snapshot.snapshot_id
+                || manifest_file.content != ManifestContentType::Data
+            {
+                continue;
+            }
+            if manifest_file.deleted_files_count == Some(0) {
+                continue;
+            }
+            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+            let format_version = manifest.metadata.format_version;
+            let mut entries: Vec<_> = manifest
+                .entries
+                .into_iter()
+                .map(Arc::unwrap_or_clone)
+                .collect();
+            inherit_manifest_entries(&manifest_file, format_version, &mut entries)?;
+            for entry in &entries {
+                if entry.snapshot_id == Some(snapshot.snapshot_id)
+                    && entry.status == ManifestStatus::Deleted
+                {
+                    saw_explicit_delete = true;
+                    let spec = partition_specs
+                        .get(&entry.data_file.partition_spec_id)
+                        .copied();
+                    let matches = match conflict_detection_filter {
+                        Some(predicate) => predicate.file(&entry.data_file, spec).may_match(),
+                        None => true,
+                    };
+                    if matches {
+                        return plan_err!(
+                            "Iceberg commit conflict: found conflicting deleted data file '{}' in snapshot {} under serializable isolation",
+                            entry.data_file.file_path,
+                            snapshot.snapshot_id
+                        );
+                    }
+                }
+            }
+        }
+        if !saw_explicit_delete {
+            had_overwrite_or_delete_without_explicit_deletes = true;
+        }
+    }
+
+    // If an intervening Overwrite/Delete dropped parent manifests without writing explicit
+    // `Deleted` entries (e.g. full-table INSERT OVERWRITE or TRUNCATE), verify that every
+    // matching live data file from the starting snapshot is still live in the current snapshot.
+    if had_overwrite_or_delete_without_explicit_deletes
+        && let Some(start_id) = starting_snapshot_id.filter(|id| *id >= 0)
+    {
+        let Some(start_snapshot) = table_meta
+            .snapshots
+            .iter()
+            .find(|s| s.snapshot_id == start_id)
+        else {
+            return plan_err!(
+                "Iceberg commit conflict: cannot validate deleted files because starting snapshot {start_id} is no longer available"
+            );
+        };
+        if !start_snapshot.manifest_list().is_empty() || start_snapshot.manifests().is_some() {
+            let mut starting_matching_paths = Vec::new();
+            let manifest_list = load_snapshot_manifest_list(store_ctx, start_snapshot).await?;
+            for manifest_file in manifest_list.into_entries() {
+                if manifest_file.content != ManifestContentType::Data {
+                    continue;
+                }
+                if manifest_file.added_files_count == Some(0)
+                    && manifest_file.existing_files_count == Some(0)
+                {
+                    continue;
+                }
+                let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+                for entry in &manifest.entries {
+                    if entry.status != ManifestStatus::Deleted {
+                        let spec = partition_specs
+                            .get(&entry.data_file.partition_spec_id)
+                            .copied();
+                        let matches = match conflict_detection_filter {
+                            Some(predicate) => predicate.file(&entry.data_file, spec).may_match(),
+                            None => true,
+                        };
+                        if matches {
+                            starting_matching_paths.push(entry.data_file.file_path.clone());
+                        }
+                    }
+                }
+            }
+            if !starting_matching_paths.is_empty() {
+                let refs: HashSet<&str> =
+                    starting_matching_paths.iter().map(String::as_str).collect();
+                validate_touched_data_files_live(store_ctx, table_meta, target, &refs).await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate that no intervening snapshot deleted any data file that this operation is removing
+/// (Copy-on-Write) or referencing with new position deletes / deletion vectors (Merge-on-Read).
+pub(crate) async fn validate_deleted_data_files(
+    store_ctx: &StoreContext,
+    intervening: &[&Snapshot],
+    touched_data_files: &HashSet<&str>,
+) -> Result<()> {
+    if touched_data_files.is_empty() {
+        return Ok(());
+    }
+    for snapshot in intervening {
+        if !matches!(
+            snapshot.summary().operation,
+            Operation::Overwrite | Operation::Delete | Operation::Replace
+        ) {
+            continue;
+        }
+        if snapshot.manifest_list().is_empty() && snapshot.manifests().is_none() {
+            continue;
+        }
+        let manifest_list = load_snapshot_manifest_list(store_ctx, snapshot).await?;
+        for manifest_file in manifest_list.into_entries() {
+            if manifest_file.added_snapshot_id != snapshot.snapshot_id
+                || manifest_file.content != ManifestContentType::Data
+            {
+                continue;
+            }
+            if manifest_file.deleted_files_count == Some(0) {
+                continue;
+            }
+            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+            let format_version = manifest.metadata.format_version;
+            let mut entries: Vec<_> = manifest
+                .entries
+                .into_iter()
+                .map(Arc::unwrap_or_clone)
+                .collect();
+            inherit_manifest_entries(&manifest_file, format_version, &mut entries)?;
+            for entry in &entries {
+                if entry.snapshot_id == Some(snapshot.snapshot_id)
+                    && entry.status == ManifestStatus::Deleted
+                    && touched_data_files.contains(entry.data_file.file_path.as_str())
+                {
+                    return plan_err!(
+                        "Iceberg commit conflict: data file '{}' was concurrently deleted in snapshot {}",
+                        entry.data_file.file_path,
+                        snapshot.snapshot_id
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify that every data file removed or referenced by this operation is still live in the
+/// current target snapshot. This catches concurrent full-table overwrites or truncates that drop
+/// parent data manifests without writing `ManifestStatus::Deleted` entries.
+async fn validate_touched_data_files_live(
+    store_ctx: &StoreContext,
+    table_meta: &TableMetadata,
+    target: &crate::wap::SnapshotCommitTarget,
+    touched_data_files: &HashSet<&str>,
+) -> Result<()> {
+    if touched_data_files.is_empty() {
+        return Ok(());
+    }
+    let mut remaining: HashSet<&str> = touched_data_files.iter().copied().collect();
+    let Some(current) = crate::wap::target_snapshot(table_meta, target)? else {
+        let mut missing: Vec<&str> = remaining.into_iter().collect();
+        missing.sort_unstable();
+        return plan_err!(
+            "Iceberg commit conflict: data file '{}' is no longer live in empty table",
+            missing[0]
+        );
+    };
+    if !current.manifest_list().is_empty() || current.manifests().is_some() {
+        let manifest_list = load_snapshot_manifest_list(store_ctx, current).await?;
+        for manifest_file in manifest_list.into_entries() {
+            if manifest_file.content != ManifestContentType::Data {
+                continue;
+            }
+            if manifest_file.added_files_count == Some(0)
+                && manifest_file.existing_files_count == Some(0)
+            {
+                continue;
+            }
+            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+            for entry in &manifest.entries {
+                if entry.status != ManifestStatus::Deleted {
+                    remaining.remove(entry.data_file.file_path.as_str());
+                    if remaining.is_empty() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        let mut missing: Vec<&str> = remaining.into_iter().collect();
+        missing.sort_unstable();
+        return plan_err!(
+            "Iceberg commit conflict: data file '{}' is no longer live in snapshot {}",
+            missing[0],
+            current.snapshot_id
+        );
+    }
+    Ok(())
+}
+
+/// Validate that no intervening snapshot added delete files (position deletes, deletion vectors,
+/// or equality deletes) affecting any data file removed or referenced by this operation (and, when
+/// `check_filter_wide` is true for MoR UPDATE/MERGE, matching `conflict_detection_filter`).
+pub(crate) async fn validate_no_conflicting_delete_files(
+    store_ctx: &StoreContext,
+    intervening: &[&Snapshot],
+    partition_specs: &HashMap<i32, &PartitionSpec>,
+    touched_data_files: &HashSet<&str>,
+    conflict_detection_filter: Option<&Predicate>,
+    check_filter_wide: bool,
+) -> Result<()> {
+    if !check_filter_wide && touched_data_files.is_empty() {
+        return Ok(());
+    }
+    for snapshot in intervening {
+        if !matches!(
+            snapshot.summary().operation,
+            Operation::Overwrite | Operation::Delete
+        ) {
+            continue;
+        }
+        if snapshot.manifest_list().is_empty() && snapshot.manifests().is_none() {
+            continue;
+        }
+        let manifest_list = load_snapshot_manifest_list(store_ctx, snapshot).await?;
+        for manifest_file in manifest_list.into_entries() {
+            if manifest_file.added_snapshot_id != snapshot.snapshot_id
+                || manifest_file.content != ManifestContentType::Deletes
+            {
+                continue;
+            }
+            if manifest_file.added_files_count == Some(0) {
+                continue;
+            }
+            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+            let format_version = manifest.metadata.format_version;
+            let mut entries: Vec<_> = manifest
+                .entries
+                .into_iter()
+                .map(Arc::unwrap_or_clone)
+                .collect();
+            inherit_manifest_entries(&manifest_file, format_version, &mut entries)?;
+            for entry in &entries {
+                if entry.snapshot_id == Some(snapshot.snapshot_id)
+                    && entry.status == ManifestStatus::Added
+                    && delete_file_conflicts(
+                        &entry.data_file,
+                        touched_data_files,
+                        partition_specs,
+                        conflict_detection_filter,
+                        check_filter_wide,
+                    )
+                {
+                    return plan_err!(
+                        "Iceberg commit conflict: found conflicting added delete file '{}' in snapshot {}",
+                        entry.data_file.file_path,
+                        snapshot.snapshot_id
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate that no intervening snapshot added a v3 deletion vector for a data file that this
+/// operation is also adding a deletion vector for (each data file may have at most one live DV).
+pub(crate) async fn validate_added_dvs(
+    store_ctx: &StoreContext,
+    intervening: &[&Snapshot],
+    added_delete_files: &[DataFile],
+) -> Result<()> {
+    let added_dv_targets: HashSet<&str> = added_delete_files
+        .iter()
+        .filter(|file| file.is_deletion_vector())
+        .filter_map(|file| file.referenced_data_file.as_deref())
+        .collect();
+    if added_dv_targets.is_empty() {
+        return Ok(());
+    }
+    for snapshot in intervening {
+        if !matches!(
+            snapshot.summary().operation,
+            Operation::Overwrite | Operation::Delete | Operation::Replace
+        ) {
+            continue;
+        }
+        if snapshot.manifest_list().is_empty() && snapshot.manifests().is_none() {
+            continue;
+        }
+        let manifest_list = load_snapshot_manifest_list(store_ctx, snapshot).await?;
+        for manifest_file in manifest_list.into_entries() {
+            if manifest_file.added_snapshot_id != snapshot.snapshot_id
+                || manifest_file.content != ManifestContentType::Deletes
+            {
+                continue;
+            }
+            if manifest_file.added_files_count == Some(0) {
+                continue;
+            }
+            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+            let format_version = manifest.metadata.format_version;
+            let mut entries: Vec<_> = manifest
+                .entries
+                .into_iter()
+                .map(Arc::unwrap_or_clone)
+                .collect();
+            inherit_manifest_entries(&manifest_file, format_version, &mut entries)?;
+            for entry in &entries {
+                if entry.snapshot_id == Some(snapshot.snapshot_id)
+                    && entry.status == ManifestStatus::Added
+                    && entry.data_file.is_deletion_vector()
+                    && let Some(referenced) = entry.data_file.referenced_data_file.as_deref()
+                    && added_dv_targets.contains(referenced)
+                {
+                    return plan_err!(
+                        "Iceberg commit conflict: found concurrently added deletion vector for '{}' in snapshot {}",
+                        referenced,
+                        snapshot.snapshot_id
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn delete_file_conflicts(
+    delete_file: &DataFile,
+    touched_data_files: &HashSet<&str>,
+    partition_specs: &HashMap<i32, &PartitionSpec>,
+    conflict_detection_filter: Option<&Predicate>,
+    check_filter_wide: bool,
+) -> bool {
+    if let Some(referenced) = delete_file.referenced_data_file.as_deref() {
+        if touched_data_files.contains(referenced) {
+            return true;
+        }
+        if !check_filter_wide {
+            return false;
+        }
+    }
+
+    if !check_filter_wide
+        && delete_file.content == DataContentType::PositionDeletes
+        && let (
+            Some(Datum {
+                literal: PrimitiveLiteral::String(lower),
+                ..
+            }),
+            Some(Datum {
+                literal: PrimitiveLiteral::String(upper),
+                ..
+            }),
+        ) = (
+            delete_file
+                .lower_bounds
+                .get(&POSITION_DELETE_FILE_PATH_FIELD_ID),
+            delete_file
+                .upper_bounds
+                .get(&POSITION_DELETE_FILE_PATH_FIELD_ID),
+        )
+        && !touched_data_files
+            .iter()
+            .any(|path| *path >= lower.as_str() && *path <= upper.as_str())
+    {
+        return false;
+    }
+
+    if let Some(filter) = conflict_detection_filter
+        && let Some(spec) = partition_specs.get(&delete_file.partition_spec_id)
+        && !filter.partition(spec, &delete_file.partition).may_match()
+    {
+        return false;
+    }
+
+    true
+}
+
+/// Validate that no intervening snapshot added data files that may match
+/// `conflict_detection_filter` (used under `Serializable` isolation).
+pub(crate) async fn validate_added_data_files(
+    store_ctx: &StoreContext,
+    intervening: &[&Snapshot],
+    partition_specs: &HashMap<i32, &PartitionSpec>,
+    conflict_detection_filter: Option<&Predicate>,
+) -> Result<()> {
+    for snapshot in intervening {
+        if !matches!(
+            snapshot.summary().operation,
+            Operation::Append | Operation::Overwrite
+        ) {
+            continue;
+        }
+        if snapshot.manifest_list().is_empty() && snapshot.manifests().is_none() {
+            continue;
+        }
+        let manifest_list = load_snapshot_manifest_list(store_ctx, snapshot).await?;
+        for manifest_file in manifest_list.into_entries() {
+            if manifest_file.added_snapshot_id != snapshot.snapshot_id
+                || manifest_file.content != ManifestContentType::Data
+            {
+                continue;
+            }
+            if manifest_file.added_files_count == Some(0) {
+                continue;
+            }
+            if let Some(filter) = conflict_detection_filter
+                && let Some(spec) = partition_specs.get(&manifest_file.partition_spec_id)
+                && let Some(summaries) = manifest_file.partitions.as_ref()
+                && !filter.manifest(spec, summaries).may_match()
+            {
+                continue;
+            }
+            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+            let format_version = manifest.metadata.format_version;
+            let mut entries: Vec<_> = manifest
+                .entries
+                .into_iter()
+                .map(Arc::unwrap_or_clone)
+                .collect();
+            inherit_manifest_entries(&manifest_file, format_version, &mut entries)?;
+            for entry in &entries {
+                if entry.snapshot_id != Some(snapshot.snapshot_id)
+                    || entry.status != ManifestStatus::Added
+                {
+                    continue;
+                }
+                let may_match = match conflict_detection_filter {
+                    Some(filter) => {
+                        let spec = partition_specs
+                            .get(&entry.data_file.partition_spec_id)
+                            .copied();
+                        filter.file(&entry.data_file, spec).may_match()
+                    }
+                    None => true,
+                };
+                if may_match {
+                    return plan_err!(
+                        "Iceberg commit conflict: found conflicting added data file '{}' in snapshot {} under serializable isolation",
+                        entry.data_file.file_path,
+                        snapshot.snapshot_id
+                    );
+                }
             }
         }
     }
@@ -1562,6 +2259,1092 @@ mod tests {
             files.len(),
             8,
             "all 8 CAS partitions must be live: {files:?}"
+        );
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn run_row_level_commit(
+        ctx: &SessionContext,
+        table_url: &Url,
+        kind: SnapshotUpdateKind,
+        data_files: Vec<DataFile>,
+        delete_files: Vec<DataFile>,
+        removed_paths: Vec<String>,
+        referenced_paths: Vec<String>,
+        expected_snapshot_id: Option<Option<i64>>,
+        row_level_conflict: RowLevelConflictValidation,
+    ) -> Result<()> {
+        let action_schema = iceberg_action_schema()?;
+        let mut batches = Vec::new();
+        if !data_files.is_empty() {
+            batches.push(encode_add_data_files(data_files)?);
+        }
+        if !delete_files.is_empty() {
+            batches.push(encode_delete_data_files(delete_files)?);
+        }
+        batches.push(encode_commit_meta(CommitMeta {
+            table_uri: table_url.to_string(),
+            row_count: 10,
+            referenced_data_file_paths: referenced_paths,
+            ..Default::default()
+        })?);
+        let input = MemorySourceConfig::try_new_exec(&[batches], action_schema, None)?;
+        let commit = IcebergCommitExec::new(input, table_url.clone(), None, kind)
+            .with_expected_snapshot_id(expected_snapshot_id)
+            .with_removed_data_file_paths(removed_paths)
+            .with_row_level_conflict(Some(row_level_conflict));
+        let _ = commit
+            .execute(0, ctx.task_ctx())?
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(())
+    }
+
+    fn make_data_file_with_id_bounds(
+        table_url: &Url,
+        name: &str,
+        part: Option<&str>,
+        include_partition: bool,
+        min_id: i64,
+        max_id: i64,
+    ) -> DataFile {
+        let mut df = make_data_file(table_url, name, part, 0, include_partition);
+        df.lower_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(min_id)),
+        );
+        df.upper_bounds.insert(
+            1,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(max_id)),
+        );
+        df
+    }
+
+    fn make_scoped_position_delete_file(
+        table_url: &Url,
+        name: &str,
+        part: Option<&str>,
+        referenced_data_file: Option<String>,
+        bounds: Option<(String, String)>,
+    ) -> DataFile {
+        let mut df = make_position_delete_file(table_url, name, part);
+        df.referenced_data_file = referenced_data_file;
+        if let Some((lower, upper)) = bounds {
+            df.lower_bounds.insert(
+                POSITION_DELETE_FILE_PATH_FIELD_ID,
+                Datum::new(PrimitiveType::String, PrimitiveLiteral::String(lower)),
+            );
+            df.upper_bounds.insert(
+                POSITION_DELETE_FILE_PATH_FIELD_ID,
+                Datum::new(PrimitiveType::String, PrimitiveLiteral::String(upper)),
+            );
+        }
+        df
+    }
+
+    fn part_eq_predicate(value: &str) -> Predicate {
+        use datafusion_expr::{col, lit};
+        Predicate::new(&test_schema(), &col("part").eq(lit(value)))
+    }
+
+    fn id_eq_predicate(value: i64) -> Predicate {
+        use datafusion_expr::{col, lit};
+        Predicate::new(&test_schema(), &col("id").eq(lit(value)))
+    }
+
+    #[test]
+    fn isolation_level_table_properties_and_defaults() {
+        let empty = HashMap::new();
+        for cmd in [
+            RowLevelCommand::Delete,
+            RowLevelCommand::Truncate,
+            RowLevelCommand::Update,
+            RowLevelCommand::Merge,
+        ] {
+            assert_eq!(
+                IsolationLevel::for_command(&empty, cmd).expect("default isolation"),
+                IsolationLevel::Serializable
+            );
+        }
+
+        let props = HashMap::from([
+            (
+                WRITE_DELETE_ISOLATION_LEVEL.to_string(),
+                "snapshot".to_string(),
+            ),
+            (
+                WRITE_UPDATE_ISOLATION_LEVEL.to_string(),
+                "SNAPSHOT".to_string(),
+            ),
+            (
+                WRITE_MERGE_ISOLATION_LEVEL.to_string(),
+                "Serializable".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            IsolationLevel::for_command(&props, RowLevelCommand::Delete).expect("delete"),
+            IsolationLevel::Snapshot
+        );
+        assert_eq!(
+            IsolationLevel::for_command(&props, RowLevelCommand::Update).expect("update"),
+            IsolationLevel::Snapshot
+        );
+        assert_eq!(
+            IsolationLevel::for_command(&props, RowLevelCommand::Merge).expect("merge"),
+            IsolationLevel::Serializable
+        );
+
+        let invalid = HashMap::from([(
+            WRITE_DELETE_ISOLATION_LEVEL.to_string(),
+            "read-uncommitted".to_string(),
+        )]);
+        let err = IsolationLevel::for_command(&invalid, RowLevelCommand::Delete)
+            .expect_err("invalid isolation level");
+        assert!(
+            err.to_string().contains("Unknown Iceberg isolation level"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_insert_and_row_level_snapshot_isolation_rebases() {
+        let props = vec![
+            (
+                WRITE_DELETE_ISOLATION_LEVEL.to_string(),
+                "snapshot".to_string(),
+            ),
+            (
+                WRITE_UPDATE_ISOLATION_LEVEL.to_string(),
+                "snapshot".to_string(),
+            ),
+            (
+                WRITE_MERGE_ISOLATION_LEVEL.to_string(),
+                "snapshot".to_string(),
+            ),
+        ];
+        let (url, memory, ctx) = setup_table("rl_snap_vs_ins", partitioned_spec(), props).await;
+        // Seed p1 and p2
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![
+                make_data_file(&url, "seed-p1.parquet", Some("p1"), 0, true),
+                make_data_file(&url, "seed-p2.parquet", Some("p2"), 0, true),
+            ],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+        // Concurrent scheduled INSERT into p1 (same partition as UPDATE/DELETE/MERGE!)
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![make_data_file(&url, "ins-p1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("concurrent insert p1");
+        let snap_after_insert = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+        // CoW UPDATE on p1 from stale base_snap under snapshot isolation -> succeeds via rebase!
+        run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowLevelRewrite,
+            vec![make_data_file(&url, "upd-p1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![format!("{url}data/seed-p1.parquet")],
+            vec![],
+            Some(base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Update, Some(part_eq_predicate("p1"))),
+        )
+        .await
+        .expect("CoW update under snapshot isolation must rebase over concurrent insert");
+
+        let meta_after_update = load_latest_meta(&memory, &url).await;
+        assert_eq!(
+            meta_after_update
+                .current_snapshot()
+                .expect("update snap")
+                .parent_snapshot_id,
+            snap_after_insert
+        );
+
+        // MoR DELETE on seed-p2 from stale base_snap under snapshot isolation -> succeeds via rebase!
+        run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_scoped_position_delete_file(
+                &url,
+                "del-p2.parquet",
+                Some("p2"),
+                Some(format!("{url}data/seed-p2.parquet")),
+                None,
+            )],
+            vec![],
+            vec![format!("{url}data/seed-p2.parquet")],
+            Some(base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p2"))),
+        )
+        .await
+        .expect("MoR delete under snapshot isolation must rebase over concurrent insert + update");
+
+        // Unfiltered MERGE insert-only from stale base_snap under snapshot isolation -> succeeds!
+        run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![make_data_file(
+                &url,
+                "merge-p1.parquet",
+                Some("p1"),
+                0,
+                true,
+            )],
+            vec![],
+            vec![],
+            vec![],
+            Some(base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Merge, None),
+        )
+        .await
+        .expect("MERGE under snapshot isolation must rebase over concurrent inserts");
+
+        assert_eq!(
+            live_data_paths(&memory, &url).await,
+            vec![
+                format!("{url}data/ins-p1.parquet"),
+                format!("{url}data/merge-p1.parquet"),
+                format!("{url}data/seed-p2.parquet"),
+                format!("{url}data/upd-p1.parquet"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_insert_matching_filter_serializable_conflicts() {
+        // No isolation-level properties set -> defaults to serializable!
+        let (url, memory, ctx) = setup_table("rl_ser_conflict", partitioned_spec(), vec![]).await;
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![make_data_file(&url, "seed-p1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+        // Concurrent INSERT into p1 (matches filter part='p1')
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![make_data_file(&url, "ins-p1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("concurrent insert p1");
+
+        // CoW DELETE with filter part='p1' -> conflicts under default serializable isolation
+        let err = run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowLevelRewrite,
+            vec![],
+            vec![],
+            vec![format!("{url}data/seed-p1.parquet")],
+            vec![],
+            Some(base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
+        )
+        .await
+        .expect_err("DELETE matching concurrent insert must conflict under serializable");
+        assert!(
+            err.to_string().contains("serializable isolation"),
+            "got: {err}"
+        );
+
+        // MoR UPDATE with filter part='p1' -> conflicts under serializable isolation
+        let err = run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowDelta,
+            vec![make_data_file(&url, "upd-p1.parquet", Some("p1"), 0, true)],
+            vec![make_scoped_position_delete_file(
+                &url,
+                "del-p1.parquet",
+                Some("p1"),
+                Some(format!("{url}data/seed-p1.parquet")),
+                None,
+            )],
+            vec![],
+            vec![format!("{url}data/seed-p1.parquet")],
+            Some(base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Update, Some(part_eq_predicate("p1"))),
+        )
+        .await
+        .expect_err("MoR UPDATE matching concurrent insert must conflict under serializable");
+        assert!(
+            err.to_string().contains("serializable isolation"),
+            "got: {err}"
+        );
+
+        // Unfiltered MERGE -> conflicts with any concurrent insert under serializable isolation
+        let err = run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowLevelRewrite,
+            vec![make_data_file(
+                &url,
+                "merge-p1.parquet",
+                Some("p1"),
+                0,
+                true,
+            )],
+            vec![],
+            vec![format!("{url}data/seed-p1.parquet")],
+            vec![],
+            Some(base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Merge, None),
+        )
+        .await
+        .expect_err("Unfiltered MERGE must conflict under serializable");
+        assert!(
+            err.to_string().contains("serializable isolation"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_insert_disjoint_partition_and_bounds_serializable_rebases() {
+        let (url, memory, ctx) = setup_table("rl_ser_disjoint", partitioned_spec(), vec![]).await;
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![
+                make_data_file_with_id_bounds(&url, "seed-p1.parquet", Some("p1"), true, 1, 10),
+                make_data_file_with_id_bounds(&url, "seed-p2.parquet", Some("p2"), true, 1, 10),
+            ],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+        // Concurrent INSERT into partition p2 with id in [100, 200]
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![make_data_file_with_id_bounds(
+                &url,
+                "ins-p2.parquet",
+                Some("p2"),
+                true,
+                100,
+                200,
+            )],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("concurrent insert p2");
+
+        // 1. Disjoint partition: DELETE WHERE part='p1' under serializable -> succeeds via rebase!
+        run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowLevelRewrite,
+            vec![],
+            vec![],
+            vec![format!("{url}data/seed-p1.parquet")],
+            vec![],
+            Some(base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
+        )
+        .await
+        .expect("disjoint partition DELETE under serializable must rebase");
+
+        // 2. Disjoint column bounds: UPDATE WHERE id = 5 (touching seed-p2) under serializable ->
+        //    ins-p2 has id in [100, 200], so id=5 cannot match -> succeeds via rebase!
+        run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowLevelRewrite,
+            vec![make_data_file_with_id_bounds(
+                &url,
+                "upd-p2.parquet",
+                Some("p2"),
+                true,
+                1,
+                10,
+            )],
+            vec![],
+            vec![format!("{url}data/seed-p2.parquet")],
+            vec![],
+            Some(base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Update, Some(id_eq_predicate(5))),
+        )
+        .await
+        .expect("disjoint column-bounds UPDATE under serializable must rebase");
+
+        assert_eq!(
+            live_data_paths(&memory, &url).await,
+            vec![
+                format!("{url}data/ins-p2.parquet"),
+                format!("{url}data/upd-p2.parquet"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_delete_update_same_file_conflicts_under_both_isolations() {
+        for (name, isolation) in [
+            ("same_file_snap", IsolationLevel::Snapshot),
+            ("same_file_ser", IsolationLevel::Serializable),
+        ] {
+            let iso_str = match isolation {
+                IsolationLevel::Snapshot => "snapshot",
+                IsolationLevel::Serializable => "serializable",
+            };
+            let props = vec![
+                (
+                    WRITE_DELETE_ISOLATION_LEVEL.to_string(),
+                    iso_str.to_string(),
+                ),
+                (
+                    WRITE_UPDATE_ISOLATION_LEVEL.to_string(),
+                    iso_str.to_string(),
+                ),
+            ];
+            let (url, memory, ctx) = setup_table(name, partitioned_spec(), props).await;
+            run_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::FastAppend,
+                vec![
+                    make_data_file(&url, "f1.parquet", Some("p1"), 0, true),
+                    make_data_file(&url, "f2.parquet", Some("p1"), 0, true),
+                ],
+                vec![],
+                vec![],
+                None,
+                false,
+                None,
+                None,
+            )
+            .await
+            .expect("seed");
+            let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+            // Writer A (CoW DELETE) deletes f1.parquet
+            run_row_level_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::RowLevelRewrite,
+                vec![],
+                vec![],
+                vec![format!("{url}data/f1.parquet")],
+                vec![],
+                Some(base_snap),
+                RowLevelConflictValidation::new(
+                    RowLevelCommand::Delete,
+                    Some(part_eq_predicate("p1")),
+                ),
+            )
+            .await
+            .expect("writer A delete f1");
+
+            // Writer B (CoW UPDATE) also tries to rewrite f1.parquet from base_snap -> MUST CONFLICT
+            let err = run_row_level_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::RowLevelRewrite,
+                vec![make_data_file(&url, "f1-upd.parquet", Some("p1"), 0, true)],
+                vec![],
+                vec![format!("{url}data/f1.parquet")],
+                vec![],
+                Some(base_snap),
+                RowLevelConflictValidation::new(
+                    RowLevelCommand::Update,
+                    Some(part_eq_predicate("p1")),
+                ),
+            )
+            .await
+            .expect_err("CoW touching same deleted data file must conflict");
+            assert!(
+                err.to_string().contains("concurrently deleted"),
+                "got: {err}"
+            );
+
+            // Writer C (MoR DELETE) tries to add position delete referencing f1.parquet -> MUST CONFLICT
+            let err = run_row_level_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::RowDelta,
+                vec![],
+                vec![make_scoped_position_delete_file(
+                    &url,
+                    "del-f1.parquet",
+                    Some("p1"),
+                    Some(format!("{url}data/f1.parquet")),
+                    None,
+                )],
+                vec![],
+                vec![format!("{url}data/f1.parquet")],
+                Some(base_snap),
+                RowLevelConflictValidation::new(
+                    RowLevelCommand::Delete,
+                    Some(part_eq_predicate("p1")),
+                ),
+            )
+            .await
+            .expect_err("MoR referencing concurrently deleted data file must conflict");
+            assert!(
+                err.to_string().contains("concurrently deleted"),
+                "got: {err}"
+            );
+
+            // Now Writer D (MoR DELETE) adds a position delete on f2.parquet
+            let snap_before_mor = load_latest_meta(&memory, &url).await.current_snapshot_id;
+            run_row_level_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::RowDelta,
+                vec![],
+                vec![make_scoped_position_delete_file(
+                    &url,
+                    "del-f2.parquet",
+                    Some("p1"),
+                    Some(format!("{url}data/f2.parquet")),
+                    None,
+                )],
+                vec![],
+                vec![format!("{url}data/f2.parquet")],
+                Some(snap_before_mor),
+                RowLevelConflictValidation::new(
+                    RowLevelCommand::Delete,
+                    Some(part_eq_predicate("p1")),
+                ),
+            )
+            .await
+            .expect("writer D mor delete f2");
+
+            // Writer E (CoW UPDATE) tries to rewrite f2.parquet from snap_before_mor -> MUST CONFLICT
+            let err = run_row_level_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::RowLevelRewrite,
+                vec![make_data_file(&url, "f2-upd.parquet", Some("p1"), 0, true)],
+                vec![],
+                vec![format!("{url}data/f2.parquet")],
+                vec![],
+                Some(snap_before_mor),
+                RowLevelConflictValidation::new(
+                    RowLevelCommand::Update,
+                    Some(part_eq_predicate("p1")),
+                ),
+            )
+            .await
+            .expect_err("CoW rewriting file with concurrent delete file must conflict");
+            assert!(
+                err.to_string().contains("conflicting added delete file"),
+                "got: {err}"
+            );
+
+            // Writer F (MoR UPDATE) tries to add position delete on f2.parquet from snap_before_mor -> MUST CONFLICT
+            let err = run_row_level_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::RowDelta,
+                vec![],
+                vec![make_scoped_position_delete_file(
+                    &url,
+                    "del-f2-2.parquet",
+                    Some("p1"),
+                    Some(format!("{url}data/f2.parquet")),
+                    None,
+                )],
+                vec![],
+                vec![format!("{url}data/f2.parquet")],
+                Some(snap_before_mor),
+                RowLevelConflictValidation::new(
+                    RowLevelCommand::Update,
+                    Some(part_eq_predicate("p1")),
+                ),
+            )
+            .await
+            .expect_err("MoR touching same file with concurrent delete file must conflict");
+            assert!(
+                err.to_string().contains("conflicting added delete file"),
+                "got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_delete_update_disjoint_files_and_partitions_rebases() {
+        for (name, isolation) in [
+            ("disjoint_snap", "snapshot"),
+            ("disjoint_ser", "serializable"),
+        ] {
+            let props = vec![
+                (
+                    WRITE_DELETE_ISOLATION_LEVEL.to_string(),
+                    isolation.to_string(),
+                ),
+                (
+                    WRITE_UPDATE_ISOLATION_LEVEL.to_string(),
+                    isolation.to_string(),
+                ),
+            ];
+            let (url, memory, ctx) = setup_table(name, partitioned_spec(), props).await;
+            run_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::FastAppend,
+                vec![
+                    make_data_file(&url, "f-p1.parquet", Some("p1"), 0, true),
+                    make_data_file(&url, "f-p2.parquet", Some("p2"), 0, true),
+                    make_data_file(&url, "f-p3.parquet", Some("p3"), 0, true),
+                ],
+                vec![],
+                vec![],
+                None,
+                false,
+                None,
+                None,
+            )
+            .await
+            .expect("seed");
+            let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+            // Writer A: CoW UPDATE on p1
+            run_row_level_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::RowLevelRewrite,
+                vec![make_data_file(
+                    &url,
+                    "f-p1-new.parquet",
+                    Some("p1"),
+                    0,
+                    true,
+                )],
+                vec![],
+                vec![format!("{url}data/f-p1.parquet")],
+                vec![],
+                Some(base_snap),
+                RowLevelConflictValidation::new(
+                    RowLevelCommand::Update,
+                    Some(part_eq_predicate("p1")),
+                ),
+            )
+            .await
+            .expect("writer A update p1");
+
+            // Writer B: CoW DELETE on p2 from stale base_snap -> disjoint -> succeeds via rebase!
+            run_row_level_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::RowLevelRewrite,
+                vec![],
+                vec![],
+                vec![format!("{url}data/f-p2.parquet")],
+                vec![],
+                Some(base_snap),
+                RowLevelConflictValidation::new(
+                    RowLevelCommand::Delete,
+                    Some(part_eq_predicate("p2")),
+                ),
+            )
+            .await
+            .expect("writer B delete p2 must rebase");
+
+            // Writer C: MoR DELETE on p3 (partition-scoped position delete with file_path bounds)
+            // from stale base_snap -> disjoint -> succeeds via rebase!
+            let f_p3 = format!("{url}data/f-p3.parquet");
+            run_row_level_commit(
+                &ctx,
+                &url,
+                SnapshotUpdateKind::RowDelta,
+                vec![],
+                vec![make_scoped_position_delete_file(
+                    &url,
+                    "del-p3.parquet",
+                    Some("p3"),
+                    None,
+                    Some((f_p3.clone(), f_p3.clone())),
+                )],
+                vec![],
+                vec![f_p3],
+                Some(base_snap),
+                RowLevelConflictValidation::new(
+                    RowLevelCommand::Delete,
+                    Some(part_eq_predicate("p3")),
+                ),
+            )
+            .await
+            .expect("writer C mor delete p3 must rebase");
+
+            assert_eq!(
+                live_data_paths(&memory, &url).await,
+                vec![
+                    format!("{url}data/f-p1-new.parquet"),
+                    format!("{url}data/f-p3.parquet"),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_insert_plus_insert_all_succeed_via_rebase() {
+        let (url, memory, ctx) =
+            setup_table("concurrent_inserts", partitioned_spec(), vec![]).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let ctx = ctx.clone();
+            let url = url.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                run_commit(
+                    &ctx,
+                    &url,
+                    SnapshotUpdateKind::FastAppend,
+                    vec![make_data_file(
+                        &url,
+                        &format!("ins-{i}.parquet"),
+                        Some("p1"),
+                        0,
+                        true,
+                    )],
+                    vec![],
+                    vec![],
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("join").expect("concurrent insert");
+        }
+        let paths = live_data_paths(&memory, &url).await;
+        assert_eq!(paths.len(), 8, "all 8 inserts must be live: {paths:?}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_scheduled_inserts_and_row_level_updates_snapshot_isolation() {
+        let props = vec![
+            (
+                WRITE_DELETE_ISOLATION_LEVEL.to_string(),
+                "snapshot".to_string(),
+            ),
+            (
+                WRITE_UPDATE_ISOLATION_LEVEL.to_string(),
+                "snapshot".to_string(),
+            ),
+        ];
+        let (url, memory, ctx) =
+            setup_table("concurrent_ins_upd_del", partitioned_spec(), props).await;
+        // Seed 4 files to be updated/deleted concurrently while 4 INSERTs also race
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![
+                make_data_file(&url, "seed-0.parquet", Some("p1"), 0, true),
+                make_data_file(&url, "seed-1.parquet", Some("p1"), 0, true),
+                make_data_file(&url, "seed-2.parquet", Some("p1"), 0, true),
+                make_data_file(&url, "seed-3.parquet", Some("p1"), 0, true),
+            ],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        // 4 concurrent INSERTs into the same partition p1
+        for i in 0..4 {
+            let ctx = ctx.clone();
+            let url = url.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                run_commit(
+                    &ctx,
+                    &url,
+                    SnapshotUpdateKind::FastAppend,
+                    vec![make_data_file(
+                        &url,
+                        &format!("sched-ins-{i}.parquet"),
+                        Some("p1"),
+                        0,
+                        true,
+                    )],
+                    vec![],
+                    vec![],
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+            }));
+        }
+        // 2 concurrent CoW UPDATEs + 2 concurrent CoW DELETEs on disjoint seed files in p1
+        for i in 0..4 {
+            let ctx = ctx.clone();
+            let url = url.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let (cmd, added) = if i < 2 {
+                    (
+                        RowLevelCommand::Update,
+                        vec![make_data_file(
+                            &url,
+                            &format!("upd-{i}.parquet"),
+                            Some("p1"),
+                            0,
+                            true,
+                        )],
+                    )
+                } else {
+                    (RowLevelCommand::Delete, vec![])
+                };
+                run_row_level_commit(
+                    &ctx,
+                    &url,
+                    SnapshotUpdateKind::RowLevelRewrite,
+                    added,
+                    vec![],
+                    vec![format!("{url}data/seed-{i}.parquet")],
+                    vec![],
+                    Some(base_snap),
+                    RowLevelConflictValidation::new(cmd, Some(part_eq_predicate("p1"))),
+                )
+                .await
+            }));
+        }
+        for handle in handles {
+            handle
+                .await
+                .expect("join")
+                .expect("concurrent snapshot-isolation commit must succeed");
+        }
+        // 4 scheduled inserts + 2 updated files = 6 live files (all 4 seed files removed)
+        let paths = live_data_paths(&memory, &url).await;
+        assert_eq!(
+            paths,
+            vec![
+                format!("{url}data/sched-ins-0.parquet"),
+                format!("{url}data/sched-ins-1.parquet"),
+                format!("{url}data/sched-ins-2.parquet"),
+                format!("{url}data/sched-ins-3.parquet"),
+                format!("{url}data/upd-0.parquet"),
+                format!("{url}data/upd-1.parquet"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mor_v2_concurrent_deletes_compose_while_v3_dvs_and_mor_updates_conflict() {
+        // 1. V2: Two concurrent MoR DELETEs (position deletes) on the SAME data file succeed
+        //    via rebase (matches Apache Iceberg SparkPositionDeltaWrite).
+        let (url, memory, ctx) = setup_table(
+            "mor_v2_del_compose",
+            partitioned_spec(),
+            vec![(
+                WRITE_DELETE_ISOLATION_LEVEL.to_string(),
+                "snapshot".to_string(),
+            )],
+        )
+        .await;
+        run_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::FastAppend,
+            vec![make_data_file(&url, "f1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed");
+        let base_snap = load_latest_meta(&memory, &url).await.current_snapshot_id;
+        let f1_path = format!("{url}data/f1.parquet");
+
+        run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_scoped_position_delete_file(
+                &url,
+                "del-1.parquet",
+                Some("p1"),
+                Some(f1_path.clone()),
+                None,
+            )],
+            vec![],
+            vec![f1_path.clone()],
+            Some(base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
+        )
+        .await
+        .expect("first v2 MoR delete");
+
+        run_row_level_commit(
+            &ctx,
+            &url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_scoped_position_delete_file(
+                &url,
+                "del-2.parquet",
+                Some("p1"),
+                Some(f1_path.clone()),
+                None,
+            )],
+            vec![],
+            vec![f1_path.clone()],
+            Some(base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
+        )
+        .await
+        .expect("second concurrent v2 MoR delete on same file must compose via rebase");
+
+        // 2. V3: Two concurrent MoR DELETEs adding deletion vectors for the SAME data file
+        //    MUST conflict via validate_added_dvs.
+        let (v3_url, v3_memory, v3_ctx) = setup_table(
+            "mor_v3_dv_conflict",
+            partitioned_spec(),
+            vec![
+                ("format-version".to_string(), "3".to_string()),
+                (
+                    WRITE_DELETE_ISOLATION_LEVEL.to_string(),
+                    "snapshot".to_string(),
+                ),
+            ],
+        )
+        .await;
+        run_commit(
+            &v3_ctx,
+            &v3_url,
+            SnapshotUpdateKind::FastAppend,
+            vec![make_data_file(&v3_url, "f1.parquet", Some("p1"), 0, true)],
+            vec![],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("seed v3");
+        let v3_base_snap = load_latest_meta(&v3_memory, &v3_url)
+            .await
+            .current_snapshot_id;
+        let v3_f1_path = format!("{v3_url}data/f1.parquet");
+
+        let make_dv = |name: &str| {
+            let mut dv = make_scoped_position_delete_file(
+                &v3_url,
+                name,
+                Some("p1"),
+                Some(v3_f1_path.clone()),
+                None,
+            );
+            dv.file_format = DataFileFormat::Puffin;
+            dv.content_offset = Some(4);
+            dv.content_size_in_bytes = Some(64);
+            dv
+        };
+
+        run_row_level_commit(
+            &v3_ctx,
+            &v3_url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_dv("dv-1.puffin")],
+            vec![],
+            vec![v3_f1_path.clone()],
+            Some(v3_base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
+        )
+        .await
+        .expect("first v3 DV delete");
+
+        let err = run_row_level_commit(
+            &v3_ctx,
+            &v3_url,
+            SnapshotUpdateKind::RowDelta,
+            vec![],
+            vec![make_dv("dv-2.puffin")],
+            vec![],
+            vec![v3_f1_path.clone()],
+            Some(v3_base_snap),
+            RowLevelConflictValidation::new(RowLevelCommand::Delete, Some(part_eq_predicate("p1"))),
+        )
+        .await
+        .expect_err("concurrent v3 DV for same data file must conflict");
+        assert!(
+            err.to_string()
+                .contains("concurrently added deletion vector"),
+            "got: {err}"
         );
     }
 }

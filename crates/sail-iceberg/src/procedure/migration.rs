@@ -37,6 +37,7 @@ use crate::operations::metadata_commit::{
 use crate::schema_evolution::SchemaEvolver;
 use crate::spec::TableMetadata;
 use crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING;
+use crate::table::metadata_loader::ensure_new_table_location;
 
 mod registration;
 
@@ -415,7 +416,7 @@ async fn publish_path_import(
         .publish_table_replacement(
             replacement,
             Box::pin(async move {
-                ensure_new_table_location(&store, &url).await?;
+                ensure_new_table_location(&store.base, &url).await?;
                 let mut cleanup = stage_manifests(&store, &prepared.staged_files).await?;
                 cleanup.publication_started();
                 match publication.write(&store).await {
@@ -484,14 +485,4 @@ fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Resul
 
 fn is_unknown_commit(error: &DataFusionError) -> bool {
     matches!(error, DataFusionError::External(cause) if cause.downcast_ref::<CatalogError>().is_some_and(|error|matches!(error,CatalogError::CommitStateUnknown(_))))
-}
-
-async fn ensure_new_table_location(store: &StoreContext, url: &url::Url) -> Result<()> {
-    if crate::table::metadata_loader::latest_metadata_file(&store.base, url)
-        .await?
-        .is_some()
-    {
-        return plan_err!("Iceberg metadata already exists at {url}");
-    }
-    Ok(())
 }

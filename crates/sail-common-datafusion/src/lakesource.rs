@@ -23,6 +23,14 @@ use crate::datasource::{
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
 
+/// Catalog information requested from the table format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableMetadataRequest {
+    Properties,
+    Schema { extended: bool },
+    ListColumns,
+}
+
 /// Metadata about an existing lake source needed during logical planning.
 #[derive(Debug, Clone)]
 pub struct LakeSourceMetadata {
@@ -158,6 +166,7 @@ impl LakeSourceCreateTableInfo {
 /// Storage metadata created by a lake source before catalog registration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LakeSourceCreateTableResult {
+    pub iceberg_display: Option<Box<crate::catalog::iceberg::IcebergTableDisplay>>,
     pub properties: Vec<(String, String)>,
     /// Authoritative schema and partitioning when registering an existing table.
     pub schema: Option<SchemaRef>,
@@ -451,6 +460,8 @@ pub trait LakeSource: DataSource {
         _ctx: &TaskContext,
         _path: &str,
         _lakehouse_table: Option<LakehouseExecutionContext>,
+        _metadata_location: Option<String>,
+        _request: TableMetadataRequest,
     ) -> Result<Option<LakeSourceMetadata>> {
         Ok(None)
     }

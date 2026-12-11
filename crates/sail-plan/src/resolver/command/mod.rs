@@ -98,6 +98,7 @@ impl PlanResolver<'_> {
             }
             CommandNode::ShowTableExtended { database, pattern } => {
                 self.resolve_catalog_command(CatalogCommand::ShowTableExtended {
+                    redaction: self.config.property_redaction.clone(),
                     database: database.map(|x| x.into()).unwrap_or_default(),
                     pattern,
                 })
@@ -404,6 +405,7 @@ impl PlanResolver<'_> {
                     return Err(PlanError::todo("DESCRIBE TABLE with column"));
                 }
                 self.resolve_catalog_command(CatalogCommand::DescribeTable {
+                    redaction: self.config.property_redaction.clone(),
                     table: table.into(),
                     extended,
                 })

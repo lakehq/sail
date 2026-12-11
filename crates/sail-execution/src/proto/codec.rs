@@ -2293,8 +2293,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 snapshot_update_kind,
                 dynamic_partition_overwrite,
                 removed_data_file_paths,
+                referenced_data_file_paths,
                 output,
                 overwrite_filter,
+                row_level_conflict_json,
                 target_branch,
                 stage_only,
                 create_branch_if_missing,
@@ -2333,6 +2335,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     sail_iceberg::wap::SnapshotCommitTarget::default()
                 };
 
+                let row_level_conflict = row_level_conflict_json
+                    .map(|json| {
+                        serde_json::from_str(&json).map_err(|error| {
+                            plan_datafusion_err!("invalid Iceberg row-level conflict: {error}")
+                        })
+                    })
+                    .transpose()?;
                 let commit =
                     IcebergCommitExec::new(input, table_url, lakehouse_table, snapshot_update_kind)
                         .with_commit_target(commit_target)
@@ -2341,7 +2350,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         )
                         .with_dynamic_partition_overwrite(dynamic_partition_overwrite)
                         .with_overwrite_filter(overwrite_filter)
+                        .with_row_level_conflict(row_level_conflict)
                         .with_removed_data_file_paths(removed_data_file_paths)
+                        .with_referenced_data_file_paths(referenced_data_file_paths)
                         .with_table_replacement(
                             table_replacement_json
                                 .map(|json| {
@@ -4091,8 +4102,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 ),
                 dynamic_partition_overwrite: iceberg_commit_exec.dynamic_partition_overwrite(),
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
+                referenced_data_file_paths: iceberg_commit_exec
+                    .referenced_data_file_paths()
+                    .to_vec(),
                 table_replacement_json: iceberg_commit_exec.table_replacement().map(serde_json::to_string)
                     .transpose().map_err(|error| plan_datafusion_err!("failed to encode Iceberg replacement: {error}"))?,
+                row_level_conflict_json: iceberg_commit_exec
+                    .row_level_conflict()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| {
+                        plan_datafusion_err!("failed to encode Iceberg row-level conflict: {error}")
+                    })?,
                 overwrite_filter: iceberg_commit_exec
                     .overwrite_filter()
                     .map(|filter| -> Result<_> {
@@ -9005,6 +9026,7 @@ mod tests {
                 ScanAuthority::ClientLakeSource,
             );
             cas.catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+                ignore_if_exists: false,
                 metadata_location: existing.then(|| {
                     "file:///tmp/replacement-codec/metadata/00001-base.metadata.json".into()
                 }),

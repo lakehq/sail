@@ -69,8 +69,7 @@ pub struct PlanConfig {
     /// Default for partition overwrite writes; operation options take precedence.
     pub dynamic_partition_overwrite: bool,
     /// Patterns used to redact sensitive table property keys and values.
-    pub redaction_options_regex: String,
-    pub redaction_regex: String,
+    pub property_redaction: sail_common_datafusion::catalog::display::PropertyRedaction,
     /// The maximum number of distinct values collected for a pivot without an explicit
     /// value list (`spark.sql.pivotMaxValues`, default 10000). Exceeding it is an error.
     pub pivot_max_values: usize,
@@ -132,8 +131,7 @@ impl Default for PlanConfig {
             group_by_ordinal: true,
             order_by_ordinal: true,
             dynamic_partition_overwrite: false,
-            redaction_options_regex: "(?i)url".to_string(),
-            redaction_regex: "(?i)secret|password|token|access[.]?key".to_string(),
+            property_redaction: Default::default(),
             pivot_max_values: 10000,
             shuffle_partitions: 200,
             range_exchange_sample_size_per_partition: 100,
