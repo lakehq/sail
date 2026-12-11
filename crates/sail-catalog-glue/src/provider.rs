@@ -21,7 +21,7 @@ use sail_catalog::provider::{
     CreateFilePartitionOptions, CreateTableColumnOptions, CreateTableMetadataRequirement,
     CreateTableMode, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
     DropDatabaseOptions, DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode,
-    Namespace, PartitionFileFormat, StageTableOptions, TablePublication,
+    Namespace, PartitionFileFormat, StageTableOptions, TableAlterations, TablePublication,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
@@ -1567,7 +1567,11 @@ impl CatalogProvider for GlueCatalogProvider {
                 )
                 .table
                 .execution
-                .for_operation(LakehouseOperation::Write);
+                .for_operation(if options.mode == CreateTableMode::Create {
+                    LakehouseOperation::Create
+                } else {
+                    LakehouseOperation::Write
+                });
                 (false, location, vec![], None, execution)
             }
         };
@@ -1756,7 +1760,12 @@ impl CatalogProvider for GlueCatalogProvider {
             if let Some(version_id) = table_value.version_id() {
                 update_table = update_table.version_id(version_id.to_string());
             }
-            match update_table.send().await {
+            match update_table
+                .customize()
+                .config_override(crate::no_retry_config())
+                .send()
+                .await
+            {
                 Ok(_) => Ok(()),
                 Err(sdk_err) => {
                     let service_err = sdk_err.into_service_error();
@@ -1827,75 +1836,15 @@ impl CatalogProvider for GlueCatalogProvider {
                 }
             }
         } else {
-            let result = client
-                .create_table()
-                .set_catalog_id(self.catalog_id())
-                .database_name(&database_name)
-                .table_input(table_input)
-                .send()
-                .await;
-            match result {
-                Ok(_) => Ok(()),
-                Err(sdk_err) => {
-                    let service_err = sdk_err.into_service_error();
-                    let readback = client
-                        .get_table()
-                        .set_catalog_id(self.catalog_id())
-                        .database_name(&database_name)
-                        .name(table)
-                        .send()
-                        .await;
-                    match readback {
-                        Ok(output) => {
-                            let observed = output
-                                .table()
-                                .and_then(iceberg::observed_metadata_location);
-                            if observed.as_deref() == Some(new_metadata_location.as_str()) {
-                                Ok(())
-                            } else if service_err.is_already_exists_exception() {
-                                Err(CatalogError::AlreadyExists(
-                                    CatalogObject::Table,
-                                    table.to_string(),
-                                ))
-                            } else {
-                                Err(CatalogError::CommitStateUnknown(
-                                    format!(
-                                        "Could not confirm Glue table creation for '{database_name}.{table}': create failed ({service_err}) and readback observed metadata location '{}'",
-                                        observed.unwrap_or_else(|| "<none>".to_string())
-                                    )
-                                    .into(),
-                                ))
-                            }
-                        }
-                        Err(readback_err)
-                            if readback_err
-                                .as_service_error()
-                                .is_some_and(|e| e.is_entity_not_found_exception()) =>
-                        {
-                            if service_err.is_entity_not_found_exception() {
-                                Err(CatalogError::NotFound(
-                                    CatalogObject::Database,
-                                    database_name,
-                                ))
-                            } else if service_err.is_invalid_input_exception() {
-                                Err(CatalogError::InvalidArgument(format!(
-                                    "Failed to create Glue Iceberg table: {service_err}"
-                                )))
-                            } else {
-                                Err(CatalogError::External(format!(
-                                    "Failed to create Glue Iceberg table: {service_err}"
-                                )))
-                            }
-                        }
-                        Err(readback_err) => Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Could not confirm Glue table creation for '{database_name}.{table}': create failed ({service_err}) and readback failed ({readback_err})"
-                            )
-                            .into(),
-                        )),
-                    }
-                }
-            }
+            iceberg::register_iceberg_table(
+                self,
+                client,
+                &database_name,
+                table,
+                table_input,
+                &new_metadata_location,
+            )
+            .await
         }
     }
 
@@ -2359,8 +2308,15 @@ impl CatalogProvider for GlueCatalogProvider {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        self.alter_table_atomically(database, table, vec![options])
-            .await
+        self.alter_table_atomically(
+            database,
+            table,
+            TableAlterations {
+                options: vec![options],
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
@@ -2382,7 +2338,7 @@ impl CatalogProvider for GlueCatalogProvider {
         &self,
         database: &Namespace,
         table: &str,
-        options: Vec<AlterTableOptions>,
+        alterations: TableAlterations,
     ) -> CatalogResult<()> {
         let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
@@ -2415,12 +2371,14 @@ impl CatalogProvider for GlueCatalogProvider {
         let parameters = table_value.parameters().cloned().unwrap_or_default();
         let expected_metadata_location = iceberg::observed_metadata_location(&table_value);
         let mut table_input = Self::table_input_with_parameters(&table_value, parameters)?;
-        for options in options {
+        for options in alterations.options {
             managed_table::apply_alter_table_input(
                 &database_name,
                 table,
                 &mut table_input,
                 options,
+                alterations.schema.as_deref(),
+                alterations.properties.as_ref(),
             )?;
         }
         let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
@@ -2448,7 +2406,15 @@ impl CatalogProvider for GlueCatalogProvider {
             // governance/credential modes into typed lakehouse commit outcomes.
             update_table = update_table.version_id(version_id.to_string());
         }
-        let result = update_table.send().await;
+        let result = if metadata_location_changed {
+            update_table
+                .customize()
+                .config_override(crate::no_retry_config())
+                .send()
+                .await
+        } else {
+            update_table.send().await
+        };
 
         match result {
             Ok(_) => Ok(()),

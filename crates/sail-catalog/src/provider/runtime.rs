@@ -12,7 +12,7 @@ use tokio::runtime::Handle;
 use super::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions, TableAlterations,
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -576,13 +576,13 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         &self,
         database: &Namespace,
         table: &str,
-        options: Vec<AlterTableOptions>,
+        alterations: TableAlterations,
     ) -> CatalogResult<()> {
         let database = database.clone();
         let table = table.to_string();
         self.run_write("alter_table_atomically", move |inner| async move {
             inner
-                .alter_table_atomically(&database, &table, options)
+                .alter_table_atomically(&database, &table, alterations)
                 .await
         })
         .await

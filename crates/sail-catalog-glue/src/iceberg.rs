@@ -29,7 +29,7 @@ pub(crate) const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
 
 /// Iceberg table properties mapped to Glue `StorageDescriptor.AdditionalLocations`
 /// matching `IcebergToGlueConverter.ADDITIONAL_LOCATION_PROPERTIES`.
-const ADDITIONAL_LOCATION_PROPERTIES: &[&str] = &[
+pub(crate) const ADDITIONAL_LOCATION_PROPERTIES: &[&str] = &[
     "write.data.path",
     "write.metadata.path",
     "write.object-storage.path",
@@ -163,7 +163,10 @@ pub(crate) async fn create_iceberg_table(
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str())),
     )
-    .map(ToString::to_string);
+    .ok_or_else(|| {
+        CatalogError::InvalidArgument("Missing metadata location for Glue Iceberg creation".into())
+    })?
+    .to_owned();
     let table_input = build_iceberg_table_input(
         table,
         options.columns,
@@ -172,100 +175,92 @@ pub(crate) async fn create_iceberg_table(
         options.properties,
     )?;
 
-    let result = client
+    match register_iceberg_table(
+        provider,
+        client,
+        &database_name,
+        table,
+        table_input,
+        &new_metadata_location,
+    )
+    .await
+    {
+        Ok(()) => {
+            provider.get_table(database, table).await.map_err(|error| {
+                CatalogError::CommitStateUnknown(format!(
+                "Glue created '{database_name}.{table}' but fetching its status failed: {error}"
+            ).into())
+            })
+        }
+        Err(CatalogError::AlreadyExists(_, _)) if options.if_not_exists => {
+            provider.get_table(database, table).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Make one registration attempt so a service rejection always describes the original request.
+pub(crate) async fn register_iceberg_table(
+    provider: &GlueCatalogProvider,
+    client: &Client,
+    database: &str,
+    table: &str,
+    input: TableInput,
+    metadata_location: &str,
+) -> CatalogResult<()> {
+    let Err(error) = client
         .create_table()
         .set_catalog_id(provider.catalog_id())
-        .database_name(&database_name)
-        .table_input(table_input)
+        .database_name(database)
+        .table_input(input)
+        .customize()
+        .config_override(crate::no_retry_config())
         .send()
-        .await;
-
-    match result {
-        Ok(_) => provider.get_table(database, table).await,
-        Err(sdk_err) => {
-            let service_err = sdk_err.into_service_error();
-            if service_err.is_already_exists_exception() {
-                if options.if_not_exists {
-                    return provider.get_table(database, table).await;
-                }
-                if let Some(expected_metadata_location) = new_metadata_location.as_deref()
-                    && let Ok(output) = client
-                        .get_table()
-                        .set_catalog_id(provider.catalog_id())
-                        .database_name(&database_name)
-                        .name(table)
-                        .send()
-                        .await
-                    && let Some(tbl) = output.table()
-                    && observed_metadata_location(tbl).as_deref()
-                        == Some(expected_metadata_location)
-                {
-                    return provider.table_to_status(database, tbl);
-                }
-                return Err(CatalogError::AlreadyExists(
-                    CatalogObject::Table,
-                    table.to_string(),
-                ));
-            }
-            if service_err.is_entity_not_found_exception() {
-                return Err(CatalogError::NotFound(
-                    CatalogObject::Database,
-                    database_name,
-                ));
-            }
-            if service_err.is_invalid_input_exception() {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "Failed to create Glue Iceberg table: {service_err}"
-                )));
-            }
-            if let Some(expected_metadata_location) = new_metadata_location.as_deref() {
-                let readback = client
-                    .get_table()
-                    .set_catalog_id(provider.catalog_id())
-                    .database_name(&database_name)
-                    .name(table)
-                    .send()
-                    .await;
-                return match readback {
-                    Ok(output) => {
-                        let observed = output.table().and_then(observed_metadata_location);
-                        if observed.as_deref() == Some(expected_metadata_location) {
-                            let tbl = output.table().ok_or_else(|| {
-                                CatalogError::External("Table response is empty".to_string())
-                            })?;
-                            provider.table_to_status(database, tbl)
-                        } else {
-                            Err(CatalogError::CommitStateUnknown(
-                                format!(
-                                    "Could not confirm Glue table creation for '{database_name}.{table}': create failed ({service_err}) and readback observed metadata location '{}'",
-                                    observed.unwrap_or_else(|| "<none>".to_string())
-                                )
-                                .into(),
-                            ))
-                        }
-                    }
-                    Err(readback_err)
-                        if readback_err
-                            .as_service_error()
-                            .is_some_and(|e| e.is_entity_not_found_exception()) =>
-                    {
-                        Err(CatalogError::External(format!(
-                            "Failed to create Glue Iceberg table: {service_err}"
-                        )))
-                    }
-                    Err(readback_err) => Err(CatalogError::CommitStateUnknown(
-                        format!(
-                            "Could not confirm Glue table creation for '{database_name}.{table}': create failed ({service_err}) and readback failed ({readback_err})"
-                        )
-                        .into(),
-                    )),
-                };
-            }
-            Err(CatalogError::External(format!(
-                "Failed to create Glue Iceberg table: {service_err}"
-            )))
+        .await
+    else {
+        return Ok(());
+    };
+    if let Some(service) = error.as_service_error() {
+        if service.is_already_exists_exception() {
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::Table,
+                table.into(),
+            ));
+        }
+        if service.is_entity_not_found_exception() {
+            return Err(CatalogError::NotFound(
+                CatalogObject::Database,
+                database.into(),
+            ));
+        }
+        if service.is_invalid_input_exception() {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Failed to create Glue table: {service}"
+            )));
         }
     }
+    // After a lost response, a concurrent commit may already have advanced the pointer.
+    let readback = client
+        .get_table()
+        .set_catalog_id(provider.catalog_id())
+        .database_name(database)
+        .name(table)
+        .send()
+        .await;
+    if readback
+        .as_ref()
+        .ok()
+        .and_then(|output| output.table())
+        .and_then(observed_metadata_location)
+        .as_deref()
+        == Some(metadata_location)
+    {
+        return Ok(());
+    }
+    Err(CatalogError::CommitStateUnknown(format!(
+        "Could not confirm creation of Glue table '{database}.{table}' at '{metadata_location}': {}",
+        aws_sdk_glue::error::DisplayErrorContext(&error)
+    ).into()))
 }
 
 pub(crate) fn observed_metadata_location(table: &aws_sdk_glue::types::Table) -> Option<String> {

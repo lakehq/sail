@@ -18,7 +18,7 @@ use crate::lakehouse::{
 use crate::manager::CatalogManager;
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
-    DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions, TableAlterations,
 };
 use crate::utils::match_pattern;
 
@@ -524,11 +524,11 @@ impl CatalogManager {
     pub async fn alter_table_atomically<T: AsRef<str>>(
         &self,
         table: &[T],
-        options: Vec<AlterTableOptions>,
+        alterations: TableAlterations,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .alter_table_atomically(&database, &table, options)
+            .alter_table_atomically(&database, &table, alterations)
             .await
     }
 

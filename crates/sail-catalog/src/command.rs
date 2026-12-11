@@ -652,7 +652,13 @@ impl CatalogCommand {
                 } else {
                     let created = manager.create_table_with_credentials(&table, options).await;
                     if let Err(err) = &created
-                        && !matches!(err, CatalogError::CommitStateUnknown(_))
+                        && matches!(
+                            err,
+                            CatalogError::AlreadyExists(_, _)
+                                | CatalogError::NotFound(CatalogObject::Database, _)
+                                | CatalogError::InvalidArgument(_)
+                                | CatalogError::CommitRejected(_)
+                        )
                         && let Some(location) = created_metadata_location.as_deref()
                     {
                         cleanup_uncommitted_metadata_file(ctx, location).await;

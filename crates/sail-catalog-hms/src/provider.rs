@@ -12,7 +12,8 @@ use sail_catalog::provider::{
     CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
     LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat, PartitionTransform,
-    StageTableOptions, TablePublication, plain_lakehouse_create_table_metadata_requirement,
+    StageTableOptions, TableAlterations, TablePublication,
+    plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableKind, TableReplacement,
@@ -1754,10 +1755,10 @@ impl CatalogProvider for HmsCatalogProvider {
         &self,
         database: &Namespace,
         table: &str,
-        options: Vec<AlterTableOptions>,
+        alterations: TableAlterations,
     ) -> CatalogResult<()> {
         let db_name = validate_namespace(database)?;
-        managed_table::alter_table_with_lock(self, &db_name, table, options).await
+        managed_table::alter_table_with_lock(self, &db_name, table, alterations.options).await
     }
 
     async fn create_view(

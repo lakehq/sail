@@ -1082,12 +1082,8 @@ impl PlanResolver<'_> {
                                         sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
                                     )
                                 });
-                            // Stage Iceberg replacements, Glue CTAS, and credential-vending
-                            // Iceberg REST CTAS before physical planning so table creation is
-                            // atomic and never registers an incomplete catalog table before the
-                            // initial metadata file is written. Skip CTAS staging when WAP or an
-                            // explicit branch target is configured so `plan_iceberg_write`
-                            // preserves `spark.wap.id`, `spark.wap.branch`, and branch validation.
+                            // Glue can publish the initial snapshot and its WAP target in one create.
+                            // REST staging currently supports only the default write target.
                             let supports_catalog_managed_ctas =
                                 sink_info.lakehouse_table.as_ref().is_some_and(|binding| {
                                     manager
@@ -1113,27 +1109,30 @@ impl PlanResolver<'_> {
                                             }
                                         })
                                 });
-                            let supports_staged_ctas =
-                                if !is_replace && supports_catalog_managed_ctas && is_iceberg {
-                                    match data_source
-                                        .as_ref()
-                                        .cloned()
-                                        .and_then(|ds| ds.as_lake_source())
-                                    {
-                                        Some(lake_source) => lake_source.supports_staged_ctas(
-                                            &self.ctx.state(),
-                                            &sink_info.options,
-                                        )?,
-                                        None => false,
-                                    }
-                                } else {
-                                    false
-                                };
+                            let supports_staged_ctas = if !is_replace
+                                && supports_catalog_managed_ctas
+                                && is_iceberg
+                                && is_iceberg_rest
+                            {
+                                match data_source
+                                    .as_ref()
+                                    .cloned()
+                                    .and_then(|ds| ds.as_lake_source())
+                                {
+                                    Some(lake_source) => lake_source.supports_staged_ctas(
+                                        &self.ctx.state(),
+                                        &sink_info.options,
+                                    )?,
+                                    None => false,
+                                }
+                            } else {
+                                false
+                            };
                             let stage_iceberg_write = is_iceberg
                                 && (is_replace
                                     || (supports_catalog_managed_ctas
                                         && create_options.bucket_by.is_none()
-                                        && supports_staged_ctas
+                                        && (!is_iceberg_rest || supports_staged_ctas)
                                         && matches!(
                                             mode,
                                             WriteMode::ErrorIfExists

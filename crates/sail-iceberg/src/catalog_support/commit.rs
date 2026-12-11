@@ -4,7 +4,7 @@ use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{LakehouseCommitOutcome, LakehouseCommitRequest};
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::AlterTableOptions;
+use sail_catalog::provider::{AlterTableOptions, TableAlterations};
 use sail_common_datafusion::catalog::managed::{
     METADATA_LOCATION_UNDERSCORE_KEY, PREVIOUS_METADATA_LOCATION_KEY,
     existing_metadata_location_key,
@@ -362,17 +362,19 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         existing_properties: &[(String, String)],
         previous_metadata_location: &str,
         new_metadata_location: &str,
-        changes: Vec<AlterTableOptions>,
+        mut alterations: TableAlterations,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
-        let mut options = vec![metadata_location_update_options(
-            existing_properties,
-            Some(previous_metadata_location),
-            new_metadata_location,
-        )];
-        options.extend(changes);
+        alterations.options.insert(
+            0,
+            metadata_location_update_options(
+                existing_properties,
+                Some(previous_metadata_location),
+                new_metadata_location,
+            ),
+        );
         manager
-            .alter_table_atomically(self.catalog_table, options)
+            .alter_table_atomically(self.catalog_table, alterations)
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }

@@ -6,7 +6,7 @@ use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
 use object_store::{PutMode, PutOptions};
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::AlterTableOptions;
+use sail_catalog::provider::{AlterTableOptions, TableAlterations};
 use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
@@ -61,6 +61,29 @@ pub(crate) async fn alter_catalog_table(
         metadata.last_updated_ms,
     )?;
     apply_operation(&mut metadata, operation)?;
+    let schema = if matches!(
+        operation,
+        LakeSourceAlterTableOperation::AlterColumns { .. }
+            | LakeSourceAlterTableOperation::ReplaceColumns { .. }
+    ) {
+        let current = metadata
+            .current_schema()
+            .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
+        Some(Arc::new(
+            crate::datasource::type_converter::iceberg_schema_to_arrow(current)?,
+        ))
+    } else {
+        None
+    };
+    let alterations = TableAlterations {
+        options: catalog_alter_options(operation)?,
+        schema,
+        properties: matches!(
+            operation,
+            LakeSourceAlterTableOperation::SetTableProperties { .. }
+        )
+        .then(|| metadata.properties.clone()),
+    };
     metadata.metadata_log.push(previous_entry);
     metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     let version = metadata_file_version_from_path(&previous).unwrap_or(0) + 1;
@@ -89,12 +112,7 @@ pub(crate) async fn alter_catalog_table(
         .await?;
     // Leave the file on an ambiguous failure: HMS may already have published it.
     IcebergCatalogCommitCoordinator::new(ctx, context.catalog_table())
-        .update_metadata_location_with_alter(
-            &properties,
-            &previous,
-            &next,
-            catalog_alter_options(operation)?,
-        )
+        .update_metadata_location_with_alter(&properties, &previous, &next, alterations)
         .await
 }
 

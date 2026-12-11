@@ -36,6 +36,14 @@ pub struct RegisteredIcebergSnapshot {
     pub summary: std::collections::HashMap<String, String>,
 }
 
+/// Catalog changes published together with the storage metadata they describe.
+#[derive(Default)]
+pub struct TableAlterations {
+    pub options: Vec<AlterTableOptions>,
+    pub schema: Option<SchemaRef>,
+    pub properties: Option<std::collections::HashMap<String, String>>,
+}
+
 /// A trait that defines the interface for a catalog.
 /// A catalog contains *databases*, where each database has a multi-level name
 /// that represents a *namespace*.
@@ -439,7 +447,7 @@ pub trait CatalogProvider: Send + Sync {
         &self,
         _database: &Namespace,
         _table: &str,
-        _options: Vec<AlterTableOptions>,
+        _alterations: TableAlterations,
     ) -> CatalogResult<()> {
         Err(CatalogError::NotSupported(
             "Atomic table alterations are not supported by this catalog".to_string(),

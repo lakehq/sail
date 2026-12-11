@@ -24,7 +24,7 @@ use crate::lakehouse::{
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions, TableAlterations,
 };
 
 #[derive(Clone)]
@@ -665,11 +665,11 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         &self,
         database: &Namespace,
         table: &str,
-        options: Vec<AlterTableOptions>,
+        alterations: TableAlterations,
     ) -> CatalogResult<()> {
         let result = self
             .inner
-            .alter_table_atomically(database, table, options)
+            .alter_table_atomically(database, table, alterations)
             .await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;

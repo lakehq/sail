@@ -510,9 +510,8 @@ impl LakeSource for IcebergLakeSource {
             lakehouse_table,
             delta_create: _,
         } = info;
-        if let Some(comment) = comment
-            && !properties.iter().any(|(key, _)| key == "comment")
-        {
+        if let Some(comment) = comment {
+            properties.retain(|(key, _)| key != "comment");
             properties.push(("comment".to_string(), comment));
         }
         if cluster_by.is_some() {
@@ -626,7 +625,8 @@ impl LakeSource for IcebergLakeSource {
                     .to_string(),
                 metadata_location.clone(),
             )],
-            created_metadata_location: Some(metadata_location),
+            created_metadata_location: (metadata_style == NewTableMetadataStyle::Uuid)
+                .then_some(metadata_location),
             ..Default::default()
         })
     }
@@ -1149,7 +1149,19 @@ pub(crate) async fn plan_iceberg_write(
         .as_ref()
         .map(IcebergLakeSource::partition_columns_from_metadata)
         .transpose()?;
-    let resolved_write_target = if replacement.is_some() {
+    let resolved_write_target = if let Some(staged) = replacement.as_ref()
+        && staged.authority.execution().is_some_and(|execution| {
+            execution.operation == sail_common_datafusion::catalog::LakehouseOperation::Create
+        })
+        && staged.authority.is_metadata_location_cas()
+    {
+        crate::wap::resolve_write_target(
+            ctx,
+            None,
+            &staged.property_updates,
+            iceberg_options.branch.as_deref(),
+        )?
+    } else if replacement.is_some() {
         if iceberg_options.branch.is_some() {
             return plan_err!("Cannot replace a table with an explicit branch target");
         }

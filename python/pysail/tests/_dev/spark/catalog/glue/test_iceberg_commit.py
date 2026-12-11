@@ -844,6 +844,7 @@ def test_glue_iceberg_table_input_matches_iceberg_java(
             USING ICEBERG
             COMMENT 'orders table'
             TBLPROPERTIES (
+              'comment' = 'property comment',
               'write.data.path' = '{data_location}',
               'write.metadata.path' = '{meta_location}'
             )
@@ -881,6 +882,23 @@ def test_glue_iceberg_table_input_matches_iceberg_java(
 
         metadata = _load_metadata_json(params["metadata_location"])
         assert metadata["properties"].get("comment") == "orders table"
+
+        # External clients can store the location properties only in Iceberg metadata.
+        _update_glue_parameters(
+            moto_endpoint,
+            database,
+            table,
+            {k: v for k, v in params.items() if k not in {"write.data.path", "write.metadata.path"}},
+        )
+        spark.sql(f"INSERT INTO {table_fqn} VALUES (1, 'first')")
+        client = _glue_client(moto_endpoint)
+        assert client.get_table(DatabaseName=database, Name=table)["Table"]["StorageDescriptor"][
+            "AdditionalLocations"
+        ] == [data_location, meta_location]
+        spark.sql(f"ALTER TABLE {table_fqn} UNSET TBLPROPERTIES ('write.data.path')")
+        assert client.get_table(DatabaseName=database, Name=table)["Table"]["StorageDescriptor"][
+            "AdditionalLocations"
+        ] == [meta_location]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
@@ -935,3 +953,136 @@ def test_glue_iceberg_failed_create_cleans_up_uncommitted_metadata(
         list((table_path / "metadata").glob("*.metadata.json")) if (table_path / "metadata").exists() else []
     )
     assert metadata_files == []
+
+
+def test_glue_iceberg_schema_evolution_column_parameters(spark, moto_endpoint, tmp_path):
+    table = "test_db.evolved_columns"
+    spark.sql(f"CREATE TABLE {table} (id INT NOT NULL, a STRUCT<x: INT>) USING ICEBERG LOCATION '{tmp_path.as_uri()}'")
+    try:
+        spark.sql(f"ALTER TABLE {table} ADD COLUMNS (b INT)")
+        stored = _glue_client(moto_endpoint).get_table(DatabaseName="test_db", Name="evolved_columns")["Table"]
+        metadata = _load_metadata_json(stored["Parameters"]["metadata_location"])
+        schema = next(schema for schema in metadata["schemas"] if schema["schema-id"] == metadata["current-schema-id"])
+        fields = {f["name"]: f for f in schema["fields"]}
+        for column in stored["StorageDescriptor"]["Columns"]:
+            field = fields[column["Name"]]
+            assert column["Parameters"]["iceberg.field.id"] == str(field["id"])
+            assert column["Parameters"]["iceberg.field.optional"] == str(not field["required"]).lower()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("setting", ["spark.wap.id", "spark.wap.branch"])
+def test_glue_iceberg_ctas_with_wap(spark, moto_endpoint, tmp_path, setting):
+    table = "test_db.wap_create"
+    spark.conf.set(setting, "audit")
+    try:
+        create = f"CREATE TABLE {table} USING ICEBERG LOCATION '{tmp_path.as_uri()}' TBLPROPERTIES ('write.wap.enabled'='true')"
+        with pytest.raises(Exception, match="boom"):
+            spark.sql(
+                f"{create} AS SELECT CAST(IF(id=1, raise_error('boom'), id) AS BIGINT) AS v FROM range(3)"
+            ).collect()
+        assert not spark.catalog.tableExists(table)
+
+        spark.sql(f"{create} AS SELECT 1 AS v")
+        metadata = _load_metadata_json(_metadata_location(moto_endpoint, "test_db", "wap_create"))
+        assert metadata.get("current-snapshot-id") in (None, -1)
+        (snapshot,) = metadata["snapshots"]
+        if setting == "spark.wap.id":
+            assert snapshot["summary"]["wap.id"] == "audit"
+        else:
+            assert metadata["refs"]["audit"]["snapshot-id"] == snapshot["snapshot-id"]
+    finally:
+        spark.conf.unset(setting)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_glue_iceberg_ctas_with_explicit_branch(spark, tmp_path):
+    table = "test_db.branch_create"
+    writer = spark.range(1).writeTo(table).using("iceberg").option("path", tmp_path.as_uri())
+    try:
+        with pytest.raises(Exception, match="does not exist"):
+            writer.option("branch", "missing").create()
+        assert not spark.catalog.tableExists(table)
+        writer.option("branch", "main").create()
+        assert spark.table(table).collect() == [(0,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("fault", ["post_create_lookup", "lost_create_response"])
+def test_glue_iceberg_uncertain_create_preserves_metadata(spark, moto_endpoint, tmp_path, fault):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import requests
+
+    from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+
+    name = f"uncertain_{fault}"
+    table = f"test_db.{name}"
+    creates = []
+    original_pointer = None
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            nonlocal original_pointer
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            op = self.headers["X-Amz-Target"]
+            if op == "AWSGlue.GetTable" and fault == "post_create_lookup" and original_pointer:
+                status, payload = 400, b'{"__type":"AccessDeniedException","message":"injected lookup failure"}'
+            else:
+                headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "content-length"}}
+                response = requests.post(moto_endpoint + self.path, data=body, headers=headers, timeout=30)
+                status, payload = response.status_code, response.content
+                if op == "AWSGlue.CreateTable":
+                    creates.append(status)
+                    if response.ok:
+                        original_pointer = _metadata_location(moto_endpoint, "test_db", name)
+                        if fault == "lost_create_response":
+                            # A second writer advances the pointer before the first writer can confirm its commit.
+                            spark.sql(f"INSERT INTO {table} VALUES (2)").collect()
+                            status, payload = 500, b'{"__type":"InternalServiceException","message":"lost response"}'
+            self.send_response(status)
+            self.send_header("Content-Type", "application/x-amz-json-1.1")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        endpoint = f"http://127.0.0.1:{proxy.server_port}"
+        config = (
+            f'[{{name="sail", type="glue", catalog_id="123456789012", region="us-east-1", endpoint_url="{endpoint}"}}]'
+        )
+        try:
+            with (
+                spark_connect_server(
+                    envs={
+                        "SAIL_CATALOG__LIST": config,
+                        "AWS_ACCESS_KEY_ID": "testing",
+                        "AWS_SECRET_ACCESS_KEY": "testing",
+                    }
+                ) as server,
+                spark_session_factory(server.remote) as sessions,
+            ):
+                session = sessions.create()
+                create = f"CREATE TABLE {table}"
+                storage = f"USING ICEBERG LOCATION '{tmp_path.as_uri()}'"
+                query = (
+                    f"{create} (id INT) {storage}"
+                    if fault == "post_create_lookup"
+                    else f"{create} {storage} AS SELECT 1 AS id"
+                )
+                with pytest.raises(Exception, match=r"(?i)could not confirm|fetching its status failed"):
+                    session.sql(query).collect()
+            assert creates == [200]
+            assert original_pointer
+            assert _load_metadata_json(original_pointer)["table-uuid"]
+            expected = [] if fault == "post_create_lookup" else [(1,), (2,)]
+            assert spark.table(table).orderBy("id").collect() == expected
+        finally:
+            proxy.shutdown()
+            thread.join()
+            spark.sql(f"DROP TABLE IF EXISTS {table}")

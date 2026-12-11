@@ -24,6 +24,8 @@ pub(crate) fn apply_alter_table_input(
     table: &str,
     input: &mut TableInput,
     options: AlterTableOptions,
+    schema: Option<&arrow::datatypes::Schema>,
+    properties: Option<&HashMap<String, String>>,
 ) -> CatalogResult<()> {
     if let AlterTableOptions::SetLocation { location } = &options {
         let storage = input.storage_descriptor.as_mut().ok_or_else(|| {
@@ -64,19 +66,34 @@ pub(crate) fn apply_alter_table_input(
         return Ok(());
     }
     if let AlterTableOptions::ReplaceColumns { fields, .. } = &options {
-        return replace_columns(input, &arrow::datatypes::Schema::new(fields.clone()));
+        return replace_columns(
+            input,
+            &arrow::datatypes::Schema::new(fields.clone()),
+            schema,
+        );
     }
     if let AlterTableOptions::AlterColumns {
         changes,
         case_sensitive,
     } = &options
     {
-        return alter_columns(input, changes, *case_sensitive);
+        return alter_columns(input, changes, *case_sensitive, schema);
     }
     let name = match &options {
         AlterTableOptions::AlterColumnType { name, .. }
         | AlterTableOptions::AlterColumnDefault { name, .. } => name,
         _ => {
+            let locations_changed = match &options {
+                AlterTableOptions::SetTableProperties { properties } => {
+                    properties.iter().any(|(key, _)| {
+                        crate::iceberg::ADDITIONAL_LOCATION_PROPERTIES.contains(&key.as_str())
+                    })
+                }
+                AlterTableOptions::UnsetTableProperties { keys, .. } => keys.iter().any(|key| {
+                    crate::iceberg::ADDITIONAL_LOCATION_PROPERTIES.contains(&key.as_str())
+                }),
+                _ => false,
+            };
             let comment = match &options {
                 AlterTableOptions::SetTableProperties { properties } => properties
                     .iter()
@@ -100,9 +117,10 @@ pub(crate) fn apply_alter_table_input(
             let is_iceberg = is_iceberg || crate::iceberg::is_iceberg_parameters(Some(&parameters));
             if is_iceberg {
                 parameters.remove("comment");
-                if let Some(storage) = input.storage_descriptor.as_mut() {
-                    let additional_locations =
-                        crate::iceberg::extract_additional_locations(&parameters);
+                if locations_changed && let Some(storage) = input.storage_descriptor.as_mut() {
+                    let additional_locations = crate::iceberg::extract_additional_locations(
+                        properties.unwrap_or(&parameters),
+                    );
                     storage.additional_locations = if additional_locations.is_empty() {
                         None
                     } else {
@@ -261,6 +279,7 @@ fn alter_columns(
     input: &mut TableInput,
     changes: &[sail_catalog::provider::ColumnChange<arrow::datatypes::DataType>],
     case_sensitive: bool,
+    committed_schema: Option<&arrow::datatypes::Schema>,
 ) -> CatalogResult<()> {
     use arrow::datatypes::{Field, Schema};
 
@@ -314,12 +333,13 @@ fn alter_columns(
             }
         }
     }
-    replace_columns_with_partitions(input, &updated, partition_names)
+    replace_columns_with_partitions(input, &updated, partition_names, committed_schema)
 }
 
-pub(crate) fn replace_columns(
+fn replace_columns(
     input: &mut TableInput,
     schema: &arrow::datatypes::Schema,
+    committed_schema: Option<&arrow::datatypes::Schema>,
 ) -> CatalogResult<()> {
     let partition_names = input
         .partition_keys
@@ -327,13 +347,14 @@ pub(crate) fn replace_columns(
         .flatten()
         .map(|c| c.name.clone())
         .collect();
-    replace_columns_with_partitions(input, schema, partition_names)
+    replace_columns_with_partitions(input, schema, partition_names, committed_schema)
 }
 
 fn replace_columns_with_partitions(
     input: &mut TableInput,
     updated: &arrow::datatypes::Schema,
     partition_names: Vec<String>,
+    committed_schema: Option<&arrow::datatypes::Schema>,
 ) -> CatalogResult<()> {
     use aws_sdk_glue::types::Column;
 
@@ -341,9 +362,14 @@ fn replace_columns_with_partitions(
     let is_iceberg = crate::iceberg::is_iceberg_parameters(input.parameters.as_ref());
     let mut columns = Vec::new();
     let mut partition_slots: Vec<Option<Column>> = vec![None; partition_names.len()];
-    for (idx, field) in updated.fields().iter().enumerate() {
+    for field in updated.fields() {
+        let committed_field = committed_schema
+            .map(|schema| schema.field_with_name(field.name()))
+            .transpose()
+            .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?
+            .unwrap_or(field);
         let glue_type = if is_iceberg {
-            crate::iceberg::iceberg_arrow_field_to_glue_type(field)
+            crate::iceberg::iceberg_arrow_field_to_glue_type(committed_field)
         } else {
             arrow_to_glue_type(field.data_type())?
         };
@@ -359,16 +385,23 @@ fn replace_columns_with_partitions(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if is_iceberg {
-            let field_id = field
+            if let Some(field_id) = committed_field
                 .metadata()
                 .get(crate::iceberg::PARQUET_FIELD_ID_META_KEY)
-                .or_else(|| field.metadata().get(crate::iceberg::ICEBERG_FIELD_ID_KEY))
-                .cloned()
-                .unwrap_or_else(|| (idx + 1).to_string());
-            column_params.insert(crate::iceberg::ICEBERG_FIELD_ID_KEY.to_string(), field_id);
+                .or_else(|| {
+                    committed_field
+                        .metadata()
+                        .get(crate::iceberg::ICEBERG_FIELD_ID_KEY)
+                })
+            {
+                column_params.insert(
+                    crate::iceberg::ICEBERG_FIELD_ID_KEY.to_string(),
+                    field_id.clone(),
+                );
+            }
             column_params.insert(
                 crate::iceberg::ICEBERG_FIELD_OPTIONAL_KEY.to_string(),
-                field.is_nullable().to_string(),
+                committed_field.is_nullable().to_string(),
             );
             column_params.insert(
                 crate::iceberg::ICEBERG_FIELD_CURRENT_KEY.to_string(),
@@ -497,6 +530,8 @@ mod tests {
             AlterTableOptions::SetLocation {
                 location: "file:///tmp/space%20here".to_string(),
             },
+            None,
+            None,
         )
         .unwrap();
         let hive_sd = hive_input.storage_descriptor().unwrap();
@@ -530,6 +565,8 @@ mod tests {
             AlterTableOptions::SetLocation {
                 location: "file:///tmp/space%20here".to_string(),
             },
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -564,6 +601,8 @@ mod tests {
             AlterTableOptions::SetLocation {
                 location: "s3://bucket/new".to_string(),
             },
+            None,
+            None,
         )
         .unwrap();
         let delta_sd = delta_input.storage_descriptor().unwrap();
@@ -605,6 +644,8 @@ mod tests {
                 AlterTableOptions::SetLocation {
                     location: "s3://bucket/new".to_string(),
                 },
+                None,
+                None,
             )
             .unwrap();
             let sd = hive_provider_input.storage_descriptor().unwrap();
