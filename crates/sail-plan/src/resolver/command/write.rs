@@ -1544,7 +1544,7 @@ impl PlanResolver<'_> {
                         .and_then(|info| info.lakehouse_table.as_ref())
                         .map(|context| context.for_operation(LakehouseOperation::Write));
                 }
-                if existing_table_columns.is_none() && !v1_delta_overwrite_schema {
+                if use_existing && existing_table_columns.is_none() && !v1_delta_overwrite_schema {
                     existing_table_columns = info.as_ref().map(|info| info.columns.clone());
                 }
 

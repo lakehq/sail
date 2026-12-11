@@ -1544,16 +1544,16 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
             .option("mergeSchema", "true")
             .saveAsTable(nested_tbl)
         )
-    with pytest.raises(Exception, match="cannot change the columns"):
-        (
-            spark.createDataFrame([(2, (20,))], schema="id INT, s STRUCT<A: INT>")
-            .write.format("delta")
-            .mode("overwrite")
-            .option("mergeSchema", "true")
-            .saveAsTable(nested_tbl)
-        )
     assert _latest_commit(nested_path)[0] == nested_ver
-    # Nested struct subset under `mergeSchema=true` on existing `_delta_log` succeeds.
+    # Nested struct subset (including case-insensitive field match) under `mergeSchema=true` succeeds.
+    (
+        spark.createDataFrame([(2, (20,))], schema="id INT, s STRUCT<A: INT>")
+        .write.format("delta")
+        .mode("overwrite")
+        .option("mergeSchema", "true")
+        .saveAsTable(nested_tbl)
+    )
+    assert _rows(spark, nested_tbl, "id") == [(2, (20, None))]
     (
         spark.createDataFrame([(2, (20,))], schema="id INT, s STRUCT<a: INT>")
         .write.format("delta")

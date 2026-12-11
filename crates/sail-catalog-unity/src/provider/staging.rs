@@ -72,6 +72,15 @@ fn validate_user_supplied_unity_delta_properties(
                 "Table property `{key}` is reserved by Unity Catalog and cannot be specified"
             )));
         }
+        if matches!(
+            bare.to_ascii_lowercase().as_str(),
+            "delta.enableicebergcompatv1" | "enable_iceberg_compat_v1" | "enableicebergcompatv1"
+        ) && value.trim().eq_ignore_ascii_case("true")
+        {
+            return Err(CatalogError::NotSupported(
+                "Enabling 'delta.enableIcebergCompatV1' is not supported".to_string(),
+            ));
+        }
         if canonicalize_uc_contract_property_key(bare) == Some("delta.enableIcebergCompatV2")
             && value.trim().eq_ignore_ascii_case("true")
         {

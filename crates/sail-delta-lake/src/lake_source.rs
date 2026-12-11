@@ -1738,8 +1738,15 @@ impl DeltaLakeSource {
             }
         }
 
+        let enforce_v1_required_properties = lakehouse_table
+            .as_ref()
+            .and_then(|ctx| ctx.delta.as_ref())
+            .is_some_and(|delta| delta.commits.is_some());
         let mode = match replace_snapshot.as_deref() {
-            Some(snapshot) => CreateTableMetadataMode::Replace { snapshot },
+            Some(snapshot) => CreateTableMetadataMode::Replace {
+                snapshot,
+                enforce_v1_required_properties,
+            },
             None => CreateTableMetadataMode::Create {
                 catalog_managed_table_id: catalog_managed_table_id.as_deref(),
                 required_properties: &required_properties,
@@ -1929,17 +1936,22 @@ impl DeltaLakeSource {
                 "Cannot set or unset table property '{key}' on a catalog-managed Delta table"
             );
         }
-        if validated_sets.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")
+        if let Some((key, _)) = validated_sets.iter().find(|(k, v)| {
+            (k.eq_ignore_ascii_case("delta.enableIcebergCompatV1")
+                || k.eq_ignore_ascii_case("delta.enableIcebergCompatV2"))
                 && v.trim().eq_ignore_ascii_case("true")
         }) {
-            return not_impl_err!("Enabling 'delta.enableIcebergCompatV2' is not supported");
+            return not_impl_err!("Enabling '{key}' is not supported");
         }
+        let enforce_v1_required_properties = lakehouse_table
+            .and_then(|ctx| ctx.delta.as_ref())
+            .is_some_and(|delta| delta.commits.is_some());
         if is_catalog_managed {
             validate_uc_managed_required_properties(
                 &existing_config,
                 &mut validated_sets,
                 &canonical_unsets,
+                enforce_v1_required_properties,
                 false,
             )?;
         }
@@ -2662,6 +2674,7 @@ pub(crate) struct DeltaTableDefinitionInput<'a> {
     pub comment: Option<String>,
     pub existing_snapshot: Option<&'a DeltaSnapshot>,
     pub catalog_managed_table_id: Option<&'a str>,
+    pub enforce_v1_required_properties: bool,
     pub created_time: i64,
 }
 
@@ -2698,17 +2711,22 @@ fn build_delta_table_definition_with_protocol(
     {
         return plan_err!("Cannot set reserved table property '{key}'");
     }
-    if configuration.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")
+    if let Some((key, _)) = configuration.iter().find(|(k, v)| {
+        (k.eq_ignore_ascii_case("delta.enableIcebergCompatV1")
+            || k.eq_ignore_ascii_case("delta.enableIcebergCompatV2"))
             && v.trim().eq_ignore_ascii_case("true")
     }) {
-        return not_impl_err!("Enabling 'delta.enableIcebergCompatV2' is not supported");
+        return not_impl_err!("Enabling '{key}' is not supported");
     }
     let extracted_comment = extract_table_comment(&mut configuration);
     let comment = input.comment.or(extracted_comment);
 
     if let Some(snapshot) = input.existing_snapshot {
-        configuration = delta_replace_configuration(snapshot, configuration)?;
+        configuration = delta_replace_configuration(
+            snapshot,
+            configuration,
+            input.enforce_v1_required_properties,
+        )?;
     } else {
         configuration.retain(|key, _| !is_spark_v2_reserved_table_property(key));
         if input.catalog_managed_table_id.is_some() {
@@ -3008,6 +3026,7 @@ enum CreateTableMetadataMode<'a> {
     },
     Replace {
         snapshot: &'a DeltaSnapshot,
+        enforce_v1_required_properties: bool,
     },
 }
 
@@ -3038,22 +3057,35 @@ fn create_table_protocol_and_metadata(
         mode,
     } = spec;
     let empty_required = BTreeMap::new();
-    let (existing_snapshot, catalog_managed_table_id, required_properties, required_protocol) =
-        match mode {
-            CreateTableMetadataMode::Create {
-                catalog_managed_table_id,
-                required_properties,
-                required_protocol,
-            } => (
-                None,
-                catalog_managed_table_id,
-                required_properties,
-                required_protocol,
-            ),
-            CreateTableMetadataMode::Replace { snapshot } => {
-                (Some(snapshot), None, &empty_required, None)
-            }
-        };
+    let (
+        existing_snapshot,
+        catalog_managed_table_id,
+        required_properties,
+        required_protocol,
+        enforce_v1_required_properties,
+    ) = match mode {
+        CreateTableMetadataMode::Create {
+            catalog_managed_table_id,
+            required_properties,
+            required_protocol,
+        } => (
+            None,
+            catalog_managed_table_id,
+            required_properties,
+            required_protocol,
+            false,
+        ),
+        CreateTableMetadataMode::Replace {
+            snapshot,
+            enforce_v1_required_properties,
+        } => (
+            Some(snapshot),
+            None,
+            &empty_required,
+            None,
+            enforce_v1_required_properties,
+        ),
+    };
     let mut properties = properties;
     if catalog_managed_table_id.is_some()
         || !required_properties.is_empty()
@@ -3102,6 +3134,7 @@ fn create_table_protocol_and_metadata(
             comment,
             existing_snapshot,
             catalog_managed_table_id,
+            enforce_v1_required_properties,
             created_time: Utc::now().timestamp_millis(),
         },
         required_protocol,
@@ -3230,6 +3263,7 @@ fn validate_catalog_managed_replace_coordinated_properties(
 fn delta_replace_configuration(
     snapshot: &crate::table::DeltaSnapshot,
     mut configuration: HashMap<String, String>,
+    enforce_v1_required_properties: bool,
 ) -> Result<HashMap<String, String>> {
     if let Some(key) = configuration
         .keys()
@@ -3237,11 +3271,12 @@ fn delta_replace_configuration(
     {
         return plan_err!("Cannot set reserved table property '{key}'");
     }
-    if configuration.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")
+    if let Some((key, _)) = configuration.iter().find(|(k, v)| {
+        (k.eq_ignore_ascii_case("delta.enableIcebergCompatV1")
+            || k.eq_ignore_ascii_case("delta.enableIcebergCompatV2"))
             && v.trim().eq_ignore_ascii_case("true")
     }) {
-        return not_impl_err!("Enabling 'delta.enableIcebergCompatV2' is not supported");
+        return not_impl_err!("Enabling '{key}' is not supported");
     }
     let is_catalog_managed = snapshot.protocol().is_catalog_managed();
     let existing_config = snapshot.metadata().configuration();
@@ -3319,7 +3354,13 @@ fn delta_replace_configuration(
     }
 
     if is_catalog_managed {
-        validate_uc_managed_required_properties(existing_config, &mut configuration, &[], true)?;
+        validate_uc_managed_required_properties(
+            existing_config,
+            &mut configuration,
+            &[],
+            enforce_v1_required_properties,
+            true,
+        )?;
     }
 
     // Unconditionally retain existing ICT dependency properties strictly when the table
@@ -3346,11 +3387,15 @@ fn validate_uc_managed_required_properties(
     existing_config: &HashMap<String, String>,
     target: &mut HashMap<String, String>,
     unsets: &[String],
+    enforce_v1_required_properties: bool,
     retain_missing_for_replace: bool,
 ) -> Result<()> {
     let has_uc_id = existing_config.keys().any(|k| is_unity_table_id_key(k));
     for &(req_key, _) in &UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
         if !retain_missing_for_replace && req_key == "delta.enableInCommitTimestamps" {
+            continue;
+        }
+        if !enforce_v1_required_properties && req_key != "delta.enableInCommitTimestamps" {
             continue;
         }
         let Some(required) = uc_managed_required_property_value(req_key) else {
@@ -3751,7 +3796,7 @@ fn delta_struct_is_merge_subset(existing: &StructType, new: &StructType) -> bool
     new.fields().all(|n| {
         existing
             .fields()
-            .find(|e| e.name() == n.name())
+            .find(|e| e.name().eq_ignore_ascii_case(n.name()))
             .is_some_and(|e| delta_data_type_is_merge_subset(e.data_type(), n.data_type()))
     })
 }

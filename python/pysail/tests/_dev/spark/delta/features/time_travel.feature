@@ -167,7 +167,7 @@ Feature: Delta Lake SQL time travel
         """
         INSERT INTO delta_time_travel_schema_ddl VALUES (3000000000, 'beta', 'extra')
         """
-      Given delta log JSON files for versions 0, 1 in delta_log are backdated by 10 seconds
+      Given delta log JSON file timestamps for versions 0, 1, 2, 3, 4, 5, 6 in delta_log are 1700000000, 1700000010, 1700000020, 1700000030, 1700000040, 1700000050, 1700000060 seconds since epoch
       When query
         """
         SELECT * FROM delta_time_travel_schema_ddl VERSION AS OF 1
@@ -182,7 +182,7 @@ Feature: Delta Lake SQL time travel
         | 1  | alpha    | 100      |
       When query
         """
-        SELECT * FROM delta_time_travel_schema_ddl TIMESTAMP AS OF current_timestamp() - INTERVAL 5 seconds
+        SELECT * FROM delta_time_travel_schema_ddl TIMESTAMP AS OF TIMESTAMP '2023-11-14 22:13:35'
         """
       Then query column types
         | column   | type   |

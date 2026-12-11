@@ -17,8 +17,8 @@ use datafusion::arrow::record_batch::RecordBatchOptions;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, ToDFSchema};
-use datafusion::logical_expr::Expr;
-use datafusion::physical_expr::expressions::{Literal, NegativeExpr};
+use datafusion::logical_expr::{Expr, Operator};
+use datafusion::physical_expr::expressions::{BinaryExpr, InListExpr, Literal, NegativeExpr};
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::scalar::ScalarValue;
@@ -153,29 +153,86 @@ fn arrow_type_contains_float(dt: &DataType) -> bool {
     }
 }
 
+fn canonicalize_float_literal_expr(
+    expr: &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+) -> Option<Arc<dyn datafusion_physical_expr::PhysicalExpr>> {
+    if let Some(neg) = expr.downcast_ref::<NegativeExpr>()
+        && let Some(lit) = neg.arg().downcast_ref::<Literal>()
+        && match lit.value() {
+            ScalarValue::Float32(Some(v)) => v.is_nan(),
+            ScalarValue::Float64(Some(v)) => v.is_nan(),
+            _ => false,
+        }
+    {
+        let canonical = canonicalize_float_scalar(lit.value().clone());
+        return Some(
+            Arc::new(Literal::new(canonical)) as Arc<dyn datafusion_physical_expr::PhysicalExpr>
+        );
+    }
+    if let Some(lit) = expr.downcast_ref::<Literal>()
+        && scalar_contains_float(lit.value())
+    {
+        let canonical = canonicalize_float_scalar(lit.value().clone());
+        return Some(
+            Arc::new(Literal::new(canonical)) as Arc<dyn datafusion_physical_expr::PhysicalExpr>
+        );
+    }
+    None
+}
+
+/// Canonicalizes floating-point literals (`-0.0 -> +0.0`, `NaN -> canonical NaN`) only when they
+/// appear as direct operands of comparison or `IN` expressions, so sign-sensitive casts/functions
+/// such as `CAST(coalesce(p, CAST('-0.0' AS DOUBLE)) AS STRING)` preserve `-0.0`.
 pub(crate) fn canonicalize_physical_predicate_floats(
     predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
 ) -> Result<Arc<dyn datafusion_physical_expr::PhysicalExpr>> {
     predicate
         .transform(|expr| {
-            if let Some(neg) = expr.downcast_ref::<NegativeExpr>()
-                && let Some(lit) = neg.arg().downcast_ref::<Literal>()
-                && match lit.value() {
-                    ScalarValue::Float32(Some(v)) => v.is_nan(),
-                    ScalarValue::Float64(Some(v)) => v.is_nan(),
-                    _ => false,
+            if let Some(bin) = expr.downcast_ref::<BinaryExpr>()
+                && matches!(
+                    bin.op(),
+                    Operator::Eq
+                        | Operator::NotEq
+                        | Operator::Lt
+                        | Operator::LtEq
+                        | Operator::Gt
+                        | Operator::GtEq
+                        | Operator::IsDistinctFrom
+                        | Operator::IsNotDistinctFrom
+                )
+            {
+                let new_left = canonicalize_float_literal_expr(bin.left());
+                let new_right = canonicalize_float_literal_expr(bin.right());
+                if new_left.is_some() || new_right.is_some() {
+                    return Ok(Transformed::yes(Arc::new(BinaryExpr::new(
+                        new_left.unwrap_or_else(|| Arc::clone(bin.left())),
+                        *bin.op(),
+                        new_right.unwrap_or_else(|| Arc::clone(bin.right())),
+                    ))
+                        as Arc<dyn datafusion_physical_expr::PhysicalExpr>));
                 }
-            {
-                let canonical = canonicalize_float_scalar(lit.value().clone());
-                return Ok(Transformed::yes(Arc::new(Literal::new(canonical))
-                    as Arc<dyn datafusion_physical_expr::PhysicalExpr>));
             }
-            if let Some(lit) = expr.downcast_ref::<Literal>()
-                && scalar_contains_float(lit.value())
-            {
-                let canonical = canonicalize_float_scalar(lit.value().clone());
-                return Ok(Transformed::yes(Arc::new(Literal::new(canonical))
-                    as Arc<dyn datafusion_physical_expr::PhysicalExpr>));
+            if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
+                let new_expr = canonicalize_float_literal_expr(in_list.expr());
+                let mut any_changed = new_expr.is_some();
+                let new_list: Vec<Arc<dyn datafusion_physical_expr::PhysicalExpr>> = in_list
+                    .list()
+                    .iter()
+                    .map(|item| {
+                        if let Some(updated) = canonicalize_float_literal_expr(item) {
+                            any_changed = true;
+                            updated
+                        } else {
+                            Arc::clone(item)
+                        }
+                    })
+                    .collect();
+                if any_changed {
+                    let mut children = Vec::with_capacity(new_list.len() + 1);
+                    children.push(new_expr.unwrap_or_else(|| Arc::clone(in_list.expr())));
+                    children.extend(new_list);
+                    return Ok(Transformed::yes(expr.with_new_children(children)?));
+                }
             }
             Ok(Transformed::no(expr))
         })

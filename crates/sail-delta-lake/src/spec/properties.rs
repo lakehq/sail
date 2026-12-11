@@ -502,14 +502,21 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
         | "delta.enableVariantShredding"
         | "delta.enableExpiredLogCleanup"
         | "delta.enableDeletionVectors"
-        | "delta.enableIcebergCompatV1"
-        | "delta.enableIcebergCompatV2"
         | "delta.enableChangeDataFeed"
         | ENABLE_ROW_TRACKING_KEY
         | ROW_TRACKING_SUSPENDED_KEY
         | "delta.randomizeFilePrefixes" => parse_bool(value).map(|_| ()).ok_or_else(|| {
             DeltaTableError::generic(format!("invalid boolean value for {key}: {value}"))
         }),
+        "delta.enableIcebergCompatV1" | "delta.enableIcebergCompatV2" => match parse_bool(value) {
+            Some(true) => Err(DeltaTableError::generic(format!(
+                "Enabling '{key}' is not supported"
+            ))),
+            Some(false) => Ok(()),
+            None => Err(DeltaTableError::generic(format!(
+                "invalid boolean value for {key}: {value}"
+            ))),
+        },
         "delta.checkpointInterval" | "delta.logCompactionInterval" => {
             parse_positive_int(value).map(|_| ()).ok_or_else(|| {
                 DeltaTableError::generic(format!(

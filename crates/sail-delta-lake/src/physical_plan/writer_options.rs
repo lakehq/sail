@@ -40,6 +40,8 @@ pub struct DeltaWriterExecOptions {
     pub clustering_provider: Option<String>,
     #[serde(default)]
     pub clustering_zorder_by: Option<String>,
+    #[serde(default)]
+    pub enforce_v1_required_properties: bool,
 }
 
 impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
@@ -61,6 +63,7 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             cluster_by: None,
             clustering_provider: None,
             clustering_zorder_by: None,
+            enforce_v1_required_properties: false,
         }
     }
 }

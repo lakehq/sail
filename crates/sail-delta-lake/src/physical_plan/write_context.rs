@@ -345,6 +345,7 @@ pub fn prepare_delta_write_context(
                 comment: table_definition_replace.and_then(|r| r.comment.clone()),
                 existing_snapshot: existing_snapshot.map(|snapshot| snapshot.as_ref()),
                 catalog_managed_table_id: None,
+                enforce_v1_required_properties: options.enforce_v1_required_properties,
                 created_time: chrono::Utc::now().timestamp_millis(),
             })?;
             let metadata = built.metadata;
