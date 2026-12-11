@@ -1929,13 +1929,10 @@ impl DeltaLakeSource {
                 "Cannot set or unset table property '{key}' on a catalog-managed Delta table"
             );
         }
-        if validated_sets
-            .iter()
-            .any(|(k, v)| {
-                k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")
-                    && v.trim().eq_ignore_ascii_case("true")
-            })
-        {
+        if validated_sets.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")
+                && v.trim().eq_ignore_ascii_case("true")
+        }) {
             return not_impl_err!("Enabling 'delta.enableIcebergCompatV2' is not supported");
         }
         if is_catalog_managed {
@@ -2701,6 +2698,12 @@ fn build_delta_table_definition_with_protocol(
     {
         return plan_err!("Cannot set reserved table property '{key}'");
     }
+    if configuration.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")
+            && v.trim().eq_ignore_ascii_case("true")
+    }) {
+        return not_impl_err!("Enabling 'delta.enableIcebergCompatV2' is not supported");
+    }
     let extracted_comment = extract_table_comment(&mut configuration);
     let comment = input.comment.or(extracted_comment);
 
@@ -3234,6 +3237,12 @@ fn delta_replace_configuration(
     {
         return plan_err!("Cannot set reserved table property '{key}'");
     }
+    if configuration.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")
+            && v.trim().eq_ignore_ascii_case("true")
+    }) {
+        return not_impl_err!("Enabling 'delta.enableIcebergCompatV2' is not supported");
+    }
     let is_catalog_managed = snapshot.protocol().is_catalog_managed();
     let existing_config = snapshot.metadata().configuration();
     if is_catalog_managed {
@@ -3280,15 +3289,6 @@ fn delta_replace_configuration(
         }
         .iter(),
     );
-    if configuration
-        .iter()
-        .any(|(k, v)| {
-            k.eq_ignore_ascii_case("delta.enableIcebergCompatV2")
-                && v.trim().eq_ignore_ascii_case("true")
-        })
-    {
-        return not_impl_err!("Enabling 'delta.enableIcebergCompatV2' is not supported");
-    }
     for &key in conditional_retained_keys {
         if !configuration
             .keys()
@@ -3319,12 +3319,7 @@ fn delta_replace_configuration(
     }
 
     if is_catalog_managed {
-        validate_uc_managed_required_properties(
-            existing_config,
-            &mut configuration,
-            &[],
-            true,
-        )?;
+        validate_uc_managed_required_properties(existing_config, &mut configuration, &[], true)?;
     }
 
     // Unconditionally retain existing ICT dependency properties strictly when the table

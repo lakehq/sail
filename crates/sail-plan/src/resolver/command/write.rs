@@ -461,6 +461,7 @@ impl PlanResolver<'_> {
         let mut access_cleanups = TableAccessCleanupGuard::default();
         let mut target_catalog_table: Option<Vec<String>> = None;
         let mut is_existing_catalog_table = false;
+        let mut existing_table_columns: Option<Vec<TableColumnStatus>> = None;
         let mut listing_static_values = vec![];
         let mut static_overwrite = false;
         let mut deferred_replace_table_json: Option<String> = None;
@@ -1543,6 +1544,9 @@ impl PlanResolver<'_> {
                         .and_then(|info| info.lakehouse_table.as_ref())
                         .map(|context| context.for_operation(LakehouseOperation::Write));
                 }
+                if existing_table_columns.is_none() && !v1_delta_overwrite_schema {
+                    existing_table_columns = info.as_ref().map(|info| info.columns.clone());
+                }
 
                 sink_info.mode = if let Some(replacement) = table_replacement {
                     SinkMode::ReplaceTable(Box::new(replacement))
@@ -1564,7 +1568,13 @@ impl PlanResolver<'_> {
             }
         };
         input = self
-            .rewrite_delta_check_constraints_from_options(input, &write_format, &sink_info, state)
+            .rewrite_delta_check_constraints_from_options(
+                input,
+                &write_format,
+                &sink_info,
+                existing_table_columns.as_deref(),
+                state,
+            )
             .await?;
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
         // Spark resolves the static SQL spec in the session time zone. The writer can

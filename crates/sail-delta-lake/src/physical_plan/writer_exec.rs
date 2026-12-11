@@ -1328,15 +1328,14 @@ impl DeltaWriterExec {
                 .map(|field| field.name().as_str())
                 .unwrap_or_else(|| final_field.name());
 
-            let batch_column_match =
-                batch_schema.column_with_name(lookup_name).or_else(|| {
-                    batch_schema
-                        .fields()
-                        .iter()
-                        .enumerate()
-                        .find(|(_, field)| field.name().eq_ignore_ascii_case(lookup_name))
-                        .map(|(index, field)| (index, field.as_ref()))
-                });
+            let batch_column_match = batch_schema.column_with_name(lookup_name).or_else(|| {
+                batch_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, field)| field.name().eq_ignore_ascii_case(lookup_name))
+                    .map(|(index, field)| (index, field.as_ref()))
+            });
             match batch_column_match {
                 Some((batch_index, _)) => {
                     let batch_column = batch.column(batch_index);

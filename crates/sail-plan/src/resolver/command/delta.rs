@@ -560,14 +560,20 @@ impl PlanResolver<'_> {
         input: LogicalPlan,
         format: &str,
         info: &SinkInfo,
+        table_columns: Option<&[TableColumnStatus]>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         if !is_delta_format(format) {
             return Ok(input);
         }
         let constraints = delta_check_constraints_from_option_layers(&info.options);
-        self.apply_delta_check_constraints(input, constraints, state)
-            .await
+        self.apply_delta_check_constraints_with_table_columns(
+            input,
+            constraints,
+            table_columns,
+            state,
+        )
+        .await
     }
 
     pub(super) async fn apply_retained_delta_check_constraints(
@@ -591,8 +597,13 @@ impl PlanResolver<'_> {
             return Ok(input);
         }
         let constraints = self.delta_constraints_from_table_info(info, state).await?;
-        self.apply_delta_check_constraints(input, constraints, state)
-            .await
+        self.apply_delta_check_constraints_with_table_columns(
+            input,
+            constraints,
+            Some(&info.columns),
+            state,
+        )
+        .await
     }
 
     pub(super) async fn resolve_delta_row_level_check_constraints(
