@@ -119,18 +119,6 @@ pub(crate) async fn plan(
         .iter()
         .map(|p| crate::clustering::format_logical_column_path(p))
         .collect::<Vec<_>>();
-    let physical_zorder_by = if is_clustered && !physical_clustering_cols.is_empty() {
-        let physical_names = physical_clustering_cols
-            .iter()
-            .map(|p| crate::clustering::format_logical_column_path(p))
-            .collect::<Vec<_>>();
-        Some(
-            serde_json::to_string(&physical_names)
-                .map_err(|e| DeltaError::generic(e.to_string()))?,
-        )
-    } else {
-        None
-    };
     let min_size = positive_size(
         options,
         "spark.databricks.delta.optimize.minFileSize",
@@ -154,7 +142,9 @@ pub(crate) async fn plan(
     let considered = candidates.len();
     let mut bins = vec![];
     let mut optimized_partitions = 0;
-    if let Some(current_zorder_by) = physical_zorder_by.as_deref() {
+    if is_clustered && !logical_clustering_cols.is_empty() {
+        let current_zorder_by = serde_json::to_string(&clustering_column_names)
+            .map_err(|e| DeltaError::generic(e.to_string()))?;
         let mut eligible = Vec::new();
         if is_full {
             eligible = candidates;
@@ -321,10 +311,13 @@ pub(crate) async fn plan(
     let mut writer_options =
         DeltaWriterExecOptions::from(DeltaWriteOptions::resolve(session, vec![])?);
     writer_options.target_file_size = max_size as u64;
-    if let Some(zorder_by) = physical_zorder_by {
+    if is_clustered && !logical_clustering_cols.is_empty() {
         writer_options.clustering_provider =
             Some(crate::clustering::LIQUID_CLUSTERING_PROVIDER.to_string());
-        writer_options.clustering_zorder_by = Some(zorder_by);
+        writer_options.clustering_zorder_by = Some(
+            serde_json::to_string(&clustering_column_names)
+                .map_err(|e| DeltaError::generic(e.to_string()))?,
+        );
     }
     let schema = snapshot.input_schema()?;
     let operation = DeltaOperation::Optimize {
@@ -1144,211 +1137,6 @@ mod tests {
                 );
             }
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn incremental_optimize_includes_pre_rename_zcube_by_physical_name() -> Result<()> {
-        use crate::clustering::{
-            ClusteringMetadata, LIQUID_CLUSTERING_PROVIDER, ZCUBE_ID_TAG, ZCUBE_ZORDER_BY_TAG,
-            protocol_with_clustering,
-        };
-        use crate::spec::{ColumnMetadataKey, MetadataValue};
-
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let url = url::Url::parse("memory:///lc_rename/").unwrap();
-        let log_store = crate::table::create_logstore_with_object_store(
-            store.clone(),
-            url.clone(),
-            Default::default(),
-        )?;
-
-        let physical_col = "col-11111111-1111-1111-1111-111111111111";
-        let field_a = StructField::nullable("a", DataType::LONG).with_metadata([
-            (
-                ColumnMetadataKey::ColumnMappingId.as_ref().to_string(),
-                MetadataValue::Number(1),
-            ),
-            (
-                ColumnMetadataKey::ColumnMappingPhysicalName
-                    .as_ref()
-                    .to_string(),
-                MetadataValue::String(physical_col.to_string()),
-            ),
-        ]);
-        let mut config = HashMap::new();
-        config.insert("delta.columnMapping.mode".to_string(), "name".to_string());
-        config.insert(
-            "delta.columnMapping.maxColumnId".to_string(),
-            "1".to_string(),
-        );
-        let protocol = protocol_with_clustering(&Protocol::new(2, 5, None, None));
-        let metadata_v0 = Metadata::try_new(
-            None,
-            None,
-            StructType::try_new([field_a])?,
-            vec![],
-            0,
-            config.clone(),
-        )?;
-        let dm =
-            ClusteringMetadata::new(vec![vec![physical_col.to_string()]]).to_domain_metadata()?;
-
-        let expected_zorder_by = serde_json::to_string(&vec![
-            crate::clustering::format_logical_column_path(&[physical_col.to_string()]),
-        ])
-        .unwrap();
-        let pre_rename_zcube_file = Add {
-            path: "zcube_pre_rename.parquet".to_string(),
-            size: 100,
-            data_change: true,
-            stats: Some(r#"{"numRecords":1}"#.to_string()),
-            clustering_provider: Some(LIQUID_CLUSTERING_PROVIDER.to_string()),
-            tags: Some(HashMap::from([
-                (ZCUBE_ID_TAG.to_string(), Some("zcube-1".to_string())),
-                (
-                    ZCUBE_ZORDER_BY_TAG.to_string(),
-                    Some(expected_zorder_by.clone()),
-                ),
-            ])),
-            ..Default::default()
-        };
-        CommitBuilder::default()
-            .with_actions(vec![
-                CommitAction::Protocol(protocol.clone()),
-                CommitAction::Metadata(metadata_v0.clone()),
-                CommitAction::DomainMetadata(dm),
-                CommitAction::Add(pre_rename_zcube_file.clone()),
-            ])
-            .build(
-                None,
-                log_store.clone(),
-                DeltaOperation::Create {
-                    mode: SaveMode::ErrorIfExists,
-                    location: url.to_string(),
-                    protocol: Box::new(protocol),
-                    metadata: Box::new(metadata_v0),
-                },
-            )
-            .await?;
-
-        // Rename logical column `a` -> `b` while preserving the same physical name, and add a new unclustered file.
-        let snapshot_v0 = Arc::new(
-            DeltaSnapshot::try_new(
-                log_store.as_ref(),
-                DeltaSnapshotConfig::default(),
-                None,
-                None,
-            )
-            .await?,
-        );
-        let field_b = StructField::nullable("b", DataType::LONG).with_metadata([
-            (
-                ColumnMetadataKey::ColumnMappingId.as_ref().to_string(),
-                MetadataValue::Number(1),
-            ),
-            (
-                ColumnMetadataKey::ColumnMappingPhysicalName
-                    .as_ref()
-                    .to_string(),
-                MetadataValue::String(physical_col.to_string()),
-            ),
-        ]);
-        let metadata_v1 = Metadata::try_new(
-            None,
-            None,
-            StructType::try_new([field_b])?,
-            vec![],
-            1,
-            config,
-        )?;
-        let new_unclustered_file = Add {
-            path: "post_rename_unclustered.parquet".to_string(),
-            size: 100,
-            data_change: true,
-            stats: Some(r#"{"numRecords":1}"#.to_string()),
-            ..Default::default()
-        };
-        CommitBuilder::default()
-            .with_actions(vec![
-                CommitAction::Metadata(metadata_v1),
-                CommitAction::Add(new_unclustered_file),
-            ])
-            .build(
-                Some(snapshot_v0),
-                log_store,
-                DeltaOperation::Write {
-                    mode: SaveMode::Append,
-                    partition_by: None,
-                    predicate: None,
-                    overwrite_scope: None,
-                },
-            )
-            .await?;
-
-        let session = datafusion::prelude::SessionContext::new();
-        session.register_object_store(&url::Url::parse("memory:///").unwrap(), store);
-        let procedure = super::super::descriptor(DeltaCommandType::Optimize);
-        let mut arguments = vec![
-            sail_common_datafusion::lakeprocedure::LakeProcedureValue::Null;
-            procedure.parameters.len()
-        ];
-        arguments[0] =
-            sail_common_datafusion::lakeprocedure::LakeProcedureValue::Utf8(url.to_string());
-        let invocation = LakeProcedureInvocation {
-            arguments,
-            procedure,
-        };
-        let info = sail_common_datafusion::datasource::SourceInfo {
-            paths: vec![url.to_string()],
-            schema: None,
-            constraints: Default::default(),
-            partition_by: vec![],
-            bucket_by: None,
-            sort_order: vec![],
-            options: vec![],
-            lakehouse_table: None,
-            read_case_sensitive: false,
-            snapshot_pins: Default::default(),
-        };
-        let call = sail_common_datafusion::lakeprocedure::LakeProcedureCall {
-            invocation_id: sail_common_datafusion::lakeprocedure::LakeProcedureInvocationId(
-                "test-optimize-rename".to_string(),
-            ),
-            catalog: "spark_catalog".to_string(),
-            namespace: vec!["default".to_string()],
-            lake_source: "delta".to_string(),
-            target: Some(
-                sail_common_datafusion::lakeprocedure::LakeProcedureTableTarget::Path {
-                    location: url.to_string(),
-                },
-            ),
-            invocation,
-        };
-        let node = DeltaMaintenanceNode::try_new(call, info, vec![])?;
-        let exec = plan(&session.state(), &node, None).await?;
-        let rewrite_plan = exec.optimize_plan().unwrap();
-        let mut removed_paths: Vec<&str> = rewrite_plan
-            .removed
-            .iter()
-            .map(|a| a.path.as_str())
-            .collect();
-        removed_paths.sort();
-        assert_eq!(
-            removed_paths,
-            vec![
-                "post_rename_unclustered.parquet",
-                "zcube_pre_rename.parquet"
-            ]
-        );
-        let writer = (exec.input().unwrap().children()[0].as_ref() as &dyn std::any::Any)
-            .downcast_ref::<DeltaWriterExec>()
-            .unwrap();
-        assert_eq!(
-            writer.options().clustering_zorder_by.as_deref(),
-            Some(expected_zorder_by.as_str())
-        );
-        assert_eq!(rewrite_plan.clustering_columns, vec!["b".to_string()]);
         Ok(())
     }
 }

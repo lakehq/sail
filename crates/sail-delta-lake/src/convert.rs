@@ -15,6 +15,7 @@ use object_store::path::Path;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::file::metadata::ParquetMetaData;
 use percent_encoding::percent_decode_str;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::identity_partition_fields;
 use sail_common_datafusion::lakesource::{
     LakeSourceConvertToDelta, LakeSourceConvertToDeltaInfo, LakeSourceCreateTableColumn,
@@ -39,7 +40,8 @@ use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::utils::encode_path;
 use crate::spec::{
     Add, ColumnMappingMode, ColumnName, CommitAction, DataSkippingNumIndexedCols, DeltaOperation,
-    StructType, TableProperties, canonicalize_and_validate_table_properties,
+    SelectedStatsColumn, StructType, TableProperties, canonicalize_and_validate_table_properties,
+    selected_stats_physical_paths,
 };
 use crate::table::{
     create_logstore_with_object_store, open_table_with_object_store_and_table_config,
@@ -532,6 +534,7 @@ fn build_add_action(
     collect_stats: bool,
     num_indexed_cols: DataSkippingNumIndexedCols,
     stats_columns: &Option<Vec<ColumnName>>,
+    selected_stats_columns: &[SelectedStatsColumn],
     stats_excluded_columns: &HashSet<String>,
 ) -> Result<Add> {
     let modification_time = file.meta.last_modified.timestamp_millis();
@@ -540,7 +543,7 @@ fn build_add_action(
         let selection = StatsSelection {
             num_indexed_cols,
             stats_columns,
-            selected_stats_columns: None,
+            selected_stats_columns: Some(selected_stats_columns),
             stats_excluded_columns,
         };
         let mut add = create_add(
@@ -792,6 +795,17 @@ pub(crate) async fn prepare(
         .iter()
         .map(|c| c.name.clone())
         .collect();
+    let non_partition_fields = kernel_schema
+        .fields()
+        .filter(|field| {
+            !partition_column_names
+                .iter()
+                .any(|part| spark_case_insensitive_name_eq(field.name(), part))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let non_partition_kernel_schema =
+        StructType::try_new(non_partition_fields).map_err(external)?;
 
     let mut metadata = crate::schema::metadata_for_create_with_struct_type(
         kernel_schema,
@@ -807,6 +821,12 @@ pub(crate) async fn prepare(
     let metadata = crate::schema::manager::strip_protocol_properties(metadata);
     let table_properties = TableProperties::from(metadata.configuration().iter());
     let num_indexed_cols = table_properties.data_skipping_num_indexed_cols();
+    let selected_stats_columns = selected_stats_physical_paths(
+        &non_partition_kernel_schema,
+        &table_properties,
+        ColumnMappingMode::None,
+        &[],
+    );
     let stats_columns = table_properties.data_skipping_stats_columns;
 
     let result_metadata = LakeSourceMetadata {
@@ -830,6 +850,7 @@ pub(crate) async fn prepare(
             info.collect_stats,
             num_indexed_cols,
             &stats_columns,
+            &selected_stats_columns,
             &stats_excluded_columns,
         )?));
     }
@@ -1074,6 +1095,159 @@ mod tests {
         assert!(!min_values2.contains_key("a"));
         assert!(min_values2.contains_key("b"));
         assert!(!min_values2.contains_key("c"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn convert_stats_selection_uses_table_schema_order_and_complex_slots() -> Result<()> {
+        use datafusion::arrow::array::{Array, Int32Builder, MapBuilder, StringBuilder};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory:///").unwrap(), store.clone());
+        let task_ctx = session.task_ctx();
+
+        // Case A: Parquet file has columns in order (b, a) while catalog schema is (a, b)
+        // with delta.dataSkippingNumIndexedCols = '1'. Stats must be collected for `a`, not `b`.
+        let reordered_schema = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Int64, true),
+            Field::new("a", DataType::Int64, true),
+        ]));
+        let reordered_batch = RecordBatch::try_new(
+            reordered_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![20, 30])),
+                Arc::new(Int64Array::from(vec![1, 10])),
+            ],
+        )
+        .unwrap();
+        let mut reordered_buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut reordered_buf, reordered_schema, None).unwrap();
+        writer.write(&reordered_batch).unwrap();
+        writer.close().unwrap();
+        store
+            .put(
+                &Path::from("conv_reordered/part-0.parquet"),
+                reordered_buf.into(),
+            )
+            .await?;
+
+        let catalog_col = |name: &str, data_type: DataType| LakeSourceCreateTableColumn {
+            name: name.to_string(),
+            data_type,
+            nullable: true,
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+            metadata: Default::default(),
+        };
+        let prepared_a = prepare(
+            &task_ctx,
+            LakeSourceConvertToDeltaInfo {
+                path: "memory:///conv_reordered".to_string(),
+                partition_columns: vec![],
+                table_columns: Some(vec![
+                    catalog_col("a", DataType::Int64),
+                    catalog_col("b", DataType::Int64),
+                ]),
+                properties: vec![(
+                    "delta.dataSkippingNumIndexedCols".to_string(),
+                    "1".to_string(),
+                )],
+                comment: None,
+                collect_stats: true,
+            },
+        )
+        .await?;
+        prepared_a.publish.await?;
+
+        let log_store_a = create_logstore_with_object_store(
+            store.clone(),
+            Url::parse("memory:///conv_reordered/").unwrap(),
+            Default::default(),
+        )?;
+        let snapshot_a = DeltaSnapshot::try_new(
+            log_store_a.as_ref(),
+            DeltaSnapshotConfig::default(),
+            None,
+            None,
+        )
+        .await
+        .map_err(external)?;
+        let stats_a: serde_json::Value =
+            serde_json::from_str(snapshot_a.adds()[0].stats.as_deref().unwrap()).unwrap();
+        let min_a = stats_a["minValues"].as_object().unwrap();
+        let max_a = stats_a["maxValues"].as_object().unwrap();
+        assert!(min_a.contains_key("a"));
+        assert!(max_a.contains_key("a"));
+        assert!(!min_a.contains_key("b"));
+        assert!(!max_a.contains_key("b"));
+
+        // Case B: MAP<STRING, INT> counts as 1 Delta column slot, not 2 Parquet leaf columns,
+        // so with delta.dataSkippingNumIndexedCols = '2' on (m MAP<STRING, INT>, b BIGINT),
+        // column `b` still receives minValues/maxValues stats.
+        let mut map_builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        map_builder.keys().append_value("k1");
+        map_builder.values().append_value(1);
+        map_builder.append(true).unwrap();
+        map_builder.keys().append_value("k2");
+        map_builder.values().append_value(2);
+        map_builder.append(true).unwrap();
+        let map_array = Arc::new(map_builder.finish());
+        let map_schema = Arc::new(Schema::new(vec![
+            Field::new("m", map_array.data_type().clone(), true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let map_batch = RecordBatch::try_new(
+            map_schema.clone(),
+            vec![map_array, Arc::new(Int64Array::from(vec![100, 200]))],
+        )
+        .unwrap();
+        let mut map_buf = Vec::new();
+        let mut map_writer = ArrowWriter::try_new(&mut map_buf, map_schema, None).unwrap();
+        map_writer.write(&map_batch).unwrap();
+        map_writer.close().unwrap();
+        store
+            .put(&Path::from("conv_map/part-0.parquet"), map_buf.into())
+            .await?;
+
+        let prepared_b = prepare(
+            &task_ctx,
+            LakeSourceConvertToDeltaInfo {
+                path: "memory:///conv_map".to_string(),
+                partition_columns: vec![],
+                table_columns: None,
+                properties: vec![(
+                    "delta.dataSkippingNumIndexedCols".to_string(),
+                    "2".to_string(),
+                )],
+                comment: None,
+                collect_stats: true,
+            },
+        )
+        .await?;
+        prepared_b.publish.await?;
+
+        let log_store_b = create_logstore_with_object_store(
+            store,
+            Url::parse("memory:///conv_map/").unwrap(),
+            Default::default(),
+        )?;
+        let snapshot_b = DeltaSnapshot::try_new(
+            log_store_b.as_ref(),
+            DeltaSnapshotConfig::default(),
+            None,
+            None,
+        )
+        .await
+        .map_err(external)?;
+        let stats_b: serde_json::Value =
+            serde_json::from_str(snapshot_b.adds()[0].stats.as_deref().unwrap()).unwrap();
+        let min_b = stats_b["minValues"].as_object().unwrap();
+        let max_b = stats_b["maxValues"].as_object().unwrap();
+        assert_eq!(min_b.get("b").and_then(|v| v.as_i64()), Some(100));
+        assert_eq!(max_b.get("b").and_then(|v| v.as_i64()), Some(200));
         Ok(())
     }
 }
