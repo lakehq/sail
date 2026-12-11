@@ -4,33 +4,21 @@
 
 from __future__ import annotations
 
-import re
-from dataclasses import dataclass
-
 import pytest
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
-
-pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail local-cluster mode only")
-
-_STAGE_HEADER_RE = re.compile(r"^=== stage (\d+) ===$", re.MULTILINE)
-_LAKEHOUSE_FORMATS = pytest.mark.parametrize(
-    ("table_format", "writer_op", "commit_op"),
-    [
-        ("delta", "DeltaWriterExec", "DeltaCommitExec"),
-        ("iceberg", "IcebergWriterExec", "IcebergCommitExec"),
-    ],
+from pysail.tests._dev.spark.execution.cluster_write_utils import (
+    LAKEHOUSE_FORMATS,
+    NON_LAKEHOUSE_FORMATS,
+    ctas_write_topology,
+    read_ids,
+    server_session_id,
+    single_stage_write_topology,
+    verify_write_execution,
 )
 
-
-@dataclass(frozen=True)
-class PlannedStage:
-    stage_id: int
-    placement: str
-    mode: str
-    partitions: int
-    body: str
+pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail local-cluster mode only")
 
 
 @pytest.fixture(scope="module", params=["flight", "storage"])
@@ -64,161 +52,10 @@ def observer_spark(remote):
 
 @pytest.fixture(scope="module")
 def session_id(observer_spark, spark) -> str:
-    rows = observer_spark.sql(
-        "SELECT session_id FROM system.session.sessions WHERE client_session_id = :id",
-        args={"id": spark.session_id},
-    ).collect()
-    assert len(rows) == 1
-    return rows[0].session_id
+    return server_session_id(observer_spark, spark)
 
 
-def _max_job_id(observer_spark, session_id: str) -> int:
-    row = observer_spark.sql(
-        "SELECT COALESCE(MAX(CAST(job_id AS BIGINT)), -1) AS max_job FROM system.execution.jobs WHERE session_id = :id",
-        args={"id": session_id},
-    ).first()
-    return int(row.max_job)
-
-
-def _stages_and_tasks_since(observer_spark, session_id: str, prev_job_id: int):
-    stages = observer_spark.sql(
-        """
-        SELECT CAST(job_id AS BIGINT) AS job_id,
-               CAST(stage AS BIGINT) AS stage,
-               CAST(partitions AS BIGINT) AS partitions,
-               placement,
-               mode,
-               transform(inputs, input -> CAST(input.stage AS BIGINT)) AS input_stages
-        FROM system.execution.stages
-        WHERE session_id = :id AND CAST(job_id AS BIGINT) > :prev
-        ORDER BY job_id, stage
-        """,
-        args={"id": session_id, "prev": prev_job_id},
-    ).collect()
-    tasks = observer_spark.sql(
-        """
-        SELECT CAST(job_id AS BIGINT) AS job_id,
-               CAST(stage AS BIGINT) AS stage,
-               status
-        FROM system.execution.tasks
-        WHERE session_id = :id AND CAST(job_id AS BIGINT) > :prev
-        ORDER BY job_id, stage
-        """,
-        args={"id": session_id, "prev": prev_job_id},
-    ).collect()
-    return stages, tasks
-
-
-def _parse_distributed_plan(explain_text: str) -> list[PlannedStage]:
-    marker = "== Distributed Plan =="
-    assert marker in explain_text, f"Missing {marker!r} in EXPLAIN CODEGEN output:\n{explain_text}"
-    distributed = explain_text.split(marker, maxsplit=1)[1]
-    matches = list(_STAGE_HEADER_RE.finditer(distributed))
-    assert matches, f"No stage headers found in Distributed Plan:\n{distributed}"
-
-    stages: list[PlannedStage] = []
-    for idx, match in enumerate(matches):
-        stage_id = int(match.group(1))
-        start = match.end()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(distributed)
-        lines = [line for line in distributed[start:end].splitlines() if line.strip()]
-
-        headers: dict[str, str] = {}
-        body_start = 0
-        for line_idx, line in enumerate(lines):
-            if "=" in line and not line.startswith(" "):
-                key, value = line.split("=", maxsplit=1)
-                if key in {"inputs", "group", "mode", "partitions", "distribution", "placement"}:
-                    headers[key] = value.strip()
-                    body_start = line_idx + 1
-                    continue
-            break
-
-        stages.append(
-            PlannedStage(
-                stage_id=stage_id,
-                placement=headers["placement"],
-                mode=headers["mode"],
-                partitions=int(headers["partitions"]),
-                body="\n".join(lines[body_start:]),
-            )
-        )
-
-    assert [s.stage_id for s in stages] == list(range(len(stages))), stages
-    return stages
-
-
-def _verify_write_execution(
-    spark,
-    observer_spark,
-    session_id: str,
-    sql: str,
-    *,
-    writer_op: str,
-    commit_op: str,
-    expected_stages: list[tuple[str, str, int, list[int]]] | None = None,
-    expect_writer: bool = True,
-    commit_stage_index: int = -1,
-) -> None:
-    explain_text = spark.sql(f"EXPLAIN CODEGEN {sql}").first().plan
-    planned_stages = _parse_distributed_plan(explain_text)
-
-    writer_stages = [s for s in planned_stages if writer_op in s.body]
-    if expect_writer:
-        assert writer_stages, f"Expected {writer_op} in Worker stage:\n{explain_text}"
-        assert all(s.placement == "Worker" for s in writer_stages), explain_text
-    else:
-        assert not writer_stages, f"Unexpected {writer_op} in plan:\n{explain_text}"
-
-    expected_commit_stage = planned_stages[commit_stage_index]
-    commit_stages = [s for s in planned_stages if commit_op in s.body]
-    assert [s.stage_id for s in commit_stages] == [expected_commit_stage.stage_id], explain_text
-    assert expected_commit_stage.placement == "Driver", explain_text
-
-    before_job = _max_job_id(observer_spark, session_id)
-    spark.sql(sql)
-    stages, tasks = _stages_and_tasks_since(observer_spark, session_id, before_job)
-    assert stages, f"No execution stages recorded for SQL: {sql}"
-
-    write_job = max(s.job_id for s in stages)
-    job_stages = [s for s in stages if s.job_id == write_job]
-    job_tasks = [t for t in tasks if t.job_id == write_job]
-
-    assert len(job_stages) == len(planned_stages), (job_stages, planned_stages)
-    for actual, planned in zip(job_stages, planned_stages, strict=True):
-        assert (actual.stage, actual.placement, actual.mode, actual.partitions) == (
-            planned.stage_id,
-            planned.placement,
-            planned.mode,
-            planned.partitions,
-        ), (job_stages, planned_stages)
-
-    assert job_tasks, f"No execution tasks recorded for job {write_job}"
-    assert all(t.status == "SUCCEEDED" for t in job_tasks), job_tasks
-
-    if expected_stages is not None:
-        actual_topology = [(s.placement, s.mode, s.partitions, list(s.input_stages)) for s in job_stages]
-        assert actual_topology == expected_stages, (actual_topology, explain_text)
-
-
-def _read_ids(spark, table: str) -> list[int]:
-    return [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()]
-
-
-def _single_stage_write_topology(shuffle_backend: str, writer_partitions: int) -> list[tuple[str, str, int, list[int]]]:
-    if shuffle_backend == "storage":
-        return [
-            ("Worker", "Pipelined", writer_partitions, []),
-            ("Worker", "Blocking", 1, [0]),
-            ("Driver", "Pipelined", 1, [1]),
-        ]
-    return [
-        ("Worker", "Pipelined", writer_partitions, []),
-        ("Driver", "Pipelined", 1, [0]),
-    ]
-
-
-@_LAKEHOUSE_FORMATS
+@LAKEHOUSE_FORMATS
 def test_single_partition_lakehouse_writes_separate_worker_and_driver_stages(
     spark, observer_spark, session_id, shuffle_backend, tmp_path, table_format, writer_op, commit_op
 ):
@@ -226,15 +63,20 @@ def test_single_partition_lakehouse_writes_separate_worker_and_driver_stages(
     loc = escape_sql_string_literal((tmp_path / table).as_uri())
     spark.sql(f"CREATE TABLE {table} (id BIGINT) USING {table_format} LOCATION '{loc}'")
     try:
-        _verify_write_execution(
-            spark,
-            observer_spark,
-            session_id,
+        for sql in [
             f"INSERT INTO {table} VALUES (42)",
-            writer_op=writer_op,
-            commit_op=commit_op,
-            expected_stages=_single_stage_write_topology(shuffle_backend, 1),
-        )
+            f"INSERT INTO {table} SELECT CAST(1 AS BIGINT) AS id WHERE false",
+        ]:
+            verify_write_execution(
+                spark,
+                observer_spark,
+                session_id,
+                sql,
+                writer_op=writer_op,
+                commit_op=commit_op,
+                expected_stages=single_stage_write_topology(shuffle_backend, 1),
+            )
+        assert read_ids(spark, table) == [42]
 
         repartition_1p_expected = (
             [
@@ -255,7 +97,7 @@ def test_single_partition_lakehouse_writes_separate_worker_and_driver_stages(
             f"INSERT INTO {table} SELECT /*+ COALESCE(1) */ id FROM range(0, 8, 1, 4)",
             f"INSERT INTO {table} SELECT /*+ REPARTITION(1) */ id + 100 FROM range(0, 8, 1, 4)",
         ]:
-            _verify_write_execution(
+            verify_write_execution(
                 spark,
                 observer_spark,
                 session_id,
@@ -265,7 +107,7 @@ def test_single_partition_lakehouse_writes_separate_worker_and_driver_stages(
                 expected_stages=repartition_1p_expected,
             )
 
-        assert _read_ids(spark, table) == [0, 1, 2, 3, 4, 5, 6, 7, 42, 100, 101, 102, 103, 104, 105, 106, 107]
+        assert read_ids(spark, table) == [0, 1, 2, 3, 4, 5, 6, 7, 42, 100, 101, 102, 103, 104, 105, 106, 107]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
@@ -277,7 +119,7 @@ def test_iceberg_metadata_only_commits_stay_on_driver(spark, observer_spark, ses
     try:
         spark.sql(f"INSERT INTO {table} VALUES (1), (2)")
 
-        _verify_write_execution(
+        verify_write_execution(
             spark,
             observer_spark,
             session_id,
@@ -287,9 +129,9 @@ def test_iceberg_metadata_only_commits_stay_on_driver(spark, observer_spark, ses
             expected_stages=[("Driver", "Pipelined", 1, [])],
             expect_writer=False,
         )
-        assert _read_ids(spark, table) == [1, 2]
+        assert read_ids(spark, table) == [1, 2]
 
-        _verify_write_execution(
+        verify_write_execution(
             spark,
             observer_spark,
             session_id,
@@ -303,29 +145,32 @@ def test_iceberg_metadata_only_commits_stay_on_driver(spark, observer_spark, ses
             expect_writer=False,
             commit_stage_index=0,
         )
-        assert _read_ids(spark, table) == []
+        assert read_ids(spark, table) == []
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-@_LAKEHOUSE_FORMATS
+@LAKEHOUSE_FORMATS
 def test_single_partition_ctas_and_insert_overwrite(
-    spark, observer_spark, session_id, tmp_path, table_format, writer_op, commit_op
+    spark, observer_spark, session_id, shuffle_backend, tmp_path, table_format, writer_op, commit_op
 ):
     table = f"{table_format}_single_partition_ctas"
     loc = escape_sql_string_literal((tmp_path / table).as_uri())
     try:
-        _verify_write_execution(
+        planned = verify_write_execution(
             spark,
             observer_spark,
             session_id,
             f"CREATE TABLE {table} USING {table_format} LOCATION '{loc}' AS SELECT 1 AS id",
             writer_op=writer_op,
             commit_op=commit_op,
+            expected_stages=ctas_write_topology(shuffle_backend),
         )
-        assert _read_ids(spark, table) == [1]
+        assert "CatalogCommandExec" in planned[0].body
+        assert "BarrierExec" in planned[-1].body
+        assert read_ids(spark, table) == [1]
 
-        _verify_write_execution(
+        verify_write_execution(
             spark,
             observer_spark,
             session_id,
@@ -333,12 +178,12 @@ def test_single_partition_ctas_and_insert_overwrite(
             writer_op=writer_op,
             commit_op=commit_op,
         )
-        assert _read_ids(spark, table) == [99]
+        assert read_ids(spark, table) == [99]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-@_LAKEHOUSE_FORMATS
+@LAKEHOUSE_FORMATS
 def test_single_partition_row_level_dml_separates_worker_and_driver(
     spark, observer_spark, session_id, tmp_path, table_format, writer_op, commit_op
 ):
@@ -348,7 +193,7 @@ def test_single_partition_row_level_dml_separates_worker_and_driver(
     try:
         spark.sql(f"INSERT INTO {table} VALUES (1), (2), (3)")
 
-        _verify_write_execution(
+        verify_write_execution(
             spark,
             observer_spark,
             session_id,
@@ -356,9 +201,9 @@ def test_single_partition_row_level_dml_separates_worker_and_driver(
             writer_op=writer_op,
             commit_op=commit_op,
         )
-        assert _read_ids(spark, table) == [1, 3, 12]
+        assert read_ids(spark, table) == [1, 3, 12]
 
-        _verify_write_execution(
+        verify_write_execution(
             spark,
             observer_spark,
             session_id,
@@ -366,9 +211,9 @@ def test_single_partition_row_level_dml_separates_worker_and_driver(
             writer_op=writer_op,
             commit_op=commit_op,
         )
-        assert _read_ids(spark, table) == [3, 12]
+        assert read_ids(spark, table) == [3, 12]
 
-        _verify_write_execution(
+        verify_write_execution(
             spark,
             observer_spark,
             session_id,
@@ -382,12 +227,12 @@ def test_single_partition_row_level_dml_separates_worker_and_driver(
             writer_op=writer_op,
             commit_op=commit_op,
         )
-        assert _read_ids(spark, table) == [4, 12, 30]
+        assert read_ids(spark, table) == [4, 12, 30]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-@_LAKEHOUSE_FORMATS
+@LAKEHOUSE_FORMATS
 def test_multi_partition_lakehouse_writes_keep_exact_stage_topology(
     spark, observer_spark, session_id, shuffle_backend, tmp_path, table_format, writer_op, commit_op
 ):
@@ -395,15 +240,40 @@ def test_multi_partition_lakehouse_writes_keep_exact_stage_topology(
     loc = escape_sql_string_literal((tmp_path / table).as_uri())
     spark.sql(f"CREATE TABLE {table} (id BIGINT) USING {table_format} LOCATION '{loc}'")
     try:
-        _verify_write_execution(
+        verify_write_execution(
             spark,
             observer_spark,
             session_id,
             f"INSERT INTO {table} SELECT id FROM range(0, 8, 1, 4)",
             writer_op=writer_op,
             commit_op=commit_op,
-            expected_stages=_single_stage_write_topology(shuffle_backend, 4),
+            expected_stages=single_stage_write_topology(shuffle_backend, 4),
         )
-        assert _read_ids(spark, table) == list(range(8))
+        assert read_ids(spark, table) == list(range(8))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@NON_LAKEHOUSE_FORMATS
+def test_single_partition_non_lakehouse_writes_separate_worker_and_driver_stages(
+    spark, observer_spark, session_id, shuffle_backend, tmp_path, case
+):
+    table = f"{case.table_format}_single_partition_writes"
+    loc = escape_sql_string_literal((tmp_path / table).as_uri())
+    spark.sql(
+        f"CREATE TABLE {table} ({case.schema_ddl}) USING {case.table_format} {case.partition_clause} LOCATION '{loc}'"
+    )
+    try:
+        for insert_sql in [case.insert_row_sql, case.insert_empty_sql]:
+            verify_write_execution(
+                spark,
+                observer_spark,
+                session_id,
+                f"INSERT INTO {table} {insert_sql}",
+                writer_op=case.writer_op,
+                commit_op=case.commit_op,
+                expected_stages=single_stage_write_topology(shuffle_backend, 1),
+            )
+        assert read_ids(spark, table) == [42]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

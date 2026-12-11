@@ -25,6 +25,16 @@ from pysail.testing._dev.utils.proxy import (
 )
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.common import shares_deterministic_ctes
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.tests._dev.spark.execution.cluster_write_utils import (
+    LAKEHOUSE_FORMATS,
+    NON_LAKEHOUSE_FORMATS,
+    ctas_write_topology,
+    read_ids,
+    server_session_id,
+    single_stage_write_topology,
+    verify_write_execution,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -48,6 +58,19 @@ def remote(
     """Run Spark Connect with a Celeborn shuffle backend."""
     with spark_connect_server(envs=_celeborn_envs(celeborn_master, celeborn_workers)) as server:
         yield server.remote
+
+
+@pytest.fixture(scope="module")
+def observer_spark(remote: str) -> Generator[SparkSession, None, None]:
+    # Query `system.execution.*` from a separate observer session so observation
+    # queries do not register jobs inside the session under test.
+    with spark_session_factory(remote) as sessions:
+        yield sessions.create()
+
+
+@pytest.fixture(scope="module")
+def session_id(observer_spark: SparkSession, spark: SparkSession) -> str:
+    return server_session_id(observer_spark, spark)
 
 
 def _celeborn_envs(
@@ -325,3 +348,125 @@ def test_sorted_tail_with_shuffle(spark):
     projected = df.selectExpr("concat('row-', cast(id as string)) AS payload")
     assert [row.payload for row in projected.tail(7)] == [f"row-{i}" for i in range(6, -1, -1)]
     assert [row.payload for row in projected.tail(101)] == [f"row-{i}" for i in range(99, -1, -1)]
+
+
+@LAKEHOUSE_FORMATS
+def test_celeborn_lakehouse_writes_separate_worker_and_driver_stages(
+    spark, observer_spark, session_id, tmp_path, table_format, writer_op, commit_op
+):
+    table = f"celeborn_{table_format}_writes"
+    loc = escape_sql_string_literal((tmp_path / table).as_uri())
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING {table_format} LOCATION '{loc}'")
+    try:
+        for sql in [
+            f"INSERT INTO {table} VALUES (42)",  # noqa: S608
+            f"INSERT INTO {table} SELECT CAST(1 AS BIGINT) AS id WHERE false",
+        ]:
+            verify_write_execution(
+                spark,
+                observer_spark,
+                session_id,
+                sql,
+                writer_op=writer_op,
+                commit_op=commit_op,
+                expected_stages=single_stage_write_topology("celeborn", 1),
+            )
+
+        verify_write_execution(
+            spark,
+            observer_spark,
+            session_id,
+            f"INSERT INTO {table} SELECT id FROM range(0, 8, 1, 4)",  # noqa: S608
+            writer_op=writer_op,
+            commit_op=commit_op,
+            expected_stages=single_stage_write_topology("celeborn", 4),
+        )
+        assert read_ids(spark, table) == [0, 1, 2, 3, 4, 5, 6, 7, 42]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@LAKEHOUSE_FORMATS
+def test_celeborn_single_partition_lakehouse_ctas(
+    spark, observer_spark, session_id, tmp_path, table_format, writer_op, commit_op
+):
+    table = f"celeborn_{table_format}_ctas"
+    loc = escape_sql_string_literal((tmp_path / table).as_uri())
+    try:
+        planned = verify_write_execution(
+            spark,
+            observer_spark,
+            session_id,
+            f"CREATE TABLE {table} USING {table_format} LOCATION '{loc}' AS SELECT 1 AS id",
+            writer_op=writer_op,
+            commit_op=commit_op,
+            expected_stages=ctas_write_topology("celeborn"),
+        )
+        assert "CatalogCommandExec" in planned[0].body
+        assert "BarrierExec" in planned[-1].body
+        assert read_ids(spark, table) == [1]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_celeborn_iceberg_metadata_only_commits_stay_on_driver(spark, observer_spark, session_id, tmp_path):
+    table = "celeborn_iceberg_metadata_driver_commits"
+    loc = escape_sql_string_literal((tmp_path / table).as_uri())
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{loc}'")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1), (2)")  # noqa: S608
+
+        verify_write_execution(
+            spark,
+            observer_spark,
+            session_id,
+            f"DELETE FROM {table} WHERE false",  # noqa: S608
+            writer_op="IcebergWriterExec",
+            commit_op="IcebergCommitExec",
+            expected_stages=[("Driver", "Pipelined", 1, [])],
+            expect_writer=False,
+        )
+        assert read_ids(spark, table) == [1, 2]
+
+        verify_write_execution(
+            spark,
+            observer_spark,
+            session_id,
+            f"TRUNCATE TABLE {table}",
+            writer_op="IcebergWriterExec",
+            commit_op="IcebergCommitExec",
+            expected_stages=[
+                ("Driver", "Pipelined", 1, []),
+                ("Worker", "Pipelined", 1, [0]),
+            ],
+            expect_writer=False,
+            commit_stage_index=0,
+        )
+        assert read_ids(spark, table) == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@NON_LAKEHOUSE_FORMATS
+def test_celeborn_single_partition_non_lakehouse_writes_separate_worker_and_driver_stages(
+    spark, observer_spark, session_id, tmp_path, case
+):
+    table = f"celeborn_{case.table_format}_single_partition_writes"
+    loc = escape_sql_string_literal((tmp_path / table).as_uri())
+    spark.sql(
+        f"CREATE TABLE {table} ({case.schema_ddl}) USING {case.table_format} {case.partition_clause} LOCATION '{loc}'"
+    )
+    try:
+        for insert_sql in [case.insert_row_sql, case.insert_empty_sql]:
+            verify_write_execution(
+                spark,
+                observer_spark,
+                session_id,
+                f"INSERT INTO {table} {insert_sql}",
+                writer_op=case.writer_op,
+                commit_op=case.commit_op,
+                expected_stages=single_stage_write_topology("celeborn", 1),
+            )
+        assert read_ids(spark, table) == [42]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
