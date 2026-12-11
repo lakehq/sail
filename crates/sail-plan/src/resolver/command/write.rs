@@ -814,10 +814,26 @@ impl PlanResolver<'_> {
                     )?;
                     sink_info.partition_by = resolved_partitions;
                     if v1_delta_overwrite_schema {
+                        let effective_partition_by: Vec<String> =
+                            if !sink_info.partition_by.is_empty() {
+                                sink_info
+                                    .partition_by
+                                    .iter()
+                                    .map(|p| p.column.clone())
+                                    .collect()
+                            } else {
+                                resolved
+                                    .info
+                                    .partition_by
+                                    .iter()
+                                    .map(|p| p.column.clone())
+                                    .collect()
+                            };
                         input = self
                             .apply_retained_delta_check_constraints(
                                 input,
                                 &resolved.info.properties,
+                                &effective_partition_by,
                                 state,
                             )
                             .await?;

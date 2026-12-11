@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{
     EmptyRelation, Expr, ExprSchemable, Extension, LogicalPlan, LogicalPlanBuilder, ScalarUDF, col,
-    lit,
+    lit, when,
 };
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::CatalogError;
@@ -289,17 +290,43 @@ impl PlanResolver<'_> {
                     "[DELTA_OVERWRITE_SCHEMA_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot use overwriteSchema with dynamic partition overwrite mode",
                 ));
             }
+            let effective_partition_by: Vec<String> = if !info.partition_by.is_empty() {
+                info.partition_by.iter().map(|p| p.column.clone()).collect()
+            } else {
+                metadata
+                    .partition_by
+                    .as_ref()
+                    .map(|parts| parts.iter().map(|p| p.column.clone()).collect())
+                    .unwrap_or_default()
+            };
             return self
-                .apply_retained_delta_check_constraints(input, &metadata.properties, state)
+                .apply_retained_delta_check_constraints(
+                    input,
+                    &metadata.properties,
+                    &effective_partition_by,
+                    state,
+                )
                 .await;
         }
 
+        let partition_columns: Vec<String> = metadata
+            .partition_by
+            .as_ref()
+            .map(|parts| parts.iter().map(|p| p.column.clone()).collect())
+            .unwrap_or_default();
         let columns = metadata
             .schema
             .fields()
             .iter()
             .map(|field| {
                 let features = ColumnFeatures::from_field(field);
+                let is_partition = partition_columns.iter().any(|p| {
+                    if self.config.case_sensitive {
+                        p == field.name()
+                    } else {
+                        p.eq_ignore_ascii_case(field.name())
+                    }
+                });
                 TableColumnStatus {
                     metadata: field
                         .metadata()
@@ -313,7 +340,7 @@ impl PlanResolver<'_> {
                     default: features.current_default(),
                     generated_always_as: features.generation_expression(),
                     identity: features.identity(),
-                    is_partition: false,
+                    is_partition,
                     is_bucket: false,
                     is_cluster: false,
                 }
@@ -355,6 +382,7 @@ impl PlanResolver<'_> {
                     input,
                     constraints,
                     Some(&table_info.columns),
+                    &partition_columns,
                     state,
                 )
                 .await;
@@ -368,8 +396,14 @@ impl PlanResolver<'_> {
         let input = self
             .rewrite_write_input(input, WriteColumnMatch::ByName, &table_info, state)
             .await?;
-        self.apply_delta_check_constraints(input, constraints, state)
-            .await
+        self.apply_delta_check_constraints_with_table_columns(
+            input,
+            constraints,
+            Some(&table_info.columns),
+            &partition_columns,
+            state,
+        )
+        .await
     }
 
     async fn resolve_delta_add_check_constraint(
@@ -567,10 +601,13 @@ impl PlanResolver<'_> {
             return Ok(input);
         }
         let constraints = delta_check_constraints_from_option_layers(&info.options);
+        let partition_columns: Vec<String> =
+            info.partition_by.iter().map(|p| p.column.clone()).collect();
         self.apply_delta_check_constraints_with_table_columns(
             input,
             constraints,
             table_columns,
+            &partition_columns,
             state,
         )
         .await
@@ -580,11 +617,18 @@ impl PlanResolver<'_> {
         &self,
         input: LogicalPlan,
         properties: &[(String, String)],
+        partition_columns: &[String],
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let constraints = delta_check_constraints_from_properties(properties);
-        self.apply_delta_check_constraints(input, constraints, state)
-            .await
+        self.apply_delta_check_constraints_with_table_columns(
+            input,
+            constraints,
+            None,
+            partition_columns,
+            state,
+        )
+        .await
     }
 
     pub(super) async fn apply_delta_table_constraints(
@@ -597,10 +641,13 @@ impl PlanResolver<'_> {
             return Ok(input);
         }
         let constraints = self.delta_constraints_from_table_info(info, state).await?;
+        let partition_columns: Vec<String> =
+            info.partition_by.iter().map(|p| p.column.clone()).collect();
         self.apply_delta_check_constraints_with_table_columns(
             input,
             constraints,
             Some(&info.columns),
+            &partition_columns,
             state,
         )
         .await
@@ -610,6 +657,7 @@ impl PlanResolver<'_> {
         &self,
         format: &str,
         options: &[OptionLayer],
+        partition_columns: &[String],
         target_schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<Vec<DeltaCheckConstraintExpr>> {
@@ -637,7 +685,7 @@ impl PlanResolver<'_> {
             .collect::<Vec<_>>();
         let constraints =
             delta_constraints_from_schema_and_properties(target_fields.iter(), &properties)?;
-        self.resolve_delta_check_constraints(constraints, target_schema, state)
+        self.resolve_delta_check_constraints(constraints, target_schema, partition_columns, state)
             .await
     }
 
@@ -699,25 +747,30 @@ impl PlanResolver<'_> {
         Ok(out)
     }
 
-    async fn apply_delta_check_constraints(
-        &self,
-        input: LogicalPlan,
-        constraints: Vec<DeltaCheckConstraint>,
-        state: &mut PlanResolverState,
-    ) -> PlanResult<LogicalPlan> {
-        self.apply_delta_check_constraints_with_table_columns(input, constraints, None, state)
-            .await
-    }
-
     async fn apply_delta_check_constraints_with_table_columns(
         &self,
         input: LogicalPlan,
         constraints: Vec<DeltaCheckConstraint>,
         table_columns: Option<&[TableColumnStatus]>,
+        extra_partition_columns: &[String],
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         if constraints.is_empty() {
             return Ok(input);
+        }
+        let mut partition_columns: Vec<String> = extra_partition_columns.to_vec();
+        if let Some(table_columns) = table_columns {
+            for col_status in table_columns.iter().filter(|c| c.is_partition) {
+                if !partition_columns.iter().any(|existing| {
+                    if self.config.case_sensitive {
+                        existing == &col_status.name
+                    } else {
+                        existing.eq_ignore_ascii_case(&col_status.name)
+                    }
+                }) {
+                    partition_columns.push(col_status.name.clone());
+                }
+            }
         }
         let original_schema = input.schema().clone();
         let field_ids = original_schema
@@ -752,7 +805,12 @@ impl PlanResolver<'_> {
             .project(intermediate_exprs)?
             .build()?;
         let constraints = self
-            .resolve_delta_check_constraints(constraints, intermediate.schema(), state)
+            .resolve_delta_check_constraints(
+                constraints,
+                intermediate.schema(),
+                &partition_columns,
+                state,
+            )
             .await?;
         let filtered = apply_delta_check_constraint_filter(intermediate, &constraints, None)?;
         let output_exprs = original_schema
@@ -780,6 +838,7 @@ impl PlanResolver<'_> {
         &self,
         constraints: Vec<DeltaCheckConstraint>,
         schema: &DFSchemaRef,
+        partition_columns: &[String],
         state: &mut PlanResolverState,
     ) -> PlanResult<Vec<DeltaCheckConstraintExpr>> {
         let mut out = Vec::with_capacity(constraints.len());
@@ -794,6 +853,13 @@ impl PlanResolver<'_> {
                     constraint.name, constraint.expression
                 )));
             }
+            let expr = rewrite_expr_for_string_partition_normalization(
+                expr,
+                schema,
+                partition_columns,
+                self.config.case_sensitive,
+                state,
+            )?;
             out.push(DeltaCheckConstraintExpr {
                 name: constraint.name,
                 expression: constraint.expression,
@@ -1135,4 +1201,54 @@ fn parse_delta_check_constraint_expr(name: &str, expression: &str) -> PlanResult
             "failed to analyze Delta CHECK constraint `{name}` expression `{expression}`: {e}"
         ))
     })
+}
+
+/// Delta Lake normalizes empty string partition values (`""`) to `NULL` when writing Hive-style
+/// partition paths. Rewrite references to string partition columns inside CHECK constraint
+/// expressions so constraints evaluate against the normalized value that will actually be
+/// committed.
+fn rewrite_expr_for_string_partition_normalization(
+    expr: Expr,
+    schema: &DFSchemaRef,
+    partition_columns: &[String],
+    case_sensitive: bool,
+    state: &PlanResolverState,
+) -> PlanResult<Expr> {
+    if partition_columns.is_empty() {
+        return Ok(expr);
+    }
+    let transformed = expr.transform_up(|node| {
+        let Expr::Column(ref column) = node else {
+            return Ok(Transformed::no(node));
+        };
+        let Ok(index) = schema.index_of_column(column) else {
+            return Ok(Transformed::no(node));
+        };
+        let field = schema.field(index);
+        let empty_lit = match field.data_type() {
+            DataType::Utf8 => lit(ScalarValue::Utf8(Some(String::new()))),
+            DataType::LargeUtf8 => lit(ScalarValue::LargeUtf8(Some(String::new()))),
+            DataType::Utf8View => lit(ScalarValue::Utf8View(Some(String::new()))),
+            _ => return Ok(Transformed::no(node)),
+        };
+        let logical_name = state
+            .get_field_info(field.name())
+            .ok()
+            .map(|info| info.name().to_string())
+            .unwrap_or_else(|| field.name().clone());
+        let is_partition = partition_columns.iter().any(|part| {
+            if case_sensitive {
+                part == &logical_name
+            } else {
+                part.eq_ignore_ascii_case(&logical_name)
+            }
+        });
+        if !is_partition {
+            return Ok(Transformed::no(node));
+        }
+        let null_lit = lit(ScalarValue::try_from(field.data_type())?);
+        let normalized = when(node.clone().eq(empty_lit), null_lit).otherwise(node)?;
+        Ok(Transformed::yes(normalized))
+    })?;
+    Ok(transformed.data)
 }

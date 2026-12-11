@@ -1462,10 +1462,15 @@ impl DeltaWriterExec {
             }
         }
 
-        // Normalize empty string partition values to NULL before NOT NULL validation & partitioning
-        // so Hive/Delta empty-partition semantics are enforced consistently.
+        // Reject empty string partition values on NOT NULL string partition columns: Delta/Hive
+        // partition serialization normalizes `""` to `NULL` in `Add.partition_values`. Do not
+        // rewrite nullable partition arrays in-place here because upstream `SortExec` groups `""`
+        // and `NULL` separately before `DeltaWriterExec`.
         if has_string_partition {
             for (index, final_field) in final_schema.fields().iter().enumerate() {
+                if final_field.is_nullable() {
+                    continue;
+                }
                 let name = logical_schema
                     .and_then(|s| s.fields().get(index))
                     .map(|f| f.name().as_str())
@@ -1476,15 +1481,10 @@ impl DeltaWriterExec {
                 {
                     continue;
                 }
-                if let Some(normalized) =
-                    normalize_empty_string_partition_array(&adapted_columns[index])
-                {
-                    if !final_field.is_nullable() && normalized.null_count() > 0 {
-                        return Err(DataFusionError::Execution(format!(
-                            "[DELTA_NOT_NULL_CONSTRAINT_VIOLATED] NOT NULL constraint violated for column: {name}"
-                        )));
-                    }
-                    adapted_columns[index] = normalized;
+                if array_contains_empty_string(&adapted_columns[index]) {
+                    return Err(DataFusionError::Execution(format!(
+                        "[DELTA_NOT_NULL_CONSTRAINT_VIOLATED] NOT NULL constraint violated for column: {name}"
+                    )));
                 }
             }
         }
@@ -1495,52 +1495,22 @@ impl DeltaWriterExec {
     }
 }
 
-fn normalize_empty_string_partition_array(array: &ArrayRef) -> Option<ArrayRef> {
+fn array_contains_empty_string(array: &ArrayRef) -> bool {
     use datafusion::arrow::array::{LargeStringArray, StringArray, StringViewArray};
     match array.data_type() {
-        DataType::Utf8 => {
-            let arr = array.as_any().downcast_ref::<StringArray>()?;
-            if !arr.iter().any(|v| v == Some("")) {
-                return None;
-            }
-            let normalized: StringArray = arr
-                .iter()
-                .map(|v| match v {
-                    Some("") => None,
-                    other => other,
-                })
-                .collect();
-            Some(Arc::new(normalized))
-        }
-        DataType::LargeUtf8 => {
-            let arr = array.as_any().downcast_ref::<LargeStringArray>()?;
-            if !arr.iter().any(|v| v == Some("")) {
-                return None;
-            }
-            let normalized: LargeStringArray = arr
-                .iter()
-                .map(|v| match v {
-                    Some("") => None,
-                    other => other,
-                })
-                .collect();
-            Some(Arc::new(normalized))
-        }
-        DataType::Utf8View => {
-            let arr = array.as_any().downcast_ref::<StringViewArray>()?;
-            if !arr.iter().any(|v| v == Some("")) {
-                return None;
-            }
-            let normalized: StringViewArray = arr
-                .iter()
-                .map(|v| match v {
-                    Some("") => None,
-                    other => other,
-                })
-                .collect();
-            Some(Arc::new(normalized))
-        }
-        _ => None,
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
+        DataType::LargeUtf8 => array
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
+        DataType::Utf8View => array
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
+        _ => false,
     }
 }
 

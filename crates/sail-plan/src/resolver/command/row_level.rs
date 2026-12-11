@@ -114,7 +114,10 @@ impl PlanResolver<'_> {
                     table_name: table.clone().into(),
                     format,
                     location,
-                    partition_by: vec![],
+                    partition_by: metadata
+                        .partition_by
+                        .map(|fields| fields.into_iter().map(|f| f.column).collect())
+                        .unwrap_or_default(),
                     options: vec![OptionLayer::TablePropertyList {
                         items: metadata.properties,
                     }],
