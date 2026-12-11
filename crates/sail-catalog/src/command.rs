@@ -1694,6 +1694,12 @@ async fn prepare_create_table_storage_metadata(
         delta_create,
     )?;
     let metadata = materialize_lake_source_create_metadata(ctx, &options.format, info).await?;
+    if metadata.iceberg_display.is_some() {
+        // Publish the pointer issued by Iceberg, including when registering an existing location.
+        options.properties.retain(|(key, _)| {
+            !sail_common_datafusion::catalog::managed::is_metadata_location_key(key.trim())
+        });
+    }
     options.iceberg_display = metadata.iceberg_display;
     let created_metadata = metadata.created_metadata;
     if options.columns.is_empty() {

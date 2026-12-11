@@ -113,6 +113,23 @@ def test_glue_staged_create_validates_schema_options(spark, tmp_path, mode, merg
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("supplied_key", ["metadata_location", "metadata-location", " METADATA-LOCATION "])
+def test_glue_create_publishes_materialized_pointer(spark, tmp_path, moto_endpoint, supplied_key):
+    table = "test_db.materialized_pointer"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}' "
+            f"TBLPROPERTIES ('{supplied_key}'='{(tmp_path / 'unused.json').as_uri()}')"
+        )
+        pointer = _metadata_location(moto_endpoint, "test_db", "materialized_pointer")
+        _assert_uuid_metadata_location(pointer, 0)
+        assert _current_schema_field_names(_load_metadata_json(pointer)) == ["id"]
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        assert spark.table(table).collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_glue_uses_java_metadata_pointer_with_conflicting_alias(spark, tmp_path, moto_endpoint):
     table = "test_db.canonical_pointer"
     key = "canonical_pointer"

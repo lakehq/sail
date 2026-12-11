@@ -645,8 +645,8 @@ fn set_cas_publication_info(
     previous_location: Option<String>,
 ) -> Result<()> {
     catalog.properties.retain(|(key, _)| {
-        !sail_common_datafusion::catalog::managed::is_metadata_location_key(key)
-            && !key.eq_ignore_ascii_case(
+        !sail_common_datafusion::catalog::managed::is_metadata_location_key(key.trim())
+            && !key.trim().eq_ignore_ascii_case(
                 sail_common_datafusion::catalog::managed::PREVIOUS_METADATA_LOCATION_KEY,
             )
     });
