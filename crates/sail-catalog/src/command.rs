@@ -15,7 +15,7 @@ use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     CloneMetrics, DeltaCreateOptions, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
-    LakeSourceCreateTableResult,
+    LakeSourceCreateTableResult, TableMetadataRequest,
 };
 use sail_common_datafusion::session::plan::PlanService;
 use serde::{Deserialize, Serialize};
@@ -1836,13 +1836,6 @@ async fn prepare_created_table_storage_metadata(
     .map(|_| ())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TableMetadataRequest {
-    Properties,
-    Schema,
-    ListColumns,
-}
-
 async fn hydrate_lakehouse_table_metadata(
     ctx: &TaskContext,
     manager: &CatalogManager,
@@ -1909,13 +1902,7 @@ async fn hydrate_lakehouse_table_metadata(
     .map(str::to_owned);
     let location = resolved.status.location.as_deref().unwrap_or(location);
     let Some(metadata) = lake_source
-        .infer_table_metadata(
-            ctx,
-            location,
-            Some(resolved.execution),
-            pointer,
-            include_columns,
-        )
+        .infer_table_metadata(ctx, location, Some(resolved.execution), pointer, request)
         .await
         .map_err(|e| CatalogError::External(e.to_string()))?
     else {
@@ -1956,19 +1943,7 @@ async fn hydrate_lakehouse_table_metadata(
         {
             partition_names.insert(field.column.as_str());
         } else if matches!(field.transform, Some(PartitionTransform::Bucket(_))) {
-            if request == TableMetadataRequest::ListColumns && !bucket_names.is_empty() {
-                return Err(CatalogError::NotSupported(
-                    "listColumns with multiple bucket transforms".into(),
-                ));
-            }
             bucket_names.insert(field.column.as_str());
-        } else if request == TableMetadataRequest::ListColumns
-            && let Some(transform) = &field.transform
-        {
-            return Err(CatalogError::NotSupported(format!(
-                "listColumns with partition transform {transform:?} on '{}'",
-                field.column
-            )));
         }
     }
     *columns = metadata
@@ -3822,7 +3797,7 @@ mod tests {
                     sail_common_datafusion::catalog::LakehouseExecutionContext,
                 >,
                 _metadata_location: Option<String>,
-                _include_columns: bool,
+                _request: TableMetadataRequest,
             ) -> datafusion_common::Result<Option<LakeSourceMetadata>> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 let mut meta = std::collections::HashMap::new();

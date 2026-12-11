@@ -36,6 +36,7 @@ use sail_common_datafusion::lakerelation::{
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
     LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
+    TableMetadataRequest,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
@@ -451,7 +452,7 @@ impl LakeSource for IcebergLakeSource {
         path: &str,
         lakehouse_table: Option<LakehouseExecutionContext>,
         metadata_location: Option<String>,
-        include_columns: bool,
+        request: TableMetadataRequest,
     ) -> Result<Option<LakeSourceMetadata>> {
         let Some(context) =
             lakehouse_table.filter(|c| c.pointer == MetadataPointerAuthority::CatalogPropertyCas)
@@ -462,10 +463,34 @@ impl LakeSource for IcebergLakeSource {
         let url = Self::parse_table_url(vec![path.to_owned()]).await?;
         let table = Table::load_with_task_context(ctx, url, pointer).await?;
         let metadata = table.metadata();
-        let (schema, partition_by) = if include_columns {
+        let (schema, partition_by) = if request != TableMetadataRequest::Properties {
             let schema = metadata
                 .current_schema()
                 .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
+            if request == TableMetadataRequest::ListColumns
+                && let Some(spec) = metadata.default_partition_spec()
+            {
+                // Spark listColumns accepts top-level identities and one bucket transform.
+                let mut has_bucket = false;
+                for field in spec.fields() {
+                    use crate::spec::Transform;
+                    match field.transform {
+                        Transform::Void => {}
+                        Transform::Identity
+                            if schema.as_struct().field_by_id(field.source_id).is_some() => {}
+                        Transform::Bucket(_) if !has_bucket => has_bucket = true,
+                        Transform::Bucket(_) => {
+                            return plan_err!("listColumns with multiple bucket transforms");
+                        }
+                        transform => {
+                            return plan_err!(
+                                "Unsupported partition transform {transform} on field '{}' in listColumns",
+                                field.name
+                            );
+                        }
+                    }
+                }
+            }
             (
                 iceberg_schema_to_arrow(schema)?,
                 Some(partition_columns_from_table_metadata(metadata)?),

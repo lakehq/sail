@@ -132,3 +132,20 @@ def test_glue_partition_transform_bucket(spark, moto_endpoint, tmp_path):
         assert [r[0] for r in result] == [1, 2, 3, 4]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS test_db.{table_name}")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_list_columns_identity_partition_uses_field_id(spark, tmp_path, nested):
+    table = "test_db.identity_source"
+    column, source = ("payload STRUCT<id: INT>", "payload.id") if nested else ("`payload.id` INT", "`payload.id`")
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} ({column}) USING iceberg PARTITIONED BY ({source}) LOCATION '{tmp_path.as_uri()}'"
+        )
+        if nested:
+            with pytest.raises(Exception, match="partition transform"):
+                spark.catalog.listColumns(table)
+        else:
+            assert [(c.name, c.isPartition) for c in spark.catalog.listColumns(table)] == [("payload.id", True)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

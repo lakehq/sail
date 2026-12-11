@@ -413,7 +413,7 @@ impl LakeSource for DeltaLakeSource {
         path: &str,
         lakehouse_table: Option<LakehouseExecutionContext>,
         _metadata_location: Option<String>,
-        _include_columns: bool,
+        _request: sail_common_datafusion::lakesource::TableMetadataRequest,
     ) -> Result<Option<LakeSourceMetadata>> {
         let table_url = resolve_table_url(path.to_string())?;
         let object_store = ctx

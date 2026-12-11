@@ -19,6 +19,14 @@ use crate::datasource::{
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
 
+/// Catalog information requested from the table format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableMetadataRequest {
+    Properties,
+    Schema,
+    ListColumns,
+}
+
 /// Metadata about an existing lake source needed during logical planning.
 #[derive(Debug, Clone)]
 pub struct LakeSourceMetadata {
@@ -308,7 +316,7 @@ pub trait LakeSource: DataSource {
         _path: &str,
         _lakehouse_table: Option<LakehouseExecutionContext>,
         _metadata_location: Option<String>,
-        _include_columns: bool,
+        _request: TableMetadataRequest,
     ) -> Result<Option<LakeSourceMetadata>> {
         Ok(None)
     }

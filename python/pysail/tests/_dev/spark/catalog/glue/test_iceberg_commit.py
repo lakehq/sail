@@ -130,6 +130,24 @@ def test_glue_create_publishes_materialized_pointer(spark, tmp_path, moto_endpoi
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_glue_iceberg_metadata_scan_option_is_per_read(spark, tmp_path, capsys):
+    table = "test_db.scan_option"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}' "
+            "OPTIONS (metadataAsDataRead 'true')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        spark.table(table).explain()
+        assert "IcebergManifestScanExec" not in capsys.readouterr().out
+        scan = spark.read.option("metadataAsDataRead", True).table(table)
+        scan.explain()
+        assert "IcebergManifestScanExec" in capsys.readouterr().out
+        assert scan.collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_glue_uses_java_metadata_pointer_with_conflicting_alias(spark, tmp_path, moto_endpoint):
     table = "test_db.canonical_pointer"
     key = "canonical_pointer"
