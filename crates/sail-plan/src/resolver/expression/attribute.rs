@@ -38,7 +38,12 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         if is_metadata_column {
-            return Err(PlanError::todo("resolve metadata column"));
+            return match self.resolve_metadata_field(&name, plan_id, schema, state)? {
+                Some((name, expr)) => Ok(NamedExpr::new(vec![name], expr)),
+                None => Err(PlanError::AnalysisError(format!(
+                    "attribute {name:?} is missing from the schema: cannot resolve metadata column"
+                ))),
+            };
         }
         // Lambda parameters shadow columns inside a lambda function body. SQL lambda
         // bodies reference parameters as plain attributes, so the lambda scope stack
@@ -127,6 +132,13 @@ impl PlanResolver<'_> {
         {
             return Ok(NamedExpr::new(vec![name], expr));
         }
+        // Hidden metadata columns (e.g. `_metadata`) are resolved only if no data column matches.
+        if let Some((name, expr)) = self
+            .resolve_metadata_field(&name, plan_id, local_schema, state)
+            .map_err(|error| Self::discard_failed_output(&name, schema, 0, error, state))?
+        {
+            return Ok(NamedExpr::new(vec![name], expr));
+        }
         // Spark resolves literal function names (e.g. `current_date`) that the output does
         // not have to the functions, before missing attributes and outer references.
         if plan_id.is_none() && Self::is_literal_function_name(&name) {
@@ -192,6 +204,15 @@ impl PlanResolver<'_> {
                 }
             }
             match self.resolve_hidden_field(&name, plan_id, input_schema, state) {
+                Ok(Some((name, expr))) => return Ok(NamedExpr::new(vec![name], expr)),
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(Self::discard_failed_output(
+                        &name, schema, index, error, state,
+                    ));
+                }
+            }
+            match self.resolve_metadata_field(&name, plan_id, input_schema, state) {
                 Ok(Some((name, expr))) => return Ok(NamedExpr::new(vec![name], expr)),
                 Ok(None) => {}
                 Err(error) => {
@@ -506,6 +527,52 @@ impl PlanResolver<'_> {
             )));
         }
         Ok(candidates.pop())
+    }
+
+    /// Resolves a reference to a field of a hidden metadata column (e.g. `_metadata.file_name`,
+    /// `t._metadata.file_name`) of the schema. Callers invoke this only if ordinary
+    /// resolution fails, so a data column of the same name takes precedence.
+    fn resolve_metadata_field(
+        &self,
+        name: &spec::ObjectName,
+        plan_id: Option<i64>,
+        schema: &DFSchemaRef,
+        state: &PlanResolverState,
+    ) -> PlanResult<Option<(String, expr::Expr)>> {
+        if !state.has_metadata_fields() {
+            return Ok(None);
+        }
+        for (q, root, inner) in Self::generate_qualified_nested_field_candidates(name.parts()).rev()
+        {
+            let mut fields = schema.iter().filter_map(|(qualifier, field)| {
+                if !qualifier_matches(q.as_ref(), qualifier, self.config.case_sensitive, state) {
+                    return None;
+                }
+                let info = state.get_field_info(field.name()).ok()?;
+                (info.is_metadata()
+                    && info.matches(root.as_ref(), plan_id)
+                    && (!self.config.case_sensitive || info.name() == root.as_ref()))
+                .then_some((qualifier, field, info))
+            });
+            let Some((qualifier, field, info)) = fields.next() else {
+                continue;
+            };
+            if fields.any(|(other_qualifier, _, other)| {
+                other_qualifier != qualifier || other.origin() != info.origin()
+            }) {
+                return Err(PlanError::AnalysisError(format!(
+                    "[AMBIGUOUS_REFERENCE] ambiguous attribute: {name:?}"
+                )));
+            }
+            return Ok(self
+                .resolve_potentially_nested_field(
+                    col((qualifier, field)),
+                    field.data_type(),
+                    inner,
+                )?
+                .map(|expr| (inner.last().unwrap_or(root).as_ref().to_string(), expr)));
+        }
+        Ok(None)
     }
 
     fn resolve_outer_field(

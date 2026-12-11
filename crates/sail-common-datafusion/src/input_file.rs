@@ -3,7 +3,10 @@
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
+use datafusion::arrow::array::{
+    ArrayRef, Int64Array, StringArray, StructArray, TimestampMicrosecondArray,
+};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, SchemaRef, TimeUnit};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion::datasource::physical_plan::{
@@ -138,9 +141,99 @@ impl ScalarUDFImpl for InputFileBlockLengthFunc {
     }
 }
 
+/// Names of the fields of Spark's hidden `_metadata` column of file sources.
+pub const FILE_METADATA_FIELD_PATH: &str = "file_path";
+pub const FILE_METADATA_FIELD_NAME: &str = "file_name";
+pub const FILE_METADATA_FIELD_SIZE: &str = "file_size";
+pub const FILE_METADATA_FIELD_BLOCK_START: &str = "file_block_start";
+pub const FILE_METADATA_FIELD_BLOCK_LENGTH: &str = "file_block_length";
+pub const FILE_METADATA_FIELD_MODIFICATION_TIME: &str = "file_modification_time";
+
+/// Returns the fields of the `_metadata` struct, where the modification time is
+/// a timestamp in the given (session) time zone.
+pub fn file_metadata_fields(time_zone: Option<Arc<str>>) -> Fields {
+    Fields::from(vec![
+        Field::new(FILE_METADATA_FIELD_PATH, DataType::Utf8, false),
+        Field::new(FILE_METADATA_FIELD_NAME, DataType::Utf8, false),
+        Field::new(FILE_METADATA_FIELD_SIZE, DataType::Int64, false),
+        Field::new(FILE_METADATA_FIELD_BLOCK_START, DataType::Int64, false),
+        Field::new(FILE_METADATA_FIELD_BLOCK_LENGTH, DataType::Int64, false),
+        Field::new(
+            FILE_METADATA_FIELD_MODIFICATION_TIME,
+            DataType::Timestamp(TimeUnit::Microsecond, time_zone),
+            false,
+        ),
+    ])
+}
+
+/// A source-dependent function that returns Spark's hidden `_metadata` struct
+/// of the file being read. Like `input_file_name()`, it is evaluated when a file is opened.
+/// The only argument is the (literal) session time zone of the modification time.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct FileMetadataFunc {
+    signature: Signature,
+}
+
+impl Default for FileMetadataFunc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileMetadataFunc {
+    pub const NAME: &'static str = "file_metadata";
+
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::exact(vec![DataType::Utf8], Volatility::Volatile),
+        }
+    }
+}
+
+impl ScalarUDFImpl for FileMetadataFunc {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("file_metadata should be called with return_field_from_args")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let time_zone = match args.scalar_arguments {
+            [Some(ScalarValue::Utf8(Some(time_zone)))] => Arc::<str>::from(time_zone.as_str()),
+            _ => return internal_err!("file_metadata expects a literal time zone argument"),
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Struct(file_metadata_fields(Some(time_zone))),
+            false,
+        )))
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        exec_err!("file_metadata() is source dependent and cannot be evaluated directly")
+    }
+
+    fn placement(&self, _args: &[ExpressionPlacement]) -> ExpressionPlacement {
+        ExpressionPlacement::MoveTowardsLeafNodes
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputFileMetadata {
+    /// The value of `input_file_name()`.
     pub name: String,
+    /// The value of `_metadata.file_path`, which differs from `name` only for local files.
+    pub path: String,
+    /// The value of `_metadata.file_name`.
+    pub file_name: String,
+    pub size: i64,
+    pub modified_micros: i64,
     pub block_start: i64,
     pub block_length: i64,
 }
@@ -185,8 +278,26 @@ impl InputFileMetadata {
                 })?,
             ),
         };
+        let name = name.to_string();
+        // Spark formats local files as `file:///path` in `input_file_name()`,
+        // but as `file:/path` in `_metadata.file_path`.
+        let path = match name.strip_prefix("file:///") {
+            Some(path) => format!("file:/{path}"),
+            None => name.clone(),
+        };
+        let file_name = name.rsplit('/').next().unwrap_or_default().to_string();
         Ok(Self {
-            name: name.to_string(),
+            name,
+            path,
+            file_name,
+            size: i64::try_from(file.object_meta.size).map_err(|_| {
+                datafusion::common::DataFusionError::Execution(format!(
+                    "input file size exceeds i64::MAX for {}",
+                    file.object_meta.location
+                ))
+            })?,
+            // Spark has the millisecond precision of file systems.
+            modified_micros: file.object_meta.last_modified.timestamp_millis() * 1000,
             block_start,
             block_length,
         })
@@ -195,9 +306,32 @@ impl InputFileMetadata {
     pub fn fallback() -> Self {
         Self {
             name: String::new(),
+            path: String::new(),
+            file_name: String::new(),
+            size: -1,
+            modified_micros: 0,
             block_start: -1,
             block_length: -1,
         }
+    }
+
+    /// Returns the single-row `_metadata` struct value.
+    fn file_metadata_value(&self, time_zone: Option<Arc<str>>) -> ScalarValue {
+        let timestamp = TimestampMicrosecondArray::from(vec![self.modified_micros])
+            .with_timezone_opt(time_zone.clone());
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![self.path.as_str()])),
+            Arc::new(StringArray::from(vec![self.file_name.as_str()])),
+            Arc::new(Int64Array::from(vec![self.size])),
+            Arc::new(Int64Array::from(vec![self.block_start])),
+            Arc::new(Int64Array::from(vec![self.block_length])),
+            Arc::new(timestamp),
+        ];
+        ScalarValue::Struct(Arc::new(StructArray::new(
+            file_metadata_fields(time_zone),
+            columns,
+            None,
+        )))
     }
 }
 
@@ -206,6 +340,7 @@ pub fn is_input_file_metadata_function(function: &ScalarUDF) -> bool {
     function.is::<datafusion::functions::core::input_file_name::InputFileNameFunc>()
         || function.is::<InputFileBlockStartFunc>()
         || function.is::<InputFileBlockLengthFunc>()
+        || function.is::<FileMetadataFunc>()
 }
 
 pub fn projection_references_input_file_metadata(projection: &ProjectionExprs) -> bool {
@@ -219,6 +354,7 @@ pub fn expression_references_input_file_metadata(expression: &Arc<dyn PhysicalEx
         expression,
     ) || expr_references_scalar_udf::<InputFileBlockStartFunc>(expression)
         || expr_references_scalar_udf::<InputFileBlockLengthFunc>(expression)
+        || expr_references_scalar_udf::<FileMetadataFunc>(expression)
 }
 
 pub fn rewrite_input_file_metadata_projection(
@@ -257,6 +393,22 @@ pub fn rewrite_input_file_metadata_projection(
             .is_some()
             {
                 Ok(Transformed::yes(Arc::clone(&block_length)))
+            } else if let Some(function) =
+                ScalarFunctionExpr::try_downcast_func::<FileMetadataFunc>(node.as_ref())
+            {
+                let time_zone = match function.args() {
+                    [argument] => match argument.downcast_ref::<Literal>().map(Literal::value) {
+                        Some(ScalarValue::Utf8(Some(time_zone))) => {
+                            Arc::<str>::from(time_zone.as_str())
+                        }
+                        _ => return internal_err!("file_metadata expects a literal time zone"),
+                    },
+                    _ => return internal_err!("file_metadata expects one argument"),
+                };
+                Ok(Transformed::yes(Arc::new(Literal::new(
+                    metadata.file_metadata_value(Some(time_zone)),
+                ))
+                    as Arc<dyn PhysicalExpr>))
             } else {
                 Ok(Transformed::no(node))
             }
@@ -598,6 +750,10 @@ mod tests {
             metadata,
             InputFileMetadata {
                 name: "file:///warehouse/table/part-00000.parquet".to_string(),
+                path: "file:/warehouse/table/part-00000.parquet".to_string(),
+                file_name: "part-00000.parquet".to_string(),
+                size: 4096,
+                modified_micros: metadata.modified_micros,
                 block_start: 0,
                 block_length: 4096,
             }
@@ -619,6 +775,10 @@ mod tests {
             metadata,
             InputFileMetadata {
                 name: "s3://bucket/path/data.parquet".to_string(),
+                path: "s3://bucket/path/data.parquet".to_string(),
+                file_name: "data.parquet".to_string(),
+                size: 4096,
+                modified_micros: metadata.modified_micros,
                 block_start: 1024,
                 block_length: 2048,
             }

@@ -110,7 +110,9 @@ impl PlanResolver<'_> {
             self.rewrite_aggregate(input, expr, vec![], None, false, state)
         } else {
             let (input, expr) = self.rewrite_projection::<ExistsRewriter>(input, expr, state)?;
-            let expr = self.rewrite_named_expressions(expr, state)?;
+            let mut expr = self.rewrite_named_expressions(expr, state)?;
+            // Hidden metadata fields (e.g. `_metadata`) pass through the projection.
+            expr.extend(Self::metadata_field_columns(input.schema(), state));
             Ok(LogicalPlan::Projection(Projection::try_new(
                 expr,
                 Arc::new(input),
@@ -507,7 +509,8 @@ impl PlanResolver<'_> {
                 ));
             };
             let info = state.get_field_info(column.name())?;
-            if info.is_hidden() && !qualified {
+            // Metadata fields are never part of a wildcard, even a qualified one.
+            if info.is_metadata() || (info.is_hidden() && !qualified) {
                 return Ok(None);
             }
             Ok(Some(NamedExpr::new(
