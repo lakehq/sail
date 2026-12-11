@@ -681,3 +681,92 @@ def test_row_level_mor_update_rebases_over_concurrent_rewrite_position_delete_fi
         assert rows == [(1, 11, "p1"), (4, 40, "p1")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_row_level_mor_update_conflicts_with_concurrent_full_overwrite(
+    spark: SparkSession,
+    tmp_path: Path,
+) -> None:
+    """Stale MoR UPDATE under snapshot isolation must conflict with a concurrent full-table INSERT OVERWRITE."""
+    table_name = "iceberg_mor_upd_vs_full_overwrite"
+    location = escape_sql_string_literal(str(tmp_path / table_name))
+    gate_arrived = tmp_path / f"{table_name}_arrived"
+    gate_release = tmp_path / f"{table_name}_release"
+    udf_name = f"gate_{table_name}"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val BIGINT, part STRING)
+        USING iceberg
+        PARTITIONED BY (part)
+        LOCATION '{location}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.update.mode' = 'merge-on-read',
+            'write.update.isolation-level' = 'snapshot'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 10, 'p1'), (2, 20, 'p2')")
+        _register_gate_udf(spark, udf_name, str(gate_arrived), str(gate_release))
+
+        error = _run_gated_concurrent_sql(
+            lambda: spark.sql(f"UPDATE {table_name} SET val = {udf_name}(val) + 1 WHERE part = 'p1'").collect(),
+            lambda: spark.sql(f"INSERT OVERWRITE {table_name} VALUES (99, 999, 'p9')").collect(),
+            gate_arrived,
+            gate_release,
+        )
+
+        assert error is not None, "Stale MoR UPDATE must conflict with concurrent full-table INSERT OVERWRITE"
+        assert "conflict" in str(error).lower(), f"unexpected error: {error}"
+        rows = sorted((r["id"], r["val"], r["part"]) for r in spark.table(table_name).collect())
+        assert rows == [(99, 999, "p9")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_row_level_serializable_update_not_downgraded_by_concurrent_alter_property(
+    spark: SparkSession,
+    tmp_path: Path,
+) -> None:
+    """A planned serializable UPDATE must keep serializable isolation even if table properties change mid-flight."""
+    table_name = "iceberg_upd_iso_captured_at_plan"
+    location = escape_sql_string_literal(str(tmp_path / table_name))
+    gate_arrived = tmp_path / f"{table_name}_arrived"
+    gate_release = tmp_path / f"{table_name}_release"
+    udf_name = f"gate_{table_name}"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val BIGINT, part STRING)
+        USING iceberg
+        PARTITIONED BY (part)
+        LOCATION '{location}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.update.isolation-level' = 'serializable'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 10, 'p1')")
+        _register_gate_udf(spark, udf_name, str(gate_arrived), str(gate_release))
+
+        def alter_and_insert() -> None:
+            spark.sql(f"ALTER TABLE {table_name} SET TBLPROPERTIES ('write.update.isolation-level' = 'snapshot')")
+            spark.sql(f"INSERT INTO {table_name} VALUES (2, 20, 'p1')")
+
+        error = _run_gated_concurrent_sql(
+            lambda: spark.sql(f"UPDATE {table_name} SET val = {udf_name}(val) + 1 WHERE part = 'p1'").collect(),
+            alter_and_insert,
+            gate_arrived,
+            gate_release,
+        )
+
+        assert error is not None, "Planned serializable UPDATE must not downgrade after concurrent ALTER TABLE"
+        assert "conflict" in str(error).lower(), f"unexpected error: {error}"
+        rows = sorted((r["id"], r["val"], r["part"]) for r in spark.table(table_name).collect())
+        assert rows == [(1, 10, "p1"), (2, 20, "p1")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")

@@ -388,10 +388,14 @@ fn build_row_level_conflict_validation(
             }
         }
     };
-    Ok(RowLevelConflictValidation::new(
+    let isolation_level = crate::operations::conflict::IsolationLevel::for_command(
+        &table_meta.properties,
         node.command(),
-        conflict_detection_filter,
-    ))
+    )?;
+    Ok(
+        RowLevelConflictValidation::new(node.command(), conflict_detection_filter)
+            .with_isolation_level(isolation_level),
+    )
 }
 
 fn ensure_current_row_level_mode(table: &Table, node: &RowLevelWriteNode) -> Result<()> {

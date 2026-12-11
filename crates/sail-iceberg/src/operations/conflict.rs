@@ -642,6 +642,7 @@ pub(crate) async fn validate_row_level_conflict(
         .collect();
 
     validate_deleted_data_files(store_ctx, &intervening, &touched_data_files).await?;
+    validate_touched_data_files_live(store_ctx, table_meta, target, &touched_data_files).await?;
 
     if changes.snapshot_update_kind == SnapshotUpdateKind::RowDelta {
         // Matches Apache Iceberg SparkPositionDeltaWrite + BaseRowDelta:
@@ -739,6 +740,61 @@ pub(crate) async fn validate_deleted_data_files(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Verify that every data file removed or referenced by this operation is still live in the
+/// current target snapshot. This catches concurrent full-table overwrites or truncates that drop
+/// parent data manifests without writing `ManifestStatus::Deleted` entries.
+async fn validate_touched_data_files_live(
+    store_ctx: &StoreContext,
+    table_meta: &TableMetadata,
+    target: &crate::wap::SnapshotCommitTarget,
+    touched_data_files: &HashSet<&str>,
+) -> Result<()> {
+    if touched_data_files.is_empty() {
+        return Ok(());
+    }
+    let mut remaining: HashSet<&str> = touched_data_files.iter().copied().collect();
+    let Some(current) = crate::wap::target_snapshot(table_meta, target)? else {
+        let mut missing: Vec<&str> = remaining.into_iter().collect();
+        missing.sort_unstable();
+        return plan_err!(
+            "Iceberg commit conflict: data file '{}' is no longer live in empty table",
+            missing[0]
+        );
+    };
+    if !current.manifest_list().is_empty() || current.manifests().is_some() {
+        let manifest_list = load_snapshot_manifest_list(store_ctx, current).await?;
+        for manifest_file in manifest_list.into_entries() {
+            if manifest_file.content != ManifestContentType::Data {
+                continue;
+            }
+            if manifest_file.added_files_count == Some(0)
+                && manifest_file.existing_files_count == Some(0)
+            {
+                continue;
+            }
+            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+            for entry in &manifest.entries {
+                if entry.status != ManifestStatus::Deleted {
+                    remaining.remove(entry.data_file.file_path.as_str());
+                    if remaining.is_empty() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        let mut missing: Vec<&str> = remaining.into_iter().collect();
+        missing.sort_unstable();
+        return plan_err!(
+            "Iceberg commit conflict: data file '{}' is no longer live in snapshot {}",
+            missing[0],
+            current.snapshot_id
+        );
     }
     Ok(())
 }
