@@ -50,13 +50,19 @@ impl JobTopology {
         for (s, stage) in graph.stages().iter().enumerate() {
             for input in &stage.inputs {
                 stages[input.stage].consumers.push(s);
-                // A stage that waits for the split points of a range shuffle reads the
-                // stages that run before them once they have run, as a blocking input.
-                if matches!(&graph.stages()[input.stage].mode, OutputMode::Pipelined)
-                    && !graph.reads_after_range_split_points(input.stage, s)
+                // A stage that reads across a phase cut (range-shuffle split points or an execution
+                // barrier) reads upstream stages once they have run, as a blocking input.
+                if matches!(
+                    graph.stages().get(input.stage).map(|stage| &stage.mode),
+                    Some(OutputMode::Pipelined)
+                ) && !graph.reads_after_phase_cut(input.stage, s)
                 {
-                    pipelined_adjacency[s].push(input.stage);
-                    pipelined_adjacency[input.stage].push(s);
+                    if let Some(adj) = pipelined_adjacency.get_mut(s) {
+                        adj.push(input.stage);
+                    }
+                    if let Some(adj) = pipelined_adjacency.get_mut(input.stage) {
+                        adj.push(s);
+                    }
                 }
             }
         }
@@ -213,7 +219,86 @@ impl JobTopology {
                         }
                     }
                 }
+                for barrier in graph.barriers() {
+                    if !barrier.waits(task.stage) {
+                        continue;
+                    }
+                    let Some(precondition_stage) = graph.stages().get(barrier.precondition) else {
+                        return Err(ExecutionError::InternalError(format!(
+                            "barrier precondition stage {} out of bounds",
+                            barrier.precondition
+                        )));
+                    };
+                    let precondition_partitions = precondition_stage
+                        .plan
+                        .output_partitioning()
+                        .partition_count();
+                    for p in 0..precondition_partitions {
+                        let Some(&d) = task_to_region.get(&TaskTopology {
+                            stage: barrier.precondition,
+                            partition: p,
+                        }) else {
+                            return Err(ExecutionError::InternalError(format!(
+                                "missing task region for barrier precondition stage {} partition {p}",
+                                barrier.precondition
+                            )));
+                        };
+                        if d == r {
+                            return Err(ExecutionError::InternalError(format!(
+                                "task region {r} straddles barrier precondition stage {} and dependent stage {}",
+                                barrier.precondition, task.stage
+                            )));
+                        }
+                        region.dependencies.insert(d);
+                    }
+                }
             }
+        }
+
+        let num_regions = regions.len();
+        let mut in_degree = vec![0usize; num_regions];
+        let mut dependents = vec![Vec::<usize>::new(); num_regions];
+        for (r, region) in regions.iter().enumerate() {
+            if let Some(deg) = in_degree.get_mut(r) {
+                *deg = region.dependencies.len();
+            }
+            for &dep in &region.dependencies {
+                if dep == r {
+                    return Err(ExecutionError::InternalError(format!(
+                        "task region {r} depends on itself"
+                    )));
+                }
+                let Some(list) = dependents.get_mut(dep) else {
+                    return Err(ExecutionError::InternalError(format!(
+                        "task region {r} has out-of-bounds dependency {dep}"
+                    )));
+                };
+                list.push(r);
+            }
+        }
+        let mut ready: VecDeque<usize> = in_degree
+            .iter()
+            .enumerate()
+            .filter_map(|(r, &deg)| (deg == 0).then_some(r))
+            .collect();
+        let mut visited_regions = 0usize;
+        while let Some(u) = ready.pop_front() {
+            visited_regions = visited_regions.saturating_add(1);
+            if let Some(next_regions) = dependents.get(u) {
+                for &v in next_regions {
+                    if let Some(deg) = in_degree.get_mut(v) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.push_back(v);
+                        }
+                    }
+                }
+            }
+        }
+        if visited_regions != num_regions {
+            return Err(ExecutionError::InternalError(
+                "task region dependencies must not contain cycles".to_string(),
+            ));
         }
 
         Ok(Self {

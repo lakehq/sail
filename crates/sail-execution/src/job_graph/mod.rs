@@ -44,6 +44,8 @@ pub struct JobGraph {
     options: JobGraphOptions,
     /// The range shuffles of the job, in the order of their writer stages.
     range_shuffles: Vec<RangeShuffle>,
+    /// The execution barriers of the job, ordered by precondition stage index.
+    barriers: Vec<StageBarrier>,
 }
 
 /// A range shuffle, whose channels are the partitions of Spark's `RangePartitioner` for
@@ -80,23 +82,112 @@ impl RangeShuffle {
         }
     }
 
-    /// Finds the stages that run before and after the split points, once all stages are
-    /// planned. The stages are in topological order.
-    pub(crate) fn find_stages(&mut self, stages: &[Stage]) {
+    /// Finds the stages that run before and after the split points, once all stages and
+    /// barriers are planned. The stages are in topological order of their data inputs.
+    pub(crate) fn find_stages(&mut self, stages: &[Stage], barriers: &[StageBarrier]) {
         let mut before = vec![false; stages.len()];
         let mut pending = vec![self.split_points];
         while let Some(stage) = pending.pop() {
-            if !before[stage] {
-                before[stage] = true;
-                pending.extend(stages[stage].inputs.iter().map(|input| input.stage));
+            if let Some(visited) = before.get_mut(stage)
+                && !*visited
+            {
+                *visited = true;
+                if let Some(s) = stages.get(stage) {
+                    pending.extend(s.inputs.iter().map(|input| input.stage));
+                }
+                pending.extend(
+                    barriers
+                        .iter()
+                        .filter(|barrier| barrier.waits(stage))
+                        .map(|barrier| barrier.precondition),
+                );
             }
         }
         let mut after = vec![false; stages.len()];
         for (s, stage) in stages.iter().enumerate() {
-            after[s] = s == self.writer || stage.inputs.iter().any(|input| after[input.stage]);
+            let waits = s == self.writer
+                || stage
+                    .inputs
+                    .iter()
+                    .any(|input| after.get(input.stage).copied().unwrap_or(false));
+            if let Some(slot) = after.get_mut(s) {
+                *slot = waits;
+            }
         }
         self.before = before;
         self.after = after;
+    }
+
+    /// Whether `stage` waits for the split points of this range shuffle.
+    pub fn waits(&self, stage: usize) -> bool {
+        self.after.get(stage).copied().unwrap_or(false)
+    }
+
+    /// Whether `producer` runs before the split points of this range shuffle while
+    /// `consumer` runs outside that pre-split-points set.
+    pub fn separates(&self, producer: usize, consumer: usize) -> bool {
+        self.before.get(producer).copied().unwrap_or(false)
+            && !self.before.get(consumer).copied().unwrap_or(true)
+    }
+}
+
+/// An execution barrier founded on a precondition stage that must succeed before its
+/// dependent stages are scheduled.
+///
+/// The precondition stage and all stages it transitively depends on run before the
+/// barrier. Any stage outside `before` that reads a stage in `before` reads its
+/// buffered output after the producer finishes, so no task region straddles the cut.
+#[derive(Debug, Clone)]
+pub struct StageBarrier {
+    /// The precondition stage whose completion unlocks `after`.
+    pub precondition: usize,
+    /// For each stage, whether it is `precondition` or a stage that `precondition`
+    /// transitively depends on (via data inputs or other barriers).
+    before: Vec<bool>,
+    /// For each stage, whether it waits for `precondition` to succeed.
+    after: Vec<bool>,
+}
+
+impl StageBarrier {
+    pub(crate) fn try_new(
+        precondition: usize,
+        before: Vec<bool>,
+        after: Vec<bool>,
+    ) -> ExecutionResult<Self> {
+        if before.len() != after.len() || precondition >= before.len() {
+            return Err(ExecutionError::InternalError(format!(
+                "invalid stage barrier for precondition stage {precondition} across {} stages",
+                before.len()
+            )));
+        }
+        if !before.get(precondition).copied().unwrap_or(false) {
+            return Err(ExecutionError::InternalError(format!(
+                "stage barrier precondition {precondition} must belong to its own before set"
+            )));
+        }
+        for (s, (&is_before, &is_after)) in before.iter().zip(&after).enumerate() {
+            if is_before && is_after {
+                return Err(ExecutionError::InternalError(format!(
+                    "stage {s} cannot both precede and wait for barrier precondition {precondition}"
+                )));
+            }
+        }
+        Ok(Self {
+            precondition,
+            before,
+            after,
+        })
+    }
+
+    /// Whether `stage` must wait for `self.precondition` to succeed.
+    pub fn waits(&self, stage: usize) -> bool {
+        self.after.get(stage).copied().unwrap_or(false)
+    }
+
+    /// Whether `producer` runs before this barrier cut while `consumer` runs outside it.
+    pub fn separates(&self, producer: usize, consumer: usize) -> bool {
+        self.before.get(producer).copied().unwrap_or(false)
+            && !self.before.get(consumer).copied().unwrap_or(true)
     }
 }
 
@@ -119,17 +210,47 @@ impl JobGraph {
 
     /// Whether the stage waits for the split points of the given range shuffle.
     pub fn waits_for_range_shuffle(&self, stage: usize, shuffle: usize) -> bool {
-        self.range_shuffles[shuffle].after[stage]
+        self.range_shuffles
+            .get(shuffle)
+            .is_some_and(|range_shuffle| range_shuffle.waits(stage))
     }
 
     /// Whether the consumer stage reads the producer stage only after the producer has
     /// run, since the producer runs before the split points of a range shuffle and the
-    /// consumer waits for them. The stages are then not pipelined, and the producer keeps
-    /// its output until the consumer reads it.
+    /// consumer runs outside that pre-split-points cut.
     pub fn reads_after_range_split_points(&self, producer: usize, consumer: usize) -> bool {
         self.range_shuffles
             .iter()
-            .any(|shuffle| shuffle.before[producer] && !shuffle.before[consumer])
+            .any(|shuffle| shuffle.separates(producer, consumer))
+    }
+
+    pub fn barriers(&self) -> &[StageBarrier] {
+        &self.barriers
+    }
+
+    /// Precondition stages that `stage` must wait for, in ascending stage order.
+    pub fn stage_preconditions(&self, stage: usize) -> Vec<usize> {
+        self.barriers
+            .iter()
+            .filter(|barrier| barrier.waits(stage))
+            .map(|barrier| barrier.precondition)
+            .collect()
+    }
+
+    /// Whether `consumer` reads `producer` across an execution barrier cut (`producer`
+    /// runs in or before a barrier precondition while `consumer` runs outside that cut).
+    pub fn reads_after_barrier(&self, producer: usize, consumer: usize) -> bool {
+        self.barriers
+            .iter()
+            .any(|barrier| barrier.separates(producer, consumer))
+    }
+
+    /// Whether `consumer` reads `producer` only after `producer` has completed across a
+    /// phase cut (range-shuffle split-point resolution or an execution barrier), rather
+    /// than pipelining concurrently in the same task region.
+    pub fn reads_after_phase_cut(&self, producer: usize, consumer: usize) -> bool {
+        self.reads_after_range_split_points(producer, consumer)
+            || self.reads_after_barrier(producer, consumer)
     }
 
     /// Gives the range shuffle its number of partitions, and changes the partitions of the
@@ -235,31 +356,51 @@ impl JobGraph {
         Ok(changed)
     }
 
-    /// Get the required number of output replicas for the given stage.
+    /// Get the required number of output replicas for a single attempt of each consumer.
+    #[cfg(test)]
     pub fn replicas(&self, stage: usize) -> usize {
+        self.replicas_with_max_attempts(stage, 1)
+    }
+
+    /// Get the required number of output replicas for the given stage, accounting for up
+    /// to `task_max_attempts` attempts of downstream consumer task regions that read across
+    /// a non-pipelined phase cut without re-running `stage`.
+    pub fn replicas_with_max_attempts(&self, stage: usize, task_max_attempts: usize) -> usize {
+        let max_attempts = task_max_attempts.max(1);
         let replicas = self
             .stages
             .iter()
-            .flat_map(|x| {
+            .enumerate()
+            .flat_map(|(r, x)| {
                 x.inputs
                     .iter()
-                    .filter(|input| input.stage == stage)
-                    .map(|input| match input.mode {
-                        InputMode::Forward | InputMode::Shuffle | InputMode::Rescale { .. } => 1,
-                        InputMode::Merge | InputMode::Broadcast => {
-                            x.plan.output_partitioning().partition_count()
-                        }
+                    .filter(move |input| input.stage == stage)
+                    .map(move |input| {
+                        let attempts = if self.reads_after_phase_cut(stage, r) {
+                            max_attempts
+                        } else {
+                            1
+                        };
+                        let base = match input.mode {
+                            InputMode::Forward | InputMode::Shuffle | InputMode::Rescale { .. } => {
+                                1
+                            }
+                            InputMode::Merge | InputMode::Broadcast => {
+                                x.plan.output_partitioning().partition_count()
+                            }
+                        };
+                        base.saturating_mul(attempts)
                     })
             })
-            .sum::<usize>();
-        // The driver reads the split points of a range shuffle for their number.
+            .fold(0usize, usize::saturating_add);
+        // The driver reads the split points of a range shuffle once for their number.
         let driver_reads = self
             .range_shuffles
             .iter()
             .filter(|shuffle| shuffle.split_points == stage)
             .count();
         // ensure one replica for final stages for the job output
-        (replicas + driver_reads).max(1)
+        replicas.saturating_add(driver_reads).max(1)
     }
 
     /// Whether the tasks of the given stage wait for the readers of their output
@@ -270,8 +411,8 @@ impl JobGraph {
     /// case when the output is the result of the job, which is read at the pace of
     /// the client, when the output is read in full by several tasks or stages, or when
     /// the output is merged in order, so that the reader decides which producer it
-    /// reads next, or when the reader runs after the stage, which happens for a stage
-    /// that runs before the split points of a range shuffle that the reader waits for.
+    /// reads next, or when the reader runs after the stage across a phase cut (such as
+    /// range-shuffle split-point resolution or an execution barrier).
     /// Besides, the tasks of the reading stage must read all the inputs of the stage in a
     /// fixed order.
     pub fn bounded_output(&self, stage: usize) -> bool {
@@ -282,7 +423,7 @@ impl JobGraph {
                 .map(move |input| (r, reader, input))
         });
         match (readers.next(), readers.next()) {
-            (Some((r, _, _)), None) if self.reads_after_range_split_points(stage, r) => false,
+            (Some((r, _, _)), None) if self.reads_after_phase_cut(stage, r) => false,
             (Some((_, reader, input)), None) => match input.mode {
                 InputMode::Forward | InputMode::Shuffle | InputMode::Rescale { .. } => {
                     reads_inputs_in_fixed_order(&reader.plan)
@@ -334,6 +475,18 @@ impl fmt::Display for JobGraph {
                     .collect::<Vec<_>>()
                     .join(", ")
             )?;
+            let preconditions = self.stage_preconditions(i);
+            if !preconditions.is_empty() {
+                writeln!(
+                    f,
+                    "preconditions=[{}]",
+                    preconditions
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )?;
+            }
             if !stage.group.is_empty() {
                 writeln!(f, "group={}", stage.group)?;
             }
