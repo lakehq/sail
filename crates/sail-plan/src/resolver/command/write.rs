@@ -1870,7 +1870,12 @@ impl PlanResolver<'_> {
                                     "failed to infer metadata for table `{table:?}` from format `{format}`: {e}",
                                 ))
                             })?;
-                        if columns.is_empty() {
+                        if columns.is_empty()
+                            || (format.eq_ignore_ascii_case("iceberg")
+                                && manager
+                                    .catalog_capabilities(&lakehouse_table.catalog_provider_id.0)?
+                                    .contains(&LakehouseCapability::IcebergTableDisplay))
+                        {
                             columns =
                                 Self::table_columns_from_format_schema(metadata.schema.as_ref());
                         } else {

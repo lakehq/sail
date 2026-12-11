@@ -8,6 +8,33 @@ use serde::{Deserialize, Serialize};
 use crate::array::serde::ArrowSerializer;
 use crate::catalog::{DatabaseStatus, FunctionStatus, TableColumnStatus, TableStatus};
 
+/// The table identity is available even if its catalog metadata cannot be loaded.
+pub struct TableListing {
+    pub name: String,
+    pub catalog: Option<String>,
+    pub namespace: Vec<String>,
+    pub description: Option<String>,
+    pub table_type: Option<String>,
+    pub is_temporary: bool,
+}
+
+impl TableListing {
+    pub fn from_status(status: TableStatus, resolved: bool) -> Self {
+        Self {
+            name: status.name,
+            catalog: status.catalog,
+            namespace: status.database,
+            description: if resolved {
+                status.kind.comment()
+            } else {
+                None
+            },
+            table_type: resolved.then(|| status.kind.type_name().to_owned()),
+            is_temporary: status.kind.is_temporary(),
+        }
+    }
+}
+
 /// A trait for displaying catalog objects in a structured format.
 /// This is useful for defining output schemas and producing outputs
 /// for various SQL catalog commands.
@@ -22,7 +49,7 @@ pub trait CatalogObjectDisplay {
 
     fn database(status: DatabaseStatus) -> Self::Database;
 
-    fn table(status: TableStatus) -> Self::Table;
+    fn table(status: TableListing) -> Self::Table;
 
     fn table_column(status: TableColumnStatus) -> Self::TableColumn;
 
@@ -39,7 +66,7 @@ pub trait CatalogDisplay: Send + Sync {
     fn bools(&self) -> Box<dyn OutputDisplay<bool>>;
     fn strings(&self) -> Box<dyn OutputDisplay<String>>;
     fn catalogs(&self) -> Box<dyn OutputDisplay<String>>;
-    fn tables(&self) -> Box<dyn OutputDisplay<TableStatus>>;
+    fn tables(&self) -> Box<dyn OutputDisplay<TableListing>>;
     fn databases(&self) -> Box<dyn OutputDisplay<DatabaseStatus>>;
     fn table_columns(&self) -> Box<dyn OutputDisplay<TableColumnStatus>>;
     fn functions(&self) -> Box<dyn OutputDisplay<FunctionStatus>>;
@@ -112,8 +139,8 @@ where
         ))
     }
 
-    fn tables(&self) -> Box<dyn OutputDisplay<TableStatus>> {
-        Box::new(<MappedOutputDisplay<TableStatus, D::Table, _>>::new(
+    fn tables(&self) -> Box<dyn OutputDisplay<TableListing>> {
+        Box::new(<MappedOutputDisplay<TableListing, D::Table, _>>::new(
             D::table,
         ))
     }

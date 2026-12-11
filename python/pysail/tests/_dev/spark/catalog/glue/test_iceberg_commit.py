@@ -83,6 +83,38 @@ def _current_schema_field_names(metadata: dict) -> list[str]:
     return [field["name"] for field in current_schema["fields"]]
 
 
+def test_list_tables_keeps_entries_with_unreadable_metadata(spark, moto_endpoint, tmp_path):
+    database = "glue_listing_db"
+    spark.sql(f"CREATE DATABASE {database}")
+    try:
+        for table in ["healthy", "unreadable"]:
+            location = (tmp_path / table).as_uri()
+            spark.sql(f"CREATE TABLE {database}.{table} (id INT) USING iceberg LOCATION '{location}' COMMENT '{table}'")
+        params = _glue_parameters(moto_endpoint, database, "unreadable")
+        params["metadata_location"] = (tmp_path / "missing.metadata.json").as_uri()
+        _update_glue_parameters(moto_endpoint, database, "unreadable", params)
+
+        rows = {t.name: t for t in spark.catalog.listTables(database)}
+        assert rows["healthy"].description == "healthy"
+        assert rows["unreadable"].description is None
+        assert rows["unreadable"].tableType is None
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+def test_positional_insert_follows_iceberg_schema_order(spark, moto_endpoint, tmp_path):
+    table = "test_db.variant_first"
+    try:
+        spark.sql(f"CREATE TABLE {table} (v VARIANT, id INT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+        stored = _glue_client(moto_endpoint).get_table(DatabaseName="test_db", Name="variant_first")["Table"]
+        assert [c["Type"] for c in stored["StorageDescriptor"]["Columns"]] == ["variant", "int"]
+        spark.sql(f"INSERT INTO {table} SELECT parse_json('42'), 7")
+        row = spark.sql(f"SELECT to_json(v) AS value, id FROM {table}").first()
+        assert (row.value, row.id) == ("42", 7)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_expiration_rejects_glue_without_mutation(spark, moto_endpoint, tmp_path):
     database = "glue_expiration_db"
     name = f"{database}.items"

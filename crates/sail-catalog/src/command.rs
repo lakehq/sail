@@ -6,6 +6,7 @@ use datafusion::execution::TaskContext;
 use sail_cache::scope::{ListingCacheInvalidation, ListingCacheScope};
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
+use sail_common_datafusion::catalog::display::TableListing;
 use sail_common_datafusion::catalog::{
     FunctionStatus, LakehouseExecutionContext, LakehouseOperation, TableAccessCleanupGuard,
     TableKind,
@@ -724,7 +725,9 @@ impl CatalogCommand {
                 // We are supposed to return an error if the table or view does not exist.
                 let mut row = manager.get_table_or_view(&table).await?;
                 hydrate_lakehouse_table_metadata(ctx, manager, &mut row, false).await?;
-                display.tables().to_record_batch(vec![row])?
+                display
+                    .tables()
+                    .to_record_batch(vec![TableListing::from_status(row, true)])?
             }
             CatalogCommand::ShowTables { database, pattern } => {
                 let rows = manager
@@ -781,19 +784,42 @@ impl CatalogCommand {
                 ArrowSerializer::default().build_record_batch(&rows)?
             }
             CatalogCommand::ListTables { database, pattern } => {
-                let mut rows = manager
+                let rows = manager
                     .list_tables_and_views(&database, pattern.as_deref())
                     .await?;
-                for row in &mut rows {
-                    hydrate_lakehouse_table_metadata(ctx, manager, row, false).await?;
+                let mut tables = Vec::with_capacity(rows.len());
+                for mut row in rows {
+                    let resolved = match hydrate_lakehouse_table_metadata(
+                        ctx, manager, &mut row, false,
+                    )
+                    .await
+                    {
+                        Ok(()) => true,
+                        Err(CatalogError::NotFound(
+                            CatalogObject::Table | CatalogObject::View,
+                            _,
+                        )) => continue,
+                        Err(error) => {
+                            log::warn!(
+                                "Unable to resolve table {}. Returning partial listing: {error}",
+                                row.name
+                            );
+                            false
+                        }
+                    };
+                    tables.push(TableListing::from_status(row, resolved));
                 }
-                display.tables().to_record_batch(rows)?
+                display.tables().to_record_batch(tables)?
             }
             CatalogCommand::ListViews { database, pattern } => {
                 let rows = manager
                     .list_views_and_temporary_views(&database, pattern.as_deref())
                     .await?;
-                display.tables().to_record_batch(rows)?
+                display.tables().to_record_batch(
+                    rows.into_iter()
+                        .map(|row| TableListing::from_status(row, true))
+                        .collect(),
+                )?
             }
             CatalogCommand::DropTable { table, options } => {
                 // Gate the pre-drop lookup on an active listing cache so default
@@ -2194,7 +2220,7 @@ mod tests {
             }
         }
 
-        fn table(status: TableStatus) -> Self::Table {
+        fn table(status: TableListing) -> Self::Table {
             TestCatalogOutput { value: status.name }
         }
 
@@ -3664,7 +3690,7 @@ mod tests {
                 }
             }
 
-            fn table(status: TableStatus) -> Self::Table {
+            fn table(status: TableListing) -> Self::Table {
                 TestCatalogOutput { value: status.name }
             }
 
