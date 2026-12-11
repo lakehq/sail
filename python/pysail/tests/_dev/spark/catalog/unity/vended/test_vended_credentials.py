@@ -173,7 +173,7 @@ def test_vended_credentials_are_replaced_before_they_expire(
             _, sent = _usage(vended_storage, prefix, mark)
             keys = {x[3] for x in sent}
             # The session keeps the credential that it has until the new one arrives.
-            if first[0][0] not in keys or time.monotonic() > deadline:
+            if (keys and first[0][0] not in keys) or time.monotonic() > deadline:
                 break
             time.sleep(1)
         assert keys
@@ -213,7 +213,12 @@ def test_split_rbac_warm_read_survives_declined_explain_insert_and_check_constra
             read_write_override=_FORBIDDEN_403,
             strip_table_constraints_from_metadata=True,
         ) as proxy,
-        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as proxy_remote,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            extra_envs={"SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none"},
+        ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
     ):
         session = sessions.create()
@@ -261,7 +266,12 @@ def test_split_rbac_cold_explain_insert_preserves_check_constraints_via_read_fal
             read_write_override=_FORBIDDEN_403,
             strip_table_constraints_from_metadata=True,
         ) as proxy,
-        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as proxy_remote,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            extra_envs={"SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none"},
+        ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
     ):
         session = sessions.create()
@@ -312,6 +322,7 @@ def test_split_rbac_warm_read_preserves_secondary_s3_endpoint_after_write_declin
             mode=sail_mode,
             aws_endpoint=ambient_proxy.endpoint,
             ambient_credentials=("invalid-ambient-key", "invalid-ambient-secret"),
+            extra_envs={"SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none"},
         ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
     ):
@@ -347,7 +358,12 @@ def test_cold_insert_decline_does_not_poison_subsequent_select(
 
     with (
         unity_rbac_proxy(vended_unity_url, read_write_override=_FORBIDDEN_403) as proxy,
-        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as proxy_remote,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            extra_envs={"SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none"},
+        ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
     ):
         session = sessions.create()
@@ -496,7 +512,12 @@ def test_split_rbac_write_escalation_direct_rw_and_negative_cache_invalidation(
 
     with (
         unity_rbac_proxy(vended_unity_url) as proxy,
-        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as proxy_remote,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            extra_envs={"SAIL_PARQUET__FILE_RANGE_CACHE__TYPE": "none"},
+        ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
     ):
         session = sessions.create()
