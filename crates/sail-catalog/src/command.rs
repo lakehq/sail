@@ -6,6 +6,7 @@ use datafusion::execution::TaskContext;
 use sail_cache::scope::{ListingCacheInvalidation, ListingCacheScope};
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
+use sail_common_datafusion::catalog::iceberg::is_table_description_or_location;
 use sail_common_datafusion::catalog::{
     FunctionStatus, LakehouseExecutionContext, LakehouseOperation, TableAccessCleanupGuard,
     TableKind,
@@ -1673,6 +1674,17 @@ async fn prepare_create_table_storage_metadata(
     let created_metadata = metadata.created_metadata;
     if options.columns.is_empty() {
         if let Some(schema) = metadata.schema {
+            if options.format.eq_ignore_ascii_case("iceberg") {
+                // Registration describes the existing metadata without changing the table.
+                options.comment = metadata
+                    .properties
+                    .iter()
+                    .find(|(key, _)| key == "comment")
+                    .map(|(_, value)| value.clone());
+                options
+                    .properties
+                    .retain(|(key, _)| !is_table_description_or_location(key));
+            }
             options.columns = schema
                 .fields()
                 .iter()

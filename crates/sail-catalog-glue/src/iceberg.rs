@@ -12,7 +12,7 @@ use sail_catalog::provider::{
 };
 use sail_common_datafusion::catalog::TableStatus;
 use sail_common_datafusion::catalog::iceberg::{
-    ICEBERG_TABLE_TYPE_KEY, is_iceberg_table_properties,
+    ICEBERG_TABLE_TYPE_KEY, WRITE_LOCATION_PROPERTIES, is_iceberg_table_properties,
 };
 
 use crate::GlueCatalogProvider;
@@ -27,15 +27,6 @@ pub(crate) const ICEBERG_FIELD_OPTIONAL_KEY: &str = "iceberg.field.optional";
 pub(crate) const ICEBERG_FIELD_CURRENT_KEY: &str = "iceberg.field.current";
 pub(crate) const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
 
-/// Iceberg table properties mapped to Glue `StorageDescriptor.AdditionalLocations`
-/// matching `IcebergToGlueConverter.ADDITIONAL_LOCATION_PROPERTIES`.
-pub(crate) const ADDITIONAL_LOCATION_PROPERTIES: &[&str] = &[
-    "write.data.path",
-    "write.metadata.path",
-    "write.object-storage.path",
-    "write.folder-storage.path",
-];
-
 pub(crate) fn is_iceberg_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
     parameters.is_some_and(|props| {
         is_iceberg_table_properties(
@@ -49,7 +40,7 @@ pub(crate) fn is_iceberg_parameters(parameters: Option<&HashMap<String, String>>
 pub(crate) fn extract_additional_locations(parameters: &HashMap<String, String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut locations = Vec::new();
-    for key in ADDITIONAL_LOCATION_PROPERTIES {
+    for key in WRITE_LOCATION_PROPERTIES {
         if let Some(value) = parameters.get(*key)
             && !value.is_empty()
             && seen.insert(value.as_str())

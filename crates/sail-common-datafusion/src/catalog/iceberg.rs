@@ -14,6 +14,18 @@ pub const ICEBERG_METADATA_LOCATION_UNDERSCORE_KEY: &str =
 pub const ICEBERG_METADATA_LOCATION_KEYS: &[&str] = managed::METADATA_LOCATION_KEYS;
 pub const ICEBERG_PREVIOUS_METADATA_LOCATION_KEY: &str = managed::PREVIOUS_METADATA_LOCATION_KEY;
 
+/// Iceberg location properties mirrored in a Glue storage descriptor.
+pub const WRITE_LOCATION_PROPERTIES: &[&str] = &[
+    "write.data.path",
+    "write.metadata.path",
+    "write.object-storage.path",
+    "write.folder-storage.path",
+];
+
+pub fn is_table_description_or_location(key: &str) -> bool {
+    key == "comment" || WRITE_LOCATION_PROPERTIES.contains(&key)
+}
+
 pub fn is_iceberg_table_marker(key: &str, value: &str) -> bool {
     managed::is_lake_source_marker(key, value, ICEBERG_TABLE_TYPE_VALUE)
 }

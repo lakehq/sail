@@ -883,6 +883,14 @@ def test_glue_iceberg_table_input_matches_iceberg_java(
         metadata = _load_metadata_json(params["metadata_location"])
         assert metadata["properties"].get("comment") == "orders table"
 
+        registered = f"{database}.registered"
+        spark.sql(f"CREATE TABLE {registered} USING ICEBERG LOCATION '{db_location}/{table}'")
+        adopted = _glue_client(moto_endpoint).get_table(DatabaseName=database, Name="registered")["Table"]
+        assert adopted["Description"] == "orders table"
+        assert adopted["StorageDescriptor"]["AdditionalLocations"] == [data_location, meta_location]
+        assert adopted["Parameters"]["metadata_location"] == params["metadata_location"]
+        spark.sql(f"DROP TABLE {registered}")
+
         # External clients can store the location properties only in Iceberg metadata.
         _update_glue_parameters(
             moto_endpoint,
@@ -1052,8 +1060,10 @@ def test_glue_iceberg_ctas_with_explicit_branch(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-@pytest.mark.parametrize("fault", ["post_create_lookup", "lost_create_response", "adopt_ddl", "adopt_ctas"])
-def test_glue_iceberg_uncertain_create_preserves_metadata(spark, moto_endpoint, tmp_path, fault):
+@pytest.mark.parametrize(
+    "fault", ["post_create_lookup", "lost_create_response", "adopt_ddl", "adopt_ctas", "deny_get_database"]
+)
+def test_glue_iceberg_registration_outcomes(spark, moto_endpoint, tmp_path, fault):
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1071,7 +1081,9 @@ def test_glue_iceberg_uncertain_create_preserves_metadata(spark, moto_endpoint, 
             nonlocal original_pointer
             body = self.rfile.read(int(self.headers["Content-Length"]))
             op = self.headers["X-Amz-Target"]
-            if op == "AWSGlue.GetTable" and fault == "post_create_lookup" and original_pointer:
+            if op == "AWSGlue.GetDatabase" and fault == "deny_get_database":
+                status, payload = 400, b'{"__type":"AccessDeniedException","message":"no GetDatabase permission"}'
+            elif op == "AWSGlue.GetTable" and fault == "post_create_lookup" and original_pointer:
                 status, payload = 400, b'{"__type":"AccessDeniedException","message":"injected lookup failure"}'
             else:
                 headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "content-length"}}
@@ -1116,7 +1128,9 @@ def test_glue_iceberg_uncertain_create_preserves_metadata(spark, moto_endpoint, 
                 session = sessions.create()
                 create = f"CREATE TABLE {table}"
                 storage = f"USING ICEBERG LOCATION '{tmp_path.as_uri()}'"
-                if fault == "adopt_ctas":
+                if fault == "deny_get_database":
+                    session.sql(f"{create} {storage} AS SELECT 1 AS id").collect()
+                elif fault == "adopt_ctas":
                     session.sql(f"CREATE TABLE IF NOT EXISTS {table} {storage} AS SELECT 1 AS id").collect()
                 elif fault == "adopt_ddl":
                     with pytest.raises(Exception, match="already exists"):
@@ -1132,7 +1146,9 @@ def test_glue_iceberg_uncertain_create_preserves_metadata(spark, moto_endpoint, 
             assert creates == ([400] if fault.startswith("adopt_") else [200])
             assert original_pointer
             assert _load_metadata_json(original_pointer)["table-uuid"]
-            expected = {"lost_create_response": [(1,), (2,)], "adopt_ctas": [(1,)]}.get(fault, [])
+            expected = {"lost_create_response": [(1,), (2,)], "adopt_ctas": [(1,)], "deny_get_database": [(1,)]}.get(
+                fault, []
+            )
             assert spark.table(table).orderBy("id").collect() == expected
         finally:
             proxy.shutdown()

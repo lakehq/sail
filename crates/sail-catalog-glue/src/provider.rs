@@ -185,6 +185,15 @@ impl GlueCatalogProvider {
         })
     }
 
+    /// Check for a missing database before writing discoverable Iceberg metadata.
+    /// Glue can authorize table creation independently of GetDatabase.
+    async fn check_iceberg_create_database(&self, database: &Namespace) -> CatalogResult<()> {
+        match self.get_database(database).await {
+            Err(error @ CatalogError::NotFound(CatalogObject::Database, _)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     async fn fetch_table(&self, database: &Namespace, table: &str) -> CatalogResult<Table> {
         let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
@@ -1431,17 +1440,13 @@ impl CatalogProvider for GlueCatalogProvider {
         request: LakehouseCreateRequest,
     ) -> CatalogResult<LakehouseCreatePlan> {
         let requirement = self.create_table_metadata_requirement(&request.options)?;
-        // Check for a missing database before exposing discoverable Iceberg metadata. Glue can
-        // authorize CreateTable independently of GetDatabase, so let creation decide otherwise.
         if matches!(
             requirement,
             CreateTableMetadataRequirement::LakeSource {
                 mode: LakeSourceCreateMetadataMode::CatalogCoordinated
             }
-        ) && let Err(error @ CatalogError::NotFound(CatalogObject::Database, _)) =
-            self.get_database(database).await
-        {
-            return Err(error);
+        ) {
+            self.check_iceberg_create_database(database).await?;
         }
         Ok(plan_lakehouse_create_from_requirement(
             self.get_name(),
@@ -1477,7 +1482,7 @@ impl CatalogProvider for GlueCatalogProvider {
         }
         iceberg::validate_iceberg_create_table_options(&options, true)?;
         let database_name = Self::database_name(database)?;
-        self.get_database(database).await?;
+        self.check_iceberg_create_database(database).await?;
         let client = self.get_client().await?;
 
         let mut catalog_table = vec![self.name.clone()];

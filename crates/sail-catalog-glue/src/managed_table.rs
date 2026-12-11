@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use aws_sdk_glue::types::TableInput;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::provider::AlterTableOptions;
+use sail_common_datafusion::catalog::iceberg::WRITE_LOCATION_PROPERTIES;
 use sail_common_datafusion::catalog::managed::{
     metadata_location_update, metadata_location_value, previous_metadata_location_update,
 };
@@ -89,14 +90,12 @@ pub(crate) fn apply_alter_table_input(
         | AlterTableOptions::AlterColumnDefault { name, .. } => name,
         _ => {
             let locations_changed = match &options {
-                AlterTableOptions::SetTableProperties { properties } => {
-                    properties.iter().any(|(key, _)| {
-                        crate::iceberg::ADDITIONAL_LOCATION_PROPERTIES.contains(&key.as_str())
-                    })
-                }
-                AlterTableOptions::UnsetTableProperties { keys, .. } => keys.iter().any(|key| {
-                    crate::iceberg::ADDITIONAL_LOCATION_PROPERTIES.contains(&key.as_str())
-                }),
+                AlterTableOptions::SetTableProperties { properties } => properties
+                    .iter()
+                    .any(|(key, _)| WRITE_LOCATION_PROPERTIES.contains(&key.as_str())),
+                AlterTableOptions::UnsetTableProperties { keys, .. } => keys
+                    .iter()
+                    .any(|key| WRITE_LOCATION_PROPERTIES.contains(&key.as_str())),
                 _ => false,
             };
             let comment = match &options {

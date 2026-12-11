@@ -14,8 +14,12 @@ use datafusion_expr::expr::Sort;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
 use log::warn;
-use sail_common_datafusion::catalog::iceberg::is_iceberg_table_marker;
-use sail_common_datafusion::catalog::managed::metadata_location_value;
+use sail_common_datafusion::catalog::iceberg::{
+    is_iceberg_table_marker, is_table_description_or_location,
+};
+use sail_common_datafusion::catalog::managed::{
+    METADATA_LOCATION_UNDERSCORE_KEY, metadata_location_value,
+};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, CommitAuthority, LakehouseExecutionContext, MetadataPointerAuthority,
     ScanAuthority,
@@ -536,16 +540,22 @@ impl LakeSource for IcebergLakeSource {
                 let schema = metadata
                     .current_schema()
                     .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".to_string()))?;
+                let mut properties: Vec<_> = metadata
+                    .properties
+                    .iter()
+                    .filter(|(key, _)| is_table_description_or_location(key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                properties.push((
+                    METADATA_LOCATION_UNDERSCORE_KEY.to_string(),
+                    metadata_location,
+                ));
                 return Ok(LakeSourceCreateTableResult {
                     schema: Some(Arc::new(
                         crate::datasource::type_converter::iceberg_schema_to_arrow(schema)?,
                     )),
                     partition_by: Some(partition_columns_from_table_metadata(&metadata)?),
-                    properties: vec![(
-                        sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
-                            .to_string(),
-                        metadata_location,
-                    )],
+                    properties,
                     ..Default::default()
                 });
             }
@@ -621,8 +631,7 @@ impl LakeSource for IcebergLakeSource {
 
         Ok(LakeSourceCreateTableResult {
             properties: vec![(
-                sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
-                    .to_string(),
+                METADATA_LOCATION_UNDERSCORE_KEY.to_string(),
                 metadata_location,
             )],
             ..Default::default()
