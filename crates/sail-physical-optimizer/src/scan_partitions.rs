@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::Result;
@@ -145,18 +145,43 @@ fn scan_partition_budget(plan: &Arc<dyn ExecutionPlan>, min_size: usize) -> Opti
         return None;
     }
     // Only apply this to scans with row-group planning metadata.
+    // Cache sortedness per shared `ParquetScanMetadata` instance so files split
+    // into many single-row-group ranges use O(log R) binary search instead of
+    // O(R^2) linear scans.
+    let mut sorted_cache: HashMap<*const ParquetScanMetadata, bool> = HashMap::new();
     let mut total_size = 0u64;
     for file in scan.file_groups.iter().flat_map(FileGroup::iter) {
-        let metadata = file.extensions.get::<ParquetScanMetadata>()?;
-        for group in &metadata.row_groups {
-            if file
-                .range
-                .as_ref()
-                .is_some_and(|range| !range.contains(group.offset))
-            {
-                continue;
+        let metadata = file.extensions.get_arc::<ParquetScanMetadata>()?;
+        if let Some(range) = file.range.as_ref() {
+            let is_sorted = *sorted_cache
+                .entry(Arc::as_ptr(&metadata))
+                .or_insert_with(|| {
+                    metadata
+                        .row_groups
+                        .windows(2)
+                        .all(|groups| groups[0].offset <= groups[1].offset)
+                });
+            if is_sorted {
+                let start = metadata
+                    .row_groups
+                    .partition_point(|group| group.offset < range.start);
+                for group in &metadata.row_groups[start..] {
+                    if !range.contains(group.offset) {
+                        break;
+                    }
+                    total_size = total_size.saturating_add(group.compressed_size.max(1));
+                }
+            } else {
+                for group in &metadata.row_groups {
+                    if range.contains(group.offset) {
+                        total_size = total_size.saturating_add(group.compressed_size.max(1));
+                    }
+                }
             }
-            total_size = total_size.saturating_add(group.compressed_size.max(1));
+        } else {
+            for group in &metadata.row_groups {
+                total_size = total_size.saturating_add(group.compressed_size.max(1));
+            }
         }
     }
     let count = plan.output_partitioning().partition_count();
@@ -183,31 +208,39 @@ fn repartition_row_groups(
         return None;
     }
 
+    let mut validated: HashSet<(*const ParquetScanMetadata, i64)> = HashSet::new();
     let mut units: Vec<(u64, PartitionedFile)> = Vec::new();
     for file in scan.file_groups.iter().flat_map(FileGroup::iter) {
-        let metadata = file.extensions.get::<ParquetScanMetadata>()?;
+        let metadata = file.extensions.get_arc::<ParquetScanMetadata>()?;
         let file_end = i64::try_from(file.object_meta.size).ok()?;
         // Parquet range pruning uses the first column's first page, not the
         // row group's metadata offset or the projected column's offset.
-        if metadata
-            .row_groups
-            .iter()
-            .any(|group| group.offset < 0 || group.offset >= file_end)
-            || metadata
+        if validated.insert((Arc::as_ptr(&metadata), file_end))
+            && (metadata
                 .row_groups
-                .windows(2)
-                .any(|groups| groups[0].offset >= groups[1].offset)
+                .iter()
+                .any(|group| group.offset < 0 || group.offset >= file_end)
+                || metadata
+                    .row_groups
+                    .windows(2)
+                    .any(|groups| groups[0].offset >= groups[1].offset))
         {
             return None;
         }
-        for (index, group) in metadata.row_groups.iter().enumerate() {
+        let start = file.range.as_ref().map_or(0, |range| {
+            metadata
+                .row_groups
+                .partition_point(|group| group.offset < range.start)
+        });
+        for (offset, group) in metadata.row_groups[start..].iter().enumerate() {
             if file
                 .range
                 .as_ref()
                 .is_some_and(|range| !range.contains(group.offset))
             {
-                continue;
+                break;
             }
+            let index = start + offset;
             let mut unit = file.clone();
             unit.range = Some(FileRange {
                 start: group.offset,
