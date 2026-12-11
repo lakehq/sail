@@ -23,7 +23,8 @@ use object_store::ObjectMeta;
 use object_store::path::Path as ObjectPath;
 use sail_cache::scope::{
     CacheScopeContext, RouteCachePolicy, can_cache_after_policy_check,
-    read_route_cache_policy_with_version, try_scoped_path_with_policy,
+    listing_route_cache_policy_with_version, read_route_cache_policy_with_version,
+    try_scoped_path_with_policy,
 };
 use sail_common_datafusion::extension::SessionExtension;
 use sail_object_store::VendedObjectStores;
@@ -52,6 +53,21 @@ impl FileFingerprint {
                 .as_deref()
                 .map(|tag| tag.trim_matches('"').to_string()),
         }
+    }
+
+    /// Returns whether `get_meta` from an object-store GET matches this listed fingerprint.
+    ///
+    /// S3/GCS `list()` responses parse RFC 3339 `<LastModified>` with sub-second precision,
+    /// whereas `get()` responses parse HTTP `Last-Modified` via RFC 2822 (whole seconds only,
+    /// `timestamp_subsec_nanos() == 0`). Sub-second nanoseconds are therefore only required to
+    /// match when `get_meta` preserves them.
+    pub(crate) fn matches_get_meta(&self, get_meta: &ObjectMeta) -> bool {
+        let fetched = Self::from_meta(get_meta);
+        self.size == fetched.size
+            && self.last_modified_secs == fetched.last_modified_secs
+            && self.e_tag == fetched.e_tag
+            && (fetched.last_modified_subsec_nanos == 0
+                || self.last_modified_subsec_nanos == fetched.last_modified_subsec_nanos)
     }
 }
 
@@ -232,8 +248,23 @@ pub(crate) enum CacheLookup<T> {
 }
 
 impl IcebergCacheContext {
-    pub(crate) fn sample_policy(&self, object_path: &ObjectPath) -> (u64, RouteCachePolicy) {
-        read_route_cache_policy_with_version(&self.object_store_url, self, object_path)
+    pub(crate) fn sample_listing_policy(&self, prefix: &ObjectPath) -> (u64, RouteCachePolicy) {
+        listing_route_cache_policy_with_version(&self.object_store_url, self, prefix)
+    }
+
+    pub(crate) fn validate_listing_policy(
+        &self,
+        prefix: &ObjectPath,
+        pre_list_version: u64,
+        pre_list_policy: &RouteCachePolicy,
+    ) -> bool {
+        let (post_list_version, post_list_policy) = self.sample_listing_policy(prefix);
+        can_cache_after_policy_check(
+            pre_list_version,
+            pre_list_policy,
+            post_list_version,
+            &post_list_policy,
+        )
     }
 
     pub(crate) fn lookup_table_metadata(
@@ -241,29 +272,14 @@ impl IcebergCacheContext {
         metadata_location: &str,
         object_path: &ObjectPath,
         fingerprint: Option<FileFingerprint>,
-        pre_list_policy: Option<(u64, RouteCachePolicy)>,
     ) -> CacheLookup<Arc<TableMetadata>> {
         let allow_immutable = is_immutable_metadata_file_name(metadata_location);
         if fingerprint.is_none() && !allow_immutable {
             return CacheLookup::Miss(None);
         }
 
-        let (cur_version, cur_policy, scoped_path) =
+        let (pre_version, pre_policy, scoped_path) =
             try_scoped_path_with_policy(&self.object_store_url, self, object_path);
-        let (pre_version, pre_policy) = match pre_list_policy {
-            Some((pre_list_version, pre_list_policy)) => {
-                if !can_cache_after_policy_check(
-                    pre_list_version,
-                    &pre_list_policy,
-                    cur_version,
-                    &cur_policy,
-                ) {
-                    return CacheLookup::Miss(None);
-                }
-                (pre_list_version, pre_list_policy)
-            }
-            None => (cur_version, cur_policy),
-        };
         let Some(scoped_path) = scoped_path else {
             return CacheLookup::Miss(None);
         };
@@ -578,7 +594,7 @@ mod tests {
         let loads = AtomicUsize::new(0);
 
         for _ in 0..3 {
-            match cache_ctx.lookup_table_metadata(uuid_loc, &uuid_path, None, None) {
+            match cache_ctx.lookup_table_metadata(uuid_loc, &uuid_path, None) {
                 CacheLookup::Hit(_) => {}
                 CacheLookup::Miss(guard) => {
                     loads.fetch_add(1, Ordering::SeqCst);
@@ -596,7 +612,7 @@ mod tests {
         let v1_path = ObjectPath::from("warehouse/db/t/metadata/v1.metadata.json");
         let v1_loads = AtomicUsize::new(0);
         for _ in 0..2 {
-            match cache_ctx.lookup_table_metadata(v1_loc, &v1_path, None, None) {
+            match cache_ctx.lookup_table_metadata(v1_loc, &v1_path, None) {
                 CacheLookup::Hit(_) => {}
                 CacheLookup::Miss(guard) => {
                     v1_loads.fetch_add(1, Ordering::SeqCst);
@@ -626,7 +642,7 @@ mod tests {
         });
         let fp_loads = AtomicUsize::new(0);
         for fp in [&fp1, &fp1, &fp2] {
-            match cache_ctx.lookup_table_metadata(v1_loc, &v1_path, Some(fp.clone()), None) {
+            match cache_ctx.lookup_table_metadata(v1_loc, &v1_path, Some(fp.clone())) {
                 CacheLookup::Hit(_) => {}
                 CacheLookup::Miss(guard) => {
                     fp_loads.fetch_add(1, Ordering::SeqCst);
@@ -782,7 +798,7 @@ mod tests {
             "warehouse/db/t/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
         );
 
-        let make_route = |tok: &str, ep: &str| -> ScopedRouteInstall {
+        let make_route_for = |route_url: &Url, tok: &str, ep: &str| -> ScopedRouteInstall {
             let creds = TableStorageCredentials {
                 credential: StorageCredential::S3 {
                     access_key_id: format!("ak-{tok}"),
@@ -804,9 +820,11 @@ mod tests {
                     Box::pin(async move { Ok(creds) })
                 }
             });
-            let target = StorageRouteTarget::from_url(&table_url).expect("target");
+            let target = StorageRouteTarget::from_url(route_url).expect("target");
             ScopedRouteInstall::new(target, creds, fetch)
         };
+        let make_route =
+            |tok: &str, ep: &str| -> ScopedRouteInstall { make_route_for(&table_url, tok, ep) };
 
         let make_vended = |tok: &str, ep: &str| -> (Arc<VendedObjectStores>, TableOwnerKey) {
             use datafusion::execution::object_store::ObjectStoreRegistry;
@@ -847,7 +865,7 @@ mod tests {
         let cache_b = IcebergCacheContext::from_session(&state_b, &table_url).expect("cache B");
 
         // Populate cache from Session A.
-        let guard_a = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None, None) {
+        let guard_a = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None) {
             CacheLookup::Miss(guard) => guard,
             CacheLookup::Hit(_) => None,
         }
@@ -858,12 +876,12 @@ mod tests {
         );
         // Session A hits its own entry.
         assert!(matches!(
-            cache_a.lookup_table_metadata(meta_loc, &meta_path, None, None),
+            cache_a.lookup_table_metadata(meta_loc, &meta_path, None),
             CacheLookup::Hit(_)
         ));
         // Session B must NOT hit Session A's entry.
         assert!(matches!(
-            cache_b.lookup_table_metadata(meta_loc, &meta_path, None, None),
+            cache_b.lookup_table_metadata(meta_loc, &meta_path, None),
             CacheLookup::Miss(_)
         ));
 
@@ -871,12 +889,11 @@ mod tests {
         vended_a
             .install_all(&owner_a, vec![make_route("v3", "http://ep3.test")])
             .expect("rotate route");
-        let guard_before_rotate =
-            match cache_a.lookup_table_metadata(meta_loc, &meta_path, None, None) {
-                CacheLookup::Miss(guard) => guard,
-                CacheLookup::Hit(_) => None,
-            }
-            .expect("rotated credentials must miss cached entry with insert guard");
+        let guard_before_rotate = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None) {
+            CacheLookup::Miss(guard) => guard,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("rotated credentials must miss cached entry with insert guard");
 
         // Rotate Session A's credentials while the fetch is in flight (between lookup and store):
         // storing with the stale guard must be rejected.
@@ -888,30 +905,140 @@ mod tests {
             Arc::new(dummy_table_metadata("s3://bucket/warehouse/db/t")),
         );
         assert!(matches!(
-            cache_a.lookup_table_metadata(meta_loc, &meta_path, None, None),
+            cache_a.lookup_table_metadata(meta_loc, &meta_path, None),
             CacheLookup::Miss(_)
         ));
 
         // Pre-listing TOCTOU: if credentials rotate between sampling pre-list policy and
-        // lookup_table_metadata, lookup must neither hit nor return an insert guard.
+        // post-list validation, validate_listing_policy must fail closed.
         let metadata_prefix = ObjectPath::from("warehouse/db/t/metadata");
-        let pre_list_policy = cache_a.sample_policy(&metadata_prefix);
+        let (pre_list_version, pre_list_policy) = cache_a.sample_listing_policy(&metadata_prefix);
         vended_a
             .install_all(&owner_a, vec![make_route("v5", "http://ep5.test")])
             .expect("rotate route during listing");
-        // Populate an entry under v5 so we also verify a stale pre-list snapshot cannot hit it.
-        let v5_guard = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None, None) {
+        assert!(!cache_a.validate_listing_policy(
+            &metadata_prefix,
+            pre_list_version,
+            &pre_list_policy,
+        ));
+
+        // More-specific descendant route under metadata/:
+        // (a) When the descendant route is stable, listing policy validation at metadata/ passes
+        //     and file-level lookup/store still populates and hits the cache.
+        // (b) When the descendant route rotates during listing, listing policy validation at
+        //     metadata/ fails closed.
+        let file_route_url = Url::parse(meta_loc).expect("file route url");
+        let child_owner = TableOwnerKey::new("cat", ["db"], "tbl_meta_file", false);
+        vended_a
+            .install_all(
+                &child_owner,
+                vec![make_route_for(
+                    &file_route_url,
+                    "child-v1",
+                    "http://child1.test",
+                )],
+            )
+            .expect("install descendant route");
+
+        let (pre_ver_stable, pre_pol_stable) = cache_a.sample_listing_policy(&metadata_prefix);
+        assert!(
+            cache_a.validate_listing_policy(&metadata_prefix, pre_ver_stable, &pre_pol_stable,)
+        );
+        let child_guard = match cache_a.lookup_table_metadata(meta_loc, &meta_path, None) {
             CacheLookup::Miss(guard) => guard,
             CacheLookup::Hit(_) => None,
         }
-        .expect("v5 guard");
+        .expect("stable more-specific file route must return insert guard");
         cache_a.store_table_metadata(
-            Some(v5_guard),
+            Some(child_guard),
             Arc::new(dummy_table_metadata("s3://bucket/warehouse/db/t")),
         );
         assert!(matches!(
-            cache_a.lookup_table_metadata(meta_loc, &meta_path, None, Some(pre_list_policy)),
-            CacheLookup::Miss(None)
+            cache_a.lookup_table_metadata(meta_loc, &meta_path, None),
+            CacheLookup::Hit(_)
         ));
+
+        let (pre_ver_rotate, pre_pol_rotate) = cache_a.sample_listing_policy(&metadata_prefix);
+        vended_a
+            .install_all(
+                &child_owner,
+                vec![make_route_for(
+                    &file_route_url,
+                    "child-v2",
+                    "http://child2.test",
+                )],
+            )
+            .expect("rotate descendant route during listing");
+        assert!(!cache_a.validate_listing_policy(
+            &metadata_prefix,
+            pre_ver_rotate,
+            &pre_pol_rotate,
+        ));
+    }
+
+    #[test]
+    fn fingerprint_matches_get_meta_tolerates_rfc2822_whole_second_truncation() {
+        use chrono::{TimeZone, Utc};
+
+        let path = ObjectPath::from("warehouse/db/t/metadata/v1.metadata.json");
+        let listed_meta = ObjectMeta {
+            location: path.clone(),
+            last_modified: Utc.timestamp_opt(1_700_000_000, 456_789_000).unwrap(),
+            size: 512,
+            e_tag: Some("\"abc123\"".to_string()),
+            version: None,
+        };
+        let listed_fp = FileFingerprint::from_meta(&listed_meta);
+
+        // S3/GCS GET returns RFC 2822 whole-second Last-Modified (subsec_nanos == 0).
+        let get_whole_sec = ObjectMeta {
+            location: path.clone(),
+            last_modified: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            size: 512,
+            e_tag: Some("abc123".to_string()),
+            version: None,
+        };
+        assert!(listed_fp.matches_get_meta(&get_whole_sec));
+
+        // Exact sub-second match also passes.
+        assert!(listed_fp.matches_get_meta(&listed_meta));
+
+        // Different non-zero sub-second nanos must NOT match.
+        let get_diff_nanos = ObjectMeta {
+            location: path.clone(),
+            last_modified: Utc.timestamp_opt(1_700_000_000, 999_000_000).unwrap(),
+            size: 512,
+            e_tag: Some("\"abc123\"".to_string()),
+            version: None,
+        };
+        assert!(!listed_fp.matches_get_meta(&get_diff_nanos));
+
+        // Different second, size, or e_tag must NOT match.
+        let get_diff_sec = ObjectMeta {
+            location: path.clone(),
+            last_modified: Utc.timestamp_opt(1_700_000_001, 0).unwrap(),
+            size: 512,
+            e_tag: Some("\"abc123\"".to_string()),
+            version: None,
+        };
+        assert!(!listed_fp.matches_get_meta(&get_diff_sec));
+
+        let get_diff_size = ObjectMeta {
+            location: path.clone(),
+            last_modified: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            size: 513,
+            e_tag: Some("\"abc123\"".to_string()),
+            version: None,
+        };
+        assert!(!listed_fp.matches_get_meta(&get_diff_size));
+
+        let get_diff_etag = ObjectMeta {
+            location: path,
+            last_modified: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            size: 512,
+            e_tag: Some("\"other\"".to_string()),
+            version: None,
+        };
+        assert!(!listed_fp.matches_get_meta(&get_diff_etag));
     }
 }

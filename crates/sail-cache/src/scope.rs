@@ -331,6 +331,17 @@ pub fn read_route_cache_policy_with_version<C: CacheScopeContext + ?Sized>(
     sample_read_policy(vended.as_deref(), object_store_url, path)
 }
 
+/// Returns `(policy_version, RouteCachePolicy)` for listing `prefix` in the object store at
+/// `object_store_url` in `ctx`, sampling `policy_version()` before `listing_route_cache_policy`.
+pub fn listing_route_cache_policy_with_version<C: CacheScopeContext + ?Sized>(
+    object_store_url: &ObjectStoreUrl,
+    ctx: &C,
+    prefix: &Path,
+) -> (u64, RouteCachePolicy) {
+    let vended = ctx.vended_object_stores();
+    sample_listing_policy(vended.as_deref(), object_store_url, prefix)
+}
+
 /// Returns `(policy_version, RouteCachePolicy, Option<Path>)` for `path` in the object store at
 /// `object_store_url` in `ctx`, sampling `policy_version()` before `read_route_cache_policy`.
 ///
