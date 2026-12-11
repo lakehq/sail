@@ -560,12 +560,14 @@ impl IcebergCommitExec {
         existing_properties: &[(String, String)],
         previous_metadata_location: Option<&str>,
         new_metadata_location: &str,
+        metadata: &TableMetadata,
     ) -> Result<()> {
         IcebergCatalogCommitCoordinator::new(context.as_ref(), catalog_table)
             .update_metadata_location(
                 existing_properties,
                 previous_metadata_location,
                 new_metadata_location,
+                Some(metadata),
             )
             .await
     }
@@ -1031,6 +1033,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         &commit_info.table_properties,
                         None,
                         &new_metadata_location,
+                        &bootstrap_result.table_metadata,
                     )
                     .await?;
                 } else if catalog_commit_mode.uses_catalog_commit() {
@@ -1483,6 +1486,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         &commit_info.table_properties,
                         catalog_metadata_location.as_deref(),
                         metadata_location,
+                        &table_meta,
                     )
                     .await
                     {

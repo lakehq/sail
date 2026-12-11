@@ -156,7 +156,7 @@ async fn register(
     };
     apply_snapshot_actions(&mut request.metadata, &prepared.updates)?;
     let batch = prepared.output;
-    ensure_new_table_location(&store, &request.url).await?;
+    ensure_new_table_location(&store.base, &request.url).await?;
     let publication = MetadataFileCommit::prepare(
         &request.url,
         &request.metadata,

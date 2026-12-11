@@ -6,23 +6,25 @@ use datafusion::execution::TaskContext;
 use sail_cache::scope::{ListingCacheInvalidation, ListingCacheScope};
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
+use sail_common_datafusion::catalog::display::{PropertyRedaction, TableListing};
 use sail_common_datafusion::catalog::{
-    FunctionStatus, LakehouseExecutionContext, LakehouseOperation, TableAccessCleanupGuard,
-    TableKind,
+    FunctionStatus, LakehouseExecutionContext, LakehouseOperation, PartitionTransform,
+    TableAccessCleanupGuard, TableKind,
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     CloneMetrics, DeltaCreateOptions, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
-    LakeSourceCreateTableResult,
+    LakeSourceCreateTableResult, TableMetadataRequest,
 };
 use sail_common_datafusion::session::plan::PlanService;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
-    DeltaInPlaceReplaceRequest, LakehouseCreateMaterialization, LakehouseCreatePlan,
-    LakehouseCreateRequest, RegisterStagedDeltaTableRequest, TableStorageCredentialsUpdate,
+    DeltaInPlaceReplaceRequest, LakehouseCapability, LakehouseCreateMaterialization,
+    LakehouseCreatePlan, LakehouseCreateRequest, PublishIcebergTableMode,
+    PublishIcebergTableRequest, RegisterStagedDeltaTableRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
@@ -129,6 +131,8 @@ pub enum CatalogCommand {
     ShowTableExtended {
         database: Vec<String>,
         pattern: String,
+        #[serde(default)]
+        redaction: PropertyRedaction,
     },
     ShowFunctions {
         database: Vec<String>,
@@ -215,6 +219,8 @@ pub enum CatalogCommand {
     DescribeTable {
         table: Vec<String>,
         extended: bool,
+        #[serde(default)]
+        redaction: PropertyRedaction,
     },
     TruncateTable {
         table: Vec<String>,
@@ -592,6 +598,7 @@ impl CatalogCommand {
                     options,
                     create_plan,
                     created_metadata,
+                    iceberg_publication,
                     mut cleanup_guard,
                 }) = prepare_create_table_storage_metadata(
                     ctx,
@@ -604,6 +611,28 @@ impl CatalogCommand {
                 else {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
+                if let Some((metadata_location, table_display)) = iceberg_publication
+                    && manager.has_lakehouse_capability(
+                        &table,
+                        LakehouseCapability::IcebergTableDisplay,
+                    )?
+                {
+                    let published = manager
+                        .publish_iceberg_table(
+                            &table,
+                            PublishIcebergTableRequest {
+                                mode: PublishIcebergTableMode::Create {
+                                    if_not_exists: options.mode.ignore_if_exists(),
+                                },
+                                metadata_location,
+                                display: *table_display,
+                            },
+                        )
+                        .await;
+                    cleanup_guard.run_now();
+                    published?;
+                    return Ok(display.bools().to_record_batch(vec![true])?);
+                }
                 let is_write_precondition = options.is_write_precondition;
                 let original_columns = options.columns.clone();
                 let original_cluster_by = options.cluster_by.clone();
@@ -722,8 +751,17 @@ impl CatalogCommand {
             }
             CatalogCommand::GetTable { table } => {
                 // We are supposed to return an error if the table or view does not exist.
-                let table = manager.get_table_or_view(&table).await?;
-                display.tables().to_record_batch(vec![table])?
+                let mut row = manager.get_table_or_view(&table).await?;
+                hydrate_lakehouse_table_metadata(
+                    ctx,
+                    manager,
+                    &mut row,
+                    TableMetadataRequest::Properties,
+                )
+                .await?;
+                display
+                    .tables()
+                    .to_record_batch(vec![TableListing::from_status(row, true)])?
             }
             CatalogCommand::ShowTables { database, pattern } => {
                 let rows = manager
@@ -739,25 +777,30 @@ impl CatalogCommand {
                     .collect::<Vec<_>>();
                 ArrowSerializer::default().build_record_batch(&rows)?
             }
-            CatalogCommand::ShowTableExtended { database, pattern } => {
+            CatalogCommand::ShowTableExtended {
+                database,
+                pattern,
+                redaction,
+            } => {
+                let redactor = redaction.compile()?;
                 let rows = manager
                     .list_tables_and_views(&database, Some(pattern.as_str()))
                     .await?;
                 let formatter = service.plan_formatter();
                 let mut out = Vec::with_capacity(rows.len());
                 for mut row in rows {
-                    let mut table_name = Vec::new();
-                    if let Some(catalog) = &row.catalog {
-                        table_name.push(catalog.clone());
-                    }
-                    table_name.extend(row.database.iter().cloned());
-                    table_name.push(row.name.clone());
-                    hydrate_missing_lakehouse_columns(ctx, manager, &table_name, &mut row).await?;
+                    hydrate_lakehouse_table_metadata(
+                        ctx,
+                        manager,
+                        &mut row,
+                        TableMetadataRequest::Schema { extended: true },
+                    )
+                    .await?;
                     out.push(ShowTableExtendedRow {
                         database: quote_names_if_needed(&row.database),
                         table_name: row.name.clone(),
                         is_temporary: row.kind.is_temporary(),
-                        information: row.show_table_extended_information(formatter)?,
+                        information: row.show_table_extended_information(formatter, &redactor)?,
                     });
                 }
                 ArrowSerializer::default().build_record_batch(&out)?
@@ -789,13 +832,42 @@ impl CatalogCommand {
                 let rows = manager
                     .list_tables_and_views(&database, pattern.as_deref())
                     .await?;
-                display.tables().to_record_batch(rows)?
+                let mut tables = Vec::with_capacity(rows.len());
+                for mut row in rows {
+                    let resolved = match hydrate_lakehouse_table_metadata(
+                        ctx,
+                        manager,
+                        &mut row,
+                        TableMetadataRequest::Properties,
+                    )
+                    .await
+                    {
+                        Ok(()) => true,
+                        Err(CatalogError::NotFound(
+                            CatalogObject::Table | CatalogObject::View,
+                            _,
+                        )) => continue,
+                        Err(error) => {
+                            log::warn!(
+                                "Unable to resolve table {}. Returning partial listing: {error}",
+                                row.name
+                            );
+                            false
+                        }
+                    };
+                    tables.push(TableListing::from_status(row, resolved));
+                }
+                display.tables().to_record_batch(tables)?
             }
             CatalogCommand::ListViews { database, pattern } => {
                 let rows = manager
                     .list_views_and_temporary_views(&database, pattern.as_deref())
                     .await?;
-                display.tables().to_record_batch(rows)?
+                display.tables().to_record_batch(
+                    rows.into_iter()
+                        .map(|row| TableListing::from_status(row, true))
+                        .collect(),
+                )?
             }
             CatalogCommand::DropTable { table, options } => {
                 // Gate the pre-drop lookup on an active listing cache so default
@@ -1228,13 +1300,29 @@ impl CatalogCommand {
             }
             CatalogCommand::ListColumns { table } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_missing_lakehouse_columns(ctx, manager, &table, &mut table_status).await?;
+                hydrate_lakehouse_table_metadata(
+                    ctx,
+                    manager,
+                    &mut table_status,
+                    TableMetadataRequest::ListColumns,
+                )
+                .await?;
                 let rows = table_status.kind.columns();
                 display.table_columns().to_record_batch(rows)?
             }
-            CatalogCommand::DescribeTable { table, extended } => {
+            CatalogCommand::DescribeTable {
+                table,
+                extended,
+                redaction,
+            } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_missing_lakehouse_columns(ctx, manager, &table, &mut table_status).await?;
+                hydrate_lakehouse_table_metadata(
+                    ctx,
+                    manager,
+                    &mut table_status,
+                    TableMetadataRequest::Schema { extended },
+                )
+                .await?;
                 let formatter = service.plan_formatter();
                 let serializer = ArrowSerializer::default();
 
@@ -1285,7 +1373,9 @@ impl CatalogCommand {
                         comment: None,
                     });
 
-                    for (key, value) in table_status.describe_extended_metadata() {
+                    for (key, value) in
+                        table_status.describe_extended_metadata(&redaction.compile()?)?
+                    {
                         rows.push(DescribeTableRow {
                             col_name: key,
                             data_type: value,
@@ -1572,6 +1662,10 @@ struct PreparedTableCreate {
     options: CreateTableOptions,
     create_plan: LakehouseCreatePlan,
     created_metadata: Option<DeltaCreatedVersion>,
+    iceberg_publication: Option<(
+        String,
+        Box<sail_common_datafusion::catalog::iceberg::IcebergTableDisplay>,
+    )>,
     cleanup_guard: TableAccessCleanupGuard,
 }
 
@@ -1645,6 +1739,7 @@ async fn prepare_create_table_storage_metadata(
             options,
             create_plan,
             created_metadata: None,
+            iceberg_publication: None,
             cleanup_guard,
         }));
     };
@@ -1670,6 +1765,20 @@ async fn prepare_create_table_storage_metadata(
         delta_create,
     )?;
     let metadata = materialize_lake_source_create_metadata(ctx, &options.format, info).await?;
+    let materialized_pointer = sail_common_datafusion::catalog::managed::metadata_location_value(
+        metadata
+            .properties
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
+    .map(str::to_owned);
+    if materialized_pointer.is_some() {
+        // Publish the pointer issued by the lake source, including when registering an existing location.
+        options.properties.retain(|(key, _)| {
+            !sail_common_datafusion::catalog::managed::is_metadata_location_key(key.trim())
+        });
+    }
+    let iceberg_publication = materialized_pointer.zip(metadata.iceberg_display);
     let created_metadata = metadata.created_metadata;
     if options.columns.is_empty() {
         if let Some(schema) = metadata.schema {
@@ -1688,6 +1797,7 @@ async fn prepare_create_table_storage_metadata(
         options,
         create_plan,
         created_metadata,
+        iceberg_publication,
         cleanup_guard,
     }))
 }
@@ -1778,47 +1888,65 @@ async fn prepare_created_table_storage_metadata(
     .map(|_| ())
 }
 
-async fn hydrate_missing_lakehouse_columns(
+async fn hydrate_lakehouse_table_metadata(
     ctx: &TaskContext,
     manager: &CatalogManager,
-    table: &[String],
     table_status: &mut sail_common_datafusion::catalog::TableStatus,
+    request: TableMetadataRequest,
 ) -> CatalogResult<()> {
-    let (location, format) = match &table_status.kind {
-        TableKind::Table {
-            columns,
-            location: Some(location),
-            format,
-            ..
-        } if columns.is_empty() && is_lakehouse_format(format) => {
-            (location.clone(), format.clone())
-        }
-        _ => return Ok(()),
+    let include_columns = request != TableMetadataRequest::Properties;
+    let TableKind::Table {
+        columns,
+        location: Some(location),
+        format,
+        ..
+    } = &table_status.kind
+    else {
+        return Ok(());
     };
+    if !is_lakehouse_format(format) {
+        return Ok(());
+    }
+    let table: Vec<_> = table_status
+        .catalog
+        .iter()
+        .chain(&table_status.database)
+        .chain(std::iter::once(&table_status.name))
+        .cloned()
+        .collect();
+    let use_iceberg_metadata = format.eq_ignore_ascii_case("iceberg")
+        && manager.has_lakehouse_capability(
+            &table,
+            crate::lakehouse::LakehouseCapability::IcebergTableDisplay,
+        )?;
+    if !use_iceberg_metadata && (!include_columns || !columns.is_empty()) {
+        return Ok(());
+    }
     let Ok(registry) = ctx.extension::<DataSourceRegistry>() else {
         return Ok(());
     };
     let Some(lake_source) = registry
-        .get_lake_source_if_supported(&format)
+        .get_lake_source_if_supported(format)
         .map_err(|e| CatalogError::External(e.to_string()))?
     else {
         return Ok(());
     };
     let resolved = manager
-        .resolve_lakehouse_table(
-            table,
-            crate::lakehouse::ResolveLakehouseTableRequest {
-                catalog_table: table.to_vec(),
-                operation: sail_common_datafusion::catalog::LakehouseOperation::Read,
-                requested_format: None,
-                options: vec![],
-            },
-        )
+        .resolve_lakehouse_table_status(&table, table_status, LakehouseOperation::Read)
         .await?;
-    install_table_storage_credentials(ctx, table, &resolved, resolved.initial_credentials.clone())
+    install_table_storage_credentials(ctx, &table, &resolved, resolved.initial_credentials.clone())
         .await?;
+    let pointer = sail_common_datafusion::catalog::managed::metadata_location_value(
+        resolved
+            .status
+            .display_properties
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
+    .map(str::to_owned);
+    let location = resolved.status.location.as_deref().unwrap_or(location);
     let Some(metadata) = lake_source
-        .infer_table_metadata(ctx, &location, Some(resolved.execution))
+        .infer_table_metadata(ctx, location, Some(resolved.execution), pointer, request)
         .await
         .map_err(|e| CatalogError::External(e.to_string()))?
     else {
@@ -1827,19 +1955,44 @@ async fn hydrate_missing_lakehouse_columns(
     let TableKind::Table {
         columns,
         partition_by,
+        comment,
+        properties,
         ..
     } = &mut table_status.kind
     else {
         return Ok(());
     };
-    let inferred_partitions = metadata.partition_by.unwrap_or_default();
-    if partition_by.is_empty() {
-        *partition_by = inferred_partitions.clone();
+    if use_iceberg_metadata {
+        *comment = metadata
+            .properties
+            .iter()
+            .find(|(key, _)| key == "comment")
+            .map(|(_, value)| value.clone());
+        *properties = metadata.properties;
+        properties.retain(|(key, _)| {
+            sail_common_datafusion::catalog::display::is_user_table_property(key)
+        });
+        properties.sort();
     }
-    let partition_names: std::collections::HashSet<&str> = partition_by
-        .iter()
-        .map(|field| field.column.as_str())
-        .collect();
+    if !include_columns {
+        return Ok(());
+    }
+    if (use_iceberg_metadata || partition_by.is_empty())
+        && let Some(inferred) = metadata.partition_by
+    {
+        *partition_by = inferred;
+    }
+    let mut partition_names = std::collections::HashSet::new();
+    let mut bucket_names = std::collections::HashSet::new();
+    for field in partition_by.iter() {
+        if !use_iceberg_metadata
+            || matches!(field.transform, None | Some(PartitionTransform::Identity))
+        {
+            partition_names.insert(field.column.as_str());
+        } else if matches!(field.transform, Some(PartitionTransform::Bucket(_))) {
+            bucket_names.insert(field.column.as_str());
+        }
+    }
     *columns = metadata
         .schema
         .fields()
@@ -1849,12 +2002,16 @@ async fn hydrate_missing_lakehouse_columns(
             name: field.name().clone(),
             data_type: field.data_type().clone(),
             nullable: field.is_nullable(),
-            comment: field.metadata().get("comment").cloned(),
+            comment: field
+                .metadata()
+                .get("comment")
+                .or_else(|| field.metadata().get("doc"))
+                .cloned(),
             default: None,
             generated_always_as: None,
             identity: None,
             is_partition: partition_names.contains(field.name().as_str()),
-            is_bucket: false,
+            is_bucket: bucket_names.contains(field.name().as_str()),
             is_cluster: false,
         })
         .collect();
@@ -2154,7 +2311,7 @@ mod tests {
             }
         }
 
-        fn table(status: TableStatus) -> Self::Table {
+        fn table(status: TableListing) -> Self::Table {
             TestCatalogOutput { value: status.name }
         }
 
@@ -3593,7 +3750,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hydrate_missing_lakehouse_columns_recovers_empty_schema_and_bypasses_populated()
+    async fn hydrate_lakehouse_table_metadata_recovers_empty_schema_and_bypasses_populated()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::collections::HashMap;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3624,7 +3781,7 @@ mod tests {
                 }
             }
 
-            fn table(status: TableStatus) -> Self::Table {
+            fn table(status: TableListing) -> Self::Table {
                 TestCatalogOutput { value: status.name }
             }
 
@@ -3686,6 +3843,8 @@ mod tests {
                 _lakehouse_table: Option<
                     sail_common_datafusion::catalog::LakehouseExecutionContext,
                 >,
+                _metadata_location: Option<String>,
+                _request: TableMetadataRequest,
             ) -> datafusion_common::Result<Option<LakeSourceMetadata>> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 let mut meta = std::collections::HashMap::new();
@@ -3926,6 +4085,7 @@ mod tests {
 
         // Populated catalog columns must bypass storage inference.
         let _ = CatalogCommand::DescribeTable {
+            redaction: Default::default(),
             table: vec!["dbo".to_string(), "populated_cols".to_string()],
             extended: false,
         }
@@ -3944,6 +4104,7 @@ mod tests {
 
         // DESCRIBE TABLE recovers nested types, comments, and partition columns.
         let desc = CatalogCommand::DescribeTable {
+            redaction: Default::default(),
             table: vec!["dbo".to_string(), "empty_cols".to_string()],
             extended: true,
         }
@@ -3979,6 +4140,7 @@ mod tests {
         // SHOW TABLE EXTENDED hydrates empty-column tables and leaves populated ones untouched.
         let calls_before_show = calls.load(Ordering::SeqCst);
         let extended = CatalogCommand::ShowTableExtended {
+            redaction: Default::default(),
             database: vec!["dbo".to_string()],
             pattern: "*".to_string(),
         }

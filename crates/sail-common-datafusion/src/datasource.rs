@@ -203,7 +203,11 @@ pub struct TableDefinitionReplace {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
-    ReplaceTable(Box<crate::catalog::TableReplacement>),
+    ReplaceTable {
+        replacement: Box<crate::catalog::TableReplacement>,
+        /// Preserve the requested write semantics while staging the initial snapshot.
+        mode: sail_common::spec::SaveMode,
+    },
     /// Creates a catalog-staged table with the first commit of the write and registers
     /// it in the catalog after the commit succeeds.
     CreateStagedTable {

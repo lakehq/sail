@@ -14,8 +14,8 @@ use sail_catalog::provider::{
 };
 use sail_common_datafusion::catalog::TableStatus;
 
-use crate::GlueCatalogProvider;
 use crate::data_type::arrow_to_glue_type;
+use crate::{GlueCatalogProvider, no_retry_config};
 
 pub(crate) const SPARK_DATASOURCE_PROVIDER_KEY: &str = "spark.sql.sources.provider";
 pub(crate) const SPARK_DATASOURCE_PATH_KEY: &str = "path";
@@ -205,11 +205,6 @@ pub(crate) async fn create_hive_table(
             }
         }
     }
-}
-
-fn no_retry_config() -> aws_sdk_glue::config::Builder {
-    aws_sdk_glue::config::Config::builder()
-        .retry_config(aws_sdk_glue::config::retry::RetryConfig::disabled())
 }
 
 fn partition_keys_changed(
