@@ -136,10 +136,19 @@ impl AnchoredExtractMatcher {
 
     #[inline]
     pub fn apply<'a>(&self, s: &'a str) -> &'a str {
-        if memchr(self.delim, s.as_bytes()).is_none() {
+        let (start_step, start_pos) = match self.prefix.first() {
+            Some(PrefixStep::Required(pat)) => {
+                let Some(next) = pat.match_prefix(s, 0) else {
+                    return s;
+                };
+                (1, next)
+            }
+            _ => (0, 0),
+        };
+        if memchr(self.delim, &s.as_bytes()[start_pos..]).is_none() {
             return s;
         }
-        match self.match_from(s, 0, 0) {
+        match self.match_from(s, start_step, start_pos) {
             Some((start, end)) => &s[start..end],
             None => s,
         }
