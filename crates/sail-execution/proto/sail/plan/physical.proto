@@ -866,6 +866,15 @@ message CsvExecNode {
   bytes options = 2;
 }
 
+message PartitionedFileValidator {
+  optional string e_tag = 1;
+  optional string version = 2;
+}
+
+message FileGroupValidators {
+  repeated PartitionedFileValidator files = 1;
+}
+
 message ParquetExecNode {
   bytes base_config = 1;
   bytes options = 2;
@@ -874,6 +883,7 @@ message ParquetExecNode {
   StructFieldMatching struct_field_matching = 5;
   SchemaEvolutionCastMode cast_mode = 6;
   repeated bytes virtual_columns = 7;
+  repeated FileGroupValidators file_validators = 8;
 }
 
 message ArrowExecNode {
