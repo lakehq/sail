@@ -15,6 +15,7 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
@@ -84,6 +85,18 @@ fn remove_post_sort_output_repartition(
         && exchange.input().output_ordering().is_some()
     {
         return Ok(Arc::clone(exchange.input()));
+    }
+    if plan.is::<ScalarSubqueryExec>() {
+        let mut children: Vec<Arc<dyn ExecutionPlan>> =
+            plan.children().into_iter().cloned().collect();
+        if let Some(first) = children.first() {
+            let rewritten = remove_post_sort_output_repartition(Arc::clone(first))?;
+            if !Arc::ptr_eq(&rewritten, first) {
+                children[0] = rewritten;
+                return replace_children_if_necessary(plan, children);
+            }
+        }
+        return Ok(plan);
     }
     if plan.is::<OutputRequirementExec>()
         || plan.is::<ProjectionExec>()

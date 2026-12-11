@@ -235,7 +235,20 @@ def test_parquet_string_order_by_preserves_global_order_across_batches(spark, tm
         "lpad(CAST((id * 7919) % 25000 AS STRING), 6, '0') AS s",
         "id",
     ).write.parquet(path)
-    rows = spark.read.parquet(path).orderBy("s", "id").select("s").collect()
-    values = [row.s for row in rows]
+    df = spark.read.parquet(path)
+    values = [row.s for row in df.orderBy("s", "id").select("s").collect()]
     assert len(values) == 25_000
     assert values == sorted(values)
+
+    df.createOrReplaceTempView("ordered_strings_src")
+    try:
+        subq_values = [
+            row.s
+            for row in spark.sql(
+                "SELECT s FROM ordered_strings_src WHERE id < (SELECT count(*) FROM ordered_strings_src) ORDER BY s, id"
+            ).collect()
+        ]
+        assert len(subq_values) == 25_000
+        assert subq_values == sorted(subq_values)
+    finally:
+        spark.catalog.dropTempView("ordered_strings_src")

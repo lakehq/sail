@@ -34,12 +34,7 @@ def test_parquet_view_types_hash_concat_try_subtract_and_sketches(spark, tmp_pat
     assert dates == ["2024-01-01", "2024-01-04"]
 
     # Mixed BinaryView and Binary unpivot
-    unpivoted = (
-        df.select("b1")
-        .withColumn("p", F.lit(b"x"))
-        .unpivot([], ["b1", "p"], "variable", "value")
-        .collect()
-    )
+    unpivoted = df.select("b1").withColumn("p", F.lit(b"x")).unpivot([], ["b1", "p"], "variable", "value").collect()
     assert len(unpivoted) == 4
 
     # Sketch aggregates on BinaryView and persisted BinaryView sketch round-trip
