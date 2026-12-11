@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use aws_sdk_glue::types::TableInput;
 use sail_catalog::error::{CatalogError, CatalogResult};
-use sail_catalog::provider::AlterTableOptions;
+use sail_catalog::provider::{AlterTableOptions, TableSchemaChange};
 use sail_common_datafusion::catalog::iceberg::WRITE_LOCATION_PROPERTIES;
 use sail_common_datafusion::catalog::managed::{
     metadata_location_update, metadata_location_value, previous_metadata_location_update,
@@ -25,7 +25,7 @@ pub(crate) fn apply_alter_table_input(
     table: &str,
     input: &mut TableInput,
     options: AlterTableOptions,
-    schema: Option<&arrow::datatypes::Schema>,
+    schema_change: Option<&TableSchemaChange>,
     properties: Option<&HashMap<String, String>>,
 ) -> CatalogResult<()> {
     if let AlterTableOptions::SetLocation { location } = &options {
@@ -66,14 +66,14 @@ pub(crate) fn apply_alter_table_input(
         }
         return Ok(());
     }
-    if let Some(schema) = schema
+    if let Some(schema_change) = schema_change
         && matches!(
             options,
             AlterTableOptions::AlterColumns { .. } | AlterTableOptions::ReplaceColumns { .. }
         )
         && crate::iceberg::is_iceberg_parameters(input.parameters.as_ref())
     {
-        return crate::iceberg::sync_schema(input, schema);
+        return crate::iceberg::sync_schema(input, schema_change, &options);
     }
     if let AlterTableOptions::ReplaceColumns { fields, .. } = &options {
         return replace_columns(input, &arrow::datatypes::Schema::new(fields.clone()));

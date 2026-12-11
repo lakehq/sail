@@ -40,8 +40,13 @@ pub struct RegisteredIcebergSnapshot {
 #[derive(Default)]
 pub struct TableAlterations {
     pub options: Vec<AlterTableOptions>,
-    pub schema: Option<SchemaRef>,
+    pub schema_change: Option<TableSchemaChange>,
     pub properties: Option<std::collections::HashMap<String, String>>,
+}
+
+pub struct TableSchemaChange {
+    pub previous: SchemaRef,
+    pub current: SchemaRef,
 }
 
 /// A trait that defines the interface for a catalog.

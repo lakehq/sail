@@ -2419,7 +2419,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 table,
                 &mut table_input,
                 options,
-                alterations.schema.as_deref(),
+                alterations.schema_change.as_ref(),
                 alterations.properties.as_ref(),
             )?;
         }

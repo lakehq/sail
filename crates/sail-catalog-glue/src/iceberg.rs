@@ -3,12 +3,13 @@
 /// Iceberg table creation logic for AWS Glue Data Catalog.
 use std::collections::{HashMap, HashSet};
 
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field};
 use aws_sdk_glue::Client;
 use aws_sdk_glue::types::{Column, StorageDescriptor, TableInput};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::provider::{
-    CatalogProvider, CreateTableColumnOptions, CreateTableOptions, Namespace,
+    AlterTableOptions, CatalogProvider, ColumnChange, CreateTableColumnOptions, CreateTableOptions,
+    Namespace, TableSchemaChange,
 };
 use sail_common_datafusion::catalog::TableStatus;
 use sail_common_datafusion::catalog::iceberg::{
@@ -293,16 +294,54 @@ fn build_column(
         .map_err(|error| CatalogError::InvalidArgument(error.to_string()))
 }
 
+fn unchanged_glue_comment<'a>(column: &'a Column, options: &AlterTableOptions) -> Option<&'a str> {
+    let comment = column.comment()?;
+    let AlterTableOptions::AlterColumns {
+        changes,
+        case_sensitive,
+    } = options
+    else {
+        return None;
+    };
+    let mut name = column.name();
+    for change in changes {
+        if let [target] = change.path()
+            && (target == name || (!case_sensitive && target.eq_ignore_ascii_case(name)))
+        {
+            match change {
+                ColumnChange::Rename { name: new_name, .. } => name = new_name,
+                ColumnChange::Comment { .. } => return None,
+                _ => {}
+            }
+        }
+    }
+    Some(comment)
+}
+
 /// Rebuild current Glue columns from Iceberg. Older Glue entries can include historical
 /// names or omit field IDs. Keep catalog-only parameters on the corresponding current field.
-pub(crate) fn sync_schema(input: &mut TableInput, schema: &Schema) -> CatalogResult<()> {
+pub(crate) fn sync_schema(
+    input: &mut TableInput,
+    change: &TableSchemaChange,
+    options: &AlterTableOptions,
+) -> CatalogResult<()> {
     let storage = input
         .storage_descriptor
         .as_mut()
         .ok_or_else(|| CatalogError::InvalidArgument("Missing Glue storage descriptor".into()))?;
     let previous = storage.columns();
     let mut by_id = HashMap::new();
-    let mut legacy = HashMap::new();
+    let previous_ids: HashMap<_, _> = change
+        .previous
+        .fields()
+        .iter()
+        .filter_map(|field| {
+            Some((
+                field.name().as_str(),
+                field.metadata().get(PARQUET_FIELD_ID_META_KEY)?,
+            ))
+        })
+        .collect();
     for column in previous
         .iter()
         .filter(|column| !is_historical_column(column))
@@ -310,15 +349,14 @@ pub(crate) fn sync_schema(input: &mut TableInput, schema: &Schema) -> CatalogRes
         if let Some(id) = column
             .parameters()
             .and_then(|p| p.get(ICEBERG_FIELD_ID_KEY))
+            .or_else(|| previous_ids.get(column.name()).copied())
         {
             by_id.insert(id.as_str(), column);
-        } else {
-            legacy.insert(column.name(), column);
         }
     }
-    let mut columns = Vec::with_capacity(schema.fields().len());
+    let mut columns = Vec::with_capacity(change.current.fields().len());
     let mut names = HashSet::new();
-    for field in schema.fields() {
+    for field in change.current.fields() {
         let id = field
             .metadata()
             .get(PARQUET_FIELD_ID_META_KEY)
@@ -328,19 +366,17 @@ pub(crate) fn sync_schema(input: &mut TableInput, schema: &Schema) -> CatalogRes
                     field.name()
                 ))
             })?;
-        let previous_column = by_id
-            .get(id.as_str())
-            .or_else(|| legacy.get(field.name().as_str()));
+        let previous_column = by_id.get(id.as_str());
         let parameters = previous_column
             .and_then(|c| c.parameters())
             .cloned()
             .unwrap_or_default();
-        columns.push(build_column(
-            field,
-            id.clone(),
-            field.metadata().get("doc").cloned(),
-            parameters,
-        )?);
+        let comment = field.metadata().get("doc").cloned().or_else(|| {
+            previous_column
+                .and_then(|column| unchanged_glue_comment(column, options))
+                .map(str::to_owned)
+        });
+        columns.push(build_column(field, id.clone(), comment, parameters)?);
         names.insert(field.name().as_str());
     }
     columns.extend(

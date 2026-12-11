@@ -994,6 +994,9 @@ def test_glue_iceberg_schema_evolution_column_parameters(spark, moto_endpoint, t
         client = _glue_client(moto_endpoint)
         original = client.get_table(DatabaseName="test_db", Name="evolved_columns")["Table"]
         descriptor = original["StorageDescriptor"]
+        # Older Sail versions wrote Glue column defaults without Iceberg field IDs.
+        descriptor["Columns"][0]["Parameters"] = {"CURRENT_DEFAULT": "7", "owner": "analytics"}
+        descriptor["Columns"][0]["Comment"] = "maintained in Glue"
         historical = {
             "Name": "retired",
             "Type": "int",
@@ -1006,18 +1009,26 @@ def test_glue_iceberg_schema_evolution_column_parameters(spark, moto_endpoint, t
                 key: original[key] for key in ("Name", "StorageDescriptor", "TableType", "Parameters", "PartitionKeys")
             },
         )
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN id TO identifier")
         spark.sql(f"ALTER TABLE {table} ADD COLUMNS (b INT)")
         stored = _glue_client(moto_endpoint).get_table(DatabaseName="test_db", Name="evolved_columns")["Table"]
         metadata = _load_metadata_json(stored["Parameters"]["metadata_location"])
         schema = next(schema for schema in metadata["schemas"] if schema["schema-id"] == metadata["current-schema-id"])
         fields = {f["name"]: f for f in schema["fields"]}
         active = stored["StorageDescriptor"]["Columns"]
+        assert active[0]["Name"] == "identifier"
+        assert active[0]["Parameters"]["CURRENT_DEFAULT"] == "7"
+        assert active[0]["Parameters"]["owner"] == "analytics"
+        assert active[0]["Comment"] == "maintained in Glue"
         assert active[-1] == historical
         assert [col["Name"] for col in active[:-1]] == list(fields)
         for column in active[:-1]:
             field = fields[column["Name"]]
             assert column["Parameters"]["iceberg.field.id"] == str(field["id"])
             assert column["Parameters"]["iceberg.field.optional"] == str(not field["required"]).lower()
+        spark.sql(f"COMMENT ON COLUMN {table}.identifier IS NULL")
+        updated = client.get_table(DatabaseName="test_db", Name="evolved_columns")["Table"]
+        assert "Comment" not in updated["StorageDescriptor"]["Columns"][0]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
