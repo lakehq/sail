@@ -59,15 +59,18 @@ impl FileFingerprint {
     ///
     /// S3/GCS `list()` responses parse RFC 3339 `<LastModified>` with sub-second precision,
     /// whereas `get()` responses parse HTTP `Last-Modified` via RFC 2822 (whole seconds only,
-    /// `timestamp_subsec_nanos() == 0`). Sub-second nanoseconds are therefore only required to
-    /// match when `get_meta` preserves them.
+    /// `timestamp_subsec_nanos() == 0`). When a non-empty `e_tag` validator matches, whole-second
+    /// truncation on `get_meta` is tolerated; without a non-empty `e_tag`, exact nanosecond
+    /// equality is required so same-second, same-size overwrites cannot be cached under a stale
+    /// listed fingerprint.
     pub(crate) fn matches_get_meta(&self, get_meta: &ObjectMeta) -> bool {
         let fetched = Self::from_meta(get_meta);
+        let has_validator = self.e_tag.as_deref().is_some_and(|tag| !tag.is_empty());
         self.size == fetched.size
             && self.last_modified_secs == fetched.last_modified_secs
             && self.e_tag == fetched.e_tag
-            && (fetched.last_modified_subsec_nanos == 0
-                || self.last_modified_subsec_nanos == fetched.last_modified_subsec_nanos)
+            && (self.last_modified_subsec_nanos == fetched.last_modified_subsec_nanos
+                || (has_validator && fetched.last_modified_subsec_nanos == 0))
     }
 }
 
@@ -1033,12 +1036,38 @@ mod tests {
         assert!(!listed_fp.matches_get_meta(&get_diff_size));
 
         let get_diff_etag = ObjectMeta {
-            location: path,
+            location: path.clone(),
             last_modified: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
             size: 512,
             e_tag: Some("\"other\"".to_string()),
             version: None,
         };
         assert!(!listed_fp.matches_get_meta(&get_diff_etag));
+
+        // Without a non-empty ETag validator, whole-second truncation must NOT be relaxed.
+        let listed_no_etag = FileFingerprint::from_meta(&ObjectMeta {
+            location: path.clone(),
+            last_modified: Utc.timestamp_opt(1_700_000_000, 400_000_000).unwrap(),
+            size: 512,
+            e_tag: None,
+            version: None,
+        });
+        let get_no_etag_truncated = ObjectMeta {
+            location: path.clone(),
+            last_modified: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            size: 512,
+            e_tag: None,
+            version: None,
+        };
+        assert!(!listed_no_etag.matches_get_meta(&get_no_etag_truncated));
+
+        let get_no_etag_exact = ObjectMeta {
+            location: path,
+            last_modified: Utc.timestamp_opt(1_700_000_000, 400_000_000).unwrap(),
+            size: 512,
+            e_tag: None,
+            version: None,
+        };
+        assert!(listed_no_etag.matches_get_meta(&get_no_etag_exact));
     }
 }
