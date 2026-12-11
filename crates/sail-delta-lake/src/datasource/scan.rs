@@ -467,14 +467,17 @@ pub async fn build_file_scan_config(
         .cache_manager
         .get_file_metadata_cache();
     let metadata_fetcher =
-        ScopedParquetMetadataFetcher::new(&object_store_url, session, Arc::clone(&metadata_cache));
-    let scoped_reader: Arc<dyn ParquetFileReaderFactory> =
-        Arc::new(ScopedParquetFileReaderFactory::new(
+        ScopedParquetMetadataFetcher::new(&object_store_url, session, Arc::clone(&metadata_cache))
+            .with_immutable_files(true);
+    let scoped_reader: Arc<dyn ParquetFileReaderFactory> = Arc::new(
+        ScopedParquetFileReaderFactory::new(
             Arc::clone(&store),
             &object_store_url,
             session,
             metadata_cache,
-        ));
+        )
+        .with_immutable_files(true),
+    );
     let reader_factory: Arc<dyn ParquetFileReaderFactory> =
         if sail_data_source::formats::parquet::schema_contains_float_or_variant(
             table_schema.file_schema(),
