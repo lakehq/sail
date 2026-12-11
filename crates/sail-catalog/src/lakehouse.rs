@@ -187,9 +187,6 @@ pub enum LakehouseCreateMaterialization {
         mode: LakeSourceCreateMetadataMode,
         context: Option<Box<LakehouseExecutionContext>>,
     },
-    AfterCatalogLakeSource {
-        mode: LakeSourceCreateMetadataMode,
-    },
     CatalogNative {
         payload: serde_json::Value,
     },

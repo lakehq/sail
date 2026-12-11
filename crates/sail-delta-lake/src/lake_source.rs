@@ -19,11 +19,13 @@ use sail_common::geoarrow::extension::GeoArrowWkbType;
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::{
-    DeltaCatalogManaged, DeltaMetadataInfo, DeltaProtocolInfo, is_delta_coordinated_property,
-    is_unity_table_id_key, unity_table_id_value,
+    DeltaCatalogManaged, DeltaMetadataInfo, DeltaProtocolInfo,
+    UC_MANAGED_DELTA_REQUIRED_PROPERTIES, is_delta_coordinated_property, is_unity_table_id_key,
+    is_user_forbidden_reserved_delta_property, uc_managed_required_property_value,
+    unity_table_id_value,
 };
 use sail_common_datafusion::catalog::{
-    CatalogPartitionField, CatalogTableColumnIdentity, CommitAuthority, ExistingCatalogSchema,
+    CatalogPartitionField, CatalogTableColumnIdentity, ExistingCatalogSchema,
     LakehouseExecutionContext,
 };
 use sail_common_datafusion::column_features::{
@@ -42,6 +44,7 @@ use sail_common_datafusion::lakesource::{
     LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -348,6 +351,36 @@ impl LakeSource for DeltaLakeSource {
         Some(self)
     }
 
+    async fn current_table_version(
+        &self,
+        ctx: &dyn Session,
+        info: SourceInfo,
+    ) -> Result<Option<i64>> {
+        let SourceInfo {
+            paths,
+            lakehouse_table,
+            schema,
+            options,
+            read_case_sensitive,
+            snapshot_pins,
+            ..
+        } = info;
+        let table_url = Self::parse_table_url(ctx, paths).await?;
+        let options = DeltaReadOptions::resolve(ctx, options)?;
+        let (snapshot, _, _) = crate::table::load_delta_read_state(
+            ctx,
+            table_url,
+            schema,
+            options,
+            true,
+            read_case_sensitive,
+            lakehouse_table,
+            crate::table::DeltaPinAccess::read_only(snapshot_pins.as_deref()),
+        )
+        .await?;
+        Ok(Some(snapshot.version()))
+    }
+
     async fn table_properties(
         &self,
         ctx: &dyn Session,
@@ -422,32 +455,24 @@ impl LakeSource for DeltaLakeSource {
             .get_store(&table_url)?;
         let log_store =
             create_logstore_with_object_store(object_store, table_url.clone(), Default::default())?;
-        let catalog_managed_commits =
-            match crate::table::catalog_managed_commit_context(lakehouse_table.as_ref()) {
-                Some(lakehouse_table) => Some(
-                    crate::table::load_catalog_managed_commits(ctx, lakehouse_table, None, None)
-                        .await?,
-                ),
-                None => None,
-            };
-        let mut table = crate::table::DeltaTable::new(
+        let Some(table) = crate::table::try_open_catalog_table_if_exists(
+            ctx,
+            lakehouse_table.as_ref(),
             log_store,
             DeltaSnapshotConfig {
                 require_files: false,
-                catalog_managed_commits,
                 ..Default::default()
             },
-        );
-        table.load().await?;
+            None,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
         let snapshot = table.snapshot()?;
         let schema =
             crate::datasource::df_logical_schema(snapshot, &None, &None, &None, &None, None)?;
-        let properties = snapshot
-            .metadata()
-            .configuration()
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        let properties = table.get_properties()?;
         Ok(Some(LakeSourceMetadata {
             schema,
             properties,
@@ -499,7 +524,6 @@ impl LakeSource for DeltaLakeSource {
         operation: LakeSourceAlterTableOperation,
         lakehouse_table: Option<LakehouseExecutionContext>,
     ) -> Result<sail_common_datafusion::lakesource::LakeSourceAlterTableResult> {
-        reject_catalog_managed_delta_alter(lakehouse_table.as_ref(), &operation)?;
         let catalog_updated = match operation {
             LakeSourceAlterTableOperation::AlterSnapshotReference { .. } => {
                 not_impl_err!("Snapshot references require an Iceberg table")
@@ -585,19 +609,20 @@ impl LakeSource for DeltaLakeSource {
                 )
                 .await
             }
-            LakeSourceAlterTableOperation::AddCheckConstraint { name, expression } => {
-                let commit_properties =
-                    CommitProperties::from_session_config(ctx.session_config())?;
+            LakeSourceAlterTableOperation::AddCheckConstraint {
+                name,
+                expression,
+                validated_version,
+            } => {
                 self.add_check_constraint(
                     ctx,
                     path,
                     lakehouse_table.as_ref(),
                     &name,
                     &expression,
-                    commit_properties,
+                    validated_version,
                 )
                 .await
-                .map(|()| false)
             }
             LakeSourceAlterTableOperation::ClusterBy {
                 columns,
@@ -620,33 +645,6 @@ impl LakeSource for DeltaLakeSource {
             },
         )
     }
-}
-
-fn reject_catalog_managed_delta_alter(
-    lakehouse_table: Option<&LakehouseExecutionContext>,
-    operation: &LakeSourceAlterTableOperation,
-) -> Result<()> {
-    let Some(context) = lakehouse_table else {
-        return Ok(());
-    };
-    // Only reject early when the catalog has confirmed the table is catalog-managed.
-    // Non-catalog-managed tables (`No`) proceed directly to `_delta_log`, and
-    // `Undetermined` tables check `snapshot.protocol().is_catalog_managed()` once opened.
-    if context.commit == CommitAuthority::DeltaRatifiedCommit
-        && context
-            .delta
-            .as_ref()
-            .is_some_and(|state| state.catalog_managed == DeltaCatalogManaged::Yes)
-        && matches!(
-            operation,
-            LakeSourceAlterTableOperation::AddCheckConstraint { .. }
-        )
-    {
-        return not_impl_err!(
-            "ALTER TABLE ADD CONSTRAINT is not yet supported for catalog-managed Delta tables"
-        );
-    }
-    Ok(())
 }
 
 #[derive(Clone, Educe)]
@@ -899,10 +897,7 @@ pub(crate) async fn plan_delta_write(
     let pinned = if commits_existing_table {
         match snapshot_pins.as_deref() {
             Some(pins) => {
-                let pin_key = DeltaPinKey {
-                    table_url: table_url.clone(),
-                    catalog_managed: initial_catalog_managed,
-                };
+                let pin_key = DeltaPinKey::new(&table_url, initial_catalog_managed);
                 pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key)?
             }
             None => None,
@@ -918,10 +913,10 @@ pub(crate) async fn plan_delta_write(
         || (commits_existing_table
             && match snapshot_pins.as_deref() {
                 Some(pins) => pins
-                    .get::<DeltaPinKey, DeltaSnapshot>(&DeltaPinKey {
-                        table_url: table_url.clone(),
-                        catalog_managed: !initial_catalog_managed,
-                    })?
+                    .get::<DeltaPinKey, DeltaSnapshot>(&DeltaPinKey::new(
+                        &table_url,
+                        !initial_catalog_managed,
+                    ))?
                     .is_some(),
                 None => false,
             });
@@ -1061,6 +1056,10 @@ pub(crate) async fn plan_delta_write(
         }
         None => (None, None),
     };
+    if snapshot_is_catalog_managed && replaces_metadata {
+        normalize_uc_managed_required_property_pairs(&mut option_table_properties);
+        normalize_uc_managed_required_property_pairs(&mut explicit_table_properties);
+    }
     // New table declarations and table replacements retain Sail's option aliases; an
     // existing table's custom properties must not be reinterpreted when planning ordinary writes.
     let metadata_configuration = if let Some((_, metadata)) = &create_actions {
@@ -1096,7 +1095,6 @@ pub(crate) async fn plan_delta_write(
         }
         _ => {}
     }
-    // The table is rejected here, before schema validation or writing any data file.
     if let Some(snapshot) = &table_snapshot {
         crate::transaction::PROTOCOL
             .can_write_to_protocol(snapshot.protocol())
@@ -1111,12 +1109,22 @@ pub(crate) async fn plan_delta_write(
         }
     }
 
+    if let Some((key, _)) = option_table_properties
+        .iter()
+        .chain(explicit_table_properties.iter())
+        .find(|(key, _)| is_user_forbidden_reserved_delta_property(key))
+    {
+        return plan_err!("Cannot set reserved table property '{key}'");
+    }
+
     let logical_schema = logical_input.schema();
     let mut target_nullability = extract_target_nullability(Some(logical_schema));
     let metadata_schema = extract_metadata_schema(Some(logical_schema));
+    let make_query_nullable = (!table_exists || replaces_metadata) && metadata_schema.is_none();
     let effective_write_schema = build_effective_write_schema(
         metadata_schema.as_ref().unwrap_or(&physical_input.schema()),
         &target_nullability,
+        make_query_nullable,
     );
 
     let canonicalize_against_input = |cols: Vec<String>| -> Result<Vec<String>> {
@@ -1205,10 +1213,11 @@ pub(crate) async fn plan_delta_write(
         }
     }
 
-    if existing_partition_columns
+    let partitions_empty_for_dynamic_check = existing_partition_columns
         .as_ref()
         .is_none_or(Vec::is_empty)
-    {
+        && effective_partitions.is_empty();
+    if partitions_empty_for_dynamic_check {
         if matches!(mode, PhysicalSinkMode::OverwritePartitions) {
             mode = PhysicalSinkMode::Overwrite;
         }
@@ -1222,7 +1231,9 @@ pub(crate) async fn plan_delta_write(
     if matches!(mode, PhysicalSinkMode::OverwritePartitions)
         && delta_options.overwrite_schema_enabled()
     {
-        return plan_err!("Cannot use overwriteSchema with dynamic partition overwrite");
+        return plan_err!(
+            "[DELTA_OVERWRITE_SCHEMA_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot use overwriteSchema with dynamic partition overwrite"
+        );
     }
 
     if let Some(existing_partitions) = &existing_partition_columns
@@ -1270,9 +1281,10 @@ pub(crate) async fn plan_delta_write(
             PhysicalSinkMode::Append
             | PhysicalSinkMode::OverwriteIf { .. }
             | PhysicalSinkMode::OverwritePartitions,
-        ) if partition_by.is_empty() => existing_partitions.clone(),
+        ) if table_snapshot.is_some() || partition_by.is_empty() => existing_partitions.clone(),
         (Some(existing_partitions), PhysicalSinkMode::Overwrite)
-            if partition_by.is_empty() && !allows_schema_and_partition_overwrite =>
+            if !allows_schema_and_partition_overwrite
+                && (table_snapshot.is_some() || partition_by.is_empty()) =>
         {
             existing_partitions.clone()
         }
@@ -1287,6 +1299,7 @@ pub(crate) async fn plan_delta_write(
     if matches!(mode, PhysicalSinkMode::OverwritePartitions) && partition_columns.is_empty() {
         mode = PhysicalSinkMode::Overwrite;
     }
+
     let table_definition_replace =
         table_definition_replace.filter(|replace| replace.replace_metadata);
     let table_config = DeltaPlannerConfig::new(
@@ -1610,6 +1623,13 @@ impl DeltaLakeSource {
         )
         .await?;
 
+        if let Some((key, _)) = properties
+            .iter()
+            .find(|(key, _)| is_user_forbidden_reserved_delta_property(key))
+        {
+            return plan_err!("Cannot set reserved table property '{key}'");
+        }
+
         let declared_schema = delta_create_table_arrow_schema(&columns)?;
         if let Some(table) = existing_table.as_ref() {
             if replace {
@@ -1617,13 +1637,11 @@ impl DeltaLakeSource {
                     return plan_err!("schema is not provided");
                 }
             } else {
+                let snapshot = table
+                    .snapshot()
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 if !declared_schema.fields().is_empty() {
-                    let snapshot = table
-                        .snapshot()
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let existing_schema = snapshot
-                        .logical_arrow_schema()
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let existing_schema = Arc::new(snapshot.schema().clone());
                     validate_existing_delta_create_table_schema(
                         existing_schema.as_ref(),
                         declared_schema.as_ref(),
@@ -1641,9 +1659,6 @@ impl DeltaLakeSource {
                         );
                     }
                 }
-                let snapshot = table
-                    .snapshot()
-                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
                 if let Some(requested_cluster_by) = &cluster_by {
                     crate::clustering::validate_existing_table_clustering(
                         snapshot,
@@ -1653,11 +1668,7 @@ impl DeltaLakeSource {
                     .map_err(|e| DataFusionError::Plan(e.to_string()))?;
                 }
                 return Ok(LakeSourceCreateTableResult {
-                    schema: Some(
-                        snapshot
-                            .logical_arrow_schema()
-                            .map_err(|error| DataFusionError::External(Box::new(error)))?,
-                    ),
+                    schema: Some(Arc::new(snapshot.schema().clone())),
                     partition_by: Some(sail_common_datafusion::catalog::identity_partition_fields(
                         snapshot.metadata().partition_columns(),
                     )),
@@ -1729,8 +1740,15 @@ impl DeltaLakeSource {
             }
         }
 
+        let enforce_v1_required_properties = lakehouse_table
+            .as_ref()
+            .and_then(|ctx| ctx.delta.as_ref())
+            .is_some_and(|delta| delta.commits.is_some());
         let mode = match replace_snapshot.as_deref() {
-            Some(snapshot) => CreateTableMetadataMode::Replace { snapshot },
+            Some(snapshot) => CreateTableMetadataMode::Replace {
+                snapshot,
+                enforce_v1_required_properties,
+            },
             None => CreateTableMetadataMode::Create {
                 catalog_managed_table_id: catalog_managed_table_id.as_deref(),
                 required_properties: &required_properties,
@@ -1828,6 +1846,12 @@ impl DeltaLakeSource {
     ) -> Result<bool> {
         if let Some((key, _)) = changes
             .iter()
+            .find(|(key, _)| is_user_forbidden_reserved_delta_property(key))
+        {
+            return plan_err!("Cannot set or unset reserved table property '{key}'");
+        }
+        if let Some((key, _)) = changes
+            .iter()
             .find(|(key, _)| is_check_constraint_property(key))
         {
             return plan_err!(
@@ -1885,7 +1909,7 @@ impl DeltaLakeSource {
             })
             .transpose()?
             .unwrap_or(false);
-        let validated_sets =
+        let mut validated_sets =
             crate::spec::properties::canonicalize_and_validate_alter_table_properties(
                 &set_pairs,
                 allow_arbitrary,
@@ -1913,6 +1937,25 @@ impl DeltaLakeSource {
             return plan_err!(
                 "Cannot set or unset table property '{key}' on a catalog-managed Delta table"
             );
+        }
+        if let Some((key, _)) = validated_sets.iter().find(|(k, v)| {
+            (k.eq_ignore_ascii_case("delta.enableIcebergCompatV1")
+                || k.eq_ignore_ascii_case("delta.enableIcebergCompatV2"))
+                && v.trim().eq_ignore_ascii_case("true")
+        }) {
+            return not_impl_err!("Enabling '{key}' is not supported");
+        }
+        let enforce_v1_required_properties = lakehouse_table
+            .and_then(|ctx| ctx.delta.as_ref())
+            .is_some_and(|delta| delta.commits.is_some());
+        if is_catalog_managed {
+            validate_uc_managed_required_properties(
+                &existing_config,
+                &mut validated_sets,
+                &canonical_unsets,
+                enforce_v1_required_properties,
+                false,
+            )?;
         }
 
         // Enforce existence of UNSET keys unless `IF EXISTS` was specified.
@@ -2024,16 +2067,35 @@ impl DeltaLakeSource {
         lakehouse_table: Option<&LakehouseExecutionContext>,
         name: &str,
         expression: &str,
-        commit_properties: CommitProperties,
-    ) -> Result<()> {
+        validated_version: Option<i64>,
+    ) -> Result<bool> {
+        if name.eq_ignore_ascii_case("__CHAR_VARCHAR_STRING_LENGTH_CHECK__") {
+            return plan_err!(
+                "[DELTA_CANNOT_ADD_CHAR_VARCHAR_CHECK_CONSTRAINT] Cannot add constraint with reserved name '__CHAR_VARCHAR_STRING_LENGTH_CHECK__'"
+            );
+        }
         let table = crate::ddl::open_table(ctx, path, lakehouse_table).await?;
 
         let snapshot = table
             .snapshot()
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .clone();
-        ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE ADD CONSTRAINT")?;
-        let key = format!("delta.constraints.{}", name.to_lowercase());
+        if let Some(expected_version) = validated_version
+            && snapshot.version() != expected_version
+        {
+            return Err(DataFusionError::External(Box::new(
+                DeltaTableError::Generic(format!(
+                    "Concurrent modification detected while adding CHECK constraint '{name}': \
+                     validated snapshot version {expected_version}, but current table version is {}",
+                    snapshot.version()
+                )),
+            )));
+        }
+        if resolved_delta_catalog_context(lakehouse_table).is_none() {
+            ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE ADD CONSTRAINT")?;
+        }
+        let normalized_name = name.to_lowercase();
+        let key = format!("delta.constraints.{normalized_name}");
         if snapshot
             .metadata()
             .configuration()
@@ -2057,19 +2119,18 @@ impl DeltaLakeSource {
         }
         actions.push(CommitAction::Metadata(new_metadata));
 
-        CommitBuilder::from(commit_properties)
-            .with_actions(actions)
-            .build(
-                Some(snapshot),
-                table.log_store(),
-                DeltaOperation::AddConstraint {
-                    name: name.to_string(),
-                    expr: expression.to_string(),
-                },
-            )
-            .await
-            .map(|_| ())
-            .map_err(|e| DataFusionError::External(Box::new(e)))
+        crate::ddl::commit(
+            ctx,
+            lakehouse_table,
+            snapshot,
+            table.log_store(),
+            actions,
+            DeltaOperation::AddConstraint {
+                name: normalized_name,
+                expr: expression.to_string(),
+            },
+        )
+        .await
     }
 
     async fn alter_table_column_type(
@@ -2615,6 +2676,7 @@ pub(crate) struct DeltaTableDefinitionInput<'a> {
     pub comment: Option<String>,
     pub existing_snapshot: Option<&'a DeltaSnapshot>,
     pub catalog_managed_table_id: Option<&'a str>,
+    pub enforce_v1_required_properties: bool,
     pub created_time: i64,
 }
 
@@ -2645,11 +2707,28 @@ fn build_delta_table_definition_with_protocol(
     required_protocol: Option<&Protocol>,
 ) -> Result<BuiltDeltaTableDefinition> {
     let mut configuration = input.configuration;
+    if let Some(key) = configuration
+        .keys()
+        .find(|key| is_user_forbidden_reserved_delta_property(key))
+    {
+        return plan_err!("Cannot set reserved table property '{key}'");
+    }
+    if let Some((key, _)) = configuration.iter().find(|(k, v)| {
+        (k.eq_ignore_ascii_case("delta.enableIcebergCompatV1")
+            || k.eq_ignore_ascii_case("delta.enableIcebergCompatV2"))
+            && v.trim().eq_ignore_ascii_case("true")
+    }) {
+        return not_impl_err!("Enabling '{key}' is not supported");
+    }
     let extracted_comment = extract_table_comment(&mut configuration);
     let comment = input.comment.or(extracted_comment);
 
     if let Some(snapshot) = input.existing_snapshot {
-        configuration = delta_replace_configuration(snapshot, configuration)?;
+        configuration = delta_replace_configuration(
+            snapshot,
+            configuration,
+            input.enforce_v1_required_properties,
+        )?;
     } else {
         configuration.retain(|key, _| !is_spark_v2_reserved_table_property(key));
         if input.catalog_managed_table_id.is_some() {
@@ -2809,6 +2888,9 @@ fn apply_catalog_required_properties(
 ) -> Result<()> {
     for (key, required) in required_properties {
         let canonical_key = canonicalize_table_property_key(key).unwrap_or(key.as_str());
+        if is_spark_v2_reserved_table_property(canonical_key) {
+            continue;
+        }
         for (existing_key, existing_value) in metadata_configuration.iter() {
             if existing_key.eq_ignore_ascii_case(canonical_key)
                 && !required_property_value_matches(existing_value, required)
@@ -2946,6 +3028,7 @@ enum CreateTableMetadataMode<'a> {
     },
     Replace {
         snapshot: &'a DeltaSnapshot,
+        enforce_v1_required_properties: bool,
     },
 }
 
@@ -2976,22 +3059,42 @@ fn create_table_protocol_and_metadata(
         mode,
     } = spec;
     let empty_required = BTreeMap::new();
-    let (existing_snapshot, catalog_managed_table_id, required_properties, required_protocol) =
-        match mode {
-            CreateTableMetadataMode::Create {
-                catalog_managed_table_id,
-                required_properties,
-                required_protocol,
-            } => (
-                None,
-                catalog_managed_table_id,
-                required_properties,
-                required_protocol,
-            ),
-            CreateTableMetadataMode::Replace { snapshot } => {
-                (Some(snapshot), None, &empty_required, None)
-            }
-        };
+    let (
+        existing_snapshot,
+        catalog_managed_table_id,
+        required_properties,
+        required_protocol,
+        enforce_v1_required_properties,
+    ) = match mode {
+        CreateTableMetadataMode::Create {
+            catalog_managed_table_id,
+            required_properties,
+            required_protocol,
+        } => (
+            None,
+            catalog_managed_table_id,
+            required_properties,
+            required_protocol,
+            false,
+        ),
+        CreateTableMetadataMode::Replace {
+            snapshot,
+            enforce_v1_required_properties,
+        } => (
+            Some(snapshot),
+            None,
+            &empty_required,
+            None,
+            enforce_v1_required_properties,
+        ),
+    };
+    let mut properties = properties;
+    if catalog_managed_table_id.is_some()
+        || !required_properties.is_empty()
+        || existing_snapshot.is_some_and(|snapshot| snapshot.protocol().is_catalog_managed())
+    {
+        normalize_uc_managed_required_property_pairs(&mut properties);
+    }
     let mut metadata_configuration =
         delta_create_table_metadata_configuration(properties, required_properties)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -3033,6 +3136,7 @@ fn create_table_protocol_and_metadata(
             comment,
             existing_snapshot,
             catalog_managed_table_id,
+            enforce_v1_required_properties,
             created_time: Utc::now().timestamp_millis(),
         },
         required_protocol,
@@ -3161,7 +3265,21 @@ fn validate_catalog_managed_replace_coordinated_properties(
 fn delta_replace_configuration(
     snapshot: &crate::table::DeltaSnapshot,
     mut configuration: HashMap<String, String>,
+    enforce_v1_required_properties: bool,
 ) -> Result<HashMap<String, String>> {
+    if let Some(key) = configuration
+        .keys()
+        .find(|key| is_user_forbidden_reserved_delta_property(key))
+    {
+        return plan_err!("Cannot set reserved table property '{key}'");
+    }
+    if let Some((key, _)) = configuration.iter().find(|(k, v)| {
+        (k.eq_ignore_ascii_case("delta.enableIcebergCompatV1")
+            || k.eq_ignore_ascii_case("delta.enableIcebergCompatV2"))
+            && v.trim().eq_ignore_ascii_case("true")
+    }) {
+        return not_impl_err!("Enabling '{key}' is not supported");
+    }
     let is_catalog_managed = snapshot.protocol().is_catalog_managed();
     let existing_config = snapshot.metadata().configuration();
     if is_catalog_managed {
@@ -3216,8 +3334,35 @@ fn delta_replace_configuration(
                 .iter()
                 .find(|(existing_key, _)| existing_key.eq_ignore_ascii_case(key))
         {
+            if is_catalog_managed
+                && key.eq_ignore_ascii_case("delta.enableDeletionVectors")
+                && !value.trim().eq_ignore_ascii_case("true")
+            {
+                continue;
+            }
             configuration.insert(key.to_string(), value.clone());
         }
+    }
+
+    if (is_catalog_managed || has_cc_confs)
+        && let Some(key) = configuration.keys().find(|key| {
+            is_in_commit_timestamp_property(key)
+                && !key.eq_ignore_ascii_case("delta.enableInCommitTimestamps")
+        })
+    {
+        return plan_err!(
+            "Table property `{key}` is reserved by Delta in-commit timestamps and cannot be specified"
+        );
+    }
+
+    if is_catalog_managed {
+        validate_uc_managed_required_properties(
+            existing_config,
+            &mut configuration,
+            &[],
+            enforce_v1_required_properties,
+            true,
+        )?;
     }
 
     // Unconditionally retain existing ICT dependency properties strictly when the table
@@ -3238,6 +3383,67 @@ fn delta_replace_configuration(
         &mut configuration,
     );
     Ok(configuration)
+}
+
+fn validate_uc_managed_required_properties(
+    existing_config: &HashMap<String, String>,
+    target: &mut HashMap<String, String>,
+    unsets: &[String],
+    enforce_v1_required_properties: bool,
+    retain_missing_for_replace: bool,
+) -> Result<()> {
+    let has_uc_id = existing_config.keys().any(|k| is_unity_table_id_key(k));
+    for &(req_key, _) in &UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
+        if !retain_missing_for_replace && req_key == "delta.enableInCommitTimestamps" {
+            continue;
+        }
+        if !enforce_v1_required_properties && req_key != "delta.enableInCommitTimestamps" {
+            continue;
+        }
+        let Some(required) = uc_managed_required_property_value(req_key) else {
+            continue;
+        };
+        let existing_has_key = existing_config
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(req_key));
+        if !existing_has_key && !has_uc_id {
+            continue;
+        }
+        if unsets.iter().any(|u| u.eq_ignore_ascii_case(req_key)) {
+            return plan_err!(
+                "The catalog requires the table property {req_key}={required} \
+                 for catalog-managed Delta tables"
+            );
+        }
+        let matched_key = target
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(req_key))
+            .cloned();
+        if let Some(existing_target_key) = matched_key {
+            if let Some(value) = target.get(&existing_target_key)
+                && !value.trim().eq_ignore_ascii_case(required)
+            {
+                return plan_err!(
+                    "The catalog requires the table property {req_key}={required} \
+                     for catalog-managed Delta tables, but it is set to {value}"
+                );
+            }
+            target.remove(&existing_target_key);
+            target.insert(req_key.to_string(), required.to_string());
+        } else if retain_missing_for_replace {
+            target.insert(req_key.to_string(), required.to_string());
+        } else if existing_config
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(req_key))
+            .is_some_and(|(_, v)| !v.trim().eq_ignore_ascii_case(required))
+        {
+            return plan_err!(
+                "The catalog requires the table property {req_key}={required} \
+                 for catalog-managed Delta tables"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn required_property_value_matches(value: &str, required: &str) -> bool {
@@ -3483,6 +3689,7 @@ fn extract_identity_columns(
 fn build_effective_write_schema(
     base_schema: &SchemaRef,
     target_nullability: &HashMap<String, bool>,
+    make_query_nullable: bool,
 ) -> SchemaRef {
     let fields = base_schema
         .fields()
@@ -3491,19 +3698,28 @@ fn build_effective_write_schema(
             field.name() != OPERATION_COLUMN && field.name() != MERGE_SOURCE_METRIC_COLUMN
         })
         .map(|field| {
+            let base_field = if make_query_nullable {
+                nullable_query_field(field)
+            } else {
+                field.as_ref().clone()
+            };
             let nullable = target_nullability
-                .get(field.name())
+                .get(base_field.name())
                 .copied()
                 .or_else(|| {
-                    field
+                    base_field
                         .metadata()
                         .get(SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY)
                         .and_then(|value| value.parse::<bool>().ok())
                 })
-                .unwrap_or_else(|| field.is_nullable());
-            let mut metadata = field.metadata().clone();
+                .unwrap_or_else(|| base_field.is_nullable());
+            let mut metadata = base_field.metadata().clone();
             metadata.remove(SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY);
-            let mut updated = Field::new(field.name().clone(), field.data_type().clone(), nullable);
+            let mut updated = Field::new(
+                base_field.name().clone(),
+                base_field.data_type().clone(),
+                nullable,
+            );
             if !metadata.is_empty() {
                 updated = updated.with_metadata(metadata);
             }
@@ -3514,6 +3730,30 @@ fn build_effective_write_schema(
         fields,
         base_schema.metadata().clone(),
     ))
+}
+
+fn normalize_uc_managed_required_property_pairs(properties: &mut [(String, String)]) {
+    for (key, value) in properties.iter_mut() {
+        let (is_option, bare_key) = match key.strip_prefix("option.") {
+            Some(opt_key) => (true, route_table_property_key(opt_key)),
+            None => (false, Some(key.clone())),
+        };
+        let Some(bare_key) = bare_key else {
+            continue;
+        };
+        for &(req_key, required) in &UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
+            if bare_key.eq_ignore_ascii_case(req_key) && value.trim().eq_ignore_ascii_case(required)
+            {
+                *key = if is_option {
+                    format!("option.{req_key}")
+                } else {
+                    req_key.to_string()
+                };
+                *value = required.to_string();
+                break;
+            }
+        }
+    }
 }
 
 fn delta_struct_types_match(
@@ -3554,16 +3794,12 @@ fn delta_data_types_match(
     }
 }
 
-// Exact-case matching is intentional: `merge_schemas` and `promote_field_types` are case-sensitive,
-// so accepting case-mismatched names here would silently add duplicate columns to `_delta_log`.
-// Nullability widening (`NOT NULL` -> `NULLABLE`) is also rejected so `_delta_log` does not drift
-// from catalog metadata.
 fn delta_struct_is_merge_subset(existing: &StructType, new: &StructType) -> bool {
     new.fields().all(|n| {
-        existing.field(n.name()).is_some_and(|e| {
-            (e.is_nullable() || !n.is_nullable())
-                && delta_data_type_is_merge_subset(e.data_type(), n.data_type())
-        })
+        existing
+            .fields()
+            .find(|e| e.name().eq_ignore_ascii_case(n.name()))
+            .is_some_and(|e| delta_data_type_is_merge_subset(e.data_type(), n.data_type()))
     })
 }
 
@@ -3575,12 +3811,10 @@ fn delta_data_type_is_merge_subset(
     match (existing, new) {
         (DataType::Primitive(e), DataType::Primitive(n)) => e == n,
         (DataType::Array(e), DataType::Array(n)) => {
-            (e.contains_null() || !n.contains_null())
-                && delta_data_type_is_merge_subset(e.element_type(), n.element_type())
+            delta_data_type_is_merge_subset(e.element_type(), n.element_type())
         }
         (DataType::Map(e), DataType::Map(n)) => {
-            (e.value_contains_null() || !n.value_contains_null())
-                && delta_data_type_is_merge_subset(e.key_type(), n.key_type())
+            delta_data_type_is_merge_subset(e.key_type(), n.key_type())
                 && delta_data_type_is_merge_subset(e.value_type(), n.value_type())
         }
         (DataType::Struct(e), DataType::Struct(n)) => delta_struct_is_merge_subset(e, n),
@@ -4100,6 +4334,11 @@ mod tests {
         assert!(source.selects_table_version(&opts(&[("versionAsOf", "0")])));
         assert!(source.selects_table_version(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
         assert!(source.selects_table_version(&opts(&[
+            ("readChangeFeed", "TRUE"),
+            ("startingVersion", "0"),
+            ("endingVersion", "2"),
+        ])));
+        assert!(!source.selects_table_version(&opts(&[
             ("readChangeFeed", "1"),
             ("startingVersion", "0"),
             ("endingVersion", "2"),
@@ -4149,6 +4388,10 @@ mod tests {
         assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
         assert!(!source.pins_snapshot(&opts(&[
             ("readChangeFeed", "true"),
+            ("startingVersion", "0"),
+        ])));
+        assert!(!source.pins_snapshot(&opts(&[
+            ("readChangeFeed", "TRUE"),
             ("startingVersion", "0"),
         ])));
         assert!(

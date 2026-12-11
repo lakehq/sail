@@ -377,7 +377,16 @@ pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str>
         "delta.minwriterversion" => Some("delta.minWriterVersion"),
         "delta.randomprefixlength" => Some("delta.randomPrefixLength"),
         "delta.randomizefileprefixes" => Some("delta.randomizeFilePrefixes"),
-        "delta.enabledeletionvectors" => Some("delta.enableDeletionVectors"),
+        "delta.enabledeletionvectors" | "enable_deletion_vectors" | "enabledeletionvectors" => {
+            Some("delta.enableDeletionVectors")
+        }
+        "delta.enableicebergcompatv1" | "enable_iceberg_compat_v1" | "enableicebergcompatv1" => {
+            Some("delta.enableIcebergCompatV1")
+        }
+        "delta.enableicebergcompatv2" | "enable_iceberg_compat_v2" | "enableicebergcompatv2" => {
+            Some("delta.enableIcebergCompatV2")
+        }
+        "delta.universalformat.enabledformats" => Some("delta.universalFormat.enabledFormats"),
         "delta.enablechangedatafeed" => Some("delta.enableChangeDataFeed"),
         "delta.enablerowtracking" => Some(ENABLE_ROW_TRACKING_KEY),
         "delta.rowtrackingsuspended" => Some(ROW_TRACKING_SUSPENDED_KEY),
@@ -395,10 +404,12 @@ pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str>
         }
         "delta.checkpoint.writestatsasjson"
         | "checkpoint_write_stats_as_json"
-        | "checkpointwritestatsasjson" => Some("delta.checkpoint.writeStatsAsJson"),
+        | "checkpointwritestatsasjson"
+        | "write_stats_as_json" => Some("delta.checkpoint.writeStatsAsJson"),
         "delta.checkpoint.writestatsasstruct"
         | "checkpoint_write_stats_as_struct"
-        | "checkpointwritestatsasstruct" => Some("delta.checkpoint.writeStatsAsStruct"),
+        | "checkpointwritestatsasstruct"
+        | "write_stats_as_struct" => Some("delta.checkpoint.writeStatsAsStruct"),
         "delta.writechecksumfile.enabled"
         | "write_checksum_file_enabled"
         | "writechecksumfileenabled" => Some("delta.writeChecksumFile.enabled"),
@@ -497,6 +508,15 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
         | "delta.randomizeFilePrefixes" => parse_bool(value).map(|_| ()).ok_or_else(|| {
             DeltaTableError::generic(format!("invalid boolean value for {key}: {value}"))
         }),
+        "delta.enableIcebergCompatV1" | "delta.enableIcebergCompatV2" => match parse_bool(value) {
+            Some(true) => Err(DeltaTableError::generic(format!(
+                "Enabling '{key}' is not supported"
+            ))),
+            Some(false) => Ok(()),
+            None => Err(DeltaTableError::generic(format!(
+                "invalid boolean value for {key}: {value}"
+            ))),
+        },
         "delta.checkpointInterval" | "delta.logCompactionInterval" => {
             parse_positive_int(value).map(|_| ()).ok_or_else(|| {
                 DeltaTableError::generic(format!(

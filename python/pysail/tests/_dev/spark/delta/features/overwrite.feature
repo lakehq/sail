@@ -266,3 +266,83 @@ Feature: Delta Lake Overwrite
         | 3  | Carol |
         | 4  | Dave  |
 
+  Rule: VariantType auto-upgrades on mergeSchema and overwriteSchema while variantType-preview is preserved
+
+    Scenario: Plain (1, 2) tables auto-upgrade VariantType on mergeSchema and overwriteSchema while variantType-preview is preserved
+      Given variable location for temporary directory delta_plain_variant_upgrade_merge
+      Given variable loc_ovw for temporary directory delta_plain_variant_upgrade_ovw
+      Given variable loc_prev for temporary directory delta_preview_variant_preserve
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_plain_variant_merge_tbl
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_plain_variant_ovw_tbl
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_preview_variant_tbl
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_plain_variant_merge_tbl (id INT)
+        USING DELTA
+        LOCATION {{ location.sql }}
+        """
+      Then delta log first commit protocol and metadata contains
+        | path                      | value |
+        | protocol.minReaderVersion | 1     |
+        | protocol.minWriterVersion | 2     |
+      Given append query to delta table in location with mergeSchema
+        """
+        SELECT 1 AS id, parse_json('{"m":1}') AS v
+        """
+      Then delta log latest effective protocol and metadata contains
+        | path                      | value           |
+        | protocol.minReaderVersion | 3               |
+        | protocol.minWriterVersion | 7               |
+        | protocol.readerFeatures   | ["variantType"] |
+      When query template
+        """
+        SELECT id, to_json(v) AS vj FROM delta.`{{ location.string }}`
+        """
+      Then query result ordered
+        | id | vj      |
+        | 1  | {"m":1} |
+      Given statement template
+        """
+        CREATE TABLE delta_plain_variant_ovw_tbl (id INT)
+        USING DELTA
+        LOCATION {{ loc_ovw.sql }}
+        """
+      Given overwrite query to delta table in loc_ovw with overwriteSchema
+        """
+        SELECT 2 AS id, parse_json('{"o":2}') AS v
+        """
+      When query template
+        """
+        SELECT id, to_json(v) AS vj FROM delta.`{{ loc_ovw.string }}`
+        """
+      Then query result ordered
+        | id | vj      |
+        | 2  | {"o":2} |
+      Given statement template
+        """
+        CREATE TABLE delta_preview_variant_tbl (id INT, v1 VARIANT)
+        USING DELTA
+        LOCATION {{ loc_prev.sql }}
+        TBLPROPERTIES ('delta.feature.variantType-preview' = 'supported')
+        """
+      Given append query to delta table in loc_prev with mergeSchema
+        """
+        SELECT 1 AS id, parse_json('1') AS v1, parse_json('2') AS v2
+        """
+      When query template
+        """
+        SELECT id, to_json(v1) AS j1, to_json(v2) AS j2 FROM delta.`{{ loc_prev.string }}`
+        """
+      Then query result ordered
+        | id | j1 | j2 |
+        | 1  | 1  | 2  |
+

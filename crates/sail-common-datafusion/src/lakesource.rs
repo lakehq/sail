@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,7 +12,11 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion_common::{Result, not_impl_err};
 
 use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
-use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
+use crate::catalog::{
+    CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext, TableColumnStatus,
+    TableKind, TableStatus,
+};
+use crate::column_features::ColumnFeatures;
 use crate::datasource::{
     DataSource, DeleteInfo, MergeInfo, OptionLayer, RowLevelTarget, SourceInfo, UpdateInfo,
 };
@@ -171,6 +175,146 @@ pub struct LakeSourceCreateTableResult {
     pub created_metadata: Option<DeltaCreatedVersion>,
 }
 
+fn is_internal_storage_column_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "delta.columnMapping.id"
+            | "delta.columnMapping.physicalName"
+            | "delta.columnMapping.nested.ids"
+            | "parquet.field.id"
+            | "parquet.field.nested.ids"
+            | "PARQUET:field_id"
+    )
+}
+
+pub fn apply_lake_source_metadata_to_table_status(
+    status: &mut TableStatus,
+    metadata: LakeSourceMetadata,
+    refresh_properties: bool,
+    case_sensitive: bool,
+) {
+    let TableKind::Table {
+        columns,
+        partition_by,
+        properties,
+        ..
+    } = &mut status.kind
+    else {
+        return;
+    };
+
+    if let Some(inferred_partitions) = metadata.partition_by {
+        *partition_by = inferred_partitions;
+    }
+
+    let partition_exact: HashSet<&str> = partition_by.iter().map(|p| p.column.as_str()).collect();
+    let partition_ci: HashSet<String> = if case_sensitive {
+        HashSet::new()
+    } else {
+        partition_by
+            .iter()
+            .map(|p| p.column.to_ascii_lowercase())
+            .collect()
+    };
+    let old_columns = std::mem::take(columns);
+    let mut exact_old: HashMap<&str, Vec<usize>> = HashMap::with_capacity(old_columns.len());
+    let mut ci_old: HashMap<String, Vec<usize>> = if case_sensitive {
+        HashMap::new()
+    } else {
+        HashMap::with_capacity(old_columns.len())
+    };
+    for (idx, col) in old_columns.iter().enumerate() {
+        exact_old.entry(col.name.as_str()).or_default().push(idx);
+        if !case_sensitive {
+            ci_old
+                .entry(col.name.to_ascii_lowercase())
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut matched_old: HashSet<usize> = HashSet::with_capacity(old_columns.len());
+    let refreshed: Vec<TableColumnStatus> = metadata
+        .schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let matched_idx = exact_old
+                .get(field.name().as_str())
+                .and_then(|indices| {
+                    indices
+                        .iter()
+                        .copied()
+                        .find(|idx| !matched_old.contains(idx))
+                })
+                .or_else(|| {
+                    if case_sensitive {
+                        None
+                    } else {
+                        ci_old
+                            .get(&field.name().to_ascii_lowercase())
+                            .and_then(|indices| {
+                                indices
+                                    .iter()
+                                    .copied()
+                                    .find(|idx| !matched_old.contains(idx))
+                            })
+                    }
+                });
+            let existing = matched_idx.and_then(|idx| {
+                let col = old_columns.get(idx)?;
+                matched_old.insert(idx);
+                Some(col)
+            });
+            let features = ColumnFeatures::from_field(field.as_ref());
+            let filtered_metadata: BTreeMap<String, String> = field
+                .metadata()
+                .iter()
+                .filter(|(k, _)| !is_internal_storage_column_metadata_key(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let col_comment = features
+                .comment()
+                .or_else(|| field.metadata().get("doc").cloned())
+                .or_else(|| existing.and_then(|c| c.comment.clone()));
+            let is_partition = partition_exact.contains(field.name().as_str())
+                || (!case_sensitive && partition_ci.contains(&field.name().to_ascii_lowercase()));
+            TableColumnStatus {
+                metadata: filtered_metadata,
+                name: field.name().clone(),
+                data_type: field.data_type().clone(),
+                nullable: field.is_nullable(),
+                comment: col_comment,
+                default: features.current_default(),
+                generated_always_as: features.generation_expression(),
+                identity: features.identity(),
+                is_partition,
+                is_bucket: existing.is_some_and(|c| c.is_bucket),
+                is_cluster: existing.is_some_and(|c| c.is_cluster),
+            }
+        })
+        .collect();
+
+    *columns = refreshed;
+
+    if refresh_properties {
+        let authoritative_lower: HashSet<String> = metadata
+            .properties
+            .iter()
+            .map(|(k, _)| k.to_ascii_lowercase())
+            .collect();
+        let retained_options: Vec<(String, String)> = properties
+            .iter()
+            .filter(|(k, _)| {
+                k.starts_with("option.") && !authoritative_lower.contains(&k.to_ascii_lowercase())
+            })
+            .cloned()
+            .collect();
+        let mut updated_properties = metadata.properties;
+        updated_properties.extend(retained_options);
+        *properties = updated_properties;
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct LakeSourceAlterTableResult {
     /// Current logical partition transforms after format metadata has committed.
@@ -256,6 +400,7 @@ pub enum LakeSourceAlterTableOperation {
     AddCheckConstraint {
         name: String,
         expression: String,
+        validated_version: Option<i64>,
     },
     DropCheckConstraint {
         name: String,
@@ -322,6 +467,15 @@ pub trait LakeSource: DataSource {
     }
 
     /// Returns public table properties from the current storage metadata.
+    /// Returns the current pinned or latest table version for optimistic concurrency checks.
+    async fn current_table_version(
+        &self,
+        _ctx: &dyn Session,
+        _info: SourceInfo,
+    ) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
     async fn table_properties(
         &self,
         ctx: &dyn Session,

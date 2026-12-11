@@ -1,21 +1,88 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::compute::can_cast_types;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::Result;
 use datafusion_common::DataFusionError;
 use indexmap::IndexMap;
+use sail_common::utils::string::spark_case_insensitive_name_key;
+use sail_common_datafusion::variant::is_variant_storage_field;
 
 /// Shared type conversion utilities for Delta Lake operations.
 #[derive(Debug)]
 pub struct DeltaTypeConverter;
 
 impl DeltaTypeConverter {
+    /// Reject case-insensitive duplicate field names anywhere in `fields` (including nested
+    /// structs, lists, and maps). Delta Lake column resolution is case-insensitive, so duplicate
+    /// names differing only in case would otherwise collapse and silently discard data during
+    /// schema merging or column adaptation.
+    pub fn validate_no_duplicate_fields(fields: &Fields) -> Result<()> {
+        let mut seen: HashSet<String> = HashSet::with_capacity(fields.len());
+        for field in fields {
+            let key = spark_case_insensitive_name_key(field.name());
+            if !seen.insert(key) {
+                return Err(DataFusionError::Plan(format!(
+                    "[DELTA_DUPLICATE_COLUMNS_FOUND] Found duplicate column(s) in schema: {}",
+                    field.name()
+                )));
+            }
+            Self::validate_no_duplicate_fields_in_type(field.data_type())?;
+        }
+        Ok(())
+    }
+
+    fn validate_no_duplicate_fields_in_type(data_type: &DataType) -> Result<()> {
+        match data_type {
+            DataType::Struct(children) => Self::validate_no_duplicate_fields(children),
+            DataType::List(elem)
+            | DataType::LargeList(elem)
+            | DataType::FixedSizeList(elem, _)
+            | DataType::ListView(elem)
+            | DataType::LargeListView(elem) => {
+                Self::validate_no_duplicate_fields_in_type(elem.data_type())
+            }
+            DataType::Map(entries, _) => {
+                if let DataType::Struct(kv) = entries.data_type() {
+                    for child in kv {
+                        Self::validate_no_duplicate_fields_in_type(child.data_type())?;
+                    }
+                }
+                Ok(())
+            }
+            DataType::Dictionary(_, value) => Self::validate_no_duplicate_fields_in_type(value),
+            _ => Ok(()),
+        }
+    }
+
     pub fn promote_field_types(table_field: &Field, input_field: &Field) -> Result<Field> {
         let table_type = table_field.data_type();
         let input_type = input_field.data_type();
+
+        match (
+            is_variant_storage_field(table_field),
+            is_variant_storage_field(input_field),
+        ) {
+            (true, true) => return Ok(table_field.clone()),
+            (true, false) if matches!(input_type, DataType::Null) => {
+                return Ok(table_field.clone());
+            }
+            (false, true) if matches!(table_type, DataType::Null) => {
+                return Ok(input_field.clone());
+            }
+            (true, false) | (false, true) => {
+                return Err(DataFusionError::Plan(format!(
+                    "[DELTA_MERGE_INCOMPATIBLE_DATATYPE] Failed to merge incompatible data types {:?} and {:?} for field '{}'",
+                    table_type,
+                    input_type,
+                    table_field.name()
+                )));
+            }
+            (false, false) => {}
+        }
 
         if table_type == input_type {
             return Ok(table_field.clone());
@@ -31,17 +98,23 @@ impl DeltaTypeConverter {
                 return Self::promote_field_types(table_field, &unwrapped_input);
             }
             (DataType::Struct(table_fields), DataType::Struct(input_fields)) => {
-                let mut merged_fields: IndexMap<&str, Field> = table_fields
+                Self::validate_no_duplicate_fields(input_fields)?;
+                let mut merged_fields: IndexMap<String, Field> = table_fields
                     .iter()
-                    .map(|f| (f.name().as_str(), f.as_ref().clone()))
+                    .map(|f| {
+                        (
+                            spark_case_insensitive_name_key(f.name()),
+                            f.as_ref().clone(),
+                        )
+                    })
                     .collect();
                 for inf in input_fields {
-                    let name = inf.name().as_str();
-                    if let Some(existing) = merged_fields.get(name).cloned() {
+                    let key = spark_case_insensitive_name_key(inf.name());
+                    if let Some(existing) = merged_fields.get(&key).cloned() {
                         let merged_child = Self::promote_field_types(&existing, inf.as_ref())?;
-                        merged_fields.insert(name, merged_child);
+                        merged_fields.insert(key, merged_child);
                     } else {
-                        merged_fields.insert(name, inf.as_ref().clone());
+                        merged_fields.insert(key, inf.as_ref().clone());
                     }
                 }
                 let merged_children: Vec<Field> = merged_fields.into_values().collect();
@@ -202,10 +275,12 @@ impl DeltaTypeConverter {
             }
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
                 for source_field in source_fields {
-                    let Some(target_field) = target_fields
-                        .iter()
-                        .find(|field| field.name() == source_field.name())
-                    else {
+                    let Some(target_field) = target_fields.iter().find(|field| {
+                        sail_common::utils::string::spark_case_insensitive_name_eq(
+                            field.name(),
+                            source_field.name(),
+                        )
+                    }) else {
                         return Err(DataFusionError::Plan(format!(
                             "Unsafe cast for field '{field_name}': source field '{}' is not present in target struct",
                             source_field.name()

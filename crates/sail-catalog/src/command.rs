@@ -633,9 +633,6 @@ impl CatalogCommand {
                     published?;
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
-                let is_write_precondition = options.is_write_precondition;
-                let original_columns = options.columns.clone();
-                let original_cluster_by = options.cluster_by.clone();
                 let (status, initial_credentials) = if let Some(create_commit) = created_metadata {
                     let staging_table_id = create_plan
                         .staged
@@ -696,18 +693,6 @@ impl CatalogCommand {
                     initial_credentials,
                 )
                 .await?;
-                if !existed_before && !is_write_precondition {
-                    prepare_created_table_storage_metadata(
-                        ctx,
-                        manager,
-                        &table,
-                        &status,
-                        &create_plan,
-                        &original_columns,
-                        original_cluster_by,
-                    )
-                    .await?;
-                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CloneTable {
@@ -757,6 +742,7 @@ impl CatalogCommand {
                     manager,
                     &mut row,
                     TableMetadataRequest::Properties,
+                    false,
                 )
                 .await?;
                 display
@@ -794,6 +780,7 @@ impl CatalogCommand {
                         manager,
                         &mut row,
                         TableMetadataRequest::Schema { extended: true },
+                        true,
                     )
                     .await?;
                     out.push(ShowTableExtendedRow {
@@ -839,6 +826,7 @@ impl CatalogCommand {
                         manager,
                         &mut row,
                         TableMetadataRequest::Properties,
+                        false,
                     )
                     .await
                     {
@@ -1305,6 +1293,7 @@ impl CatalogCommand {
                     manager,
                     &mut table_status,
                     TableMetadataRequest::ListColumns,
+                    false,
                 )
                 .await?;
                 let rows = table_status.kind.columns();
@@ -1321,6 +1310,7 @@ impl CatalogCommand {
                     manager,
                     &mut table_status,
                     TableMetadataRequest::Schema { extended },
+                    false,
                 )
                 .await?;
                 let formatter = service.plan_formatter();
@@ -1780,19 +1770,34 @@ async fn prepare_create_table_storage_metadata(
     }
     let iceberg_publication = materialized_pointer.zip(metadata.iceberg_display);
     let created_metadata = metadata.created_metadata;
-    if options.columns.is_empty() {
-        if let Some(schema) = metadata.schema {
-            options.columns = schema
-                .fields()
-                .iter()
-                .map(|field| CreateTableColumnOptions::from(field.as_ref()))
-                .collect();
-        }
-        if let Some(partition_by) = metadata.partition_by {
-            options.partition_by = partition_by;
-        }
+    if let Some(schema) = metadata.schema {
+        options.columns = schema
+            .fields()
+            .iter()
+            .map(|field| CreateTableColumnOptions::from(field.as_ref()))
+            .collect();
     }
-    options.properties.extend(metadata.properties);
+    if let Some(partition_by) = metadata.partition_by {
+        options.partition_by = partition_by;
+    }
+    if !metadata.properties.is_empty() {
+        let authoritative_lower: std::collections::HashSet<String> = metadata
+            .properties
+            .iter()
+            .map(|(k, _)| k.to_lowercase())
+            .collect();
+        let mut retained = Vec::new();
+        let mut seen_retained_lower = std::collections::HashSet::new();
+        for (k, v) in std::mem::take(&mut options.properties).into_iter().rev() {
+            let lower = k.to_lowercase();
+            if !authoritative_lower.contains(&lower) && seen_retained_lower.insert(lower) {
+                retained.push((k, v));
+            }
+        }
+        retained.reverse();
+        retained.extend(metadata.properties);
+        options.properties = retained;
+    }
     Ok(Some(PreparedTableCreate {
         options,
         create_plan,
@@ -1802,97 +1807,12 @@ async fn prepare_create_table_storage_metadata(
     }))
 }
 
-async fn prepare_created_table_storage_metadata(
-    ctx: &TaskContext,
-    manager: &CatalogManager,
-    table: &[String],
-    status: &sail_common_datafusion::catalog::TableStatus,
-    create_plan: &LakehouseCreatePlan,
-    original_columns: &[CreateTableColumnOptions],
-    original_cluster_by: Option<Vec<Vec<String>>>,
-) -> CatalogResult<()> {
-    let LakehouseCreateMaterialization::AfterCatalogLakeSource { mode, .. } =
-        &create_plan.materialization
-    else {
-        return Ok(());
-    };
-    let sail_common_datafusion::catalog::TableKind::Table {
-        columns,
-        comment,
-        location: Some(location),
-        format,
-        partition_by,
-        properties,
-        is_external,
-        ..
-    } = &status.kind
-    else {
-        return Ok(());
-    };
-
-    if matches!(
-        *mode,
-        crate::provider::LakeSourceCreateMetadataMode::PathManaged
-    ) && *is_external
-    {
-        return Ok(());
-    }
-    let lakehouse_table = match *mode {
-        crate::provider::LakeSourceCreateMetadataMode::PathManaged => None,
-        crate::provider::LakeSourceCreateMetadataMode::CatalogCoordinated => {
-            let resolved = manager
-                .resolve_lakehouse_table_status(
-                    table,
-                    status,
-                    sail_common_datafusion::catalog::LakehouseOperation::Create,
-                )
-                .await?;
-            install_table_storage_credentials(
-                ctx,
-                table,
-                &resolved,
-                resolved.initial_credentials.clone(),
-            )
-            .await?;
-            Some(resolved.execution)
-        }
-    };
-
-    let columns = if !original_columns.is_empty() {
-        original_columns
-            .iter()
-            .map(LakeSourceCreateTableColumn::from)
-            .collect()
-    } else {
-        columns
-            .iter()
-            .map(LakeSourceCreateTableColumn::from)
-            .collect()
-    };
-    materialize_lake_source_create_metadata(
-        ctx,
-        format,
-        LakeSourceCreateTableInfo {
-            path: location.clone(),
-            columns,
-            comment: comment.clone(),
-            partition_by: partition_by.clone(),
-            cluster_by: original_cluster_by,
-            properties: properties.clone(),
-            replace: false,
-            lakehouse_table,
-            delta_create: None,
-        },
-    )
-    .await
-    .map(|_| ())
-}
-
 async fn hydrate_lakehouse_table_metadata(
     ctx: &TaskContext,
     manager: &CatalogManager,
     table_status: &mut sail_common_datafusion::catalog::TableStatus,
     request: TableMetadataRequest,
+    only_if_columns_empty: bool,
 ) -> CatalogResult<()> {
     let include_columns = request != TableMetadataRequest::Properties;
     let TableKind::Table {
@@ -1919,7 +1839,8 @@ async fn hydrate_lakehouse_table_metadata(
             &table,
             crate::lakehouse::LakehouseCapability::IcebergTableDisplay,
         )?;
-    if !use_iceberg_metadata && (!include_columns || !columns.is_empty()) {
+    if !use_iceberg_metadata && (!include_columns || (only_if_columns_empty && !columns.is_empty()))
+    {
         return Ok(());
     }
     let Ok(registry) = ctx.extension::<DataSourceRegistry>() else {
@@ -1934,6 +1855,15 @@ async fn hydrate_lakehouse_table_metadata(
     let resolved = manager
         .resolve_lakehouse_table_status(&table, table_status, LakehouseOperation::Read)
         .await?;
+    if !use_iceberg_metadata
+        && !matches!(
+            resolved.execution.pointer,
+            sail_common_datafusion::catalog::MetadataPointerAuthority::StorageDiscovery
+                | sail_common_datafusion::catalog::MetadataPointerAuthority::DeltaRatifiedCommits
+        )
+    {
+        return Ok(());
+    }
     install_table_storage_credentials(ctx, &table, &resolved, resolved.initial_credentials.clone())
         .await?;
     let pointer = sail_common_datafusion::catalog::managed::metadata_location_value(
@@ -1952,6 +1882,17 @@ async fn hydrate_lakehouse_table_metadata(
     else {
         return Ok(());
     };
+    if !use_iceberg_metadata {
+        let refresh_properties = matches!(request, TableMetadataRequest::Schema { extended: true })
+            && format.eq_ignore_ascii_case("delta");
+        sail_common_datafusion::lakesource::apply_lake_source_metadata_to_table_status(
+            table_status,
+            metadata,
+            refresh_properties,
+            false,
+        );
+        return Ok(());
+    }
     let TableKind::Table {
         columns,
         partition_by,
@@ -1962,32 +1903,25 @@ async fn hydrate_lakehouse_table_metadata(
     else {
         return Ok(());
     };
-    if use_iceberg_metadata {
-        *comment = metadata
-            .properties
-            .iter()
-            .find(|(key, _)| key == "comment")
-            .map(|(_, value)| value.clone());
-        *properties = metadata.properties;
-        properties.retain(|(key, _)| {
-            sail_common_datafusion::catalog::display::is_user_table_property(key)
-        });
-        properties.sort();
-    }
+    *comment = metadata
+        .properties
+        .iter()
+        .find(|(key, _)| key == "comment")
+        .map(|(_, value)| value.clone());
+    *properties = metadata.properties;
+    properties
+        .retain(|(key, _)| sail_common_datafusion::catalog::display::is_user_table_property(key));
+    properties.sort();
     if !include_columns {
         return Ok(());
     }
-    if (use_iceberg_metadata || partition_by.is_empty())
-        && let Some(inferred) = metadata.partition_by
-    {
+    if let Some(inferred) = metadata.partition_by {
         *partition_by = inferred;
     }
     let mut partition_names = std::collections::HashSet::new();
     let mut bucket_names = std::collections::HashSet::new();
     for field in partition_by.iter() {
-        if !use_iceberg_metadata
-            || matches!(field.transform, None | Some(PartitionTransform::Identity))
-        {
+        if matches!(field.transform, None | Some(PartitionTransform::Identity)) {
             partition_names.insert(field.column.as_str());
         } else if matches!(field.transform, Some(PartitionTransform::Bucket(_))) {
             bucket_names.insert(field.column.as_str());
@@ -2200,7 +2134,9 @@ fn catalog_sync_alter_options(
                 if_exists: true,
             })
         }
-        AlterTableOptions::AddCheckConstraint { name, expression } => {
+        AlterTableOptions::AddCheckConstraint {
+            name, expression, ..
+        } => {
             if !format.eq_ignore_ascii_case("delta") {
                 return Err(CatalogError::NotSupported(format!(
                     "CHECK constraints are not supported for {format} tables"
@@ -4083,24 +4019,31 @@ mod tests {
         })?;
         let task_ctx = ctx.task_ctx();
 
-        // Populated catalog columns must bypass storage inference.
-        let _ = CatalogCommand::DescribeTable {
+        let str_val = |col: &datafusion::arrow::array::ArrayRef, row: usize| -> String {
+            datafusion::arrow::util::display::array_value_to_string(col, row).unwrap_or_default()
+        };
+
+        // DESCRIBE TABLE and LIST COLUMNS refresh authoritative LakeSource columns even when
+        // the catalog entry carries stale populated columns.
+        let pop_desc = CatalogCommand::DescribeTable {
             redaction: Default::default(),
             table: vec!["dbo".to_string(), "populated_cols".to_string()],
             extended: false,
         }
         .execute(task_ctx.as_ref(), &manager)
         .await?;
-        let _ = CatalogCommand::ListColumns {
+        let pop_desc_names: Vec<String> = (0..pop_desc.num_rows())
+            .map(|i| str_val(pop_desc.column(0), i))
+            .collect();
+        assert_eq!(pop_desc_names, vec!["id", "payload", "dt"]);
+
+        let pop_listed = CatalogCommand::ListColumns {
             table: vec!["dbo".to_string(), "populated_cols".to_string()],
         }
         .execute(task_ctx.as_ref(), &manager)
         .await?;
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-        let str_val = |col: &datafusion::arrow::array::ArrayRef, row: usize| -> String {
-            datafusion::arrow::util::display::array_value_to_string(col, row).unwrap_or_default()
-        };
+        assert_eq!(pop_listed.num_rows(), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // DESCRIBE TABLE recovers nested types, comments, and partition columns.
         let desc = CatalogCommand::DescribeTable {
@@ -4151,6 +4094,10 @@ mod tests {
             .find(|&i| str_val(extended.column(1), i) == "empty_cols")
             .ok_or("missing empty_cols in SHOW TABLE EXTENDED")?;
         assert!(str_val(extended.column(3), empty_idx).contains("payload"));
+        let pop_idx = (0..extended.num_rows())
+            .find(|&i| str_val(extended.column(1), i) == "populated_cols")
+            .ok_or("missing populated_cols in SHOW TABLE EXTENDED")?;
+        assert!(str_val(extended.column(3), pop_idx).contains("existing"));
 
         Ok(())
     }

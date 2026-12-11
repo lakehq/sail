@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::datatypes::{
@@ -12,6 +12,7 @@ use sail_common::spec::{
     SAIL_MAP_VALUE_FIELD_NAME, SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY,
     SPARK_METADATA_JSON_KEY, SparkIntervalMetadata,
 };
+use sail_common_datafusion::catalog::delta::normalize_delta_arrow_field;
 use sail_common_datafusion::variant::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
     VARIANT_METADATA_FIELD_NAME, VARIANT_VALUE_FIELD_NAME, VariantType, is_binary_variant_field,
@@ -88,12 +89,16 @@ pub(crate) fn is_variant_type_with_metadata<'a>(
 }
 
 /// Whether the data type is an unshredded Variant or contains one nested inside a
-/// `List`, `Map`, or `Struct`.
+/// `List`, `FixedSizeList`, `Dictionary`, `Map`, or `Struct`.
 pub(crate) fn contains_variant_type<'a>(
     data_type: &DataType,
     metadata: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> bool {
-    is_variant_type_with_metadata(data_type, metadata) || contains_variant_in_data_type(data_type)
+    let mut inner = data_type;
+    while let DataType::Dictionary(_, value) = inner {
+        inner = value.as_ref();
+    }
+    is_variant_type_with_metadata(inner, metadata) || contains_variant_in_data_type(inner)
 }
 
 fn contains_variant_in_field(field: &Field) -> bool {
@@ -110,14 +115,32 @@ fn contains_variant_in_data_type(data_type: &DataType) -> bool {
     match data_type {
         DataType::List(field)
         | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
         | DataType::ListView(field)
         | DataType::LargeListView(field)
         | DataType::Map(field, _) => contains_variant_in_field(field.as_ref()),
+        DataType::Dictionary(_, value) => contains_variant_in_data_type(value.as_ref()),
         DataType::Struct(fields) => fields
             .iter()
             .any(|field| contains_variant_in_field(field.as_ref())),
         _ => false,
     }
+}
+
+/// Normalizes an Arrow [`DataType`] (with optional top-level field metadata) using Delta Lake's
+/// type mapping rules so Unity Catalog Delta table registration and pre-staging validation
+/// agree 1-for-1 with `sail-delta-lake`'s `normalize_delta_schema`.
+pub(crate) fn normalize_unity_delta_column_type(
+    data_type: &DataType,
+    metadata: &BTreeMap<String, String>,
+) -> DataType {
+    let field = Field::new("", data_type.clone(), true).with_metadata(
+        metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<HashMap<_, _>>(),
+    );
+    normalize_delta_arrow_field(&field).data_type().clone()
 }
 
 fn is_arrow_extension_metadata_key(key: &str) -> bool {
@@ -379,7 +402,7 @@ fn convert_type_with_metadata<'a>(
     }
 
     let converted = match data_type {
-        DataType::Null => simple_type("null", "void", r#gen::ColumnTypeName::Null),
+        DataType::Null => simple_type("void", "void", r#gen::ColumnTypeName::Null),
         DataType::Boolean => simple_type("boolean", "boolean", r#gen::ColumnTypeName::Boolean),
         DataType::Int8 => simple_type("byte", "byte", r#gen::ColumnTypeName::Byte),
         DataType::Int16 | DataType::UInt8 => {
@@ -1232,11 +1255,23 @@ fn is_internal_column_mapping_metadata_key(key: &str) -> bool {
         || key == "parquet.field.nested.ids"
 }
 
+fn is_delta_identity_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "delta.identity.start"
+            | "delta.identity.step"
+            | "delta.identity.highWaterMark"
+            | "delta.identity.allowExplicitInsert"
+    )
+}
+
 /// Extracts Arrow field metadata from a Spark/UC JSON field object's `"metadata"` map.
 ///
 /// String entries are stored directly in `Field::metadata()`. Non-string JSON values
 /// (integers, booleans, arrays, objects, null) are preserved with their original JSON types
-/// under [`SPARK_METADATA_JSON_KEY`] instead of coercing them into strings.
+/// under [`SPARK_METADATA_JSON_KEY`] instead of coercing them into strings, while Delta
+/// identity column feature scalars (`delta.identity.*`) are also projected as strings for
+/// [`sail_common_datafusion::column_features::ColumnFeatures::identity`].
 /// Internal Delta column-mapping keys are omitted so they do not leak into user-facing
 /// Spark schemas or trigger synthetic [`SPARK_METADATA_JSON_KEY`] wrappers.
 fn get_field_metadata(
@@ -1255,6 +1290,17 @@ fn get_field_metadata(
             out.insert(k.clone(), s.to_string());
         } else {
             has_non_string = true;
+            if is_delta_identity_metadata_key(k) {
+                match v {
+                    serde_json::Value::Number(n) => {
+                        out.insert(k.clone(), n.to_string());
+                    }
+                    serde_json::Value::Bool(b) => {
+                        out.insert(k.clone(), b.to_string());
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     if has_non_string {

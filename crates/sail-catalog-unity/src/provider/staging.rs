@@ -18,11 +18,12 @@ use sail_catalog::provider::{
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DELTA_UNITY_TABLE_ID_KEY, DeltaCatalogManaged, DeltaCreatedVersion, DeltaProtocolInfo,
-    is_unity_table_id_key, unity_table_id_value,
+    UC_MANAGED_DELTA_REQUIRED_PROPERTIES, canonicalize_uc_contract_property_key,
+    is_unity_table_id_key, is_user_forbidden_reserved_delta_property, unity_table_id_value,
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, ExistingCatalogSchema, LakehouseFormat, LakehouseOperation,
-    ScopedTableStorageCredentials, StorageAccess, TableColumnStatus, TableKind, TableStatus,
+    ScopedTableStorageCredentials, StorageAccess, TableKind, TableStatus,
     identity_partition_fields, same_storage_location,
 };
 
@@ -36,7 +37,7 @@ use super::{
     UnityCatalogProvider, ensure_table_access, is_already_exists_error, legacy_error_code,
     request_error,
 };
-use crate::data_type::{unity_type_to_data_type_with_metadata, validate_unity_column_type};
+use crate::data_type::{normalize_unity_delta_column_type, validate_unity_column_type};
 use crate::legacy_commit::{DeltaStructSchema, preview_table_columns};
 use crate::{delta_gen, r#gen};
 
@@ -58,6 +59,63 @@ struct DeltaStagedTable {
     required_properties: BTreeMap<String, String>,
     required_protocol: Option<DeltaProtocolInfo>,
     initial_credentials: TableStorageCredentialsUpdate,
+}
+
+fn validate_user_supplied_unity_delta_properties(
+    properties: &[(String, String)],
+    is_managed: bool,
+) -> CatalogResult<()> {
+    for (key, value) in properties {
+        let bare = key.strip_prefix("option.").unwrap_or(key.as_str()).trim();
+        if is_user_forbidden_reserved_delta_property(bare) || is_unity_table_id_key(bare) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Table property `{key}` is reserved by Unity Catalog and cannot be specified"
+            )));
+        }
+        if matches!(
+            bare.to_ascii_lowercase().as_str(),
+            "delta.enableicebergcompatv1" | "enable_iceberg_compat_v1" | "enableicebergcompatv1"
+        ) && value.trim().eq_ignore_ascii_case("true")
+        {
+            return Err(CatalogError::NotSupported(
+                "Enabling 'delta.enableIcebergCompatV1' is not supported".to_string(),
+            ));
+        }
+        if canonicalize_uc_contract_property_key(bare) == Some("delta.enableIcebergCompatV2")
+            && value.trim().eq_ignore_ascii_case("true")
+        {
+            return Err(CatalogError::NotSupported(
+                "Enabling 'delta.enableIcebergCompatV2' is not supported".to_string(),
+            ));
+        }
+        let lower = bare.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "delta.incommittimestampenablementversion"
+                | "delta.incommittimestampenablementtimestamp"
+                | "in_commit_timestamp_enablement_version"
+                | "in_commit_timestamp_enablement_timestamp"
+        ) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Table property `{key}` is reserved by Delta in-commit timestamps and cannot be specified"
+            )));
+        }
+        if is_managed
+            && matches!(
+                lower.as_str(),
+                "delta.feature.catalogmanaged"
+                    | "delta.feature.catalogowned"
+                    | "delta.feature.catalogowned-preview"
+            )
+            && !value.trim().eq_ignore_ascii_case("supported")
+        {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Cannot set managed Delta coordination property `{key}` to `{value}`: \
+                 expected `supported`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl UnityCatalogProvider {
@@ -100,15 +158,27 @@ impl UnityCatalogProvider {
         }
         // Validate column types upfront before allocating any staging table or writing
         // storage files so unsupported Arrow types are rejected identically across V1,
-        // Preview staged CTAS, and non-staged creates without leaving orphaned staging
+        // Preview staged creates, and non-staged creates without leaving orphaned staging
         // directories or catalog registrations.
+        let is_delta = request.options.format.eq_ignore_ascii_case("delta");
         for column in &request.options.columns {
+            let effective_type = if is_delta {
+                normalize_unity_delta_column_type(&column.data_type, &column.metadata)
+            } else {
+                column.data_type.clone()
+            };
             validate_unity_column_type(
-                &column.data_type,
+                &effective_type,
                 column
                     .metadata
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str())),
+            )?;
+        }
+        if is_delta {
+            validate_user_supplied_unity_delta_properties(
+                &request.options.properties,
+                !request.options.is_external,
             )?;
         }
         let mut plan = plan_lakehouse_create_from_requirement(
@@ -173,41 +243,58 @@ impl UnityCatalogProvider {
                 return Ok(plan);
             }
 
-            if is_write_precondition {
-                // Preview UC managed Delta CTAS uses the same post-v0 staged create path as V1
-                // so failed queries never leave zombie catalog registrations and v0 carries the
-                // committed CTAS data and column-mapping metadata directly.
-                let (table_id, location) = self
-                    .create_managed_staging_table(&catalog_name, &schema_name, table)
-                    .await?;
-                let mut properties = request
-                    .options
-                    .properties
-                    .into_iter()
-                    .filter(|(key, _)| !is_unity_table_id_key(key))
-                    .collect::<Vec<_>>();
-                properties.push((DELTA_UNITY_TABLE_ID_KEY.to_string(), table_id.clone()));
-                plan.table.status.location = Some(location.clone());
-                plan.table.status.display_properties = properties.clone();
-                plan.table.execution.table_identity.table_id = Some(table_id.clone());
-                plan.table.execution.table_identity.table_uri = Some(location);
-                plan.staged = Some(Box::new(StagedTableCreate {
-                    staging_table_id: Some(table_id),
-                    staging_context: Some(DeltaCommitApi::Preview.staging_context().to_string()),
-                    properties,
-                    required_properties: BTreeMap::new(),
-                    required_protocol: None,
-                }));
-                plan.materialization = LakehouseCreateMaterialization::BeforeCatalogLakeSource {
-                    mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
-                    context: Some(Box::new(plan.table.execution.clone())),
-                };
-                return Ok(plan);
+            // Unify both Preview DDL `CREATE TABLE` and Preview CTAS managed Delta creates
+            // onto `BeforeCatalogLakeSource` so version 0 is committed with normalized Delta
+            // types and column-mapping metadata before `POST /tables` registers the table.
+            if ignore_if_exists && !is_write_precondition {
+                match self.get_table(database, table).await {
+                    Ok(_) => {
+                        return self
+                            .finalize_existing_create_plan(database, table, plan)
+                            .await;
+                    }
+                    Err(CatalogError::NotFound(_, _)) => {}
+                    Err(err) => return Err(err),
+                }
             }
-
-            plan.materialization = LakehouseCreateMaterialization::AfterCatalogLakeSource {
-                mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
+            let (table_id, location) = match self
+                .create_managed_staging_table(&catalog_name, &schema_name, table)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(CatalogError::AlreadyExists(obj, name)) => {
+                    if !ignore_if_exists || is_write_precondition {
+                        return Err(CatalogError::AlreadyExists(obj, name));
+                    }
+                    return self
+                        .finalize_existing_create_plan(database, table, plan)
+                        .await;
+                }
+                Err(err) => return Err(err),
             };
+            let mut properties = request
+                .options
+                .properties
+                .into_iter()
+                .filter(|(key, _)| !is_unity_table_id_key(key))
+                .collect::<Vec<_>>();
+            properties.push((DELTA_UNITY_TABLE_ID_KEY.to_string(), table_id.clone()));
+            plan.table.status.location = Some(location.clone());
+            plan.table.status.display_properties = properties.clone();
+            plan.table.execution.table_identity.table_id = Some(table_id.clone());
+            plan.table.execution.table_identity.table_uri = Some(location);
+            plan.staged = Some(Box::new(StagedTableCreate {
+                staging_table_id: Some(table_id),
+                staging_context: Some(DeltaCommitApi::Preview.staging_context().to_string()),
+                properties,
+                required_properties: BTreeMap::new(),
+                required_protocol: None,
+            }));
+            plan.materialization = LakehouseCreateMaterialization::BeforeCatalogLakeSource {
+                mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
+                context: Some(Box::new(plan.table.execution.clone())),
+            };
+            return Ok(plan);
         } else if !request.options.is_external && request.options.is_write_precondition {
             // Managed non-Delta CTAS allocates a catalog staging location upfront.
             let (table_id, location) = self
@@ -242,8 +329,10 @@ impl UnityCatalogProvider {
         }
         self.create_table_metadata_requirement(&definition)?;
         for column in &definition.columns {
+            let effective_type =
+                normalize_unity_delta_column_type(&column.data_type, &column.metadata);
             validate_unity_column_type(
-                &column.data_type,
+                &effective_type,
                 column
                     .metadata
                     .iter()
@@ -509,7 +598,7 @@ impl UnityCatalogProvider {
         // verbatim for `sail-delta-lake`, which canonicalizes Delta property aliases and
         // enforces `TBLPROPERTIES` vs `OPTIONS` precedence before writing version 0.
         // Entries with `None` are writer-generated when the protocol needs the property.
-        let required_properties: BTreeMap<String, String> = required_properties
+        let mut required_properties: BTreeMap<String, String> = required_properties
             .unwrap_or_default()
             .into_iter()
             .filter_map(|(key, required)| {
@@ -519,6 +608,10 @@ impl UnityCatalogProvider {
                     .map(|value| (key, value))
             })
             .collect();
+        for (canonical_key, required) in UC_MANAGED_DELTA_REQUIRED_PROPERTIES {
+            required_properties.retain(|k, _| !k.eq_ignore_ascii_case(canonical_key));
+            required_properties.insert(canonical_key.to_string(), required.to_string());
+        }
         let initial_credentials = if !self.options.vended_credentials {
             TableStorageCredentialsUpdate::NotLoaded
         } else {
@@ -873,27 +966,8 @@ impl UnityCatalogProvider {
         let columns = column_infos
             .into_iter()
             .map(|col| {
-                let resolved = unity_type_to_data_type_with_metadata(
-                    col.type_name.map(|t| *t),
-                    col.type_json,
-                    col.type_text,
-                    col.type_precision,
-                    col.type_scale,
-                    col.type_interval_type,
-                )?;
-                Ok(TableColumnStatus {
-                    metadata: resolved.metadata.into_iter().collect(),
-                    name: col.name.unwrap_or_default(),
-                    data_type: resolved.data_type,
-                    nullable: col.nullable.unwrap_or(true),
-                    comment: col.comment,
-                    default: None,
-                    generated_always_as: None,
-                    identity: None,
-                    is_partition: col.partition_index.is_some(),
-                    is_bucket: false,
-                    is_cluster: false,
-                })
+                let is_partition = col.partition_index.is_some();
+                Self::column_info_to_status(col, is_partition)
             })
             .collect::<CatalogResult<Vec<_>>>()?;
 
@@ -926,8 +1000,15 @@ impl UnityCatalogProvider {
         }
 
         let comment = comment
-            .or_else(|| create_commit.metadata.description.clone())
-            .or(fallback_comment);
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                create_commit
+                    .metadata
+                    .description
+                    .clone()
+                    .filter(|c| !c.is_empty())
+            })
+            .or_else(|| fallback_comment.filter(|c| !c.is_empty()));
         let location = self.normalize_location(location.unwrap_or(fallback_location));
         Ok(TableStatus {
             catalog: Some(self.name.clone()),

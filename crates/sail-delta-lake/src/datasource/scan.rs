@@ -17,6 +17,7 @@ use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::config::TableParquetOptions;
 use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource, wrap_partition_type_in_dict,
     wrap_partition_value_in_dict,
@@ -36,7 +37,9 @@ use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 
 use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
-use crate::datasource::pruning::{arrow_type_contains_timestamp, widen_timestamp_max_scalar};
+use crate::datasource::pruning::{
+    arrow_type_contains_timestamp, canonicalize_float_nan_scalar, widen_timestamp_max_scalar,
+};
 use crate::datasource::{DeltaScanConfig, create_object_store_url, partitioned_file_from_action};
 use crate::delta_log::LogStoreRef;
 use crate::schema::arrow_field_physical_name;
@@ -375,7 +378,7 @@ pub async fn build_file_scan_config(
         )));
     }
 
-    // Configure Parquet source with pushdown filter
+    // Configure Parquet source with pushdown filter.
     let parquet_options = TableParquetOptions {
         global: session.config_options().execution.parquet.clone(),
         ..Default::default()
@@ -466,7 +469,7 @@ pub async fn build_file_scan_config(
     let metadata_fetcher =
         ScopedParquetMetadataFetcher::new(&object_store_url, session, Arc::clone(&metadata_cache))
             .with_immutable_files(true);
-    let reader_factory = Arc::new(
+    let scoped_reader: Arc<dyn ParquetFileReaderFactory> = Arc::new(
         ScopedParquetFileReaderFactory::new(
             Arc::clone(&store),
             &object_store_url,
@@ -475,6 +478,16 @@ pub async fn build_file_scan_config(
         )
         .with_immutable_files(true),
     );
+    let reader_factory: Arc<dyn ParquetFileReaderFactory> =
+        if sail_data_source::formats::parquet::schema_contains_float_or_variant(
+            table_schema.file_schema(),
+        ) {
+            Arc::new(
+                sail_data_source::formats::parquet::FloatSafeParquetReaderFactory(scoped_reader),
+            )
+        } else {
+            scoped_reader
+        };
     let mut parquet_source =
         with_parquet_options(ParquetSource::new(table_schema), parquet_options)
             .with_parquet_file_reader_factory(reader_factory);
@@ -754,6 +767,7 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
                     .flatten()
             })
             .filter(|value| !value.is_null())
+            .map(canonicalize_float_nan_scalar)
             .map(bound)
             .unwrap_or(Precision::Absent);
         let mut max_value = stats
@@ -765,6 +779,7 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
                     .flatten()
             })
             .filter(|value| !value.is_null())
+            .map(canonicalize_float_nan_scalar)
             .map(bound)
             .unwrap_or(Precision::Absent);
         let null_count = stats

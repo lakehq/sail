@@ -456,8 +456,9 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
             f"expected DeltaTableCache miss ({first_fc1_gets} GETs) after v1 swap, got {miss_fc1_gets}"
         )
 
-        # Published non-CM table under `metadataAsDataRead=true` hits DeltaTableCache with 0 extra HEADs
-        # (only the single log-scan HEAD on 000...000.json, never a second HEAD inside DeltaTableCache::get).
+        # Published non-CM table under `metadataAsDataRead=true` hits both DeltaSnapshotCache and
+        # DeltaTableCache with 0 extra HEADs (only the single log-scan HEAD/GET on 000...000.json,
+        # never a second HEAD inside DeltaTableCache::get).
         ncm_v0_key = f"{ncm_prefix}/_delta_log/00000000000000000000.json"
         s3_proxy.clear()
         assert cache_session.read.option("metadataAsDataRead", "true").table(f"{db}.ncm_once").collect() == [
@@ -466,7 +467,7 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
         cold_v0_heads = s3_proxy.count(method="HEAD", key=ncm_v0_key)
         cold_v0_gets = s3_proxy.count(method="GET", key=ncm_v0_key)
         assert cold_v0_heads == 1, f"expected 1 log-scan HEAD (0 from DeltaTableCache), got {cold_v0_heads}"
-        assert cold_v0_gets >= 2, f"expected >=2 GETs on cold cache, got {cold_v0_gets}"
+        assert cold_v0_gets >= 3, f"expected >=3 GETs on cold cache, got {cold_v0_gets}"
 
         s3_proxy.clear()
         assert cache_session.read.option("metadataAsDataRead", "true").table(f"{db}.ncm_once").collect() == [
@@ -882,12 +883,13 @@ def test_uc_vended_cache_ttl_expiry_revocation_and_bg_refresh(
 
         # On a SQL-created v1 catalog-managed table, `DeltaTableCache::get` uses the `.crc`
         # checksum fast path (`000...000.crc` + v1 staged commit, never `000...000.json`), so a
-        # warm `DeltaTableCache` hit drops `000...000.crc` GETs from 1 -> 0 and v1 staged-commit
-        # GETs by 1. In `local-cluster`, the eager `WHERE id = 999` scan warmed the worker's
-        # `FileMetadataCache` footer-only (`PageIndexPolicy::Skip`) before pruning the row group,
-        # so the first `DeltaScanByAddsExec` (`load_parquet_scan_metadata`, `PageIndexPolicy::Optional`)
-        # performs at most 1 range GET to upgrade that worker cache entry with the page index,
-        # after which subsequent `metadataAsDataRead=true` reads perform 0 Parquet GETs.
+        # warm `DeltaSnapshotCache` + `DeltaTableCache` hit drops `000...000.crc` GETs from 1 -> 0
+        # and v1 staged-commit GETs by 2. In `local-cluster`, the eager `WHERE id = 999` scan warmed
+        # the worker's `FileMetadataCache` footer-only (`PageIndexPolicy::Skip`) before pruning the
+        # row group, so the first `DeltaScanByAddsExec` (`load_parquet_scan_metadata`,
+        # `PageIndexPolicy::Optional`) performs at most 1 range GET to upgrade that worker cache
+        # entry with the page index, after which subsequent `metadataAsDataRead=true` reads perform
+        # 0 Parquet GETs.
         hit_crc_key = f"{hit_prefix}/_delta_log/00000000000000000000.crc"
         hit_staged_prefix = f"{hit_prefix}/_delta_log/_staged_commits/"
         s3_proxy.clear()

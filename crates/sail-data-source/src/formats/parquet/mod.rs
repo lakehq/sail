@@ -19,7 +19,9 @@ pub mod writer;
 
 pub use options::parse_parquet_compression;
 pub use read::{ParquetReadFormat, infer_parquet_file_schema};
-pub use reader::ListingParquetReaderFactory;
+pub use reader::{
+    FloatSafeParquetReaderFactory, ListingParquetReaderFactory, schema_contains_float_or_variant,
+};
 pub use write::ParquetWriteFormat;
 
 pub type ParquetDataSource = ListingDataSource<ParquetFormatFactory>;

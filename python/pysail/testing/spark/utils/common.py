@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 
+import pyarrow as pa
 import pyspark
+from pyarrow import ipc
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def pyspark_version() -> tuple[int, ...]:
@@ -24,3 +30,11 @@ def shares_deterministic_ctes(envs: dict[str, str] | None = None) -> bool:
     no_temporary_files = envs.get("SAIL_RUNTIME__TEMPORARY_FILES__MAX_SIZE") == "0"
     cluster = envs.get("SAIL_MODE") in ("local-cluster", "kubernetes-cluster")
     return not (limited and (no_temporary_files or cluster))
+
+
+def write_arrow_file(directory: Path, table: pa.Table, filename: str = "part0.arrow") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / filename
+    with pa.OSFile(str(target), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+    return directory

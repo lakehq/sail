@@ -861,7 +861,7 @@ def test_delta_cdf_bool_one_pinned_and_empty_options_refresh(spark, tmp_path):
         spark.sql("INSERT INTO t_cdf_pin VALUES (2)")
 
         (
-            spark.read.option("readChangeFeed", "1")
+            spark.read.option("readChangeFeed", "TRUE")
             .option("startingVersion", "1")
             .option("endingVersion", "2")
             .table("t_cdf_pin")

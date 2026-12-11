@@ -22,7 +22,7 @@ use sail_common_datafusion::catalog::delta::{
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableColumnStatus,
-    identity_partition_fields,
+    canonical_storage_key, identity_partition_fields,
 };
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -165,6 +165,12 @@ impl DeltaTable {
     /// get a shared reference to the log store
     pub fn log_store(&self) -> LogStoreRef {
         self.log_store.clone()
+    }
+
+    /// Returns the full table properties map (metadata configuration + protocol version/features).
+    pub fn get_properties(&self) -> DeltaResult<Vec<(String, String)>> {
+        let snapshot = self.snapshot()?;
+        Ok(snapshot_table_properties(snapshot.as_ref()))
     }
 }
 
@@ -364,12 +370,7 @@ pub async fn infer_delta_logical_metadata(
             scan_config.schema,
         )?
     };
-    let properties = snapshot
-        .metadata()
-        .configuration()
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
+    let properties = snapshot_table_properties(snapshot.as_ref());
     Ok(LakeSourceMetadata {
         schema,
         properties,
@@ -379,26 +380,16 @@ pub async fn infer_delta_logical_metadata(
     })
 }
 
-pub(crate) async fn delta_table_properties(
-    ctx: &dyn Session,
-    table_url: Url,
-    options: DeltaReadOptions,
-    lakehouse_table: Option<LakehouseExecutionContext>,
-) -> Result<Vec<(String, String)>> {
-    let (snapshot, _, _) = load_delta_read_state(
-        ctx,
-        table_url,
-        None,
-        options,
-        true,
-        false,
-        lakehouse_table,
-        DeltaPinAccess::None,
-    )
-    .await?;
-    let mut properties = snapshot.metadata().configuration().clone();
-    properties.remove("path");
-    let protocol = snapshot.protocol();
+pub(crate) fn protocol_and_metadata_properties(
+    protocol: &crate::spec::Protocol,
+    metadata: &crate::spec::Metadata,
+) -> Vec<(String, String)> {
+    let mut properties: std::collections::BTreeMap<String, String> = metadata
+        .configuration()
+        .iter()
+        .filter(|(k, _)| k.as_str() != "path")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     properties.insert(
         "delta.minReaderVersion".to_string(),
         protocol.min_reader_version().to_string(),
@@ -418,7 +409,31 @@ pub(crate) async fn delta_table_properties(
             "supported".to_string(),
         );
     }
-    Ok(properties.into_iter().collect())
+    properties.into_iter().collect()
+}
+
+pub(crate) fn snapshot_table_properties(snapshot: &DeltaSnapshot) -> Vec<(String, String)> {
+    protocol_and_metadata_properties(snapshot.protocol(), snapshot.metadata())
+}
+
+pub(crate) async fn delta_table_properties(
+    ctx: &dyn Session,
+    table_url: Url,
+    options: DeltaReadOptions,
+    lakehouse_table: Option<LakehouseExecutionContext>,
+) -> Result<Vec<(String, String)>> {
+    let (snapshot, _, _) = load_delta_read_state(
+        ctx,
+        table_url,
+        None,
+        options,
+        true,
+        false,
+        lakehouse_table,
+        DeltaPinAccess::None,
+    )
+    .await?;
+    Ok(snapshot_table_properties(snapshot.as_ref()))
 }
 
 fn delta_read_snapshot_config(
@@ -817,6 +832,43 @@ where
     }
 }
 
+/// Opens a catalog or path Delta table for metadata inference, returning `Ok(None)` whenever no
+/// Delta log exists yet (without failing on tables registered after version 0).
+pub(crate) async fn try_open_catalog_table_if_exists<C>(
+    ctx: &C,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+) -> Result<Option<DeltaTable>>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    let config = DeltaSnapshotConfig {
+        catalog_managed_commits: None,
+        ..config
+    };
+    match resolved_delta_catalog_context(lakehouse_table) {
+        Some(lakehouse_table) => {
+            try_open_resolved_table_inner(ctx, lakehouse_table, log_store, config, version, false)
+                .await
+        }
+        None => match load_table_snapshot(ctx, log_store, config, version, false, None).await {
+            Ok(table) => Ok(Some(table)),
+            Err(
+                DeltaTableError::MissingVersion
+                | DeltaTableError::MissingDeltaLog
+                | DeltaTableError::TableNotFound(_)
+                | DeltaTableError::InvalidTableLocation(_)
+                | DeltaTableError::FileNotFound(_)
+                | DeltaTableError::ObjectStore(object_store::Error::NotFound { .. }),
+            ) => Ok(None),
+            Err(DeltaTableError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(open_table_error(error)),
+        },
+    }
+}
+
 /// Like [`open_catalog_table`], but loads the snapshot authoritatively from the Delta log
 /// (never via `.crc` checksum fast paths) so it can be safely inserted into `LakeSnapshotPins`.
 pub(crate) async fn open_catalog_table_authoritative<C>(
@@ -1157,8 +1209,30 @@ where
 /// Key for pinning one Delta Lake table snapshot per statement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DeltaPinKey {
-    pub table_url: Url,
-    pub catalog_managed: bool,
+    scheme: String,
+    authority: String,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
+    catalog_managed: bool,
+}
+
+impl DeltaPinKey {
+    pub(crate) fn new(table_url: &Url, catalog_managed: bool) -> Self {
+        let (scheme, authority) = canonical_storage_key(table_url);
+        let path = match table_url.path() {
+            "/" => "/".to_string(),
+            p => p.trim_end_matches('/').to_string(),
+        };
+        Self {
+            scheme,
+            authority,
+            path,
+            query: table_url.query().map(str::to_string),
+            fragment: table_url.fragment().map(str::to_string),
+            catalog_managed,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1172,7 +1246,7 @@ pub(crate) enum DeltaPinAccess<'a> {
 }
 
 impl<'a> DeltaPinAccess<'a> {
-    fn read_only(pins: Option<&'a LakeSnapshotPins>) -> Self {
+    pub(crate) fn read_only(pins: Option<&'a LakeSnapshotPins>) -> Self {
         pins.map_or(Self::None, Self::ReadOnly)
     }
 
@@ -1265,10 +1339,7 @@ pub(crate) async fn load_delta_read_state(
             && options.timestamp_as_of.is_none()
             && !options.read_change_feed
     });
-    let pin_key = pins.map(|_| DeltaPinKey {
-        table_url: table_url.clone(),
-        catalog_managed,
-    });
+    let pin_key = pins.map(|_| DeltaPinKey::new(&table_url, catalog_managed));
     let pinned = match (pins, &pin_key) {
         (Some(pins), Some(pin_key)) => pins.get::<DeltaPinKey, DeltaSnapshot>(pin_key)?,
         _ => None,
@@ -1350,6 +1421,11 @@ pub(crate) async fn load_delta_read_state(
                             sail_data_source::ensure_read_path_exists(ctx, &url).await?;
                             return Err(DeltaTableError::TableNotFound(log_store.root_uri()).into());
                         }
+                    } else if matches!(
+                        err,
+                        DeltaTableError::MissingDeltaLog | DeltaTableError::TableNotFound(_)
+                    ) {
+                        return Err(DeltaTableError::TableNotFound(log_store.root_uri()).into());
                     }
                     return Err(open_table_error(err));
                 }
@@ -1377,6 +1453,12 @@ pub(crate) async fn load_delta_read_state(
         wrap_partition_values: false,
         enable_parquet_pushdown: true,
         schema: match schema {
+            Some(_)
+                if reads_catalog_table
+                    && (options.version_as_of.is_some() || options.timestamp_as_of.is_some()) =>
+            {
+                Some(Arc::new(snapshot.schema().clone()))
+            }
             Some(ref s) if s.fields().is_empty() => None,
             Some(s) if reads_catalog_table => {
                 let refreshed = refresh_catalog_delta_schema(s, snapshot.schema(), case_sensitive);

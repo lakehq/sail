@@ -307,11 +307,12 @@ def test_idempotent_save_as_table_overwrite_preserves_catalog_properties(spark, 
             assert [row.id for row in spark.table(table).collect()] == [10]
             assert catalog_label() == "10"
 
-        # An empty input is still a real overwrite when the version advances.
+        # An empty input is still a real overwrite when the version advances, while V1
+        # saveAsTable("overwrite") preserves existing catalog properties in place.
         overwrite(2, 12, size=0)
         assert len(commits()) == 2
         assert spark.table(table).count() == 0
-        assert catalog_label() == "12"
+        assert catalog_label() == "10"
     finally:
         spark.sql("DROP TABLE IF EXISTS idempotent_overwrite")
 
@@ -326,3 +327,222 @@ def test_save_as_table_registers_existing_path_on_idempotent_retry(spark, tmp_pa
         assert len(list((path / "_delta_log").glob("*.json"))) == 1
     finally:
         spark.sql("DROP TABLE IF EXISTS register_existing_delta")
+
+
+def test_delta_boolean_options_case_aliases_and_empty_value(spark, tmp_path):
+    path = tmp_path / "wire_order_merge"
+    spark.createDataFrame([(1, "a")], "id INT, name STRING").write.format("delta").save(str(path))
+
+    extra_df = spark.createDataFrame([(2, "b", 99)], "id INT, name STRING, extra INT")
+
+    # Sequential same-key `.option(...)` overwrite and case-insensitive `"mergeschema"` alias
+    # reject schema evolution when resolved to `"false"` and evolve schema when resolved to `"true"`.
+    for writer in (
+        extra_df.write.format("delta").mode("append").option("mergeSchema", "true").option("mergeSchema", "false"),
+        extra_df.write.format("delta").mode("append").option("mergeschema", "false"),
+    ):
+        with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|extra)"):
+            writer.save(str(path))
+
+    (
+        extra_df.write.format("delta")
+        .mode("append")
+        .option("mergeschema", "false")
+        .option("mergeschema", "true")
+        .save(str(path))
+    )
+    rows = spark.read.format("delta").load(str(path)).orderBy("id").collect()
+    assert [(r.id, r.name, r.extra) for r in rows] == [(1, "a", None), (2, "b", 99)]
+
+    # Sequential same-key `overwriteSchema` overwrite and case-insensitive `"overwriteschema"` alias:
+    # `"true"` -> `"false"` rejects incompatible overwrite, `"false"` -> `"true"` succeeds.
+    replacement_df = spark.createDataFrame([("only_text",)], "only_col STRING")
+    for writer in (
+        replacement_df.write.format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .option("overwriteSchema", "false"),
+        replacement_df.write.format("delta").mode("overwrite").option("overwriteschema", "false"),
+    ):
+        with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|incompatible)"):
+            writer.save(str(path))
+    (
+        replacement_df.write.format("delta")
+        .mode("overwrite")
+        .option("overwriteschema", "false")
+        .option("overwriteschema", "true")
+        .save(str(path))
+    )
+    assert [r.only_col for r in spark.read.format("delta").load(str(path)).collect()] == ["only_text"]
+
+    # Read-side time-travel option aliases (`versionAsOf`, `versionasof`, `version_as_of`) and same-key overwrite.
+    v2_rows = spark.read.format("delta").option("versionAsOf", "0").option("versionAsOf", "2").load(str(path)).collect()
+    assert [r.only_col for r in v2_rows] == ["only_text"]
+    v0_rows = spark.read.format("delta").option("versionasof", "0").load(str(path)).collect()
+    assert [(r.id, r.name) for r in v0_rows] == [(1, "a")]
+    v1_rows = spark.read.format("delta").option("version_as_of", "1").load(str(path)).orderBy("id").collect()
+    assert [(r.id, r.name, r.extra) for r in v1_rows] == [(1, "a", None), (2, "b", 99)]
+
+    # Non-standard boolean strings `"1"` and `"0"` must be rejected cleanly.
+    for bad_bool in ("1", "0"):
+        with pytest.raises(Exception, match=r"(?i)boolean|invalid option"):
+            extra_df.write.format("delta").mode("append").option("mergeSchema", bad_bool).save(str(path))
+
+    # Empty string `""` option values (`empty_tag=""` and `userMetadata=""`) survive wire serialization,
+    # creation-time `.option("mergeSchema", "true")` does not make future `saveAsTable` appends auto-merge,
+    # and explicit writer `.option("mergeschema", "true")` evolves the table schema.
+    tbl = "delta_empty_option_wire_tbl"
+    empty_opt_path = tmp_path / "empty_opt_tbl"
+    try:
+        (
+            spark.createDataFrame([(1,)], "id INT")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(empty_opt_path))
+            .option("empty_tag", "")
+            .option("userMetadata", "")
+            .option("mergeSchema", "true")
+            .saveAsTable(tbl)
+        )
+        prop_val = spark.sql(f"SHOW TBLPROPERTIES {tbl} ('option.empty_tag')").first().value
+        assert prop_val == ""
+        commit0 = [
+            json.loads(line)
+            for line in (empty_opt_path / "_delta_log" / "00000000000000000000.json").read_text().splitlines()
+        ]
+        assert next(a["commitInfo"]["userMetadata"] for a in commit0 if "commitInfo" in a) == ""
+        for blocked_writer in (
+            spark.createDataFrame([(2, "blocked")], "id INT, extra STRING")
+            .write.format("delta")
+            .mode("append")
+            .option("mergeschema", "false"),
+            spark.createDataFrame([(2, "blocked")], "id INT, extra STRING").write.format("delta").mode("append"),
+        ):
+            with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|extra)"):
+                blocked_writer.saveAsTable(tbl)
+        (
+            spark.createDataFrame([(3, "evolved")], "id INT, extra STRING")
+            .write.format("delta")
+            .mode("append")
+            .option("mergeschema", "false")
+            .option("mergeschema", "true")
+            .saveAsTable(tbl)
+        )
+        named_v0 = spark.read.option("versionasof", "0").table(tbl).collect()
+        assert [r.id for r in named_v0] == [1]
+        named_v1 = spark.read.option("versionAsOf", "1").table(tbl).orderBy("id").collect()
+        assert [(r.id, r.extra) for r in named_v1] == [(1, None), (3, "evolved")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+def test_delta_save_as_table_overwrite_preserves_table_definition_and_partition_mode(spark, tmp_path):
+    ext_path = tmp_path / "save_as_table_ext"
+    tbl = "delta_v1_save_as_table_overwrite_tbl"
+    unpart_tbl = "delta_v1_save_as_table_unpart_tbl"
+    old_mode = spark.conf.get("spark.sql.sources.partitionOverwriteMode", "static")
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {tbl} (p STRING, v INT)
+            USING DELTA
+            PARTITIONED BY (p)
+            LOCATION '{ext_path}'
+            TBLPROPERTIES ('custom.keep' = 'yes', 'delta.constraints.pos_v' = 'v > 0')
+            """
+        )
+        spark.sql(f"INSERT INTO {tbl} VALUES ('a', 1), ('b', 2)")  # noqa: S608
+
+        # 1. Dynamic partition overwrite via `.option("partitionOverwriteMode", "dynamic")`
+        # preserves untouched partition `'b'`, existing TBLPROPERTIES, EXTERNAL status, and partitioning.
+        (
+            spark.createDataFrame([("a", 10)], "p STRING, v INT")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("partitionOverwriteMode", "dynamic")
+            .saveAsTable(tbl)
+        )
+        assert sorted((r.p, r.v) for r in spark.table(tbl).collect()) == [("a", 10), ("b", 2)]
+        assert spark.sql(f"SHOW TBLPROPERTIES {tbl} ('custom.keep')").first().value == "yes"
+        desc_types = {r.col_name: r.data_type for r in spark.sql(f"DESCRIBE EXTENDED {tbl}").collect()}
+        assert desc_types.get("Type") == "EXTERNAL"
+
+        # 2. `.option("partitionOverwriteMode", "static")` overrides session `dynamic` config.
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+        (
+            spark.createDataFrame([("a", 99)], "p STRING, v INT")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("partitionOverwriteMode", "static")
+            .saveAsTable(tbl)
+        )
+        assert [(r.p, r.v) for r in spark.table(tbl).collect()] == [("a", 99)]
+
+        # 3. `dynamic + overwriteSchema=true` on a partitioned write is rejected.
+        with pytest.raises(Exception, match="DELTA_OVERWRITE_SCHEMA_WITH_DYNAMIC_PARTITION_OVERWRITE"):
+            (
+                spark.createDataFrame([("a", 5, "extra")], "p STRING, v INT, note STRING")
+                .write.format("delta")
+                .mode("overwrite")
+                .option("overwriteSchema", "true")
+                .partitionBy("p")
+                .saveAsTable(tbl)
+            )
+
+        # 4. Under static mode, `overwriteSchema=true` retains and validates existing `delta.constraints.*`.
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+        with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+            (
+                spark.createDataFrame([("a", -1, "bad")], "p STRING, v INT, note STRING")
+                .write.format("delta")
+                .mode("overwrite")
+                .option("overwriteSchema", "true")
+                .partitionBy("p")
+                .saveAsTable(tbl)
+            )
+        (
+            spark.createDataFrame([("a", 7, "good")], "p STRING, v INT, note STRING")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .partitionBy("p")
+            .saveAsTable(tbl)
+        )
+        assert [(r.p, r.v, r.note) for r in spark.table(tbl).collect()] == [("a", 7, "good")]
+        assert spark.sql(f"SHOW TBLPROPERTIES {tbl} ('custom.keep')").first().value == "yes"
+
+        # Plain V1 `saveAsTable("overwrite")` (`overwriteSchema=false`) also enforces `CHECK` constraints,
+        # and `overwriteSchema=true` omitting a `CHECK`-referenced column (`v`) fails without committing.
+        with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+            (
+                spark.createDataFrame([("a", -5, "bad_plain")], "p STRING, v INT, note STRING")
+                .write.format("delta")
+                .mode("overwrite")
+                .saveAsTable(tbl)
+            )
+        with pytest.raises(Exception, match=r"(?i)(pos_v|\bv\b|constraint|cannot resolve|not found)"):
+            (
+                spark.createDataFrame([("a", 123)], "p STRING, other INT")
+                .write.format("delta")
+                .mode("overwrite")
+                .option("overwriteSchema", "true")
+                .partitionBy("p")
+                .saveAsTable(tbl)
+            )
+        assert [(r.p, r.v, r.note) for r in spark.table(tbl).collect()] == [("a", 7, "good")]
+
+        # 5. Unpartitioned table allows `overwriteSchema=true` even when session `partitionOverwriteMode=dynamic`.
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+        spark.createDataFrame([(1,)], "id INT").write.format("delta").mode("overwrite").saveAsTable(unpart_tbl)
+        (
+            spark.createDataFrame([(2, "ok")], "id INT, tag STRING")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .saveAsTable(unpart_tbl)
+        )
+        assert [(r.id, r.tag) for r in spark.table(unpart_tbl).collect()] == [(2, "ok")]
+    finally:
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", old_mode)
+        for name in (tbl, unpart_tbl):
+            spark.sql(f"DROP TABLE IF EXISTS {name}")
