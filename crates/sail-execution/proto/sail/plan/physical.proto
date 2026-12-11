@@ -884,6 +884,7 @@ message ParquetExecNode {
   SchemaEvolutionCastMode cast_mode = 6;
   repeated bytes virtual_columns = 7;
   repeated FileGroupValidators file_validators = 8;
+  bool immutable_files = 9;
 }
 
 message ArrowExecNode {

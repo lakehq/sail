@@ -729,12 +729,15 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         parquet_options.global.coerce_int96 = Some(DFTimeUnit::Microsecond);
         let mut source =
             with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
-                .with_parquet_file_reader_factory(Arc::new(ScopedParquetFileReaderFactory::new(
-                    Arc::clone(&store),
-                    &object_store_url,
-                    ctx.session(),
-                    metadata_cache,
-                )));
+                .with_parquet_file_reader_factory(Arc::new(
+                    ScopedParquetFileReaderFactory::new(
+                        Arc::clone(&store),
+                        &object_store_url,
+                        ctx.session(),
+                        metadata_cache,
+                    )
+                    .with_immutable_files(true),
+                ));
         if let Some(predicate) = &options.parquet_predicate {
             source = source.with_predicate(Arc::clone(predicate));
         }

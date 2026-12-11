@@ -1161,8 +1161,8 @@ impl IcebergScan {
         {
             return Ok(scan);
         }
-        let reader_factory: Arc<dyn ParquetFileReaderFactory> =
-            Arc::new(ScopedParquetFileReaderFactory::new(
+        let reader_factory: Arc<dyn ParquetFileReaderFactory> = Arc::new(
+            ScopedParquetFileReaderFactory::new(
                 session.runtime_env().object_store(&object_store_url)?,
                 &object_store_url,
                 session,
@@ -1170,7 +1170,9 @@ impl IcebergScan {
                     .runtime_env()
                     .cache_manager
                     .get_file_metadata_cache(),
-            ));
+            )
+            .with_immutable_files(true),
+        );
 
         if dirty_units.is_empty() && clean_avro.is_empty() {
             // Fast path: no deletes apply. Emit the single-DataSourceExec plan that
@@ -1411,8 +1413,8 @@ impl IcebergScan {
             }
         }
 
-        let reader_factory: Arc<dyn ParquetFileReaderFactory> =
-            Arc::new(ScopedParquetFileReaderFactory::new(
+        let reader_factory: Arc<dyn ParquetFileReaderFactory> = Arc::new(
+            ScopedParquetFileReaderFactory::new(
                 session.runtime_env().object_store(&object_store_url)?,
                 &object_store_url,
                 session,
@@ -1420,7 +1422,9 @@ impl IcebergScan {
                     .runtime_env()
                     .cache_manager
                     .get_file_metadata_cache(),
-            ));
+            )
+            .with_immutable_files(true),
+        );
         let mut branches: Vec<Arc<dyn ExecutionPlan>> =
             Vec::with_capacity(dirty_units.len() + usize::from(!clean_files.is_empty()));
 

@@ -144,8 +144,8 @@ impl IcebergChangelogScan {
             StoreContext::new(base_store, &table_url)?.with_session_cache(session, &table_url);
         let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
         let object_store_url = self.base_scan.object_store_url()?;
-        let reader_factory: Arc<dyn ParquetFileReaderFactory> =
-            Arc::new(ScopedParquetFileReaderFactory::new(
+        let reader_factory: Arc<dyn ParquetFileReaderFactory> = Arc::new(
+            ScopedParquetFileReaderFactory::new(
                 session.runtime_env().object_store(&object_store_url)?,
                 &object_store_url,
                 session,
@@ -153,7 +153,9 @@ impl IcebergChangelogScan {
                     .runtime_env()
                     .cache_manager
                     .get_file_metadata_cache(),
-            ));
+            )
+            .with_immutable_files(true),
+        );
         let unpartitioned_specs: HashMap<i32, bool> = self
             .base_scan
             .partition_specs()

@@ -129,7 +129,8 @@ pub(super) async fn create_data_scan(
                 .runtime_env()
                 .cache_manager
                 .get_file_metadata_cache(),
-        );
+        )
+        .with_immutable_files(true);
         config.file_groups = load_parquet_scan_metadata(
             config.file_groups,
             &store,

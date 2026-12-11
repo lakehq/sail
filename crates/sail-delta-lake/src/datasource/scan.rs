@@ -464,13 +464,17 @@ pub async fn build_file_scan_config(
         .cache_manager
         .get_file_metadata_cache();
     let metadata_fetcher =
-        ScopedParquetMetadataFetcher::new(&object_store_url, session, Arc::clone(&metadata_cache));
-    let reader_factory = Arc::new(ScopedParquetFileReaderFactory::new(
-        Arc::clone(&store),
-        &object_store_url,
-        session,
-        metadata_cache,
-    ));
+        ScopedParquetMetadataFetcher::new(&object_store_url, session, Arc::clone(&metadata_cache))
+            .with_immutable_files(true);
+    let reader_factory = Arc::new(
+        ScopedParquetFileReaderFactory::new(
+            Arc::clone(&store),
+            &object_store_url,
+            session,
+            metadata_cache,
+        )
+        .with_immutable_files(true),
+    );
     let mut parquet_source =
         with_parquet_options(ParquetSource::new(table_schema), parquet_options)
             .with_parquet_file_reader_factory(reader_factory);

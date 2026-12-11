@@ -818,6 +818,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 cast_mode,
                 virtual_columns,
                 file_validators,
+                immutable_files,
             }) => {
                 let mut base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
@@ -870,13 +871,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let store = ctx.runtime_env().object_store(&object_store_url)?;
                 let metadata_cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
                 let cast_mode = Self::try_decode_schema_evolution_cast_mode(cast_mode)?;
-                let scoped_reader: Arc<dyn ParquetFileReaderFactory> =
-                    Arc::new(ScopedParquetFileReaderFactory::new(
+                let scoped_reader: Arc<dyn ParquetFileReaderFactory> = Arc::new(
+                    ScopedParquetFileReaderFactory::new(
                         store,
                         &object_store_url,
                         ctx,
                         metadata_cache,
-                    ));
+                    )
+                    .with_immutable_files(immutable_files),
+                );
                 let reader_factory: Arc<dyn ParquetFileReaderFactory> =
                     if cast_mode == SchemaEvolutionCastMode::Parquet {
                         Arc::new(
@@ -3289,6 +3292,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .transpose()?;
                     let (struct_field_matching, cast_mode) =
                         Self::parquet_schema_evolution_modes(file_scan)?;
+                    // Listing Parquet scans use `SchemaEvolutionCastMode::Parquet` and can
+                    // observe in-place overwrites; table-format scans (Delta/Iceberg) and
+                    // checkpoints use protocol-immutable data file paths.
+                    let immutable_files = cast_mode != SchemaEvolutionCastMode::Parquet;
                     let has_validators = file_scan.file_groups.iter().any(|group| {
                         group.files().iter().any(|file| {
                             file.object_meta.e_tag.is_some() || file.object_meta.version.is_some()
@@ -3328,6 +3335,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             .map(try_encode_field_ref)
                             .collect::<Result<Vec<_>>>()?,
                         file_validators,
+                        immutable_files,
                     })
                 } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -9830,7 +9838,7 @@ mod tests {
         assert_eq!(g1[1].object_meta.e_tag, None);
         assert_eq!(g1[1].object_meta.version, None);
 
-        // Mismatched file_validators shape must fail decoding.
+        // Mismatched file_validators group count must fail decoding.
         let converter = crate::proto::converter::RemotePhysicalProtoConverter::default();
         let mut raw_bytes = Vec::new();
         let remote = Arc::new(RemoteDataSourceExec::new(
@@ -9838,15 +9846,36 @@ mod tests {
                 .ok_or_else(|| plan_datafusion_err!("original plan is not a Parquet scan"))?,
         ));
         codec.try_encode(remote, &mut raw_bytes, &converter)?;
-        let mut node = try_decode_message::<ExtendedPhysicalPlanNode>(&raw_bytes)?;
-        let Some(NodeKind::Parquet(parquet)) = node.node_kind.as_mut() else {
+        let node = try_decode_message::<ExtendedPhysicalPlanNode>(&raw_bytes)?;
+        let Some(NodeKind::Parquet(orig_parquet)) = node.node_kind.as_ref() else {
             return plan_err!("Expected Parquet codec node");
         };
-        parquet.file_validators.pop();
+        assert!(orig_parquet.immutable_files);
+
+        let mut bad_groups = node.clone();
+        if let Some(NodeKind::Parquet(parquet)) = bad_groups.node_kind.as_mut() {
+            parquet.file_validators.pop();
+        }
         assert!(
             codec
                 .try_decode(
-                    &node.encode_to_vec(),
+                    &bad_groups.encode_to_vec(),
+                    &[],
+                    &TaskContext::default(),
+                    &converter
+                )
+                .is_err()
+        );
+
+        // Mismatched per-group file count must also fail decoding.
+        let mut bad_files = node;
+        if let Some(NodeKind::Parquet(parquet)) = bad_files.node_kind.as_mut() {
+            parquet.file_validators[0].files.pop();
+        }
+        assert!(
+            codec
+                .try_decode(
+                    &bad_files.encode_to_vec(),
                     &[],
                     &TaskContext::default(),
                     &converter

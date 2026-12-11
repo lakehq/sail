@@ -934,6 +934,10 @@ struct FileMetadataScope {
     /// Single-segment pre-encoded base scope path (avoiding re-percent-encoding on every lookup).
     base_prefix: Path,
     vended: Option<Arc<VendedObjectStores>>,
+    /// When `true`, callers guarantee that data file paths are immutable by protocol
+    /// (e.g. Delta Lake / Iceberg data files) and may be cached on remote object stores
+    /// even when `ObjectMeta` omits `e_tag` and `version`.
+    immutable_files: bool,
 }
 
 impl fmt::Debug for FileMetadataScope {
@@ -942,6 +946,7 @@ impl fmt::Debug for FileMetadataScope {
             .field("object_store_url", &self.object_store_url)
             .field("base_prefix", &self.base_prefix)
             .field("has_vended", &self.vended.is_some())
+            .field("immutable_files", &self.immutable_files)
             .finish()
     }
 }
@@ -954,6 +959,7 @@ impl FileMetadataScope {
             object_store_url: object_store_url.clone(),
             base_prefix,
             vended: ctx.vended_object_stores(),
+            immutable_files: false,
         }
     }
 
@@ -1028,7 +1034,8 @@ async fn fetch_scoped_parquet_metadata_inner(
     decryption_properties: Option<Arc<FileDecryptionProperties>>,
 ) -> Result<Arc<ParquetMetaData>> {
     let cache_metadata = decryption_properties.is_none()
-        && !should_bypass_unvalidated_remote_cache(&scope.object_store_url, object_meta);
+        && (scope.immutable_files
+            || !should_bypass_unvalidated_remote_cache(&scope.object_store_url, object_meta));
     let (pre_version, pre_policy, raw_pre_cold) = scope.sample_read_snapshot(&object_meta.location);
     let pre_scoped_key = if cache_metadata {
         scope.scoped_key_for_policy(&pre_policy, &object_meta.location)
@@ -1178,6 +1185,13 @@ impl ScopedParquetFileReaderFactory {
             range_cache,
         }
     }
+
+    /// Marks the scanned files as protocol-immutable (e.g. Delta Lake or Iceberg data files),
+    /// allowing remote metadata and byte-range caching when `ObjectMeta` omits `e_tag`/`version`.
+    pub fn with_immutable_files(mut self, immutable_files: bool) -> Self {
+        self.scope.immutable_files = immutable_files;
+        self
+    }
 }
 
 impl ParquetFileReaderFactory for ScopedParquetFileReaderFactory {
@@ -1217,8 +1231,12 @@ struct ScopedParquetFileReader {
     range_cache: Option<Arc<MokaFileRangeCache>>,
 }
 
-fn should_bypass_range_cache(url: &ObjectStoreUrl, object_meta: &ObjectMeta) -> bool {
-    is_local_or_memory_store(url) || !has_object_validator(object_meta)
+fn should_bypass_range_cache(
+    url: &ObjectStoreUrl,
+    object_meta: &ObjectMeta,
+    immutable_files: bool,
+) -> bool {
+    is_local_or_memory_store(url) || (!immutable_files && !has_object_validator(object_meta))
 }
 
 impl AsyncFileReader for ScopedParquetFileReader {
@@ -1227,7 +1245,11 @@ impl AsyncFileReader for ScopedParquetFileReader {
             let Some(cache) = self.range_cache.as_ref() else {
                 return self.inner.get_bytes(range).await;
             };
-            if should_bypass_range_cache(&self.scope.object_store_url, &self.object_meta) {
+            if should_bypass_range_cache(
+                &self.scope.object_store_url,
+                &self.object_meta,
+                self.scope.immutable_files,
+            ) {
                 return self.inner.get_bytes(range).await;
             }
             let (pre_version, pre_policy, pre_cold) =
@@ -1273,7 +1295,11 @@ impl AsyncFileReader for ScopedParquetFileReader {
                 return self.inner.get_byte_ranges(ranges).await;
             };
             if ranges.is_empty()
-                || should_bypass_range_cache(&self.scope.object_store_url, &self.object_meta)
+                || should_bypass_range_cache(
+                    &self.scope.object_store_url,
+                    &self.object_meta,
+                    self.scope.immutable_files,
+                )
             {
                 return self.inner.get_byte_ranges(ranges).await;
             }
@@ -1405,6 +1431,13 @@ impl ScopedParquetMetadataFetcher {
             scope: FileMetadataScope::new(object_store_url, ctx),
             metadata_cache,
         }
+    }
+
+    /// Marks the scanned files as protocol-immutable (e.g. Delta Lake or Iceberg data files),
+    /// allowing remote metadata caching when `ObjectMeta` omits `e_tag`/`version`.
+    pub fn with_immutable_files(mut self, immutable_files: bool) -> Self {
+        self.scope.immutable_files = immutable_files;
+        self
     }
 }
 
@@ -2887,16 +2920,24 @@ mod tests {
         let s3 = ObjectStoreUrl::parse("s3://bucket/")?;
         assert!(should_bypass_range_cache(
             &ObjectStoreUrl::parse("file:///")?,
-            &with_etag
+            &with_etag,
+            false
         ));
         assert!(should_bypass_range_cache(
             &ObjectStoreUrl::parse("memory:///")?,
-            &with_etag
+            &with_etag,
+            false
         ));
-        assert!(!should_bypass_range_cache(&s3, &with_etag));
-        assert!(!should_bypass_range_cache(&s3, &with_version));
-        assert!(should_bypass_range_cache(&s3, &unvalidated));
-        assert!(should_bypass_range_cache(&s3, &empty_validators));
+        assert!(!should_bypass_range_cache(&s3, &with_etag, false));
+        assert!(!should_bypass_range_cache(&s3, &with_version, false));
+        assert!(should_bypass_range_cache(&s3, &unvalidated, false));
+        assert!(should_bypass_range_cache(&s3, &empty_validators, false));
+        assert!(!should_bypass_range_cache(&s3, &unvalidated, true));
+        assert!(should_bypass_range_cache(
+            &ObjectStoreUrl::parse("file:///")?,
+            &unvalidated,
+            true
+        ));
 
         assert!(!should_bypass_unvalidated_remote_cache(
             &ObjectStoreUrl::parse("file:///")?,
@@ -3085,6 +3126,19 @@ mod tests {
             .unwrap();
             assert_eq!(md_u2.file_metadata().schema_descr().column(0).name(), "b");
             assert_eq!(shared.len(), 0);
+
+            // Protocol-immutable remote files (e.g. Delta/Iceberg data files) opt into
+            // remote footer caching even when ObjectMeta omits e_tag and version.
+            let immutable_fetcher =
+                ScopedParquetMetadataFetcher::new(&s3_url, &scope, Arc::clone(&shared))
+                    .with_immutable_files(true);
+            let store_arc: Arc<dyn ObjectStore> = Arc::new(store);
+            let md_imm = immutable_fetcher
+                .fetch_metadata(&store_arc, &meta_unvalidated, None, None)
+                .await
+                .unwrap();
+            assert_eq!(md_imm.file_metadata().schema_descr().column(0).name(), "b");
+            assert_eq!(shared.len(), 1);
         });
         Ok(())
     }
