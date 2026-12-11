@@ -112,7 +112,16 @@ jobs:
 
       - name: Run Tests
         run: |
-          hatch run pytest --pyargs pysail.tests pysail.tests._dev -q --timeout=60 --durations=20 || {
+          hatch run pytest -n auto --dist=worksteal -m "not integration" --pyargs pysail.tests pysail.tests._dev -q --timeout=60 --durations=20 || {
+            status=$?
+            # Pytest exits with code 5 when this version has no assigned tests.
+            test "$status" -eq 5
+          }
+
+      - name: Run Integration Tests
+        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
+        run: |
+          hatch run pytest -m integration --pyargs pysail.tests pysail.tests._dev -q --timeout=60 --durations=20 || {
             status=$?
             # Pytest exits with code 5 when this version has no assigned tests.
             test "$status" -eq 5
