@@ -81,9 +81,19 @@ def _delete_files(path):
     return files
 
 
+def _referenced_data_file(file):
+    if file.get("referenced_data_file") is not None:
+        return file["referenced_data_file"]
+    lower = (file.get("lower_bounds") or {}).get(2147483546)
+    upper = (file.get("upper_bounds") or {}).get(2147483546)
+    if lower is not None and lower == upper:
+        return lower.decode()
+    return None
+
+
 def _removed_delete_count(delete_files, selected_files):
     return sum(
-        file["content"] == DataFileContent.POSITION_DELETES and file.get("referenced_data_file") in selected_files
+        file["content"] == DataFileContent.POSITION_DELETES and _referenced_data_file(file) in selected_files
         for file in delete_files
     )
 
@@ -391,7 +401,7 @@ def test_rewrite_all_deleted_file_commits_removal_and_then_is_noop(spark, tmp_pa
         assert old_files
         before = _find_latest_metadata(path)
         removed = _removed_delete_count(_delete_files(path), old_files)
-        assert removed == (1 if version == FORMAT_VERSION_WITH_ROW_LINEAGE else 0)
+        assert removed == 1
         result = _rewrite(spark, name)
         after = _assert_rewrite_commit(path, before, old_files, result, removed)
         assert result.added_data_files_count == 0

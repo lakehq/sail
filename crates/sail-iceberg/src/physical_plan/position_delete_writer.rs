@@ -22,8 +22,10 @@ use crate::row_level_metadata::{
     DeletionVectorTarget, MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN,
     RowLevelFileMetadata,
 };
-use crate::spec::types::values::Literal;
-use crate::spec::{DataContentType, DataFile, FormatVersion};
+use crate::spec::manifest::{DELETE_FILE_PATH_ID, DELETE_FILE_POS_ID};
+use crate::spec::types::PrimitiveType;
+use crate::spec::types::values::{Literal, PrimitiveLiteral};
+use crate::spec::{DataContentType, DataFile, Datum, FormatVersion};
 
 #[derive(Debug, Clone, PartialEq)]
 struct PositionDeleteTarget {
@@ -390,6 +392,38 @@ async fn write_position_delete_file(
     delete_file.referenced_data_file = referenced_data_file.map(str::to_string);
     delete_file.sort_order_id = None;
     delete_file.equality_ids.clear();
+    delete_file.value_counts.remove(&DELETE_FILE_PATH_ID);
+    delete_file.value_counts.remove(&DELETE_FILE_POS_ID);
+    delete_file.null_value_counts.remove(&DELETE_FILE_PATH_ID);
+    delete_file.null_value_counts.remove(&DELETE_FILE_POS_ID);
+    // Match Apache Iceberg's PositionDeleteWriter: retain file_path/pos bounds only
+    // when a position delete file references a single data file.
+    if positions_by_file.len() == 1
+        && let Some((only_path, positions)) = positions_by_file.iter().next()
+    {
+        let path_datum = Datum::new(
+            PrimitiveType::String,
+            PrimitiveLiteral::String(only_path.clone()),
+        );
+        delete_file
+            .lower_bounds
+            .insert(DELETE_FILE_PATH_ID, path_datum.clone());
+        delete_file
+            .upper_bounds
+            .insert(DELETE_FILE_PATH_ID, path_datum);
+        if let (Some(min_pos), Some(max_pos)) = (positions.min(), positions.max())
+            && let (Ok(min_pos), Ok(max_pos)) = (i64::try_from(min_pos), i64::try_from(max_pos))
+        {
+            delete_file.lower_bounds.insert(
+                DELETE_FILE_POS_ID,
+                Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(min_pos)),
+            );
+            delete_file.upper_bounds.insert(
+                DELETE_FILE_POS_ID,
+                Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(max_pos)),
+            );
+        }
+    }
     Ok(delete_file)
 }
 
@@ -615,6 +649,170 @@ mod tests {
                 assert!(largest_read < size as usize, "largest read {largest_read}");
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_position_delete_writer_sets_bounds_and_granularity()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let url = Url::parse("memory://iceberg/table/data/")?;
+        let part_a = vec![Some(Literal::Primitive(PrimitiveLiteral::String(
+            "A".to_string(),
+        )))];
+        let part_b = vec![Some(Literal::Primitive(PrimitiveLiteral::String(
+            "B".to_string(),
+        )))];
+        let meta_a = serde_json::to_string(&RowLevelFileMetadata {
+            partition: part_a.clone(),
+            deletion_vector: None,
+        })?;
+        let meta_b = serde_json::to_string(&RowLevelFileMetadata {
+            partition: part_b.clone(),
+            deletion_vector: None,
+        })?;
+
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("file", DataType::Utf8, false),
+            Field::new("pos", DataType::Int64, false),
+            Field::new(MERGE_PARTITION_SPEC_ID_COLUMN, DataType::Int32, false),
+            Field::new(MERGE_FILE_METADATA_COLUMN, DataType::Utf8, false),
+        ]));
+        let f1 = "memory://iceberg/table/data/a-1.parquet";
+        let f2 = "memory://iceberg/table/data/a-2.parquet";
+        let f3 = "memory://iceberg/table/data/b-1.parquet";
+        let batch = ArrowRecordBatch::try_new(
+            input_schema,
+            vec![
+                Arc::new(StringArray::from(vec![f2, f1, f1, f3])),
+                Arc::new(Int64Array::from(vec![9, 4, 1, 2])),
+                Arc::new(Int32Array::from(vec![0, 0, 0, 0])),
+                Arc::new(StringArray::from(vec![
+                    meta_a.as_str(),
+                    meta_a.as_str(),
+                    meta_a.as_str(),
+                    meta_b.as_str(),
+                ])),
+            ],
+        )?;
+
+        // Partition granularity: 2 delete files (one for partition A covering f1+f2, one for B covering f3)
+        let base_partition = IcebergBaseWriteContext {
+            format_version: FormatVersion::V2,
+            partition_specs: vec![
+                PartitionSpec::builder()
+                    .add_field(1, "part", Transform::Identity)
+                    .build(),
+            ],
+            default_spec_id: 0,
+            properties: Default::default(),
+            last_column_id: 1,
+            current_schema_id: 0,
+            last_partition_id: 1000,
+            current_snapshot_id: Some(1),
+        };
+        let store = StoreContext::new(Arc::new(InMemory::new()), &url)?;
+        let mut acc = PositionDeleteAccumulator::try_new(&base_partition)?;
+        acc.add_batch(&base_partition, &batch, "file", "pos")?;
+        let files = acc.finish(&store, &url).await?;
+        assert_eq!(files.len(), 2);
+
+        let file_a = files
+            .iter()
+            .find(|f| f.partition == part_a)
+            .expect("delete file for partition A");
+        assert_eq!(file_a.content, DataContentType::PositionDeletes);
+        assert_eq!(file_a.referenced_data_file, None);
+        assert_eq!(file_a.record_count, 3);
+        assert!(file_a.equality_ids.is_empty());
+        // Multi-file partition-scoped delete file omits file_path/pos counts and bounds.
+        assert!(!file_a.value_counts.contains_key(&DELETE_FILE_PATH_ID));
+        assert!(!file_a.value_counts.contains_key(&DELETE_FILE_POS_ID));
+        assert!(!file_a.null_value_counts.contains_key(&DELETE_FILE_PATH_ID));
+        assert!(!file_a.null_value_counts.contains_key(&DELETE_FILE_POS_ID));
+        assert!(!file_a.lower_bounds.contains_key(&DELETE_FILE_PATH_ID));
+        assert!(!file_a.upper_bounds.contains_key(&DELETE_FILE_PATH_ID));
+        assert!(!file_a.lower_bounds.contains_key(&DELETE_FILE_POS_ID));
+        assert!(!file_a.upper_bounds.contains_key(&DELETE_FILE_POS_ID));
+
+        let file_b = files
+            .iter()
+            .find(|f| f.partition == part_b)
+            .expect("delete file for partition B");
+        assert_eq!(file_b.referenced_data_file, None);
+        assert_eq!(file_b.record_count, 1);
+        // Single-file delete file omits counts but retains exact file_path/pos bounds.
+        assert!(!file_b.value_counts.contains_key(&DELETE_FILE_PATH_ID));
+        assert!(!file_b.value_counts.contains_key(&DELETE_FILE_POS_ID));
+        assert_eq!(
+            file_b.lower_bounds.get(&DELETE_FILE_PATH_ID),
+            Some(&Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String(f3.to_string()),
+            ))
+        );
+        assert_eq!(
+            file_b.upper_bounds.get(&DELETE_FILE_PATH_ID),
+            Some(&Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String(f3.to_string()),
+            ))
+        );
+        assert_eq!(
+            file_b.lower_bounds.get(&DELETE_FILE_POS_ID),
+            Some(&Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(2)))
+        );
+        assert_eq!(
+            file_b.upper_bounds.get(&DELETE_FILE_POS_ID),
+            Some(&Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(2)))
+        );
+
+        // Verify positions load back correctly for each data file
+        assert_eq!(
+            load_deleted_positions(&store, &[PositionDeleteFile::try_from(file_a)?], f1, None)
+                .await?,
+            RoaringTreemap::from_iter([1, 4])
+        );
+        assert_eq!(
+            load_deleted_positions(&store, &[PositionDeleteFile::try_from(file_a)?], f2, None)
+                .await?,
+            RoaringTreemap::from_iter([9])
+        );
+        assert_eq!(
+            load_deleted_positions(&store, &[PositionDeleteFile::try_from(file_b)?], f3, None)
+                .await?,
+            RoaringTreemap::from_iter([2])
+        );
+
+        // File granularity: 3 delete files, each with referenced_data_file set
+        let mut base_file = base_partition;
+        base_file
+            .properties
+            .insert("write.delete.granularity".to_string(), "file".to_string());
+        let mut acc_file = PositionDeleteAccumulator::try_new(&base_file)?;
+        acc_file.add_batch(&base_file, &batch, "file", "pos")?;
+        let per_file = acc_file.finish(&store, &url).await?;
+        assert_eq!(per_file.len(), 3);
+        let referenced: Vec<_> = per_file
+            .iter()
+            .map(|f| f.referenced_data_file.as_deref().expect("referenced path"))
+            .collect();
+        assert_eq!(referenced, vec![f1, f2, f3]);
+        for df in &per_file {
+            let expected_path = df.referenced_data_file.as_ref().expect("referenced path");
+            let expected_datum = Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String(expected_path.clone()),
+            );
+            assert_eq!(
+                df.lower_bounds.get(&DELETE_FILE_PATH_ID),
+                Some(&expected_datum)
+            );
+            assert_eq!(
+                df.upper_bounds.get(&DELETE_FILE_PATH_ID),
+                Some(&expected_datum)
+            );
+        }
+
         Ok(())
     }
 }
