@@ -199,6 +199,23 @@ fn parse_zone_offset(value: &str) -> Option<FixedOffset> {
     FixedOffset::east_opt(sign * seconds)
 }
 
+/// The zone that a Spark session time zone id resolves to, as `ZoneId.of(id, SHORT_IDS)` resolves
+/// it: `IST` becomes `Asia/Kolkata` and `GMT+8` becomes `+08:00`. An id that Arrow parses, an
+/// offset with seconds, which Arrow cannot represent, and an id that Spark does not accept stay
+/// as they are.
+pub fn resolve_spark_timezone(value: &str) -> Cow<'_, str> {
+    if value.parse::<Tz>().is_ok() {
+        return Cow::Borrowed(value);
+    }
+    match SparkZone::parse(value) {
+        Ok(SparkZone::Fixed(offset)) if offset.local_minus_utc() % 60 == 0 => {
+            Cow::Owned(offset.to_string())
+        }
+        Ok(SparkZone::Named(_)) => Cow::Borrowed(timezone_alias_to_timezone(value)),
+        Ok(SparkZone::Fixed(_)) | Err(_) => Cow::Borrowed(value),
+    }
+}
+
 /// The Arrow time zone label of a Spark session time zone. Arrow does not parse ids such as
 /// `Z`, `UT`, `GMT+8`, `PST` or `+5:30`, which Spark accepts, so they are spelled as the same
 /// zone, except that an offset with seconds is labelled UTC. An id that Arrow parses, or that
@@ -244,6 +261,25 @@ mod tests {
             ("Asia/Kolkata", "Asia/Kolkata"),
         ] {
             assert_eq!(arrow_timezone_label(spark), arrow, "{spark}");
+        }
+    }
+
+    #[test]
+    fn resolve_spark_timezone_spells_spark_zones_for_arrow() {
+        for (spark, resolved) in [
+            ("IST", "Asia/Kolkata"),
+            ("PST", "America/Los_Angeles"),
+            ("GMT+8", "+08:00"),
+            ("+5:30", "+05:30"),
+            ("Z", "+00:00"),
+            ("+05:30:45", "+05:30:45"),
+            ("Mars/Olympus", "Mars/Olympus"),
+            ("UTC", "UTC"),
+            ("EST", "EST"),
+            ("Asia/Kolkata", "Asia/Kolkata"),
+            (" IST ", " IST "),
+        ] {
+            assert_eq!(resolve_spark_timezone(spark), resolved, "{spark}");
         }
     }
 }

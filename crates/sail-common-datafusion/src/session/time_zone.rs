@@ -43,7 +43,8 @@ pub fn insert_spark_session_time_zone(options: &mut ConfigOptions, time_zone: im
         .insert(SparkSessionTimeZone(time_zone.into()));
 }
 
-/// Keep the original Spark time zone alongside the label used by Arrow and DataFusion.
+/// Keep the Spark session time zone, which may be an offset with seconds, alongside the label
+/// used by Arrow and DataFusion.
 pub fn set_spark_session_time_zone(options: &mut ConfigOptions, time_zone: &str) -> Result<()> {
     options.execution.time_zone = Some(arrow_timezone_label(time_zone).parse()?);
     insert_spark_session_time_zone(options, time_zone);

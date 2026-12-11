@@ -414,7 +414,6 @@ Feature: sequence() over DATE returns expected arrays
         | PST                 | [2022-03-09, 2022-03-14] |
         | UT                  | [2022-03-09, 2022-03-13] |
 
-    @sail-bug
     Scenario Outline: date sequence applies mixed day-hour intervals with Spark timezone ID <zone>
       Given config spark.sql.session.timeZone = <zone>
       When query
@@ -430,12 +429,30 @@ Feature: sequence() over DATE returns expected arrays
         | <result> |
 
       Examples:
+        | zone     | result                   |
+        | +1:00    | [2022-03-09, 2022-03-13] |
+        | UTC+8    | [2022-03-09, 2022-03-13] |
+        | GMT+8:30 | [2022-03-09, 2022-03-13] |
+        | +8       | [2022-03-09, 2022-03-13] |
+
+    @sail-bug
+    Scenario Outline: date sequence applies mixed day-hour intervals with offset with seconds <zone>
+      Given config spark.sql.session.timeZone = <zone>
+      When query
+        """
+        SELECT CAST(sequence(
+          DATE '2022-03-09',
+          DATE '2022-03-15',
+          make_interval(0, 0, 0, 4, 23)
+        ) AS STRING) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
         | zone      | result                   |
-        | +1:00     | [2022-03-09, 2022-03-13] |
         | +01:02:03 | [2022-03-09, 2022-03-13] |
-        | UTC+8     | [2022-03-09, 2022-03-13] |
-        | GMT+8:30  | [2022-03-09, 2022-03-13] |
-        | +8        | [2022-03-09, 2022-03-13] |
 
     Scenario: temporal sequence uses Spark's microsecond-exclusive boundary
       Given config spark.sql.session.timeZone = UTC

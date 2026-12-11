@@ -624,7 +624,7 @@ fn session_timezone(input: &ScalarFunctionInput) -> Expr {
     lit(input
         .function_context
         .plan_config
-        .session_timezone
+        .session_timezone_id
         .to_string())
 }
 
