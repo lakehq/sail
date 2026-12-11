@@ -303,7 +303,6 @@ pub fn normalize_delta_arrow_field(field: &Field) -> Field {
         DataType::UInt8 => DataType::Int16,
         DataType::UInt16 => DataType::Int32,
         DataType::UInt32 => DataType::Int64,
-        DataType::UInt64 => DataType::Decimal128(20, 0),
         DataType::List(elem)
         | DataType::LargeList(elem)
         | DataType::FixedSizeList(elem, _)
