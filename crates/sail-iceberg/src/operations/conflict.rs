@@ -786,42 +786,49 @@ async fn validate_deleted_data_files_for_filter(
     // matching live data file from the starting snapshot is still live in the current snapshot.
     if had_overwrite_or_delete_without_explicit_deletes
         && let Some(start_id) = starting_snapshot_id.filter(|id| *id >= 0)
-        && let Some(start_snapshot) = table_meta
+    {
+        let Some(start_snapshot) = table_meta
             .snapshots
             .iter()
             .find(|s| s.snapshot_id == start_id)
-        && (!start_snapshot.manifest_list().is_empty() || start_snapshot.manifests().is_some())
-    {
-        let mut starting_matching_paths = Vec::new();
-        let manifest_list = load_snapshot_manifest_list(store_ctx, start_snapshot).await?;
-        for manifest_file in manifest_list.into_entries() {
-            if manifest_file.content != ManifestContentType::Data {
-                continue;
-            }
-            if manifest_file.added_files_count == Some(0)
-                && manifest_file.existing_files_count == Some(0)
-            {
-                continue;
-            }
-            let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
-            for entry in &manifest.entries {
-                if entry.status != ManifestStatus::Deleted {
-                    let spec = partition_specs
-                        .get(&entry.data_file.partition_spec_id)
-                        .copied();
-                    let matches = match conflict_detection_filter {
-                        Some(predicate) => predicate.file(&entry.data_file, spec).may_match(),
-                        None => true,
-                    };
-                    if matches {
-                        starting_matching_paths.push(entry.data_file.file_path.clone());
+        else {
+            return plan_err!(
+                "Iceberg commit conflict: cannot validate deleted files because starting snapshot {start_id} is no longer available"
+            );
+        };
+        if !start_snapshot.manifest_list().is_empty() || start_snapshot.manifests().is_some() {
+            let mut starting_matching_paths = Vec::new();
+            let manifest_list = load_snapshot_manifest_list(store_ctx, start_snapshot).await?;
+            for manifest_file in manifest_list.into_entries() {
+                if manifest_file.content != ManifestContentType::Data {
+                    continue;
+                }
+                if manifest_file.added_files_count == Some(0)
+                    && manifest_file.existing_files_count == Some(0)
+                {
+                    continue;
+                }
+                let manifest = load_manifest(store_ctx, &manifest_file.manifest_path).await?;
+                for entry in &manifest.entries {
+                    if entry.status != ManifestStatus::Deleted {
+                        let spec = partition_specs
+                            .get(&entry.data_file.partition_spec_id)
+                            .copied();
+                        let matches = match conflict_detection_filter {
+                            Some(predicate) => predicate.file(&entry.data_file, spec).may_match(),
+                            None => true,
+                        };
+                        if matches {
+                            starting_matching_paths.push(entry.data_file.file_path.clone());
+                        }
                     }
                 }
             }
-        }
-        if !starting_matching_paths.is_empty() {
-            let refs: HashSet<&str> = starting_matching_paths.iter().map(String::as_str).collect();
-            validate_touched_data_files_live(store_ctx, table_meta, target, &refs).await?;
+            if !starting_matching_paths.is_empty() {
+                let refs: HashSet<&str> =
+                    starting_matching_paths.iter().map(String::as_str).collect();
+                validate_touched_data_files_live(store_ctx, table_meta, target, &refs).await?;
+            }
         }
     }
 
