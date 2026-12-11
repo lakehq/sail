@@ -222,7 +222,19 @@ impl GraphBuilder {
 
         // TODO: Extend to support `SortMergeJoinExec`.
         if let Some(join_plan) = plan.downcast_ref::<HashJoinExec>() {
-            if join_plan.join_type() == &JoinType::Inner {
+            if !join_plan.null_aware
+                && matches!(
+                    join_plan.join_type(),
+                    JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::Right
+                        | JoinType::LeftSemi
+                        | JoinType::RightSemi
+                        | JoinType::LeftAnti
+                        | JoinType::RightAnti
+                )
+                && !Self::join_has_volatile_expr(join_plan)?
+            {
                 trace!(
                     "Visiting hash join ({:?}): {}",
                     join_plan.join_type(),
@@ -230,11 +242,10 @@ impl GraphBuilder {
                 );
                 return self.visit_hash_join(join_plan);
             }
-            // Non-inner joins preserve null/row semantics through input orientation, so keep
-            // them as reorder boundaries until their reorder correctness is revalidated.
             trace!(
-                "Skipping non-inner join ({:?}): {}",
+                "Skipping unsupported join ({:?}, null_aware={}): {}",
                 join_plan.join_type(),
+                join_plan.null_aware,
                 join_plan.name()
             );
         }
@@ -312,11 +323,79 @@ impl GraphBuilder {
         self.create_relation_node(plan)
     }
 
+    fn expr_is_volatile(expr: &Arc<dyn PhysicalExpr>) -> Result<bool> {
+        expr.exists(|node| Ok(node.is_volatile_node()))
+    }
+
+    fn join_has_volatile_expr(join_plan: &HashJoinExec) -> Result<bool> {
+        for (left_on, right_on) in join_plan.on() {
+            if Self::expr_is_volatile(left_on)? || Self::expr_is_volatile(right_on)? {
+                return Ok(true);
+            }
+        }
+        if let Some(filter) = join_plan.filter()
+            && Self::expr_is_volatile(filter.expression())?
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Visits the non-preserved side of a one-sided non-inner join (`Left`/`Right`/`Semi`/`Anti`)
+    /// as an atomic leaf relation, seeing through trivial column-passthrough projections so
+    /// `FilterExec` selectivity estimation still applies to filtered dimension leaves.
+    fn visit_non_preserved_leaf(&mut self, plan: Arc<dyn ExecutionPlan>) -> Result<ColumnMap> {
+        if let Some(proj_plan) = plan.downcast_ref::<ProjectionExec>()
+            && self.is_trivial_projection(proj_plan)
+        {
+            let input_map = self.visit_non_preserved_leaf(proj_plan.input().clone())?;
+            let mut output_map = Vec::with_capacity(proj_plan.expr().len());
+            for proj_expr in proj_plan.expr() {
+                if let Some(col) = proj_expr.expr.downcast_ref::<Column>() {
+                    let entry = input_map.get(col.index()).cloned().ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "Projection column index out of bounds".to_string(),
+                        )
+                    })?;
+                    output_map.push(entry);
+                } else {
+                    output_map.push(ColumnMapEntry::Expression {
+                        expr: proj_expr.expr.clone(),
+                        input_map: input_map.clone(),
+                    });
+                }
+            }
+            return Ok(output_map);
+        }
+        self.visit_boundary_or_leaf(plan)
+    }
+
     fn visit_hash_join(&mut self, join_plan: &HashJoinExec) -> Result<ColumnMap> {
-        // Recursively build the graph from both children.
-        // This continues building the join chain or hits a boundary to create a RelationNode.
-        let left_map = self.visit_plan(join_plan.left().clone())?;
-        let right_map = self.visit_plan(join_plan.right().clone())?;
+        // Recursively build the graph from the join's children.
+        //
+        // For `Inner` joins we descend into both inputs. For one-sided non-inner joins
+        // (`Left`/`LeftSemi`/`LeftAnti` and `Right`/`RightSemi`/`RightAnti`), we descend into the
+        // preserved side so inner/semi/anti joins can commute across it, while keeping the
+        // non-preserved side as an atomic leaf relation (whose own inner joins were already
+        // optimized during the bottom-up traversal).
+        let (left_map, right_map) = match join_plan.join_type() {
+            JoinType::Inner => (
+                self.visit_plan(join_plan.left().clone())?,
+                self.visit_plan(join_plan.right().clone())?,
+            ),
+            JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => (
+                self.visit_plan(join_plan.left().clone())?,
+                self.visit_non_preserved_leaf(join_plan.right().clone())?,
+            ),
+            JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => (
+                self.visit_non_preserved_leaf(join_plan.left().clone())?,
+                self.visit_plan(join_plan.right().clone())?,
+            ),
+            _ => (
+                self.visit_boundary_or_leaf(join_plan.left().clone())?,
+                self.visit_boundary_or_leaf(join_plan.right().clone())?,
+            ),
+        };
 
         // Build join predicates and add edges.
         //
@@ -417,7 +496,32 @@ impl GraphBuilder {
                     join_plan.join_type()
                 )));
             }
-            grouped.insert((left_relations, right_relations), conjuncts);
+            let mut all_deps = JoinSet::new();
+            for (pred, _) in &conjuncts {
+                all_deps |= self.relations_for_expr(pred, &left_map, &right_map)?;
+            }
+            let (left_endpoint, right_endpoint) = match join_plan.join_type() {
+                JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => {
+                    let preserved = all_deps & left_relations;
+                    let left_ep = if preserved.is_empty() {
+                        left_relations
+                    } else {
+                        preserved
+                    };
+                    (left_ep, right_relations)
+                }
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
+                    let preserved = all_deps & right_relations;
+                    let right_ep = if preserved.is_empty() {
+                        right_relations
+                    } else {
+                        preserved
+                    };
+                    (left_relations, right_ep)
+                }
+                _ => (left_relations, right_relations),
+            };
+            grouped.insert((left_endpoint, right_endpoint), conjuncts);
         }
 
         for ((left_endpoint, right_endpoint), preds) in grouped {
@@ -1622,7 +1726,52 @@ impl GraphBuilder {
         schema: &datafusion::arrow::datatypes::SchemaRef,
         input_stats: &datafusion::common::Statistics,
     ) -> Option<f64> {
-        let (col, op, lit) = Self::extract_col_op_lit(bin)?;
+        let Some((col, op, lit)) = Self::extract_col_op_lit(bin) else {
+            // For `col = <column-free scalar expr>` (e.g. `d_week_seq = scalar_subquery(<pending>)`),
+            // we do not know the concrete runtime value yet, but an equality predicate still selects
+            // at most one value from the column's domain: `1 / NDV` or `1 / discrete_domain_width`.
+            if *bin.op() != Operator::Eq {
+                return None;
+            }
+            let col = if let Some(c) = bin.left().downcast_ref::<Column>()
+                && collect_columns(bin.right()).is_empty()
+            {
+                c
+            } else if let Some(c) = bin.right().downcast_ref::<Column>()
+                && collect_columns(bin.left()).is_empty()
+            {
+                c
+            } else {
+                return None;
+            };
+            let col_idx = col.index();
+            if col_idx >= schema.fields().len() {
+                return None;
+            }
+            let stats = input_stats.column_statistics.get(col_idx)?;
+            if let Precision::Exact(v) | Precision::Inexact(v) = stats.distinct_count
+                && v > 0
+            {
+                let ndv = v as f64;
+                if ndv.is_finite() {
+                    return Some((1.0 / ndv).clamp(0.0, 1.0));
+                }
+            }
+            let (min_val, max_val) = match (&stats.min_value, &stats.max_value) {
+                (Precision::Exact(min), Precision::Exact(max))
+                | (Precision::Inexact(min), Precision::Inexact(max))
+                | (Precision::Exact(min), Precision::Inexact(max))
+                | (Precision::Inexact(min), Precision::Exact(max)) => (min, max),
+                _ => return None,
+            };
+            let ScalarDomainBounds::Discrete(min_i, max_i) =
+                Self::scalar_domain_bounds(min_val, max_val)?
+            else {
+                return None;
+            };
+            let width = max_i.abs_diff(min_i).checked_add(1)? as f64;
+            return (width.is_finite() && width > 0.0).then(|| (1.0 / width).clamp(0.0, 1.0));
+        };
         let col_idx = col.index();
         if col_idx >= schema.fields().len() {
             return None;
@@ -2143,7 +2292,7 @@ mod tests {
     }
 
     #[test]
-    fn test_non_inner_join_is_region_boundary() -> Result<()> {
+    fn test_supported_and_unsupported_non_inner_joins_in_region() -> Result<()> {
         use datafusion::common::NullEquality;
         use datafusion::physical_plan::joins::PartitionMode;
 
@@ -2151,25 +2300,52 @@ mod tests {
         let schema_right = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let left_plan = Arc::new(EmptyExec::new(schema_left));
         let right_plan = Arc::new(EmptyExec::new(schema_right));
-        let join_plan = Arc::new(HashJoinExec::try_new(
-            left_plan,
-            right_plan,
-            vec![(
-                Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
-                Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
-            )],
-            None,
-            &JoinType::Left,
-            None,
-            PartitionMode::Auto,
-            NullEquality::NullEqualsNothing,
-            false,
-        )?) as Arc<dyn ExecutionPlan>;
+        let make_join = |join_type: JoinType, null_aware: bool| -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(HashJoinExec::try_new(
+                left_plan.clone(),
+                right_plan.clone(),
+                vec![(
+                    Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
+                    Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
+                )],
+                None,
+                &join_type,
+                None,
+                PartitionMode::Auto,
+                NullEquality::NullEqualsNothing,
+                null_aware,
+            )?))
+        };
 
-        let mut disabled = GraphBuilder::default();
+        for jt in [
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::LeftSemi,
+            JoinType::RightSemi,
+            JoinType::LeftAnti,
+            JoinType::RightAnti,
+        ] {
+            let mut builder = GraphBuilder::default();
+            assert!(
+                builder.build(make_join(jt, false)?)?.is_some(),
+                "{jt:?} join should be included in reorderable region"
+            );
+        }
+
+        let mut full_builder = GraphBuilder::default();
         assert!(
-            disabled.build(join_plan.clone())?.is_none(),
-            "non-inner joins remain reorder boundaries"
+            full_builder
+                .build(make_join(JoinType::Full, false)?)?
+                .is_none(),
+            "Full join remains a reorder boundary"
+        );
+
+        let mut null_aware_builder = GraphBuilder::default();
+        assert!(
+            null_aware_builder
+                .build(make_join(JoinType::LeftAnti, true)?)?
+                .is_none(),
+            "null-aware join remains a reorder boundary"
         );
         Ok(())
     }
@@ -3707,6 +3883,82 @@ mod tests {
             "dec_big_sel={dec_big_sel}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_builder_skips_join_with_volatile_filter() -> Result<()> {
+        use datafusion::common::JoinSide;
+        use datafusion::physical_plan::joins::PartitionMode;
+        use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
+        use datafusion_expr::{ColumnarValue, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+        use datafusion_physical_expr::ScalarFunctionExpr;
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct VolatileBoolUdf {
+            signature: Signature,
+        }
+
+        impl ScalarUDFImpl for VolatileBoolUdf {
+            fn name(&self) -> &str {
+                "test_volatile_bool"
+            }
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Boolean)
+            }
+            fn invoke_with_args(
+                &self,
+                _args: datafusion_expr::ScalarFunctionArgs,
+            ) -> Result<ColumnarValue> {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let left = Arc::new(EmptyExec::new(schema.clone())) as Arc<dyn ExecutionPlan>;
+        let right = Arc::new(EmptyExec::new(schema.clone())) as Arc<dyn ExecutionPlan>;
+        let udf = Arc::new(ScalarUDF::new_from_impl(VolatileBoolUdf {
+            signature: Signature::exact(vec![DataType::Int32], Volatility::Volatile),
+        }));
+        let volatile_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "test_volatile_bool",
+            udf,
+            vec![Arc::new(Column::new("k", 0))],
+            Arc::new(Field::new("out", DataType::Boolean, true)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+        let filter = JoinFilter::new(
+            volatile_expr,
+            vec![ColumnIndex {
+                index: 0,
+                side: JoinSide::Left,
+            }],
+            schema.clone(),
+        );
+
+        let join = Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            vec![(
+                Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+                Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+            )],
+            Some(filter),
+            &JoinType::Left,
+            None,
+            PartitionMode::CollectLeft,
+            datafusion::common::NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let mut builder = GraphBuilder::new(JoinReorderOptions::default());
+        assert!(
+            builder.build(join)?.is_none(),
+            "Join with volatile filter must be treated as a reorder boundary"
+        );
         Ok(())
     }
 }

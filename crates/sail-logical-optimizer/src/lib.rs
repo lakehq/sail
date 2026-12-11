@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+use datafusion::optimizer::eliminate_outer_join::EliminateOuterJoin;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
+use datafusion::optimizer::push_down_filter::PushDownFilter;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
@@ -18,6 +20,7 @@ mod lateral_join;
 mod nested_cast;
 mod partition_sensitive_subquery;
 mod prune_seeded_random;
+mod reduce_outer_join;
 mod resolve_lambda_variables;
 mod rewrite_binary_grouping;
 mod scalar_iterator_udf;
@@ -37,6 +40,7 @@ use lateral_join::DecorrelateLateralProjection;
 pub use nested_cast::rewrite_nested_nullability_casts;
 pub use partition_sensitive_subquery::pull_up_correlated_filters_in_predicate_subquery;
 use prune_seeded_random::PruneSeededRandomColumns;
+use reduce_outer_join::{ReduceOuterJoin, RewriteOuterJoinToAnti};
 use resolve_lambda_variables::ResolveLambdaVariables;
 use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
@@ -111,6 +115,16 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             ));
             custom.push(Arc::new(NormalizeScalarSubqueryKeys));
             custom.push(rule);
+            continue;
+        }
+        if rule.name() == EliminateOuterJoin::new().name() {
+            custom.push(rule);
+            custom.push(Arc::new(ReduceOuterJoin));
+            continue;
+        }
+        if rule.name() == PushDownFilter::new().name() {
+            custom.push(rule);
+            custom.push(Arc::new(RewriteOuterJoinToAnti));
             continue;
         }
         if rule.name() == OptimizeProjections::new().name() {

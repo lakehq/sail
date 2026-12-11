@@ -6,8 +6,8 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::Operator;
 use datafusion::logical_expr::interval_arithmetic::Interval;
+use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::physical_expr::expressions::BinaryExpr;
 use log::trace;
 
@@ -777,6 +777,48 @@ impl CardinalityEstimator {
         // Gather the referenced equivalence sets in a stable order for floating-point multiplication.
         let used_equiv_sets = self.edge_equiv_sets(edge);
         self.tdom_for_equiv_sets(min_base_card, &used_equiv_sets)
+    }
+
+    /// Estimate join cardinality for a specific split and join type (used by PlanEnumerator).
+    pub fn estimate_join_cardinality_for_type(
+        &mut self,
+        left_set: JoinSet,
+        right_set: JoinSet,
+        left_card: f64,
+        right_card: f64,
+        join_type: JoinType,
+    ) -> f64 {
+        let inner = self.estimate_join_cardinality(left_set, right_set, left_card, right_card);
+        match join_type {
+            JoinType::Inner => inner,
+            JoinType::Left => inner.max(left_card),
+            JoinType::Right => inner.max(right_card),
+            JoinType::LeftSemi => inner.min(left_card),
+            JoinType::RightSemi => inner.min(right_card),
+            JoinType::LeftAnti => {
+                if left_card <= 0.0 {
+                    0.0
+                } else {
+                    // `inner / left_card` includes join multiplicity and can easily exceed 1.0
+                    // for fact-table anti-joins (e.g. customer NOT IN web_sales). Cap the
+                    // estimated elimination ratio conservatively so anti-joins are not pulled
+                    // ahead of selective dimension filters.
+                    let match_ratio = (inner / left_card).clamp(0.0, 0.5);
+                    left_card * (1.0 - match_ratio)
+                }
+            }
+            JoinType::RightAnti => {
+                if right_card <= 0.0 {
+                    0.0
+                } else {
+                    let match_ratio = (inner / right_card).clamp(0.0, 0.5);
+                    right_card * (1.0 - match_ratio)
+                }
+            }
+            JoinType::Full => inner.max(left_card).max(right_card),
+            JoinType::LeftMark => left_card,
+            JoinType::RightMark => right_card,
+        }
     }
 
     /// Estimate join cardinality for a specific split (used by PlanEnumerator).
@@ -2511,6 +2553,94 @@ mod tests {
             (d_all - 100.0_f64.powi(19)).abs() <= 100.0_f64.powi(19) * 1e-12,
             "d_all={d_all}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_estimate_join_cardinality_for_type_non_inner_bounds() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let mut graph = QueryGraph::new();
+        for id in 0..2 {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.num_rows = Precision::Exact(100);
+            stats.column_statistics[0].distinct_count = Precision::Exact(100);
+            graph.add_relation(RelationNode::new(
+                Arc::new(EmptyExec::new(schema.clone())),
+                id,
+                100.0,
+                100.0,
+                stats,
+            ));
+        }
+        let eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::Eq,
+            Arc::new(Column::new("k", 0)),
+        ));
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            eq,
+            JoinType::Inner,
+            vec![(
+                StableColumn {
+                    relation_id: 0,
+                    column_index: 0,
+                    name: "R0.C0".to_string(),
+                },
+                StableColumn {
+                    relation_id: 1,
+                    column_index: 0,
+                    name: "R1.C0".to_string(),
+                },
+            )],
+        ))?;
+
+        let mut estimator = CardinalityEstimator::new(graph);
+        let l = JoinSet::new_singleton(0)?;
+        let r = JoinSet::new_singleton(1)?;
+
+        // With D=100, inner = left_card * right_card / 100.
+        // Table: (left_card, right_card, join_type, expected)
+        let cases = [
+            // Low multiplicity: left=100, right=20 -> inner=20
+            (100.0, 20.0, JoinType::Inner, 20.0),
+            (100.0, 20.0, JoinType::Left, 100.0),
+            (100.0, 20.0, JoinType::Right, 20.0),
+            (100.0, 20.0, JoinType::LeftSemi, 20.0),
+            (100.0, 20.0, JoinType::RightSemi, 20.0),
+            (100.0, 20.0, JoinType::LeftAnti, 80.0),
+            (100.0, 20.0, JoinType::RightAnti, 10.0), // match_ratio=1.0 clamped to 0.5
+            // High multiplicity: left=50, right=1000 -> inner=500
+            (50.0, 1000.0, JoinType::Left, 500.0),
+            (50.0, 1000.0, JoinType::Right, 1000.0),
+            (50.0, 1000.0, JoinType::LeftSemi, 50.0),
+            (50.0, 1000.0, JoinType::RightSemi, 500.0),
+            (50.0, 1000.0, JoinType::LeftAnti, 25.0), // match_ratio=10.0 clamped to 0.5
+            (50.0, 1000.0, JoinType::RightAnti, 500.0), // match_ratio=0.5
+            // Empty inputs
+            (0.0, 100.0, JoinType::Left, 0.0),
+            (0.0, 100.0, JoinType::Right, 100.0),
+            (0.0, 100.0, JoinType::LeftSemi, 0.0),
+            (0.0, 100.0, JoinType::RightSemi, 0.0),
+            (0.0, 100.0, JoinType::LeftAnti, 0.0),
+            (0.0, 100.0, JoinType::RightAnti, 100.0),
+            (100.0, 0.0, JoinType::Left, 100.0),
+            (100.0, 0.0, JoinType::Right, 0.0),
+            (100.0, 0.0, JoinType::LeftSemi, 0.0),
+            (100.0, 0.0, JoinType::RightSemi, 0.0),
+            (100.0, 0.0, JoinType::LeftAnti, 100.0),
+            (100.0, 0.0, JoinType::RightAnti, 0.0),
+        ];
+
+        for (left_card, right_card, join_type, expected) in cases {
+            let actual = estimator
+                .estimate_join_cardinality_for_type(l, r, left_card, right_card, join_type);
+            assert!(
+                (actual - expected).abs() <= 1e-9,
+                "left={left_card}, right={right_card}, join_type={join_type:?}: expected={expected}, actual={actual}"
+            );
+        }
         Ok(())
     }
 }
