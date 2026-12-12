@@ -835,6 +835,8 @@ def test_clone_rejects_invalid_overrides_before_publication(spark, tmp_path, key
         ("option.targetFileSize", "bad", "invalid option"),
         ("delta.checkpointInterval", "2147483648", "invalid value for delta.checkpointInterval"),
         ("delta.dataSkippingNumIndexedCols", "2147483648", "invalid value for delta.dataSkippingNumIndexedCols"),
+        ("delta.universalFormat.enabledFormats", "bogus", "Must be a comma-separated list of formats"),
+        ("DELTA.UNIVERSALFORMAT.ENABLEDFORMATS", "iceberg,iceberg", "Must be a comma-separated list of formats"),
         ("delta.isolationLevel", "unknown", "Invalid string for IsolationLevel"),
         ("delta.constraints.positive", "id > 0", "DELTA_ADD_CONSTRAINTS"),
         ("delta.dataSkippingStatsColumns", "absent", "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA"),
@@ -858,9 +860,11 @@ def test_clone_rejects_unsafe_catalog_properties(spark, tmp_path, key, value, er
             spark.sql(f"CREATE TABLE {dest} (id INT) USING DELTA LOCATION '{location}'")
             spark.sql(f"INSERT INTO {dest} VALUES (2)")
             rows, schema, before = spark.table(dest).collect(), spark.table(dest).schema, _tree(dest_path)
+            before_properties = dict(spark.sql(f"SHOW TBLPROPERTIES {dest}").collect())
             with pytest.raises(PySparkException, match=error):
                 spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} {properties}").collect()
             _assert_unchanged(spark, dest, dest_path, before, rows, schema)
+            assert dict(spark.sql(f"SHOW TBLPROPERTIES {dest}").collect()) == before_properties
         spark.sql(f"INSERT INTO {dest} VALUES (3)")
         assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [2, 3]
     finally:

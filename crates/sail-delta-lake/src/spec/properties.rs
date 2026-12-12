@@ -515,6 +515,14 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
                 "invalid boolean value for {key}: {value}"
             ))),
         },
+        // Java's String.split drops trailing empty fields. Preserve the original property value.
+        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L859-L870
+        "delta.universalFormat.enabledFormats" => match value.trim_end_matches(',') {
+            "" | "hudi" | "iceberg" | "hudi,iceberg" | "iceberg,hudi" => Ok(()),
+            _ => Err(DeltaTableError::generic(format!(
+                "{key} Must be a comma-separated list of formats from the list: {{hudi,iceberg}}."
+            ))),
+        },
         // Delta Spark parses these settings as signed 32-bit integers, including
         // during post-commit checkpointing. Keep snapshot parsing permissive for
         // existing tables, but do not publish values that Spark cannot consume.
@@ -838,6 +846,49 @@ mod tests {
             assert_eq!(
                 alter.get("isolation_level").map(String::as_str),
                 Some(value)
+            );
+        }
+        Ok(())
+    }
+
+    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/UniversalFormatSuiteBase.scala#L545-L560
+    #[test]
+    fn uniform_formats_are_distinct_case_sensitive_names() -> DeltaResult<()> {
+        let key = "delta.universalFormat.enabledFormats";
+        for valid in [
+            "",
+            ",",
+            "iceberg",
+            "hudi",
+            "iceberg,hudi",
+            "hudi,iceberg",
+            "iceberg,,",
+        ] {
+            let create = canonicalize_and_validate_table_properties([(key, valid)])?;
+            let alter = canonicalize_and_validate_alter_table_properties(&[(key, valid)], false)?;
+            assert_eq!(create.get(key).map(String::as_str), Some(valid));
+            assert_eq!(alter, create);
+        }
+        for invalid in [
+            "ICEBERG",
+            "iceberg,iceberg",
+            "iceber",
+            "paimon",
+            "hudi,hudi",
+            "hudi,,iceberg",
+            ",iceberg",
+            " ",
+            " hudi",
+            "iceberg ",
+            "iceberg, hudi",
+        ] {
+            assert!(
+                canonicalize_and_validate_table_properties([(key, invalid)]).is_err(),
+                "{invalid:?}"
+            );
+            assert!(
+                canonicalize_and_validate_alter_table_properties(&[(key, invalid)], true).is_err(),
+                "{invalid:?}"
             );
         }
         Ok(())
