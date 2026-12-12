@@ -254,6 +254,44 @@ def test_merge_schema_evolution_adds_columns(spark, merge_table, api):
 
 
 @pytest.mark.skipif(not hasattr(SparkDataFrame, "mergeInto"), reason="DataFrame.mergeInto requires Spark 4.0+")
+def test_dataframe_merge_schema_evolution_alias_on_nested_source(spark, tmp_path):
+    name = "iceberg_merge_api_alias"
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id INT, a STRUCT<x:INT>) USING iceberg
+            LOCATION '{escape_sql_string_literal(str(tmp_path))}'""")
+        spark.sql(f"INSERT INTO {name} VALUES (1,named_struct('x',3)),(2,named_struct('x',9))")
+        source = spark.sql("SELECT 1 id, named_struct('x',37,'y',95) a").alias("s")
+        child = F.col("s.a.y")
+
+        def merge(value):
+            (
+                source.mergeInto(name, F.col(f"{name}.id") == F.col("s.id"))
+                .whenMatched()
+                .update({"a.y": value})
+                .withSchemaEvolution()
+                .merge()
+            )
+
+        before = _latest_metadata_path(tmp_path)
+        for value in ((child + 1).alias("y"), F.col("s.a.x").alias("y"), F.col("s.a").alias("a").getField("y")):
+            with pytest.raises(Exception, match="Cannot resolve MERGE target column"):
+                merge(value)
+            assert _latest_metadata_path(tmp_path) == before
+        merge(child.alias("out"))
+        rows = [(1, (3, 95)), (2, (9, None))]
+        assert spark.table(name).orderBy("id").collect() == rows
+
+        source = spark.sql("SELECT 1 id, named_struct('y',5.8D) a").alias("s")
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match="Cannot change column type"):
+            merge(F.col("s.a").getField("y").alias("y"))
+        assert _latest_metadata_path(tmp_path) == before
+        assert spark.table(name).orderBy("id").collect() == rows
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.skipif(not hasattr(SparkDataFrame, "mergeInto"), reason="DataFrame.mergeInto requires Spark 4.0+")
 @pytest.mark.parametrize("action", ["matched", "target-only", "insert"])
 def test_dataframe_merge_empty_assignments(spark, merge_table, action):
     name, path, _, _ = merge_table

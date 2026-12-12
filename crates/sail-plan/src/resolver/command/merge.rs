@@ -472,7 +472,11 @@ impl PlanResolver<'_> {
                     .await?;
                 // GetField contains the physical spelling of the struct child.
                 // Spark compares the requested child name on both sides.
-                let requested = match value {
+                let reference = match value {
+                    spec::Expr::Alias { expr, .. } => expr.as_ref(),
+                    _ => value,
+                };
+                let requested = match reference {
                     spec::Expr::UnresolvedAttribute { name, .. } => Some(name.parts()),
                     _ => None,
                 };
@@ -954,6 +958,12 @@ impl PlanResolver<'_> {
         let mut requested_key = requested_key.iter().rev();
         let mut requested = requested.unwrap_or_default().iter().rev();
         let mut exact_target = true;
+        // Spark discards one outer Alias on an extracted field in an
+        // assignment. The complete GetField chain must still match below.
+        let value = match value {
+            Expr::Alias(alias) if !path.is_empty() => alias.expr.as_ref(),
+            _ => value,
+        };
         let source = path.iter().rev().try_fold(value, |source, part| {
             let Expr::ScalarFunction(function) = source else {
                 return None;
