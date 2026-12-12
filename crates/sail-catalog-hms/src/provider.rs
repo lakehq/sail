@@ -1236,18 +1236,8 @@ impl CatalogProvider for HmsCatalogProvider {
                         "relocating an Iceberg table during replacement".into(),
                     ));
                 }
-                let existing_metadata_location = hms_table
-                    .parameters
-                    .as_ref()
-                    .and_then(|parameters| {
-                        sail_common_datafusion::catalog::managed::metadata_location_value(
-                            parameters
-                                .iter()
-                                .map(|(key, value)| (key.as_str(), value.as_str())),
-                        )
-                        .map(ToString::to_string)
-                    })
-                    .ok_or_else(|| {
+                let existing_metadata_location =
+                    managed_table::observed_metadata_location(&hms_table).ok_or_else(|| {
                         CatalogError::InvalidArgument(
                             "Existing Iceberg table has no metadata location".into(),
                         )
@@ -1472,14 +1462,7 @@ impl CatalogProvider for HmsCatalogProvider {
                     );
                     match self.fetch_hms_table(&database, table).await {
                         Ok(existing) => {
-                            let current = existing.parameters.as_ref().and_then(|parameters| {
-                                sail_common_datafusion::catalog::managed::metadata_location_value(
-                                    parameters
-                                        .iter()
-                                        .map(|(key, value)| (key.as_str(), value.as_str())),
-                                )
-                                .map(ToString::to_string)
-                            });
+                            let current = managed_table::observed_metadata_location(&existing);
                             if current.as_deref() == Some(new_metadata_location.as_str()) {
                                 Ok(())
                             } else {
@@ -1962,10 +1945,17 @@ mod tests {
     #[test]
     fn test_apply_alter_table_options_rejects_stale_iceberg_metadata_location() {
         let mut table = Table {
-            parameters: Some(HashMap::from_iter([(
-                String::from("metadata_location"),
-                String::from("s3://warehouse/items/metadata/00001-current.metadata.json"),
-            )])),
+            parameters: Some(HashMap::from([
+                ("table_type".into(), "ICEBERG".into()),
+                (
+                    "metadata_location".into(),
+                    "s3://warehouse/items/metadata/00001-current.metadata.json".into(),
+                ),
+                (
+                    "metadata-location".into(),
+                    "s3://warehouse/items/metadata/00000-stale.metadata.json".into(),
+                ),
+            ])),
             ..Default::default()
         };
 
@@ -2326,6 +2316,8 @@ mod tests {
             "metadata_location".to_string(),
             metadata_location.to_string(),
         );
+        parameters.insert("METADATA_LOCATION".into(), "stale".into());
+        parameters.insert("metadata-location".into(), "stale".into());
         let hms_table = sail_common_hms::hms::Table {
             table_name: Some("items".to_string()),
             db_name: Some("db".to_string()),

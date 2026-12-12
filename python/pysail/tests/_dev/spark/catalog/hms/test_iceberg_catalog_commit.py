@@ -55,7 +55,7 @@ def _set_catalog_properties(
 
 def _metadata_location(reference_spark: SparkSession, database: str, table: str) -> str:
     properties = _catalog_properties(reference_spark, database, table)
-    location = properties.get("metadata-location") or properties.get("metadata_location")
+    location = properties.get("metadata_location") or properties.get("metadata-location")
     assert location
     return location
 
@@ -78,8 +78,23 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     name = f"{hms_s3_database}.{table}"
     spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg")
     spark.sql(f"INSERT INTO {name} VALUES (1)")
+    stale_pointer = _metadata_location(jvm_spark, hms_s3_database, table)
     spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
     before_pointer, metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    # The Hive Iceberg catalog uses metadata_location even when other spellings are present.
+    properties = _catalog_properties(jvm_spark, hms_s3_database, table)
+    assert properties["metadata_location"] == before_pointer != stale_pointer
+    _set_catalog_properties(jvm_spark, hms_s3_database, table, {**properties, "metadata-location": stale_pointer})
+    spark.createDataFrame([(before_pointer,)], ["file_path"]).selectExpr(
+        "file_path", "TIMESTAMP '2000-01-01' AS last_modified"
+    ).createOrReplaceTempView("hms_current_metadata")
+    try:
+        candidates = spark.sql(
+            f"CALL system.remove_orphan_files('{name}', dry_run => true, file_list_view => 'hms_current_metadata')"
+        ).collect()
+        assert candidates == []
+    finally:
+        spark.catalog.dropTempView("hms_current_metadata")
     result = spark.sql(
         f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
     ).first()
