@@ -427,6 +427,68 @@ def test_iceberg_merge_rejects_reserved_evolved_columns(spark, tmp_path, column)
         _drop_table(spark, name)
 
 
+def test_iceberg_merge_schema_evolution_checks_ambiguous_star_columns(spark, tmp_path):
+    name = "iceberg_merge_case_sensitive_evolution"
+    setting = "spark.sql.caseSensitive"
+    original = spark.conf.get(setting)
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql(f"INSERT INTO {name} VALUES (1)")  # noqa: S608
+        before = _latest_metadata_path(tmp_path)
+        merge = f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name} t
+            USING (SELECT 1 AS id, 44 AS score, 88 AS SCORE) s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT *
+        """
+        spark.conf.set(setting, "false")
+        with pytest.raises(Exception, match="Ambiguous source column"):
+            spark.sql(merge).collect()
+        assert _latest_metadata_path(tmp_path) == before
+        assert spark.table(name).collect() == [(1,)]
+
+        spark.conf.set(setting, "true")
+        spark.sql(merge).collect()
+        assert spark.table(name).collect() == [(1, 44, 88)]
+    finally:
+        spark.conf.set(setting, original)
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize("mode", ["merge-on-read", "copy-on-write"])
+def test_iceberg_merge_schema_evolution_preserves_target_fields_for_null_struct(spark, tmp_path, mode):
+    name = "iceberg_merge_null_struct"
+    try:
+        spark.sql(f"""
+            CREATE TABLE {name} (id INT, val STRUCT<inner_val:STRUCT<a:INT,b:INT>>, plain STRUCT<c:INT>)
+            USING iceberg LOCATION '{_uri_sql(tmp_path)}'
+            TBLPROPERTIES ('format-version'='2', 'write.merge.mode'='{mode}')
+        """)
+        spark.sql("""
+            INSERT INTO iceberg_merge_null_struct VALUES
+              (1, named_struct('inner_val', named_struct('a', 2, 'b', 8)), named_struct('c', 4)),
+              (2, NULL, NULL),
+              (4, named_struct('inner_val', named_struct('a', 12, 'b', CAST(NULL AS INT))), NULL)
+        """)
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_null_struct t
+            USING (
+                SELECT id, CAST(NULL AS STRUCT<inner_val:STRUCT<a:INT>>) val, CAST(NULL AS STRUCT<c:INT>) plain
+                FROM VALUES (1), (2), (3), (4) AS src(id)
+            ) s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT *
+        """).collect()
+        assert spark.table(name).orderBy("id").collect() == [
+            (1, ((None, 8),), None),
+            (2, None, None),
+            (3, None, None),
+            (4, ((None, None),), None),
+        ]
+    finally:
+        _drop_table(spark, name)
+
+
 @pytest.mark.parametrize("mode", ["merge-on-read", "copy-on-write"])
 def test_iceberg_merge_schema_evolution_preserves_required_fields(spark, tmp_path, mode):
     name = "iceberg_merge_required"

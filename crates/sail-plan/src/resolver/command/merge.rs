@@ -887,6 +887,16 @@ impl PlanResolver<'_> {
         if !has_star_action {
             return Ok(());
         }
+        if widen_types {
+            let mut seen = HashSet::with_capacity(source_names.len());
+            for name in source_names {
+                if !seen.insert(self.merge_name_key(name)) {
+                    return Err(PlanError::invalid(format!(
+                        "Ambiguous source column `{name}` for MERGE * action"
+                    )));
+                }
+            }
+        }
 
         for (target_field, target_name) in target_schema.fields().iter().zip(target_names) {
             let source_index = source_names

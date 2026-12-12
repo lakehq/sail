@@ -69,8 +69,28 @@ pub fn align_row_level_value(
     alignment: StructFieldAlignment,
     session_timezone_label: &str,
 ) -> Result<Expr> {
+    let (aligned, _) = align_row_level_value_inner(
+        value,
+        source_type,
+        target_type,
+        case_sensitive,
+        alignment,
+        session_timezone_label,
+    )?;
+    Ok(aligned)
+}
+
+// The flag indicates that a target-only field is preserved somewhere in the subtree.
+fn align_row_level_value_inner(
+    value: Expr,
+    source_type: &DataType,
+    target_type: &DataType,
+    case_sensitive: bool,
+    alignment: StructFieldAlignment,
+    session_timezone_label: &str,
+) -> Result<(Expr, bool)> {
     if source_type == target_type {
-        return Ok(value);
+        return Ok((value, false));
     }
 
     let (DataType::Struct(source_fields), DataType::Struct(target_fields)) =
@@ -81,13 +101,12 @@ pub fn align_row_level_value(
         if let (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) =
             (source_type, target_type)
         {
-            return Ok(session_wall_clock(
-                value,
-                target_type,
-                session_timezone_label,
+            return Ok((
+                session_wall_clock(value, target_type, session_timezone_label),
+                false,
             ));
         }
-        return Ok(cast(value, target_type.clone()));
+        return Ok((cast(value, target_type.clone()), false));
     };
 
     let names_equal = |left: &str, right: &str| {
@@ -97,6 +116,7 @@ pub fn align_row_level_value(
             left.eq_ignore_ascii_case(right)
         }
     };
+    let mut preserves_target = false;
     let mut child_values = Vec::with_capacity(target_fields.len());
     for target_field in target_fields {
         let mut matching_fields = source_fields
@@ -118,8 +138,8 @@ pub fn align_row_level_value(
                 )
             }
         };
-        let child_value = match source_field {
-            Some(source_field) => align_row_level_value(
+        let (child_value, preserves_child) = match source_field {
+            Some(source_field) => align_row_level_value_inner(
                 value.clone().field(source_field.name().clone()),
                 source_field.data_type(),
                 target_field.data_type(),
@@ -127,13 +147,12 @@ pub fn align_row_level_value(
                 child_alignment,
                 session_timezone_label,
             )?,
-            None => match &alignment {
-                StructFieldAlignment::FillMissingWithNull => {
-                    lit(ScalarValue::try_new_null(target_field.data_type())?)
-                }
-                StructFieldAlignment::PreserveTarget(target_expr) => {
-                    target_expr.clone().field(target_field.name().clone())
-                }
+            None => match child_alignment {
+                StructFieldAlignment::FillMissingWithNull => (
+                    lit(ScalarValue::try_new_null(target_field.data_type())?),
+                    false,
+                ),
+                StructFieldAlignment::PreserveTarget(target_expr) => (target_expr, true),
                 StructFieldAlignment::Exact => {
                     return plan_err!(
                         "source struct is missing target field '{}' during row-level assignment",
@@ -142,6 +161,7 @@ pub fn align_row_level_value(
                 }
             },
         };
+        preserves_target |= preserves_child;
         child_values.push(child_value);
     }
 
@@ -151,11 +171,16 @@ pub fn align_row_level_value(
         .collect();
     let rebuilt = ScalarUDF::from(StructFromFields::new(field_names)).call(child_values);
     let rebuilt = cast(rebuilt, target_type.clone());
-    when(
-        value.is_null(),
-        lit(ScalarValue::try_new_null(target_type)?),
-    )
-    .otherwise(rebuilt)
+    // A null source still updates the supplied fields of a non-null target struct.
+    let null_struct = match alignment {
+        StructFieldAlignment::PreserveTarget(target) if preserves_target => {
+            value.is_null().and(target.is_null())
+        }
+        _ => value.is_null(),
+    };
+    let aligned =
+        when(null_struct, lit(ScalarValue::try_new_null(target_type)?)).otherwise(rebuilt)?;
+    Ok((aligned, preserves_target))
 }
 
 pub fn evolve_row_level_field(
