@@ -407,6 +407,27 @@ def test_truncate_partition_distinguishes_escaped_values_from_null(spark, manage
     assert spark.table(table).collect() == [(3, "a/b")]
 
 
+@pytest.mark.parametrize("symlink", ["", "p=1"])
+def test_truncate_partition_rejects_symlink_ancestors_before_deletion(spark, managed_db, tmp_path, symlink):
+    table = f"{managed_db}.links"
+    root = tmp_path / "warehouse" / "links"
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT, q INT) USING parquet PARTITIONED BY (p, q)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, 1, 1), (2, 2, 1)")
+    link = root / symlink
+    target = tmp_path / "elsewhere"
+    link.rename(target)
+    link.symlink_to(target, target_is_directory=True)
+    before = {p: p.read_bytes() for p in target.rglob("*.parquet")}
+    assert before
+    with pytest.raises(Exception, match="cannot follow a symlink"):
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (q = 1)").collect()
+    assert {p: p.read_bytes() for p in target.rglob("*.parquet")} == before
+    assert spark.table(table).orderBy("id").collect() == [(1, 1, 1), (2, 2, 1)]
+    if symlink:
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = 2, q = 1)")
+        assert spark.table(table).collect() == [(1, 1, 1)]
+
+
 @pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
 def test_truncate_table_partition_full_and_partial(spark, managed_db, fmt):
     tbl = f"{managed_db}.ddl_trunc_part_{fmt}"

@@ -2157,17 +2157,42 @@ fn local_table_dir(location: &str) -> CatalogResult<Option<std::path::PathBuf>> 
 /// Empties the partition directories of a Hive-partitioned table (`col=value/...`, one level per
 /// partition column) and leaves everything else under `dir` in place, as Spark's
 /// `TruncateTableCommand` does with the partition locations it gets from the catalog. Each
-/// partition directory is replaced by an empty one, so a symlinked partition becomes a plain
-/// directory and its target is left alone.
+/// leaf directory is replaced by an empty one, leaving any leaf symlink target alone.
 fn clear_partition_dirs(
     dir: &std::path::Path,
     columns: &[String],
     partition_filter: &[(String, Option<String>)],
 ) -> std::io::Result<bool> {
+    // Validate all matching branches before modifying any filtered partition.
+    // Keep whole-table truncation streaming, including its existing symlink behavior.
+    let mut pending = Vec::new();
+    let matched = visit_partition_dirs(dir, columns, partition_filter, &mut pending)?;
+    for leaf in pending {
+        replace_with_empty_dir(&leaf)?;
+    }
+    Ok(matched)
+}
+
+fn visit_partition_dirs(
+    dir: &std::path::Path,
+    columns: &[String],
+    partition_filter: &[(String, Option<String>)],
+    pending: &mut Vec<std::path::PathBuf>,
+) -> std::io::Result<bool> {
     let Some((column, rest)) = columns.split_first() else {
-        replace_with_empty_dir(dir)?;
+        if partition_filter.is_empty() {
+            replace_with_empty_dir(dir)?;
+        } else {
+            pending.push(dir.to_owned());
+        }
         return Ok(true);
     };
+    if !partition_filter.is_empty() && std::fs::symlink_metadata(dir)?.is_symlink() {
+        return Err(std::io::Error::other(format!(
+            "TRUNCATE TABLE PARTITION cannot follow a symlink at {}",
+            dir.display()
+        )));
+    }
     let mut matched = false;
     let expected_filter = partition_filter
         .iter()
@@ -2197,7 +2222,7 @@ fn clear_partition_dirs(
             }
         };
         if matches {
-            matched |= clear_partition_dirs(&path, rest, partition_filter)?;
+            matched |= visit_partition_dirs(&path, rest, partition_filter, pending)?;
         }
     }
     Ok(matched)
