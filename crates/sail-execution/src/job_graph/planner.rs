@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -39,7 +40,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_data_source::listing::delete::FileDeleteExec;
 use sail_data_source::listing::staged_commit::StagedFileWriteCommitExec;
-use sail_delta_lake::physical_plan::DeltaCommitExec;
+use sail_delta_lake::physical_plan::{DeltaCommitExec, DeltaMaintenanceExec};
 use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
@@ -59,7 +60,7 @@ use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_graph::{
     InputMode, JobGraph, JobGraphOptions, OutputDistribution, OutputMode, RangeShuffle, Stage,
-    StageInput, TaskPlacement,
+    StageBarrier, StageInput, TaskPlacement,
 };
 use crate::plan::{ShuffleConsumption, StageInputExec};
 use crate::shuffle::ShuffleBackendKind;
@@ -79,6 +80,7 @@ impl JobGraph {
             schema: plan.schema(),
             options,
             range_shuffles: vec![],
+            barriers: vec![],
         };
         let root_on_driver = is_root_driver_stage_plan(&plan);
         let driver_stage_handling = if root_on_driver {
@@ -106,8 +108,9 @@ impl JobGraph {
                 TaskPlacement::Worker
             },
         });
+        graph.barriers = find_stage_barriers(&graph.stages)?;
         for shuffle in &mut graph.range_shuffles {
-            shuffle.find_stages(&graph.stages);
+            shuffle.find_stages(&graph.stages, &graph.barriers);
         }
         Ok(graph)
     }
@@ -263,13 +266,6 @@ impl ExecutionPlan for RangeShuffleExec {
         vec![&self.input]
     }
 
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-    ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
     #[expect(deprecated)]
     fn replace_children(
         self: Arc<Self>,
@@ -277,6 +273,13 @@ impl ExecutionPlan for RangeShuffleExec {
         _options: datafusion::physical_plan::ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         self.with_new_children(children)
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -304,31 +307,50 @@ impl ExecutionPlan for RangeShuffleExec {
 fn ensure_worker_input_for_driver_commit(
     plan: Arc<dyn ExecutionPlan>,
 ) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
-    fn has_exchange(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
-            return has_exchange(cooperative.input());
+    fn unwrap_cooperative(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
+        while let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
+            plan = cooperative.input();
         }
+        plan
+    }
+
+    fn has_exchange(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        let plan = unwrap_cooperative(plan);
         plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>()
+    }
+
+    fn is_driver_local_commit_payload(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        let plan = unwrap_cooperative(plan);
+        // Identifies single-partition empty or in-memory pre-encoded action streams
+        // (e.g., Iceberg metadata-only DELETE/TRUNCATE via `MemorySourceConfig`).
+        plan.output_partitioning().partition_count() == 1
+            && (plan.is::<EmptyExec>() || is_memory_source(plan))
     }
 
     Ok(plan
         .transform_up(|plan| {
-            let input = if let Some(procedure) = plan.downcast_ref::<IcebergProcedureExec>() {
-                procedure.input()
-            } else if let Some(procedure) =
-                plan.downcast_ref::<sail_delta_lake::physical_plan::DeltaMaintenanceExec>()
-            {
-                procedure.input()
+            let target = if let Some(procedure) = plan.downcast_ref::<IcebergProcedureExec>() {
+                procedure.input().map(|input| (input, false))
+            } else if let Some(procedure) = plan.downcast_ref::<DeltaMaintenanceExec>() {
+                procedure.input().map(|input| (input, false))
+            } else if let Some(commit) = plan.downcast_ref::<DeltaCommitExec>() {
+                Some((commit.input(), true))
+            } else if let Some(commit) = plan.downcast_ref::<IcebergCommitExec>() {
+                Some((commit.input(), true))
             } else if let Some(commit) = plan.downcast_ref::<FileWriteCommitExec>() {
-                Some(commit.input())
+                Some((commit.input(), false))
             } else {
                 plan.downcast_ref::<StagedFileWriteCommitExec>()
-                    .map(|commit| commit.input())
+                    .map(|commit| (commit.input(), false))
             };
-            let Some(input) = input else {
+            let Some((input, is_lakehouse_commit)) = target else {
                 return Ok(Transformed::no(plan));
             };
-            if has_exchange(input) {
+            // Only lakehouse commits (`DeltaCommitExec`, `IcebergCommitExec`) take pre-encoded
+            // action streams and may stay driver-local; non-lakehouse commits
+            // (`FileWriteCommitExec`, `StagedFileWriteCommitExec`, etc.) are not exempted.
+            if has_exchange(input) || (is_lakehouse_commit && is_driver_local_commit_payload(input))
+            {
                 return Ok(Transformed::no(plan));
             }
             // A single writer partition still belongs on a worker. Insert the exchange after
@@ -557,6 +579,7 @@ enum DriverStageHandling {
 struct ScalarSubqueryContext<'a> {
     links: &'a [ScalarSubqueryLink],
     results: &'a ScalarSubqueryResults,
+    wrapped: &'a Cell<bool>,
 }
 
 struct PlannedSubtree {
@@ -646,6 +669,15 @@ fn repartition_ordering_to_restore(repartition: &RepartitionExec) -> Option<&Lex
     }
 }
 
+fn is_memory_source(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<DataSourceExec>().is_some_and(|source| {
+        source
+            .data_source()
+            .downcast_ref::<MemorySourceConfig>()
+            .is_some()
+    })
+}
+
 /// Returns whether every join task that computes this build itself gets the same rows.
 /// This holds for projections and filters without volatile expressions over in-memory, range,
 /// empty, or placeholder sources, or over plain exchanges, whose complete output every reading
@@ -656,12 +688,8 @@ fn is_reproducible_build(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     if is_plain_exchange(plan.as_ref()) {
         return Ok(true);
     }
-    let source = plan.downcast_ref::<DataSourceExec>().is_some_and(|source| {
-        source
-            .data_source()
-            .downcast_ref::<MemorySourceConfig>()
-            .is_some()
-    }) || plan.is::<RangeExec>()
+    let source = is_memory_source(plan)
+        || plan.is::<RangeExec>()
         || plan.is::<EmptyExec>()
         || plan.is::<PlaceholderRowExec>();
     let row_wise =
@@ -1097,31 +1125,56 @@ fn build_scalar_subquery_job_graph(
                 DriverStageHandling::CreateStage,
                 None,
             )?;
-            let plan = create_scalar_subquery_input(&plan.plan, graph)?;
+            let plan = create_worker_broadcast_input(&plan.plan, graph)?;
             Ok(ScalarSubqueryLink {
                 plan,
                 index: link.index,
             })
         })
         .collect::<ExecutionResult<Vec<_>>>()?;
+    let wrapped = Cell::new(false);
+    let scalar_context = ScalarSubqueryContext {
+        links: subqueries.as_slice(),
+        results: scalar.results(),
+        wrapped: &wrapped,
+    };
     let input = plan_job_graph_stages(
         scalar.input().clone(),
         usage,
         graph,
         driver_stage_handling,
-        Some(ScalarSubqueryContext {
-            links: subqueries.as_slice(),
-            results: scalar.results(),
-        }),
+        Some(scalar_context),
     )?;
-    let plan = wrap_pending_scalar_subqueries(
-        input,
-        Some(ScalarSubqueryContext {
-            links: subqueries.as_slice(),
-            results: scalar.results(),
-        }),
-    );
+    let plan = wrap_pending_scalar_subqueries(input, Some(scalar_context));
+    let plan = if !subqueries.is_empty() && !wrapped.get() {
+        attach_unwrapped_scalar_subqueries(plan, subqueries, scalar.results().clone())?
+    } else {
+        plan
+    };
     Ok(PlannedSubtree::without_pending_scalar_subquery_expr(plan))
+}
+
+fn attach_unwrapped_scalar_subqueries(
+    plan: Arc<dyn ExecutionPlan>,
+    subqueries: Vec<ScalarSubqueryLink>,
+    results: ScalarSubqueryResults,
+) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+    if let Some(coop) = plan.downcast_ref::<CooperativeExec>()
+        && coop.input().exists(|node| Ok(node.is::<BarrierExec>()))?
+    {
+        let child =
+            attach_unwrapped_scalar_subqueries(Arc::clone(coop.input()), subqueries, results)?;
+        return Ok(replace_children_if_necessary(plan, vec![child])?);
+    }
+    if let Some(barrier) = plan.downcast_ref::<BarrierExec>() {
+        let inner =
+            attach_unwrapped_scalar_subqueries(Arc::clone(barrier.plan()), subqueries, results)?;
+        return Ok(Arc::new(BarrierExec::new(
+            barrier.preconditions().to_vec(),
+            inner,
+        )));
+    }
+    Ok(Arc::new(ScalarSubqueryExec::new(plan, subqueries, results)))
 }
 
 /// The stage of a shared CTE, as the placeholder of a reference to the CTE.
@@ -1269,7 +1322,7 @@ fn create_shared_cte_input(
         (_, ShuffleBackendKind::Celeborn { .. }) => InputMode::Shuffle,
         _ => InputMode::Rescale { partitions },
     };
-    let mut properties = stage_properties_with_unknown_partitioning(graph, *stage, partitions);
+    let mut properties = stage_properties_with_unknown_partitioning(graph, *stage, partitions)?;
     if preserved && let Some(expected) = expected {
         properties = Arc::new(properties.as_ref().clone().with_partitioning(expected));
     }
@@ -1304,6 +1357,84 @@ fn create_shared_cte_input(
     )
 }
 
+fn unwrap_barrier_fanout_repartition(
+    precondition: Arc<dyn ExecutionPlan>,
+) -> Arc<dyn ExecutionPlan> {
+    if let Some(repartition) = precondition.downcast_ref::<RepartitionExec>()
+        && repartition_ordering_to_restore(repartition).is_none()
+        && matches!(
+            repartition.partitioning(),
+            Partitioning::RoundRobinBatch(n) if *n > 1
+        )
+    {
+        return Arc::clone(repartition.input());
+    }
+    precondition
+}
+
+fn can_reuse_single_partition_precondition_input(
+    planned: &PlannedSubtree,
+    target_partitions: usize,
+    stage_start: usize,
+    graph: &JobGraph,
+) -> bool {
+    if target_partitions != 1 || planned.has_pending_scalar_subquery_expr {
+        return false;
+    }
+    let Some(placeholder) = planned.plan.downcast_ref::<StageInputExec<StageInput>>() else {
+        return false;
+    };
+    let input = placeholder.input();
+    let stage = input.stage;
+    stage >= stage_start
+        && graph.stages.len().checked_sub(1) == Some(stage)
+        && matches!(input.mode, InputMode::Shuffle | InputMode::Forward)
+        && planned.plan.output_partitioning().partition_count() == 1
+        && (matches!(
+            graph.options.shuffle_backend,
+            ShuffleBackendKind::Flight { .. }
+        ) || matches!(
+            graph.stages.get(stage).map(|s| &s.mode),
+            Some(OutputMode::Blocking)
+        ))
+}
+
+fn plan_barrier_precondition(
+    precondition: Arc<dyn ExecutionPlan>,
+    target_partitions: usize,
+    graph: &mut JobGraph,
+    scalar_context: Option<ScalarSubqueryContext<'_>>,
+) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+    let stage_start = graph.stages.len();
+    let precondition = unwrap_barrier_fanout_repartition(precondition);
+    let precondition_is_driver_stage = is_root_driver_stage_plan(&precondition);
+    let driver_stage_handling = if precondition_is_driver_stage {
+        DriverStageHandling::PreserveRoot
+    } else {
+        DriverStageHandling::CreateStage
+    };
+    let planned = plan_job_graph_stages(
+        precondition,
+        PartitionUsage::Once,
+        graph,
+        driver_stage_handling,
+        scalar_context,
+    )?;
+    if precondition_is_driver_stage {
+        create_driver_precondition_stage(planned, target_partitions, graph, scalar_context)
+    } else if can_reuse_single_partition_precondition_input(
+        &planned,
+        target_partitions,
+        stage_start,
+        graph,
+    ) {
+        Ok(planned.plan)
+    } else {
+        let plan = wrap_pending_scalar_subqueries(planned, scalar_context);
+        create_worker_broadcast_input(&plan, graph)
+    }
+}
+
 fn build_barrier_job_graph(
     barrier: &BarrierExec,
     usage: PartitionUsage,
@@ -1311,26 +1442,19 @@ fn build_barrier_job_graph(
     driver_stage_handling: DriverStageHandling,
     scalar_context: Option<ScalarSubqueryContext<'_>>,
 ) -> ExecutionResult<PlannedSubtree> {
+    let target_partitions = barrier.plan().output_partitioning().partition_count();
     let preconditions = barrier
         .preconditions()
         .iter()
         .map(|precondition| {
-            plan_job_graph_stages(
+            plan_barrier_precondition(
                 precondition.clone(),
-                usage,
+                target_partitions,
                 graph,
-                DriverStageHandling::CreateStage,
                 scalar_context,
             )
         })
         .collect::<ExecutionResult<Vec<_>>>()?;
-    let preconditions_have_pending_scalar_subquery_expr = preconditions
-        .iter()
-        .any(|precondition| precondition.has_pending_scalar_subquery_expr);
-    let preconditions = preconditions
-        .into_iter()
-        .map(|precondition| precondition.plan)
-        .collect::<Vec<_>>();
     let plan_is_driver_stage = is_root_driver_stage_plan(barrier.plan());
     let plan_driver_stage_handling = if plan_is_driver_stage {
         DriverStageHandling::PreserveRoot
@@ -1344,16 +1468,30 @@ fn build_barrier_job_graph(
         plan_driver_stage_handling,
         scalar_context,
     )?;
-    let barrier_has_pending_scalar_subquery_expr =
-        preconditions_have_pending_scalar_subquery_expr || plan.has_pending_scalar_subquery_expr;
-    let barrier = Arc::new(BarrierExec::new(preconditions, plan.plan)) as Arc<dyn ExecutionPlan>;
-    let barrier = PlannedSubtree::new(barrier, barrier_has_pending_scalar_subquery_expr);
+    let plan = wrap_pending_scalar_subqueries(plan, scalar_context);
+    let barrier = Arc::new(BarrierExec::new(preconditions, plan)) as Arc<dyn ExecutionPlan>;
+    let barrier = PlannedSubtree::without_pending_scalar_subquery_expr(barrier);
     if plan_is_driver_stage && !matches!(driver_stage_handling, DriverStageHandling::PreserveRoot) {
         Ok(PlannedSubtree::without_pending_scalar_subquery_expr(
             create_driver_stage(barrier, graph, scalar_context)?,
         ))
     } else {
         Ok(barrier)
+    }
+}
+
+fn create_driver_precondition_stage(
+    plan: PlannedSubtree,
+    target_partitions: usize,
+    graph: &mut JobGraph,
+    scalar_context: Option<ScalarSubqueryContext<'_>>,
+) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+    let (stage, properties) = push_driver_stage(plan, graph, scalar_context)?;
+    if target_partitions == 1 && properties.output_partitioning().partition_count() == 1 {
+        Ok(stage_input_exec(stage, InputMode::Forward, properties))
+    } else {
+        let properties = stage_properties_with_unknown_partitioning(graph, stage, 1)?;
+        Ok(stage_input_exec(stage, InputMode::Broadcast, properties))
     }
 }
 
@@ -1408,6 +1546,7 @@ fn wrap_pending_scalar_subqueries(
     if scalar_context.links.is_empty() || !plan.has_pending_scalar_subquery_expr {
         return plan.plan;
     }
+    scalar_context.wrapped.set(true);
     Arc::new(ScalarSubqueryExec::new(
         plan.plan,
         scalar_context.links.to_vec(),
@@ -1512,7 +1651,7 @@ fn create_merge_input(
     Ok(stage_input_exec(stage, InputMode::Merge, properties))
 }
 
-fn create_scalar_subquery_input(
+fn create_worker_broadcast_input(
     plan: &Arc<dyn ExecutionPlan>,
     graph: &mut JobGraph,
 ) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
@@ -1523,9 +1662,9 @@ fn create_scalar_subquery_input(
         TaskPlacement::Worker,
         scalar_subquery_output_mode(graph),
     )?;
-    // ScalarSubqueryExec reads the link as a scalar value on every output
-    // partition, so the materialized stage is exposed as one broadcast input.
-    let properties = stage_properties_with_unknown_partitioning(graph, stage, 1);
+    // Scalar subqueries and multi-partition barrier preconditions read the materialized
+    // worker stage on every consumer partition as one broadcast input.
+    let properties = stage_properties_with_unknown_partitioning(graph, stage, 1)?;
     Ok(stage_input_exec(stage, InputMode::Broadcast, properties))
 }
 
@@ -1543,7 +1682,7 @@ fn create_rescale_input(
         TaskPlacement::Worker,
         OutputMode::Pipelined,
     )?;
-    let properties = stage_properties_with_unknown_partitioning(graph, stage, output_partitions);
+    let properties = stage_properties_with_unknown_partitioning(graph, stage, output_partitions)?;
     Ok(stage_input_exec(
         stage,
         InputMode::Rescale {
@@ -1728,21 +1867,25 @@ fn stage_properties_with_unknown_partitioning(
     graph: &JobGraph,
     stage: usize,
     partitions: usize,
-) -> Arc<PlanProperties> {
-    let plan = &graph.stages[stage].plan;
-    Arc::new(PlanProperties::new(
+) -> ExecutionResult<Arc<PlanProperties>> {
+    let plan = &graph
+        .stages
+        .get(stage)
+        .ok_or_else(|| ExecutionError::InternalError(format!("stage {stage} not found")))?
+        .plan;
+    Ok(Arc::new(PlanProperties::new(
         EquivalenceProperties::new(plan.schema()),
         Partitioning::UnknownPartitioning(partitions),
         plan.pipeline_behavior(),
         plan.boundedness(),
-    ))
+    )))
 }
 
-fn create_driver_stage(
+fn push_driver_stage(
     plan: PlannedSubtree,
     graph: &mut JobGraph,
     scalar_context: Option<ScalarSubqueryContext<'_>>,
-) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+) -> ExecutionResult<(usize, Arc<PlanProperties>)> {
     let plan = wrap_pending_scalar_subqueries(plan, scalar_context);
     let stage = push_stage(
         plan,
@@ -1751,8 +1894,263 @@ fn create_driver_stage(
         TaskPlacement::Driver,
         OutputMode::Pipelined,
     )?;
-    let properties = graph.stages[stage].plan.properties().clone();
+    let properties = graph
+        .stages
+        .get(stage)
+        .ok_or_else(|| ExecutionError::InternalError(format!("driver stage {stage} not found")))?
+        .plan
+        .properties()
+        .clone();
+    Ok((stage, properties))
+}
+
+fn create_driver_stage(
+    plan: PlannedSubtree,
+    graph: &mut JobGraph,
+    scalar_context: Option<ScalarSubqueryContext<'_>>,
+) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+    let (stage, properties) = push_driver_stage(plan, graph, scalar_context)?;
     Ok(stage_input_exec(stage, InputMode::Forward, properties))
+}
+
+#[derive(Debug, Clone)]
+struct ConsumerLeaf {
+    consumer_stage: usize,
+    local_gates: BTreeSet<usize>,
+}
+
+fn collect_stage_barrier_leaves(
+    node: &Arc<dyn ExecutionPlan>,
+    stage_idx: usize,
+    stage_inputs: &[StageInput],
+    active_gates: &BTreeSet<usize>,
+    local_barriers: &mut BTreeSet<usize>,
+    all_preconditions: &mut BTreeSet<usize>,
+    consumer_leaves: &mut [Vec<ConsumerLeaf>],
+) -> ExecutionResult<()> {
+    if let Some(placeholder) = node.downcast_ref::<StageInputExec<usize>>() {
+        let input = stage_inputs.get(*placeholder.input()).ok_or_else(|| {
+            ExecutionError::InternalError(format!(
+                "stage {stage_idx} input index {} out of bounds",
+                placeholder.input()
+            ))
+        })?;
+        let leaves = consumer_leaves.get_mut(input.stage).ok_or_else(|| {
+            ExecutionError::InternalError(format!(
+                "stage {stage_idx} references out-of-bounds producer stage {}",
+                input.stage
+            ))
+        })?;
+        leaves.push(ConsumerLeaf {
+            consumer_stage: stage_idx,
+            local_gates: active_gates.clone(),
+        });
+        return Ok(());
+    }
+
+    if let Some(barrier) = node.downcast_ref::<BarrierExec>() {
+        let mut running_gates = active_gates.clone();
+        for precondition in barrier.preconditions() {
+            let Some(placeholder) = precondition.downcast_ref::<StageInputExec<usize>>() else {
+                return Err(ExecutionError::InternalError(format!(
+                    "barrier precondition in stage {stage_idx} must be materialized as StageInputExec"
+                )));
+            };
+            let input = stage_inputs.get(*placeholder.input()).ok_or_else(|| {
+                ExecutionError::InternalError(format!(
+                    "stage {stage_idx} barrier precondition input index {} out of bounds",
+                    placeholder.input()
+                ))
+            })?;
+            let precondition_stage = input.stage;
+            local_barriers.insert(precondition_stage);
+            all_preconditions.insert(precondition_stage);
+            collect_stage_barrier_leaves(
+                precondition,
+                stage_idx,
+                stage_inputs,
+                &running_gates,
+                local_barriers,
+                all_preconditions,
+                consumer_leaves,
+            )?;
+            running_gates.insert(precondition_stage);
+        }
+        return collect_stage_barrier_leaves(
+            barrier.plan(),
+            stage_idx,
+            stage_inputs,
+            &running_gates,
+            local_barriers,
+            all_preconditions,
+            consumer_leaves,
+        );
+    }
+
+    for child in node.children() {
+        collect_stage_barrier_leaves(
+            child,
+            stage_idx,
+            stage_inputs,
+            active_gates,
+            local_barriers,
+            all_preconditions,
+            consumer_leaves,
+        )?;
+    }
+    Ok(())
+}
+
+fn expand_barrier_gates(gates: &mut BTreeSet<usize>, waits: &[BTreeSet<usize>]) {
+    let mut pending: Vec<usize> = gates.iter().copied().collect();
+    while let Some(precondition) = pending.pop() {
+        if let Some(transitive) = waits.get(precondition) {
+            for &upstream in transitive {
+                if gates.insert(upstream) {
+                    pending.push(upstream);
+                }
+            }
+        }
+    }
+}
+
+fn find_stage_barriers(stages: &[Stage]) -> ExecutionResult<Vec<StageBarrier>> {
+    let mut has_barrier = false;
+    for (s, stage) in stages.iter().enumerate() {
+        for input in &stage.inputs {
+            if input.stage >= s {
+                return Err(ExecutionError::InternalError(format!(
+                    "stage {s} has non-topological input stage {}",
+                    input.stage
+                )));
+            }
+        }
+        if !has_barrier && stage.plan.exists(|node| Ok(node.is::<BarrierExec>()))? {
+            has_barrier = true;
+        }
+    }
+    if !has_barrier {
+        return Ok(vec![]);
+    }
+
+    let n = stages.len();
+    let mut local_barriers = vec![BTreeSet::new(); n];
+    let mut all_preconditions = BTreeSet::new();
+    let mut consumer_leaves = vec![Vec::<ConsumerLeaf>::new(); n];
+    let empty_gates = BTreeSet::new();
+
+    for (s, stage) in stages.iter().enumerate() {
+        let Some(stage_local_barriers) = local_barriers.get_mut(s) else {
+            return Err(ExecutionError::InternalError(format!(
+                "stage {s} out of bounds"
+            )));
+        };
+        collect_stage_barrier_leaves(
+            &stage.plan,
+            s,
+            &stage.inputs,
+            &empty_gates,
+            stage_local_barriers,
+            &mut all_preconditions,
+            &mut consumer_leaves,
+        )?;
+    }
+
+    if all_preconditions.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // Least fixed point over the finite product lattice P(all_preconditions)^n x P(all_preconditions)^n.
+    let mut entry_gates = vec![BTreeSet::new(); n];
+    let mut waits = vec![BTreeSet::new(); n];
+    let max_iterations = n
+        .checked_mul(all_preconditions.len())
+        .and_then(|x| x.checked_mul(2))
+        .and_then(|x| x.checked_add(2))
+        .ok_or_else(|| {
+            ExecutionError::InternalError(
+                "stage barrier fixed-point iteration bound overflow".to_string(),
+            )
+        })?;
+    let mut converged = false;
+
+    for _ in 0..max_iterations {
+        let mut changed = false;
+        for u in (0..n).rev() {
+            let leaves = consumer_leaves.get(u).ok_or_else(|| {
+                ExecutionError::InternalError(format!("stage {u} leaves out of bounds"))
+            })?;
+            let mut new_entry = None::<BTreeSet<usize>>;
+            for leaf in leaves {
+                let consumer_entry = entry_gates.get(leaf.consumer_stage).ok_or_else(|| {
+                    ExecutionError::InternalError(format!(
+                        "consumer stage {} out of bounds",
+                        leaf.consumer_stage
+                    ))
+                })?;
+                let mut leaf_gates: BTreeSet<usize> =
+                    consumer_entry.union(&leaf.local_gates).copied().collect();
+                expand_barrier_gates(&mut leaf_gates, &waits);
+                new_entry = Some(match new_entry {
+                    None => leaf_gates,
+                    Some(acc) => acc.intersection(&leaf_gates).copied().collect(),
+                });
+            }
+            let new_entry = new_entry.unwrap_or_default();
+            let local = local_barriers.get(u).ok_or_else(|| {
+                ExecutionError::InternalError(format!("stage {u} local barriers out of bounds"))
+            })?;
+            let mut new_waits: BTreeSet<usize> = new_entry.union(local).copied().collect();
+            expand_barrier_gates(&mut new_waits, &waits);
+
+            if let Some(slot) = entry_gates.get_mut(u)
+                && *slot != new_entry
+            {
+                *slot = new_entry;
+                changed = true;
+            }
+            if let Some(slot) = waits.get_mut(u)
+                && *slot != new_waits
+            {
+                *slot = new_waits;
+                changed = true;
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+
+    if !converged {
+        return Err(ExecutionError::InternalError(
+            "stage barrier fixed-point computation did not converge".to_string(),
+        ));
+    }
+
+    let mut barriers = Vec::with_capacity(all_preconditions.len());
+    for precondition in all_preconditions {
+        let after: Vec<bool> = (0..n)
+            .map(|s| waits.get(s).is_some_and(|w| w.contains(&precondition)))
+            .collect();
+        let mut before = vec![false; n];
+        let mut pending = vec![precondition];
+        while let Some(stage) = pending.pop() {
+            if let Some(visited) = before.get_mut(stage)
+                && !*visited
+            {
+                *visited = true;
+                if let Some(s) = stages.get(stage) {
+                    pending.extend(s.inputs.iter().map(|input| input.stage));
+                }
+                if let Some(stage_waits) = waits.get(stage) {
+                    pending.extend(stage_waits.iter().copied());
+                }
+            }
+        }
+        barriers.push(StageBarrier::try_new(precondition, before, after)?);
+    }
+    Ok(barriers)
 }
 
 #[cfg(test)]
@@ -1801,7 +2199,7 @@ mod tests {
     use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
     use sail_physical_plan::repartition::ExplicitRepartitionExec;
 
-    use super::{JobGraph, JobGraphOptions, create_scalar_subquery_input};
+    use super::{JobGraph, JobGraphOptions, create_worker_broadcast_input};
     use crate::job_graph::{
         InputMode, OutputDistribution, OutputMode, Stage, StageInput, TaskPlacement,
         reads_inputs_in_fixed_order,
@@ -2166,7 +2564,10 @@ mod tests {
                 assert!(matches!(input.mode, InputMode::Broadcast));
                 // In Storage mode the sole collector reads the producer once;
                 // otherwise each probe needs its own broadcast stream replica.
-                assert_eq!(graph.replicas(0), if storage { 1 } else { 4 });
+                assert_eq!(
+                    graph.replicas_with_max_attempts(0, 1).unwrap(),
+                    if storage { 1 } else { 4 }
+                );
             }
         }
     }
@@ -2456,7 +2857,7 @@ mod tests {
                 graph.stages[0].plan.output_partitioning().partition_count(),
                 4
             );
-            assert_eq!(graph.replicas(0), 4);
+            assert_eq!(graph.replicas_with_max_attempts(0, 1).unwrap(), 4);
         }
     }
 
@@ -2709,7 +3110,7 @@ mod tests {
                 .all(|x| matches!(x, InputMode::Rescale { partitions: 2 }))
         );
         // Each reference reads its own copy of the output at its own pace.
-        assert_eq!(graph.replicas(0), 3);
+        assert_eq!(graph.replicas_with_max_attempts(0, 1).unwrap(), 3);
         assert!(!graph.bounded_output(0));
 
         // The output of a shared CTE with a single reference has a single reader.
@@ -2718,7 +3119,7 @@ mod tests {
         let plan = Arc::new(SharedCteExec::new(scan(), vec![(cte, body)]));
         let graph = JobGraph::try_new(plan, flight_shuffle_options()).unwrap();
         assert_eq!(graph.stages.len(), 2);
-        assert_eq!(graph.replicas(0), 1);
+        assert_eq!(graph.replicas_with_max_attempts(0, 1).unwrap(), 1);
         assert!(graph.bounded_output(0));
     }
 
@@ -2913,7 +3314,12 @@ mod tests {
         let scalar = stages[0].plan.downcast_ref::<ScalarSubqueryExec>().unwrap();
         assert!(scalar.input().is::<FilterExec>());
         assert!(ScalarSubqueryResults::ptr_eq(scalar.results(), &results));
-        assert_eq!(graph.replicas(graph.stages.len() - 2), 2);
+        assert_eq!(
+            graph
+                .replicas_with_max_attempts(graph.stages.len() - 2, 1)
+                .unwrap(),
+            2
+        );
     }
 
     #[test]
@@ -3299,7 +3705,10 @@ mod tests {
                 .plan
                 .output_partitioning()
                 .partition_count();
-            assert_eq!(graph.replicas(split_points), shuffle_partitions + 1);
+            assert_eq!(
+                graph.replicas_with_max_attempts(split_points, 1).unwrap(),
+                shuffle_partitions + 1
+            );
             // The sample runs before the split points, and the shuffle after them.
             for (s, stage) in graph.stages().iter().enumerate() {
                 if matches!(
@@ -3525,8 +3934,9 @@ mod tests {
                 schema: schema(),
                 options,
                 range_shuffles: vec![],
+                barriers: vec![],
             };
-            let input = create_scalar_subquery_input(&empty_plan(), &mut graph).unwrap();
+            let input = create_worker_broadcast_input(&empty_plan(), &mut graph).unwrap();
 
             assert_eq!(
                 matches!(graph.stages()[0].mode, OutputMode::Blocking),
@@ -4271,6 +4681,7 @@ mod tests {
             schema: schema(),
             options: flight_shuffle_options(),
             range_shuffles: vec![],
+            barriers: vec![],
         };
         // The stages with a single reader that takes the data as it comes.
         assert!(graph.bounded_output(0));

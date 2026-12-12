@@ -131,14 +131,16 @@ impl JobScheduler {
         stage_idx: usize,
         input: &Arc<dyn ExecutionPlan>,
     ) -> bool {
-        let stage = &graph.stages()[stage_idx];
+        let Some(stage) = graph.stages().get(stage_idx) else {
+            return false;
+        };
         let mut persisted = false;
         let _ = input.apply(|node| {
             if let Some(placeholder) = node.downcast_ref::<StageInputExec<usize>>()
                 && let Some(input) = stage.inputs.get(*placeholder.input())
                 && let Some(producer) = graph.stages().get(input.stage)
                 && (!matches!(producer.mode, OutputMode::Pipelined)
-                    || graph.reads_after_range_split_points(input.stage, stage_idx))
+                    || graph.reads_after_phase_cut(input.stage, stage_idx))
             {
                 persisted = true;
                 return Ok(TreeNodeRecursion::Stop);
@@ -1018,7 +1020,14 @@ impl JobScheduler {
             .iter()
             .map(|input| TaskInputBuilder::try_new(job, key, input, assignments)?.build())
             .collect::<ExecutionResult<Vec<_>>>()?;
-        let output = TaskOutputBuilder::new(job, key, stage, self.codec.as_ref()).build()?;
+        let output = TaskOutputBuilder::new(
+            job,
+            key,
+            stage,
+            self.codec.as_ref(),
+            self.options.task_max_attempts,
+        )
+        .build()?;
         let definition = TaskDefinition {
             plan: Arc::from(plan),
             inputs,
@@ -1355,6 +1364,7 @@ struct TaskOutputBuilder<'a> {
     key: &'a TaskKey,
     stage: &'a Stage,
     codec: &'a dyn PhysicalExtensionCodec,
+    task_max_attempts: usize,
 }
 
 impl<'a> TaskOutputBuilder<'a> {
@@ -1363,12 +1373,14 @@ impl<'a> TaskOutputBuilder<'a> {
         key: &'a TaskKey,
         stage: &'a Stage,
         codec: &'a dyn PhysicalExtensionCodec,
+        task_max_attempts: usize,
     ) -> Self {
         Self {
             job,
             key,
             stage,
             codec,
+            task_max_attempts,
         }
     }
 
@@ -1417,7 +1429,10 @@ impl<'a> TaskOutputBuilder<'a> {
         };
         let locator = match self.stage.mode {
             OutputMode::Pipelined => TaskOutputLocator::Pipelined {
-                replicas: self.job.graph.replicas(self.key.stage),
+                replicas: self
+                    .job
+                    .graph
+                    .replicas_with_max_attempts(self.key.stage, self.task_max_attempts)?,
                 bounded: self.job.graph.bounded_output(self.key.stage),
             },
             OutputMode::Blocking => TaskOutputLocator::Blocking,
@@ -2111,7 +2126,7 @@ pub(super) mod tests {
                 attempt: 0,
             };
             let output =
-                TaskOutputBuilder::new(&job, &key, stage, &RemoteExecutionCodec).build()?;
+                TaskOutputBuilder::new(&job, &key, stage, &RemoteExecutionCodec, 1).build()?;
             // The first stage is read by the second stage, which is read by the driver.
             // The tasks that produce the result of the job never wait for the client.
             assert!(matches!(
