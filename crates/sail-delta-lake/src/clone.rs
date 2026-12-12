@@ -129,6 +129,21 @@ fn physical_paths(schema: &Schema, mode: ColumnMappingMode) -> HashSet<Vec<Strin
     paths
 }
 
+// Spark's ParquetReadSupport looks up each field using toLowerCase(Locale.ROOT).
+// Preserve expansions (e.g. dotted capital I). Java and Rust can disagree on
+// word boundaries for final sigma, so protect both lowercase forms.
+fn parquet_path_key(path: &[String]) -> Vec<String> {
+    path.iter()
+        .map(|component| {
+            component
+                .chars()
+                .flat_map(char::to_lowercase)
+                .map(|ch| if ch == 'ς' { 'σ' } else { ch })
+                .collect()
+        })
+        .collect()
+}
+
 async fn validate_cdf_layout(
     ctx: &TaskContext,
     destination: &DeltaTable,
@@ -160,8 +175,11 @@ async fn validate_cdf_layout(
     let mut added = HashSet::new();
     if mode != ColumnMappingMode::None && previous.schema() != source.schema() {
         let active = physical_paths(previous.schema(), mode);
-        added = physical_paths(source.schema(), mode);
-        added.retain(|path| !active.contains(path));
+        // Compute additions exactly before folding so a case-only change is checked too.
+        added = physical_paths(source.schema(), mode)
+            .difference(&active)
+            .map(|path| parquet_path_key(path))
+            .collect();
     }
     if !changed && reused.is_none() && added.is_empty() {
         return Ok(());
@@ -206,7 +224,10 @@ async fn validate_cdf_layout(
             );
             let footer = ParquetRecordBatchStreamBuilder::new(reader).await?;
             let paths = physical_paths(footer.schema(), ColumnMappingMode::None);
-            if let Some(path) = added.intersection(&paths).next() {
+            if let Some(path) = paths
+                .iter()
+                .find(|path| added.contains(&parquet_path_key(path)))
+            {
                 return plan_err!(
                     "Change data feed cannot read files with a reused physical column path {path:?}"
                 );

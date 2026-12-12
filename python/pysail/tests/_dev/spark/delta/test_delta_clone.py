@@ -422,8 +422,19 @@ def test_clone_refresh_cdf_after_dropping_a_mapped_column(spark, tmp_path, mode,
 
 
 @pytest.mark.parametrize("prior_delete", [False, True], ids=["direct", "prior-delete"])
-@pytest.mark.parametrize("layout", ["same-id", "higher-id", "nested"])
-def test_clone_refresh_cdf_after_upgrading_column_mapping(spark, tmp_path, prior_delete, layout):
+@pytest.mark.parametrize(
+    ("layout", "old_name", "new_name"),
+    [
+        ("same-id", "salary", "salary"),
+        ("higher-id", "salary", "salary"),
+        ("nested", "salary", "salary"),
+        ("same-id", "salary", "SALARY"),
+        ("nested", "résumé", "RÉSUMÉ"),
+        ("higher-id", "\u0130ncome", "i\u0307ncome"),
+        ("same-id", "A\u03a3_B", "a\u03c3_b"),
+    ],
+)
+def test_clone_refresh_cdf_after_upgrading_column_mapping(spark, tmp_path, prior_delete, layout, old_name, new_name):
     first, second, dest = [f"clone_{uuid.uuid4().hex}" for _ in range(3)]
     nested = layout == "nested"
     prefix = "x." if nested else ""
@@ -431,11 +442,12 @@ def test_clone_refresh_cdf_after_upgrading_column_mapping(spark, tmp_path, prior
         # Upgrading existing data to name mapping keeps the original Parquet names.
         for name, table, row, value in [("first", first, 1, "private"), ("second", second, 2, "visible")]:
             extra = table == second and layout == "higher-id"
-            columns = f"id INT, {'price INT, ' if extra else ''}salary STRING"
+            column = old_name if table == first else new_name
+            columns = f"id INT, {'price INT, ' if extra else ''}`{column}` STRING"
             values = f"{row}, {'42, ' if extra else ''}'{value}'"
             if nested:
-                columns = "x STRUCT<id:INT, salary:STRING>"
-                values = f"named_struct('id', {row}, 'salary', '{value}')"
+                columns = f"x STRUCT<id:INT, `{column}`:STRING>"
+                values = f"named_struct('id', {row}, '{column}', '{value}')"
             location = escape_sql_string_literal(str(tmp_path / name))
             spark.sql(
                 f"CREATE TABLE {table} ({columns}) USING DELTA LOCATION '{location}' "
@@ -443,8 +455,8 @@ def test_clone_refresh_cdf_after_upgrading_column_mapping(spark, tmp_path, prior
             )
             spark.sql(f"INSERT INTO {table} VALUES ({values})")
             spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.columnMapping.mode'='name')")
-        spark.sql(f"ALTER TABLE {first} DROP COLUMN {prefix}salary")
-        spark.sql(f"ALTER TABLE {second} RENAME COLUMN {prefix}salary TO public")
+        spark.sql(f"ALTER TABLE {first} DROP COLUMN {prefix}`{old_name}`")
+        spark.sql(f"ALTER TABLE {second} RENAME COLUMN {prefix}`{new_name}` TO public")
         location = escape_sql_string_literal(str(tmp_path / "dest"))
         spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {first} LOCATION '{location}'")
         if prior_delete:
