@@ -701,6 +701,66 @@ def test_truncate_table_partition_rejects_external_parquet(spark, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def shadowed_table(spark, managed_db):
+    previous = spark.catalog.currentDatabase()
+    name = "ddl_shadow"
+    spark.sql(f"USE {managed_db}")
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, p INT) USING parquet PARTITIONED BY (p)")
+        spark.sql(f"INSERT INTO {name} VALUES (1, 2)")
+        spark.sql(f"CREATE TEMPORARY VIEW {name} AS SELECT 9 AS from_view")
+        yield name
+    finally:
+        spark.catalog.dropTempView(name)
+        spark.sql(f"USE {previous}")
+
+
+def test_table_ddl_resolves_shadowing_temp_view(spark, managed_db, shadowed_table):
+    spark.sql(f"CREATE TABLE view_copy LIKE {shadowed_table}")
+    assert spark.table("view_copy").schema.fieldNames() == ["from_view"]
+    with pytest.raises(Exception, match=r"(?i)temporary view"):
+        spark.sql(f"SHOW CREATE TABLE {shadowed_table}").collect()
+    with pytest.raises(Exception, match="EXPECT_TABLE_NOT_VIEW"):
+        spark.sql(f"TRUNCATE TABLE {shadowed_table} PARTITION (p=2)").collect()
+    assert spark.table(f"{managed_db}.{shadowed_table}").collect() == [(1, 2)]
+
+
+@pytest.mark.parametrize("purge", [False, True])
+@pytest.mark.parametrize("if_exists", [False, True])
+def test_drop_table_resolves_shadowing_temp_view(spark, managed_db, shadowed_table, tmp_path, purge, if_exists):
+    path = tmp_path / "warehouse" / shadowed_table
+    files = {file: file.read_bytes() for file in path.rglob("*.parquet")}
+    assert files
+    drop = "DROP TABLE IF EXISTS" if if_exists else "DROP TABLE"
+    suffix = " PURGE" if purge else ""
+    spark.sql(f"{drop} {shadowed_table}{suffix}")
+    assert spark.table(shadowed_table).collect() == [(1, 2)]
+    assert {file: file.read_bytes() for file in path.rglob("*.parquet")} == files
+
+    spark.sql(f"CREATE TEMPORARY VIEW {shadowed_table} AS SELECT 9 AS from_view")
+    spark.sql(f"{drop} {managed_db}.{shadowed_table}{suffix}")
+    assert spark.table(shadowed_table).collect() == [(9,)]
+    assert not spark.catalog.tableExists(f"{managed_db}.{shadowed_table}")
+    if purge:
+        assert not path.exists()
+
+
+@pytest.mark.parametrize("scope", ["TEMPORARY", "GLOBAL TEMPORARY"])
+@pytest.mark.parametrize("if_exists", [False, True])
+def test_drop_table_purge_temp_view_only(spark, managed_db, scope, if_exists):
+    name = f"{managed_db}_view"
+    table = f"global_temp.{name}" if scope == "GLOBAL TEMPORARY" else name
+    drop = "DROP TABLE IF EXISTS" if if_exists else "DROP TABLE"
+    spark.sql(f"CREATE {scope} VIEW {name} AS SELECT 9 AS id")
+    try:
+        spark.sql(f"{drop} {table} PURGE")
+        assert not spark.catalog.tableExists(table)
+        spark.sql(f"DROP TABLE IF EXISTS {table} PURGE")
+    finally:
+        spark.sql(f"DROP VIEW IF EXISTS {table}")
+
+
 @pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
 def test_drop_table_purge_managed_and_external(spark, managed_db, tmp_path, fmt):
     managed = f"{managed_db}.ddl_drop_purge_managed_{fmt}"

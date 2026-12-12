@@ -123,23 +123,34 @@ impl CatalogManager {
         view: &[T],
         options: DropViewOptions,
     ) -> CatalogResult<()> {
+        if self.try_drop_temporary_view(view, options.if_exists)? {
+            return Ok(());
+        }
+        self.drop_view(view, options).await
+    }
+
+    /// DROP TABLE and DROP VIEW both resolve temporary views before catalog objects.
+    /// Check and remove under the same lock, even for IF EXISTS, so a missing local
+    /// view still falls through to the catalog.
+    pub(crate) fn try_drop_temporary_view<T: AsRef<str>>(
+        &self,
+        view: &[T],
+        if_exists: bool,
+    ) -> CatalogResult<bool> {
         if let [name] = view {
-            match self.temporary_views.drop_view(name.as_ref(), false) {
-                Ok(_) => return Ok(()),
-                Err(CatalogError::NotFound(_, _)) => {}
-                Err(e) => return Err(e),
-            }
+            return match self.temporary_views.drop_view(name.as_ref(), false) {
+                Ok(()) => Ok(true),
+                Err(CatalogError::NotFound(_, _)) => Ok(false),
+                Err(e) => Err(e),
+            };
         }
         if let [x @ .., name] = view
             && self.state()?.is_global_temporary_view_database(x)
         {
-            match GLOBAL_TEMPORARY_VIEW_MANAGER.drop_view(name.as_ref(), false) {
-                Ok(_) => return Ok(()),
-                Err(CatalogError::NotFound(_, _)) => {}
-                Err(e) => return Err(e),
-            }
+            GLOBAL_TEMPORARY_VIEW_MANAGER.drop_view(name.as_ref(), if_exists)?;
+            return Ok(true);
         }
-        self.drop_view(view, options).await
+        Ok(false)
     }
 
     pub async fn drop_view<T: AsRef<str>>(

@@ -874,6 +874,9 @@ impl CatalogCommand {
                 )?
             }
             CatalogCommand::DropTable { table, options } => {
+                if manager.try_drop_temporary_view(&table, options.if_exists)? {
+                    return Ok(display.bools().to_record_batch(vec![true])?);
+                }
                 let (provider, ns, name) = manager.resolve_object(&table)?;
                 // Local managed tables can change through a second registration. Validate
                 // the current Iceberg metadata before authorizing a filesystem purge.
@@ -888,9 +891,7 @@ impl CatalogCommand {
                 }
                 // Gate remote pre-drop lookups on an active listing cache so default
                 // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
-                // Use `get_table` (not `get_table_or_view`) so a temporary view of the same name
-                // does not shadow the catalog table that `drop_table` actually drops. Run the
-                // drop, listing-cache guard, and vended-credential eviction in a
+                // Run the drop, listing-cache guard, and vended-credential eviction in a
                 // completion-preserving task whenever either is active so caller cancellation
                 // cannot release the guard prematurely or skip credential eviction.
                 let cache_scope = ListingCacheScope::resolve(ctx);
