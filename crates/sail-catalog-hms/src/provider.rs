@@ -14,6 +14,9 @@ use sail_catalog::provider::{
     LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat, PartitionTransform,
     StageTableOptions, TablePublication, plain_lakehouse_create_table_metadata_requirement,
 };
+use sail_common_datafusion::catalog::managed::{
+    METADATA_LOCATION_UNDERSCORE_KEY, is_metadata_location_key,
+};
 use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableKind, TableReplacement,
     TableStatus,
@@ -190,8 +193,16 @@ pub(crate) fn apply_alter_table_options(
                 table_name,
                 &properties,
             )?;
+            let iceberg = is_iceberg_table_parameters(hms_table.parameters.as_ref());
             let parameters = hms_table.parameters.get_or_insert_with(HashMap::new);
             for (key, value) in properties {
+                // Publish HiveCatalog's canonical key when advancing a legacy pointer.
+                if iceberg
+                    && key != METADATA_LOCATION_UNDERSCORE_KEY
+                    && is_metadata_location_key(&key)
+                {
+                    parameters.insert(METADATA_LOCATION_UNDERSCORE_KEY.into(), value.clone());
+                }
                 parameters.insert(key, value);
             }
         }

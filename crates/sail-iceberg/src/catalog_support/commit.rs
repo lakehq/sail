@@ -259,6 +259,20 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 "Iceberg garbage collection supports only filesystem-authoritative tables, Iceberg REST catalogs, and pointer-authoritative registrations with catalog support for garbage collection"
             );
         }
+        if resolved.execution.commit == CommitAuthority::IcebergMetadataLocationCas
+            && sail_catalog::lakehouse::iceberg_catalog_metadata_location(
+                resolved
+                    .status
+                    .display_properties
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+            .is_none()
+        {
+            return plan_err!(
+                "Missing or ambiguous Iceberg metadata location for garbage collection"
+            );
+        }
         Ok(resolved)
     }
 

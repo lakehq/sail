@@ -285,6 +285,43 @@ def test_positional_insert_follows_iceberg_schema_order(spark, moto_endpoint, tm
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_glue_gc_requires_unambiguous_legacy_metadata_locations(spark, moto_endpoint, tmp_path):
+    database, table = "test_db", "legacy_pointers"
+    name = f"{database}.{table}"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+        spark.sql(f"INSERT INTO {name} VALUES (1)")
+        stale = _metadata_location(moto_endpoint, database, table)
+        spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+        properties = _glue_parameters(moto_endpoint, database, table)
+        current = properties.pop("metadata_location")
+        properties.update({"METADATA_LOCATION": current, "metadata-location": stale})
+        _update_glue_parameters(moto_endpoint, database, table, properties)
+
+        def inventory():
+            return {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+        before = inventory()
+        old_time = time.time() - 7 * 24 * 60 * 60
+        for path in before:
+            os.utime(path, (old_time, old_time))
+        expire = f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
+        for statement in (f"CALL system.remove_orphan_files('{name}', dry_run => true)", expire):
+            with pytest.raises(Exception, match="ambiguous Iceberg metadata location"):
+                spark.sql(statement).collect()
+            assert inventory() == before
+            assert _glue_parameters(moto_endpoint, database, table) == properties
+
+        properties["metadata-location"] = current
+        _update_glue_parameters(moto_endpoint, database, table, properties)
+        assert spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => true)").collect() == []
+        assert spark.sql(expire).first()["deleted_data_files_count"] == 1
+        assert _metadata_location(moto_endpoint, database, table) != current
+        assert spark.table(name).collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
 def test_expire_snapshots_and_remove_orphan_files_on_glue(spark, moto_endpoint, tmp_path):
     database = "glue_expiration_db"
     name = f"{database}.items"

@@ -164,6 +164,47 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     assert jvm_spark.sql(f"SELECT id FROM iceberg.{name} ORDER BY id").collect() == [(2,), (3,)]
 
 
+def test_hms_gc_requires_unambiguous_legacy_metadata_locations(spark, jvm_spark, hms_s3_database, hms_s3_env):
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata, _s3_client
+
+    database, table = hms_s3_database, "legacy_pointers"
+    name = f"{database}.{table}"
+    spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg")
+    spark.sql(f"INSERT INTO {name} VALUES (1)")
+    stale = _metadata_location(jvm_spark, database, table)
+    spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+    properties = _catalog_properties(jvm_spark, database, table)
+    current = properties.pop("metadata_location")
+    properties.update({"METADATA_LOCATION": current, "metadata-location": stale})
+    _set_catalog_properties(jvm_spark, database, table, properties)
+
+    client = _s3_client(hms_s3_env)
+    uri = urllib.parse.urlparse(current)
+
+    def inventory():
+        return {
+            item["Key"]: item["ETag"]
+            for page in client.get_paginator("list_objects_v2").paginate(Bucket=uri.netloc, Prefix=f"{database}/")
+            for item in page.get("Contents", [])
+        }
+
+    before = inventory()
+    expire = f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
+    for statement in (f"CALL system.remove_orphan_files('{name}')", expire):
+        with pytest.raises(PySparkException, match="ambiguous Iceberg metadata location"):
+            spark.sql(statement).collect()
+        assert inventory() == before
+        assert "metadata_location" not in _catalog_properties(jvm_spark, database, table)
+
+    properties["metadata-location"] = current
+    _set_catalog_properties(jvm_spark, database, table, properties)
+    assert spark.sql(expire).first()["deleted_data_files_count"] == 1
+    pointer, metadata = _iceberg_metadata(jvm_spark, database, table, hms_s3_env)
+    assert _catalog_properties(jvm_spark, database, table)["metadata_location"] == pointer != current
+    assert len(metadata["snapshots"]) == 1
+    assert jvm_spark.table(f"iceberg.{name}").collect() == [(2,)]
+
+
 def test_hms_omits_oversized_snapshot_summary(spark, jvm_spark, hms_s3_database, hms_s3_env):
     from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
 

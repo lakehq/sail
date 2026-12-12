@@ -48,6 +48,30 @@ pub enum LakehouseCapability {
     GovernancePolicies,
 }
 
+/// HMS and Glue use the exact metadata_location key. Legacy aliases can only
+/// identify the committed metadata when they agree.
+pub fn iceberg_catalog_metadata_location<'a, I>(properties: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+    I::IntoIter: Clone,
+{
+    use sail_common_datafusion::catalog::managed::{
+        METADATA_LOCATION_UNDERSCORE_KEY, is_metadata_location_key,
+    };
+    let properties = properties.into_iter();
+    if let Some((_, value)) = properties
+        .clone()
+        .find(|(key, _)| *key == METADATA_LOCATION_UNDERSCORE_KEY)
+    {
+        return Some(value);
+    }
+    let mut aliases = properties
+        .filter(|(key, _)| is_metadata_location_key(key.trim()))
+        .map(|(_, value)| value);
+    let first = aliases.next()?;
+    aliases.all(|value| value == first).then_some(first)
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct ResolveLakehouseTableRequest {
     pub catalog_table: Vec<String>,

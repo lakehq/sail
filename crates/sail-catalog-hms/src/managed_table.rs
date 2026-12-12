@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use sail_catalog::error::{CatalogError, CatalogResult};
+use sail_catalog::lakehouse::iceberg_catalog_metadata_location;
 use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions};
 use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
 use sail_common_datafusion::catalog::managed::{
-    metadata_location_update, metadata_location_value, previous_metadata_location_update,
+    metadata_location_update, previous_metadata_location_update,
 };
 use sail_common_hms::hms::{
     CheckLockRequest, DataOperationType, LockComponent, LockLevel, LockRequest, LockState,
@@ -33,7 +34,8 @@ pub(crate) fn is_metadata_location_update(options: &AlterTableOptions) -> bool {
 }
 
 pub(crate) fn observed_metadata_location(table: &Table) -> Option<String> {
-    metadata_location_value(crate::convert::table_parameters(table)).map(ToString::to_string)
+    iceberg_catalog_metadata_location(crate::convert::table_parameters(table))
+        .map(ToString::to_string)
 }
 
 pub(crate) fn validate_metadata_location_precondition(
