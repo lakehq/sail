@@ -725,7 +725,11 @@ impl HmsCatalogProvider {
         database: &Namespace,
         name: &str,
     ) -> CatalogResult<Table> {
-        let db_name = validate_namespace(database)?;
+        // A qualified lake relation can look like a table in an unsupported nested namespace.
+        let db_name = validate_namespace(database).map_err(|error| match error {
+            CatalogError::InvalidArgument(message) => CatalogError::NotSupported(message),
+            other => other,
+        })?;
         let table_name = name.to_string();
 
         self.with_failover(|client| {

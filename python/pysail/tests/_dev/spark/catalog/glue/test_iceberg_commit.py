@@ -236,6 +236,9 @@ def test_glue_uses_java_metadata_pointer_with_conflicting_alias(spark, tmp_path,
         params["metadata-location"] = original
         _update_glue_parameters(moto_endpoint, "test_db", key, params)
         assert spark.table(table).collect() == [(1,)]
+        entries = spark.read.format("iceberg").load(f"sail.{table}.entries")
+        assert entries.select("status", "data_file.record_count").collect() == [(1, 1)]
+        assert spark.sql(f"SELECT record_count FROM {table}.all_files").collect() == [(1,)]
         spark.sql(f"INSERT INTO {table} VALUES (2)")
         assert spark.table(table).orderBy("id").collect() == [(1,), (2,)]
         spark.sql(f"CREATE OR REPLACE TABLE {table} USING iceberg AS SELECT 3 AS id")

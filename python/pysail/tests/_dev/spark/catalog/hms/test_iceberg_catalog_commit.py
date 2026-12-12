@@ -129,6 +129,13 @@ def test_sail_insert_advances_hms_iceberg_metadata_location(
     rows = spark.sql(f"SELECT id, name FROM {table_fqn} ORDER BY id").collect()
     assert [(row.id, row.name) for row in rows] == [(1, "a"), (2, "b"), (3, "c")]
 
+    query = "SELECT snapshot_id, data_file.file_path FROM {}.entries ORDER BY snapshot_id, data_file.file_path"
+    expected = jvm_spark.sql(query.format(f"iceberg.{table_fqn}")).collect()
+    assert expected
+    assert spark.sql(query.format(f"sail.{table_fqn}")).collect() == expected
+    with pytest.raises(PySparkException, match="only supports flat databases"):
+        spark.table(f"sail.{table_fqn}.unknown_relation").collect()
+
 
 def test_sail_reads_and_appends_hms_iceberg_table_with_jvm_style_marker(
     spark: SparkSession,
