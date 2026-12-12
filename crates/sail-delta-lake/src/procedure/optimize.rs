@@ -153,28 +153,21 @@ pub(crate) async fn plan(
     if is_clustered && filter.is_some() {
         return plan_err!("OPTIMIZE WHERE is not supported on liquid-clustered tables");
     }
-    let row_tracking_cols: Option<(String, String)> = if snapshot
+    let row_tracking_cols = if snapshot
         .protocol()
         .supports_writer_feature(&TableFeature::RowTracking)
-        && !crate::spec::row_tracking_suspended(snapshot.metadata().configuration())
+        && crate::spec::row_tracking_enabled(snapshot.metadata().configuration())
     {
         let props = snapshot.table_properties();
-        match (
+        let (Some(row_id_col), Some(commit_ver_col)) = (
             props.materialized_row_id_column_name(),
             props.materialized_row_commit_version_column_name(),
-        ) {
-            (Some(row_id_col), Some(commit_ver_col)) => {
-                Some((row_id_col.to_string(), commit_ver_col.to_string()))
-            }
-            _ => {
-                if crate::spec::row_tracking_enabled(snapshot.metadata().configuration()) {
-                    return plan_err!(
-                        "Row tracking is enabled but materialized row tracking column names are missing from table properties"
-                    );
-                }
-                None
-            }
-        }
+        ) else {
+            return plan_err!(
+                "Row tracking is enabled but materialized row tracking column names are missing from table properties"
+            );
+        };
+        Some((row_id_col.to_string(), commit_ver_col.to_string()))
     } else {
         None
     };

@@ -1617,3 +1617,33 @@ def test_optimize_row_tracking_keeps_colliding_data_columns(spark, tmp_path, map
     assert spark.sql(f"OPTIMIZE {table} ZORDER BY (id)").first().metrics.numFilesRemoved == 2
     assert spark.table(table).orderBy("id").collect() == expected
     assert _effective_row_tracking_from_parquet(path) == original_ids
+
+
+@pytest.mark.parametrize("clause", ["", " ZORDER BY (id)"], ids=["compact", "zorder"])
+def test_optimize_after_row_tracking_suspension(spark, tmp_path, request, clause):
+    name = _table_name("optimize_after_suspension")
+    path = tmp_path / "after_suspension"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ({_ROW_TRACKING})"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
+    spark.sql(f"INSERT INTO {name} VALUES (2)").collect()
+    spark.sql(
+        f"ALTER TABLE {name} SET TBLPROPERTIES "
+        "('delta.enableRowTracking' = 'false', 'delta.rowTrackingSuspended' = 'true')"
+    ).collect()
+    spark.sql(f"INSERT INTO {name} VALUES (1)").collect()
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.rowTrackingSuspended' = 'false')").collect()
+
+    # New files need fresh IDs again, but the file written during suspension has no IDs to preserve.
+    assert spark.sql(f"OPTIMIZE {name}{clause}").first().metrics.numFilesRemoved == 2
+    assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
+    commits = _commits(path)
+    actions = commits[max(commits)]
+    (add,) = [a["add"] for a in actions if "add" in a]
+    assert add["baseRowId"] == 1
+    assert add["defaultRowCommitVersion"] == max(commits)
+    assert pq.ParquetFile(path / add["path"]).schema_arrow.names == ["id"]
+    (info,) = [a["commitInfo"] for a in actions if "commitInfo" in a]
+    assert (info.get("tags") or {}).get("delta.rowTracking.preserved") is None
