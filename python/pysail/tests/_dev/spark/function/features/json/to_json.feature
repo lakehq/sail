@@ -193,8 +193,6 @@ Feature: to_json
         | 0  | {"id":0}                   | NULL            |
         | 1  | {"id":1,"typed":"present"} | {"a":1}         |
 
-    # TODO: honor the per-call ignoreNullFields option; Sail currently always omits null fields.
-    @sail-bug
     Scenario: to_json can retain null fields with the ignoreNullFields option
       When query
         """

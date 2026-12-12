@@ -50,12 +50,14 @@ struct ToJsonOptions {
     timestamp_ntz_format: DateTimeFormat,
     date_format: DateTimeFormat,
     sort_keys: bool,
+    ignore_null_fields: bool,
 }
 
 impl ToJsonOptions {
     pub const TIMESTAMP_FORMAT_OPTION: &'static str = "timestampFormat";
     pub const DATE_FORMAT_OPTION: &'static str = "dateFormat";
     pub const SORT_KEYS_OPTION: &'static str = "sortKeys";
+    pub const IGNORE_NULL_FIELDS_OPTION: &'static str = "ignoreNullFields";
     // Default ISO 8601 format with timezone offset (not Z)
     // Using Java DateTimeFormatter patterns
     pub const TIMESTAMP_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX";
@@ -74,6 +76,11 @@ impl ToJsonOptions {
             .map(parse_boolean_option)
             .transpose()?
             .unwrap_or(false);
+        let ignore_null_fields = find_key_value(map, Self::IGNORE_NULL_FIELDS_OPTION)
+            .as_deref()
+            .map(parse_boolean_option)
+            .transpose()?
+            .unwrap_or(true);
 
         Ok(Self {
             timezone: find_key_value(map, "timeZone")
@@ -85,6 +92,7 @@ impl ToJsonOptions {
             timestamp_ntz_format: format("timestampNTZFormat", Self::TIMESTAMP_NTZ_FORMAT_DEFAULT)?,
             date_format: format(Self::DATE_FORMAT_OPTION, Self::DATE_FORMAT_DEFAULT)?,
             sort_keys,
+            ignore_null_fields,
         })
     }
 }
@@ -103,6 +111,7 @@ impl Default for ToJsonOptions {
             date_format: DateTimeFormat::for_formatting(Self::DATE_FORMAT_DEFAULT)
                 .expect("default date format should be valid"),
             sort_keys: false,
+            ignore_null_fields: true,
         }
     }
 }
@@ -431,10 +440,13 @@ fn struct_to_json(
         let field = &fields[field_index];
         let column = &columns[field_index];
         // NullArray has no validity buffer, so is_null() alone misses untyped NULLs.
-        // TODO: Honor the ignoreNullFields option and spark.sql.jsonGenerator.ignoreNullFields.
-        if column.data_type() != &DataType::Null && !column.is_null(row_index) {
+        // TODO: Honor spark.sql.jsonGenerator.ignoreNullFields.
+        let is_null = column.data_type() == &DataType::Null || column.is_null(row_index);
+        if !is_null {
             let value = array_value_to_json(column, row_index, options)?;
             map.insert(field.name().clone(), value);
+        } else if !options.ignore_null_fields {
+            map.insert(field.name().clone(), Value::Null);
         }
     }
 
@@ -654,6 +666,7 @@ fn find_key_value(options: &MapArray, search_key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::array::NullArray;
     use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use datafusion::arrow::datatypes::{Field, Fields};
     use sail_common::spec::SAIL_MAP_FIELD_NAME;
@@ -779,6 +792,42 @@ mod tests {
             json_string(&sorted_json)?,
             r#"{"alpha":{"alpha_inner":"A","zeta_inner":"Z"},"zeta":{"alpha_inner":"a","zeta_inner":"z"}}"#
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ignore_null_fields_false_keeps_null_fields() -> Result<()> {
+        let fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+            Field::new("c", DataType::Null, true),
+        ]);
+        let struct_array = StructArray::try_new(
+            fields,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(NullArray::new(1)),
+            ],
+            None,
+        )?;
+
+        let default_json = struct_to_json(&struct_array, 0, &ToJsonOptions::default())?;
+        assert_eq!(json_string(&default_json)?, r#"{"a":1}"#);
+
+        let option_map = make_map_array(
+            Arc::new(StringArray::from(vec![
+                ToJsonOptions::IGNORE_NULL_FIELDS_OPTION,
+            ])),
+            Arc::new(StringArray::from(vec!["false"])),
+            vec![0, 1],
+        )?;
+        let kept_json = struct_to_json(
+            &struct_array,
+            0,
+            &ToJsonOptions::from_map(&option_map, &Arc::from("UTC"))?,
+        )?;
+        assert_eq!(json_string(&kept_json)?, r#"{"a":1,"b":null,"c":null}"#);
         Ok(())
     }
 
