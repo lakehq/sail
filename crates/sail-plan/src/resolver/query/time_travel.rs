@@ -54,15 +54,27 @@ impl PlanResolver<'_> {
                 Ok((Some(version), None))
             }
             spec::TableTemporal::Timestamp { value } => {
-                // Delta CLONE resolves an instant in the session zone even when the default
-                // SQL timestamp type is TIMESTAMP_NTZ.
-                let timestamp = self
-                    .evaluate_time_travel_timestamp(
-                        value,
-                        &spec::TimestampType::WithLocalTimeZone,
-                        state,
-                    )
+                // Use Spark's LTZ cast for DST gaps and overlaps even when the default is NTZ.
+                // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaTimeTravelSpec.scala#L52-L74
+                let timestamp = spec::Expr::Cast {
+                    expr: Box::new(value),
+                    cast_to_type: spec::DataType::Timestamp {
+                        time_unit: spec::TimeUnit::Microsecond,
+                        timestamp_type: spec::TimestampType::WithLocalTimeZone,
+                    },
+                    naming: spec::CastNaming::Cast,
+                    is_try: true,
+                };
+                let resolved = self
+                    .resolve_time_travel_expression(timestamp, "timestamp", state)
                     .await?;
+                let scalar = self.execute_time_travel_scalar(resolved).await?;
+                if scalar.is_null() {
+                    return Err(PlanError::invalid(
+                        "[DELTA_TIMESTAMP_INVALID] The provided timestamp cannot be converted to a valid timestamp.",
+                    ));
+                }
+                let timestamp = Self::normalize_time_travel_timestamp_scalar(scalar)?;
                 Ok((None, Some(timestamp)))
             }
         }
@@ -76,8 +88,7 @@ impl PlanResolver<'_> {
         match temporal {
             spec::TableTemporal::Timestamp { value } => Ok(vec![(
                 "timestampAsOf".to_string(),
-                self.evaluate_time_travel_timestamp(value, &spec::TimestampType::Configured, state)
-                    .await?,
+                self.evaluate_time_travel_timestamp(value, state).await?,
             )]),
             spec::TableTemporal::Version { value } => Ok(vec![(
                 "versionAsOf".to_string(),
@@ -96,8 +107,7 @@ impl PlanResolver<'_> {
         match temporal {
             spec::TableTemporal::Timestamp { value } => Ok(vec![(
                 "timestampAsOf".to_string(),
-                self.evaluate_time_travel_timestamp(value, &spec::TimestampType::Configured, state)
-                    .await?,
+                self.evaluate_time_travel_timestamp(value, state).await?,
             )]),
             spec::TableTemporal::Version { value } => {
                 match self
@@ -118,7 +128,6 @@ impl PlanResolver<'_> {
     async fn evaluate_time_travel_timestamp(
         &self,
         expr: spec::Expr,
-        timestamp_type: &spec::TimestampType,
         state: &mut PlanResolverState,
     ) -> PlanResult<String> {
         let resolved = self
@@ -128,7 +137,7 @@ impl PlanResolver<'_> {
             Box::new(resolved),
             DataType::Timestamp(
                 TimeUnit::Microsecond,
-                self.resolve_timezone(timestamp_type)?,
+                self.resolve_timezone(&spec::TimestampType::Configured)?,
             ),
         ));
         let scalar = self.execute_time_travel_scalar(timestamp).await?;

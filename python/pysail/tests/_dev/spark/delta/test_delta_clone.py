@@ -580,6 +580,51 @@ def test_clone_timestamp_uses_session_zone_and_honors_explicit_offsets(spark, tm
             assert [row.id for row in spark.table(dest).orderBy("id").collect()] == list(range(1, version + 1))
 
 
+@pytest.mark.parametrize("timestamp_type", ["TIMESTAMP_LTZ", "TIMESTAMP_NTZ"])
+@pytest.mark.parametrize(
+    ("first_hour", "local_time", "version"),
+    [
+        (datetime.datetime(2026, 11, 1, 4, tzinfo=datetime.timezone.utc), "01:30:00", 1),
+        (datetime.datetime(2026, 3, 8, 5, tzinfo=datetime.timezone.utc), "02:30:00", 2),
+    ],
+    ids=["overlap", "gap"],
+)
+def test_clone_timestamp_daylight_saving_transitions(spark, tmp_path, timestamp_type, first_hour, local_time, version):
+    source = _identifier(tmp_path / "src")
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA TBLPROPERTIES ('delta.enableInCommitTimestamps'='false')")
+    for i in range(1, 4):
+        spark.sql(f"INSERT INTO {source} VALUES ({i})")
+    _set_commit_mtimes(tmp_path / "src", *((int(first_hour.timestamp()) + i * 3600) * 1000 for i in range(4)))
+    settings = {
+        "spark.sql.session.timeZone": "America/New_York",
+        "spark.sql.timestampType": timestamp_type,
+        "spark.databricks.delta.vacuum.enforceTimeTravelWithinDeletedFileRetentionDuration": "false",
+    }
+    with _settings(spark, **settings):
+        cases = [("", version), (" America/New_York", version), ("-04:00", 1), ("-05:00", 2)]
+        for i, (suffix, expected) in enumerate(cases):
+            path = tmp_path / f"dest_{i}"
+            dest = _identifier(path)
+            value = f"{first_hour.date()} {local_time}{suffix}"
+            spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '{value}'")
+            assert _effective(path, "commitInfo")["operationParameters"]["sourceVersion"] == str(expected)
+            assert [r.id for r in spark.table(dest).orderBy("id").collect()] == list(range(1, expected + 1))
+
+
+@pytest.mark.parametrize("ansi", ["true", "false"])
+def test_clone_invalid_timestamp_leaves_destination_unchanged(spark, tmp_path, ansi):
+    source, dest = [_identifier(tmp_path / name) for name in ("src", "dest")]
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+    spark.sql(f"INSERT INTO {dest} VALUES (1)")
+    before = _tree(tmp_path / "dest")
+    with _settings(spark, **{"spark.sql.ansi.enabled": ansi}):
+        with pytest.raises(PySparkException, match="DELTA_TIMESTAMP_INVALID"):
+            spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '2026-02-31 10:30'").collect()
+    assert _tree(tmp_path / "dest") == before
+    assert [r.id for r in spark.table(dest).collect()] == [1]
+
+
 @pytest.mark.parametrize("in_commit_timestamps", [False, True], ids=["mtime", "ict"])
 def test_clone_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
     source = _identifier(tmp_path / "src")
