@@ -9,7 +9,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 
-use super::files::{partition_value, u64_to_i64, unified_partition_type};
+use super::files::{projected_partition, u64_to_i64, unified_partition_type};
 use super::time::timestamp_micros;
 use crate::datasource::type_converter::iceberg_type_to_arrow;
 use crate::spec::{DataContentType, TableMetadata, Type};
@@ -108,10 +108,10 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
     .await?;
 
     let selection = EntrySelection::live();
-    // Group by partition tuple only (matching upstream Iceberg PartitionsTable), preserving
-    // deterministic insertion order.
     let mut groups: Vec<(Option<ScalarValue>, PartitionMetrics)> = Vec::new();
-    let mut index_by_key: HashMap<Option<ScalarValue>, usize> = HashMap::new();
+    // Missing fields project to null. Iceberg compares the projected field count before values.
+    // [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/core/src/main/java/org/apache/iceberg/PartitionsTable.java#L279-L298
+    let mut index_by_key: HashMap<Option<(usize, ScalarValue)>, usize> = HashMap::new();
 
     for manifest in &manifests {
         let entries = manifest_entries(table.store_context(), manifest).await?;
@@ -121,7 +121,7 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
             }
             let file = &entry.data_file;
             let key = if is_partitioned {
-                Some(partition_value(metadata, file, &partition_type)?)
+                Some(projected_partition(metadata, file, &partition_type)?)
             } else {
                 None
             };
@@ -131,7 +131,7 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
                     let idx = groups.len();
                     index_by_key.insert(key.clone(), idx);
                     groups.push((
-                        key,
+                        key.map(|(_, value)| value),
                         PartitionMetrics {
                             spec_id: file.partition_spec_id,
                             ..Default::default()

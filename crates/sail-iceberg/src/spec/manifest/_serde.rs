@@ -229,14 +229,16 @@ impl ManifestEntryV2 {
         schema: Option<&Schema>,
     ) -> Result<super::ManifestEntry, String> {
         let status = super::ManifestStatus::try_from(self.status)?;
-        Ok(super::ManifestEntry::new(
+        Ok(super::ManifestEntry {
             status,
-            self.snapshot_id,
-            self.sequence_number,
-            self.file_sequence_number,
-            self.data_file
+            snapshot_id: self.snapshot_id,
+            sequence_number: self.sequence_number,
+            file_sequence_number: self.file_sequence_number,
+            empty_metric_maps: self.data_file.empty_metric_maps(),
+            data_file: self
+                .data_file
                 .into_data_file(partition_spec_id, partition_type, schema)?,
-        ))
+        })
     }
 }
 
@@ -361,18 +363,31 @@ impl ManifestEntryV1 {
         schema: Option<&Schema>,
     ) -> Result<super::ManifestEntry, String> {
         let status = super::ManifestStatus::try_from(self.status)?;
-        Ok(super::ManifestEntry::new(
+        Ok(super::ManifestEntry {
             status,
-            self.snapshot_id,
-            None,
-            None,
-            self.data_file
+            snapshot_id: self.snapshot_id,
+            sequence_number: None,
+            file_sequence_number: None,
+            empty_metric_maps: self.data_file.empty_metric_maps(),
+            data_file: self
+                .data_file
                 .into_data_file(partition_spec_id, partition_type, schema)?,
-        ))
+        })
     }
 }
 
 impl DataFileSerde {
+    fn empty_metric_maps(&self) -> super::EmptyMetricMaps {
+        super::EmptyMetricMaps {
+            column_sizes: self.column_sizes.as_ref().is_some_and(Vec::is_empty),
+            value_counts: self.value_counts.as_ref().is_some_and(Vec::is_empty),
+            null_value_counts: self.null_value_counts.as_ref().is_some_and(Vec::is_empty),
+            nan_value_counts: self.nan_value_counts.as_ref().is_some_and(Vec::is_empty),
+            lower_bounds: self.lower_bounds.as_ref().is_some_and(Vec::is_empty),
+            upper_bounds: self.upper_bounds.as_ref().is_some_and(Vec::is_empty),
+        }
+    }
+
     pub fn from_data_file(
         df: super::DataFile,
         partition_type: &StructType,

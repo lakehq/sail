@@ -191,6 +191,25 @@ def test_iceberg_load_entries_and_historical_files(spark, read_table):
     )
 
 
+def test_iceberg_load_metadata_table_branch_selection(spark, read_table):
+    name, _, metadata_path = read_table
+    first = json.loads(metadata_path.read_text(encoding="utf-8"))["snapshots"][0]["snapshot-id"]
+    spark.sql(f"ALTER TABLE {name} CREATE BRANCH old AS OF VERSION {first}")
+    spark.sql(f"ALTER TABLE {name} CREATE BRANCH tip")
+
+    def read(relation, branch):
+        return spark.read.format("iceberg").option("branch", branch).load(f"{name}.{relation}")
+
+    assert read("entries", "old").select("snapshot_id").collect() == [(first,)]
+    for relation in ("all_files", "all_entries", "snapshots"):
+        assert read(relation, "main").count() == 2
+        assert read(relation, "tip").count() == 2
+        with pytest.raises(PySparkException, match=rf"time travel is not supported for lake relation '{relation}'"):
+            read(relation, "old").collect()
+        with pytest.raises(PySparkException, match="Unknown Iceberg ref: unknown"):
+            read(relation, "unknown").collect()
+
+
 def test_iceberg_load_rejects_unknown_metadata_relation(spark, read_table):
     name, _, _ = read_table
     with pytest.raises(PySparkException, match=r"(?i)(not found|table_or_view_not_found)"):

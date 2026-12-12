@@ -474,7 +474,7 @@ def test_rejects_v2_position_deletes_with_row_data_and_upgrades_v2_to_v3_dvs(spa
     row_name = "pos_del_with_row_data"
     row_path = tmp_path / row_name
     spark.sql(f"""
-        CREATE TABLE {row_name} (id BIGINT, extra STRING) USING iceberg
+        CREATE TABLE {row_name} (id BIGINT NOT NULL, extra STRING) USING iceberg
         LOCATION '{escape_sql_string_literal(str(row_path))}'
         TBLPROPERTIES (
             'format-version' = '2',
@@ -489,7 +489,7 @@ def test_rejects_v2_position_deletes_with_row_data_and_upgrades_v2_to_v3_dvs(spa
         data_entry = _current_manifest_entries(row_path, ManifestContent.DATA)[0]
 
         row_struct_fields = [
-            pa.field("id", pa.int64(), metadata={b"PARQUET:field_id": b"1"}),
+            pa.field("id", pa.int64(), nullable=False, metadata={b"PARQUET:field_id": b"1"}),
             pa.field("extra", pa.string(), metadata={b"PARQUET:field_id": b"2"}),
         ]
         row_schema = pa.schema(

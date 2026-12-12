@@ -4,12 +4,16 @@ import json
 import time
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import BucketTransform
+from pyiceberg.typedef import Record
 from pyiceberg.types import LongType, NestedField, StringType
 
+from pysail.testing._dev.spark.steps.iceberg import _find_latest_metadata
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 
 
@@ -473,6 +477,73 @@ def test_iceberg_metadata_relations_support_joins_and_aggregations(spark, tmp_pa
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
+def test_partitions_distinguish_missing_and_null_fields_after_spec_evolution(spark, tmp_path):
+    # Apache Iceberg 1.11.0 TestMetadataTableScansWithPartitionEvolution.testPartitionSpecEvolutionNullValues
+    table = "metadata_partition_evolution"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, x STRING, y STRING) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(tmp_path))}' TBLPROPERTIES ('format-version'='2')"
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'a', 'a')")  # noqa: S608
+        spark.sql(f"ALTER TABLE {table} ADD PARTITION FIELD x")
+        spark.sql(f"INSERT INTO {table} VALUES (2, NULL, 'b')")  # noqa: S608
+        spark.sql(f"ALTER TABLE {table} ADD PARTITION FIELD y")
+        spark.sql(f"INSERT INTO {table} VALUES (3, NULL, NULL)")  # noqa: S608
+        spark.sql(f"ALTER TABLE {table} DROP PARTITION FIELD x")
+        spark.sql(f"INSERT INTO {table} VALUES (4, 'd', NULL)")  # noqa: S608
+
+        first, second, third, fourth = (s["snapshot-id"] for s in _find_latest_metadata(tmp_path)["snapshots"])
+        query = f"SELECT spec_id, file_count, record_count, last_updated_snapshot_id FROM {table}.partitions"  # noqa: S608
+        where = "WHERE partition.x IS NULL AND partition.y IS NULL ORDER BY spec_id"
+        assert spark.sql(f"{query} VERSION AS OF {second} {where}").collect() == [(0, 1, 1, first), (1, 1, 1, second)]
+        # The one-field specs for x and y project to equal values and share the latest update.
+        assert spark.sql(f"{query} {where}").collect() == [(0, 1, 1, first), (2, 1, 1, third), (3, 2, 2, fourth)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_metadata_tables_preserve_empty_and_absent_metric_maps(spark, tmp_path, sql_catalog, format_version):
+    name = "metadata_metric_maps"
+    identifier = f"default.{name}"
+    table = sql_catalog.create_table(
+        identifier, Schema(NestedField(1, "id", LongType())), properties={"format-version": str(format_version)}
+    )
+    metrics = ["column_sizes", "value_counts", "null_value_counts", "nan_value_counts", "lower_bounds", "upper_bounds"]
+    try:
+        schema = pa.schema([pa.field("id", pa.int64(), metadata={b"PARQUET:field_id": b"1"})])
+        with table.transaction() as tx, tx.update_snapshot().fast_append() as append:
+            for count, metric in [(1, None), (2, {})]:
+                path = tmp_path / f"{count}.parquet"
+                pq.write_table(pa.table({"id": range(count)}, schema=schema), path)
+                append.append_data_file(
+                    DataFile.from_args(
+                        content=DataFileContent.DATA,
+                        file_path=path.as_uri(),
+                        file_format=FileFormat.PARQUET,
+                        partition=Record(),
+                        record_count=count,
+                        file_size_in_bytes=path.stat().st_size,
+                        spec_id=table.spec().spec_id,
+                        **dict.fromkeys(metrics, metric),
+                    )
+                )
+
+        spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{escape_sql_string_literal(table.location())}'")
+        for relation in ("files", "data_files", "all_data_files", "all_files", "entries", "all_entries"):
+            prefix = "data_file." if relation.endswith("entries") else ""
+            rows = (
+                spark.table(f"{name}.{relation}")
+                .orderBy(f"{prefix}record_count")
+                .select(*(f"{prefix}{field}" for field in metrics))
+            )
+            assert list(map(tuple, rows.collect())) == [(None,) * len(metrics), ({},) * len(metrics)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+        sql_catalog.drop_table(identifier)
+
+
 @pytest.mark.parametrize("format_version", [1, 2])
 @pytest.mark.parametrize("source_type", [StringType(), LongType()], ids=["string", "long"])
 def test_files_retains_dropped_bucket_partition_type(spark, sql_catalog, format_version, source_type):
@@ -542,7 +613,7 @@ def test_iceberg_metadata_tables_with_mor_deletes_and_time_travel(spark, tmp_pat
     try:
         spark.sql(
             f"""
-            CREATE TABLE {table_name} (id BIGINT, p STRING)
+            CREATE TABLE {table_name} (id BIGINT NOT NULL, p STRING)
             USING ICEBERG
             PARTITIONED BY (p)
             LOCATION '{escape_sql_string_literal(table_location)}'
@@ -638,11 +709,12 @@ def test_iceberg_metadata_tables_with_mor_deletes_and_time_travel(spark, tmp_pat
         # position_deletes reads actual deleted (file_path, pos) rows
         pos_deletes = spark.sql(
             f"""
-            SELECT file_path, pos, partition.p AS p, spec_id, delete_file_path
+            SELECT file_path, pos, row, partition.p AS p, spec_id, delete_file_path
             FROM {table_name}.position_deletes
             """  # noqa: S608
         ).collect()
         assert len(pos_deletes) == 1
+        assert pos_deletes[0].row is None
         assert pos_deletes[0].p == "a"
         assert pos_deletes[0].spec_id == 0
         assert pos_deletes[0].pos == 0
@@ -707,7 +779,7 @@ def test_iceberg_unpartitioned_partitions_and_v3_position_deletes(spark, tmp_pat
     try:
         spark.sql(
             f"""
-            CREATE TABLE {table_name} (id BIGINT, val STRING)
+            CREATE TABLE {table_name} (id BIGINT NOT NULL, val STRING)
             USING ICEBERG
             LOCATION '{escape_sql_string_literal(table_location)}'
             TBLPROPERTIES (
@@ -727,6 +799,10 @@ def test_iceberg_unpartitioned_partitions_and_v3_position_deletes(spark, tmp_pat
         empty_pd = spark.table(f"{table_name}.position_deletes")
         assert empty_pd.collect() == []
         assert "partition" not in empty_pd.schema.names
+        row = empty_pd.schema["row"]
+        assert row.nullable
+        assert not row.dataType["id"].nullable
+        assert row.dataType["val"].nullable
         assert "content_offset" in empty_pd.schema.names
         assert "content_size_in_bytes" in empty_pd.schema.names
 
@@ -745,10 +821,11 @@ def test_iceberg_unpartitioned_partitions_and_v3_position_deletes(spark, tmp_pat
         ) == (3, 1, 1, 1)
 
         pos_deletes = spark.sql(
-            f"SELECT file_path, pos, spec_id, delete_file_path, content_offset, content_size_in_bytes FROM {table_name}.position_deletes"  # noqa: S608
+            f"SELECT file_path, pos, row, spec_id, delete_file_path, content_offset, content_size_in_bytes FROM {table_name}.position_deletes"  # noqa: S608
         ).collect()
         assert len(pos_deletes) == 1
         assert pos_deletes[0].pos == 1
+        assert pos_deletes[0].row is None
         assert pos_deletes[0].spec_id == 0
         assert pos_deletes[0].delete_file_path.endswith(".puffin")
         assert pos_deletes[0].content_offset is not None

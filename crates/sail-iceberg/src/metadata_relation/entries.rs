@@ -96,18 +96,12 @@ impl<'a> EntriesProjection<'a> {
                 "file_sequence_number" => Arc::new(Int64Array::from_iter(
                     entries.iter().map(|entry| entry.file_sequence_number),
                 )),
-                "data_file" => {
-                    let files = entries
-                        .iter()
-                        .map(|entry| &entry.data_file)
-                        .collect::<Vec<_>>();
-                    data_file_struct_array(
-                        self.metadata,
-                        &files,
-                        &self.partition_type,
-                        &self.data_file_fields,
-                    )?
-                }
+                "data_file" => data_file_struct_array(
+                    self.metadata,
+                    entries,
+                    &self.partition_type,
+                    &self.data_file_fields,
+                )?,
                 "readable_metrics" => {
                     let scalars = entries
                         .iter()

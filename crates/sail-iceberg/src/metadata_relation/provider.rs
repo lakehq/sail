@@ -34,11 +34,11 @@ pub(crate) async fn metadata_relation_provider(
     let snapshot_id = if relation_type.supports_time_travel() {
         table.resolve_metadata_snapshot_id(options)?
     } else {
-        if options.snapshot_id.is_some()
-            || options.version_as_of.is_some()
-            || options.timestamp_as_of.is_some()
-            || options.tag.is_some()
-            || options.use_ref.is_some()
+        // A named branch is valid only when it resolves to the scan's current snapshot.
+        if options.has_snapshot_selector()
+            && (options.branch.is_none()
+                || table.resolve_metadata_snapshot_id(options)?
+                    != table.metadata().current_snapshot_id)
         {
             return Err(DataFusionError::NotImplemented(format!(
                 "SQL time travel is not supported for lake relation '{}'",

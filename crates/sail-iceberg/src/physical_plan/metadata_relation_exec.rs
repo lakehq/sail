@@ -222,13 +222,12 @@ impl ExecutionPlan for IcebergMetadataRelationExec {
                             let projection =
                                 files::FilesProjection::try_new(table.metadata(), &scan.projection)?;
                             'manifests: for manifest in &groups[partition] {
-                                let files = manifest_entries(table.store_context(), manifest)
+                                let matched = manifest_entries(table.store_context(), manifest)
                                     .await?
                                     .into_iter()
                                     .filter(|entry| selection.matches(entry))
-                                    .map(|entry| entry.data_file)
                                     .collect::<Vec<_>>();
-                                for chunk in files.chunks(batch_size) {
+                                for chunk in matched.chunks(batch_size) {
                                     let count = chunk.len().min(remaining);
                                     let batch = projection.batch(&chunk[..count])?;
                                     yield batch;

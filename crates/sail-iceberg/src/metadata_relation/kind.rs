@@ -36,7 +36,7 @@ pub(crate) enum IcebergMetadataRelationType {
     Refs,
     /// Manifest-list entries referenced by the current snapshot.
     Manifests,
-    /// Current-snapshot content-file metrics aggregated by partition spec and partition tuple.
+    /// Current-snapshot content-file metrics aggregated by projected field count and partition tuple.
     Partitions,
     /// Data files reachable across all retained snapshots; a file may appear more than once.
     AllDataFiles,

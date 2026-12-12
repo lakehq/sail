@@ -6,7 +6,7 @@ use datafusion::arrow::array::{
     ArrayRef, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray, new_null_array,
 };
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err, not_impl_err};
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use futures::stream::{BoxStream, StreamExt};
@@ -38,20 +38,9 @@ pub(crate) fn schema(metadata: &TableMetadata) -> Result<SchemaRef> {
     ];
 
     if !current_schema.fields().is_empty() {
-        let row_arrow_type =
-            iceberg_type_to_arrow(&Type::Struct(current_schema.as_struct().clone()))?;
-        let DataType::Struct(row_fields) = row_arrow_type else {
-            return Err(DataFusionError::Internal(
-                "Expected Arrow struct type for Iceberg table schema".to_string(),
-            ));
-        };
-        let nullable_fields: Fields = row_fields
-            .iter()
-            .map(|field| Arc::new(field.as_ref().clone().with_nullable(true)))
-            .collect();
         fields.push(Field::new(
             POS_DELETE_ROW_COL,
-            DataType::Struct(nullable_fields),
+            iceberg_type_to_arrow(&Type::Struct(current_schema.as_struct().clone()))?,
             true,
         ));
     }

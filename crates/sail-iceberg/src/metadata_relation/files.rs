@@ -11,7 +11,7 @@ use crate::datasource::type_converter::iceberg_type_to_arrow;
 use crate::spec::schema::visit_fields_bfs;
 use crate::spec::types::values::{Literal, PrimitiveLiteral};
 use crate::spec::types::{ListType, MapType, NestedField, PrimitiveType, StructType, Type};
-use crate::spec::{DataContentType, DataFile, DataFileFormat, TableMetadata};
+use crate::spec::{DataContentType, DataFile, DataFileFormat, ManifestEntry, TableMetadata};
 use crate::utils::conversions::to_scalar;
 
 #[derive(Clone)]
@@ -90,11 +90,11 @@ pub(super) fn data_file_fields(partition_type: &StructType) -> Result<Vec<Field>
 
 pub(super) fn data_file_struct_array(
     metadata: &TableMetadata,
-    files: &[&DataFile],
+    entries: &[ManifestEntry],
     partition_type: &StructType,
     fields: &Fields,
 ) -> Result<ArrayRef> {
-    if files.is_empty() {
+    if entries.is_empty() {
         let arrays = fields
             .iter()
             .map(|field| new_empty_array(field.data_type()))
@@ -105,12 +105,12 @@ pub(super) fn data_file_struct_array(
             None,
         )?));
     }
-    let mut columns = vec![Vec::with_capacity(files.len()); fields.len()];
-    for file in files {
+    let mut columns = vec![Vec::with_capacity(entries.len()); fields.len()];
+    for entry in entries {
         for (column, field) in columns.iter_mut().zip(fields.iter()) {
             column.push(file_value(
                 metadata,
-                file,
+                entry,
                 partition_type,
                 &[],
                 field.name(),
@@ -168,8 +168,8 @@ impl<'a> FilesProjection<'a> {
         })
     }
 
-    pub(crate) fn batch(&self, files: &[DataFile]) -> Result<RecordBatch> {
-        if files.is_empty() {
+    pub(crate) fn batch(&self, entries: &[ManifestEntry]) -> Result<RecordBatch> {
+        if entries.is_empty() {
             let columns = self
                 .schema
                 .fields()
@@ -178,12 +178,12 @@ impl<'a> FilesProjection<'a> {
                 .collect();
             return RecordBatch::try_new(self.schema.clone(), columns).map_err(Into::into);
         }
-        let mut columns = vec![Vec::with_capacity(files.len()); self.schema.fields().len()];
-        for file in files {
+        let mut columns = vec![Vec::with_capacity(entries.len()); self.schema.fields().len()];
+        for entry in entries {
             for (column, field) in columns.iter_mut().zip(self.schema.fields()) {
                 column.push(file_value(
                     self.metadata,
-                    file,
+                    entry,
                     &self.partition_type,
                     &self.readable_fields,
                     field.name(),
@@ -197,7 +197,8 @@ impl<'a> FilesProjection<'a> {
         RecordBatch::try_new_with_options(
             self.schema.clone(),
             columns,
-            &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(files.len())),
+            &datafusion::arrow::array::RecordBatchOptions::new()
+                .with_row_count(Some(entries.len())),
         )
         .map_err(Into::into)
     }
@@ -205,11 +206,13 @@ impl<'a> FilesProjection<'a> {
 
 fn file_value(
     metadata: &TableMetadata,
-    file: &DataFile,
+    entry: &ManifestEntry,
     partition_type: &StructType,
     readable_fields: &[ReadableField],
     name: &str,
 ) -> Result<ScalarValue> {
+    let file = &entry.data_file;
+    let empty = entry.empty_metric_maps;
     Ok(match name {
         "content" => ScalarValue::Int32(Some(match file.content {
             DataContentType::Data => 0,
@@ -224,12 +227,12 @@ fn file_value(
         "file_size_in_bytes" => {
             ScalarValue::Int64(Some(u64_to_i64(file.file_size_in_bytes, name)?))
         }
-        "column_sizes" => count_map_scalar(&file.column_sizes)?,
-        "value_counts" => count_map_scalar(&file.value_counts)?,
-        "null_value_counts" => count_map_scalar(&file.null_value_counts)?,
-        "nan_value_counts" => count_map_scalar(&file.nan_value_counts)?,
-        "lower_bounds" => bound_map_scalar(&file.lower_bounds)?,
-        "upper_bounds" => bound_map_scalar(&file.upper_bounds)?,
+        "column_sizes" => count_map_scalar(&file.column_sizes, empty.column_sizes)?,
+        "value_counts" => count_map_scalar(&file.value_counts, empty.value_counts)?,
+        "null_value_counts" => count_map_scalar(&file.null_value_counts, empty.null_value_counts)?,
+        "nan_value_counts" => count_map_scalar(&file.nan_value_counts, empty.nan_value_counts)?,
+        "lower_bounds" => bound_map_scalar(&file.lower_bounds, empty.lower_bounds)?,
+        "upper_bounds" => bound_map_scalar(&file.upper_bounds, empty.upper_bounds)?,
         "key_metadata" => ScalarValue::Binary(file.key_metadata.clone()),
         "split_offsets" => i64_list_scalar(&file.split_offsets)?,
         "equality_ids" => i32_list_scalar(&file.equality_ids)?,
@@ -275,9 +278,12 @@ fn bound_map_type() -> Type {
     ))
 }
 
-fn count_map_scalar(values: &std::collections::HashMap<i32, u64>) -> Result<ScalarValue> {
+fn count_map_scalar(
+    values: &std::collections::HashMap<i32, u64>,
+    explicitly_empty: bool,
+) -> Result<ScalarValue> {
     let map_type = count_map_type();
-    if values.is_empty() {
+    if values.is_empty() && !explicitly_empty {
         return null_scalar(&iceberg_type_to_arrow(&map_type)?);
     }
     let mut entries = values.iter().collect::<Vec<_>>();
@@ -301,9 +307,10 @@ fn count_map_scalar(values: &std::collections::HashMap<i32, u64>) -> Result<Scal
 
 fn bound_map_scalar(
     values: &std::collections::HashMap<i32, crate::spec::Datum>,
+    explicitly_empty: bool,
 ) -> Result<ScalarValue> {
     let map_type = bound_map_type();
-    if values.is_empty() {
+    if values.is_empty() && !explicitly_empty {
         return null_scalar(&iceberg_type_to_arrow(&map_type)?);
     }
     let mut entries = values.iter().collect::<Vec<_>>();
@@ -376,6 +383,14 @@ pub(crate) fn partition_value(
     file: &DataFile,
     partition_type: &StructType,
 ) -> Result<ScalarValue> {
+    projected_partition(metadata, file, partition_type).map(|(_, value)| value)
+}
+
+pub(super) fn projected_partition(
+    metadata: &TableMetadata,
+    file: &DataFile,
+    partition_type: &StructType,
+) -> Result<(usize, ScalarValue)> {
     let spec = metadata
         .partition_specs
         .iter()
@@ -386,6 +401,7 @@ pub(crate) fn partition_value(
                 file.partition_spec_id, file.file_path
             ))
         })?;
+    let mut projected_fields = 0;
     let values = partition_type
         .fields()
         .iter()
@@ -394,16 +410,18 @@ pub(crate) fn partition_value(
                 .fields()
                 .iter()
                 .position(|partition_field| partition_field.field_id == field.id)
+                .inspect(|_| projected_fields += 1)
                 .and_then(|index| file.partition.get(index))
                 .cloned()
                 .flatten();
             (field.name.clone(), value)
         })
         .collect();
-    to_scalar(
+    let value = to_scalar(
         &Literal::Struct(values),
         &Type::Struct(partition_type.clone()),
-    )
+    )?;
+    Ok((projected_fields, value))
 }
 
 pub(super) fn readable_metrics_type(fields: &[ReadableField]) -> Result<DataType> {

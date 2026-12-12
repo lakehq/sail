@@ -263,16 +263,7 @@ impl Table {
         &self,
         options: &IcebergReadOptions,
     ) -> Result<Option<i64>> {
-        let has_selector = options.snapshot_id.is_some()
-            || options.version_as_of.is_some()
-            || options.timestamp_as_of.is_some()
-            || options.tag.is_some()
-            || options.use_ref.is_some()
-            || options
-                .branch
-                .as_deref()
-                .is_some_and(|name| name != MAIN_BRANCH);
-        if !has_selector {
+        if !options.has_snapshot_selector() {
             return Ok(None);
         }
         let (_, snapshot) = self.select_snapshot(options)?;
@@ -281,17 +272,7 @@ impl Table {
 
     /// Build an Iceberg table scan that reflects the requested snapshot options.
     pub fn new_scan(&self, options: &IcebergReadOptions) -> Result<IcebergScan> {
-        if self.metadata.current_snapshot().is_none()
-            && options.snapshot_id.is_none()
-            && options.version_as_of.is_none()
-            && options.use_ref.is_none()
-            && options.tag.is_none()
-            && options
-                .branch
-                .as_deref()
-                .is_none_or(|name| name == MAIN_BRANCH)
-            && options.timestamp_as_of.is_none()
-        {
+        if self.metadata.current_snapshot().is_none() && !options.has_snapshot_selector() {
             let schema = self.metadata.current_schema().cloned().ok_or_else(|| {
                 DataFusionError::Plan("No current schema found in table metadata".to_string())
             })?;
