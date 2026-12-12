@@ -3302,6 +3302,15 @@ mod tests {
     }
 
     #[test]
+    fn purge_references_keep_ambiguous_locations_protected()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cwd = std::env::current_dir()?;
+        assert_eq!(crate::utils::resolve_purge_reference("")?, Some(cwd));
+        assert!(crate::utils::resolve_purge_reference("file://[invalid/path").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn test_clear_partition_dirs_handles_escaped_column_names() -> std::io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let part_dir = tmp.path().join("a%3Db=1").join("k%272=x");

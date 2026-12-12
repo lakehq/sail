@@ -14,7 +14,9 @@ use sail_catalog::provider::{
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
     StageTableOptions, plain_lakehouse_create_table_metadata_requirement,
 };
-use sail_catalog::utils::{quote_namespace_if_needed, resolve_local_table_dir};
+use sail_catalog::utils::{
+    quote_namespace_if_needed, resolve_local_table_dir, resolve_purge_reference,
+};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement,
     TableStatus, alter_column_default, alter_column_type,
@@ -106,7 +108,7 @@ fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> Ca
         let overlaps = |target: &std::path::Path, other: &std::path::Path| {
             other.starts_with(target) || (table && target.starts_with(other))
         };
-        if let Some(other) = resolve_local_table_dir(&location, "DROP TABLE PURGE")?
+        if let Some(other) = resolve_purge_reference(&location)?
             && (overlaps(dir, &other)
                 || resolve(&other)?.is_some_and(|path| overlaps(&actual, &path)))
         {

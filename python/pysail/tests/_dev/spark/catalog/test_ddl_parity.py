@@ -11,6 +11,7 @@ Contract references:
 """
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -1113,6 +1114,25 @@ def test_drop_table_purge_managed_and_external(spark, managed_db, tmp_path, fmt)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {managed}")
         spark.sql(f"DROP TABLE IF EXISTS {external}")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file authorities")
+@pytest.mark.parametrize("overlap", [False, True])
+def test_purge_checks_nonlocal_file_authority_paths(spark, managed_db, tmp_path, overlap):
+    table = f"{managed_db}.data"
+    root = tmp_path / "warehouse" / "data"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    before = {p: p.read_bytes() for p in root.rglob("*.parquet")}
+    assert before
+    path = root if overlap else tmp_path / "other"
+    spark.sql(f"CREATE TABLE {managed_db}.other (id INT) USING parquet LOCATION 'file://otherhost{_escape(path)}'")
+    spark.sql(f"DROP TABLE {table} PURGE")
+    assert not spark.catalog.tableExists(table)
+    if overlap:
+        assert {p: p.read_bytes() for p in root.rglob("*.parquet")} == before
+    else:
+        assert not root.exists()
 
 
 def test_purge_preserves_renamed_table_after_recreation(spark, managed_db):
