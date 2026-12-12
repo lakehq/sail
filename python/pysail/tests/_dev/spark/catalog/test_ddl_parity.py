@@ -1051,25 +1051,42 @@ def test_truncate_legacy_partition_casts(spark, managed_db, tmp_path, data_type,
         spark.conf.set(setting, previous)
 
 
+@pytest.mark.parametrize("policy", ["ANSI", "STRICT", "LEGACY"])
 @pytest.mark.parametrize(
-    ("data_type", "literal"),
-    [("INTERVAL YEAR TO MONTH", "1-2"), ("INTERVAL DAY TO SECOND", "1 01:02:03")],
+    ("qualifier", "literal", "other"),
+    [
+        ("YEAR TO MONTH", "1-2", "1-3"),
+        ("DAY TO SECOND", "1 01:02:03", "1 01:02:04"),
+        ("MONTH", "1", "12"),
+        ("HOUR", "1", "0"),
+        ("HOUR TO MINUTE", "13:05", "13:06"),
+        ("SECOND", "1", "0.000001"),
+    ],
 )
-def test_truncate_legacy_interval_partitions(spark, managed_db, data_type, literal):
+def test_truncate_interval_partitions(spark, managed_db, tmp_path, policy, qualifier, literal, other):
     table = f"{managed_db}.spans"
-    spark.sql(f"CREATE TABLE {table} (id INT, p {data_type}) USING parquet PARTITIONED BY (p)")
-    qualifier = data_type.removeprefix("INTERVAL ")
-    spark.sql(f"INSERT INTO {table} VALUES (1, INTERVAL '{literal}' {qualifier}), (2, NULL)")
+    path = tmp_path / "warehouse" / "spans"
+    spark.sql(f"CREATE TABLE {table} (id INT, p INTERVAL {qualifier}) USING parquet PARTITIONED BY (p)")
+    spark.sql(
+        f"INSERT INTO {table} VALUES (1, INTERVAL '{literal}' {qualifier}), "
+        f"(2, INTERVAL '{other}' {qualifier}), (3, NULL)"
+    )
+    before = {p: p.read_bytes() for p in path.rglob("*.parquet")}
+    assert len(before) == 3
     setting = "spark.sql.storeAssignmentPolicy"
     previous = spark.conf.get(setting)
     try:
-        spark.conf.set(setting, "LEGACY")
+        spark.conf.set(setting, policy)
         for invalid in ["invalid", "%31" + literal[1:]]:
-            with pytest.raises(Exception, match=r"(?i)interval"):
+            with pytest.raises(Exception, match=r"(?i)interval|duration"):
                 spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='{invalid}')").collect()
-        assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == [(1,), (2,)]
+            assert {p: p.read_bytes() for p in path.rglob("*.parquet")} == before
         spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='{literal}')")
-        assert spark.sql(f"SELECT id FROM {table}").collect() == [(2,)]
+        assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == [(2,), (3,)]
+        files = list(path.rglob("*.parquet"))
+        assert len(files) == 2
+        assert all(p.read_bytes() == before[p] for p in files)
+        assert sorted(pq.ParquetFile(p).read()["id"][0].as_py() for p in files) == [2, 3]
     finally:
         spark.conf.set(setting, previous)
 

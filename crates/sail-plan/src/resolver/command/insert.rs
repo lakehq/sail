@@ -322,7 +322,7 @@ impl PlanResolver<'_> {
             )));
         }
         let legacy = self.config.store_assignment_policy == StoreAssignmentPolicy::Legacy;
-        let legacy_truncate = legacy && matches!(operation, StaticPartitionOperation::Truncate);
+        let truncate = matches!(operation, StaticPartitionOperation::Truncate);
         // Arrow accepts boolean prefixes such as "fals" and misses Java float literals.
         // LEGACY truncation also casts fractional strings to integers toward zero and
         // selects the NULL partition on malformed or overflowing scalar values.
@@ -330,7 +330,8 @@ impl PlanResolver<'_> {
             matches!(
                 ty,
                 DataType::Boolean | DataType::Float32 | DataType::Float64
-            ) || (legacy_truncate
+            ) || (legacy
+                && truncate
                 && (ty.is_signed_integer()
                     || matches!(
                         ty,
@@ -352,9 +353,9 @@ impl PlanResolver<'_> {
                 DataType::Interval(IntervalUnit::YearMonth)
                 | DataType::Duration(TimeUnit::Microsecond),
                 ScalarValue::Utf8(Some(text)),
-            ) if legacy_truncate && text != DEFAULT_PARTITION_NAME => {
-                // Invalid intervals still fail under LEGACY. Escape the SQL text so
-                // the directory parser treats percent sequences literally.
+            ) if truncate && text != DEFAULT_PARTITION_NAME => {
+                // The declared interval qualifier determines the unit of a bare number.
+                // Escape SQL text so the directory parser treats percent sequences literally.
                 parse_hive_partition_value(&escape_path_name(&text), field, None)?
             }
             (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
