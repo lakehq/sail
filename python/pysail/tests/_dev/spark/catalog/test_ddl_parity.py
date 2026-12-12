@@ -223,7 +223,7 @@ def test_create_table_like_avoids_empty_table_in_shared_warehouse(spark, managed
             target_dir.mkdir()
         alias = tmp_path / "source_alias"
         alias.symlink_to(target_dir.relative_to(tmp_path), target_is_directory=True)
-        source_location = f" LOCATION '{_escape(alias)}'"
+        source_location = f" LOCATION '{_escape(alias)}/'"
     location = path.as_uri() if warehouse == "uri" else _escape(path)
     other = f"{managed_db}_other"
     source, target = f"{managed_db}.item", f"{other}.item"
@@ -405,7 +405,7 @@ def test_delta_like_preserves_source_protocol(spark, managed_db, tmp_path, sourc
 def test_delta_like_missing_path_leaves_no_target(spark, managed_db, tmp_path):
     source = tmp_path / "missing"
     target = f"{managed_db}.copy"
-    with pytest.raises(Exception, match="(?i)not found"):
+    with pytest.raises(Exception, match=r"(?i)not found"):
         spark.sql(f"CREATE TABLE {target} LIKE delta.`{escape_sql_identifier(str(source))}`").collect()
     assert not spark.catalog.tableExists(target)
     assert not (tmp_path / "warehouse" / "copy").exists()
@@ -1135,6 +1135,19 @@ def test_drop_table_purge_managed_and_external(spark, managed_db, tmp_path, fmt)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {managed}")
         spark.sql(f"DROP TABLE IF EXISTS {external}")
+
+
+def test_purge_protects_empty_location_reading_from_working_directory(spark, managed_db, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    table = f"{managed_db}.data"
+    alias = f"{managed_db}.alias"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    spark.sql(f"CREATE TABLE {alias} (id INT) USING parquet LOCATION ''")
+    assert spark.table(alias).collect() == [(1,)]
+    spark.sql(f"DROP TABLE {table} PURGE")
+    assert not spark.catalog.tableExists(table)
+    assert spark.table(alias).collect() == [(1,)]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file authorities")
