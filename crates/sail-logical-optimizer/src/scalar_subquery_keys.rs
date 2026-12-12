@@ -1118,6 +1118,7 @@ impl Lift<'_> {
             outer,
         } in pending.drain(..)
         {
+            let has_cast = cast.is_some();
             let data_type = match &cast {
                 Some(cast) => cast.field().data_type().clone(),
                 None => input
@@ -1195,10 +1196,13 @@ impl Lift<'_> {
                 self.hidden.insert(column.name.clone());
                 column
             };
-            // Compare through a same-type cast, or restore the cast above a raw input key.
-            // A column pair would let filter pushdown infer outer predicates onto
-            // the key and evaluate the cast on rows that local predicates exclude.
-            let compared = Expr::Cast(Cast::new(Box::new(Expr::Column(column.clone())), data_type));
+            // Keep bare keys as columns so native EXISTS decorrelation can preserve
+            // empty aggregates. Only cast keys need protection from filter pushdown.
+            let compared = if has_cast {
+                Expr::Cast(Cast::new(Box::new(Expr::Column(column.clone())), data_type))
+            } else {
+                Expr::Column(column.clone())
+            };
             predicates.push(compared.eq(outer));
             keys.insert(column);
         }

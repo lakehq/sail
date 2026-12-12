@@ -1071,3 +1071,34 @@ Feature: Correlated query results
       | id | v |
       | 0  | 2 |
       | 2  | 1 |
+
+  Scenario: EXISTS preserves an empty count after a correlated float window
+    When query
+      """
+      SELECT o.f FROM VALUES (1.0D), (2.0D) o(f)
+      WHERE EXISTS (
+        SELECT 1 FROM (
+          SELECT row_number() OVER (PARTITION BY i.f ORDER BY i.v) AS w
+          FROM VALUES (1.0D, 10) i(f, v) WHERE i.f = o.f
+        ) HAVING count(*) = 0
+      )
+      """
+    Then query result ordered
+      | f   |
+      | 2.0 |
+
+  @sail-only
+  Scenario: EXISTS preserves an empty count after correlated grouping sets
+    When query
+      """
+      SELECT o.id FROM VALUES (0L), (2L) o(id)
+      WHERE EXISTS (
+        SELECT 1 FROM (
+          SELECT i.g FROM VALUES (0L, 'a', 'x') i(n, g, h)
+          WHERE i.n = o.id GROUP BY GROUPING SETS ((i.g), (i.h))
+        ) sub HAVING count(*) = 0
+      )
+      """
+    Then query result ordered
+      | id |
+      | 2  |
