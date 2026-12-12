@@ -236,7 +236,8 @@ impl<'a> PositionDeletesProjection<'a> {
         limit: usize,
     ) -> Result<BoxStream<'b, Result<RecordBatch>>> {
         let (store, path) = store_ctx.resolve(&file.file_path)?;
-        let reader = ObjectStoreParquetReader::new(store, path, file.file_size_in_bytes, None);
+        let reader =
+            ObjectStoreParquetReader::new(Arc::clone(store), path, file.file_size_in_bytes, None);
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
         let projected = builder
             .schema()
