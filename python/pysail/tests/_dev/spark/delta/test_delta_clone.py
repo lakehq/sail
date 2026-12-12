@@ -1027,21 +1027,30 @@ def test_clone_stats_columns_use_logical_schema(spark, tmp_path):
 
 
 @pytest.mark.integration
-def test_clone_stats_columns_starting_with_digits(spark, delta_jvm_spark, tmp_path):
+@pytest.mark.parametrize(
+    ("inherited", "override"),
+    [
+        ("2026_sales,id", "2026_sales"),
+        ("id, /* financial */ 2026_sales", "2026_sales -- selected"),
+        ("id, -- financial\n 2026_sales", "2026_sales /* outer /* nested */ */"),
+    ],
+    ids=["leading-digits", "block-comment", "line-comment"],
+)
+def test_clone_spark_stats_column_lists(spark, delta_jvm_spark, tmp_path, inherited, override):
     source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
     key = "delta.dataSkippingStatsColumns"
     delta_jvm_spark.sql(
-        f"CREATE TABLE {source} (id INT, `2026_sales` BIGINT) USING DELTA TBLPROPERTIES ('{key}'='2026_sales,id')"
+        f"CREATE TABLE {source} (id INT, `2026_sales` BIGINT) USING DELTA TBLPROPERTIES ('{key}'='{inherited}')"
     )
     delta_jvm_spark.sql(f"INSERT INTO {source} VALUES (1, 100), (2, NULL)")
     before = _tree(tmp_path / "source")
 
     spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
-    assert _effective(tmp_path / "dest", "metaData")["configuration"][key] == "2026_sales,id"
+    assert _effective(tmp_path / "dest", "metaData")["configuration"][key] == inherited
     assert [tuple(row) for row in spark.sql(f"SELECT * FROM {dest} ORDER BY id").collect()] == [(1, 100), (2, None)]
 
-    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 1 TBLPROPERTIES ('{key}'='2026_sales')")
-    assert _effective(tmp_path / "dest", "metaData")["configuration"][key] == "2026_sales"
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 1 TBLPROPERTIES ('{key}'='{override}')")
+    assert _effective(tmp_path / "dest", "metaData")["configuration"][key] == override
     spark.sql(f"INSERT INTO {dest} VALUES (3, 250)")
     stats = json.loads(_effective(tmp_path / "dest", "add")["stats"])
     assert stats["minValues"] == stats["maxValues"] == {"2026_sales": 250}

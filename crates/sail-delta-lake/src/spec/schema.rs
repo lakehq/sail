@@ -175,8 +175,7 @@ impl ColumnName {
     }
 
     pub fn parse_column_name_list(names: impl AsRef<str>) -> DeltaResult<Vec<ColumnName>> {
-        let mut chars = names.as_ref().chars().peekable();
-        drop_column_name_whitespace(&mut chars);
+        let mut chars = names.as_ref().trim().chars().peekable();
         let mut ending = if chars.peek().is_some() {
             ColumnNameEnding::NextColumn
         } else {
@@ -206,16 +205,49 @@ const COLUMN_NAME_ESCAPE: char = '`';
 const COLUMN_NAME_FIELD_SEPARATOR: char = '.';
 const COLUMN_NAME_SEPARATOR: char = ',';
 
-fn drop_column_name_whitespace(chars: &mut ColumnNameChars<'_>) {
-    while chars.next_if(|c| c.is_whitespace()).is_some() {}
+// Delta parses stats columns as SQL multipart identifiers. Comments separate tokens outside backticks.
+// [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/antlr4/org/apache/spark/sql/catalyst/parser/SqlBaseLexer.g4#L710-L716
+fn skip_column_name_whitespace(chars: &mut ColumnNameChars<'_>) -> DeltaResult<()> {
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let mut prefix = chars.clone();
+        match (prefix.next(), prefix.next()) {
+            (Some('-'), Some('-')) => {
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\r' | '\n' => break,
+                        '\\' => {
+                            chars.next_if_eq(&'\n');
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (Some('/'), Some('*')) if prefix.peek() != Some(&'+') => {
+                *chars = prefix;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match chars.next() {
+                        Some('/') if chars.next_if_eq(&'*').is_some() => depth += 1,
+                        Some('*') if chars.next_if_eq(&'/').is_some() => depth -= 1,
+                        Some(_) => {}
+                        None => {
+                            return Err(DeltaTableError::generic("Unclosed column list comment"));
+                        }
+                    }
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
 }
 
 fn parse_column_name(
     chars: &mut ColumnNameChars<'_>,
 ) -> DeltaResult<(ColumnName, ColumnNameEnding)> {
-    drop_column_name_whitespace(chars);
+    skip_column_name_whitespace(chars)?;
     let mut ending = if chars.peek().is_none() {
-        ColumnNameEnding::InputExhausted
+        return Err(DeltaTableError::generic("Expected a column name"));
     } else if chars.next_if_eq(&COLUMN_NAME_SEPARATOR).is_some() {
         ColumnNameEnding::NextColumn
     } else {
@@ -224,14 +256,15 @@ fn parse_column_name(
 
     let mut path = Vec::new();
     while ending == ColumnNameEnding::NextField {
-        drop_column_name_whitespace(chars);
+        skip_column_name_whitespace(chars)?;
         let field = if chars.next_if_eq(&COLUMN_NAME_ESCAPE).is_some() {
             parse_escaped_column_name_field(chars)?
         } else {
             parse_simple_column_name_field(chars)?
         };
 
-        ending = match chars.find(|c| !c.is_whitespace()) {
+        skip_column_name_whitespace(chars)?;
+        ending = match chars.next() {
             None => ColumnNameEnding::InputExhausted,
             Some(COLUMN_NAME_FIELD_SEPARATOR) => ColumnNameEnding::NextField,
             Some(COLUMN_NAME_SEPARATOR) => ColumnNameEnding::NextColumn,
@@ -996,6 +1029,28 @@ mod tests {
                 ColumnName::new(["nested", "dot,comma"]),
             ]
         );
+    }
+
+    #[test]
+    fn column_name_list_treats_sql_comments_as_whitespace_outside_backticks() {
+        let columns = ColumnName::parse_column_name_list(
+            "/* first */ s/**/. -- field\n x, /* outer /* nested */ , */ `a--b`, `c/*d*/` -- end",
+        )
+        .unwrap();
+        assert_eq!(
+            columns,
+            vec![
+                ColumnName::new(["s", "x"]),
+                ColumnName::new(["a--b"]),
+                ColumnName::new(["c/*d*/"]),
+            ]
+        );
+        for invalid in ["/* only */", "id, -- missing", "id, /* unclosed", "i/**/d"] {
+            assert!(
+                ColumnName::parse_column_name_list(invalid).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
