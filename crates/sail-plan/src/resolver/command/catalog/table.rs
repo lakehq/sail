@@ -155,6 +155,7 @@ impl PlanResolver<'_> {
             &self.ctx.task_ctx(),
             &manager,
             &source_ref,
+            self.config.case_sensitive,
         )
         .await?;
 

@@ -92,6 +92,7 @@ impl PlanResolver<'_> {
             }
             CommandNode::ShowCreateTable { table, as_serde } => {
                 self.resolve_catalog_command(CatalogCommand::ShowCreateTable {
+                    case_sensitive: self.config.case_sensitive,
                     redaction: self.config.property_redaction.clone(),
                     table: table.into(),
                     as_serde,

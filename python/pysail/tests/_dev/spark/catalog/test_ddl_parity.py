@@ -15,6 +15,8 @@ import os
 import re
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
@@ -209,7 +211,9 @@ def test_create_table_like_rejects_unknown_provider(spark, managed_db):
     assert not spark.catalog.tableExists(f"{managed_db}.copy")
 
 
-@pytest.mark.parametrize("warehouse", ["shared", "uri", "symlink", "table-symlink", "dangling-symlink"])
+@pytest.mark.parametrize(
+    "warehouse", ["shared", "uri", "symlink", "table-symlink", "dangling-symlink", "missing-parent", "symlink-parent"]
+)
 def test_create_table_like_avoids_empty_table_in_shared_warehouse(spark, managed_db, tmp_path, warehouse):
     path = tmp_path / "warehouse"
     if warehouse == "symlink":
@@ -224,6 +228,12 @@ def test_create_table_like_avoids_empty_table_in_shared_warehouse(spark, managed
         alias = tmp_path / "source_alias"
         alias.symlink_to(target_dir.relative_to(tmp_path), target_is_directory=True)
         source_location = f" LOCATION '{_escape(alias)}/'"
+    elif warehouse in ("missing-parent", "symlink-parent"):
+        if warehouse == "symlink-parent":
+            physical = tmp_path / "other" / "nested"
+            physical.mkdir(parents=True)
+            (path / "nested").symlink_to(physical, target_is_directory=True)
+        source_location = f" LOCATION '{_escape(path / 'nested' / '..' / 'item')}'"
     location = path.as_uri() if warehouse == "uri" else _escape(path)
     other = f"{managed_db}_other"
     source, target = f"{managed_db}.item", f"{other}.item"
@@ -254,6 +264,52 @@ def test_create_table_like_ignores_unrelated_unresolvable_locations(spark, manag
     spark.sql(f"INSERT INTO {target} VALUES (1)")
     assert spark.table(target).collect() == [(1,)]
     assert spark.table(source).collect() == []
+
+
+def test_file_definition_respects_case_sensitive_schema_merge(spark, managed_db, tmp_path):
+    setting = "spark.sql.caseSensitive"
+    previous = spark.conf.get(setting)
+    source, target = f"{managed_db}.source", f"{managed_db}.copy"
+    path = tmp_path / "data"
+    path.mkdir()
+    for index, name in enumerate(("id", "ID")):
+        nested = pa.array([{name: index}])
+        pq.write_table(pa.table({name: [index], "nested": nested}), path / f"{index}.parquet")
+    try:
+        spark.conf.set(setting, "true")
+        spark.sql(f"CREATE TABLE {source} USING parquet OPTIONS (mergeSchema='true') LOCATION '{_escape(path)}'")
+        schema = spark.table(source).schema
+        assert schema.names == ["id", "nested", "ID"]
+        assert schema["nested"].dataType.names == ["id", "ID"]
+        spark.conf.set(setting, "false")
+        assert "`ID`" not in spark.sql(f"SHOW CREATE TABLE {source}").first().createtab_stmt
+        spark.conf.set(setting, "true")
+        spark.sql(f"CREATE TABLE {target} LIKE {source}")
+        for table in (source, target):
+            ddl = spark.sql(f"SHOW CREATE TABLE {table}").first().createtab_stmt
+            assert ddl.count("`ID`") == ddl.count("`id`") == 2
+        spark.sql(f"INSERT INTO {target} SELECT * FROM {source}")
+        assert spark.table(target).schema == schema
+        assert spark.table(target).orderBy("id").collect() == spark.table(source).orderBy("id").collect()
+    finally:
+        spark.conf.set(setting, previous)
+
+
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_table_definition_drops_obsolete_column_comments(spark, managed_db, tmp_path, fmt):
+    source, alias, target = f"{managed_db}.source", f"{managed_db}.alias", f"{managed_db}.copy"
+    path = tmp_path / "warehouse" / "source"
+    props = "TBLPROPERTIES ('delta.columnMapping.mode'='name')" if fmt == "delta" else ""
+    spark.sql(f"CREATE TABLE {source} (id INT COMMENT 'kept', amount STRING COMMENT 'obsolete') USING {fmt} {props}")
+    spark.sql(f"CREATE TABLE {alias} USING {fmt} LOCATION '{_escape(path)}'")
+    spark.sql(f"ALTER TABLE {alias} DROP COLUMN amount")
+    spark.sql(f"ALTER TABLE {alias} ADD COLUMN amount BIGINT")
+    spark.sql(f"CREATE TABLE {target} LIKE {source}")
+    for table in (source, alias, target):
+        ddl = spark.sql(f"SHOW CREATE TABLE {table}").first().createtab_stmt
+        assert "`amount` BIGINT" in ddl
+        assert "obsolete" not in ddl
+        assert "COMMENT 'kept'" in ddl
 
 
 @pytest.mark.parametrize("fmt", ["delta", "iceberg"])
@@ -770,6 +826,43 @@ def test_show_create_table_view_and_temp_view(spark):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("spec", "keep"), [("P='001'", {2}), ("P='a'", {1}), ("p='b', P='a'", {1, 3})])
+def test_truncate_respects_case_sensitive_partition_columns(spark, managed_db, tmp_path, spec, keep):
+    table = f"{managed_db}.sensitive"
+    path = tmp_path / "warehouse" / "sensitive"
+    setting = "spark.sql.caseSensitive"
+    previous = spark.conf.get(setting)
+
+    def files_by_id():
+        return {
+            row: file.read_bytes()
+            for file in path.rglob("*.parquet")
+            for row in pq.ParquetFile(file).read(columns=["id"])["id"].to_pylist()
+        }
+
+    try:
+        spark.conf.set(setting, "true")
+        if spec == "P='001'":
+            spark.sql(f"CREATE TABLE {table} (id INT, p INT, P STRING) USING parquet PARTITIONED BY (P)")
+            spark.sql(f"INSERT INTO {table} VALUES (1, 7, '001'), (2, 8, '1')")
+            expected = {1, 2}
+        else:
+            spark.sql(f"CREATE TABLE {table} (id INT, p STRING, P STRING) USING parquet PARTITIONED BY (p, P)")
+            spark.sql(f"INSERT INTO {table} VALUES (1, 'a', 'b'), (2, 'b', 'a'), (3, 'a', 'a')")
+            expected = {1, 2, 3}
+        before = files_by_id()
+        assert before.keys() == expected
+        spark.conf.set(setting, "false")
+        with pytest.raises(Exception, match="ambiguous partition column"):
+            spark.sql(f"TRUNCATE TABLE {table} PARTITION ({spec})").collect()
+        assert files_by_id() == before
+        spark.conf.set(setting, "true")
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION ({spec})")
+        assert files_by_id() == {row: before[row] for row in keep}
+    finally:
+        spark.conf.set(setting, previous)
+
+
 @pytest.mark.parametrize(
     ("data_type", "value"),
     [
@@ -1167,6 +1260,30 @@ def test_purge_checks_nonlocal_file_authority_paths(spark, managed_db, tmp_path,
         assert {p: p.read_bytes() for p in root.rglob("*.parquet")} == before
     else:
         assert not root.exists()
+
+
+@pytest.mark.parametrize("parent", ["missing", "symlink", "directory"])
+def test_purge_preserves_parent_path_alias(spark, managed_db, tmp_path, parent):
+    warehouse = tmp_path / "warehouse"
+    root = warehouse / "item"
+    nested = warehouse / "nested"
+    if parent == "directory":
+        nested.mkdir()
+    elif parent == "symlink":
+        physical = tmp_path / "other" / "nested"
+        physical.mkdir(parents=True)
+        nested.symlink_to(physical, target_is_directory=True)
+    table, alias = f"{managed_db}.item", f"{managed_db}.alias"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    spark.sql(f"CREATE TABLE {alias} (id INT) USING parquet LOCATION '{_escape(nested / '..' / 'item')}'")
+    assert spark.table(alias).collect() == [(1,)]
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert before
+    spark.sql(f"DROP TABLE {table} PURGE")
+    assert not spark.catalog.tableExists(table)
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+    assert spark.table(alias).collect() == [(1,)]
 
 
 def test_purge_preserves_renamed_table_after_recreation(spark, managed_db):

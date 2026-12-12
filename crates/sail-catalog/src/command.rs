@@ -233,11 +233,15 @@ pub enum CatalogCommand {
         table: Vec<String>,
         as_serde: bool,
         #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
         redaction: PropertyRedaction,
     },
     TruncateTable {
         table: Vec<String>,
         partition: Vec<(String, Option<String>)>,
+        #[serde(default)]
+        case_sensitive: bool,
     },
     DescribeDatabase {
         database: Vec<String>,
@@ -1409,10 +1413,12 @@ impl CatalogCommand {
             CatalogCommand::ShowCreateTable {
                 table,
                 as_serde,
+                case_sensitive,
                 redaction,
             } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_show_create_definition(ctx, manager, &mut table_status).await?;
+                hydrate_show_create_definition(ctx, manager, &mut table_status, case_sensitive)
+                    .await?;
                 let ddl = format_show_create_table(&table_status, as_serde, &redaction.compile()?)?;
                 let serializer = ArrowSerializer::default();
                 serializer.build_record_batch(&[ShowCreateTableRow {
@@ -1540,7 +1546,11 @@ impl CatalogCommand {
                 manager.create_view(&view, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::TruncateTable { table, partition } => {
+            CatalogCommand::TruncateTable {
+                table,
+                partition,
+                case_sensitive,
+            } => {
                 // Resolve views first, as Spark does, so that a temporary view cannot
                 // redirect the command to a table of the same name.
                 let status = manager.get_table_or_view(&table).await?;
@@ -1586,10 +1596,8 @@ impl CatalogCommand {
                         )));
                     }
                     for (col, _) in &partition {
-                        if !partition_columns
-                            .iter()
-                            .any(|part_col| part_col.eq_ignore_ascii_case(col))
-                        {
+                        // The planner has already resolved the exact catalog spelling.
+                        if !partition_columns.contains(col) {
                             return Err(CatalogError::InvalidArgument(format!(
                                 "`{col}` is not a valid partition column in table `{}`.",
                                 status.name
@@ -1658,7 +1666,7 @@ impl CatalogCommand {
                         let matched = if partition_columns.is_empty() {
                             replace_with_empty_dir(&dir).map(|()| true)
                         } else {
-                            clear_partition_dirs(&dir, &partition_columns, &partition)
+                            clear_partition_dirs(&dir, &partition_columns, &partition, case_sensitive)
                         }
                         .map_err(|e| {
                             CatalogError::External(format!(
@@ -1918,6 +1926,7 @@ async fn hydrate_show_create_definition(
     ctx: &TaskContext,
     manager: &CatalogManager,
     status: &mut sail_common_datafusion::catalog::TableStatus,
+    case_sensitive: bool,
 ) -> CatalogResult<()> {
     let TableKind::Table {
         format, properties, ..
@@ -1939,7 +1948,7 @@ async fn hydrate_show_create_definition(
         .filter(|(key, _)| is_synthetic(key))
         .map(|(key, _)| key.clone())
         .collect();
-    hydrate_table_definition(ctx, manager, status).await?;
+    hydrate_table_definition(ctx, manager, status, case_sensitive).await?;
     if let TableKind::Table { properties, .. } = &mut status.kind {
         properties.retain(|(key, _)| {
             !is_synthetic(key) || declared.iter().any(|k| k.eq_ignore_ascii_case(key))
@@ -1953,10 +1962,11 @@ pub async fn resolve_table_like_source(
     ctx: &TaskContext,
     manager: &CatalogManager,
     source: &[String],
+    case_sensitive: bool,
 ) -> CatalogResult<TableKind> {
     let Some(path) = manager.delta_table_path(source).await? else {
         let mut status = manager.get_table_or_view(source).await?;
-        hydrate_table_definition(ctx, manager, &mut status).await?;
+        hydrate_table_definition(ctx, manager, &mut status, case_sensitive).await?;
         return Ok(status.kind);
     };
     let metadata = ctx
@@ -1985,7 +1995,7 @@ pub async fn resolve_table_like_source(
             is_external: true,
         },
     };
-    apply_table_definition_metadata(&mut status, metadata);
+    apply_table_definition_metadata(&mut status, metadata, case_sensitive);
     Ok(status.kind)
 }
 
@@ -1995,13 +2005,15 @@ async fn hydrate_table_definition(
     ctx: &TaskContext,
     manager: &CatalogManager,
     status: &mut sail_common_datafusion::catalog::TableStatus,
+    case_sensitive: bool,
 ) -> CatalogResult<()> {
-    hydrate_lakehouse_table_metadata(
+    hydrate_table_metadata(
         ctx,
         manager,
         status,
         TableMetadataRequest::Definition,
         false,
+        case_sensitive,
     )
     .await
 }
@@ -2009,8 +2021,17 @@ async fn hydrate_table_definition(
 fn apply_table_definition_metadata(
     status: &mut sail_common_datafusion::catalog::TableStatus,
     mut metadata: LakeSourceMetadata,
+    case_sensitive: bool,
 ) {
-    if let TableKind::Table { comment, .. } = &mut status.kind {
+    if let TableKind::Table {
+        columns, comment, ..
+    } = &mut status.kind
+    {
+        // A column dropped and recreated under the same name must not inherit
+        // its predecessor's comment from the catalog.
+        for column in columns {
+            column.comment = None;
+        }
         // Keep catalog-only options. Other properties may have been removed
         // in storage since catalog registration.
         metadata
@@ -2023,7 +2044,10 @@ fn apply_table_definition_metadata(
             .map(|index| metadata.properties.swap_remove(index).1);
     }
     sail_common_datafusion::lakesource::apply_lake_source_metadata_to_table_status(
-        status, metadata, true, false,
+        status,
+        metadata,
+        true,
+        case_sensitive,
     );
 }
 
@@ -2033,6 +2057,25 @@ async fn hydrate_lakehouse_table_metadata(
     table_status: &mut sail_common_datafusion::catalog::TableStatus,
     request: TableMetadataRequest,
     only_if_columns_empty: bool,
+) -> CatalogResult<()> {
+    hydrate_table_metadata(
+        ctx,
+        manager,
+        table_status,
+        request,
+        only_if_columns_empty,
+        false,
+    )
+    .await
+}
+
+async fn hydrate_table_metadata(
+    ctx: &TaskContext,
+    manager: &CatalogManager,
+    table_status: &mut sail_common_datafusion::catalog::TableStatus,
+    request: TableMetadataRequest,
+    only_if_columns_empty: bool,
+    case_sensitive: bool,
 ) -> CatalogResult<()> {
     let include_columns = request != TableMetadataRequest::Properties;
     let TableKind::Table {
@@ -2117,7 +2160,7 @@ async fn hydrate_lakehouse_table_metadata(
             options: vec![OptionLayer::TablePropertyList {
                 items: properties.clone(),
             }],
-            read_case_sensitive: false,
+            read_case_sensitive: case_sensitive,
             snapshot_pins: None,
         };
         let Some((schema, partitions)) = source.infer_file_table_schema(&session, info).await?
@@ -2135,7 +2178,7 @@ async fn hydrate_lakehouse_table_metadata(
             table_status,
             metadata,
             false,
-            false,
+            case_sensitive,
         );
         return Ok(());
     };
@@ -2155,7 +2198,7 @@ async fn hydrate_lakehouse_table_metadata(
         return Ok(());
     };
     if request == TableMetadataRequest::Definition {
-        apply_table_definition_metadata(table_status, metadata);
+        apply_table_definition_metadata(table_status, metadata, case_sensitive);
         return Ok(());
     }
     if !use_iceberg_metadata {
@@ -2318,11 +2361,13 @@ fn clear_partition_dirs(
     dir: &std::path::Path,
     columns: &[String],
     partition_filter: &[(String, Option<String>)],
+    case_sensitive: bool,
 ) -> std::io::Result<bool> {
     // Validate all matching branches before modifying any filtered partition.
     // Keep whole-table truncation streaming, including its existing symlink behavior.
     let mut pending = Vec::new();
-    let matched = visit_partition_dirs(dir, columns, partition_filter, &mut pending)?;
+    let matched =
+        visit_partition_dirs(dir, columns, partition_filter, case_sensitive, &mut pending)?;
     for leaf in pending {
         replace_with_empty_dir(&leaf)?;
     }
@@ -2333,6 +2378,7 @@ fn visit_partition_dirs(
     dir: &std::path::Path,
     columns: &[String],
     partition_filter: &[(String, Option<String>)],
+    case_sensitive: bool,
     pending: &mut Vec<std::path::PathBuf>,
 ) -> std::io::Result<bool> {
     let Some((column, rest)) = columns.split_first() else {
@@ -2352,7 +2398,7 @@ fn visit_partition_dirs(
     let mut matched = false;
     let expected_filter = partition_filter
         .iter()
-        .find(|(col, _)| col.eq_ignore_ascii_case(column))
+        .find(|(col, _)| col == column)
         .map(|(_, val)| val.as_deref());
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -2360,7 +2406,11 @@ fn visit_partition_dirs(
         // `Path::is_dir` follows symlinks, as the table reads do.
         let name = entry.file_name();
         let Some(raw_value) = name.to_str().and_then(|name| {
-            sail_common::utils::hive_partition::partition_value_for_column(name, column, false)
+            sail_common::utils::hive_partition::partition_value_for_column(
+                name,
+                column,
+                case_sensitive,
+            )
         }) else {
             continue;
         };
@@ -2378,7 +2428,8 @@ fn visit_partition_dirs(
             }
         };
         if matches {
-            matched |= visit_partition_dirs(&path, rest, partition_filter, pending)?;
+            matched |=
+                visit_partition_dirs(&path, rest, partition_filter, case_sensitive, pending)?;
         }
     }
     Ok(matched)
@@ -3330,7 +3381,12 @@ mod tests {
         std::fs::create_dir_all(&unrelated)?;
         std::fs::write(unrelated.join("keep.parquet"), b"keep")?;
 
-        clear_partition_dirs(tmp.path(), &["a=b".to_string(), "k'2".to_string()], &[])?;
+        clear_partition_dirs(
+            tmp.path(),
+            &["a=b".to_string(), "k'2".to_string()],
+            &[],
+            false,
+        )?;
 
         assert!(part_dir.is_dir());
         assert_eq!(std::fs::read_dir(&part_dir)?.count(), 0);
@@ -3441,6 +3497,7 @@ mod tests {
         let delta_truncate = CatalogCommand::TruncateTable {
             table: vec!["items".to_string()],
             partition: vec![],
+            case_sensitive: false,
         }
         .execute(ctx.task_ctx().as_ref(), &manager)
         .await;
@@ -4914,6 +4971,7 @@ mod tests {
             tmp.path(),
             &cols,
             &[("year".to_string(), Some("2024".to_string()))],
+            false,
         )?;
         assert!(!y24_m1.join("part-0.parquet").exists());
         assert!(!y24_m2.join("part-0.parquet").exists());
@@ -4921,7 +4979,7 @@ mod tests {
         assert!(y_null_m1.join("part-0.parquet").exists());
 
         // Null partition spec: only __HIVE_DEFAULT_PARTITION__ is cleared.
-        clear_partition_dirs(tmp.path(), &cols, &[("year".to_string(), None)])?;
+        clear_partition_dirs(tmp.path(), &cols, &[("year".to_string(), None)], false)?;
         assert!(!y_null_m1.join("part-0.parquet").exists());
         assert!(y25_m1.join("part-0.parquet").exists());
 
@@ -4933,6 +4991,7 @@ mod tests {
                 ("year".to_string(), Some("2025".to_string())),
                 ("month".to_string(), Some("1".to_string())),
             ],
+            false,
         )?;
         assert!(!y25_m1.join("part-0.parquet").exists());
         Ok(())

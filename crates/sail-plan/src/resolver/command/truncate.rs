@@ -9,6 +9,7 @@ use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, PartitionTransform, TableKind, identity_partition_fields,
 };
@@ -87,6 +88,7 @@ impl PlanResolver<'_> {
                             return self.resolve_catalog_command(CatalogCommand::TruncateTable {
                                 table: canonical_name(),
                                 partition: resolved_partition,
+                                case_sensitive: self.config.case_sensitive,
                             });
                         }
                         // A namespace named delta/iceberg is not a format path. Preserve
@@ -211,6 +213,41 @@ impl PlanResolver<'_> {
         }))
     }
 
+    fn truncate_column_matches(&self, left: &str, right: &str) -> bool {
+        left == right
+            || (!self.config.case_sensitive && spark_case_insensitive_name_eq(left, right))
+    }
+
+    fn resolve_truncate_partition_field<'a>(
+        &self,
+        table_name: &str,
+        partition_by: &'a [CatalogPartitionField],
+        name: &str,
+        seen: &mut HashSet<&'a str>,
+    ) -> PlanResult<&'a CatalogPartitionField> {
+        let mut fields = partition_by
+            .iter()
+            .filter(|field| self.truncate_column_matches(&field.column, name));
+        let Some(field) = fields.next() else {
+            return Err(PlanError::analysis(format!(
+                "`{name}` is not a valid partition column in table `{table_name}`."
+            )));
+        };
+        if fields.next().is_some() {
+            return Err(PlanError::analysis(format!(
+                "ambiguous partition column `{name}`"
+            )));
+        }
+        // Resolve case once, then compare the catalog names exactly.
+        if !seen.insert(&field.column) {
+            return Err(PlanError::analysis(format!(
+                "duplicate partition column `{}` in TRUNCATE TABLE PARTITION",
+                field.column
+            )));
+        }
+        Ok(field)
+    }
+
     async fn resolve_file_truncate_partition(
         &self,
         table_name: &str,
@@ -227,39 +264,33 @@ impl PlanResolver<'_> {
         let mut seen = HashSet::new();
         let mut resolved = Vec::with_capacity(partition.len());
         for (name, value) in partition {
-            let col_name: String = name.into();
-            let Some(part_field) = partition_by.iter().find(|field| {
-                if self.config.case_sensitive {
-                    field.column == col_name
-                } else {
-                    field.column.eq_ignore_ascii_case(&col_name)
-                }
-            }) else {
-                return Err(PlanError::analysis(format!(
-                    "`{col_name}` is not a valid partition column in table `{table_name}`."
-                )));
-            };
-            if !seen.insert(part_field.column.to_ascii_lowercase()) {
-                return Err(PlanError::analysis(format!(
-                    "duplicate partition column `{}` in TRUNCATE TABLE PARTITION",
-                    part_field.column
-                )));
-            }
+            let part_field = self.resolve_truncate_partition_field(
+                table_name,
+                partition_by,
+                name.as_ref(),
+                &mut seen,
+            )?;
             let Some(value_expr) = value else {
                 return Err(PlanError::invalid(format!(
                     "TRUNCATE TABLE PARTITION requires a value for partition column `{}`",
                     part_field.column
                 )));
             };
-            let Some(col_status) = columns
+            let mut matches = columns
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(&part_field.column))
-            else {
+                .filter(|c| self.truncate_column_matches(&c.name, &part_field.column));
+            let Some(col_status) = matches.next() else {
                 return Err(PlanError::internal(format!(
                     "partition column `{}` missing from table schema",
                     part_field.column
                 )));
             };
+            if matches.next().is_some() {
+                return Err(PlanError::analysis(format!(
+                    "ambiguous partition column `{}`",
+                    part_field.column
+                )));
+            }
             let field = col_status.field();
             let scalar = self
                 .resolve_static_partition_value(value_expr, &field, true, state)
@@ -296,18 +327,12 @@ impl PlanResolver<'_> {
         let mut seen = HashSet::new();
         let mut predicates = Vec::with_capacity(partition.len());
         for (name, value) in partition {
-            let col_name: String = name.into();
-            let Some(part_field) = partition_by.iter().find(|field| {
-                if self.config.case_sensitive {
-                    field.column == col_name
-                } else {
-                    field.column.eq_ignore_ascii_case(&col_name)
-                }
-            }) else {
-                return Err(PlanError::analysis(format!(
-                    "`{col_name}` is not a valid partition column in table `{table_name}`."
-                )));
-            };
+            let part_field = self.resolve_truncate_partition_field(
+                table_name,
+                partition_by,
+                name.as_ref(),
+                &mut seen,
+            )?;
             if !matches!(
                 part_field.transform.unwrap_or_default(),
                 PartitionTransform::Identity
@@ -317,30 +342,28 @@ impl PlanResolver<'_> {
                     part_field.column, part_field.transform
                 )));
             }
-            if !seen.insert(part_field.column.to_ascii_lowercase()) {
-                return Err(PlanError::analysis(format!(
-                    "duplicate partition column `{}` in TRUNCATE TABLE PARTITION",
-                    part_field.column
-                )));
-            }
             let Some(value_expr) = value else {
                 return Err(PlanError::invalid(format!(
                     "TRUNCATE TABLE PARTITION requires a value for partition column `{}`",
                     part_field.column
                 )));
             };
-            let Some((idx, _)) = resolved_field_names.iter().enumerate().find(|(_, fname)| {
-                if self.config.case_sensitive {
-                    fname.as_str() == part_field.column.as_str()
-                } else {
-                    fname.eq_ignore_ascii_case(&part_field.column)
-                }
-            }) else {
+            let mut matches = resolved_field_names
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| self.truncate_column_matches(name, &part_field.column));
+            let Some((idx, _)) = matches.next() else {
                 return Err(PlanError::internal(format!(
                     "partition column `{}` missing from table schema",
                     part_field.column
                 )));
             };
+            if matches.next().is_some() {
+                return Err(PlanError::analysis(format!(
+                    "ambiguous partition column `{}`",
+                    part_field.column
+                )));
+            }
             let (qualifier, field) = input_schema.qualified_field(idx);
             let scalar = self
                 .resolve_static_partition_value(value_expr, field.as_ref(), false, state)
