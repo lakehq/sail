@@ -97,6 +97,7 @@ def test_restore_to_version_basic(spark, restore_table):
     assert len(removes) == metrics.num_removed_files
     assert all(a["dataChange"] is True for a in adds)
     assert all(r["dataChange"] is True and r["deletionTimestamp"] is not None for r in removes)
+    assert all(r["extendedFileMetadata"] is True and r["size"] > 0 and r["partitionValues"] == {} for r in removes)
 
     history = spark.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first()
     assert history.version == 5
@@ -563,7 +564,10 @@ def test_restore_error_cases(spark, restore_table, tmp_path):
 def test_restore_delta_spark_interoperability(spark, delta_jvm_spark, tmp_path):
     # Direction 1: Delta-Spark writes -> Sail restores -> Delta-Spark reads & appends -> Sail reads.
     p1 = tmp_path / "spark_to_sail_restore"
-    delta_jvm_spark.sql(f"CREATE TABLE delta.`{p1}` (id BIGINT, val STRING) USING delta").collect()  # v0
+    delta_jvm_spark.sql(
+        f"CREATE TABLE delta.`{p1}` (id BIGINT, val STRING) USING delta "
+        "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true', 'delta.enableDeletionVectors' = 'true')"
+    ).collect()  # v0
     delta_jvm_spark.sql(f"INSERT INTO delta.`{p1}` VALUES (1, 'a'), (2, 'b')").collect()  # v1
     delta_jvm_spark.sql(f"INSERT INTO delta.`{p1}` VALUES (3, 'c')").collect()  # v2
     delta_jvm_spark.sql(f"DELETE FROM delta.`{p1}` WHERE id = 1").collect()  # v3
@@ -576,6 +580,18 @@ def test_restore_delta_spark_interoperability(spark, delta_jvm_spark, tmp_path):
     assert delta_jvm_spark.sql(f"SELECT * FROM delta.`{p1}` ORDER BY id").collect() == [
         Row(id=1, val="a"),
         Row(id=2, val="b"),
+    ]
+    changes = (
+        delta_jvm_spark.read.format("delta")
+        .options(readChangeFeed="true", startingVersion=4, endingVersion=4)
+        .load(str(p1))
+        .select("id", "_change_type", "_commit_version")
+        .orderBy("id")
+        .collect()
+    )
+    assert changes == [
+        Row(id=1, _change_type="insert", _commit_version=4),
+        Row(id=3, _change_type="delete", _commit_version=4),
     ]
     jvm_hist = delta_jvm_spark.sql(f"DESCRIBE HISTORY delta.`{p1}` LIMIT 1").first()
     assert jvm_hist.version == 4

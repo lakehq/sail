@@ -21,7 +21,7 @@ use crate::schema::retain_column_mapping_max_id;
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
     Add, CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, CommitAction, DeltaError,
-    DeltaOperation, LogicalFileKey, TransactionError, logical_file_key,
+    DeltaOperation, LogicalFileKey, RemoveOptions, TransactionError, logical_file_key,
 };
 use crate::table::{DeltaTable, find_commit_for_timestamp};
 use crate::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
@@ -250,7 +250,13 @@ pub(super) async fn execute(
     let deletion_timestamp = Utc::now().timestamp_millis();
     for add in &files_to_remove {
         actions.push(CommitAction::Remove(
-            (*add).clone().into_remove(deletion_timestamp),
+            (*add).clone().into_remove_with_options(
+                deletion_timestamp,
+                RemoveOptions {
+                    extended_file_metadata: Some(true),
+                    ..Default::default()
+                },
+            ),
         ));
     }
     for add in &files_to_add {
