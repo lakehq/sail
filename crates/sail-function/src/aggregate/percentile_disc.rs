@@ -13,7 +13,7 @@ use datafusion::arrow::datatypes::{
     Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalUnit, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
 };
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err, internal_err};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::format_state_name;
 use datafusion::logical_expr::{
@@ -220,27 +220,38 @@ impl AggregateUDFImpl for PercentileDisc {
         Ok(vec![order_by, percentile])
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if matches!(arg_types.get(1), Some(DataType::List(_))) {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let [first, rest @ ..] = arg_fields else {
+            return exec_err!("percentile_disc expects 2 arguments, got 0");
+        };
+        let data_type = if matches!(rest.first().map(|f| f.data_type()), Some(DataType::List(_))) {
             // INTERVAL/DURATION inputs yield `array<interval>`; everything else
             // yields `array<double>`.
-            let item = if matches!(arg_types[0], DataType::Interval(_) | DataType::Duration(_)) {
-                arg_types[0].clone()
+            let item = if matches!(
+                first.data_type(),
+                DataType::Interval(_) | DataType::Duration(_)
+            ) {
+                first.data_type().clone()
             } else {
                 DataType::Float64
             };
-            return Ok(DataType::List(Arc::new(Field::new("item", item, true))));
-        }
-        // STRING ORDER BY columns are left unchanged by `coerce_types` (no
-        // planning-time cast), but Spark's `percentile_disc` always returns
-        // `double` for string input, so report `Float64` here.
-        if matches!(
-            arg_types[0],
+            DataType::List(Arc::new(Field::new_list_field(item, false)))
+        } else if matches!(
+            first.data_type(),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         ) {
-            return Ok(DataType::Float64);
-        }
-        Ok(arg_types[0].clone())
+            // STRING ORDER BY columns are left unchanged by `coerce_types` (no
+            // planning-time cast), but Spark's `percentile_disc` always returns
+            // `double` for string input, so report `Float64` here.
+            DataType::Float64
+        } else {
+            first.data_type().clone()
+        };
+        Ok(Arc::new(Field::new(self.name(), data_type, true)))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -559,7 +570,7 @@ impl Accumulator for MultiPercentileDiscAccumulator {
         // collapses `percentile_disc(array()) WITHIN GROUP (ORDER BY x)` to
         // NULL rather than an empty `array<double>`.
         if self.all_values.is_empty() || self.percentiles.is_empty() {
-            let field = Arc::new(Field::new_list_field(DataType::Float64, true));
+            let field = Arc::new(Field::new_list_field(DataType::Float64, false));
             return Ok(ScalarValue::List(Arc::new(ListArray::new_null(field, 1))));
         }
         // Sort once (O(n log n)) and index into the sorted slice for each
@@ -570,15 +581,14 @@ impl Accumulator for MultiPercentileDiscAccumulator {
         let mut sorted = std::mem::take(&mut self.all_values);
         sorted.sort_unstable_by(|a, b| a.total_cmp(b));
         let len = sorted.len();
-        let results: Vec<Option<f64>> = self
-            .percentiles
-            .iter()
-            .map(|&p| Some(sorted[percentile_disc_index(len, p, self.descending)]))
-            .collect();
-        let values_array = Float64Array::from_iter(results);
+        let values_array = Float64Array::from_iter_values(
+            self.percentiles
+                .iter()
+                .map(|&p| sorted[percentile_disc_index(len, p, self.descending)]),
+        );
         let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, values_array.len() as i32]));
         let list_array = ListArray::new(
-            Arc::new(Field::new_list_field(DataType::Float64, true)),
+            Arc::new(Field::new_list_field(DataType::Float64, false)),
             offsets,
             Arc::new(values_array),
             None,
@@ -806,7 +816,7 @@ impl Accumulator for MultiIntervalPercentileDiscAccumulator {
     fn evaluate(&mut self) -> Result<ScalarValue> {
         // Empty input or empty percentile array → NULL list (matches the numeric form).
         if self.all_values.is_empty() || self.percentiles.is_empty() {
-            let field = Arc::new(Field::new_list_field(self.data_type.clone(), true));
+            let field = Arc::new(Field::new_list_field(self.data_type.clone(), false));
             return Ok(ScalarValue::List(Arc::new(ListArray::new_null(field, 1))));
         }
         let mut sorted = std::mem::take(&mut self.all_values);
@@ -823,7 +833,7 @@ impl Accumulator for MultiIntervalPercentileDiscAccumulator {
         let values_array = ScalarValue::iter_to_array(scalars)?;
         let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, values_array.len() as i32]));
         let list_array = ListArray::new(
-            Arc::new(Field::new_list_field(self.data_type.clone(), true)),
+            Arc::new(Field::new_list_field(self.data_type.clone(), false)),
             offsets,
             values_array,
             None,

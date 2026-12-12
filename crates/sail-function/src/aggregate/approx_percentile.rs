@@ -9,15 +9,16 @@ use arrow::array::{
     Array, ArrayRef, Float64Array, ListArray, RecordBatch, RecordBatchOptions, UInt64Array,
 };
 use arrow::buffer::OffsetBuffer;
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Metadata, Schema};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema};
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    Result, ScalarValue, downcast_value, not_impl_err, plan_datafusion_err, plan_err,
+    Result, ScalarValue, downcast_value, internal_err, not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion_expr::{Accumulator, AggregateUDFImpl, ColumnarValue, Signature, Volatility};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
-use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
+use sail_common_datafusion::metadata::type_metadata;
 
 use crate::aggregate::utils::quantile_summary::{QuantileSummary, Sample};
 
@@ -122,16 +123,8 @@ impl AggregateUDFImpl for ApproxPercentileCont {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let types = self.coerce_types(arg_types)?;
-        if matches!(types[1], DataType::List(_)) {
-            Ok(DataType::List(Arc::new(Field::new_list_field(
-                types[0].clone(),
-                false,
-            ))))
-        } else {
-            Ok(types[0].clone())
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
@@ -139,31 +132,24 @@ impl AggregateUDFImpl for ApproxPercentileCont {
             .iter()
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
-        let data_type = self.return_type(&arg_types)?;
-        let value_type = match &data_type {
-            DataType::List(element) => element.data_type(),
-            data_type => data_type,
+        let types = self.coerce_types(&arg_types)?;
+        let [value_type, percentage_type, ..] = types.as_slice() else {
+            return internal_err!("percentile_approx coerce_types returned fewer than 2 types");
         };
-        let metadata: Metadata = matches!(
-            value_type,
-            DataType::Interval(IntervalUnit::YearMonth) | DataType::Duration(_)
-        )
-        .then(|| {
-            arg_fields[0]
-                .metadata()
-                .get(SAIL_SPARK_INTERVAL_METADATA_KEY)
-        })
-        .flatten()
-        .map(|value| (SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), value.clone()))
-        .into_iter()
-        .collect();
-        let field = match data_type {
-            DataType::List(element) => Field::new_list(
-                self.name(),
-                element.as_ref().clone().with_metadata(metadata),
-                true,
-            ),
-            data_type => Field::new(self.name(), data_type, true).with_metadata(metadata),
+        let Some(value_field) = arg_fields.first() else {
+            return plan_err!("percentile_approx requires 2 or 3 arguments");
+        };
+        let value_metadata = if matches!(value_field.data_type(), DataType::Null) {
+            FieldMetadata::new_empty()
+        } else {
+            type_metadata(&FieldMetadata::from(value_field.as_ref()))
+        };
+        let field = if matches!(percentage_type, DataType::List(_)) {
+            let item_field =
+                value_metadata.add_to_field(Field::new_list_field(value_type.clone(), false));
+            Field::new_list(self.name(), item_field, true)
+        } else {
+            value_metadata.add_to_field(Field::new(self.name(), value_type.clone(), true))
         };
         Ok(Arc::new(field))
     }

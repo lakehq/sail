@@ -19,11 +19,10 @@ use arrow::datatypes::{
     TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::utils::{compare_rows, extract_row_at_idx_to_buf, get_row_at_idx};
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, arrow_datafusion_err, internal_datafusion_err,
-    internal_err, not_impl_err,
+    DataFusionError, Result, ScalarValue, arrow_datafusion_err, exec_err, internal_datafusion_err,
+    internal_err,
 };
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
@@ -36,7 +35,7 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 
 mod state;
 
-use sail_common_datafusion::metadata::type_metadata;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 use state::{BytesValueState, GenericValueState, PrimitiveValueState, ValueState};
 
 // SPDX-SnippetBegin
@@ -285,21 +284,19 @@ impl AggregateUDFImpl for FirstValue {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        not_impl_err!("Not called because the return_field_from_args is implemented")
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
-        // Preserve metadata from the first argument field
-        // Keep only the type metadata of the argument; see `type_metadata`.
-        Ok(
-            type_metadata(&FieldMetadata::from(arg_fields[0].as_ref())).add_to_field_ref(Arc::new(
-                Field::new(
-                    self.name(),
-                    arg_fields[0].data_type().clone(),
-                    true, // always nullable, there may be no rows
-                ),
-            )),
-        )
+        let [arg] = arg_fields else {
+            return exec_err!(
+                "{} expects 1 argument, got {}",
+                self.name(),
+                arg_fields.len()
+            );
+        };
+        // Always nullable because there may be no rows; preserve only logical-type metadata.
+        Ok(Arc::new(field_with_type_metadata(self.name(), arg, true)))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -1196,21 +1193,19 @@ impl AggregateUDFImpl for LastValue {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        not_impl_err!("Not called because the return_field_from_args is implemented")
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
-        // Preserve metadata from the first argument field
-        // Keep only the type metadata of the argument; see `type_metadata`.
-        Ok(
-            type_metadata(&FieldMetadata::from(arg_fields[0].as_ref())).add_to_field_ref(Arc::new(
-                Field::new(
-                    self.name(),
-                    arg_fields[0].data_type().clone(),
-                    true, // always nullable, there may be no rows
-                ),
-            )),
-        )
+        let [arg] = arg_fields else {
+            return exec_err!(
+                "{} expects 1 argument, got {}",
+                self.name(),
+                arg_fields.len()
+            );
+        };
+        // Always nullable because there may be no rows; preserve only logical-type metadata.
+        Ok(Arc::new(field_with_type_metadata(self.name(), arg, true)))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {

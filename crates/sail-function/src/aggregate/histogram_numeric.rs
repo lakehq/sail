@@ -6,9 +6,10 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, Float64Array, ListArray, StructArray};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err, internal_err};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use crate::aggregate::utils::{cast_to_type, get_scalar_value};
 use crate::scalar::math::utils::java_random::JavaRandom;
@@ -193,19 +194,27 @@ impl AggregateUDFImpl for HistogramNumeric {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let x_type = arg_types[0].clone();
-        Ok(DataType::List(Arc::new(Field::new(
-            "item",
-            DataType::Struct(
-                vec![
-                    Field::new("x", x_type, true),
-                    Field::new("y", DataType::Float64, true),
-                ]
-                .into(),
-            ),
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let [arg, _nbins] = arg_fields else {
+            return exec_err!(
+                "histogram_numeric expects 2 arguments, got {}",
+                arg_fields.len()
+            );
+        };
+        let x_field = field_with_type_metadata("x", arg, true);
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::List(Arc::new(Field::new(
+                Field::LIST_FIELD_DEFAULT_NAME,
+                DataType::Struct(vec![x_field, Field::new("y", DataType::Float64, true)].into()),
+                true,
+            ))),
             true,
-        ))))
+        )))
     }
 
     fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -228,10 +237,11 @@ impl AggregateUDFImpl for HistogramNumeric {
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let nbins = Self::extract_nbins(&acc_args)?;
-        let input_type = acc_args.exprs[0].data_type(acc_args.schema)?;
-        Ok(Box::new(HistogramNumericAccumulator::new(
-            nbins, input_type,
-        )))
+        let Some(input_field) = acc_args.expr_fields.first() else {
+            return exec_err!("histogram_numeric expects 2 arguments, got 0");
+        };
+        let x_field = Arc::new(field_with_type_metadata("x", input_field, true));
+        Ok(Box::new(HistogramNumericAccumulator::new(nbins, x_field)))
     }
 }
 
@@ -239,14 +249,14 @@ impl AggregateUDFImpl for HistogramNumeric {
 #[derive(Debug)]
 struct HistogramNumericAccumulator {
     histogram: NumericHistogram,
-    input_type: DataType,
+    x_field: FieldRef,
 }
 
 impl HistogramNumericAccumulator {
-    fn new(nbins: usize, input_type: DataType) -> Self {
+    fn new(nbins: usize, x_field: FieldRef) -> Self {
         Self {
             histogram: NumericHistogram::new(nbins),
-            input_type,
+            x_field,
         }
     }
 }
@@ -267,16 +277,18 @@ impl Accumulator for HistogramNumericAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
+        let struct_fields: Vec<FieldRef> = vec![
+            Arc::clone(&self.x_field),
+            Arc::new(Field::new("y", DataType::Float64, true)),
+        ];
         if self.histogram.is_empty() {
-            let struct_type = DataType::Struct(
-                vec![
-                    Field::new("x", self.input_type.clone(), true),
-                    Field::new("y", DataType::Float64, true),
-                ]
-                .into(),
-            );
+            let struct_type = DataType::Struct(struct_fields.into());
             return Ok(ScalarValue::List(Arc::new(ListArray::new_null(
-                Arc::new(Field::new("item", struct_type, true)),
+                Arc::new(Field::new(
+                    Field::LIST_FIELD_DEFAULT_NAME,
+                    struct_type,
+                    true,
+                )),
                 1,
             ))));
         }
@@ -286,14 +298,9 @@ impl Accumulator for HistogramNumericAccumulator {
         let len = xs_f64.len();
 
         let xs_array: ArrayRef = Arc::new(Float64Array::from(xs_f64));
-        let xs_casted = cast_to_type(&xs_array, &self.input_type)?;
+        let xs_casted = cast_to_type(&xs_array, self.x_field.data_type())?;
 
         let ys_array: ArrayRef = Arc::new(Float64Array::from(ys));
-
-        let struct_fields: Vec<Arc<Field>> = vec![
-            Arc::new(Field::new("x", self.input_type.clone(), true)),
-            Arc::new(Field::new("y", DataType::Float64, true)),
-        ];
         let struct_array = StructArray::try_new(
             struct_fields.clone().into(),
             vec![xs_casted, ys_array],

@@ -16,12 +16,13 @@ use datafusion::arrow::datatypes::{
     UInt32Type, UInt64Type,
 };
 use datafusion::common::cast::{as_list_array, as_primitive_array, as_string_array};
-use datafusion::common::{HashMap, exec_err, not_impl_err};
+use datafusion::common::{HashMap, exec_err, internal_err, not_impl_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
 use datafusion::physical_expr::aggregate::utils::Hashable;
 use datafusion::scalar::ScalarValue;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use super::utils::get_scalar_value;
 
@@ -70,8 +71,15 @@ impl AggregateUDFImpl for Mode {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        Ok(arg_types[0].clone())
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let Some(arg) = arg_fields.first() else {
+            return exec_err!("mode expects at least 1 argument, got 0");
+        };
+        Ok(Arc::new(field_with_type_metadata(self.name(), arg, true)))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {

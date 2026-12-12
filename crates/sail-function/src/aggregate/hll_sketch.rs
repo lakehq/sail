@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, BinaryArray};
 use arrow::datatypes::{DataType, Field, FieldRef};
@@ -9,7 +10,7 @@ use datafusion::logical_expr::utils::format_state_name;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, Signature, TypeSignature, Volatility,
 };
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, internal_err};
 
 use super::utils::get_scalar_value;
 use crate::utils::hll_sketch::{
@@ -20,6 +21,7 @@ use crate::utils::hll_sketch::{
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct HllSketchAgg {
     signature: Signature,
+    lg_config_k: Option<u8>,
 }
 
 impl Default for HllSketchAgg {
@@ -35,7 +37,23 @@ impl HllSketchAgg {
                 vec![TypeSignature::Any(1), TypeSignature::Any(2)],
                 Volatility::Immutable,
             ),
+            lg_config_k: None,
         }
+    }
+
+    pub fn with_lg_config_k(lg_config_k: u8) -> Self {
+        Self {
+            lg_config_k: Some(lg_config_k),
+            ..Self::new()
+        }
+    }
+
+    pub fn lg_config_k(&self) -> Option<u8> {
+        self.lg_config_k
+    }
+
+    pub fn validate_lg_config_k(value: i32) -> Result<u8> {
+        validate_lg_config_k(value, "hll_sketch_agg")
     }
 }
 
@@ -48,9 +66,21 @@ impl AggregateUDFImpl for HllSketchAgg {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        validate_hll_sketch_agg_types("hll_sketch_agg", arg_types)?;
-        Ok(DataType::Binary)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let arg_types: Vec<DataType> = arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        validate_hll_sketch_agg_types("hll_sketch_agg", &arg_types)?;
+        Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
+    }
+
+    fn default_value(&self, _data_type: &DataType) -> Result<ScalarValue> {
+        let lg_config_k = self.lg_config_k.unwrap_or(DEFAULT_LG_CONFIG_K as u8);
+        Ok(ScalarValue::Binary(Some(
+            new_hll_sketch(lg_config_k)?.serialize(),
+        )))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -101,9 +131,18 @@ impl AggregateUDFImpl for HllUnionAgg {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        validate_hll_binary_agg_types("hll_union_agg", arg_types)?;
-        Ok(DataType::Binary)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let arg_types: Vec<DataType> = arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        validate_hll_binary_agg_types("hll_union_agg", &arg_types)?;
+        Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
+    }
+
+    fn default_value(&self, _data_type: &DataType) -> Result<ScalarValue> {
+        Ok(ScalarValue::Binary(Some(empty_hll_union_bytes()?)))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -329,13 +368,17 @@ fn resolve_allow_different_lg_config_k(
 }
 
 fn validate_hll_sketch_agg_types(function_name: &str, arg_types: &[DataType]) -> Result<()> {
-    if !(1..=2).contains(&arg_types.len()) {
-        return exec_err!(
-            "{function_name} requires 1 or 2 arguments, got {}",
-            arg_types.len()
-        );
-    }
-    match &arg_types[0] {
+    let (input, lg_config_k) = match arg_types {
+        [input] => (input, None),
+        [input, lg_config_k] => (input, Some(lg_config_k)),
+        _ => {
+            return exec_err!(
+                "{function_name} requires 1 or 2 arguments, got {}",
+                arg_types.len()
+            );
+        }
+    };
+    match input {
         DataType::Int32
         | DataType::Int64
         | DataType::Binary
@@ -347,32 +390,35 @@ fn validate_hll_sketch_agg_types(function_name: &str, arg_types: &[DataType]) ->
             return exec_err!("{function_name} does not support input type {data_type}");
         }
     }
-    if arg_types.len() == 2 && !matches!(arg_types[1], DataType::Int32 | DataType::Int64) {
+    if let Some(lg_config_k) = lg_config_k
+        && !matches!(lg_config_k, DataType::Int32 | DataType::Int64)
+    {
         return exec_err!(
-            "{function_name} requires an integer lgConfigK argument, got {}",
-            arg_types[1]
+            "{function_name} requires an integer lgConfigK argument, got {lg_config_k}"
         );
     }
     Ok(())
 }
 
 fn validate_hll_binary_agg_types(function_name: &str, arg_types: &[DataType]) -> Result<()> {
-    if !(1..=2).contains(&arg_types.len()) {
-        return exec_err!(
-            "{function_name} requires 1 or 2 arguments, got {}",
-            arg_types.len()
-        );
+    let (input, allow_different) = match arg_types {
+        [input] => (input, None),
+        [input, allow_different] => (input, Some(allow_different)),
+        _ => {
+            return exec_err!(
+                "{function_name} requires 1 or 2 arguments, got {}",
+                arg_types.len()
+            );
+        }
+    };
+    if !matches!(input, DataType::Binary | DataType::Null) {
+        return exec_err!("{function_name} requires a binary sketch argument, got {input}");
     }
-    if !matches!(arg_types[0], DataType::Binary | DataType::Null) {
+    if let Some(allow_different) = allow_different
+        && !matches!(allow_different, DataType::Boolean)
+    {
         return exec_err!(
-            "{function_name} requires a binary sketch argument, got {}",
-            arg_types[0]
-        );
-    }
-    if arg_types.len() == 2 && !matches!(arg_types[1], DataType::Boolean) {
-        return exec_err!(
-            "{function_name} requires a boolean allowDifferentLgConfigK argument, got {}",
-            arg_types[1]
+            "{function_name} requires a boolean allowDifferentLgConfigK argument, got {allow_different}"
         );
     }
     Ok(())

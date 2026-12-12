@@ -14,6 +14,7 @@ use datafusion::logical_expr::{
     WindowUDFImpl,
 };
 use datafusion::scalar::ScalarValue;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 pub fn spark_first_value_udwf(ignore_nulls: bool) -> Arc<WindowUDF> {
     Arc::new(WindowUDF::from(FirstLastValue::first(ignore_nulls)))
@@ -88,17 +89,11 @@ impl WindowUDFImpl for FirstLastValue {
     }
 
     fn field(&self, field_args: WindowUDFFieldArgs) -> Result<FieldRef> {
-        let input_field = field_args
-            .input_fields()
-            .first()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(Field::new(field_args.name(), DataType::Null, true)));
-        Ok(input_field
-            .as_ref()
-            .clone()
-            .with_name(field_args.name())
-            .with_nullable(true)
-            .into())
+        let field = match field_args.input_fields().first() {
+            Some(input_field) => field_with_type_metadata(field_args.name(), input_field, true),
+            None => Field::new(field_args.name(), DataType::Null, true),
+        };
+        Ok(Arc::new(field))
     }
 
     fn reverse_expr(&self) -> ReversedUDWF {

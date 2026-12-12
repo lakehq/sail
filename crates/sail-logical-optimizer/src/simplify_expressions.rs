@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use datafusion::optimizer::simplify_expressions::SimplifyExpressions as DataFusionSimplifyExpressions;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, Result, ScalarValue};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::merge_schema;
-use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, lit};
+use datafusion_expr::{
+    AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, WindowFunctionDefinition,
+    lit,
+};
+use sail_function::aggregate::count_min_sketch::CountMinSketch;
+use sail_function::aggregate::hll_sketch::HllSketchAgg;
+use sail_function::sketch::DEFAULT_HLL_LG_CONFIG_K as DEFAULT_LG_CONFIG_K;
 
 use crate::nested_cast::rewrite_plan_casts;
 
@@ -79,8 +87,125 @@ impl OptimizerRule for SimplifyExpressions {
                         rewrite(expr)
                     }
                 })
-            })
+            })?
+            .transform_data(bind_sketch_aggregate_configs)
     }
+}
+
+fn is_unbound_sketch_udaf(func: &AggregateUDF) -> bool {
+    func.inner()
+        .downcast_ref::<CountMinSketch>()
+        .is_some_and(|udaf| udaf.config().is_none())
+        || func
+            .inner()
+            .downcast_ref::<HllSketchAgg>()
+            .is_some_and(|udaf| udaf.lg_config_k().is_none())
+}
+
+fn bind_sketch_udaf(func: &AggregateUDF, args: &[Expr]) -> Option<Arc<AggregateUDF>> {
+    if let Some(udaf) = func.inner().downcast_ref::<CountMinSketch>()
+        && udaf.config().is_none()
+    {
+        let [_value, eps_expr, conf_expr, seed_expr] = args else {
+            return None;
+        };
+        let Expr::Literal(ScalarValue::Float64(Some(eps)), _) = eps_expr else {
+            return None;
+        };
+        let Expr::Literal(ScalarValue::Float64(Some(confidence)), _) = conf_expr else {
+            return None;
+        };
+        let seed = match seed_expr {
+            Expr::Literal(ScalarValue::Int32(Some(seed)), _) => *seed,
+            Expr::Literal(ScalarValue::Int64(Some(seed)), _) => *seed as i32,
+            _ => return None,
+        };
+        CountMinSketch::validate_config(*eps, *confidence).ok()?;
+        return Some(Arc::new(AggregateUDF::from(CountMinSketch::with_config(
+            *eps,
+            *confidence,
+            seed,
+        ))));
+    }
+    if let Some(udaf) = func.inner().downcast_ref::<HllSketchAgg>()
+        && udaf.lg_config_k().is_none()
+    {
+        let lg_config_k = match args {
+            [_value] => HllSketchAgg::validate_lg_config_k(DEFAULT_LG_CONFIG_K).ok()?,
+            [_value, lg_k_expr] => {
+                let value = match lg_k_expr {
+                    Expr::Literal(ScalarValue::Int32(Some(v)), _) => *v,
+                    Expr::Literal(ScalarValue::Int64(Some(v)), _) => i32::try_from(*v).ok()?,
+                    _ => return None,
+                };
+                HllSketchAgg::validate_lg_config_k(value).ok()?
+            }
+            _ => return None,
+        };
+        return Some(Arc::new(AggregateUDF::from(
+            HllSketchAgg::with_lg_config_k(lg_config_k),
+        )));
+    }
+    None
+}
+
+fn bind_sketch_expr(expr: Expr) -> Result<Transformed<Expr>> {
+    match expr {
+        Expr::AggregateFunction(mut agg) => {
+            if let Some(bound) = bind_sketch_udaf(&agg.func, &agg.params.args) {
+                agg.func = bound;
+                Ok(Transformed::yes(Expr::AggregateFunction(agg)))
+            } else {
+                Ok(Transformed::no(Expr::AggregateFunction(agg)))
+            }
+        }
+        Expr::WindowFunction(mut window) => {
+            if let WindowFunctionDefinition::AggregateUDF(ref func) = window.fun
+                && let Some(bound) = bind_sketch_udaf(func, &window.params.args)
+            {
+                window.fun = WindowFunctionDefinition::AggregateUDF(bound);
+                Ok(Transformed::yes(Expr::WindowFunction(window)))
+            } else {
+                Ok(Transformed::no(Expr::WindowFunction(window)))
+            }
+        }
+        other => Ok(Transformed::no(other)),
+    }
+}
+
+fn bind_sketch_aggregate_configs(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let mut candidate = false;
+    plan.apply_expressions(|expr| {
+        candidate = expr.exists(|expr| match expr {
+            Expr::AggregateFunction(agg) => Ok(is_unbound_sketch_udaf(&agg.func)),
+            Expr::WindowFunction(window) => match &window.fun {
+                WindowFunctionDefinition::AggregateUDF(func) => Ok(is_unbound_sketch_udaf(func)),
+                _ => Ok(false),
+            },
+            _ => Ok(false),
+        })?;
+        Ok(if candidate {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if !candidate {
+        return Ok(Transformed::no(plan));
+    }
+    let names = NamePreserver::new(&plan);
+    let rewrite = |expr: Expr| {
+        let name = names.save(&expr);
+        expr.transform_up(bind_sketch_expr)
+            .map(|result| result.update_data(|expr| name.restore(expr)))
+    };
+    plan.map_expressions(|expr| {
+        if matches!(expr, Expr::GroupingSet(_)) {
+            expr.map_children(rewrite)
+        } else {
+            rewrite(expr)
+        }
+    })
 }
 
 fn unwrap_comparison(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
@@ -361,6 +486,144 @@ mod tests {
         let ordinary = unwrap_comparison(ordinary, &schema)?;
         assert!(ordinary.transformed);
         assert!(!physical(&ordinary.data)?.nullable(schema.as_arrow())?);
+        Ok(())
+    }
+
+    #[test]
+    fn binds_count_min_sketch_and_hll_sketch_configs() -> Result<()> {
+        use datafusion::optimizer::OptimizerContext;
+        use datafusion_expr::{EmptyRelation, LogicalPlanBuilder};
+
+        let table = EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(schema(DataType::Int64)?),
+        };
+        let cms_agg = AggregateUDF::from(CountMinSketch::new()).call(vec![
+            col("x"),
+            lit(0.1_f64) + lit(0.1_f64),
+            lit(0.95_f64),
+            lit(42_i32),
+        ]);
+        let hll_agg = AggregateUDF::from(HllSketchAgg::new()).call(vec![col("x"), lit(14_i32)]);
+        let hll_default_agg = AggregateUDF::from(HllSketchAgg::new()).call(vec![col("x")]);
+        let invalid_cms = AggregateUDF::from(CountMinSketch::new()).call(vec![
+            col("x"),
+            lit(-0.1_f64),
+            lit(0.95_f64),
+            lit(42_i32),
+        ]);
+        let invalid_hll = AggregateUDF::from(HllSketchAgg::new()).call(vec![col("x"), lit(99_i32)]);
+
+        let agg_plan = LogicalPlanBuilder::from(LogicalPlan::EmptyRelation(table.clone()))
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![cms_agg, hll_agg, hll_default_agg, invalid_cms, invalid_hll],
+            )?
+            .build()?;
+        let optimized = SimplifyExpressions::default()
+            .rewrite(agg_plan, &OptimizerContext::new())?
+            .data;
+        let LogicalPlan::Aggregate(agg) = optimized else {
+            return datafusion_common::internal_err!("expected Aggregate plan");
+        };
+        let funcs: Vec<&AggregateUDF> = agg
+            .aggr_expr
+            .iter()
+            .filter_map(|expr| match expr {
+                Expr::AggregateFunction(f) => Some(f.func.as_ref()),
+                Expr::Alias(alias) => match alias.expr.as_ref() {
+                    Expr::AggregateFunction(f) => Some(f.func.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let cms = funcs[0]
+            .inner()
+            .downcast_ref::<CountMinSketch>()
+            .ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!("expected CountMinSketch")
+            })?;
+        let cfg = cms
+            .config()
+            .ok_or_else(|| datafusion_common::internal_datafusion_err!("expected bound config"))?;
+        assert_eq!(cfg.eps(), 0.2_f64);
+        assert_eq!(cfg.confidence(), 0.95_f64);
+        assert_eq!(cfg.seed(), 42);
+        assert!(matches!(
+            funcs[0].default_value(&DataType::Binary)?,
+            ScalarValue::Binary(Some(bytes)) if !bytes.is_empty()
+        ));
+
+        let hll = funcs[1]
+            .inner()
+            .downcast_ref::<HllSketchAgg>()
+            .ok_or_else(|| datafusion_common::internal_datafusion_err!("expected HllSketchAgg"))?;
+        assert_eq!(hll.lg_config_k(), Some(14));
+
+        let hll_default = funcs[2]
+            .inner()
+            .downcast_ref::<HllSketchAgg>()
+            .ok_or_else(|| datafusion_common::internal_datafusion_err!("expected HllSketchAgg"))?;
+        assert_eq!(hll_default.lg_config_k(), Some(DEFAULT_LG_CONFIG_K as u8));
+
+        let invalid_cms = funcs[3]
+            .inner()
+            .downcast_ref::<CountMinSketch>()
+            .ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!("expected CountMinSketch")
+            })?;
+        assert_eq!(invalid_cms.config(), None);
+
+        let invalid_hll = funcs[4]
+            .inner()
+            .downcast_ref::<HllSketchAgg>()
+            .ok_or_else(|| datafusion_common::internal_datafusion_err!("expected HllSketchAgg"))?;
+        assert_eq!(invalid_hll.lg_config_k(), None);
+
+        // Also verify WindowFunction(AggregateUDF(_)) binding.
+        let win_expr = Expr::WindowFunction(Box::new(datafusion_expr::expr::WindowFunction::new(
+            WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
+                CountMinSketch::new(),
+            ))),
+            vec![col("x"), lit(0.1_f64), lit(0.9_f64), lit(7_i32)],
+        )));
+        let win_plan = LogicalPlanBuilder::from(LogicalPlan::EmptyRelation(table))
+            .window(vec![win_expr])?
+            .build()?;
+        let optimized_win = SimplifyExpressions::default()
+            .rewrite(win_plan, &OptimizerContext::new())?
+            .data;
+        let LogicalPlan::Window(win) = optimized_win else {
+            return datafusion_common::internal_err!("expected Window plan");
+        };
+        let win_cms = match &win.window_expr[0] {
+            Expr::WindowFunction(w) => match &w.fun {
+                WindowFunctionDefinition::AggregateUDF(f) => {
+                    f.inner().downcast_ref::<CountMinSketch>()
+                }
+                _ => None,
+            },
+            Expr::Alias(a) => match a.expr.as_ref() {
+                Expr::WindowFunction(w) => match &w.fun {
+                    WindowFunctionDefinition::AggregateUDF(f) => {
+                        f.inner().downcast_ref::<CountMinSketch>()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+        .ok_or_else(|| {
+            datafusion_common::internal_datafusion_err!("expected Window CountMinSketch")
+        })?;
+        let win_cfg = win_cms.config().ok_or_else(|| {
+            datafusion_common::internal_datafusion_err!("expected bound window config")
+        })?;
+        assert_eq!(win_cfg.eps(), 0.1_f64);
+        assert_eq!(win_cfg.confidence(), 0.9_f64);
+        assert_eq!(win_cfg.seed(), 7);
         Ok(())
     }
 }

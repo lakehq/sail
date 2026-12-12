@@ -25,7 +25,7 @@ use arrow::datatypes::{
 };
 use datafusion_common::cast::{as_list_array, as_primitive_array};
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::{Result, ScalarValue, not_impl_err};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err, not_impl_err};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion_expr::{
@@ -179,8 +179,23 @@ impl AggregateUDFImpl for BitwiseOperation {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        Ok(arg_types[0].clone())
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let [arg] = arg_fields else {
+            return exec_err!(
+                "{} expects 1 argument, got {}",
+                self.name(),
+                arg_fields.len()
+            );
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            arg.data_type().clone(),
+            true,
+        )))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {

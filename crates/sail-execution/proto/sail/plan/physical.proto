@@ -384,6 +384,8 @@ message ExtendedAggregateUdf {
     ArrayAggUdaf array_agg = 6;
     FirstValueUdaf first_value = 7;
     LastValueUdaf last_value = 8;
+    CountMinSketchUdaf count_min_sketch = 9;
+    HllSketchAggUdaf hll_sketch_agg = 10;
   }
 }
 
@@ -401,6 +403,16 @@ message FirstValueUdaf {
 
 message LastValueUdaf {
   bool is_input_pre_ordered = 1;
+}
+
+message CountMinSketchUdaf {
+  optional double eps = 1;
+  optional double confidence = 2;
+  optional int32 seed = 3;
+}
+
+message HllSketchAggUdaf {
+  optional uint32 lg_config_k = 1;
 }
 
 message StandardUdf {}

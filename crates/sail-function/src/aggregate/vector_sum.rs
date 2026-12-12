@@ -9,7 +9,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type};
-use datafusion_common::{Result, ScalarValue, exec_err, plan_err};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
 use ordered_float::OrderedFloat;
@@ -48,13 +48,24 @@ impl AggregateUDFImpl for VectorSum {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if !matches!(arg_types, [DataType::List(field) | DataType::LargeList(field)]
-            if field.data_type() == &DataType::Float32)
-        {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        if !matches!(
+            arg_fields,
+            [field]
+                if matches!(
+                    field.data_type(),
+                    DataType::List(item) | DataType::LargeList(item)
+                        if item.data_type() == &DataType::Float32
+                )
+        ) {
+            let arg_types: Vec<&DataType> = arg_fields.iter().map(|f| f.data_type()).collect();
             return plan_err!("vector_sum expects one ARRAY<FLOAT> argument, got {arg_types:?}");
         }
-        Ok(Self::data_type())
+        Ok(Arc::new(Field::new(self.name(), Self::data_type(), true)))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {

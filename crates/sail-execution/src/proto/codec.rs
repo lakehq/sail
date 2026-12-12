@@ -5840,6 +5840,34 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })) => Ok(Arc::new(AggregateUDF::from(
                 LastValue::with_input_pre_ordered(is_input_pre_ordered),
             ))),
+            Some(UdafKind::CountMinSketch(r#gen::CountMinSketchUdaf {
+                eps,
+                confidence,
+                seed,
+            })) => match (eps, confidence, seed) {
+                (Some(eps), Some(confidence), Some(seed)) => {
+                    CountMinSketch::validate_config(eps, confidence)?;
+                    Ok(Arc::new(AggregateUDF::from(CountMinSketch::with_config(
+                        eps, confidence, seed,
+                    ))))
+                }
+                (None, None, None) => Ok(Arc::new(AggregateUDF::from(CountMinSketch::new()))),
+                _ => plan_err!("CountMinSketchUdaf must specify either all config fields or none"),
+            },
+            Some(UdafKind::HllSketchAgg(r#gen::HllSketchAggUdaf { lg_config_k })) => {
+                let udaf = match lg_config_k {
+                    Some(value) => {
+                        let value = i32::try_from(value).map_err(|_| {
+                            plan_datafusion_err!(
+                                "invalid lg_config_k for HllSketchAggUdaf: {value}"
+                            )
+                        })?;
+                        HllSketchAgg::with_lg_config_k(HllSketchAgg::validate_lg_config_k(value)?)
+                    }
+                    None => HllSketchAgg::new(),
+                };
+                Ok(Arc::new(AggregateUDF::from(udaf)))
+            }
             None => plan_err!("ExtendedAggregateUdf: no UDF found for {name}"),
         }
     }
@@ -5854,10 +5882,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node.inner().is::<BitmapOrAgg>()
             || node.inner().is::<BoolAnd>()
             || node.inner().is::<BoolOr>()
-            || node.inner().is::<CountMinSketch>()
             || node.inner().is::<GroupingId>()
             || node.inner().is::<HistogramNumeric>()
-            || node.inner().is::<HllSketchAgg>()
             || node.inner().is::<HllUnionAgg>()
             || node.inner().is::<Kurtosis>()
             || node.inner().is::<MaxBy>()
@@ -5947,6 +5973,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<LastValue>() {
             UdafKind::LastValue(r#gen::LastValueUdaf {
                 is_input_pre_ordered: func.is_input_pre_ordered(),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<CountMinSketch>() {
+            let (eps, confidence, seed) = match func.config() {
+                Some(config) => (
+                    Some(config.eps()),
+                    Some(config.confidence()),
+                    Some(config.seed()),
+                ),
+                None => (None, None, None),
+            };
+            UdafKind::CountMinSketch(r#gen::CountMinSketchUdaf {
+                eps,
+                confidence,
+                seed,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<HllSketchAgg>() {
+            UdafKind::HllSketchAgg(r#gen::HllSketchAggUdaf {
+                lg_config_k: func.lg_config_k().map(u32::from),
             })
         } else {
             return Ok(());
@@ -8086,6 +8130,46 @@ mod tests {
 
         assert!(decoded.inner().downcast_ref::<VectorSum>().is_some());
         assert_eq!(decoded.name(), "vector_sum");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_sketch_udafs() -> Result<()> {
+        let decoded = round_trip_udaf(AggregateUDF::from(CountMinSketch::new()))?;
+        let cms = decoded
+            .inner()
+            .downcast_ref::<CountMinSketch>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not CountMinSketch"))?;
+        assert_eq!(cms.config(), None);
+
+        let decoded = round_trip_udaf(AggregateUDF::from(CountMinSketch::with_config(
+            0.1, 0.95, 42,
+        )))?;
+        let cms = decoded
+            .inner()
+            .downcast_ref::<CountMinSketch>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not CountMinSketch"))?;
+        let cfg = cms
+            .config()
+            .ok_or_else(|| plan_datafusion_err!("expected bound CountMinSketch config"))?;
+        assert_eq!(cfg.eps(), 0.1);
+        assert_eq!(cfg.confidence(), 0.95);
+        assert_eq!(cfg.seed(), 42);
+
+        let decoded = round_trip_udaf(AggregateUDF::from(HllSketchAgg::new()))?;
+        let hll = decoded
+            .inner()
+            .downcast_ref::<HllSketchAgg>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not HllSketchAgg"))?;
+        assert_eq!(hll.lg_config_k(), None);
+
+        let decoded = round_trip_udaf(AggregateUDF::from(HllSketchAgg::with_lg_config_k(14)))?;
+        let hll = decoded
+            .inner()
+            .downcast_ref::<HllSketchAgg>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not HllSketchAgg"))?;
+        assert_eq!(hll.lg_config_k(), Some(14));
 
         Ok(())
     }

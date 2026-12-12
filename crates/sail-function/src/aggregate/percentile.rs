@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use datafusion::arrow;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion::common::cast::{as_float64_array, as_string_array};
-use datafusion::common::{HashMap, ScalarValue};
+use datafusion::common::{HashMap, ScalarValue, exec_err, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
@@ -72,11 +72,21 @@ impl AggregateUDFImpl for Percentile {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        // Check if second argument is an array (multiple percentiles)
-        let is_array_percentiles = matches!(arg_types.get(1), Some(DataType::List(_)));
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
 
-        let base_type = match &arg_types[0] {
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let Some(first) = arg_fields.first() else {
+            return exec_err!("percentile expects at least 1 argument, got 0");
+        };
+        // Check if second argument is an array (multiple percentiles)
+        let is_array_percentiles = matches!(
+            arg_fields.get(1).map(|f| f.data_type()),
+            Some(DataType::List(_))
+        );
+
+        let base_type = match first.data_type() {
             DataType::Utf8 => DataType::Utf8,
             DataType::Utf8View => DataType::Utf8View,
             DataType::LargeUtf8 => DataType::LargeUtf8,
@@ -85,14 +95,14 @@ impl AggregateUDFImpl for Percentile {
             _ => DataType::Float64,
         };
 
-        // If percentiles is an array, return List of base_type
-        if is_array_percentiles {
-            Ok(DataType::List(Arc::new(Field::new(
-                "item", base_type, true,
-            ))))
+        // If percentiles is an array, return List of base_type with non-nullable elements
+        // (matching Spark `ArrayType(resultType, containsNull = false)`).
+        let data_type = if is_array_percentiles {
+            DataType::List(Arc::new(Field::new_list_field(base_type, false)))
         } else {
-            Ok(base_type)
-        }
+            base_type
+        };
+        Ok(Arc::new(Field::new(self.name(), data_type, true)))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -431,7 +441,7 @@ impl Accumulator for MultiNumericPercentileAccumulator {
             // Return NULL list
             return Ok(ScalarValue::new_null_list(
                 DataType::Float64,
-                true,
+                false,
                 1, // field_count
             ));
         }
@@ -444,9 +454,10 @@ impl Accumulator for MultiNumericPercentileAccumulator {
             results.push(ScalarValue::Float64(result));
         }
 
-        Ok(ScalarValue::List(ScalarValue::new_list_nullable(
+        Ok(ScalarValue::List(ScalarValue::new_list(
             &results,
             &DataType::Float64,
+            false,
         )))
     }
 
@@ -765,7 +776,7 @@ impl Accumulator for MultiStringPercentileAccumulator {
             // Return NULL list
             return Ok(ScalarValue::new_null_list(
                 self.data_type.clone(),
-                true,
+                false,
                 1, // field_count
             ));
         }
@@ -783,9 +794,10 @@ impl Accumulator for MultiStringPercentileAccumulator {
             results.push(scalar);
         }
 
-        Ok(ScalarValue::List(ScalarValue::new_list_nullable(
+        Ok(ScalarValue::List(ScalarValue::new_list(
             &results,
             &self.data_type,
+            false,
         )))
     }
 
@@ -1385,7 +1397,7 @@ impl Accumulator for MultiIntervalPercentileAccumulator {
             // Return NULL list
             return Ok(ScalarValue::new_null_list(
                 self.data_type.clone(),
-                true,
+                false,
                 1, // field_count
             ));
         }
@@ -1429,9 +1441,10 @@ impl Accumulator for MultiIntervalPercentileAccumulator {
             }
         }
 
-        Ok(ScalarValue::List(ScalarValue::new_list_nullable(
+        Ok(ScalarValue::List(ScalarValue::new_list(
             &results,
             &self.data_type,
+            false,
         )))
     }
 
