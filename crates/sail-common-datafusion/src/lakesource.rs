@@ -30,6 +30,13 @@ pub enum TableMetadataRequest {
     Schema { extended: bool },
     ListColumns,
     Definition,
+    ShowCreate,
+}
+
+impl TableMetadataRequest {
+    pub fn is_definition(self) -> bool {
+        matches!(self, Self::Definition | Self::ShowCreate)
+    }
 }
 
 /// Metadata about an existing lake source needed during logical planning.
@@ -39,6 +46,8 @@ pub struct LakeSourceMetadata {
     pub properties: Vec<(String, String)>,
     /// Authoritative partitioning when available, including `Some(vec![])` for unpartitioned tables.
     pub partition_by: Option<Vec<CatalogPartitionField>>,
+    /// Ordered logical paths for SHOW CREATE. An empty list represents CLUSTER BY NONE.
+    pub cluster_by: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -448,6 +457,7 @@ pub trait LakeSource: DataSource {
         info: SourceInfo,
     ) -> Result<LakeSourceMetadata> {
         Ok(LakeSourceMetadata {
+            cluster_by: None,
             schema: self.infer_schema(ctx, info).await?,
             properties: vec![],
             partition_by: None,

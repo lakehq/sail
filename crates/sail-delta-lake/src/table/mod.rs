@@ -372,6 +372,7 @@ pub async fn infer_delta_logical_metadata(
     };
     let properties = snapshot_table_properties(snapshot.as_ref());
     Ok(LakeSourceMetadata {
+        cluster_by: None,
         schema,
         properties,
         partition_by: Some(identity_partition_fields(

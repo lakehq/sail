@@ -409,8 +409,7 @@ impl LakeSource for IcebergLakeSource {
             lakehouse_table.is_none() && request == TableMetadataRequest::Properties;
         if !path_properties
             && !lakehouse_table.as_ref().is_some_and(|c| {
-                request == TableMetadataRequest::Definition
-                    || c.pointer == MetadataPointerAuthority::CatalogPropertyCas
+                request.is_definition() || c.pointer == MetadataPointerAuthority::CatalogPropertyCas
             })
         {
             return Ok(None);
@@ -432,10 +431,11 @@ impl LakeSource for IcebergLakeSource {
             (ArrowSchema::empty(), None)
         };
         Ok(Some(LakeSourceMetadata {
+            cluster_by: None,
             schema: Arc::new(schema),
             properties: if path_properties {
                 metadata.properties.clone().into_iter().collect()
-            } else if request == TableMetadataRequest::Definition {
+            } else if request.is_definition() {
                 metadata
                     .properties
                     .iter()
@@ -476,6 +476,7 @@ impl LakeSource for IcebergLakeSource {
         })?;
         let partition_by = partition_columns_from_table_metadata(table.metadata())?;
         Ok(LakeSourceMetadata {
+            cluster_by: None,
             schema: Arc::new(iceberg_schema_to_arrow(current_schema)?),
             properties: vec![],
             partition_by: Some(partition_by),

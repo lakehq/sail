@@ -1429,9 +1429,15 @@ impl CatalogCommand {
                     Some(view) => view,
                     None => manager.get_catalog_table_or_view(&table).await?,
                 };
-                hydrate_show_create_definition(ctx, manager, &mut table_status, case_sensitive)
-                    .await?;
-                let ddl = format_show_create_table(&table_status, as_serde, &redaction.compile()?)?;
+                let cluster_by =
+                    hydrate_show_create_definition(ctx, manager, &mut table_status, case_sensitive)
+                        .await?;
+                let ddl = format_show_create_table(
+                    &table_status,
+                    cluster_by.as_deref(),
+                    as_serde,
+                    &redaction.compile()?,
+                )?;
                 let serializer = ArrowSerializer::default();
                 serializer.build_record_batch(&[ShowCreateTableRow {
                     createtab_stmt: ddl,
@@ -1932,6 +1938,8 @@ async fn validate_local_purge(ctx: &TaskContext, kind: &TableKind) -> CatalogRes
     Ok(())
 }
 
+type ClusteringColumns = Vec<Vec<String>>;
+
 /// SHOW CREATE only renders explicitly declared protocol properties. CREATE TABLE
 /// LIKE also needs the effective protocol of a source registered by location.
 async fn hydrate_show_create_definition(
@@ -1939,12 +1947,12 @@ async fn hydrate_show_create_definition(
     manager: &CatalogManager,
     status: &mut sail_common_datafusion::catalog::TableStatus,
     case_sensitive: bool,
-) -> CatalogResult<()> {
+) -> CatalogResult<Option<ClusteringColumns>> {
     let TableKind::Table {
         format, properties, ..
     } = &status.kind
     else {
-        return Ok(());
+        return Ok(None);
     };
     let is_delta = format.eq_ignore_ascii_case("delta");
     let is_iceberg = format.eq_ignore_ascii_case("iceberg");
@@ -1960,13 +1968,21 @@ async fn hydrate_show_create_definition(
         .filter(|(key, _)| is_synthetic(key))
         .map(|(key, _)| key.clone())
         .collect();
-    hydrate_table_definition(ctx, manager, status, case_sensitive).await?;
+    let cluster_by = hydrate_table_metadata(
+        ctx,
+        manager,
+        status,
+        TableMetadataRequest::ShowCreate,
+        false,
+        case_sensitive,
+    )
+    .await?;
     if let TableKind::Table { properties, .. } = &mut status.kind {
         properties.retain(|(key, _)| {
             !is_synthetic(key) || declared.iter().any(|k| k.eq_ignore_ascii_case(key))
         });
     }
-    Ok(())
+    Ok(cluster_by)
 }
 
 /// Resolve named sources through the catalog and path sources directly from the Delta log.
@@ -1988,7 +2004,15 @@ pub async fn resolve_table_like_source(
         } else {
             manager.get_catalog_table_or_view(source).await?
         };
-        hydrate_table_definition(ctx, manager, &mut status, case_sensitive).await?;
+        hydrate_table_metadata(
+            ctx,
+            manager,
+            &mut status,
+            TableMetadataRequest::Definition,
+            false,
+            case_sensitive,
+        )
+        .await?;
         return Ok(status.kind);
     };
     let metadata = ctx
@@ -2019,25 +2043,6 @@ pub async fn resolve_table_like_source(
     };
     apply_table_definition_metadata(&mut status, metadata, case_sensitive);
     Ok(status.kind)
-}
-
-/// Read the current definition for SHOW CREATE and CREATE TABLE LIKE. A path write can
-/// evolve the schema, partitioning or properties without updating the catalog's copy.
-async fn hydrate_table_definition(
-    ctx: &TaskContext,
-    manager: &CatalogManager,
-    status: &mut sail_common_datafusion::catalog::TableStatus,
-    case_sensitive: bool,
-) -> CatalogResult<()> {
-    hydrate_table_metadata(
-        ctx,
-        manager,
-        status,
-        TableMetadataRequest::Definition,
-        false,
-        case_sensitive,
-    )
-    .await
 }
 
 fn apply_table_definition_metadata(
@@ -2088,7 +2093,8 @@ async fn hydrate_lakehouse_table_metadata(
         only_if_columns_empty,
         false,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 async fn hydrate_table_metadata(
@@ -2098,7 +2104,7 @@ async fn hydrate_table_metadata(
     request: TableMetadataRequest,
     only_if_columns_empty: bool,
     case_sensitive: bool,
-) -> CatalogResult<()> {
+) -> CatalogResult<Option<ClusteringColumns>> {
     let include_columns = request != TableMetadataRequest::Properties;
     let TableKind::Table {
         columns,
@@ -2109,13 +2115,12 @@ async fn hydrate_table_metadata(
         ..
     } = &table_status.kind
     else {
-        return Ok(());
+        return Ok(None);
     };
-    let infer_file_schema = request == TableMetadataRequest::Definition
-        && columns.is_empty()
-        && !is_lakehouse_format(format);
+    let infer_file_schema =
+        request.is_definition() && columns.is_empty() && !is_lakehouse_format(format);
     if !is_lakehouse_format(format) && !infer_file_schema {
-        return Ok(());
+        return Ok(None);
     }
     let table: Vec<_> = table_status
         .catalog
@@ -2125,23 +2130,23 @@ async fn hydrate_table_metadata(
         .cloned()
         .collect();
     let use_iceberg_metadata = format.eq_ignore_ascii_case("iceberg")
-        && (request == TableMetadataRequest::Definition
+        && (request.is_definition()
             || manager.has_lakehouse_capability(
                 &table,
                 crate::lakehouse::LakehouseCapability::IcebergTableDisplay,
             )?);
     if !use_iceberg_metadata && (!include_columns || (only_if_columns_empty && !columns.is_empty()))
     {
-        return Ok(());
+        return Ok(None);
     }
     let Ok(registry) = ctx.extension::<DataSourceRegistry>() else {
-        return Ok(());
+        return Ok(None);
     };
     let lake_source = registry
         .get_lake_source_if_supported(format)
         .map_err(|e| CatalogError::External(e.to_string()))?;
     if lake_source.is_none() && !infer_file_schema {
-        return Ok(());
+        return Ok(None);
     }
     let resolved = manager
         .resolve_lakehouse_table_status(&table, table_status, LakehouseOperation::Read)
@@ -2153,7 +2158,7 @@ async fn hydrate_table_metadata(
                 | sail_common_datafusion::catalog::MetadataPointerAuthority::DeltaRatifiedCommits
         )
     {
-        return Ok(());
+        return Ok(None);
     }
     install_table_storage_credentials(ctx, &table, &resolved, resolved.initial_credentials.clone())
         .await?;
@@ -2187,9 +2192,10 @@ async fn hydrate_table_metadata(
         };
         let Some((schema, partitions)) = source.infer_file_table_schema(&session, info).await?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let metadata = LakeSourceMetadata {
+            cluster_by: None,
             schema,
             properties: vec![],
             partition_by: Some(sail_common_datafusion::catalog::identity_partition_fields(
@@ -2202,7 +2208,7 @@ async fn hydrate_table_metadata(
             false,
             case_sensitive,
         );
-        return Ok(());
+        return Ok(None);
     };
     let pointer = sail_common_datafusion::catalog::managed::metadata_location_value(
         resolved
@@ -2212,16 +2218,17 @@ async fn hydrate_table_metadata(
             .map(|(key, value)| (key.as_str(), value.as_str())),
     )
     .map(str::to_owned);
-    let Some(metadata) = lake_source
+    let Some(mut metadata) = lake_source
         .infer_table_metadata(ctx, location, Some(resolved.execution), pointer, request)
         .await
         .map_err(|e| CatalogError::External(e.to_string()))?
     else {
-        return Ok(());
+        return Ok(None);
     };
-    if request == TableMetadataRequest::Definition {
+    if request.is_definition() {
+        let cluster_by = metadata.cluster_by.take();
         apply_table_definition_metadata(table_status, metadata, case_sensitive);
-        return Ok(());
+        return Ok(cluster_by);
     }
     if !use_iceberg_metadata {
         let refresh_properties = matches!(request, TableMetadataRequest::Schema { extended: true })
@@ -2232,7 +2239,7 @@ async fn hydrate_table_metadata(
             refresh_properties,
             false,
         );
-        return Ok(());
+        return Ok(None);
     }
     let TableKind::Table {
         columns,
@@ -2242,7 +2249,7 @@ async fn hydrate_table_metadata(
         ..
     } = &mut table_status.kind
     else {
-        return Ok(());
+        return Ok(None);
     };
     *comment = metadata
         .properties
@@ -2254,7 +2261,7 @@ async fn hydrate_table_metadata(
         .retain(|(key, _)| sail_common_datafusion::catalog::display::is_user_table_property(key));
     properties.sort();
     if !include_columns {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(inferred) = metadata.partition_by {
         *partition_by = inferred;
@@ -2290,7 +2297,7 @@ async fn hydrate_table_metadata(
             is_cluster: false,
         })
         .collect();
-    Ok(())
+    Ok(None)
 }
 
 async fn materialize_lake_source_create_metadata(
@@ -2780,6 +2787,7 @@ fn format_sql_property_list(
 
 fn format_show_create_table(
     status: &sail_common_datafusion::catalog::TableStatus,
+    cluster_by: Option<&[Vec<String>]>,
     as_serde: bool,
     redactor: &PropertyRedactor,
 ) -> CatalogResult<String> {
@@ -2900,6 +2908,23 @@ fn format_show_create_table(
                     .collect::<Vec<_>>()
                     .join(", ");
                 ddl.push_str(&format!("PARTITIONED BY ({parts})\n"));
+            }
+            if let Some(cluster_by) = cluster_by {
+                if cluster_by.is_empty() {
+                    ddl.push_str("CLUSTER BY NONE\n");
+                } else {
+                    let paths = cluster_by
+                        .iter()
+                        .map(|path| {
+                            path.iter()
+                                .map(|part| quote_sql_ident(part))
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ddl.push_str(&format!("CLUSTER BY ({paths})\n"));
+                }
             }
             if let Some(bucket_by) = bucket_by {
                 let cols = bucket_by
@@ -4604,6 +4629,7 @@ mod tests {
                     Field::new("dt", DataType::Utf8, true),
                 ]));
                 Ok(Some(LakeSourceMetadata {
+                    cluster_by: None,
                     schema,
                     properties: vec![],
                     partition_by: Some(vec![CatalogPartitionField {
@@ -4992,7 +5018,7 @@ mod tests {
         };
 
         let redactor = PropertyRedaction::default().compile()?;
-        let ddl = format_show_create_table(&managed_table, false, &redactor)?;
+        let ddl = format_show_create_table(&managed_table, None, false, &redactor)?;
         assert!(ddl.contains("CREATE TABLE `sail`.`default`.`events`"));
         assert!(ddl.contains("`id` BIGINT NOT NULL COMMENT 'primary key'"));
         assert!(ddl.contains(
@@ -5008,7 +5034,7 @@ mod tests {
         assert!(ddl.contains("'custom.prop' = 'val'"));
 
         assert!(matches!(
-            format_show_create_table(&managed_table, true, &redactor),
+            format_show_create_table(&managed_table, None, true, &redactor),
             Err(CatalogError::NotSupported(_))
         ));
 
@@ -5036,12 +5062,12 @@ mod tests {
             },
             catalog_metadata: vec![],
         };
-        let view_ddl = format_show_create_table(&view, false, &redactor)?;
+        let view_ddl = format_show_create_table(&view, None, false, &redactor)?;
         assert!(view_ddl.contains("CREATE VIEW `sail`.`default`.`v_events`"));
         assert!(view_ddl.contains("COMMENT 'my view'"));
         assert!(view_ddl.contains("AS SELECT id FROM events"));
         assert!(matches!(
-            format_show_create_table(&view, true, &redactor),
+            format_show_create_table(&view, None, true, &redactor),
             Err(CatalogError::NotSupported(_))
         ));
 

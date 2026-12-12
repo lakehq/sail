@@ -474,7 +474,7 @@ impl LakeSource for DeltaLakeSource {
         let schema =
             crate::datasource::df_logical_schema(snapshot, &None, &None, &None, &None, None)?;
         let mut properties = table.get_properties()?;
-        if request == TableMetadataRequest::Definition {
+        if request.is_definition() {
             // Copy the logical configuration. The new table assigns its own
             // column and row identities and has a separate commit history.
             let catalog_protocol = lakehouse_table
@@ -498,7 +498,17 @@ impl LakeSource for DeltaLakeSource {
                 properties.push(("comment".to_string(), description.to_string()));
             }
         }
+        let cluster_by = if request == TableMetadataRequest::ShowCreate
+            && crate::clustering::is_liquid_clustered(snapshot)
+        {
+            Some(crate::clustering::extract_logical_clustering_columns(
+                snapshot,
+            )?)
+        } else {
+            None
+        };
         Ok(Some(LakeSourceMetadata {
+            cluster_by,
             schema,
             properties,
             partition_by: Some(sail_common_datafusion::catalog::identity_partition_fields(

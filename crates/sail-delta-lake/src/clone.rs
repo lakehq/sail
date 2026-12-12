@@ -130,6 +130,7 @@ pub(crate) async fn prepare(
             return Ok(LakeSourceClone {
                 metrics: None,
                 metadata: LakeSourceMetadata {
+                    cluster_by: None,
                     schema: old.logical_arrow_schema()?,
                     properties: old
                         .metadata()
@@ -198,6 +199,7 @@ pub(crate) async fn prepare(
         .map(|old| old.protocol().merge_upgrade_requirements(source.protocol()))
         .unwrap_or_else(|| source.protocol().clone());
     let result_metadata = LakeSourceMetadata {
+        cluster_by: None,
         schema: source.logical_arrow_schema()?,
         properties: metadata
             .configuration()
