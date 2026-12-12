@@ -674,6 +674,86 @@ pub fn cast_catalog_partition_value(
     }
 }
 
+fn interval_partition_qualifier(field: &Field) -> Result<spec::SparkIntervalMetadata> {
+    match field.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY) {
+        Some(metadata) => spec::SparkIntervalMetadata::from_json(metadata)
+            .map_err(|e| plan_datafusion_err!("{e}")),
+        None if matches!(field.data_type(), DataType::Duration(_)) => {
+            Ok(spec::SparkIntervalMetadata::DayTime {
+                start_field: spec::DayTimeIntervalField::Day,
+                end_field: spec::DayTimeIntervalField::Second,
+            })
+        }
+        None => Ok(spec::SparkIntervalMetadata::YearMonth {
+            start_field: spec::YearMonthIntervalField::Year,
+            end_field: spec::YearMonthIntervalField::Month,
+        }),
+    }
+}
+
+fn parse_interval_partition_value(
+    value: &str,
+    qualifier: spec::SparkIntervalMetadata,
+) -> Result<ScalarValue> {
+    match parse_interval_with_qualifier(value, qualifier) {
+        Ok(IntervalValue::YearMonth { months, .. }) => {
+            Ok(ScalarValue::IntervalYearMonth(Some(months)))
+        }
+        Ok(IntervalValue::Microsecond { microseconds, .. }) => {
+            Ok(ScalarValue::DurationMicrosecond(Some(microseconds)))
+        }
+        Err(e) => plan_err!("invalid interval partition value {value}: {e}"),
+        _ => plan_err!("unexpected interval partition value: {value}"),
+    }
+}
+
+/// Spark interval casts have stricter lexical rules than SQL literals and directory values.
+pub fn cast_interval_partition_value(value: &str, field: &Field) -> Result<ScalarValue> {
+    use spec::DayTimeIntervalField::{Day, Hour, Minute, Second};
+
+    #[expect(clippy::expect_used)]
+    static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i-u)^INTERVAL\s+[+-]?'([+0-9.: -]+)'\s+(?:YEAR|MONTH|DAY|HOUR|MINUTE|SECOND)",
+            r"(?:\s+TO\s+(?:MONTH|HOUR|MINUTE|SECOND))?$",
+        ))
+        .expect("valid interval literal pattern")
+    });
+    #[expect(clippy::expect_used)]
+    static YEAR_MONTH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[+-]?[0-9]+(?:-[0-9]+)?$").expect("valid year-month pattern")
+    });
+    #[expect(clippy::expect_used)]
+    static DAY_TIME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[+-]?([0-9]{1,13})(?: [0-9]{1,2})?(?::[0-9]{1,2}){0,2}(?:\.[0-9]{1,9})?$")
+            .expect("valid day-time pattern")
+    });
+
+    let qualifier = interval_partition_qualifier(field)?;
+    let value = value.trim_matches(|c: char| c == ' ' || c.is_ascii_control());
+    let body = LITERAL
+        .captures(value)
+        .and_then(|c| c.get(1))
+        .map_or(value, |m| m.as_str());
+    // The qualified parser below checks the exact units, field count and numeric ranges.
+    let valid = match qualifier {
+        spec::SparkIntervalMetadata::YearMonth { .. } => YEAR_MONTH.is_match(body),
+        spec::SparkIntervalMetadata::DayTime { start_field, .. } => {
+            let limit = match start_field {
+                Day => 9,
+                Hour => 10,
+                Minute => 12,
+                Second => 13,
+            };
+            DAY_TIME.captures(body).is_some_and(|c| c[1].len() <= limit)
+        }
+    };
+    if !valid {
+        return plan_err!("invalid interval partition value: {value}");
+    }
+    parse_interval_partition_value(value, qualifier)
+}
+
 // Spark also accepts case-insensitive special values in casts from strings.
 fn catalog_float_literal(value: &str) -> &str {
     let value = value.trim_matches(|c| c <= ' ');
@@ -939,30 +1019,7 @@ fn parse_text_partition_value(
             literal.cast_to(ty).or_else(|_| ScalarValue::try_from(ty))
         }
         DataType::Interval(IntervalUnit::YearMonth) | DataType::Duration(TimeUnit::Microsecond) => {
-            let qualifier = match field.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY) {
-                Some(metadata) => spec::SparkIntervalMetadata::from_json(metadata)
-                    .map_err(|e| plan_datafusion_err!("{e}"))?,
-                None if matches!(ty, DataType::Duration(_)) => {
-                    spec::SparkIntervalMetadata::DayTime {
-                        start_field: spec::DayTimeIntervalField::Day,
-                        end_field: spec::DayTimeIntervalField::Second,
-                    }
-                }
-                None => spec::SparkIntervalMetadata::YearMonth {
-                    start_field: spec::YearMonthIntervalField::Year,
-                    end_field: spec::YearMonthIntervalField::Month,
-                },
-            };
-            match parse_interval_with_qualifier(value, qualifier) {
-                Ok(IntervalValue::YearMonth { months, .. }) => {
-                    Ok(ScalarValue::IntervalYearMonth(Some(months)))
-                }
-                Ok(IntervalValue::Microsecond { microseconds, .. }) => {
-                    Ok(ScalarValue::DurationMicrosecond(Some(microseconds)))
-                }
-                Err(e) => plan_err!("invalid interval partition value {value}: {e}"),
-                _ => plan_err!("unexpected interval partition value: {value}"),
-            }
+            parse_interval_partition_value(value, interval_partition_qualifier(field)?)
         }
         DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) => {
             let qualifier = spec::SparkIntervalMetadata::DayTime {

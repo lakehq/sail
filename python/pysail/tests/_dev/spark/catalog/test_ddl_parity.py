@@ -1107,17 +1107,31 @@ def test_truncate_valid_partition_literals(spark, managed_db, data_type, value, 
 
 @pytest.mark.parametrize("policy", ["ANSI", "STRICT", "LEGACY"])
 @pytest.mark.parametrize(
-    ("qualifier", "literal", "other"),
+    ("qualifier", "literal", "other", "valid", "malformed"),
     [
-        ("YEAR TO MONTH", "1-2", "1-3"),
-        ("DAY TO SECOND", "1 01:02:03", "1 01:02:04"),
-        ("MONTH", "1", "12"),
-        ("HOUR", "1", "0"),
-        ("HOUR TO MINUTE", "13:05", "13:06"),
-        ("SECOND", "1", "0.000001"),
+        ("YEAR TO MONTH", "1-2", "1-3", "1-002", ("INTERVAL ' 1-2' YEAR TO MONTH",)),
+        ("MONTH", "1", "12", "1", ("INTERVAL '1' MONTHS",)),
+        ("DAY", "1", "2", "000000001", ("0000000001", "INTERVAL '1' DAYS")),
+        ("HOUR", "1", "0", "0000000001", ("00000000001",)),
+        ("MINUTE", "1", "2", "000000000001", ("0000000000001",)),
+        ("SECOND", "1", "0.000001", "0000000000001.000000999", ("00000000000001", "1.", "1.0000000000")),
+        (
+            "DAY TO SECOND",
+            "1 01:02:03",
+            "1 01:02:04",
+            "+1 1:2:3",
+            ("1 001:02:03", "1 01:002:03", "1 01:02:003", "1  01:02:03", "1\t01:02:03"),
+        ),
+        (
+            "HOUR TO MINUTE",
+            "13:05",
+            "13:06",
+            " interval -'-13:05' HOUR TO  minute ",
+            ("13:005", "INTERVAL '13:005' HOUR TO MINUTE", "INTERVAL '13:05' /*comment*/ HOUR TO MINUTE"),
+        ),
     ],
 )
-def test_truncate_interval_partitions(spark, managed_db, tmp_path, policy, qualifier, literal, other):
+def test_truncate_interval_partitions(spark, managed_db, tmp_path, policy, qualifier, literal, other, valid, malformed):
     table = f"{managed_db}.spans"
     path = tmp_path / "warehouse" / "spans"
     spark.sql(f"CREATE TABLE {table} (id INT, p INTERVAL {qualifier}) USING parquet PARTITIONED BY (p)")
@@ -1131,11 +1145,12 @@ def test_truncate_interval_partitions(spark, managed_db, tmp_path, policy, quali
     previous = spark.conf.get(setting)
     try:
         spark.conf.set(setting, policy)
-        for invalid in ["invalid", "%31" + literal[1:]]:
+        for invalid in ["invalid", "%31" + literal[1:], *malformed]:
             with pytest.raises(Exception, match=r"(?i)interval|duration"):
-                spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='{invalid}')").collect()
+                spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='{escape_sql_string_literal(invalid)}')").collect()
             assert {p: p.read_bytes() for p in path.rglob("*.parquet")} == before
-        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='{literal}')")
+        assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == [(1,), (2,), (3,)]
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='{escape_sql_string_literal(valid)}')")
         assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == [(2,), (3,)]
         files = list(path.rglob("*.parquet"))
         assert len(files) == 2

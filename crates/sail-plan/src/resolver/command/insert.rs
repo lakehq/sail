@@ -9,7 +9,7 @@ use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
-use sail_common::utils::hive_partition::{DEFAULT_PARTITION_NAME, escape_path_name};
+use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
@@ -18,7 +18,7 @@ use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{DataSourceRegistry, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
-use sail_data_source::listing::{cast_catalog_partition_value, parse_hive_partition_value};
+use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::TimestampParser;
 
@@ -354,8 +354,7 @@ impl PlanResolver<'_> {
                 ScalarValue::Utf8(Some(text)),
             ) if truncate && text != DEFAULT_PARTITION_NAME => {
                 // The declared interval qualifier determines the unit of a bare number.
-                // Escape SQL text so the directory parser treats percent sequences literally.
-                parse_hive_partition_value(&escape_path_name(&text), field, None)?
+                cast_interval_partition_value(&text, field)?
             }
             (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
                 let timezone = zone.as_ref().map(|_| self.config.session_timezone.as_ref());
