@@ -55,7 +55,7 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _unity_column,
     _unity_table_info,
 )
-from pysail.tests._dev.spark.delta.utils import _commits
+from pysail.tests._dev.spark.delta.utils import _commits, _tree
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -707,6 +707,59 @@ def test_clustered_and_row_tracking_create_request_domain_metadata(
                 }
             )
             assert not derived_keys, f"derived properties leaked into DeltaCreateTableRequest: {derived_keys}"
+    finally:
+        unity_fault_proxy.reset()
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/035a78fc860be37e7e42b793a54cf096665603ee/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L664-L681
+@pytest.mark.parametrize(
+    ("properties", "clause"),
+    [("", " ZORDER BY (id)"), (" TBLPROPERTIES ('delta.enableRowTracking'='true')", "")],
+    ids=["zorder", "row-tracking"],
+)
+def test_managed_optimize_requires_data_reorganization(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+    properties: str,
+    clause: str,
+) -> None:
+    table = f"{database}.layout"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta{properties}")
+    for value in (2, 1):
+        spark.sql(f"INSERT INTO {table} VALUES ({value})")
+    location = _location_to_path(_table_location(spark, table))
+    before = _tree(location)
+    grants = []
+
+    def permissions(_record, status, headers, body):
+        data = json.loads(body)
+        data["allowed-maintenance-operations"] = grants
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "GET",
+                lambda p: p.startswith("/delta/v1/") and urlsplit(p).path.endswith("/tables/layout"),
+                "response_transform",
+                response_transform=permissions,
+                remaining=None,
+            )
+        )
+        sql = f"OPTIMIZE {table}{clause}"
+        with pytest.raises(Exception, match="DATA_REORGANIZATION"):
+            spark.sql(sql).collect()
+        assert _tree(location) == before
+        assert all(request.method != "POST" for request in unity_fault_proxy.records("main"))
+
+        if unity_uses_delta_api:
+            grants.append("DATA_REORGANIZATION")
+            assert spark.sql(sql).first().metrics.numFilesRemoved == 2
+        assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,)]
     finally:
         unity_fault_proxy.reset()
 

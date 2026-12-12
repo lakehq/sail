@@ -381,6 +381,19 @@ pub(super) fn validate_snapshot(
                     "Missing catalog table identity for catalog-managed Delta commit"
                 );
             }
+            if (super::optional_string(invocation, "zorder")?.is_some()
+                || snapshot
+                    .protocol()
+                    .supports_writer_feature(&TableFeature::RowTracking))
+                && !lakehouse
+                    .delta
+                    .as_ref()
+                    .is_some_and(|state| state.data_reorganization_allowed)
+            {
+                return plan_err!(
+                    "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] OPTIMIZE requires DATA_REORGANIZATION permission from the managing catalog"
+                );
+            }
         } else {
             // TODO: Integrate catalog-managed maintenance commits and file-lifecycle authorization.
             return not_impl_err!(
