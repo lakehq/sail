@@ -13,8 +13,8 @@ use datafusion_expr::conditional_expressions::CaseBuilder;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
-    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
 use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
@@ -106,8 +106,9 @@ impl ScalarUDFImpl for CoalesceFunc {
 
     /// coalesce evaluates to the first value which is not NULL
     ///
-    /// Only reached when [`Self::simplify`] keeps the call because an argument
-    /// is volatile; evaluates each argument exactly once.
+    /// Reached when [`Self::simplify`] keeps the call (for example, to avoid
+    /// re-evaluating a volatile argument or to preserve or strip field
+    /// metadata); evaluates each argument exactly once.
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let return_type = args.return_field.data_type().clone();
         let args = args.args;
@@ -166,13 +167,52 @@ impl ScalarUDFImpl for CoalesceFunc {
         }
     }
 
-    fn simplify(&self, args: Vec<Expr>, _info: &SimplifyContext) -> Result<ExprSimplifyResult> {
+    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
         if args.is_empty() {
             return plan_err!("coalesce must have at least one argument");
         }
 
+        let arg_fields: Vec<FieldRef> = args
+            .iter()
+            .map(|arg| arg.to_field(info.schema()).map(|(_, f)| f))
+            .collect::<Result<Vec<_>>>()?;
+        let scalar_arguments = args
+            .iter()
+            .map(|arg| match arg {
+                Expr::Literal(v, _) => Some(v),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let return_field = self.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &scalar_arguments,
+        })?;
+
         if args.len() == 1 {
-            return Ok(ExprSimplifyResult::Simplified(args.one()?));
+            if arg_fields
+                .first()
+                .is_some_and(|field| field.metadata() == return_field.metadata())
+            {
+                return Ok(ExprSimplifyResult::Simplified(args.one()?));
+            }
+            // Keep `CoalesceFunc` so non-type column metadata (e.g. `comment`,
+            // `PARQUET:field_id`) is stripped as required by `return_field_from_args`.
+            return Ok(ExprSimplifyResult::Original(args));
+        }
+
+        // Upstream DataFusion 56's `Expr::Case::to_field` drops top-level field
+        // metadata (e.g. `arrow.uuid`, `geoarrow.wkb`, `SAIL::spark::interval`,
+        // `SAIL::spark::udt`). Keep `CoalesceFunc` when the return field carries
+        // top-level metadata and all later arguments are columns or literals
+        // (cheap and cannot fail, same invariant as the volatile path below);
+        // non-column/literal fallbacks fall through to the lazy `CASE` / volatile
+        // path to preserve short-circuit evaluation.
+        if !return_field.metadata().is_empty()
+            && args
+                .get(1..)
+                .is_some_and(|rest| rest.iter().all(is_column_or_literal))
+        {
+            return Ok(ExprSimplifyResult::Original(args));
         }
 
         // `coalesce(a, b)` is rewritten to the (lazy, fast)
@@ -922,6 +962,107 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn coalesce_simplify_preserves_and_strips_field_metadata() -> Result<()> {
+        use std::collections::HashMap;
+
+        use arrow::datatypes::Field;
+        use datafusion_common::{DFSchema, internal_err};
+        use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+        use datafusion_expr::{ExprSchemable, ScalarUDFImpl};
+        use sail_common_datafusion::uuid::{UUID_EXTENSION_NAME, UUID_METADATA_KEY};
+
+        let comment_field = Field::new("commented", DataType::Int32, true)
+            .with_metadata(HashMap::from([("comment".to_string(), "note".to_string())]));
+        let plain_field = Field::new("plain", DataType::Int32, true);
+        let uuid_field =
+            Field::new("uuid", DataType::FixedSizeBinary(16), true).with_metadata(HashMap::from([
+                (
+                    UUID_METADATA_KEY.to_string(),
+                    UUID_EXTENSION_NAME.to_string(),
+                ),
+            ]));
+        let uuid_commented_field =
+            Field::new("uuid_commented", DataType::FixedSizeBinary(16), true).with_metadata(
+                HashMap::from([
+                    (
+                        UUID_METADATA_KEY.to_string(),
+                        UUID_EXTENSION_NAME.to_string(),
+                    ),
+                    ("comment".to_string(), "note".to_string()),
+                ]),
+            );
+        let schema = Arc::new(DFSchema::from_unqualified_fields(
+            vec![comment_field, plain_field, uuid_field, uuid_commented_field].into(),
+            HashMap::new(),
+        )?);
+        let info = SimplifyContext::builder()
+            .with_schema(Arc::clone(&schema))
+            .build();
+        let func = CoalesceFunc::new();
+
+        // 1-arg with non-type column metadata stays Original so column metadata is stripped.
+        let result = func.simplify(vec![col("commented")], &info)?;
+        assert!(matches!(
+            result,
+            ExprSimplifyResult::Original(args) if args == vec![col("commented")]
+        ));
+
+        // 1-arg with both type and column metadata stays Original so column metadata is stripped.
+        let result = func.simplify(vec![col("uuid_commented")], &info)?;
+        assert!(matches!(
+            result,
+            ExprSimplifyResult::Original(args) if args == vec![col("uuid_commented")]
+        ));
+
+        // 1-arg without non-type metadata simplifies to the bare column.
+        let result = func.simplify(vec![col("plain")], &info)?;
+        assert!(matches!(
+            result,
+            ExprSimplifyResult::Simplified(expr) if expr == col("plain")
+        ));
+        let result = func.simplify(vec![col("uuid")], &info)?;
+        assert!(matches!(
+            result,
+            ExprSimplifyResult::Simplified(expr) if expr == col("uuid")
+        ));
+
+        // Multi-arg with top-level type metadata and column/literal fallbacks stays Original
+        // instead of rewriting to Case (which drops top-level metadata).
+        let result = func.simplify(vec![col("uuid"), col("uuid")], &info)?;
+        assert!(matches!(
+            result,
+            ExprSimplifyResult::Original(args) if args == vec![col("uuid"), col("uuid")]
+        ));
+
+        // Multi-arg with top-level type metadata and a non-column/literal fallback falls
+        // through to Case to preserve lazy short-circuit evaluation.
+        let nested = coalesce(vec![col("uuid"), col("uuid")]);
+        let result = func.simplify(vec![col("uuid"), nested], &info)?;
+        let ExprSimplifyResult::Simplified(expr) = result else {
+            return internal_err!("expected Case simplification");
+        };
+        assert!(matches!(expr, Expr::Case(_)));
+
+        // Multi-arg without top-level metadata still simplifies to Case.
+        let result = func.simplify(vec![col("plain"), col("plain")], &info)?;
+        assert!(matches!(
+            result,
+            ExprSimplifyResult::Simplified(Expr::Case(_))
+        ));
+
+        // Multi-arg with only non-type column metadata simplifies to Case (which strips it).
+        let result = func.simplify(vec![col("commented"), col("commented")], &info)?;
+        let ExprSimplifyResult::Simplified(expr) = result else {
+            return internal_err!("expected Case simplification");
+        };
+        assert!(matches!(expr, Expr::Case(_)));
+        let (_, field) = expr.to_field(schema.as_ref())?;
+        assert!(field.metadata().is_empty());
+
         Ok(())
     }
 }
