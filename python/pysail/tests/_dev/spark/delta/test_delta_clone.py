@@ -618,9 +618,11 @@ def test_clone_invalid_timestamp_leaves_destination_unchanged(spark, tmp_path, a
     spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
     spark.sql(f"INSERT INTO {dest} VALUES (1)")
     before = _tree(tmp_path / "dest")
-    with _settings(spark, **{"spark.sql.ansi.enabled": ansi}):
-        with pytest.raises(PySparkException, match="DELTA_TIMESTAMP_INVALID"):
-            spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '2026-02-31 10:30'").collect()
+    with (
+        _settings(spark, **{"spark.sql.ansi.enabled": ansi}),
+        pytest.raises(PySparkException, match="DELTA_TIMESTAMP_INVALID"),
+    ):
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '2026-02-31 10:30'").collect()
     assert _tree(tmp_path / "dest") == before
     assert [r.id for r in spark.table(dest).collect()] == [1]
 
