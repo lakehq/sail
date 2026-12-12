@@ -83,6 +83,7 @@ impl PlanResolver<'_> {
         table: spec::ObjectName,
         source: spec::ObjectName,
         definition: spec::TableDefinition,
+        state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         use sail_common_datafusion::datasource::is_lakehouse_format;
 
@@ -184,15 +185,17 @@ impl PlanResolver<'_> {
                 comment: source_comment,
                 ..
             } => {
-                // Delta stores CHECK constraints in its table configuration.
-                if source_format.eq_ignore_ascii_case("delta")
-                    && format.eq_ignore_ascii_case("delta")
+                // Delta targets inherit user configuration, including CHECK constraints.
+                if format.eq_ignore_ascii_case("delta")
+                    && (source_format.eq_ignore_ascii_case("delta")
+                        || !is_lakehouse_format(&source_format))
                 {
                     comment = comment.or(source_comment);
                     inherited_properties = source_properties;
                     inherited_properties.retain(|(key, _)| {
                         !key.starts_with("option.")
                             && !key.starts_with("__sail.")
+                            && !key.eq_ignore_ascii_case("path")
                             && is_user_table_property(key)
                             && !is_delta_coordinated_property(key)
                             && !properties.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
@@ -216,7 +219,7 @@ impl PlanResolver<'_> {
             }
         };
 
-        let target_columns = source_columns
+        let target_columns: Vec<_> = source_columns
             .into_iter()
             .map(|col| CreateTableColumnOptions {
                 name: col.name,
@@ -230,6 +233,32 @@ impl PlanResolver<'_> {
             })
             .collect();
 
+        inherited_properties.extend(properties);
+        if let Some(path) = manager.delta_table_path(table.parts()).await? {
+            if location.is_some() {
+                return Err(PlanError::invalid(
+                    "Cannot specify LOCATION when creating a path-based Delta table",
+                ));
+            }
+            if !format.eq_ignore_ascii_case("delta") {
+                return Err(PlanError::invalid(format!(
+                    "Path-based Delta table requires USING DELTA, got `{format}`"
+                )));
+            }
+            if !source_constraints.is_empty() {
+                return Err(PlanError::todo(
+                    "CONSTRAINTS in path-based Delta CREATE TABLE statement",
+                ));
+            }
+            let builder = super::super::write::WritePlanBuilder::new()
+                .with_partition_by(source_partition_by)
+                .with_table_properties(inherited_properties)
+                .with_table_comment(comment)
+                .with_options(options);
+            return self
+                .resolve_create_delta_path(path, &target_columns, mode, builder, state)
+                .await;
+        }
         let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
         let location = if let Some(location) = location {
             location
@@ -238,7 +267,6 @@ impl PlanResolver<'_> {
         };
         let properties = inherited_properties
             .into_iter()
-            .chain(properties)
             .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
             .collect();
 
@@ -378,6 +406,77 @@ impl PlanResolver<'_> {
         })
     }
 
+    async fn resolve_create_delta_path(
+        &self,
+        path: &str,
+        columns: &[CreateTableColumnOptions],
+        mode: spec::CreateTableMode,
+        builder: super::super::write::WritePlanBuilder,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let arrow_fields: Vec<datafusion::arrow::datatypes::Field> = columns
+            .iter()
+            .map(|col| {
+                let mut metadata: std::collections::HashMap<String, String> = col
+                    .metadata
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if let Some(default) = &col.default {
+                    metadata.insert("CURRENT_DEFAULT".to_string(), default.clone());
+                }
+                if let Some(gen_expr) = &col.generated_always_as {
+                    metadata.insert("delta.generationExpression".to_string(), gen_expr.clone());
+                }
+                if let Some(comment) = &col.comment {
+                    metadata.insert("comment".to_string(), comment.clone());
+                }
+                if let Some(identity) = &col.identity {
+                    let identity_meta =
+                        sail_common_datafusion::column_features::ColumnFeaturesBuilder::new()
+                            .with_identity(identity)
+                            .build();
+                    metadata.extend(identity_meta);
+                }
+                datafusion::arrow::datatypes::Field::new(
+                    col.name.clone(),
+                    col.data_type.clone(),
+                    col.nullable,
+                )
+                .with_metadata(metadata)
+            })
+            .collect();
+        let empty_schema = datafusion_common::DFSchema::try_from(
+            datafusion::arrow::datatypes::Schema::new(arrow_fields),
+        )?;
+        let empty_input = LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
+            produce_one_row: false,
+            schema: std::sync::Arc::new(empty_schema),
+        });
+        let write_mode = match mode {
+            spec::CreateTableMode::Create => super::super::write::WriteMode::ErrorIfExists,
+            spec::CreateTableMode::CreateIfNotExists => {
+                super::super::write::WriteMode::IgnoreIfExists
+            }
+            spec::CreateTableMode::CreateOrReplace => super::super::write::WriteMode::Replace {
+                error_if_absent: false,
+            },
+            spec::CreateTableMode::Replace => super::super::write::WriteMode::Replace {
+                error_if_absent: true,
+            },
+        };
+        let builder = builder
+            .with_target(super::super::write::WriteTarget::DeltaPath {
+                path: path.to_string(),
+                overwrite_predicate: None,
+            })
+            .with_mode(write_mode)
+            .with_format("delta".to_string())
+            .with_table_is_external(true);
+        self.resolve_write_with_builder(empty_input, builder, state)
+            .await
+    }
+
     pub(in super::super) async fn resolve_catalog_create_table(
         &self,
         table: spec::ObjectName,
@@ -429,22 +528,21 @@ impl PlanResolver<'_> {
                     "BUCKET BY in path-based Delta CREATE TABLE statement",
                 ));
             }
-            let format = match file_format {
-                Some(spec::TableFileFormat::General { format }) => {
-                    if !format.eq_ignore_ascii_case("delta") {
-                        return Err(PlanError::invalid(format!(
-                            "Path-based Delta table requires USING DELTA, got `{format}`"
-                        )));
-                    }
-                    "delta".to_string()
+            match file_format {
+                Some(spec::TableFileFormat::General { format })
+                    if !format.eq_ignore_ascii_case("delta") =>
+                {
+                    return Err(PlanError::invalid(format!(
+                        "Path-based Delta table requires USING DELTA, got `{format}`"
+                    )));
                 }
                 Some(spec::TableFileFormat::Table { .. }) => {
                     return Err(PlanError::invalid(
                         "Path-based Delta table requires USING DELTA",
                     ));
                 }
-                None => "delta".to_string(),
-            };
+                _ => {}
+            }
             let partition_by =
                 self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
             for partition in &partition_by {
@@ -499,71 +597,13 @@ impl PlanResolver<'_> {
                     "CREATE TABLE for a Delta path requires column definitions or AS SELECT",
                 ));
             }
-            let arrow_fields: Vec<datafusion::arrow::datatypes::Field> = columns
-                .iter()
-                .map(|col| {
-                    let mut metadata: std::collections::HashMap<String, String> = col
-                        .metadata
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    if let Some(default) = &col.default {
-                        metadata.insert("CURRENT_DEFAULT".to_string(), default.clone());
-                    }
-                    if let Some(gen_expr) = &col.generated_always_as {
-                        metadata.insert("delta.generationExpression".to_string(), gen_expr.clone());
-                    }
-                    if let Some(comment) = &col.comment {
-                        metadata.insert("comment".to_string(), comment.clone());
-                    }
-                    if let Some(identity) = &col.identity {
-                        let identity_meta =
-                            sail_common_datafusion::column_features::ColumnFeaturesBuilder::new()
-                                .with_identity(identity)
-                                .build();
-                        metadata.extend(identity_meta);
-                    }
-                    datafusion::arrow::datatypes::Field::new(
-                        col.name.clone(),
-                        col.data_type.clone(),
-                        col.nullable,
-                    )
-                    .with_metadata(metadata)
-                })
-                .collect();
-            let empty_schema = datafusion_common::DFSchema::try_from(
-                datafusion::arrow::datatypes::Schema::new(arrow_fields),
-            )?;
-            let empty_input = LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
-                produce_one_row: false,
-                schema: std::sync::Arc::new(empty_schema),
-            });
-            let write_mode = match mode {
-                spec::CreateTableMode::Create => super::super::write::WriteMode::ErrorIfExists,
-                spec::CreateTableMode::CreateIfNotExists => {
-                    super::super::write::WriteMode::IgnoreIfExists
-                }
-                spec::CreateTableMode::CreateOrReplace => super::super::write::WriteMode::Replace {
-                    error_if_absent: false,
-                },
-                spec::CreateTableMode::Replace => super::super::write::WriteMode::Replace {
-                    error_if_absent: true,
-                },
-            };
             let builder = super::super::write::WritePlanBuilder::new()
-                .with_target(super::super::write::WriteTarget::DeltaPath {
-                    path: path.to_string(),
-                    overwrite_predicate: None,
-                })
-                .with_mode(write_mode)
-                .with_format(format)
                 .with_partition_by(partition_by)
                 .with_table_properties(properties)
                 .with_table_comment(comment)
-                .with_table_is_external(true)
                 .with_options(options);
             return self
-                .resolve_write_with_builder(empty_input, builder, state)
+                .resolve_create_delta_path(path, &columns, mode, builder, state)
                 .await;
         }
         let location = if let Some(location) = location {

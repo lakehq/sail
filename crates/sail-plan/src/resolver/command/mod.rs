@@ -187,7 +187,7 @@ impl PlanResolver<'_> {
                 source,
                 definition,
             } => {
-                self.resolve_catalog_create_table_like(table, source, definition)
+                self.resolve_catalog_create_table_like(table, source, definition, state)
                     .await
             }
             CommandNode::CloneTable {

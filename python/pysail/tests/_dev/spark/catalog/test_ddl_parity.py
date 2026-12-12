@@ -193,6 +193,44 @@ def test_delta_like_copies_configuration_and_enforces_checks(spark, managed_db, 
     assert spark.table(src).collect() == [(1,)]
 
 
+@pytest.mark.parametrize("by_path", [False, True])
+def test_delta_like_preserves_registered_source_protocol(spark, managed_db, tmp_path, by_path):
+    source, alias = f"{managed_db}.source", f"{managed_db}.alias"
+    source_path = tmp_path / "warehouse" / "source"
+    target_path = tmp_path / "warehouse" / "copy"
+    target = f"delta.`{target_path}`" if by_path else f"{managed_db}.copy"
+    spark.sql(
+        f"CREATE TABLE {source} (id INT, p INT) USING delta PARTITIONED BY (p) COMMENT 'source' "
+        "TBLPROPERTIES ('delta.minReaderVersion'='2', 'delta.minWriterVersion'='5', 'tag'='version')"
+    )
+    spark.sql(f"INSERT INTO {source} VALUES (1, 2)")
+    spark.sql(f"CREATE TABLE {alias} USING delta LOCATION '{_escape(source_path)}'")
+    spark.sql(f"CREATE TABLE {target} LIKE {alias} USING delta")
+    assert spark.table(target).collect() == []
+    actions = _delta_create_actions(target_path)
+    assert actions["protocol"] == {"minReaderVersion": 2, "minWriterVersion": 5}
+    assert actions["metaData"]["partitionColumns"] == ["p"]
+    assert actions["metaData"]["description"] == "source"
+    assert actions["metaData"]["configuration"] == {"tag": "version"}
+    assert actions["metaData"]["id"] != _delta_create_actions(source_path)["metaData"]["id"]
+    spark.sql(f"INSERT INTO {target} VALUES (3, 4)")
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {target} LIKE {alias} USING delta")
+    assert spark.table(target).collect() == [(3, 4)]
+    assert spark.table(source).collect() == [(1, 2)]
+
+
+def test_delta_like_from_file_table_inherits_user_properties(spark, managed_db, tmp_path):
+    source = f"{managed_db}.source"
+    spark.sql(
+        f"CREATE TABLE {source} (id INT) USING parquet OPTIONS (compression='snappy') "
+        "COMMENT 'parquet example' TBLPROPERTIES ('tag'='sample', 'owner.team'='original')"
+    )
+    spark.sql(f"CREATE TABLE {managed_db}.copy LIKE {source} USING delta TBLPROPERTIES ('owner.team'='new')")
+    metadata = _delta_create_actions(tmp_path / "warehouse" / "copy")["metaData"]
+    assert metadata["description"] == "parquet example"
+    assert metadata["configuration"] == {"tag": "sample", "owner.team": "new"}
+
+
 def test_like_does_not_apply_delta_properties_to_parquet(spark, managed_db):
     source, target = f"{managed_db}.source", f"{managed_db}.target"
     spark.sql(f"CREATE TABLE {source} (id INT) USING delta COMMENT 'source' TBLPROPERTIES ('tag'='old')")

@@ -1410,7 +1410,7 @@ impl CatalogCommand {
                 redaction,
             } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_table_definition(ctx, manager, &mut table_status).await?;
+                hydrate_show_create_definition(ctx, manager, &mut table_status).await?;
                 let ddl = format_show_create_table(&table_status, as_serde, &redaction.compile()?)?;
                 let serializer = ArrowSerializer::default();
                 serializer.build_record_batch(&[ShowCreateTableRow {
@@ -1910,6 +1910,42 @@ async fn validate_local_purge(ctx: &TaskContext, kind: &TableKind) -> CatalogRes
     Ok(())
 }
 
+/// SHOW CREATE only renders explicitly declared protocol properties. CREATE TABLE
+/// LIKE also needs the effective protocol of a source registered by location.
+async fn hydrate_show_create_definition(
+    ctx: &TaskContext,
+    manager: &CatalogManager,
+    status: &mut sail_common_datafusion::catalog::TableStatus,
+) -> CatalogResult<()> {
+    let TableKind::Table {
+        format, properties, ..
+    } = &status.kind
+    else {
+        return Ok(());
+    };
+    let is_delta = format.eq_ignore_ascii_case("delta");
+    let is_iceberg = format.eq_ignore_ascii_case("iceberg");
+    let is_synthetic = |key: &str| {
+        (is_delta
+            && (key.eq_ignore_ascii_case("delta.minReaderVersion")
+                || key.eq_ignore_ascii_case("delta.minWriterVersion")
+                || key.to_ascii_lowercase().starts_with("delta.feature.")))
+            || (is_iceberg && key == "format-version")
+    };
+    let declared: Vec<_> = properties
+        .iter()
+        .filter(|(key, _)| is_synthetic(key))
+        .map(|(key, _)| key.clone())
+        .collect();
+    hydrate_table_definition(ctx, manager, status).await?;
+    if let TableKind::Table { properties, .. } = &mut status.kind {
+        properties.retain(|(key, _)| {
+            !is_synthetic(key) || declared.iter().any(|k| k.eq_ignore_ascii_case(key))
+        });
+    }
+    Ok(())
+}
+
 /// Read the current definition for SHOW CREATE and CREATE TABLE LIKE. A path write can
 /// evolve the schema, partitioning or properties without updating the catalog's copy.
 pub async fn hydrate_table_definition(
@@ -2008,31 +2044,13 @@ async fn hydrate_lakehouse_table_metadata(
             || (matches!(request, TableMetadataRequest::Schema { extended: true })
                 && format.eq_ignore_ascii_case("delta"));
         if request == TableMetadataRequest::Definition
-            && let TableKind::Table {
-                properties,
-                comment,
-                format,
-                ..
-            } = &mut table_status.kind
+            && let TableKind::Table { comment, .. } = &mut table_status.kind
         {
-            // Only include synthetic format properties that the user declared.
-            // Storage properties may have been removed since catalog registration.
-            metadata.properties.retain(|(key, _)| {
-                if key.starts_with("option.") || key.starts_with("__sail.") {
-                    return false;
-                }
-                let synthetic = if format.eq_ignore_ascii_case("delta") {
-                    key.eq_ignore_ascii_case("delta.minReaderVersion")
-                        || key.eq_ignore_ascii_case("delta.minWriterVersion")
-                        || key.to_ascii_lowercase().starts_with("delta.feature.")
-                } else {
-                    key == "format-version"
-                };
-                !synthetic
-                    || properties
-                        .iter()
-                        .any(|(catalog_key, _)| catalog_key.eq_ignore_ascii_case(key))
-            });
+            // Keep catalog-only options. Other properties may have been removed
+            // in storage since catalog registration.
+            metadata
+                .properties
+                .retain(|(key, _)| !key.starts_with("option.") && !key.starts_with("__sail."));
             *comment = metadata
                 .properties
                 .iter()
