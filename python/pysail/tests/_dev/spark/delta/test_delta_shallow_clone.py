@@ -433,7 +433,7 @@ def test_existing_path_clone_skips_source(spark, tmp_path, source_kind):
     assert _logs(destination) == before
 
 
-@pytest.mark.parametrize("alias", ["path", "uri", "symlink"])
+@pytest.mark.parametrize("alias", ["path", "uri", "symlink", "table-symlink", "dangling-symlink"])
 def test_clone_avoids_empty_table_in_shared_warehouse(spark, tmp_path, alias):
     first, second = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
     source = _identifier(tmp_path / "source")
@@ -443,18 +443,46 @@ def test_clone_avoids_empty_table_in_shared_warehouse(spark, tmp_path, alias):
     if alias == "symlink":
         other = tmp_path / "alias"
         other.symlink_to(warehouse, target_is_directory=True)
+    table_location = ""
+    if alias in ("table-symlink", "dangling-symlink"):
+        target = warehouse / "item"
+        if alias == "table-symlink":
+            target.mkdir()
+        link = tmp_path / "external"
+        link.symlink_to(target.relative_to(tmp_path), target_is_directory=True)
+        table_location = f" LOCATION '{escape_sql_string_literal(str(link))}'"
     location = other.as_uri() if alias == "uri" else str(other)
     spark.sql(f"CREATE DATABASE {first} LOCATION '{escape_sql_string_literal(str(warehouse))}'")
     try:
         spark.sql(f"CREATE DATABASE {second} LOCATION '{escape_sql_string_literal(location)}'")
         spark.range(1).write.format("delta").save(str(tmp_path / "source"))
-        spark.sql(f"CREATE TABLE {first}.item (id BIGINT) USING PARQUET")
+        spark.sql(f"CREATE TABLE {first}.item (id BIGINT) USING PARQUET{table_location}")
         spark.sql(f"CREATE TABLE {second}.item SHALLOW CLONE {source}")
         spark.sql(f"INSERT INTO {second}.item VALUES (2)")
         assert not (warehouse / "item" / "_delta_log").exists()
+        if alias == "dangling-symlink":
+            (warehouse / "item").mkdir()
         spark.sql(f"INSERT INTO {first}.item VALUES (3)")
         assert [row.id for row in spark.table(f"{first}.item").collect()] == [3]
         assert [row.id for row in spark.table(f"{second}.item").orderBy("id").collect()] == [0, 2]
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {second} CASCADE")
+        spark.sql(f"DROP DATABASE IF EXISTS {first} CASCADE")
+
+
+@pytest.mark.parametrize("location", ["file://otherhost/bad", ""], ids=["remote-host", "empty"])
+def test_clone_ignores_unrelated_invalid_location(spark, tmp_path, location):
+    first, second = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
+    source = _identifier(tmp_path / "source")
+    warehouse = tmp_path / "warehouse"
+    spark.sql(f"CREATE DATABASE {first} LOCATION '{escape_sql_string_literal(str(warehouse))}'")
+    try:
+        spark.sql(f"CREATE DATABASE {second}")
+        spark.sql(f"CREATE TABLE {second}.unrelated (id BIGINT) USING PARQUET LOCATION '{location}'")
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        spark.sql(f"CREATE TABLE {first}.item SHALLOW CLONE {source}")
+        assert [row.id for row in spark.table(f"{first}.item").collect()] == [0]
+        assert (warehouse / "item" / "_delta_log").is_dir()
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {second} CASCADE")
         spark.sql(f"DROP DATABASE IF EXISTS {first} CASCADE")

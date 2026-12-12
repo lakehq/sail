@@ -33,6 +33,28 @@ fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Empty tables can be registered before their directories exist. Resolve
+/// symlinks in the existing prefix and preserve the missing path components.
+fn physical_table_directory(mut path: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    let mut missing = Vec::new();
+    loop {
+        match path.canonicalize() {
+            Ok(mut resolved) => {
+                resolved.extend(missing.into_iter().rev());
+                return Some(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        if let Ok(target) = path.read_link() {
+            path = path.parent()?.join(target);
+        } else {
+            missing.push(path.file_name()?.to_owned());
+            path.pop();
+        }
+    }
+}
+
 struct MemoryDatabase {
     generation: u64,
     table_generations: HashMap<String, u64>,
@@ -425,41 +447,40 @@ impl CatalogProvider for MemoryCatalogProvider {
         &self,
         dir: &std::path::Path,
     ) -> CatalogResult<bool> {
-        let mut parents = HashSet::new();
+        let mut locations = HashSet::new();
         for db in self.databases.iter() {
             for status in db.tables.values() {
                 let Some(location) = status.kind.location() else {
                     continue;
                 };
-                let Some(path) = resolve_local_table_dir(location, "CREATE TABLE")? else {
+                // A registered table may use a location that cannot be resolved
+                // locally. Only the requested CREATE location must be valid.
+                let Ok(Some(path)) = resolve_local_table_dir(location, "CREATE TABLE") else {
                     continue;
                 };
                 if path == dir {
                     return Ok(true);
                 }
-                if path.file_name() == dir.file_name()
-                    && let Some(parent) = path.parent()
-                {
-                    parents.insert(parent.to_path_buf());
-                }
+                locations.insert(path);
             }
         }
-        // A warehouse may be a symlink. Resolve only matching directory names,
-        // outside the catalog locks, since the table directories can be absent.
-        if !parents.is_empty()
-            && let Some(parent) = dir.parent()
-            && let Ok(parent) = tokio::fs::canonicalize(parent).await
-        {
-            for other in parents {
-                if tokio::fs::canonicalize(other)
-                    .await
-                    .is_ok_and(|path| path == parent)
-                {
-                    return Ok(true);
-                }
-            }
+        if locations.is_empty() {
+            return Ok(false);
         }
-        Ok(false)
+        // A symlink can alias the table itself under a different name, not
+        // just the warehouse. Do filesystem work outside the catalog locks.
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let Some(dir) = physical_table_directory(dir) else {
+                return false;
+            };
+            locations
+                .into_iter()
+                .filter_map(physical_table_directory)
+                .any(|path| path == dir)
+        })
+        .await
+        .map_err(|e| CatalogError::External(format!("cannot check table directory: {e}")))
     }
 
     async fn create_database(
