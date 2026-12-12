@@ -984,3 +984,65 @@ def test_create_changelog_view_reordered_map_carryover(spark, tmp_path):
         assert spark.table("map_carryover_view").collect() == []
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_create_changelog_view_compute_updates_pure_delete_duplicate_identifiers(spark, tmp_path):
+    table_name = "changelog_pure_delete_dup_id"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, val STRING)
+        USING ICEBERG
+        LOCATION '{escape_sql_string_literal(location)}'
+        TBLPROPERTIES (
+          'write.delete.mode' = 'merge-on-read',
+          'write.update.mode' = 'merge-on-read'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (1, 'b'), (2, 'c')")  # noqa: S608
+        s1 = _snapshots(spark, table_name)[-1].snapshot_id
+        # Pure DELETE of duplicate identifier rows (del_count=2, ins_count=0) must succeed and emit DELETE rows.
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 1")  # noqa: S608
+        s2 = _snapshots(spark, table_name)[-1].snapshot_id
+
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'pure_del_dup_view',
+              options => map('start-snapshot-id', '{s1}', 'end-snapshot-id', '{s2}'),
+              compute_updates => true,
+              identifier_columns => array('id')
+            )
+            """
+        ).collect()
+        rows = spark.sql(
+            "SELECT id, val, _change_type, _change_ordinal, _commit_snapshot_id FROM pure_del_dup_view ORDER BY val"
+        ).collect()
+        assert [tuple(r) for r in rows] == [
+            (1, "a", "DELETE", 0, s2),
+            (1, "b", "DELETE", 0, s2),
+        ]
+
+        # Updating duplicate identifier rows (del_count > 0 and ins_count > 0 with count > 1) must still fail.
+        spark.sql(f"INSERT INTO {table_name} VALUES (3, 'x'), (3, 'y')")  # noqa: S608
+        s3 = _snapshots(spark, table_name)[-1].snapshot_id
+        spark.sql(f"UPDATE {table_name} SET val = 'z' WHERE id = 3")  # noqa: S608
+        s4 = _snapshots(spark, table_name)[-1].snapshot_id
+        spark.sql(
+            f"""
+            CALL system.create_changelog_view(
+              table => '{table_name}',
+              changelog_view => 'ambiguous_upd_dup_view',
+              options => map('start-snapshot-id', '{s3}', 'end-snapshot-id', '{s4}'),
+              compute_updates => true,
+              identifier_columns => array('id')
+            )
+            """
+        ).collect()
+        with pytest.raises(Exception, match="Cannot compute updates because there are multiple rows"):
+            spark.table("ambiguous_upd_dup_view").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")

@@ -19,10 +19,10 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate, plan_lakehouse_create_from_requirement,
-    resolve_lakehouse_table_status,
+    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
 };
 
 /// Storage publication performed only after the catalog has reserved and prevalidated the
@@ -129,6 +129,20 @@ pub trait CatalogProvider: Send + Sync {
         self.create_table(database, table, options)
             .await
             .map(|status| (status, TableStorageCredentialsUpdate::NotLoaded))
+    }
+
+    /// Publishes an Iceberg metadata pointer together with display metadata derived from
+    /// committed Iceberg table metadata.
+    async fn publish_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let _ = (database, table, request);
+        Err(CatalogError::UnsupportedCapability(
+            "Iceberg table publication".to_string(),
+        ))
     }
 
     /// Register a metadata file on the catalog server and return its current snapshot summary.

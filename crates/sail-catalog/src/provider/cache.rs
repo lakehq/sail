@@ -17,9 +17,9 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate,
+    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
@@ -312,6 +312,29 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             c.invalidate(database).await;
         }
         result
+    }
+
+    async fn publish_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner
+                .publish_iceberg_table(&database, &table, request)
+                .await;
+            if let Some(cache) = cache {
+                cache.invalidate(&database).await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn register_iceberg_table(

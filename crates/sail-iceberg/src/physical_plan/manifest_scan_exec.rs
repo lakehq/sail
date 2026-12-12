@@ -223,17 +223,12 @@ impl ExecutionPlan for IcebergManifestScanExec {
                                 return Ok(None);
                             }
                             let manifest_path = manifests[idx].manifest_path.clone();
-                            let manifest_length = manifests[idx].manifest_length;
                             let partition_spec_id = manifests[idx].partition_spec_id;
                             let manifest_snapshot_id = manifests[idx].added_snapshot_id;
                             idx += 1;
 
-                            let manifest = load_manifest_cached(
-                                &store_ctx,
-                                manifest_path.as_str(),
-                                Some(manifest_length),
-                            )
-                            .await?;
+                            let manifest =
+                                load_manifest_cached(&store_ctx, manifest_path.as_str()).await?;
 
                             let mut file_paths = Vec::new();
                             let mut file_formats = Vec::new();

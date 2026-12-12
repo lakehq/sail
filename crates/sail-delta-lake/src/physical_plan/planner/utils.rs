@@ -317,7 +317,7 @@ pub fn build_standard_write_layers(
     let plan = prepare_delta_writer_input(Arc::clone(&input), ctx.partition_columns(), sort_order)?;
 
     let writer_schema = plan.schema();
-    let write_context = ctx.prepare_write_context(&writer_schema, sink_mode, None)?;
+    let write_context = ctx.prepare_write_context(&original_schema, sink_mode, None)?;
     let writer = Arc::new(DeltaWriterExec::new(
         plan,
         ctx.table_url().clone(),

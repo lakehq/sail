@@ -2,7 +2,10 @@
 
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{LakehouseCommitOutcome, LakehouseCommitRequest};
+use sail_catalog::lakehouse::{
+    LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, PublishIcebergTableMode,
+    PublishIcebergTableRequest,
+};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common_datafusion::catalog::managed::{
@@ -282,17 +285,39 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         existing_properties: &[(String, String)],
         previous_metadata_location: Option<&str>,
         new_metadata_location: &str,
+        metadata: Option<&TableMetadata>,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
+        let options = metadata_location_update_options(
+            existing_properties,
+            previous_metadata_location,
+            new_metadata_location,
+        );
+        if let Some(metadata) = metadata
+            && manager
+                .has_lakehouse_capability(
+                    self.catalog_table,
+                    LakehouseCapability::IcebergTableDisplay,
+                )
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        {
+            return manager
+                .publish_iceberg_table(
+                    self.catalog_table,
+                    PublishIcebergTableRequest {
+                        mode: PublishIcebergTableMode::Update {
+                            expected_metadata_location: previous_metadata_location
+                                .map(str::to_owned),
+                        },
+                        metadata_location: new_metadata_location.to_owned(),
+                        display: super::table_display(metadata)?,
+                    },
+                )
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+        }
         manager
-            .alter_table(
-                self.catalog_table,
-                metadata_location_update_options(
-                    existing_properties,
-                    previous_metadata_location,
-                    new_metadata_location,
-                ),
-            )
+            .alter_table(self.catalog_table, options)
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }
@@ -348,7 +373,12 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 }
             }
             match self
-                .update_metadata_location(&properties, recorded.as_deref(), new_metadata_location)
+                .update_metadata_location(
+                    &properties,
+                    recorded.as_deref(),
+                    new_metadata_location,
+                    None,
+                )
                 .await
             {
                 Err(error) if is_catalog_conflict(&error) && attempt < max_attempts => continue,

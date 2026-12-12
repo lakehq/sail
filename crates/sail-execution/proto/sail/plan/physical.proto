@@ -866,6 +866,15 @@ message CsvExecNode {
   bytes options = 2;
 }
 
+message PartitionedFileValidator {
+  optional string e_tag = 1;
+  optional string version = 2;
+}
+
+message FileGroupValidators {
+  repeated PartitionedFileValidator files = 1;
+}
+
 message ParquetExecNode {
   bytes base_config = 1;
   bytes options = 2;
@@ -874,6 +883,8 @@ message ParquetExecNode {
   StructFieldMatching struct_field_matching = 5;
   SchemaEvolutionCastMode cast_mode = 6;
   repeated bytes virtual_columns = 7;
+  repeated FileGroupValidators file_validators = 8;
+  bool immutable_files = 9;
 }
 
 message ArrowExecNode {
@@ -1412,6 +1423,8 @@ message IcebergCommitExecNode {
   // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
   bool create_branch_if_missing = 14;
   optional IcebergOverwriteFilter overwrite_filter = 15;
+  repeated string referenced_data_file_paths = 16;
+  optional string row_level_conflict_json = 17;
 }
 
 message IcebergOverwriteFilter {

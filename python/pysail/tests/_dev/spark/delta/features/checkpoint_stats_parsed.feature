@@ -534,3 +534,454 @@ Feature: Delta Lake Checkpoint stats_parsed and partitionValues_parsed
         | stats_parsed.nullCount.mp   | 1     |
         | stats_parsed.nullCount.var  | 1     |
         | stats_parsed.nullCount.missing | null |
+
+  Rule: Floating-point NaN, Infinity, -Infinity, and -0.0 bounds survive checkpoints, pruning, and metadata aggregates
+
+    Scenario: Mixed finite and NaN files, non-finite extremes, -0.0, and all-null float files return exact results on both read paths
+      Given variable location for temporary directory delta_cp_stats_floats
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_floats_default
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_floats_meta
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_floats_default (
+          id INT,
+          d DOUBLE,
+          f FLOAT
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true',
+          'delta.checkpoint.writeStatsAsJson' = 'false'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_floats_default VALUES
+          (1, CAST(1.0 AS DOUBLE), CAST(1.0 AS FLOAT)),
+          (2, CAST(2.0 AS DOUBLE), CAST(2.0 AS FLOAT)),
+          (3, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT))
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_floats_default VALUES
+          (4, CAST('-Infinity' AS DOUBLE), CAST('-Infinity' AS FLOAT)),
+          (5, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+          (6, CAST('Infinity' AS DOUBLE), CAST('Infinity' AS FLOAT))
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_floats_default VALUES
+          (7, CAST(NULL AS DOUBLE), CAST(NULL AS FLOAT))
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_floats_default VALUES
+          (8, CAST(10.0 AS DOUBLE), CAST(10.0 AS FLOAT)),
+          (9, CAST(20.0 AS DOUBLE), CAST(20.0 AS FLOAT))
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_floats_meta
+        USING DELTA
+        LOCATION {{ location.sql }}
+        OPTIONS (metadataAsDataRead 'true')
+        """
+      Then checkpoint parquet file 00000000000000000001.checkpoint.parquet in location contains add fields
+        | path                      | value |
+        | stats_parsed.numRecords   | 3     |
+        | stats_parsed.minValues.d  | 1.0   |
+        | stats_parsed.nullCount.d  | 0     |
+      Then delta log commit 1 in location add stats raw JSON contains "NaN"
+      Then delta log commit 1 in location add stats raw JSON does not contain "nan"
+      Then delta log commit 2 in location add stats raw JSON contains "Infinity"
+      Then delta log commit 2 in location add stats raw JSON contains "-Infinity"
+      Then delta log commit 2 in location add stats raw JSON does not contain "inf"
+      When query
+        """
+        SELECT
+          id,
+          CASE
+            WHEN isnan(d) THEN 'NaN'
+            WHEN d = CAST('Infinity' AS DOUBLE) THEN 'Infinity'
+            WHEN d = CAST('-Infinity' AS DOUBLE) THEN '-Infinity'
+            ELSE CAST(d AS STRING)
+          END AS ds
+        FROM delta_cp_stats_floats_default
+        WHERE d > CAST(100.0 AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ds       |
+        | 3  | NaN      |
+        | 6  | Infinity |
+      When query
+        """
+        SELECT
+          id,
+          CASE
+            WHEN isnan(d) THEN 'NaN'
+            WHEN d = CAST('Infinity' AS DOUBLE) THEN 'Infinity'
+            WHEN d = CAST('-Infinity' AS DOUBLE) THEN '-Infinity'
+            ELSE CAST(d AS STRING)
+          END AS ds
+        FROM delta_cp_stats_floats_meta
+        WHERE d > CAST(100.0 AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ds       |
+        | 3  | NaN      |
+        | 6  | Infinity |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_floats_default
+        WHERE d = CAST('NaN' AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 3  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_floats_meta
+        WHERE f = CAST('NaN' AS FLOAT)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 3  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_floats_default
+        WHERE d = CAST(0.0 AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 5  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_floats_meta
+        WHERE d = CAST('-0.0' AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 5  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_floats_meta
+        WHERE d = CAST('-Infinity' AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 4  |
+      When query
+        """
+        SELECT
+          CASE
+            WHEN MIN(d) = CAST('-Infinity' AS DOUBLE) THEN '-Infinity'
+            ELSE CAST(MIN(d) AS STRING)
+          END AS min_d,
+          CASE
+            WHEN isnan(MAX(d)) THEN 'NaN'
+            ELSE CAST(MAX(d) AS STRING)
+          END AS max_d,
+          COUNT(d) AS cnt_d
+        FROM delta_cp_stats_floats_default
+        """
+      Then query result
+        | min_d     | max_d | cnt_d |
+        | -Infinity | NaN   | 8     |
+
+    Scenario: All-null float files omit minValues and maxValues without fabricating NaN
+      Given variable location for temporary directory delta_cp_stats_all_null_floats
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_all_null_floats_test
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_all_null_floats_test (
+          id INT,
+          d DOUBLE
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true',
+          'delta.checkpoint.writeStatsAsJson' = 'false'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_all_null_floats_test VALUES
+          (1, CAST(NULL AS DOUBLE)),
+          (2, CAST(NULL AS DOUBLE))
+        """
+      Then checkpoint parquet file 00000000000000000001.checkpoint.parquet in location contains add fields
+        | path                     | value |
+        | stats_parsed.numRecords  | 2     |
+        | stats_parsed.minValues.d | null  |
+        | stats_parsed.maxValues.d | null  |
+        | stats_parsed.nullCount.d | 2     |
+      When query
+        """
+        SELECT MIN(d) AS min_d, MAX(d) AS max_d, COUNT(d) AS cnt_d
+        FROM delta_cp_stats_all_null_floats_test
+        """
+      Then query result
+        | min_d | max_d | cnt_d |
+        | NULL  | NULL  | 0     |
+
+    Scenario: Signed -0.0 preserves negative zero sign on MIN and MAX and all-NaN columns and partitions evaluate accurately
+      Given variable loc_neg_zero for temporary directory delta_neg_zero_extrema
+      Given variable loc_all_nan for temporary directory delta_all_nan_and_part
+      Given variable loc_nan_part for temporary directory delta_neg_nan_partition
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_neg_zero_default
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_neg_zero_meta
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_all_nan_struct_tbl
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_neg_nan_part_default
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_neg_nan_part_meta
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_neg_zero_default (d DOUBLE, f FLOAT)
+        USING DELTA
+        LOCATION {{ loc_neg_zero.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_neg_zero_default VALUES (CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT))
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_neg_zero_meta
+        USING DELTA
+        LOCATION {{ loc_neg_zero.sql }}
+        OPTIONS (metadataAsDataRead 'true')
+        """
+      When query
+        """
+        SELECT
+          CAST(MIN(d) AS STRING) AS min_d,
+          CAST(MAX(d) AS STRING) AS max_d
+        FROM delta_neg_zero_default
+        """
+      Then query result
+        | min_d | max_d |
+        | -0.0  | -0.0  |
+      When query
+        """
+        SELECT
+          CAST(MIN(d) AS STRING) AS min_d,
+          CAST(MAX(d) AS STRING) AS max_d
+        FROM delta_neg_zero_meta
+        """
+      Then query result
+        | min_d | max_d |
+        | -0.0  | -0.0  |
+      Given statement template
+        """
+        CREATE TABLE delta_all_nan_struct_tbl (id INT, d DOUBLE, ns STRUCT<d: DOUBLE>)
+        USING DELTA
+        LOCATION {{ loc_all_nan.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_all_nan_struct_tbl VALUES
+          (10, CAST('NaN' AS DOUBLE), named_struct('d', CAST('NaN' AS DOUBLE)))
+        """
+      When query
+        """
+        SELECT id FROM delta_all_nan_struct_tbl WHERE d < 5.0D
+        """
+      Then query result ordered
+        | id |
+      When query
+        """
+        SELECT id FROM delta_all_nan_struct_tbl
+        WHERE d = CAST('NaN' AS DOUBLE) AND ns.d = CAST('NaN' AS DOUBLE)
+        """
+      Then query result ordered
+        | id |
+        | 10 |
+      Given statement template
+        """
+        CREATE TABLE delta_neg_nan_part_default (id INT, p DOUBLE)
+        USING DELTA
+        PARTITIONED BY (p)
+        LOCATION {{ loc_nan_part.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_neg_nan_part_default VALUES
+          (1, CAST('NaN' AS DOUBLE)),
+          (2, 1.5D)
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_neg_nan_part_meta
+        USING DELTA
+        LOCATION {{ loc_nan_part.sql }}
+        OPTIONS (metadataAsDataRead 'true')
+        """
+      When query
+        """
+        SELECT id FROM delta_neg_nan_part_default WHERE p = -CAST('NaN' AS DOUBLE)
+        """
+      Then query result ordered
+        | id |
+        | 1  |
+      When query
+        """
+        SELECT id FROM delta_neg_nan_part_meta WHERE p = -CAST('NaN' AS DOUBLE)
+        """
+      Then query result ordered
+        | id |
+        | 1  |
+
+  Rule: Special-character partition column names and empty-string partition values round-trip cleanly
+
+    Scenario: Special characters in partition column names and empty, null, and default-marker values remain distinct
+      Given variable location for temporary directory delta_cp_stats_part_escape
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_part_escape_test
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_part_escape_test (
+          id INT,
+          `p#1/2:3` STRING
+        )
+        USING DELTA
+        PARTITIONED BY (`p#1/2:3`)
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_part_escape_test VALUES
+          (1, ''),
+          (2, CAST(NULL AS STRING)),
+          (3, '__HIVE_DEFAULT_PARTITION__'),
+          (4, 'a/b=c%20#1')
+        """
+      When query
+        """
+        SELECT id, CONCAT('[', COALESCE(`p#1/2:3`, '<NULL>'), ']') AS p_display
+        FROM delta_cp_stats_part_escape_test
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | p_display                    |
+        | 1  | [<NULL>]                     |
+        | 2  | [<NULL>]                     |
+        | 3  | [__HIVE_DEFAULT_PARTITION__] |
+        | 4  | [a/b=c%20#1]                 |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_part_escape_test
+        WHERE `p#1/2:3` = ''
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_part_escape_test
+        WHERE `p#1/2:3` IS NULL
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 1  |
+        | 2  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_part_escape_test
+        WHERE `p#1/2:3` = '__HIVE_DEFAULT_PARTITION__'
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 3  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_part_escape_test
+        WHERE `p#1/2:3` = 'a/b=c%20#1'
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 4  |
+
+    Scenario: Double-slash and trailing-percent partition column names round-trip without empty-segment path errors
+      Given variable location for temporary directory delta_cp_stats_double_slash_part
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_double_slash_part_tbl
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_double_slash_part_tbl (
+          id INT,
+          `a//b` STRING,
+          `tax%` INT
+        )
+        USING DELTA
+        PARTITIONED BY (`a//b`, `tax%`)
+        LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_double_slash_part_tbl VALUES
+          (1, 'north', 10),
+          (2, 'south//east', 25)
+        """
+      When query
+        """
+        SELECT id, `a//b` AS ab, `tax%` AS tax
+        FROM delta_cp_stats_double_slash_part_tbl
+        WHERE `tax%` = 25
+        """
+      Then query result ordered
+        | id | ab          | tax |
+        | 2  | south//east | 25  |

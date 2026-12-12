@@ -817,6 +817,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 struct_field_matching,
                 cast_mode,
                 virtual_columns,
+                file_validators,
+                immutable_files,
             }) => {
                 let mut base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
@@ -869,17 +871,27 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let store = ctx.runtime_env().object_store(&object_store_url)?;
                 let metadata_cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
                 let cast_mode = Self::try_decode_schema_evolution_cast_mode(cast_mode)?;
-                let scoped_reader: Arc<dyn ParquetFileReaderFactory> =
-                    Arc::new(ScopedParquetFileReaderFactory::new(
+                let scoped_reader: Arc<dyn ParquetFileReaderFactory> = Arc::new(
+                    ScopedParquetFileReaderFactory::new(
                         store,
                         &object_store_url,
                         ctx,
                         metadata_cache,
-                    ));
+                    )
+                    .with_immutable_files(immutable_files),
+                );
                 let reader_factory: Arc<dyn ParquetFileReaderFactory> =
                     if cast_mode == SchemaEvolutionCastMode::Parquet {
                         Arc::new(
                             sail_data_source::formats::parquet::ListingParquetReaderFactory(
+                                scoped_reader,
+                            ),
+                        )
+                    } else if sail_data_source::formats::parquet::schema_contains_float_or_variant(
+                        table_schema.file_schema(),
+                    ) {
+                        Arc::new(
+                            sail_data_source::formats::parquet::FloatSafeParquetReaderFactory(
                                 scoped_reader,
                             ),
                         )
@@ -891,12 +903,45 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 if let Some(predicate) = predicate {
                     source = source.with_predicate(predicate);
                 }
-                let source = parse_protobuf_file_scan_config(
+                let mut source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
                     Arc::new(source),
                 )?;
+                if !file_validators.is_empty() {
+                    if file_validators.len() != source.file_groups.len() {
+                        return plan_err!(
+                            "ParquetExecNode file_validators group count ({}) does not match file_groups ({})",
+                            file_validators.len(),
+                            source.file_groups.len()
+                        );
+                    }
+                    for (group, group_validators) in
+                        source.file_groups.iter_mut().zip(file_validators)
+                    {
+                        if group_validators.files.len() != group.len() {
+                            return plan_err!(
+                                "ParquetExecNode file_validators file count ({}) does not match file group ({})",
+                                group_validators.files.len(),
+                                group.len()
+                            );
+                        }
+                        for (idx, validator) in group_validators.files.into_iter().enumerate() {
+                            group[idx].object_meta.e_tag = validator.e_tag;
+                            group[idx].object_meta.version = validator.version;
+                        }
+                    }
+                }
+                if immutable_files {
+                    for group in &mut source.file_groups {
+                        for idx in 0..group.len() {
+                            group[idx]
+                                .extensions
+                                .insert(sail_common_datafusion::scan::ImmutableParquetFile);
+                        }
+                    }
+                }
                 let struct_field_matching =
                     Self::try_decode_struct_field_matching(struct_field_matching)?;
                 let adapter_factory =
@@ -2248,8 +2293,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 snapshot_update_kind,
                 dynamic_partition_overwrite,
                 removed_data_file_paths,
+                referenced_data_file_paths,
                 output,
                 overwrite_filter,
+                row_level_conflict_json,
                 target_branch,
                 stage_only,
                 create_branch_if_missing,
@@ -2288,6 +2335,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     sail_iceberg::wap::SnapshotCommitTarget::default()
                 };
 
+                let row_level_conflict = row_level_conflict_json
+                    .map(|json| {
+                        serde_json::from_str(&json).map_err(|error| {
+                            plan_datafusion_err!("invalid Iceberg row-level conflict: {error}")
+                        })
+                    })
+                    .transpose()?;
                 let commit =
                     IcebergCommitExec::new(input, table_url, lakehouse_table, snapshot_update_kind)
                         .with_commit_target(commit_target)
@@ -2296,7 +2350,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         )
                         .with_dynamic_partition_overwrite(dynamic_partition_overwrite)
                         .with_overwrite_filter(overwrite_filter)
+                        .with_row_level_conflict(row_level_conflict)
                         .with_removed_data_file_paths(removed_data_file_paths)
+                        .with_referenced_data_file_paths(referenced_data_file_paths)
                         .with_table_replacement(
                             table_replacement_json
                                 .map(|json| {
@@ -3264,6 +3320,40 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .transpose()?;
                     let (struct_field_matching, cast_mode) =
                         Self::parquet_schema_evolution_modes(file_scan)?;
+                    // Only opt into remote caching without object validators when every
+                    // file in the scan is explicitly marked protocol-immutable.
+                    let has_files = file_scan.file_groups.iter().any(|group| !group.is_empty());
+                    let immutable_files = has_files
+                        && file_scan.file_groups.iter().all(|group| {
+                            group.files().iter().all(|file| {
+                                file.extensions
+                                    .get::<sail_common_datafusion::scan::ImmutableParquetFile>()
+                                    .is_some()
+                            })
+                        });
+                    let has_validators = file_scan.file_groups.iter().any(|group| {
+                        group.files().iter().any(|file| {
+                            file.object_meta.e_tag.is_some() || file.object_meta.version.is_some()
+                        })
+                    });
+                    let file_validators = if has_validators {
+                        file_scan
+                            .file_groups
+                            .iter()
+                            .map(|group| r#gen::FileGroupValidators {
+                                files: group
+                                    .files()
+                                    .iter()
+                                    .map(|file| r#gen::PartitionedFileValidator {
+                                        e_tag: file.object_meta.e_tag.clone(),
+                                        version: file.object_meta.version.clone(),
+                                    })
+                                    .collect(),
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     NodeKind::Parquet(r#gen::ParquetExecNode {
                         base_config,
                         options,
@@ -3279,6 +3369,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             .iter()
                             .map(try_encode_field_ref)
                             .collect::<Result<Vec<_>>>()?,
+                        file_validators,
+                        immutable_files,
                     })
                 } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -4010,8 +4102,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 ),
                 dynamic_partition_overwrite: iceberg_commit_exec.dynamic_partition_overwrite(),
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
+                referenced_data_file_paths: iceberg_commit_exec
+                    .referenced_data_file_paths()
+                    .to_vec(),
                 table_replacement_json: iceberg_commit_exec.table_replacement().map(serde_json::to_string)
                     .transpose().map_err(|error| plan_datafusion_err!("failed to encode Iceberg replacement: {error}"))?,
+                row_level_conflict_json: iceberg_commit_exec
+                    .row_level_conflict()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| {
+                        plan_datafusion_err!("failed to encode Iceberg row-level conflict: {error}")
+                    })?,
                 overwrite_filter: iceberg_commit_exec
                     .overwrite_filter()
                     .map(|filter| -> Result<_> {
@@ -8924,6 +9026,7 @@ mod tests {
                 ScanAuthority::ClientLakeSource,
             );
             cas.catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+                ignore_if_exists: false,
                 metadata_location: existing.then(|| {
                     "file:///tmp/replacement-codec/metadata/00001-base.metadata.json".into()
                 }),
@@ -9718,6 +9821,141 @@ mod tests {
                     &converter
                 )
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parquet_exec_roundtrips_partitioned_file_validators() -> Result<()> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileGroup;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        let file_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let table_schema = TableSchema::from(file_schema);
+        let fixed_mtime = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .map_err(|e| plan_datafusion_err!("{e}"))?
+            .into();
+        let make_file = |path: &str, e_tag: Option<&str>, version: Option<&str>| {
+            PartitionedFile::new_from_meta(object_store::ObjectMeta {
+                location: object_store::path::Path::from(path),
+                last_modified: fixed_mtime,
+                size: 128,
+                e_tag: e_tag.map(str::to_string),
+                version: version.map(str::to_string),
+            })
+        };
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(table_schema)),
+        )
+        .with_file_groups(vec![
+            FileGroup::from(vec![
+                make_file("a.parquet", Some("etag-a"), None),
+                make_file("b.parquet", None, Some("ver-b")),
+            ]),
+            FileGroup::from(vec![
+                make_file("c.parquet", Some("etag-c"), Some("ver-c")),
+                make_file("d.parquet", None, None),
+            ]),
+        ])
+        .build();
+        let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
+        let codec = RemoteExecutionCodec;
+        let bytes = crate::proto::encode_remote_physical_plan(&codec, Arc::clone(&plan))?;
+        let decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let scan = decoded
+            .downcast_ref::<DataSourceExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a Parquet scan"))?;
+        let decoded_config = scan
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .ok_or_else(|| plan_datafusion_err!("decoded source is not a file scan"))?;
+        assert_eq!(decoded_config.file_groups.len(), 2);
+        let g0 = decoded_config.file_groups[0].files();
+        assert_eq!(g0[0].object_meta.e_tag.as_deref(), Some("etag-a"));
+        assert_eq!(g0[0].object_meta.version, None);
+        assert_eq!(g0[1].object_meta.e_tag, None);
+        assert_eq!(g0[1].object_meta.version.as_deref(), Some("ver-b"));
+        let g1 = decoded_config.file_groups[1].files();
+        assert_eq!(g1[0].object_meta.e_tag.as_deref(), Some("etag-c"));
+        assert_eq!(g1[0].object_meta.version.as_deref(), Some("ver-c"));
+        assert_eq!(g1[1].object_meta.e_tag, None);
+        assert_eq!(g1[1].object_meta.version, None);
+
+        // Mismatched file_validators group count must fail decoding.
+        let converter = crate::proto::converter::RemotePhysicalProtoConverter::default();
+        let mut raw_bytes = Vec::new();
+        let remote = Arc::new(RemoteDataSourceExec::new(
+            plan.downcast_ref::<DataSourceExec>()
+                .ok_or_else(|| plan_datafusion_err!("original plan is not a Parquet scan"))?,
+        ));
+        codec.try_encode(remote, &mut raw_bytes, &converter)?;
+        let node = try_decode_message::<ExtendedPhysicalPlanNode>(&raw_bytes)?;
+        let Some(NodeKind::Parquet(orig_parquet)) = node.node_kind.as_ref() else {
+            return plan_err!("Expected Parquet codec node");
+        };
+        // Unmarked scans must default to `immutable_files = false` even under Strict cast mode.
+        assert!(!orig_parquet.immutable_files);
+
+        let mut bad_groups = node.clone();
+        if let Some(NodeKind::Parquet(parquet)) = bad_groups.node_kind.as_mut() {
+            parquet.file_validators.pop();
+        }
+        assert!(
+            codec
+                .try_decode(
+                    &bad_groups.encode_to_vec(),
+                    &[],
+                    &TaskContext::default(),
+                    &converter
+                )
+                .is_err()
+        );
+
+        // Mismatched per-group file count must also fail decoding.
+        let mut bad_files = node;
+        if let Some(NodeKind::Parquet(parquet)) = bad_files.node_kind.as_mut() {
+            parquet.file_validators[0].files.pop();
+        }
+        assert!(
+            codec
+                .try_decode(
+                    &bad_files.encode_to_vec(),
+                    &[],
+                    &TaskContext::default(),
+                    &converter
+                )
+                .is_err()
+        );
+
+        // Explicitly marked protocol-immutable files must round-trip `immutable_files = true`.
+        let mut imm_file = make_file("immutable.parquet", None, None);
+        imm_file
+            .extensions
+            .insert(sail_common_datafusion::scan::ImmutableParquetFile);
+        let imm_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(TableSchema::from(Arc::new(
+                Schema::new(vec![Field::new("id", DataType::Int64, false)]),
+            )))),
+        )
+        .with_file_groups(vec![FileGroup::from(vec![imm_file])])
+        .build();
+        let imm_scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(imm_config);
+        let imm_bytes = crate::proto::encode_remote_physical_plan(&codec, Arc::clone(&imm_scan))?;
+        let imm_decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &imm_bytes)?;
+        let imm_decoded_config = imm_decoded
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|s| s.data_source().downcast_ref::<FileScanConfig>())
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a Parquet file scan"))?;
+        assert!(
+            imm_decoded_config.file_groups[0].files()[0]
+                .extensions
+                .get::<sail_common_datafusion::scan::ImmutableParquetFile>()
+                .is_some()
         );
         Ok(())
     }

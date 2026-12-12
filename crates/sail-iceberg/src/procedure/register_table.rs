@@ -83,10 +83,35 @@ pub(super) async fn execute(
         None => None,
     };
     let output = registration_output(schema, snapshot)?;
-    manager
-        .create_table(&destination, registration_options(&metadata, url.into())?)
-        .await
-        .map_err(catalog_error)?;
+    sail_data_source::parse_absolute_directory_url(&metadata.location).ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "Iceberg table location must be an absolute path or URL: {}",
+            metadata.location
+        ))
+    })?;
+    if manager
+        .has_lakehouse_capability(&destination, LakehouseCapability::IcebergTableDisplay)
+        .map_err(catalog_error)?
+    {
+        manager
+            .publish_iceberg_table(
+                &destination,
+                sail_catalog::lakehouse::PublishIcebergTableRequest {
+                    mode: sail_catalog::lakehouse::PublishIcebergTableMode::Create {
+                        if_not_exists: false,
+                    },
+                    metadata_location: url.into(),
+                    display: crate::catalog_support::table_display(&metadata)?,
+                },
+            )
+            .await
+            .map_err(catalog_error)?;
+    } else {
+        manager
+            .create_table(&destination, registration_options(&metadata, url.into())?)
+            .await
+            .map_err(catalog_error)?;
+    }
     Ok(output)
 }
 

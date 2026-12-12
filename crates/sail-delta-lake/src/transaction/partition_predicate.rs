@@ -25,17 +25,9 @@ use crate::table::DeltaSnapshot;
 /// Shared lightweight session used solely for compiling and evaluating partition expressions.
 static PREDICATE_SESSION: LazyLock<SessionContext> = LazyLock::new(SessionContext::new);
 
-/// Normalize float signed zero to match Spark partition-key equality semantics.
+/// Normalize float signed zero and NaN values to match Spark partition-key equality semantics.
 pub(crate) fn normalize_partition_scalar(value: ScalarValue) -> ScalarValue {
-    match value {
-        ScalarValue::Float32(Some(v)) if v == 0.0 && v.is_sign_negative() => {
-            ScalarValue::Float32(Some(0.0))
-        }
-        ScalarValue::Float64(Some(v)) if v == 0.0 && v.is_sign_negative() => {
-            ScalarValue::Float64(Some(0.0))
-        }
-        other => other,
-    }
+    crate::datasource::pruning::canonicalize_float_scalar(value)
 }
 
 /// Extract a normalized partition key from an `Add` action given `(physical_name, data_type)` pairs.

@@ -27,6 +27,7 @@ use crate::delta_gen;
 /// See: <https://github.com/unitycatalog/unitycatalog/blob/d5b5b0de3d84688332619d561e4daa4d031356b7/api/delta.yaml#L614-L648>
 const S3_ENDPOINT_STORAGE_CREDENTIAL_KEY: &str = "s3.endpoint";
 const S3_REGION_STORAGE_CREDENTIAL_KEY: &str = "client.region";
+const S3_PATH_STYLE_ACCESS_STORAGE_CREDENTIAL_KEY: &str = "s3.path-style-access";
 
 impl UnityCatalogProvider {
     pub(super) async fn get_table_storage_credentials_impl(
@@ -203,13 +204,39 @@ pub(super) fn select_storage_credentials(
                 let access_key_id = get_str("s3.access-key-id");
                 let secret_access_key = get_str("s3.secret-access-key");
                 let session_token = get_str("s3.session-token");
+                let path_style_access =
+                    match config.get(S3_PATH_STYLE_ACCESS_STORAGE_CREDENTIAL_KEY) {
+                        None | Some(serde_json::Value::Null) => Ok(None),
+                        Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
+                        Some(serde_json::Value::String(raw)) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                Ok(None)
+                            } else if trimmed.eq_ignore_ascii_case("true") {
+                                Ok(Some(true))
+                            } else if trimmed.eq_ignore_ascii_case("false") {
+                                Ok(Some(false))
+                            } else {
+                                Err(CatalogError::NotSupported(format!(
+                                    "Unity Catalog issued invalid boolean value `{trimmed}` for \
+                                 `{S3_PATH_STYLE_ACCESS_STORAGE_CREDENTIAL_KEY}` on {raw_location}"
+                                )))
+                            }
+                        }
+                        Some(other) => Err(CatalogError::NotSupported(format!(
+                            "Unity Catalog issued invalid value `{other}` for \
+                         `{S3_PATH_STYLE_ACCESS_STORAGE_CREDENTIAL_KEY}` on {raw_location}"
+                        ))),
+                    };
 
                 let keys_complete = match (&access_key_id, &secret_access_key) {
                     (Some(_), Some(_)) => true,
                     (None, None) => session_token.is_none(),
                     _ => false,
                 };
-                if !keys_complete {
+                if let Err(err) = path_style_access {
+                    Err(err)
+                } else if !keys_complete {
                     Err(CatalogError::NotSupported(format!(
                         "Unity Catalog issued incomplete S3 storage credentials for {raw_location}"
                     )))
@@ -222,6 +249,7 @@ pub(super) fn select_storage_credentials(
                          whose endpoint is not a valid HTTP(S) URL"
                     )))
                 } else {
+                    let path_style_access = path_style_access.unwrap_or(None);
                     let mut expires_at_ms = item.expiration_time_ms;
                     if endpoint_url.is_some() && session_token.is_none() {
                         // The time is when to ask again, which is done regularly without it.
@@ -229,13 +257,14 @@ pub(super) fn select_storage_credentials(
                     }
                     let credential = match (access_key_id, secret_access_key, endpoint_url) {
                         (Some(access_key_id), Some(secret_access_key), endpoint_url) => {
-                            let endpoint = (endpoint_url.is_some() || region.is_some()).then_some(
-                                S3Endpoint {
-                                    url: endpoint_url,
-                                    region,
-                                    path_style_access: None,
-                                },
-                            );
+                            let endpoint = (endpoint_url.is_some()
+                                || region.is_some()
+                                || path_style_access.is_some())
+                            .then_some(S3Endpoint {
+                                url: endpoint_url,
+                                region,
+                                path_style_access,
+                            });
                             StorageCredential::S3 {
                                 access_key_id,
                                 secret_access_key,
@@ -247,7 +276,7 @@ pub(super) fn select_storage_credentials(
                             endpoint: S3EnvironmentEndpoint {
                                 url,
                                 region,
-                                path_style_access: None,
+                                path_style_access,
                             },
                         },
                         _ => continue,

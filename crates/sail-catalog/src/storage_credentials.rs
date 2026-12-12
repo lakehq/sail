@@ -281,6 +281,26 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
     Ok(())
 }
 
+fn required_storage_access(
+    operation: LakehouseOperation,
+    purpose: Option<TableAccessPurpose>,
+) -> StorageAccess {
+    match (operation, purpose) {
+        (
+            LakehouseOperation::Write
+            | LakehouseOperation::WritePrecondition
+            | LakehouseOperation::Create
+            | LakehouseOperation::Register
+            | LakehouseOperation::Alter,
+            _,
+        )
+        | (_, Some(TableAccessPurpose::DataWrite | TableAccessPurpose::Commit)) => {
+            StorageAccess::ReadWrite
+        }
+        (LakehouseOperation::Read | LakehouseOperation::Maintenance, _) => StorageAccess::Read,
+    }
+}
+
 async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     table: &[String],
@@ -414,23 +434,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             let Some(target) = storage_route_target(location, &execution.format) else {
                 return Ok(None);
             };
-            let requested_access = match (execution.operation, purpose) {
-                (
-                    LakehouseOperation::Write
-                    | LakehouseOperation::WritePrecondition
-                    | LakehouseOperation::Create
-                    | LakehouseOperation::Register
-                    | LakehouseOperation::Alter,
-                    _,
-                )
-                | (
-                    LakehouseOperation::Maintenance,
-                    Some(TableAccessPurpose::DataWrite | TableAccessPurpose::Commit),
-                ) => StorageAccess::ReadWrite,
-                (LakehouseOperation::Read | LakehouseOperation::Maintenance, _) => {
-                    StorageAccess::Read
-                }
-            };
+            let requested_access = required_storage_access(execution.operation, purpose);
             if stores.contains_access(&owner, &target, requested_access)
                 || stores.is_not_issued(&owner, &target, requested_access)
             {
@@ -443,15 +447,17 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             };
             let initial_result = source.get_table_storage_credentials(request).await;
             match initial_result {
-                // When a cold `ReadWrite` fetch fails with `403 Forbidden` (e.g. a SELECT-only
-                // principal running `EXPLAIN INSERT` or `INSERT` with CHECK constraints), attempt
-                // one `Read` fetch so cold and warm tables behave identically (vended read with
-                // a write-`NotIssued` overlay on grant, split `NotIssued` on decline or error),
-                // while non-`Forbidden` declines stay single-RPC.
-                Err(CatalogError::Forbidden(write_message))
-                    if requested_access == StorageAccess::ReadWrite
-                        && !stores.contains_access(&owner, &target, StorageAccess::Read)
-                        && !stores.is_not_issued(&owner, &target, StorageAccess::Read) =>
+                // When a cold `ReadWrite` fetch fails with `403 Forbidden` or
+                // `CredentialUnavailable` (e.g. a SELECT-only principal or a catalog that does
+                // not vend `ReadWrite` credentials), attempt one `Read` fetch so cold and warm
+                // tables behave identically (vended read with a write-`NotIssued` overlay on
+                // grant, split `NotIssued` on decline or error).
+                Err(
+                    CatalogError::Forbidden(write_message)
+                    | CatalogError::CredentialUnavailable(write_message),
+                ) if requested_access == StorageAccess::ReadWrite
+                    && !stores.contains_access(&owner, &target, StorageAccess::Read)
+                    && !stores.is_not_issued(&owner, &target, StorageAccess::Read) =>
                 {
                     let read_request = TableStorageCredentialsRequest {
                         location: location.to_string(),
@@ -461,7 +467,8 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                     match classify_credential_fetch(
                         source.get_table_storage_credentials(read_request).await,
                     )? {
-                        FetchOutcome::Credentials(read_initial) => {
+                        FetchOutcome::Credentials(mut read_initial) => {
+                            read_initial.access = StorageAccess::Read;
                             let fetch = make_fetch(location.to_string(), staging_table_id);
                             let write_reason =
                                 format_not_issued_reason(&name, Some(&write_message));

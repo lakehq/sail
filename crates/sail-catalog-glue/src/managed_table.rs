@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use aws_sdk_glue::types::TableInput;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::provider::AlterTableOptions;
+use sail_common_datafusion::catalog::iceberg::WRITE_LOCATION_PROPERTIES;
 use sail_common_datafusion::catalog::managed::{
-    metadata_location_update, metadata_location_value, previous_metadata_location_update,
+    metadata_location_update, previous_metadata_location_update,
 };
 use sail_common_datafusion::column_features::ColumnFeatureKey;
 
@@ -77,6 +78,15 @@ pub(crate) fn apply_alter_table_input(
         AlterTableOptions::AlterColumnType { name, .. }
         | AlterTableOptions::AlterColumnDefault { name, .. } => name,
         _ => {
+            let locations_changed = match &options {
+                AlterTableOptions::SetTableProperties { properties } => properties
+                    .iter()
+                    .any(|(key, _)| WRITE_LOCATION_PROPERTIES.contains(&key.as_str())),
+                AlterTableOptions::UnsetTableProperties { keys, .. } => keys
+                    .iter()
+                    .any(|key| WRITE_LOCATION_PROPERTIES.contains(&key.as_str())),
+                _ => false,
+            };
             let comment = match &options {
                 AlterTableOptions::SetTableProperties { properties } => properties
                     .iter()
@@ -90,12 +100,27 @@ pub(crate) fn apply_alter_table_input(
                 }
                 _ => None,
             };
-            input.parameters = Some(apply_alter_table_options(
+            let is_iceberg = crate::iceberg::is_iceberg_parameters(input.parameters.as_ref());
+            let mut parameters = apply_alter_table_options(
                 database,
                 table,
                 input.parameters.take().unwrap_or_default(),
                 options,
-            )?);
+            )?;
+            let is_iceberg = is_iceberg || crate::iceberg::is_iceberg_parameters(Some(&parameters));
+            if is_iceberg {
+                parameters.remove("comment");
+                if locations_changed && let Some(storage) = input.storage_descriptor.as_mut() {
+                    let additional_locations =
+                        crate::iceberg::extract_additional_locations(&parameters);
+                    storage.additional_locations = if additional_locations.is_empty() {
+                        None
+                    } else {
+                        Some(additional_locations)
+                    };
+                }
+            }
+            input.parameters = Some(parameters);
             if let Some(comment) = comment {
                 input.description = comment;
             }
@@ -103,6 +128,7 @@ pub(crate) fn apply_alter_table_input(
         }
     };
     validate_column_path(name)?;
+    let is_iceberg = crate::iceberg::is_iceberg_parameters(input.parameters.as_ref());
     let is_delta = input.parameters.as_ref().is_some_and(|parameters| {
         ["spark.sql.sources.provider", "classification"]
             .iter()
@@ -128,8 +154,18 @@ pub(crate) fn apply_alter_table_input(
         )));
     };
     match options {
-        AlterTableOptions::AlterColumnType { data_type, .. } => {
-            column.r#type = Some(crate::data_type::arrow_to_glue_type(&data_type)?);
+        AlterTableOptions::AlterColumnType {
+            data_type,
+            metadata,
+            ..
+        } => {
+            column.r#type = Some(if is_iceberg {
+                let field = arrow::datatypes::Field::new(&column.name, data_type, true)
+                    .with_metadata(metadata.into_iter().collect::<arrow::datatypes::Metadata>());
+                crate::iceberg::iceberg_arrow_field_to_glue_type(&field)
+            } else {
+                crate::data_type::arrow_to_glue_type(&data_type)?
+            });
         }
         AlterTableOptions::AlterColumnDefault { default, .. } => {
             let parameters = column.parameters.get_or_insert_with(HashMap::new);
@@ -204,7 +240,7 @@ pub(crate) fn apply_alter_table_options(
     Ok(parameters)
 }
 
-fn validate_metadata_location_precondition(
+pub(crate) fn validate_metadata_location_precondition(
     database: &str,
     table: &str,
     parameters: &HashMap<String, String>,
@@ -216,16 +252,11 @@ fn validate_metadata_location_precondition(
     if metadata_location_update(properties).is_none() {
         return Ok(());
     }
-    let current = metadata_location_value(
-        parameters
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    )
-    .map(ToString::to_string);
-    if current.as_deref() != Some(expected) {
+    let current = crate::iceberg::glue_metadata_location(parameters);
+    if current != Some(expected) {
         return Err(CatalogError::Conflict(format!(
             "Cannot commit catalog-managed table '{database}.{table}' because base metadata location '{expected}' does not match current Glue metadata location '{}'",
-            current.unwrap_or_else(|| "<none>".to_string())
+            current.unwrap_or("<none>")
         )));
     }
     Ok(())
@@ -291,10 +322,7 @@ fn alter_columns(
     replace_columns_with_partitions(input, &updated, partition_names)
 }
 
-pub(crate) fn replace_columns(
-    input: &mut TableInput,
-    schema: &arrow::datatypes::Schema,
-) -> CatalogResult<()> {
+fn replace_columns(input: &mut TableInput, schema: &arrow::datatypes::Schema) -> CatalogResult<()> {
     let partition_names = input
         .partition_keys
         .iter()

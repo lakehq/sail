@@ -38,7 +38,8 @@ use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
 use sail_cache::scope::{
-    can_cache_after_policy_check, read_route_cache_policy_with_version, try_scoped_path_with_policy,
+    can_cache_after_policy_check, object_meta_matches_cached, read_route_cache_policy_with_version,
+    should_bypass_unvalidated_remote_cache, try_scoped_path_with_policy,
 };
 use sail_common_datafusion::datasource::create_sort_order;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
@@ -744,29 +745,32 @@ async fn do_collect_statistics_and_ordering(
         )
     });
 
-    let pre_cache_state =
-        if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table.as_ref()) {
-            let (pre_version, pre_policy, pre_path) =
-                try_scoped_path_with_policy(object_store_url, ctx, &meta.location);
-            if let Some(path) = pre_path.as_ref() {
-                let pre_key = TableScopedPath {
-                    table: Some(table.clone()),
-                    // Scope the path by object store and active vended read route.
-                    path: path.clone(),
-                };
-                if let Some(cached) = cache.get(&pre_key) {
-                    // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-                    if cached.is_valid_for(meta, &schema_fingerprint)
-                        && cached.statistics.column_statistics.len() == file_schema.fields().len()
-                    {
-                        return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
-                    }
+    let cache_statistics = !should_bypass_unvalidated_remote_cache(object_store_url, meta);
+    let pre_cache_state = if cache_statistics
+        && let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table.as_ref())
+    {
+        let (pre_version, pre_policy, pre_path) =
+            try_scoped_path_with_policy(object_store_url, ctx, &meta.location);
+        if let Some(path) = pre_path.as_ref() {
+            let pre_key = TableScopedPath {
+                table: Some(table.clone()),
+                // Scope the path by object store and active vended read route.
+                path: path.clone(),
+            };
+            if let Some(cached) = cache.get(&pre_key) {
+                // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
+                if cached.is_valid_for(meta, &schema_fingerprint)
+                    && object_meta_matches_cached(&cached.meta, meta)
+                    && cached.statistics.column_statistics.len() == file_schema.fields().len()
+                {
+                    return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
                 }
             }
-            Some((pre_version, pre_policy, pre_path))
-        } else {
-            None
-        };
+        }
+        Some((pre_version, pre_policy, pre_path))
+    } else {
+        None
+    };
 
     let file_meta = source
         .config()
@@ -873,4 +877,221 @@ async fn get_files_with_limit(
 
     let inexact_stats = all_files.next().await.is_some();
     Ok((file_group, inexact_stats))
+}
+
+#[expect(clippy::unwrap_used)]
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::execution::cache::Cache;
+    use datafusion::execution::cache::cache_manager::CacheManagerConfig;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion_common::parsers::CompressionTypeVariant;
+    use datafusion_common::stats::Precision;
+    use datafusion_common::{Constraints, ScalarValue};
+    use datafusion_datasource::{PartitionedFile, TableSchema};
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{ObjectMeta, ObjectStoreExt, PutPayload};
+    use sail_cache::file_statistics_cache::MokaFileStatisticsCache;
+
+    use super::*;
+    use crate::formats::parquet::ParquetFormatFactory;
+    use crate::listing::source::FormatFactory;
+    use crate::listing::table::ListingTableSourceConfig;
+
+    fn parquet_single_int64(value: i64) -> Vec<u8> {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![value])) as ArrayRef],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        buf
+    }
+
+    #[tokio::test]
+    async fn file_statistics_cache_validates_etag_version_and_bypasses_unvalidated_remote()
+    -> datafusion_common::Result<()> {
+        let bytes_1 = parquet_single_int64(1);
+        let bytes_9 = parquet_single_int64(9);
+        assert_eq!(bytes_1.len(), bytes_9.len());
+
+        let stats_cache = Arc::new(MokaFileStatisticsCache::new(None, Some(128)));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_cache_manager(
+                CacheManagerConfig::default().with_file_statistics_cache(Some(stats_cache.clone())),
+            )
+            .build_arc()?;
+        let url = ObjectStoreUrl::parse("s3://bucket/")?;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        runtime.register_object_store(url.as_ref(), Arc::clone(&store));
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+        let state = ctx.state();
+
+        let file_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let table_schema = TableSchema::from(file_schema);
+        let read_format = Arc::new(ParquetFormatFactory::read(&state, Vec::new())?);
+        let config = ListingTableSourceConfig {
+            output_projection: None,
+            base_path: None,
+            table_paths: Vec::new(),
+            recursive_file_lookup: false,
+            schema: table_schema,
+            constraints: Constraints::default(),
+            file_sort_order: Vec::new(),
+            collect_stat: true,
+            target_partitions: 1,
+            read_format,
+            partition_directories_only: false,
+            path_glob_filter: None,
+            partition_time_zone: None,
+            compression: CompressionTypeVariant::UNCOMPRESSED,
+        };
+        let source = ListingTableSource::try_new(config)?;
+        let path = Path::from("warehouse/t/part-0.parquet");
+        let fixed_mtime = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .into();
+
+        // 1. Same-second, same-size overwrite with new e_tag invalidates cached statistics.
+        store
+            .put(&path, PutPayload::from(bytes_1.clone()))
+            .await
+            .unwrap();
+        let meta_e1 = ObjectMeta {
+            location: path.clone(),
+            last_modified: fixed_mtime,
+            size: bytes_1.len() as u64,
+            e_tag: Some("etag-1".to_string()),
+            version: None,
+        };
+        let (stats_1, _) = do_collect_statistics_and_ordering(
+            &source,
+            &state,
+            &store,
+            &url,
+            &PartitionedFile::from(meta_e1.clone()),
+        )
+        .await?;
+        assert_eq!(
+            stats_1.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(1)))
+        );
+
+        store
+            .put(&path, PutPayload::from(bytes_9.clone()))
+            .await
+            .unwrap();
+        let meta_e2 = ObjectMeta {
+            e_tag: Some("etag-2".to_string()),
+            ..meta_e1.clone()
+        };
+        let (stats_2, _) = do_collect_statistics_and_ordering(
+            &source,
+            &state,
+            &store,
+            &url,
+            &PartitionedFile::from(meta_e2),
+        )
+        .await?;
+        assert_eq!(
+            stats_2.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(9)))
+        );
+
+        // 2. Same-second, same-size overwrite with new version invalidates cached statistics.
+        store
+            .put(&path, PutPayload::from(bytes_1.clone()))
+            .await
+            .unwrap();
+        let meta_v1 = ObjectMeta {
+            e_tag: None,
+            version: Some("v1".to_string()),
+            ..meta_e1.clone()
+        };
+        let (stats_v1, _) = do_collect_statistics_and_ordering(
+            &source,
+            &state,
+            &store,
+            &url,
+            &PartitionedFile::from(meta_v1),
+        )
+        .await?;
+        assert_eq!(
+            stats_v1.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(1)))
+        );
+
+        store
+            .put(&path, PutPayload::from(bytes_9.clone()))
+            .await
+            .unwrap();
+        let meta_v2 = ObjectMeta {
+            e_tag: None,
+            version: Some("v2".to_string()),
+            ..meta_e1.clone()
+        };
+        let (stats_v2, _) = do_collect_statistics_and_ordering(
+            &source,
+            &state,
+            &store,
+            &url,
+            &PartitionedFile::from(meta_v2),
+        )
+        .await?;
+        assert_eq!(
+            stats_v2.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(9)))
+        );
+
+        // 3. Unvalidated remote ObjectMeta (no e_tag and no version) bypasses the cache.
+        stats_cache.clear();
+        let meta_unvalidated = ObjectMeta {
+            e_tag: None,
+            version: None,
+            ..meta_e1
+        };
+        store.put(&path, PutPayload::from(bytes_1)).await.unwrap();
+        let (stats_u1, _) = do_collect_statistics_and_ordering(
+            &source,
+            &state,
+            &store,
+            &url,
+            &PartitionedFile::from(meta_unvalidated.clone()),
+        )
+        .await?;
+        assert_eq!(
+            stats_u1.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(1)))
+        );
+        assert_eq!(stats_cache.len(), 0);
+
+        store.put(&path, PutPayload::from(bytes_9)).await.unwrap();
+        let (stats_u2, _) = do_collect_statistics_and_ordering(
+            &source,
+            &state,
+            &store,
+            &url,
+            &PartitionedFile::from(meta_unvalidated),
+        )
+        .await?;
+        assert_eq!(
+            stats_u2.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(9)))
+        );
+        assert_eq!(stats_cache.len(), 0);
+
+        Ok(())
+    }
 }

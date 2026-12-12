@@ -25,9 +25,9 @@ use crate::provider::{
 // staged create/register/abort state machines; typed Delta, Iceberg REST,
 // metadata-location CAS, and provider-native commit recovery; operation-scoped
 // credentials and remote signing; REST server-side scan planning; Delta
-// ratified-version bounds and protocol profiles; separate classic Glue CAS from
-// Glue OpenTableFormat; versioned catalog authority; cross-format virtual
-// metadata and governance; and migration shim removal after conformance coverage.
+// ratified-version bounds and protocol profiles; versioned catalog authority;
+// cross-format virtual metadata and governance; and migration shim removal
+// after conformance coverage.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum LakehouseCapability {
     TableAccessSessions,
@@ -38,6 +38,7 @@ pub enum LakehouseCapability {
     IcebergRestCommit,
     IcebergRestScanPlanning,
     IcebergImportRegistration,
+    IcebergTableDisplay,
     VersionedCatalogReferences,
     CrossFormatMetadata,
     GovernancePolicies,
@@ -178,16 +179,13 @@ pub struct LakehouseCreatePlan {
 
 // TODO: Replace this compatibility materialization shape with protocol-specific
 // staged create/register/commit/abort state machines for UC Delta, Iceberg REST,
-// Spark CTAS/RTAS staging, and provider-native Glue OpenTableFormat flows.
+// and Spark CTAS/RTAS staging flows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LakehouseCreateMaterialization {
     None,
     BeforeCatalogLakeSource {
         mode: LakeSourceCreateMetadataMode,
         context: Option<Box<LakehouseExecutionContext>>,
-    },
-    AfterCatalogLakeSource {
-        mode: LakeSourceCreateMetadataMode,
     },
     CatalogNative {
         payload: serde_json::Value,
@@ -328,6 +326,26 @@ pub struct RegisterStagedDeltaTableRequest {
     pub create_commit: DeltaCreatedVersion,
     pub comment: Option<String>,
     pub if_not_exists: bool,
+}
+
+/// Mode for publishing an Iceberg metadata pointer and display metadata to a catalog.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub enum PublishIcebergTableMode {
+    /// Register a new table entry. Ignore an existing table when `if_not_exists` is true.
+    Create { if_not_exists: bool },
+    /// Advance an existing table entry with an optional compare-and-swap precondition.
+    Update {
+        expected_metadata_location: Option<String>,
+    },
+}
+
+/// Request to publish an Iceberg metadata pointer together with display metadata derived
+/// from committed Iceberg table metadata.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct PublishIcebergTableRequest {
+    pub mode: PublishIcebergTableMode,
+    pub metadata_location: String,
+    pub display: sail_common_datafusion::catalog::iceberg::IcebergTableDisplay,
 }
 
 /// Pre-resolved existing table state passed to [`crate::provider::CatalogProvider::prepare_delta_in_place_replace`]

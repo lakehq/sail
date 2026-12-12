@@ -1,22 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion_common::TableReference;
+use datafusion_common::{DataFusionError, TableReference};
 use datafusion_expr::{Expr, LogicalPlan, SubqueryAlias};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
-use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
+use sail_common_datafusion::catalog::{LakehouseOperation, MetadataPointerAuthority, TableKind};
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, RowLevelTarget, SourceInfo,
 };
+use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakerelation::{LakeRelationResolution, LakeRelationWrite};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
+
+pub(super) fn is_missing_lake_path_error(err: &DataFusionError) -> bool {
+    match err.find_root() {
+        DataFusionError::External(e) => e.downcast_ref::<ReadPathError>().is_some_and(|e| {
+            matches!(
+                e,
+                ReadPathError::PathNotFound(_)
+                    | ReadPathError::DeltaTableNotFound(_)
+                    | ReadPathError::IcebergTableNotFound(_)
+            )
+        }),
+        DataFusionError::ObjectStore(e) => {
+            matches!(e.as_ref(), object_store::Error::NotFound { .. })
+        }
+        DataFusionError::IoError(e) => e.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
 
 impl PlanResolver<'_> {
     pub(super) fn validate_row_level_condition(
@@ -94,7 +114,10 @@ impl PlanResolver<'_> {
                     table_name: table.clone().into(),
                     format,
                     location,
-                    partition_by: vec![],
+                    partition_by: metadata
+                        .partition_by
+                        .map(|fields| fields.into_iter().map(|f| f.column).collect())
+                        .unwrap_or_default(),
                     options: vec![OptionLayer::TablePropertyList {
                         items: metadata.properties,
                     }],
@@ -179,8 +202,72 @@ impl PlanResolver<'_> {
                 let lakehouse_table = self
                     .begin_resolved_table_access(resolved, LakehouseOperation::Write)
                     .await?;
+                let (effective_properties, effective_partition_by) = if normalized_format == "delta"
+                    && matches!(
+                        resolved.execution.pointer,
+                        MetadataPointerAuthority::StorageDiscovery
+                            | MetadataPointerAuthority::DeltaRatifiedCommits
+                    ) {
+                    let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                    let lake_source = registry.get_lake_source(&normalized_format)?;
+                    match lake_source
+                        .infer_metadata(
+                            &self.ctx.state(),
+                            SourceInfo {
+                                paths: vec![location.clone()],
+                                lakehouse_table: Some(lakehouse_table.clone()),
+                                schema: None,
+                                constraints: Default::default(),
+                                partition_by: vec![],
+                                bucket_by: None,
+                                sort_order: vec![],
+                                options: vec![OptionLayer::TablePropertyList {
+                                    items: properties.clone(),
+                                }],
+                                read_case_sensitive: self.config.case_sensitive,
+                                snapshot_pins: state.existing_lake_snapshot_pins(),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(metadata) => {
+                            let existing_keys: HashSet<String> = metadata
+                                .properties
+                                .iter()
+                                .map(|(k, _)| k.to_lowercase())
+                                .collect();
+                            let mut merged_props = metadata.properties;
+                            for (k, v) in properties {
+                                if k.get(..7)
+                                    .is_some_and(|p| p.eq_ignore_ascii_case("option."))
+                                    && k.len() > 7
+                                    && !existing_keys.contains(&k.to_lowercase())
+                                {
+                                    merged_props.push((k.clone(), v.clone()));
+                                }
+                            }
+                            let part_cols = metadata
+                                .partition_by
+                                .map(|fields| fields.into_iter().map(|f| f.column).collect())
+                                .unwrap_or_else(|| {
+                                    partition_by.iter().map(|f| f.column.clone()).collect()
+                                });
+                            (merged_props, part_cols)
+                        }
+                        Err(err) if is_missing_lake_path_error(&err) => (
+                            properties.clone(),
+                            partition_by.iter().map(|f| f.column.clone()).collect(),
+                        ),
+                        Err(err) => return Err(err.into()),
+                    }
+                } else {
+                    (
+                        properties.clone(),
+                        partition_by.iter().map(|f| f.column.clone()).collect(),
+                    )
+                };
                 let mut options = vec![OptionLayer::TablePropertyList {
-                    items: properties.clone(),
+                    items: effective_properties,
                 }];
                 if !relation_write_options.is_empty() {
                     options.push(OptionLayer::OptionList {
@@ -191,10 +278,7 @@ impl PlanResolver<'_> {
                     table_name,
                     format: normalized_format,
                     location,
-                    partition_by: partition_by
-                        .iter()
-                        .map(|field| field.column.clone())
-                        .collect(),
+                    partition_by: effective_partition_by,
                     options,
                     lakehouse_table: Some(lakehouse_table),
                 })

@@ -274,6 +274,7 @@ impl ExecutionPlan for IcebergEqualityDeleteWriterExec {
                 row_count: total_rows,
                 action_summary: None,
                 removed_data_file_paths: vec![],
+                referenced_data_file_paths: vec![],
                 skip_empty_commit: false,
                 requirements,
                 table_properties: writer_config.table_properties().to_vec(),

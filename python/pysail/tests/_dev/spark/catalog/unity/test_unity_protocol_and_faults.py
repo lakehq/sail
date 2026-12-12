@@ -1609,8 +1609,8 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
             )
         )
         unity_fault_proxy.clear_records()
-        with pytest.raises(Exception, match=r"(?i)catalog-managed|constraint|not supported"):
-            spark.sql(f"ALTER TABLE {reuse_cat}.db.t1 ADD CONSTRAINT pos CHECK (id > 0)")
+        with pytest.raises(Exception, match=r"(?i)Snapshot references require an Iceberg table|not supported"):
+            spark.sql(f"ALTER TABLE {reuse_cat}.db.t1 CREATE BRANCH b1")
         reuse_load_reqs = [
             r
             for r in unity_fault_proxy.records("main")
@@ -2168,12 +2168,13 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
                     status=500,
                     headers={"Content-Type": "text/plain"},
                     body=plain_500_body,
-                    remaining=1,
+                    remaining=None,
                 )
             )
             with pytest.raises(Exception, match=r"500") as exc_tbl_plain:
                 bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
             _assert_clean(str(exc_tbl_plain.value))
+            unity_fault_proxy.reset()
 
             unity_fault_proxy.add_rule(
                 FaultRule(
@@ -2183,7 +2184,7 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
                     action="respond",
                     status=500,
                     body=structured_500_body,
-                    remaining=1,
+                    remaining=None,
                 )
             )
             with pytest.raises(Exception, match=r"500") as exc_tbl_json:
@@ -2191,6 +2192,7 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
             tbl_json_msg = str(exc_tbl_json.value)
             assert "[REDACTED]" in tbl_json_msg, tbl_json_msg
             _assert_clean(tbl_json_msg)
+            unity_fault_proxy.reset()
 
             unity_fault_proxy.add_rule(
                 FaultRule(
@@ -3436,29 +3438,30 @@ def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
             assert len(csu_reconcile_gets) == 4, f"expected reconciliation GET 500s: {csu_reconcile_gets}"
             assert _rows(spark_a, f"SELECT id, val FROM {tbl} ORDER BY id") == [(1, "init"), (99, "concurrent")]
 
-            # 3. Catalog-managed ALTER TABLE hitting real concurrent 409 in local-cluster:
-            #    must NOT retry (0 retries) and the property must remain unset!
+            # 3. Catalog-managed ALTER TABLE hitting real concurrent metadata-conflict 409 in local-cluster:
+            #    must NOT retry (0 retries) and the losing property must remain unset!
             proxy.reset()
+            win_sql = f"ALTER TABLE {tbl} SET TBLPROPERTIES ('concurrent_winner_prop' = 'won')"
             proxy.add_rule(
                 FaultRule(
                     "main",
                     "POST",
                     is_table_delta_path,
                     "before_forward",
-                    callback=lambda: spark_b.sql(f"INSERT INTO {tbl} VALUES (100, 'concurrent_alter')").collect(),
+                    callback=lambda: spark_b.sql(win_sql).collect(),
                     remaining=1,
                 )
             )
-            with pytest.raises(Exception, match=r"(?i)conflict"):
+            with pytest.raises(Exception, match=r"(?i)conflict|metadata"):
                 spark_a.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('cluster_nr_prop' = 'should_not_commit')").collect()
             alter_posts = [r for r in proxy.records("main") if r.method == "POST" and is_table_delta_path(r.rel_path)]
             assert len(alter_posts) == 2, f"expected 1 concurrent + 1 failed alter POST (0 retries): {alter_posts}"
             assert _rows(spark_a, f"SELECT id, val FROM {tbl} ORDER BY id") == [
                 (1, "init"),
                 (99, "concurrent"),
-                (100, "concurrent_alter"),
             ]
             props = {r.key: r.value for r in spark_a.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
+            assert props.get("concurrent_winner_prop") == "won", props
             assert "cluster_nr_prop" not in props, props
     finally:
         proxy.close()
@@ -3470,6 +3473,7 @@ def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
 
 def test_v1_missing_delta_log_write_and_replace_paths(
     spark: SparkSession,
+    unity_rest_url: str,
     unity_fault_proxy: UnityFaultProxy,
     unity_storage_root: Path,
     unity_uses_delta_api: bool,  # noqa: FBT001
@@ -3487,7 +3491,9 @@ def test_v1_missing_delta_log_write_and_replace_paths(
             spark.sql(f"CREATE TABLE {tbl} (id INT) USING delta")
             if seed_v1:
                 spark.sql(f"INSERT INTO {tbl} VALUES (1)")
-            loc = _location_to_path(_table_location(spark, tbl))
+            resp = requests.get(f"{unity_rest_url}/tables/{DEFAULT_CATALOG}.{tbl}", timeout=30)
+            resp.raise_for_status()
+            loc = _location_to_path(resp.json()["storage_location"])
             shutil.rmtree(loc / "_delta_log")
             assert not (loc / "_delta_log").exists()
 
@@ -3867,3 +3873,88 @@ def test_unlatched_staged_ctas_preserves_staging_api_mode_across_v1_latch(
             f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{db}', safe='')}?force=true",
             timeout=10,
         )
+
+
+def test_preview_fallback_ddl_staging_and_comment_clear_on_v070(
+    spark: SparkSession,
+    database: str,
+    unity_rest_url: str,
+    unity_storage_root: Path,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+) -> None:
+    """Simulated Preview mode on uc-0.7.0 stages DDL CREATE TABLE via BeforeCatalogLakeSource
+    and clears table comments with `description: \"\"`."""
+    _require_v1(unity_uses_delta_api)
+    prev_cat = f"prevsim_{uuid.uuid4().hex[:6]}"
+    create_uc_catalog(unity_rest_url, prev_cat, unity_storage_root / prev_cat)
+    create_uc_schema(unity_rest_url, prev_cat, "db")
+    unity_fault_proxy.reset()
+    try:
+        # Force `/delta/v1` probe for `prev_cat` to fall back and latch onto `DeltaCommitApi::Preview`.
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="main",
+                method="GET",
+                path_predicate=lambda p: p.startswith("/delta/v1/config") and prev_cat in p,
+                action="respond",
+                status=404,
+                body=b"not found",
+                remaining=None,
+            )
+        )
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="main",
+                method="GET",
+                path_predicate=lambda p: f"/delta/v1/catalogs/{prev_cat}/" in p,
+                action="respond",
+                status=404,
+                body=b"not found",
+                remaining=None,
+            )
+        )
+
+        unity_fault_proxy.clear_records()
+        spark.sql(
+            f"CREATE TABLE {prev_cat}.db.t_ddl (id INT, val STRING) USING delta "
+            "COMMENT 'preview initial' TBLPROPERTIES ('delta.columnMapping.mode' = 'name')"
+        )
+        recs = unity_fault_proxy.records("main")
+        stage_idx = next(
+            i for i, r in enumerate(recs) if r.method == "POST" and urlsplit(r.rel_path).path == "/staging-tables"
+        )
+        table_idx = next(i for i, r in enumerate(recs) if r.method == "POST" and urlsplit(r.rel_path).path == "/tables")
+        assert stage_idx < table_idx, recs
+        loc = _location_to_path(_table_location(spark, f"{prev_cat}.db.t_ddl"))
+        assert _delta_commit_file(loc, 0).is_file()
+
+        spark.sql(f"INSERT INTO {prev_cat}.db.t_ddl VALUES (1, 'ok')")
+        assert _rows(spark, f"SELECT id, val FROM {prev_cat}.db.t_ddl") == [(1, "ok")]
+
+        # Preview mode ADD COLUMNS and CREATE TABLE IF NOT EXISTS.
+        spark.sql(f"ALTER TABLE {prev_cat}.db.t_ddl ADD COLUMNS (extra STRING)")
+        spark.sql(f"INSERT INTO {prev_cat}.db.t_ddl VALUES (2, 'seven', 'added')")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {prev_cat}.db.t_ddl (id INT, val STRING) USING delta")
+        assert _rows(spark, f"SELECT id, val, extra FROM {prev_cat}.db.t_ddl ORDER BY id") == [
+            (1, "ok", None),
+            (2, "seven", "added"),
+        ]
+
+        # Pre-staging wire-level check on `main` v0.7.0 catalog: `catalogManaged = 'false'`
+        # must fail with zero `POST .../staging-tables` requests.
+        unity_fault_proxy.clear_records()
+        with pytest.raises(Exception, match=r"(?i)catalogManaged|supported"):
+            spark.sql(
+                f"CREATE TABLE {DEFAULT_CATALOG}.{database}.bad_cm_false_wire (id INT) USING delta "
+                "TBLPROPERTIES ('delta.feature.catalogManaged' = 'false')"
+            )
+        staging_posts = [
+            r
+            for r in unity_fault_proxy.records("main")
+            if r.method == "POST" and urlsplit(r.rel_path).path.endswith("/staging-tables")
+        ]
+        assert staging_posts == [], f"pre-staging guard leaked staging-tables POSTs: {staging_posts}"
+    finally:
+        unity_fault_proxy.reset()
+        delete_uc_catalog(unity_rest_url, prev_cat)

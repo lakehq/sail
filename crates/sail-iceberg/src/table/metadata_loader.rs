@@ -210,27 +210,50 @@ pub(crate) async fn load_registered_metadata(
     location: Option<&str>,
     object_path: &str,
 ) -> Result<Vec<u8>> {
+    load_registered_metadata_with_meta(runtime, table_store, location, object_path)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+pub(crate) async fn load_registered_metadata_with_meta(
+    runtime: &datafusion::execution::runtime_env::RuntimeEnv,
+    table_store: &Arc<dyn object_store::ObjectStore>,
+    location: Option<&str>,
+    object_path: &str,
+) -> Result<(Vec<u8>, object_store::ObjectMeta)> {
     let store = match location.and_then(crate::utils::parse_absolute_url) {
         Some(url) => runtime.object_store_registry.get_store(&url)?,
         None => table_store.clone(),
     };
-    load_metadata_file_bytes(&store, object_path).await
+    load_metadata_file_bytes_with_meta(&store, object_path).await
 }
 
 pub(crate) async fn load_metadata_file_bytes(
     object_store: &Arc<dyn object_store::ObjectStore>,
     metadata_location: &str,
 ) -> Result<Vec<u8>> {
+    load_metadata_file_bytes_with_meta(object_store, metadata_location)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+async fn load_metadata_file_bytes_with_meta(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    metadata_location: &str,
+) -> Result<(Vec<u8>, object_store::ObjectMeta)> {
     let metadata_path = metadata_location_to_object_path(metadata_location)?;
-    let metadata_data = object_store
+    let result = object_store
         .get(&metadata_path)
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let meta = result.meta.clone();
+    let metadata_data = result
         .bytes()
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    decode_metadata_file(metadata_location, &metadata_data)
-        .map_err(|e| DataFusionError::External(Box::new(e)))
+    let decoded = decode_metadata_file(metadata_location, &metadata_data)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok((decoded, meta))
 }
 
 pub(crate) fn is_missing_table_metadata(error: &DataFusionError) -> bool {
@@ -271,6 +294,16 @@ pub(crate) async fn latest_metadata_file(
             .await?
             .map(|latest| latest.path),
     )
+}
+
+pub(crate) async fn ensure_new_table_location(
+    store: &Arc<dyn object_store::ObjectStore>,
+    table_url: &Url,
+) -> Result<()> {
+    if latest_metadata_file(store, table_url).await?.is_some() {
+        return plan_err!("Iceberg metadata already exists at {table_url}");
+    }
+    Ok(())
 }
 
 async fn latest_metadata_file_with_fingerprint(

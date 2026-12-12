@@ -7,3 +7,8 @@ mod managed_table;
 mod provider;
 
 pub use provider::{GlueCatalogConfig, GlueCatalogProvider};
+
+pub(crate) fn no_retry_config() -> aws_sdk_glue::config::Builder {
+    aws_sdk_glue::config::Config::builder()
+        .retry_config(aws_sdk_glue::config::retry::RetryConfig::disabled())
+}

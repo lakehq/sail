@@ -90,3 +90,67 @@ Feature: Describe tables without the TABLE keyword
       | DESCRIBE TABLE | extended  |
       | DESC TABLE     | formatted |
       | DESC TABLE     | extended  |
+
+  Scenario: External Delta table registration and out-of-band log updates refresh DESCRIBE metadata
+    Given variable location for temporary directory describe_external_delta_sync
+    Given final statement
+      """
+      DROP TABLE IF EXISTS default.describe_ext_seed
+      """
+    Given final statement
+      """
+      DROP TABLE IF EXISTS default.describe_ext_registered
+      """
+    Given statement template
+      """
+      CREATE TABLE default.describe_ext_seed (
+        p STRING COMMENT 'part col',
+        id INT COMMENT 'id col'
+      )
+      USING delta
+      PARTITIONED BY (p)
+      LOCATION {{ location.sql }}
+      COMMENT 'initial delta comment'
+      TBLPROPERTIES ('custom.tag' = 'v1')
+      """
+    Given statement template
+      """
+      CREATE TABLE default.describe_ext_registered
+      USING delta
+      LOCATION {{ location.sql }}
+      """
+    When query
+      """
+      DESCRIBE default.describe_ext_registered
+      """
+    Then query result ordered
+      | col_name | data_type | comment  |
+      | p        | string    | part col |
+      | id       | int       | id col   |
+    When query
+      """
+      DESCRIBE EXTENDED default.describe_ext_registered
+      """
+    Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.tag=v1"
+    Given statement
+      """
+      ALTER TABLE default.describe_ext_seed ADD COLUMNS (extra BIGINT COMMENT 'added out of band')
+      """
+    Given statement
+      """
+      ALTER TABLE default.describe_ext_seed SET TBLPROPERTIES ('custom.tag' = 'v2')
+      """
+    When query
+      """
+      DESCRIBE default.describe_ext_registered
+      """
+    Then query result ordered
+      | col_name | data_type | comment           |
+      | p        | string    | part col          |
+      | id       | int       | id col            |
+      | extra    | bigint    | added out of band |
+    When query
+      """
+      DESCRIBE EXTENDED default.describe_ext_registered
+      """
+    Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.tag=v2"

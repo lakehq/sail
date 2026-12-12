@@ -798,7 +798,14 @@ impl ExecutionPlan for DeltaCommitExec {
                     })?;
                 let create_mode = match &operation {
                     Some(DeltaOperation::Create { mode, .. }) => *mode,
-                    _ => SaveMode::ErrorIfExists,
+                    _ => match sink_mode {
+                        PhysicalSinkMode::Append => SaveMode::Append,
+                        PhysicalSinkMode::IgnoreIfExists => SaveMode::Ignore,
+                        PhysicalSinkMode::Overwrite
+                        | PhysicalSinkMode::OverwriteIf { .. }
+                        | PhysicalSinkMode::OverwritePartitions => SaveMode::Overwrite,
+                        PhysicalSinkMode::ErrorIfExists => SaveMode::ErrorIfExists,
+                    },
                 };
                 (
                     DeltaOperation::Create {

@@ -12,8 +12,9 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest,
     LakehouseResolvedTable, LakehouseScanPlanningRequest, LakehouseScanPlanningResponse,
-    RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest, StagedTableReplacement,
-    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    PublishIcebergTableRequest, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
+    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{
@@ -218,6 +219,17 @@ impl CatalogManager {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .create_table_with_credentials(&database, &table, options)
+            .await
+    }
+
+    pub async fn publish_iceberg_table<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .publish_iceberg_table(&database, &table, request)
             .await
     }
 

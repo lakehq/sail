@@ -5,6 +5,7 @@ Test Delta Lake schema handling (mergeSchema, overwriteSchema, evolution) in Sai
 """
 
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -1192,6 +1193,127 @@ def test_delta_schema_merge_same_kind_timestamps_and_date_widening(spark, tmp_pa
             ).option("mergeSchema", "true").save(str(date_no_tw_path))
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {date_no_tw_table}").collect()
+
+
+def test_delta_overwrite_schema_retains_constraints_and_strips_column_features(spark, tmp_path):
+    """overwriteSchema=true strips stale column-level features, retains and enforces delta.constraints.*,
+    and does not auto-upgrade timestampNtz on legacy (1, 2) tables."""
+    delta_path = tmp_path / "delta_overwrite_hygiene"
+    table_name = "delta_overwrite_hygiene_tbl"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {table_name} (
+              p STRING NOT NULL,
+              keep_id INT NOT NULL DEFAULT 7,
+              retype_col INT,
+              gen INT GENERATED ALWAYS AS (keep_id + 1)
+            )
+            USING DELTA
+            PARTITIONED BY (p)
+            LOCATION '{escape_sql_string_literal(str(delta_path))}'
+            TBLPROPERTIES (
+              'delta.columnMapping.mode' = 'name',
+              'delta.feature.allowColumnDefaults' = 'supported',
+              'delta.constraints.keep_positive' = 'keep_id > 0'
+            )
+            """
+        ).collect()
+        spark.sql(
+            f"INSERT INTO {table_name} (p, keep_id, retype_col) "  # noqa: S608
+            "VALUES ('a', 10, 1)"
+        ).collect()
+
+        overwrite_schema = StructType(
+            [
+                StructField("p", StringType(), True),
+                StructField("keep_id", IntegerType(), True),
+                StructField("retype_col", StringType(), True),
+            ]
+        )
+
+        # Retained CHECK constraint `keep_id > 0` must still reject violating rows during overwriteSchema=true!
+        bad_df = spark.createDataFrame([("b", 0, "bad")], schema=overwrite_schema)
+        with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+            bad_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").partitionBy(
+                "p"
+            ).saveAsTable(table_name)
+
+        good_df = spark.createDataFrame([("b", 25, "now_str")], schema=overwrite_schema)
+        good_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").partitionBy("p").saveAsTable(
+            table_name
+        )
+
+        after_schema = _latest_delta_schema(delta_path)
+        after_keep = _delta_field(after_schema, "keep_id")
+        assert "CURRENT_DEFAULT" not in after_keep["metadata"]
+
+        # overwriteSchema with TIMESTAMP_NTZ on a legacy (1, 2) table without timestampNtz
+        # does NOT auto-upgrade protocol to (3, 7) timestampNtz.
+        legacy_path = tmp_path / "delta_no_auto_ntz_upgrade"
+        spark.createDataFrame([(1, "a")], ["id", "name"]).write.format("delta").save(str(legacy_path))
+        ntz_df = spark.sql("SELECT 1 AS id, TIMESTAMP_NTZ '2025-01-01 00:00:00' AS ts")
+        with pytest.raises(Exception, match=r"(?i)timestampNtz"):
+            ntz_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(str(legacy_path))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+
+
+def test_delta_mixed_non_float_and_float_parquet_filter_preserves_nan_and_neg_zero(spark, tmp_path):
+    """Mixed non-float + float filters prune non-float Parquet row groups while preserving
+    Spark IEEE 754 `-0.0 == 0.0`, `-0.0` sign bit, and `NaN > finite` total-order semantics."""
+    flt_path = tmp_path / "delta_float_safe_parquet_scan"
+    for grp, rows_sql in (
+        (
+            "skip_grp",
+            "(100, CAST('NaN' AS DOUBLE), named_struct('f', CAST('NaN' AS FLOAT)))",
+        ),
+        (
+            "target",
+            "(1, CAST('-0.0' AS DOUBLE), named_struct('f', CAST('-0.0' AS FLOAT))), "
+            "(2, CAST('0.0' AS DOUBLE), named_struct('f', CAST('1.5' AS FLOAT))), "
+            "(3, CAST('5.0' AS DOUBLE), named_struct('f', CAST('2.5' AS FLOAT))), "
+            "(4, CAST('NaN' AS DOUBLE), named_struct('f', CAST('NaN' AS FLOAT)))",
+        ),
+    ):
+        (
+            spark.sql(f"SELECT '{grp}' AS grp, * FROM VALUES {rows_sql} AS t(k, d, s)")  # noqa: S608
+            .coalesce(1)
+            .write.format("delta")
+            .mode("append")
+            .save(str(flt_path))
+        )
+
+    zero_rows = (
+        spark.read.format("delta")
+        .load(str(flt_path))
+        .where("grp = 'target' AND k <= 2 AND d = 0.0D")
+        .select("k", "d")
+        .orderBy("k")
+        .collect()
+    )
+    assert [(r.k, math.copysign(1.0, r.d)) for r in zero_rows] == [(1, -1.0), (2, 1.0)]
+
+    gt_rows = (
+        spark.read.format("delta")
+        .load(str(flt_path))
+        .where("grp = 'target' AND k >= 2 AND d > 1.0D")
+        .orderBy("k")
+        .collect()
+    )
+    assert [r.k for r in gt_rows] == [3, 4]
+    assert gt_rows[0].d == 5.0
+    assert math.isnan(gt_rows[1].d)
+
+    nested_nan = (
+        spark.read.format("delta").load(str(flt_path)).where("grp = 'target' AND s.f = CAST('NaN' AS FLOAT)").collect()
+    )
+    assert [r.k for r in nested_nan] == [4]
+    assert math.isnan(nested_nan[0].s.f)
+
+    empty_rows = spark.read.format("delta").load(str(flt_path)).where("grp = 'nonexistent' AND d > 0.0D").collect()
+    assert empty_rows == []
 
 
 def test_delta_replace_where_from_json_map_columns(spark, tmp_path):

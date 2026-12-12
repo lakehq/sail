@@ -330,6 +330,12 @@ impl<'a> PlannerContext<'a> {
             .with_identity_columns(self.identity_columns().clone())
             .with_cluster_by(self.config.cluster_by.clone());
         options.change_data_row_tags = change_data_row_tags;
+        options.enforce_v1_required_properties = self
+            .config
+            .lakehouse_table
+            .as_ref()
+            .and_then(|ctx| ctx.delta.as_ref())
+            .is_some_and(|delta| delta.commits.is_some());
         if self.config.table_definition_replace.is_some() && options.overwrite_schema == Some(false)
         {
             return plan_err!(

@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use parquet_variant_compute::VariantType;
 use serde::{Deserialize, Serialize};
 
 use super::managed;
+use crate::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
+use crate::variant::{is_variant_storage_field, variant_metadata_field};
 
 pub const DELTA_TABLE_TYPE_VALUE: &str = "delta";
 pub const DELTA_UNITY_TABLE_ID_KEY: &str = "io.unitycatalog.tableId";
@@ -195,6 +200,145 @@ where
     managed::property_value(properties.clone(), DELTA_UNITY_TABLE_ID_KEY)
         .or_else(|| managed::property_value(properties.clone(), DELTA_UNITY_TABLE_ID_LEGACY_KEY))
         .or_else(|| managed::property_value(properties, DELTA_UNITY_TABLE_ID_OLD_KEY))
+}
+
+/// Unity Catalog OSS `/delta/v1` required Delta table properties (`DeltaRestService.java:70-76`).
+pub const UC_MANAGED_DELTA_REQUIRED_PROPERTIES: [(&str, &str); 5] = [
+    ("delta.enableInCommitTimestamps", "true"),
+    ("delta.enableDeletionVectors", "true"),
+    ("delta.checkpointPolicy", "v2"),
+    ("delta.checkpoint.writeStatsAsStruct", "true"),
+    ("delta.checkpoint.writeStatsAsJson", "true"),
+];
+
+pub fn canonicalize_uc_contract_property_key(bare: &str) -> Option<&'static str> {
+    match bare.trim().to_ascii_lowercase().as_str() {
+        "delta.enableincommittimestamps"
+        | "enable_in_commit_timestamps"
+        | "enableincommittimestamps" => Some("delta.enableInCommitTimestamps"),
+        "delta.enabledeletionvectors" | "enable_deletion_vectors" | "enabledeletionvectors" => {
+            Some("delta.enableDeletionVectors")
+        }
+        "delta.checkpointpolicy" | "checkpoint_policy" | "checkpointpolicy" => {
+            Some("delta.checkpointPolicy")
+        }
+        "delta.checkpoint.writestatsasstruct"
+        | "checkpoint_write_stats_as_struct"
+        | "checkpointwritestatsasstruct"
+        | "write_stats_as_struct"
+        | "writestatsasstruct" => Some("delta.checkpoint.writeStatsAsStruct"),
+        "delta.checkpoint.writestatsasjson"
+        | "checkpoint_write_stats_as_json"
+        | "checkpointwritestatsasjson"
+        | "write_stats_as_json"
+        | "writestatsasjson" => Some("delta.checkpoint.writeStatsAsJson"),
+        "delta.enableicebergcompatv2" | "enable_iceberg_compat_v2" | "enableicebergcompatv2" => {
+            Some("delta.enableIcebergCompatV2")
+        }
+        _ => None,
+    }
+}
+
+pub fn uc_managed_required_property_value(key: &str) -> Option<&'static str> {
+    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
+    let lookup = canonicalize_uc_contract_property_key(bare).unwrap_or(bare);
+    UC_MANAGED_DELTA_REQUIRED_PROPERTIES
+        .iter()
+        .find_map(|&(req_key, required)| req_key.eq_ignore_ascii_case(lookup).then_some(required))
+}
+
+pub fn is_user_forbidden_reserved_delta_property(key: &str) -> bool {
+    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
+    bare.eq_ignore_ascii_case("is_managed_location")
+}
+
+fn unshredded_variant_arrow_type() -> DataType {
+    DataType::Struct(
+        vec![
+            variant_metadata_field(DataType::Binary, false),
+            Field::new("value", DataType::Binary, false),
+        ]
+        .into(),
+    )
+}
+
+fn strip_sail_write_metadata(mut field: Field) -> Field {
+    if field
+        .metadata()
+        .contains_key(SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY)
+    {
+        let mut metadata = field.metadata().clone();
+        metadata.remove(SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY);
+        field = field.with_metadata(metadata);
+    }
+    field
+}
+
+/// Shared Arrow-level Delta field normalization.
+pub fn normalize_delta_arrow_field(field: &Field) -> Field {
+    if is_variant_storage_field(field) {
+        let normalized = field
+            .clone()
+            .with_data_type(unshredded_variant_arrow_type())
+            .with_extension_type(VariantType);
+        return strip_sail_write_metadata(normalized);
+    }
+    let normalized_type = match field.data_type() {
+        DataType::Timestamp(_, Some(_)) => {
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::<str>::from("UTC")))
+        }
+        DataType::List(elem) => {
+            DataType::List(Arc::new(normalize_delta_arrow_field(elem.as_ref())))
+        }
+        DataType::LargeList(elem) => {
+            DataType::LargeList(Arc::new(normalize_delta_arrow_field(elem.as_ref())))
+        }
+        DataType::ListView(elem) => {
+            DataType::ListView(Arc::new(normalize_delta_arrow_field(elem.as_ref())))
+        }
+        DataType::LargeListView(elem) => {
+            DataType::LargeListView(Arc::new(normalize_delta_arrow_field(elem.as_ref())))
+        }
+        DataType::FixedSizeList(elem, size) => {
+            DataType::FixedSizeList(Arc::new(normalize_delta_arrow_field(elem.as_ref())), *size)
+        }
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| Arc::new(normalize_delta_arrow_field(f.as_ref())))
+                .collect::<Fields>(),
+        ),
+        DataType::Map(entries, sorted) => DataType::Map(
+            Arc::new(normalize_delta_arrow_field(entries.as_ref())),
+            *sorted,
+        ),
+        other => other.clone(),
+    };
+    let normalized_field = if &normalized_type != field.data_type() {
+        field.clone().with_data_type(normalized_type)
+    } else {
+        field.clone()
+    };
+    strip_sail_write_metadata(normalized_field)
+}
+
+/// Shared Arrow-level Delta schema normalization.
+pub fn normalize_delta_arrow_schema(schema: &SchemaRef) -> SchemaRef {
+    let normalized_fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|field| normalize_delta_arrow_field(field.as_ref()))
+        .collect();
+    let differs = !schema
+        .fields()
+        .iter()
+        .map(|field| field.as_ref())
+        .eq(normalized_fields.iter());
+    if differs {
+        Arc::new(Schema::new(normalized_fields))
+    } else {
+        Arc::clone(schema)
+    }
 }
 
 #[cfg(test)]

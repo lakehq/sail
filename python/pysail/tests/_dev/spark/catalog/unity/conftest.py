@@ -84,6 +84,14 @@ def unity_uses_delta_api(unity_server: UnityCatalogServer) -> bool:
     return unity_server.delta_api
 
 
+@given("Unity Catalog Delta REST API is available")
+def unity_delta_rest_api_is_available(
+    unity_uses_delta_api: bool,  # noqa: FBT001
+) -> None:
+    if not unity_uses_delta_api:
+        pytest.skip("Unity Catalog v0.7.0 only")
+
+
 @then(
     parsers.re(
         r"Unity Catalog (?P<api>legacy|Delta) API delta log "
