@@ -2347,10 +2347,11 @@ fn lake_source_create_table_info(
 
 /// Resolves a table location to the local directory that Sail's own table I/O reads and writes:
 /// a `file:` URI is converted to a path (percent-decoded, `localhost` authority accepted), a bare
-/// path is taken literally, and a relative path is resolved against the current directory.
-/// A location with any other scheme is not local.
+/// path preserves percent signs, and a relative path is resolved against the current directory.
+/// Collapse parent segments before touching the filesystem, as file source reads and writes do.
 fn local_table_dir(location: &str) -> CatalogResult<Option<std::path::PathBuf>> {
-    crate::utils::resolve_local_table_dir(location, "TRUNCATE TABLE")
+    let dir = crate::utils::resolve_local_table_dir(location, "TRUNCATE TABLE")?;
+    Ok(dir.map(crate::utils::normalize_local_table_dir))
 }
 
 /// Empties the partition directories of a Hive-partitioned table (`col=value/...`, one level per

@@ -10,6 +10,7 @@ Contract references:
 - apache/iceberg@2234c54: TestRestDropPurgeTable
 """
 
+import gzip
 import json
 import os
 import re
@@ -114,6 +115,22 @@ def test_create_table_like_file_options(spark, managed_db, tmp_path, separator, 
     assert "LOCATION" not in ddl
     spark.sql(ddl.replace("`copy`", "`replay`"))
     assert spark.table(f"{managed_db}.replay").schema.fieldNames() == ["id", "txt"]
+
+
+def test_create_table_like_preserves_shared_file_options(spark, managed_db, tmp_path):
+    source, target = f"{managed_db}.source", f"{managed_db}.copy"
+    spark.sql(
+        f"CREATE TABLE {source} (id INT) USING parquet "
+        "OPTIONS (compression='gzip', mergeSchema='true', password='private', basePath='source')"
+    )
+    spark.sql(f"CREATE TABLE {target} LIKE {source} USING json")
+    spark.sql(f"INSERT INTO {target} VALUES (42)")
+    files = list((tmp_path / "warehouse" / "copy").glob("*.json*"))
+    assert len(files) == 1
+    assert json.loads(gzip.decompress(files[0].read_bytes())) == {"id": 42}
+    ddl = spark.sql(f"SHOW CREATE TABLE {target}").first().createtab_stmt
+    assert "'compression' = 'gzip'" in ddl
+    assert all(key not in ddl for key in ("mergeSchema", "password", "basePath"))
 
 
 @pytest.mark.parametrize("fmt", ["parquet", "arrow", "avro"])
@@ -824,6 +841,32 @@ def test_show_create_table_view_and_temp_view(spark):
 # ---------------------------------------------------------------------------
 # 3. TRUNCATE TABLE ... PARTITION (...)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_truncate_uses_file_source_path_for_parent_segments(spark, managed_db, tmp_path, symlink):
+    warehouse = tmp_path / "warehouse"
+    other = tmp_path / "other"
+    (other / "nested").mkdir(parents=True)
+    if symlink:
+        (warehouse / "nested").symlink_to(other / "nested", target_is_directory=True)
+    db = f"{managed_db}_parent"
+    table, unrelated = f"{db}.item", f"{managed_db}.unrelated"
+    spark.sql(f"CREATE DATABASE {db} LOCATION '{_escape(warehouse / 'nested' / '..')}'")
+    try:
+        definition = "(id INT, p INT) USING parquet PARTITIONED BY (p)"
+        spark.sql(f"CREATE TABLE {table} {definition}")
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1), (2, 2)")
+        spark.sql(f"CREATE TABLE {unrelated} {definition} LOCATION '{_escape(other / 'item')}'")
+        spark.sql(f"INSERT INTO {unrelated} VALUES (3, 1)")
+        before = {p: p.read_bytes() for p in other.rglob("*.parquet")}
+        assert before
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p=1)")
+        assert {p: p.read_bytes() for p in other.rglob("*.parquet")} == before
+        assert spark.table(unrelated).collect() == [(3, 1)]
+        assert spark.table(table).collect() == [(2, 2)]
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
 
 
 @pytest.mark.parametrize(("spec", "keep"), [("P='001'", {2}), ("P='a'", {1}), ("p='b', P='a'", {1, 3})])

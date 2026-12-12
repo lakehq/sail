@@ -211,11 +211,13 @@ impl PlanResolver<'_> {
                     });
                 } else if let Some(target) = registry.get_data_source_if_registered(&format)?
                     && let Some(source) = registry.get_data_source_if_registered(&source_format)?
-                    && target.name().eq_ignore_ascii_case(source.name())
                 {
+                    // USING can switch formats. Carry over only options understood
+                    // by both readers and writers, excluding paths and credentials.
                     inherited_properties = source_properties;
                     inherited_properties.retain(|(key, _)| {
-                        sail_data_source::options::is_file_table_option(target.name(), key)
+                        sail_data_source::options::is_file_table_option(source.name(), key)
+                            && sail_data_source::options::is_file_table_option(target.name(), key)
                             && !options.iter().any(|(k, _)| {
                                 key.strip_prefix("option.")
                                     .is_some_and(|option| option.eq_ignore_ascii_case(k))
