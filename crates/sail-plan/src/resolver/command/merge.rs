@@ -231,6 +231,35 @@ impl PlanResolver<'_> {
         let default_column_exprs = self
             .resolve_merge_default_column_exprs(target_schema, &resolved_target_field_names, state)
             .await?;
+        if iceberg_evolution {
+            // Validate every insert projection, even when the join produces
+            // only matched rows. An omitted UPDATE field keeps its old value.
+            for clause in &not_matched_by_target {
+                let supplied = match &clause.action {
+                    MergeNotMatchedByTargetAction::InsertAll => &resolved_source_field_names,
+                    MergeNotMatchedByTargetAction::InsertColumns { columns, .. } => columns,
+                };
+                for (field, name) in target_schema
+                    .fields()
+                    .iter()
+                    .zip(&resolved_target_field_names)
+                {
+                    if (!field.is_nullable()
+                        || ColumnFeatures::from_field(field).is_not_null_constraint())
+                        && !supplied
+                            .iter()
+                            .any(|column| self.merge_names_equal(column, name))
+                        && !default_column_exprs
+                            .iter()
+                            .any(|(column, _)| column == name)
+                    {
+                        return Err(PlanError::AnalysisError(format!(
+                            "[DATATYPE_MISMATCH.INVALID_ROW_LEVEL_OPERATION_ASSIGNMENTS] MERGE INSERT omits required column `{name}` without a default value."
+                        )));
+                    }
+                }
+            }
+        }
         self.resolve_explicit_merge_defaults(
             &mut matched_clauses,
             &mut not_matched_by_source,
@@ -281,6 +310,7 @@ impl PlanResolver<'_> {
             source_alias: source_alias_string,
             target: target_metadata,
             with_schema_evolution,
+            merge_nested_type_coercion: self.config.merge_nested_type_coercion,
             case_sensitive: self.config.case_sensitive,
             session_timezone: Arc::clone(&self.config.session_timezone),
             resolved_target_schema: target_schema.clone(),
@@ -1765,11 +1795,7 @@ impl PlanResolver<'_> {
                 field.data_type(),
                 column,
                 evolved.map(|_| MergeEvolutionAssignment {
-                    kind: if matches!(value, Expr::ScalarFunction(f) if f.func.inner().is::<StructFromFields>()) {
-                        MergeAssignmentKind::RebuiltStruct
-                    } else {
-                        MergeAssignmentKind::Explicit
-                    },
+                    kind: MergeAssignmentKind::Explicit,
                     allow_missing_fields: self.config.merge_nested_type_coercion,
                 }),
             )?;
@@ -1779,7 +1805,7 @@ impl PlanResolver<'_> {
                 field.data_type(),
                 self.config.case_sensitive,
                 if evolved.is_some() {
-                    StructFieldAlignment::FillMissingWithNull
+                    StructFieldAlignment::Evolve
                 } else {
                     StructFieldAlignment::Exact
                 },
@@ -1952,7 +1978,6 @@ enum MergePathIndex {
 #[derive(Clone, Copy)]
 enum MergeAssignmentKind {
     Star { update: bool, insert: bool },
-    RebuiltStruct,
     Explicit,
 }
 
@@ -2055,11 +2080,6 @@ fn store_assignment_compatible(
         (write_type, target_type)
     {
         let allow_missing_fields = evolution.is_some_and(|e| e.allow_missing_fields);
-        // Reading a child of a nullable struct produces a nullable expression
-        // even when that child is required. The final cast checks required
-        // fields against actual rows after sibling values have been restored.
-        let rebuilt =
-            evolution.is_some_and(|e| matches!(e.kind, MergeAssignmentKind::RebuiltStruct));
         let preserves_target = evolution.is_some_and(|e| {
             matches!(
                 e.kind,
@@ -2087,7 +2107,9 @@ fn store_assignment_compatible(
                 return false;
             };
             matching_targets.next().is_none()
-                && (rebuilt
+                // Iceberg evolution casts the rebuilt struct to the final
+                // schema. Check required children on actual non-null rows.
+                && (evolution.is_some()
                     || resolvable_nullability(
                         write_field.is_nullable(),
                         target_field.is_nullable(),

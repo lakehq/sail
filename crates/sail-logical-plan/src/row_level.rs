@@ -28,6 +28,7 @@ use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
+use sail_function::scalar::map::transform_keys::TransformKeys;
 use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
@@ -62,7 +63,26 @@ pub struct RowLevelEffectRequirements {
 pub enum StructFieldAlignment {
     Exact,
     FillMissingWithNull,
-    PreserveTarget(Expr),
+    /// Replace an Iceberg value, aligning nested map keys to the stored schema.
+    Evolve,
+    /// UPDATE * can inherit omitted siblings from the existing target.
+    PreserveTarget {
+        target: Expr,
+        expand_null: bool,
+    },
+}
+
+impl StructFieldAlignment {
+    pub(crate) fn expands_null_for(&self, data_type: &DataType) -> bool {
+        matches!(data_type, DataType::Struct(_))
+            && matches!(
+                self,
+                Self::PreserveTarget {
+                    expand_null: true,
+                    ..
+                }
+            )
+    }
 }
 
 pub fn align_row_level_value(
@@ -93,12 +113,18 @@ fn align_row_level_value_inner(
     alignment: StructFieldAlignment,
     session_timezone_label: &str,
 ) -> Result<(Expr, bool)> {
-    if source_type == target_type {
+    let expand_null = alignment.expands_null_for(target_type);
+    if source_type == target_type && !expand_null {
         return Ok((value, false));
     }
 
     // Collection values replace the old collection as a whole. Align each element
     // by name and fill missing fields with null, even for UPDATE SET *.
+    let mut value = value;
+    let evolving = matches!(
+        alignment,
+        StructFieldAlignment::Evolve | StructFieldAlignment::PreserveTarget { .. }
+    );
     let collection = match (source_type, target_type) {
         (
             DataType::List(source) | DataType::LargeList(source),
@@ -109,6 +135,31 @@ fn align_row_level_value_inner(
                 (DataType::Struct(source), DataType::Struct(target))
                     if source.len() == 2 && target.len() == 2 =>
                 {
+                    // Map keys cannot evolve. Align source struct keys to
+                    // the existing key type before converting map values.
+                    if evolving
+                        && source[0].data_type().is_nested()
+                        && source[0].data_type() != target[0].data_type()
+                    {
+                        let key = "__sail_key".to_string();
+                        let variable = Expr::LambdaVariable(LambdaVariable::new(
+                            key.clone(),
+                            Some(Arc::clone(&source[0])),
+                        ));
+                        let body = align_row_level_value(
+                            variable,
+                            source[0].data_type(),
+                            target[0].data_type(),
+                            case_sensitive,
+                            StructFieldAlignment::Evolve,
+                            session_timezone_label,
+                        )?;
+                        let params = vec![key, "__sail_value".to_string()];
+                        value = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                            Arc::new(HigherOrderUDF::new_from_impl(TransformKeys::default())),
+                            vec![value, Expr::Lambda(Lambda::new(params, body))],
+                        ));
+                    }
                     Some((&source[1], &target[1], true))
                 }
                 _ => None,
@@ -130,7 +181,11 @@ fn align_row_level_value_inner(
             source.data_type(),
             target.data_type(),
             case_sensitive,
-            StructFieldAlignment::FillMissingWithNull,
+            if evolving {
+                StructFieldAlignment::Evolve
+            } else {
+                StructFieldAlignment::FillMissingWithNull
+            },
             session_timezone_label,
         )?;
         let (function, params) = if is_map {
@@ -190,10 +245,12 @@ fn align_row_level_value_inner(
         let child_alignment = match &alignment {
             StructFieldAlignment::Exact => StructFieldAlignment::Exact,
             StructFieldAlignment::FillMissingWithNull => StructFieldAlignment::FillMissingWithNull,
-            StructFieldAlignment::PreserveTarget(target_expr) => {
-                StructFieldAlignment::PreserveTarget(
-                    target_expr.clone().field(target_field.name().clone()),
-                )
+            StructFieldAlignment::Evolve => StructFieldAlignment::Evolve,
+            StructFieldAlignment::PreserveTarget { target, .. } => {
+                StructFieldAlignment::PreserveTarget {
+                    target: target.clone().field(target_field.name().clone()),
+                    expand_null: expand_null && !target_field.is_nullable(),
+                }
             }
         };
         let (child_value, preserves_child) = match source_field {
@@ -206,11 +263,11 @@ fn align_row_level_value_inner(
                 session_timezone_label,
             )?,
             None => match child_alignment {
-                StructFieldAlignment::FillMissingWithNull => (
+                StructFieldAlignment::FillMissingWithNull | StructFieldAlignment::Evolve => (
                     lit(ScalarValue::try_new_null(target_field.data_type())?),
                     false,
                 ),
-                StructFieldAlignment::PreserveTarget(target_expr) => (target_expr, true),
+                StructFieldAlignment::PreserveTarget { target, .. } => (target, true),
                 StructFieldAlignment::Exact => {
                     return plan_err!(
                         "source struct is missing target field '{}' during row-level assignment",
@@ -229,9 +286,14 @@ fn align_row_level_value_inner(
         .collect();
     let rebuilt = ScalarUDF::from(StructFromFields::new(field_names)).call(child_values);
     let rebuilt = cast(rebuilt, target_type.clone());
+    // Spark expands UPDATE * into individual assignments with nested
+    // coercion. Only nullable target paths retain a null parent struct.
+    if expand_null {
+        return Ok((rebuilt, preserves_target));
+    }
     // A null source still updates the supplied fields of a non-null target struct.
     let null_struct = match alignment {
-        StructFieldAlignment::PreserveTarget(target) if preserves_target => {
+        StructFieldAlignment::PreserveTarget { target, .. } if preserves_target => {
             value.is_null().and(target.is_null())
         }
         _ => value.is_null(),

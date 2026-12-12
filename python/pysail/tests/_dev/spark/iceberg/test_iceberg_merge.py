@@ -817,6 +817,114 @@ def test_iceberg_merge_schema_evolution_struct_parent_spelling(spark, tmp_path):
         _drop_table(spark, name)
 
 
+@pytest.mark.parametrize("insert", ["*", "(id,extra) VALUES (s.id,s.extra)"])
+def test_iceberg_merge_schema_evolution_checks_required_inserts_before_matching(spark, tmp_path, insert):
+    name = "iceberg_merge_required_insert"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, a INT NOT NULL) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_required_insert VALUES (1,7)")
+        merge = f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name} t
+            USING (SELECT 1 id, 4 extra) s ON t.id=s.id
+            WHEN MATCHED THEN UPDATE SET *
+        """
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match="INVALID_ROW_LEVEL_OPERATION_ASSIGNMENTS"):
+            spark.sql(f"{merge} WHEN NOT MATCHED THEN INSERT {insert}").collect()
+        assert _latest_metadata_path(tmp_path) == before
+        assert spark.table(name).collect() == [(1, 7)]
+        spark.sql(merge).collect()
+        assert spark.table(name).collect() == [(1, 7, 4)]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize("assignment", ["*", "v=s.v"])
+def test_iceberg_merge_schema_evolution_checks_supplied_required_children_at_runtime(spark, tmp_path, assignment):
+    name = "iceberg_merge_required_child"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, v STRUCT<x:INT NOT NULL>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'"
+        )
+        spark.sql("INSERT INTO iceberg_merge_required_child VALUES (1,named_struct('x',7)),(2,NULL)")
+
+        def merge(value):
+            spark.sql(f"""
+                MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                USING (SELECT 1 id, CAST({value} AS STRUCT<x:INT,y:INT>) v) s ON t.id=s.id
+                WHEN MATCHED THEN UPDATE SET {assignment}
+            """).collect()
+
+        merge("named_struct('x',42,'y',32)")
+        rows = [(1, (42, 32)), (2, None)]
+        assert spark.table(name).orderBy("id").collect() == rows
+        metadata = _find_latest_metadata(tmp_path)
+        schema = next(s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"])
+        assert schema["fields"][1]["type"]["fields"][0]["required"] is True
+        with pytest.raises(Exception, match=r"non-nullable|null values|not nullable"):
+            merge("named_struct('x',NULL,'y',99)")
+        assert _find_latest_metadata(tmp_path) == metadata
+        assert spark.table(name).orderBy("id").collect() == rows
+        merge("NULL")
+        assert spark.table(name).orderBy("id").collect() == [(1, None), (2, None)]
+    finally:
+        _drop_table(spark, name)
+
+
+def test_iceberg_merge_schema_evolution_expands_required_struct_only_for_update_star(spark, tmp_path):
+    name = "iceberg_merge_required_struct"
+    setting = "spark.sql.mergeNestedTypeCoercion.enabled"
+    original = spark.conf.get(setting)
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, v STRUCT<x:INT> NOT NULL) USING iceberg LOCATION '{_uri_sql(tmp_path)}'"
+        )
+        spark.sql("INSERT INTO iceberg_merge_required_struct VALUES (1,named_struct('x',7))")
+        merge = f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name} t
+            USING (SELECT 1 id, CAST(NULL AS STRUCT<x:INT,y:INT>) v) s ON t.id=s.id
+            WHEN MATCHED THEN UPDATE SET
+        """
+        before = _latest_metadata_path(tmp_path)
+        for coercion, assignment in [("false", "*"), ("true", "v=s.v")]:
+            spark.conf.set(setting, coercion)
+            with pytest.raises(Exception, match=r"non-nullable|null values|not nullable"):
+                spark.sql(merge + assignment).collect()
+            assert _latest_metadata_path(tmp_path) == before
+        spark.sql(merge + "*").collect()
+        assert spark.table(name).collect() == [(1, (None, None))]
+    finally:
+        spark.conf.set(setting, original)
+        _drop_table(spark, name)
+
+
+def test_iceberg_merge_schema_evolution_aligns_map_keys_while_evolving_values(spark, tmp_path):
+    name = "iceberg_merge_map_key"
+    setting = "spark.sql.mergeNestedTypeCoercion.enabled"
+    original = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, "true")
+        spark.sql(f"""
+            CREATE TABLE {name} (id INT, v MAP<STRUCT<x:INT,y:INT>,STRUCT<a:INT>>)
+            USING iceberg LOCATION '{_uri_sql(tmp_path)}'
+        """)
+        spark.sql("INSERT INTO iceberg_merge_map_key VALUES (1,NULL)")
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_map_key t
+            USING (SELECT id, map(named_struct('Y',9),named_struct('a',7,'b',id*3)) v
+                   FROM VALUES (1),(2) source(id)) s ON t.id=s.id
+            WHEN MATCHED THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT *
+        """).collect()
+        assert spark.sql("SELECT id,map_keys(v),map_values(v) FROM iceberg_merge_map_key ORDER BY id").collect() == [
+            (1, [(None, 9)], [(7, 3)]),
+            (2, [(None, 9)], [(7, 6)]),
+        ]
+    finally:
+        spark.conf.set(setting, original)
+        _drop_table(spark, name)
+
+
 @pytest.mark.parametrize("assignment", ["*", "v.c=s.v.c"])
 def test_iceberg_merge_schema_evolution_preserves_required_siblings(spark, tmp_path, assignment):
     name = "iceberg_merge_required_sibling"

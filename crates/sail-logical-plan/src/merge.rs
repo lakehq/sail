@@ -1586,7 +1586,11 @@ fn align_merge_value(
         target_field,
         value_schema,
         options,
-        StructFieldAlignment::FillMissingWithNull,
+        if options.with_schema_evolution && options.target.format.eq_ignore_ascii_case("iceberg") {
+            StructFieldAlignment::Evolve
+        } else {
+            StructFieldAlignment::FillMissingWithNull
+        },
     )
 }
 
@@ -1598,7 +1602,9 @@ fn align_merge_value_with_alignment(
     alignment: StructFieldAlignment,
 ) -> Result<Expr> {
     let source_type = value.get_type(value_schema)?;
-    if &source_type == target_field.data_type() {
+    if &source_type == target_field.data_type()
+        && !alignment.expands_null_for(target_field.data_type())
+    {
         return Ok(cast(value, target_field.data_type().clone()));
     }
     align_row_level_value(
@@ -2088,7 +2094,16 @@ fn build_merge_projection(
                                 target_expr,
                             ) {
                                 (true, Some(target_expr)) => {
-                                    StructFieldAlignment::PreserveTarget(target_expr)
+                                    // Projection to the evolved schema may
+                                    // have made the input expression nullable.
+                                    let expand_null = options.merge_nested_type_coercion
+                                        && options.write_fields.iter().any(|target| {
+                                            target.name() == field.name() && !target.is_nullable()
+                                        });
+                                    StructFieldAlignment::PreserveTarget {
+                                        target: target_expr,
+                                        expand_null,
+                                    }
                                 }
                                 _ => StructFieldAlignment::FillMissingWithNull,
                             };

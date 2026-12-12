@@ -444,6 +444,7 @@ pub struct MergeIntoOptions {
     pub source_alias: Option<String>,
     pub target: RowLevelTarget,
     pub with_schema_evolution: bool,
+    pub merge_nested_type_coercion: bool,
     pub case_sensitive: bool,
     /// The time zone of the session, in which TIMESTAMP values cast to TIMESTAMP_NTZ.
     pub session_timezone: Arc<str>,
