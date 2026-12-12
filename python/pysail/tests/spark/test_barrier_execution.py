@@ -37,7 +37,8 @@ def _register_recording_udf(spark, prefix: str, calls_dir: Path, *, nondetermini
 
 
 def test_local_failing_precondition_prevents_range_sampling_subqueries_ctes_and_file_delete(spark, tmp_path):
-    conflict_view = "local_barrier_conflict_view"
+    suffix = uuid.uuid4().hex[:8]
+    conflict_view = f"local_barrier_conflict_view_{suffix}"
     csv_dir = tmp_path / "local_csv_fail_dir"
     csv_dir.mkdir(parents=True, exist_ok=True)
     preexisting = csv_dir / "preexisting.csv"
@@ -100,7 +101,8 @@ def test_local_failing_precondition_prevents_range_sampling_subqueries_ctes_and_
 
 
 def test_local_csv_replace_deletes_before_subquery_and_range_sampling(spark, tmp_path):
-    table = "local_csv_replace_barrier"
+    suffix = uuid.uuid4().hex[:8]
+    table = f"local_csv_replace_barrier_{suffix}"
     csv_dir = tmp_path / "local_csv_ok_dir"
     csv_dir.mkdir(parents=True, exist_ok=True)
     preexisting = csv_dir / "preexisting.csv"
@@ -137,8 +139,9 @@ def test_local_csv_replace_deletes_before_subquery_and_range_sampling(spark, tmp
 
 
 def test_local_shared_cte_with_inner_and_outer_range_repartition_and_subquery(spark, tmp_path):
-    t_inner = "local_cte_range_inner"
-    t_both = "local_cte_range_both"
+    suffix = uuid.uuid4().hex[:8]
+    t_inner = f"local_cte_range_inner_{suffix}"
+    t_both = f"local_cte_range_both_{suffix}"
     inner_loc = escape_sql_string_literal((tmp_path / t_inner).as_uri())
     both_loc = escape_sql_string_literal((tmp_path / t_both).as_uri())
 
@@ -184,8 +187,9 @@ def test_local_shared_cte_with_inner_and_outer_range_repartition_and_subquery(sp
 
 
 def test_local_multi_partition_noop_range_repartition_shrink(spark):
-    t_sql = "local_noop_range_sql"
-    t_df = "local_noop_range_df"
+    suffix = uuid.uuid4().hex[:8]
+    t_sql = f"local_noop_range_sql_{suffix}"
+    t_df = f"local_noop_range_df_{suffix}"
     try:
         spark.sql(
             f"CREATE TABLE {t_sql} USING noop AS SELECT /*+ REPARTITION_BY_RANGE(4, id) */ id FROM range(0, 2, 1, 4)"
