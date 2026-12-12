@@ -11,7 +11,7 @@ import pytest
 from pyspark.sql import Row
 
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _commits, _settings, _tree
+from pysail.tests._dev.spark.delta.utils import _commits, _effective, _settings, _tree
 
 
 @pytest.fixture
@@ -445,3 +445,74 @@ def test_restore_shallow_clone_verifies_source_files(spark, tmp_path):
     assert spark.table(clone).collect() == [Row(id=2)]
     with _settings(spark, **{"spark.sql.files.ignoreMissingFiles": "true"}):
         assert spark.sql(f"RESTORE TABLE {clone} TO VERSION AS OF 0").first().num_restored_files == 1
+
+
+@pytest.mark.parametrize("mode", ["name", "id"])
+def test_restore_does_not_reuse_column_ids(spark, tmp_path, mode):
+    name = f"restore_mapping_{mode}"
+    path = tmp_path / "mapped"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ('delta.columnMapping.mode' = '{mode}')"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1)").collect()
+        spark.sql(f"ALTER TABLE {name} ADD COLUMNS (old BIGINT)").collect()
+        spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect()
+        assert _effective(path, "metaData")["configuration"]["delta.columnMapping.maxColumnId"] == "2"
+        spark.sql(f"ALTER TABLE {name} ADD COLUMNS (fresh BIGINT)").collect()
+        metadata = _effective(path, "metaData")
+        assert metadata["configuration"]["delta.columnMapping.maxColumnId"] == "3"
+        fields = json.loads(metadata["schemaString"])["fields"]
+        assert [(f["name"], f["metadata"]["delta.columnMapping.id"]) for f in fields] == [("id", 1), ("fresh", 3)]
+        assert spark.table(name).collect() == [Row(id=1, fresh=None)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_restore_rounds_identity_watermark_to_restored_sequence(spark, tmp_path):
+    path = tmp_path / "identity"
+    table = f"delta.`{path}`"
+    for operation, start, step, value in [("CREATE", 1, 5, "old"), ("REPLACE", 17, 7, "new")]:
+        spark.sql(
+            f"{operation} TABLE {table} (id BIGINT GENERATED ALWAYS AS IDENTITY "
+            f"(START WITH {start} INCREMENT BY {step}), val STRING) USING delta"
+        ).collect()
+        spark.sql(f"INSERT INTO {table} (val) VALUES ('{value}')").collect()
+    spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF 1").collect()
+    fields = json.loads(_effective(path, "metaData")["schemaString"])["fields"]
+    assert fields[0]["metadata"]["delta.identity.highWaterMark"] == 21
+    spark.sql(f"INSERT INTO {table} (val) VALUES ('restored')").collect()
+    assert spark.table(table).orderBy("id").collect() == [Row(id=1, val="old"), Row(id=26, val="restored")]
+
+
+def test_restore_across_row_tracking_upgrade(spark, tmp_path):
+    path = tmp_path / "tracking"
+    table = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING delta").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1)").collect()
+    spark.sql(
+        f"REPLACE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ('delta.enableRowTracking'='true')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (2)").collect()
+    tracked = _effective(path, "metaData")["configuration"]
+    original = _effective(path, "add")
+
+    spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF 1").collect()
+    assert spark.table(table).collect() == [Row(id=1)]
+    restored = _effective(path, "metaData")["configuration"]
+    assert "delta.enableRowTracking" not in restored
+    for key in (
+        "delta.rowTracking.materializedRowIdColumnName",
+        "delta.rowTracking.materializedRowCommitVersionColumnName",
+    ):
+        assert restored[key] == tracked[key]
+    assert "rowTracking" in _effective(path, "protocol")["writerFeatures"]
+    assert _effective(path, "add")["baseRowId"] > original["baseRowId"]
+
+    spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF 3").collect()
+    assert spark.table(table).collect() == [Row(id=2)]
+    assert _effective(path, "metaData")["configuration"] == tracked
+    add = _effective(path, "add")
+    assert add["baseRowId"] == original["baseRowId"]
+    assert add["defaultRowCommitVersion"] == original["defaultRowCommitVersion"]
