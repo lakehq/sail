@@ -1600,6 +1600,32 @@ def test_row_tracking_optimize_delta_spark_interop(spark, delta_jvm_spark: Spark
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
+@pytest.mark.parametrize("clause", ["", " ZORDER BY (id)"], ids=["compact", "zorder"])
+@pytest.mark.parametrize(
+    ("row_id", "commit_version"),
+    [
+        ("__sail_operation_type", "__sail_merge_source_metric"),
+        ("__sail_merge_source_metric", "__sail_operation_type"),
+    ],
+)
+def test_optimize_row_tracking_keeps_materialized_columns_named_like_metrics(
+    spark, tmp_path, clause, row_id, commit_version
+):
+    path = tmp_path / "materialized"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ({_ROW_TRACKING}, "
+        f"'{_ROW_ID_COLUMN}' = '{row_id}', '{_ROW_COMMIT_VERSION_COLUMN}' = '{commit_version}')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (2), (1)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (3)").collect()
+    original = _effective_row_tracking_from_parquet(path)
+    metrics = spark.sql(f"OPTIMIZE {table}{clause}").first().metrics
+    assert (metrics.numFilesRemoved, metrics.numFilesAdded) == (2, 1)
+    assert spark.table(table).orderBy("id").collect() == [(1,), (2,), (3,)]
+    assert _effective_row_tracking_from_parquet(path) == original
+
+
 @pytest.mark.parametrize("mapping", ["none", "name", "id"])
 def test_optimize_row_tracking_keeps_colliding_data_columns(spark, tmp_path, mapping):
     path = tmp_path / "colliding"
@@ -1607,12 +1633,12 @@ def test_optimize_row_tracking_keeps_colliding_data_columns(spark, tmp_path, map
     spark.sql(
         f"CREATE TABLE {table} (id BIGINT, __sail_delta_rt_base_row_id BIGINT, "
         "__sail_delta_rt_base_row_id_ BIGINT, __sail_delta_rt_default_commit_version BIGINT, "
-        "__sail_delta_rt_row_index BIGINT) USING delta "
+        "__sail_delta_rt_row_index BIGINT, __sail_operation_type STRING, __sail_merge_source_metric BIGINT) USING delta "
         f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.columnMapping.mode' = '{mapping}')"
     ).collect()
-    spark.sql(f"INSERT INTO {table} VALUES (2, 11, 12, 13, 14), (1, 21, 22, 23, 24)").collect()
-    spark.sql(f"INSERT INTO {table} VALUES (3, 31, 32, 33, 34)").collect()
-    expected = [(1, 21, 22, 23, 24), (2, 11, 12, 13, 14), (3, 31, 32, 33, 34)]
+    spark.sql(f"INSERT INTO {table} VALUES (2, 11, 12, 13, 14, 'a', -1), (1, 21, 22, 23, 24, 'b', -2)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (3, 31, 32, 33, 34, 'c', -3)").collect()
+    expected = [(1, 21, 22, 23, 24, "b", -2), (2, 11, 12, 13, 14, "a", -1), (3, 31, 32, 33, 34, "c", -3)]
     original_ids = _effective_row_tracking_from_parquet(path)
     assert spark.sql(f"OPTIMIZE {table} ZORDER BY (id)").first().metrics.numFilesRemoved == 2
     assert spark.table(table).orderBy("id").collect() == expected

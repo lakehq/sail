@@ -874,7 +874,12 @@ impl DeltaWriterExec {
             let mut total_rows = 0u64;
             let mut data = stream;
             let mut write_time_ms: u64 = 0;
-            let mut merge_row_metrics = MergeRowMetrics::try_new(data.schema().as_ref())?;
+            let uses_writer_metrics = options.row_level_metrics || integrated_change_data;
+            let mut merge_row_metrics = if uses_writer_metrics {
+                MergeRowMetrics::try_new(data.schema().as_ref())?
+            } else {
+                MergeRowMetrics::default()
+            };
 
             while let Some(batch_result) = data.next().await {
                 let batch_start = Instant::now();
@@ -914,9 +919,13 @@ impl DeltaWriterExec {
                 } else {
                     batch
                 };
-                merge_row_metrics.accumulate_batch(&batch)?;
-                let batch = Self::filter_metric_only_operation_rows(batch)?;
-                let batch = Self::strip_metric_columns(batch)?;
+                let batch = if uses_writer_metrics {
+                    merge_row_metrics.accumulate_batch(&batch)?;
+                    let batch = Self::filter_metric_only_operation_rows(batch)?;
+                    Self::strip_metric_columns(batch)?
+                } else {
+                    batch
+                };
                 let rows: u64 = u64::try_from(batch.num_rows()).unwrap_or_default();
                 if rows == 0 {
                     continue;

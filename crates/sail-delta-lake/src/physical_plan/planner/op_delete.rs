@@ -207,7 +207,8 @@ pub async fn build_delete_plan(
     let operation = Some(DeltaOperation::Delete {
         predicate: condition.source,
     });
-    let writer_options = DeltaWriterExecOptions::from(ctx.options().clone());
+    let mut writer_options = DeltaWriterExecOptions::from(ctx.options().clone());
+    writer_options.row_level_metrics = !partition_only;
     let write_context = prepare_delta_write_context(
         ctx.table_url(),
         Some(snapshot_state),

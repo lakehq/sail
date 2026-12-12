@@ -257,14 +257,17 @@ pub fn prepare_delta_write_context(
     operation_override: Option<DeltaOperation>,
     table_definition_replace: Option<&TableDefinitionReplace>,
 ) -> Result<DeltaWriteContext> {
-    let input_schema =
-        strip_column_mapping_metadata(&normalize_delta_schema(&apply_target_nullability(
-            &schema_without_writer_metric_columns(
-                input_schema,
-                options.merge_change_data_preimage.as_deref(),
-            ),
-            &options.target_nullability,
-        )));
+    let input_schema = if options.row_level_metrics {
+        schema_without_writer_metric_columns(
+            input_schema,
+            options.merge_change_data_preimage.as_deref(),
+        )
+    } else {
+        Arc::clone(input_schema)
+    };
+    let input_schema = strip_column_mapping_metadata(&normalize_delta_schema(
+        &apply_target_nullability(&input_schema, &options.target_nullability),
+    ));
     DeltaTypeConverter::validate_no_duplicate_fields(input_schema.fields())?;
     let mut initial_actions: Vec<Action> = Vec::new();
     let mut domain_metadata_actions: Vec<DomainMetadata> = Vec::new();

@@ -17,6 +17,10 @@ pub struct DeltaWriterExecOptions {
     pub write_batch_size: std::num::NonZeroUsize,
     pub merge_schema: bool,
     pub change_data: bool,
+    /// The planner added row-level operation tags or source counts to the input.
+    /// The same names are valid user and materialized row tracking columns in other plans.
+    #[serde(default)]
+    pub row_level_metrics: bool,
     #[serde(default)]
     pub merge_change_data_preimage: Option<String>,
     #[serde(default)]
@@ -55,6 +59,7 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             write_batch_size: options.write_batch_size,
             merge_schema: options.merge_schema,
             change_data: false,
+            row_level_metrics: false,
             merge_change_data_preimage: None,
             change_data_row_tags: false,
             merge_on_read: false,
