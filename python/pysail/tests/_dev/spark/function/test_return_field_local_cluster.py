@@ -18,6 +18,7 @@ import pytest
 from pyspark.sql import types as T  # noqa: N812
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+from pysail.testing.spark.utils.common import pyspark_version
 
 pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail local-cluster mode")
 
@@ -34,6 +35,7 @@ def local_cluster_spark():
         yield sessions.create()
 
 
+@pytest.mark.skipif(pyspark_version() < (4, 1), reason="GeometryType and GeographyType require PySpark 4.1+")
 def test_distributed_geoarrow_metadata_roundtrip_across_shuffle(local_cluster_spark):
     spark = local_cluster_spark
     df = spark.createDataFrame(
@@ -90,6 +92,7 @@ def test_distributed_geoarrow_metadata_roundtrip_across_shuffle(local_cluster_sp
         spark.catalog.dropTempView("dist_geo_src")
 
 
+@pytest.mark.skipif(pyspark_version() < (4, 0), reason="VariantType requires PySpark 4.0+")
 def test_distributed_variant_metadata_roundtrip_across_shuffle(local_cluster_spark):
     spark = local_cluster_spark
     df = spark.createDataFrame(

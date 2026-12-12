@@ -94,6 +94,7 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
         """
 
     @spark-4
+    @spark-4
     Scenario: Variant scalar UDFs follow Spark nullability rules
       When query
         """
@@ -125,6 +126,7 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
          |-- sov_nl: string (nullable = true)
         """
 
+    @spark-4.1
     @spark-4.1
     Scenario: Geo scalar UDFs follow input nullability
       When query

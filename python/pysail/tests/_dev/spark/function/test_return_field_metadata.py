@@ -17,7 +17,7 @@ from pyspark.sql import Window
 from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql import types as T  # noqa: N812
 
-from pysail.testing.spark.utils.common import is_jvm_spark
+from pysail.testing.spark.utils.common import is_jvm_spark, pyspark_version
 
 WKB_POINT_1_2 = bytes.fromhex("0101000000000000000000F03F0000000000000040")
 WKB_POINT_3_4 = bytes.fromhex("010100000000000000000008400000000000001040")
@@ -231,6 +231,7 @@ def test_type_preserving_udaf_and_udwf_keep_nested_struct_child_metadata(spark):
 
 
 @pytest.mark.spark(version=">=4.0", reason="Uses Variant type")
+@pytest.mark.skipif(pyspark_version() < (4, 0), reason="VariantType requires PySpark 4.0+")
 def test_variant_logical_type_preserved_across_udfs_udafs_udwfs_and_hofs(spark):
     df = spark.sql(
         """
@@ -310,6 +311,7 @@ def test_variant_logical_type_preserved_across_udfs_udafs_udwfs_and_hofs(spark):
 
 
 @pytest.mark.spark(version=">=4.1", reason="Uses ST_GeomFromWKB / ST_GeogFromWKB / ST_AsBinary")
+@pytest.mark.skipif(pyspark_version() < (4, 1), reason="GeometryType and GeographyType require PySpark 4.1+")
 def test_geoarrow_logical_type_preserved_and_stripped_by_st_asbinary(spark):
     df = spark.createDataFrame(
         [(1, WKB_POINT_1_2), (2, WKB_POINT_3_4)],
