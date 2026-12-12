@@ -23,7 +23,7 @@ use crate::spec::{
     Add, CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, CommitAction, DeltaError,
     DeltaOperation, LogicalFileKey, TransactionError, logical_file_key,
 };
-use crate::table::{DeltaTable, find_version_for_timestamp};
+use crate::table::{DeltaTable, find_commit_for_timestamp};
 use crate::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 
 pub(super) async fn execute(
@@ -71,7 +71,7 @@ pub(super) async fn execute(
                 config: current_snapshot.load_config().clone(),
                 log_store: log_store.clone(),
             };
-            let resolved_version = find_version_for_timestamp(&mut table, datetime)
+            let (resolved_version, commit_millis) = find_commit_for_timestamp(&mut table, datetime)
                 .await
                 .map_err(|err| {
                     if matches!(err, DeltaError::MissingVersion) {
@@ -83,8 +83,7 @@ pub(super) async fn execute(
                     }
                 })?;
             if table.version() == Some(resolved_version)
-                && datetime.timestamp_millis()
-                    > table.get_version_timestamp(resolved_version).await?
+                && datetime.timestamp_millis() > commit_millis
             {
                 return plan_err!(
                     "[DELTA_CANNOT_RESTORE_TIMESTAMP_GREATER] Cannot restore table to timestamp {timestamp_str} because it is after the latest version ({resolved_version})"
@@ -758,10 +757,11 @@ mod tests {
             config: s1.load_config().clone(),
             log_store: log_store.clone(),
         };
-        let v1_ts_ms = table.get_version_timestamp(1).await?;
+        let v1_ts_ms = table
+            .get_version_timestamp(1)
+            .await?
+            .max(table.get_version_timestamp(0).await? + 1);
 
-        // Ensure v2 has a strictly later commit timestamp.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let f2 = put_file(&store, "f2.parquet", 222).await?;
         CommitBuilder::default()
             .with_actions(vec![CommitAction::Add(f2.clone())])

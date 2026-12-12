@@ -9,7 +9,9 @@ use sail_common::utils::datetime::{
     MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_SECOND,
     get_system_timezone,
 };
-use sail_sql_parser::ast::expression::{BooleanLiteral, Expr, IntervalExpr, OrderDirection};
+use sail_sql_parser::ast::expression::{
+    AtomExpr, BooleanLiteral, Expr, IntervalExpr, OrderDirection, UnaryOperator,
+};
 use sail_sql_parser::ast::identifier::{Ident, ObjectName};
 use sail_sql_parser::ast::keywords::{Cascade, Overwrite, Restrict};
 use sail_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
@@ -193,7 +195,24 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             target, temporal, ..
         } => {
             let (key, value) = match temporal {
-                TemporalClause::Version { value, .. } => ("version", from_ast_expression(value)?),
+                TemporalClause::Version { value, .. } => {
+                    // The procedure binder casts its arguments, which could truncate a fractional version.
+                    match &value {
+                        Expr::Atom(AtomExpr::NumberLiteral(number))
+                            if number.suffix.is_none() && number.value.parse::<i64>().is_ok() => {}
+                        Expr::UnaryOperator(UnaryOperator::Minus(_), _) => {
+                            return Err(SqlError::invalid(
+                                "Cannot restore table to negative version",
+                            ));
+                        }
+                        _ => {
+                            return Err(SqlError::invalid(
+                                "RESTORE VERSION AS OF requires an integer literal",
+                            ));
+                        }
+                    }
+                    ("version", from_ast_expression(value)?)
+                }
                 TemporalClause::Timestamp { value, .. } => {
                     ("timestamp", from_ast_expression(value)?)
                 }

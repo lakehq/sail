@@ -1649,7 +1649,7 @@ async fn load_table_as_of_timestamp(
     original_require_files: bool,
 ) -> Result<()> {
     let datetime = parse_timestamp_as_of(timestamp)?;
-    let target_version = find_version_for_timestamp(table, datetime)
+    let (target_version, _) = find_commit_for_timestamp(table, datetime)
         .await
         .map_err(|e| {
             if matches!(e, DeltaTableError::MissingVersion) {
@@ -1685,16 +1685,8 @@ async fn load_table_as_of_timestamp(
     Ok(())
 }
 
-/// Finds the latest version of the table that was committed at or before a given timestamp.
-pub(crate) async fn find_version_for_timestamp(
-    table: &mut DeltaTable,
-    datetime: DateTime<Utc>,
-) -> DeltaResult<i64> {
-    Ok(find_commit_for_timestamp(table, datetime).await?.0)
-}
-
-/// Returns the version and effective commit time in milliseconds.
-async fn find_commit_for_timestamp(
+/// Returns the version and effective time in milliseconds of the latest commit at or before the timestamp.
+pub(crate) async fn find_commit_for_timestamp(
     table: &mut DeltaTable,
     datetime: DateTime<Utc>,
 ) -> DeltaResult<(i64, i64)> {

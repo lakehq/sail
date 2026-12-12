@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-import time
+import os
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -13,7 +13,7 @@ from pyspark.sql import Row
 from pyspark.sql.types import StringType, StructField, StructType
 
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _commits, _effective, _settings, _tree
+from pysail.tests._dev.spark.delta.utils import _assert_unchanged, _commits, _effective, _settings, _tree
 
 
 @pytest.fixture
@@ -141,18 +141,28 @@ def test_restore_sql_syntax_variants(spark, restore_table):
     ]
 
 
-def test_restore_to_timestamp(spark, restore_table):
-    name, _ = restore_table
+def test_restore_requires_integer_version(spark, restore_table):
+    name, path = restore_table
     spark.sql(f"INSERT INTO {name} VALUES (1, 'first')").collect()
-    v1_ts = spark.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first().timestamp
-    if v1_ts.tzinfo is not None:
-        v1_ts_str = v1_ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    else:
-        v1_ts_str = v1_ts.strftime("%Y-%m-%d %H:%M:%S.%f")
-
-    # Ensure the next commit has a strictly later timestamp.
-    time.sleep(1.1)
     spark.sql(f"INSERT INTO {name} VALUES (2, 'second')").collect()
+    before = _tree(path)
+    schema = spark.table(name).schema
+
+    for value in ["FALSE", "1.9", "'1'", "1L", "1 + 0", "NULL", "9223372036854775808"]:
+        with pytest.raises(PySparkException, match="VERSION AS OF requires an integer literal"):
+            spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF {value}").collect()
+        _assert_unchanged(spark, name, path, before, [Row(id=1, val="first"), Row(id=2, val="second")], schema)
+
+
+@pytest.mark.parametrize("offset", [1, 0, -1], ids=["distinct", "tied", "reversed"])
+def test_restore_to_timestamp(spark, restore_table, offset):
+    name, path = restore_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'first')").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (2, 'second')").collect()
+    base = 1_700_000_000
+    for version, timestamp in enumerate([base - 1, base, base + offset]):
+        os.utime(path / "_delta_log" / f"{version:020d}.json", (timestamp, timestamp))
+    v1_ts_str = datetime.fromtimestamp(base, tz=timezone.utc).isoformat()
     assert spark.table(name).orderBy("id").collect() == [
         Row(id=1, val="first"),
         Row(id=2, val="second"),
@@ -212,7 +222,9 @@ def test_restore_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
     if in_commit_timestamps:
         millis = _effective(path, "commitInfo")["inCommitTimestamp"]
     else:
-        millis = (path / "_delta_log" / f"{1:020d}.json").stat().st_mtime_ns // 1_000_000
+        for version in [0, 1]:
+            os.utime(path / "_delta_log" / f"{version:020d}.json", (1_700_000_000, 1_700_000_000))
+        millis = 1_700_000_000_001
     latest = datetime.fromtimestamp(millis / 1000, tz=timezone.utc)
     future = latest + timedelta(milliseconds=1)
     before = _tree(path)
@@ -224,6 +236,35 @@ def test_restore_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
     assert result.collect() == []
     assert _tree(path) == before
     assert spark.table(table).collect() == [Row(id=1)]
+
+
+@pytest.mark.parametrize("in_commit_timestamps", [False, True], ids=["mtime", "ict"])
+def test_restore_timestamp_after_log_cleanup(spark, tmp_path, in_commit_timestamps):
+    path = tmp_path / "restore"
+    table = f"delta.`{path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT) USING delta TBLPROPERTIES ("
+        f"'delta.enableInCommitTimestamps' = '{str(in_commit_timestamps).lower()}', 'delta.checkpointInterval' = '3')"
+    ).collect()
+    for value in range(1, 5):
+        spark.sql(f"INSERT INTO {table} VALUES ({value})").collect()
+    log = path / "_delta_log"
+    assert (log / f"{3:020d}.checkpoint.parquet").is_file()
+    for version in range(3):
+        (log / f"{version:020d}.json").unlink()
+        (log / f"{version:020d}.crc").unlink(missing_ok=True)
+
+    if in_commit_timestamps:
+        millis = next(
+            action["commitInfo"]["inCommitTimestamp"] for action in _commits(path)[3] if "commitInfo" in action
+        )
+    else:
+        millis = (log / f"{3:020d}.json").stat().st_mtime_ns // 1_000_000
+    timestamp = datetime.fromtimestamp(millis / 1000, tz=timezone.utc).isoformat()
+    result = spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF '{timestamp}'").first()
+    assert result.num_removed_files == 1
+    assert spark.table(table).orderBy("id").collect() == [Row(id=1), Row(id=2), Row(id=3)]
+    assert _effective(path, "commitInfo")["operation"] == "RESTORE"
 
 
 def test_restore_partitioned_and_append_only_table(spark, tmp_path):
