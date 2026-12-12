@@ -5,9 +5,9 @@ use std::sync::Arc;
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, Int64Builder, new_null_array,
 };
-use arrow::datatypes::DataType;
-use datafusion_common::{Result, exec_err};
-use datafusion_expr::{ScalarFunctionArgs, ScalarUDFImpl};
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::{Result, exec_err, internal_err};
+use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::signature::{Signature, TypeSignature, Volatility};
 use datafusion_functions::utils::make_scalar_function;
@@ -48,16 +48,26 @@ impl ScalarUDFImpl for HllSketchEstimate {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if arg_types.len() != 1 {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
             return exec_err!(
                 "hll_sketch_estimate requires 1 argument, got {}",
-                arg_types.len()
+                args.arg_fields.len()
             );
-        }
-        match arg_types[0] {
-            DataType::Binary | DataType::Null => Ok(DataType::Int64),
-            ref data_type => {
+        };
+        match arg.data_type() {
+            DataType::Binary | DataType::Null => Ok(Arc::new(Field::new(
+                self.name(),
+                DataType::Int64,
+                arg.is_nullable() || arg.data_type().is_null(),
+            ))),
+            data_type => {
                 exec_err!("hll_sketch_estimate requires a binary argument, got {data_type}")
             }
         }
@@ -106,9 +116,23 @@ impl ScalarUDFImpl for HllUnion {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        validate_hll_union_types("hll_union", arg_types)?;
-        Ok(DataType::Binary)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        validate_hll_union_fields("hll_union", args.arg_fields)?;
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|f| f.is_nullable() || f.data_type().is_null());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Binary,
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -171,22 +195,31 @@ fn hll_union_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
     Ok(Arc::new(builder.finish()))
 }
 
-fn validate_hll_union_types(function_name: &str, arg_types: &[DataType]) -> Result<()> {
-    if !(2..=3).contains(&arg_types.len()) {
-        return exec_err!(
-            "{function_name} received invalid argument count: {}",
-            arg_types.len()
-        );
-    }
-    for data_type in &arg_types[0..2] {
-        if !matches!(data_type, DataType::Binary | DataType::Null) {
-            return exec_err!("{function_name} requires binary sketch arguments, got {data_type}");
+fn validate_hll_union_fields(function_name: &str, arg_fields: &[FieldRef]) -> Result<()> {
+    let (left, right, allow_different_lg_config_k) = match arg_fields {
+        [left, right] => (left, right, None),
+        [left, right, allow] => (left, right, Some(allow)),
+        _ => {
+            return exec_err!(
+                "{function_name} received invalid argument count: {}",
+                arg_fields.len()
+            );
+        }
+    };
+    for field in [left, right] {
+        if !matches!(field.data_type(), DataType::Binary | DataType::Null) {
+            return exec_err!(
+                "{function_name} requires binary sketch arguments, got {}",
+                field.data_type()
+            );
         }
     }
-    if arg_types.len() == 3 && !matches!(arg_types[2], DataType::Boolean | DataType::Null) {
+    if let Some(allow) = allow_different_lg_config_k
+        && !matches!(allow.data_type(), DataType::Boolean | DataType::Null)
+    {
         return exec_err!(
             "{function_name} requires a boolean allowDifferentLgConfigK argument, got {}",
-            arg_types[2]
+            allow.data_type()
         );
     }
     Ok(())

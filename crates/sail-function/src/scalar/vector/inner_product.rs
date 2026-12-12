@@ -6,9 +6,11 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, Float32Array, GenericListArray, OffsetSizeTrait, as_large_list_array,
     as_list_array,
 };
-use datafusion::arrow::datatypes::{DataType, Float32Type};
-use datafusion_common::{Result, exec_err, plan_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type};
+use datafusion_common::{Result, exec_err, internal_err, plan_err};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 
 use super::utils::is_float_vector;
 use crate::scalar::utils::make_scalar_function;
@@ -41,13 +43,20 @@ impl ScalarUDFImpl for VectorInnerProduct {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if arg_types.len() != 2 || !arg_types.iter().all(is_float_vector) {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let arg_types: Vec<&DataType> = args.arg_fields.iter().map(|f| f.data_type()).collect();
+        if arg_types.len() != 2 || !arg_types.iter().copied().all(is_float_vector) {
             return plan_err!(
                 "vector_inner_product expects two ARRAY<FLOAT> arguments, got {arg_types:?}"
             );
         }
-        Ok(DataType::Float32)
+        Ok(Arc::new(Field::new(self.name(), DataType::Float32, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

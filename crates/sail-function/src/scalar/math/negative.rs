@@ -2,11 +2,15 @@
 
 use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::Result;
+use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::config::ConfigOptions;
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature};
+use datafusion_common::utils::take_function_args;
+use datafusion_common::{Result, internal_err};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
+};
 use datafusion_spark::function::math::negative::SparkNegative as DataFusionNegative;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 /// `ConfigOptions` snapshots with `execution.enable_ansi_mode` pinned. Negation
 /// only reads the ANSI flag, so the two possible snapshots are built once and
@@ -28,7 +32,7 @@ fn make_config(ansi_mode: bool) -> Arc<ConfigOptions> {
 /// reaches every worker — unlike reading DataFusion's session-level
 /// `execution.enable_ansi_mode`, which only reflects the driver's context.
 ///
-/// Name, signature, return type, and the negate kernel are delegated to upstream
+/// Name, signature, and the negate kernel are delegated to upstream
 /// `datafusion_spark::Negative` (its free `spark_negative` helper is private).
 /// We drive the kernel by handing it the matching pinned-ANSI [`ConfigOptions`]
 /// snapshot per batch.
@@ -66,8 +70,19 @@ impl ScalarUDFImpl for Negative {
         self.inner.signature()
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        self.inner.return_type(arg_types)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = take_function_args(self.name(), args.arg_fields)?;
+        Ok(Arc::new(field_with_type_metadata(
+            self.name(),
+            arg,
+            arg.is_nullable() || arg.data_type().is_null(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

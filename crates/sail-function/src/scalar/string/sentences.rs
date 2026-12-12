@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, ListBuilder, StringBuilder};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion_common::Result;
-use datafusion_expr::{ScalarFunctionArgs, ScalarUDFImpl};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::{Result, internal_err};
+use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::signature::{Signature, TypeSignature, Volatility};
 
@@ -50,10 +50,20 @@ impl ScalarUDFImpl for Sentences {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::List(Arc::new(Field::new_list_field(
-            DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, false))),
+                false,
+            ))),
             true,
-        ))))
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -84,8 +94,13 @@ fn sentences_inner(arr: &ArrayRef) -> Result<ArrayRef> {
         )
     })?;
 
-    let inner_builder = ListBuilder::new(StringBuilder::new());
-    let mut builder = ListBuilder::new(inner_builder);
+    let word_field = Arc::new(Field::new_list_field(DataType::Utf8, false));
+    let sentence_field = Arc::new(Field::new_list_field(
+        DataType::List(Arc::clone(&word_field)),
+        false,
+    ));
+    let inner_builder = ListBuilder::new(StringBuilder::new()).with_field(word_field);
+    let mut builder = ListBuilder::new(inner_builder).with_field(sentence_field);
 
     let len = utf8_arr.len();
     for i in 0..len {
