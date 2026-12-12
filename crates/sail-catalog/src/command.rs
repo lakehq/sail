@@ -1398,14 +1398,7 @@ impl CatalogCommand {
                 redaction,
             } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_lakehouse_table_metadata(
-                    ctx,
-                    manager,
-                    &mut table_status,
-                    TableMetadataRequest::Schema { extended: true },
-                    false,
-                )
-                .await?;
+                hydrate_table_definition(ctx, manager, &mut table_status).await?;
                 let ddl = format_show_create_table(&table_status, as_serde, &redaction.compile()?)?;
                 let serializer = ArrowSerializer::default();
                 serializer.build_record_batch(&[ShowCreateTableRow {
@@ -1874,6 +1867,23 @@ async fn prepare_create_table_storage_metadata(
     }))
 }
 
+/// Read the current definition for SHOW CREATE and CREATE TABLE LIKE. A path write can
+/// evolve the schema or partitioning without updating the catalog's copy.
+pub async fn hydrate_table_definition(
+    ctx: &TaskContext,
+    manager: &CatalogManager,
+    status: &mut sail_common_datafusion::catalog::TableStatus,
+) -> CatalogResult<()> {
+    hydrate_lakehouse_table_metadata(
+        ctx,
+        manager,
+        status,
+        TableMetadataRequest::Definition,
+        false,
+    )
+    .await
+}
+
 async fn hydrate_lakehouse_table_metadata(
     ctx: &TaskContext,
     manager: &CatalogManager,
@@ -1902,10 +1912,11 @@ async fn hydrate_lakehouse_table_metadata(
         .cloned()
         .collect();
     let use_iceberg_metadata = format.eq_ignore_ascii_case("iceberg")
-        && manager.has_lakehouse_capability(
-            &table,
-            crate::lakehouse::LakehouseCapability::IcebergTableDisplay,
-        )?;
+        && (request == TableMetadataRequest::Definition
+            || manager.has_lakehouse_capability(
+                &table,
+                crate::lakehouse::LakehouseCapability::IcebergTableDisplay,
+            )?);
     if !use_iceberg_metadata && (!include_columns || (only_if_columns_empty && !columns.is_empty()))
     {
         return Ok(());
@@ -1949,7 +1960,7 @@ async fn hydrate_lakehouse_table_metadata(
     else {
         return Ok(());
     };
-    if !use_iceberg_metadata {
+    if !use_iceberg_metadata || request == TableMetadataRequest::Definition {
         let refresh_properties = matches!(request, TableMetadataRequest::Schema { extended: true })
             && format.eq_ignore_ascii_case("delta");
         sail_common_datafusion::lakesource::apply_lake_source_metadata_to_table_status(

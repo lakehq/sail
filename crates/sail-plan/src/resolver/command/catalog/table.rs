@@ -67,13 +67,9 @@ impl PlanResolver<'_> {
         table: spec::ObjectName,
         source: spec::ObjectName,
         definition: spec::TableDefinition,
-        state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        use sail_catalog::lakehouse::ResolveLakehouseTableRequest;
-        use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
-        use sail_common_datafusion::datasource::{
-            DataSourceRegistry, OptionLayer, SourceInfo, is_lakehouse_format,
-        };
+        use sail_common_datafusion::catalog::TableKind;
+        use sail_common_datafusion::datasource::is_lakehouse_format;
 
         let spec::TableDefinition {
             external,
@@ -138,7 +134,13 @@ impl PlanResolver<'_> {
 
         let manager = self.ctx.extension::<CatalogManager>()?;
         let source_ref: Vec<String> = source.into();
-        let source_status = manager.get_table_or_view(&source_ref).await?;
+        let mut source_status = manager.get_table_or_view(&source_ref).await?;
+        sail_catalog::command::hydrate_table_definition(
+            &self.ctx.task_ctx(),
+            &manager,
+            &mut source_status,
+        )
+        .await?;
 
         let (
             source_columns,
@@ -149,101 +151,27 @@ impl PlanResolver<'_> {
             source_bucket_by,
         ) = match source_status.kind {
             TableKind::Table {
-                mut columns,
-                constraints: source_constraints,
-                location: source_location,
-                format: source_format,
-                mut partition_by,
+                columns,
+                constraints,
+                format,
+                partition_by,
                 sort_by,
                 bucket_by,
-                properties: source_properties,
                 ..
-            } => {
-                    if columns.is_empty()
-                        && is_lakehouse_format(&source_format)
-                        && let Some(loc) = source_location
-                    {
-                        let registry = self.ctx.extension::<DataSourceRegistry>()?;
-                        let lake_source = registry.get_lake_source(&source_format)?;
-                        let resolved = manager
-                            .resolve_lakehouse_table(
-                                &source_ref,
-                                ResolveLakehouseTableRequest {
-                                    catalog_table: source_ref.clone(),
-                                    operation: LakehouseOperation::Read,
-                                    requested_format: None,
-                                    options: vec![],
-                                },
-                            )
-                            .await?;
-                        let context = self
-                            .begin_resolved_table_access(&resolved, LakehouseOperation::Read)
-                            .await?;
-                        let metadata = lake_source
-                            .infer_metadata(
-                                &self.ctx.state(),
-                                SourceInfo {
-                                    paths: vec![loc],
-                                    lakehouse_table: Some(context),
-                                    schema: None,
-                                    constraints: Default::default(),
-                                    partition_by: vec![],
-                                    bucket_by: None,
-                                    sort_order: vec![],
-                                    options: vec![OptionLayer::TablePropertyList {
-                                        items: source_properties,
-                                    }],
-                                    read_case_sensitive: self.config.case_sensitive,
-                                    snapshot_pins: state.existing_lake_snapshot_pins(),
-                                },
-                            )
-                            .await?;
-                        if partition_by.is_empty()
-                            && let Some(inferred_partitions) = metadata.partition_by
-                        {
-                            partition_by = inferred_partitions;
-                        }
-                        columns = metadata
-                            .schema
-                            .fields()
-                            .iter()
-                            .map(|field| {
-                                let comment = field.metadata().get("comment").cloned();
-                                sail_common_datafusion::catalog::TableColumnStatus {
-                                    metadata: field
-                                        .metadata()
-                                        .iter()
-                                        .map(|(k, v)| (k.clone(), v.clone()))
-                                        .collect(),
-                                    name: field.name().clone(),
-                                    data_type: field.data_type().clone(),
-                                    nullable: field.is_nullable(),
-                                    comment,
-                                    default: None,
-                                    generated_always_as: None,
-                                    identity: None,
-                                    is_partition: false,
-                                    is_bucket: false,
-                                    is_cluster: false,
-                                }
-                            })
-                            .collect();
-                    }
-                    (
-                        columns,
-                        source_constraints,
-                        partition_by,
-                        Some(source_format),
-                        sort_by,
-                        bucket_by,
-                    )
-                }
-                TableKind::View { columns, .. }
-                | TableKind::TemporaryView { columns, .. }
-                | TableKind::GlobalTemporaryView { columns, .. } => {
-                    (columns, vec![], vec![], None, vec![], None)
-                }
-            };
+            } => (
+                columns,
+                constraints,
+                partition_by,
+                Some(format),
+                sort_by,
+                bucket_by,
+            ),
+            TableKind::View { columns, .. }
+            | TableKind::TemporaryView { columns, .. }
+            | TableKind::GlobalTemporaryView { columns, .. } => {
+                (columns, vec![], vec![], None, vec![], None)
+            }
+        };
 
         let target_columns = source_columns
             .into_iter()

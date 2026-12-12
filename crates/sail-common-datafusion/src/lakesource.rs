@@ -29,6 +29,7 @@ pub enum TableMetadataRequest {
     Properties,
     Schema { extended: bool },
     ListColumns,
+    Definition,
 }
 
 /// Metadata about an existing lake source needed during logical planning.

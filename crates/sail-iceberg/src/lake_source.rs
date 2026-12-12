@@ -405,12 +405,13 @@ impl LakeSource for IcebergLakeSource {
         metadata_location: Option<String>,
         request: TableMetadataRequest,
     ) -> Result<Option<LakeSourceMetadata>> {
-        let Some(context) =
-            lakehouse_table.filter(|c| c.pointer == MetadataPointerAuthority::CatalogPropertyCas)
-        else {
+        let Some(context) = lakehouse_table.filter(|c| {
+            request == TableMetadataRequest::Definition
+                || c.pointer == MetadataPointerAuthority::CatalogPropertyCas
+        }) else {
             return Ok(None);
         };
-        let pointer = resolve_iceberg_metadata_location(Some(&context), metadata_location, true)?;
+        let pointer = resolve_iceberg_metadata_location(Some(&context), metadata_location, false)?;
         let url = Self::parse_table_url(vec![path.to_owned()]).await?;
         let table = Table::load_with_task_context(ctx, url, pointer).await?;
         let metadata = table.metadata();

@@ -82,6 +82,24 @@ def test_create_table_like_formats(spark, managed_db, fmt):
         spark.sql(f"DROP TABLE IF EXISTS {src}")
 
 
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_table_definition_after_path_schema_evolution(spark, managed_db, tmp_path, fmt):
+    source = f"{managed_db}.evolved"
+    target = f"{managed_db}.copy"
+    path = tmp_path / "warehouse" / "evolved"
+    spark.sql(f"CREATE TABLE {source} (id BIGINT) USING {fmt}")
+    spark.range(1).selectExpr("id", "CAST(id AS STRING) AS extra").write.format(fmt).mode("append").option(
+        "mergeSchema", "true"
+    ).save(str(path))
+    assert spark.table(source).collect() == [(0, "0")]
+    ddl = spark.sql(f"SHOW CREATE TABLE {source}").first().createtab_stmt
+    assert "`extra` STRING" in ddl
+    assert "metadata_location" not in ddl
+    spark.sql(f"CREATE TABLE {target} LIKE {source}")
+    assert spark.table(target).schema.fieldNames() == ["id", "extra"]
+    assert spark.table(target).collect() == []
+
+
 def test_create_table_like_overrides_format_location_and_properties(spark, tmp_path):
     src = "ddl_like_override_src"
     dst = "ddl_like_override_dst"
