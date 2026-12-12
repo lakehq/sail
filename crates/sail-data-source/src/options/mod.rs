@@ -31,6 +31,7 @@ pub fn is_file_table_option(format: &str, key: &str) -> bool {
         "parquet" => r#gen::is_parquet_table_option(key),
         "text" => r#gen::is_text_table_option(key),
         "binaryfile" => r#gen::is_binary_table_option(key),
+        "arrow" | "avro" => false,
         _ => return false,
     };
     // The listing source handles these across all file formats. Its basePath

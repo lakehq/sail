@@ -113,11 +113,12 @@ def test_create_table_like_file_options(spark, managed_db, tmp_path, separator, 
     assert spark.table(f"{managed_db}.replay").schema.fieldNames() == ["id", "txt"]
 
 
-def test_create_table_like_preserves_partition_time_zone(spark, managed_db, tmp_path):
+@pytest.mark.parametrize("fmt", ["parquet", "arrow", "avro"])
+def test_create_table_like_preserves_partition_time_zone(spark, managed_db, tmp_path, fmt):
     source, target = f"{managed_db}.source", f"{managed_db}.copy"
     location = _escape(tmp_path / "parts")
     spark.sql(
-        f"CREATE TABLE {source} (id INT, k TIMESTAMP) USING parquet OPTIONS (tImEzOnE='Asia/Tokyo') "
+        f"CREATE TABLE {source} (id INT, k TIMESTAMP) USING {fmt} OPTIONS (tImEzOnE='Asia/Tokyo') "
         f"PARTITIONED BY (k) LOCATION '{location}'"
     )
     spark.sql(f"INSERT INTO {source} SELECT 1, timestamp_micros(0)")
@@ -131,7 +132,8 @@ def test_create_table_like_preserves_partition_time_zone(spark, managed_db, tmp_
 def test_create_table_like_preserves_recursive_lookup(spark, managed_db, tmp_path):
     source, target = f"{managed_db}.source", f"{managed_db}.copy"
     path = tmp_path / "parts"
-    spark.sql("SELECT 1 AS id").write.parquet(str(path / "nested"))
+    spark.sql("SELECT 1 AS id").write.parquet(str(path / "p=1"))
+    spark.sql("SELECT 2 AS id").write.parquet(str(path / "q=2"))
     spark.sql(
         f"CREATE TABLE {source} (id INT) USING parquet "
         "OPTIONS (recursiveFileLookup='true', ignoreInvalidPartitionPaths='true')"
@@ -140,7 +142,7 @@ def test_create_table_like_preserves_recursive_lookup(spark, managed_db, tmp_pat
     ddl = spark.sql(f"SHOW CREATE TABLE {target}").first().createtab_stmt
     assert "'recursiveFileLookup' = 'true'" in ddl
     assert "'ignoreInvalidPartitionPaths' = 'true'" in ddl
-    assert spark.table(target).collect() == [(1,)]
+    assert spark.table(target).orderBy("id").collect() == [(1,), (2,)]
 
 
 @pytest.mark.parametrize(
