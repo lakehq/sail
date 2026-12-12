@@ -12,6 +12,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -198,7 +199,7 @@ impl ExecutionPlan for IcebergMetadataRelationExec {
                                     .filter(|entry| selection.matches(entry))
                                     .collect::<Vec<_>>();
                                 for entry in matched {
-                                    let batches = projection
+                                    let mut batches = projection
                                         .read_file(
                                             table.store_context(),
                                             &entry.data_file,
@@ -206,7 +207,7 @@ impl ExecutionPlan for IcebergMetadataRelationExec {
                                             remaining,
                                         )
                                         .await?;
-                                    for batch in batches {
+                                    while let Some(batch) = batches.try_next().await? {
                                         let count = batch.num_rows();
                                         yield batch;
                                         remaining = remaining.saturating_sub(count);

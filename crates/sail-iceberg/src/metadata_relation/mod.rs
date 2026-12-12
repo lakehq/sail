@@ -881,6 +881,7 @@ mod tests {
             writer.write(&pos_del_batch)?;
             writer.close()?;
         }
+        let pos_del_size = pos_del_buf.len() as u64;
         storage
             .prefixed
             .put(
@@ -897,7 +898,7 @@ mod tests {
             "data/pos_del_a.parquet",
             "a",
             2,
-            50,
+            pos_del_size,
         );
         let f_eq = make_file(
             DataContentType::EqualityDeletes,
@@ -1059,7 +1060,11 @@ mod tests {
             )
             .await?;
 
-        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_target_partitions(2)
+                .with_batch_size(1),
+        );
         ctx.register_object_store(&url, store.clone());
 
         let query_relation = |relation: IcebergMetadataRelationType,
@@ -1340,6 +1345,7 @@ mod tests {
 
         // 10. position_deletes (Parquet position delete file)
         let batches = query_relation(IcebergMetadataRelationType::PositionDeletes, vec![]).await?;
+        assert_eq!(batches.len(), 2);
         let mut pos_rows = vec![];
         for batch in &batches {
             let fp = batch
@@ -1405,7 +1411,7 @@ mod tests {
         let batches = query_relation(IcebergMetadataRelationType::Manifests, v10.clone()).await?;
         assert_eq!(collect_strings(&batches, "path"), vec!["metadata/m1.avro"]);
         let batches = query_relation(IcebergMetadataRelationType::Partitions, v10.clone()).await?;
-        assert_eq!(batches[0].num_rows(), 2);
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
         let batches =
             query_relation(IcebergMetadataRelationType::PositionDeletes, v10.clone()).await?;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
@@ -1568,6 +1574,7 @@ mod tests {
             let part_batches: Vec<RecordBatch> =
                 dv_plan.execute(p, ctx.task_ctx())?.try_collect().await?;
             for batch in part_batches {
+                assert_eq!(batch.num_rows(), 1);
                 let fp = batch
                     .column_by_name("file_path")
                     .expect("file_path")

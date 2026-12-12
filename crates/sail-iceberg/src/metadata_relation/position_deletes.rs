@@ -9,8 +9,10 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err, not_impl_err};
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
-use object_store::ObjectStoreExt;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use futures::stream::{BoxStream, StreamExt};
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution,
 };
@@ -91,15 +93,15 @@ impl<'a> PositionDeletesProjection<'a> {
         })
     }
 
-    pub(crate) async fn read_file(
-        &self,
+    pub(crate) async fn read_file<'b>(
+        &'b self,
         store_ctx: &StoreContext,
-        file: &DataFile,
+        file: &'b DataFile,
         batch_size: usize,
         limit: usize,
-    ) -> Result<Vec<RecordBatch>> {
+    ) -> Result<BoxStream<'b, Result<RecordBatch>>> {
         if limit == 0 {
-            return Ok(vec![]);
+            return Ok(futures::stream::empty().boxed());
         }
         if file.is_deletion_vector() {
             self.read_deletion_vector_file(store_ctx, file, batch_size, limit)
@@ -116,13 +118,13 @@ impl<'a> PositionDeletesProjection<'a> {
         }
     }
 
-    async fn read_deletion_vector_file(
-        &self,
+    async fn read_deletion_vector_file<'b>(
+        &'b self,
         store_ctx: &StoreContext,
-        file: &DataFile,
+        file: &'b DataFile,
         batch_size: usize,
         limit: usize,
-    ) -> Result<Vec<RecordBatch>> {
+    ) -> Result<BoxStream<'b, Result<RecordBatch>>> {
         file.validate_deletion_vector()
             .map_err(DataFusionError::Execution)?;
         let referenced_data_file = file.referenced_data_file.as_deref().ok_or_else(|| {
@@ -164,28 +166,23 @@ impl<'a> PositionDeletesProjection<'a> {
         )
         .await?;
 
-        let mut batches = Vec::new();
-        let mut remaining = limit;
-        let mut positions = Vec::with_capacity(batch_size.min(remaining));
-
-        for pos in bitmap.iter() {
-            if remaining == 0 {
-                break;
+        Ok(async_stream::try_stream! {
+            let mut positions = Vec::with_capacity(batch_size.min(limit));
+            for pos in bitmap.iter().take(limit) {
+                let pos = i64::try_from(pos).map_err(|_| {
+                    exec_datafusion_err!("Iceberg deletion vector position {pos} exceeds int64")
+                })?;
+                positions.push(pos);
+                if positions.len() >= batch_size {
+                    yield self.build_dv_batch(file, referenced_data_file, &positions)?;
+                    positions.clear();
+                }
             }
-            let pos = i64::try_from(pos).map_err(|_| {
-                exec_datafusion_err!("Iceberg deletion vector position {pos} exceeds int64")
-            })?;
-            positions.push(pos);
-            remaining -= 1;
-            if positions.len() >= batch_size {
-                batches.push(self.build_dv_batch(file, referenced_data_file, &positions)?);
-                positions.clear();
+            if !positions.is_empty() {
+                yield self.build_dv_batch(file, referenced_data_file, &positions)?;
             }
         }
-        if !positions.is_empty() {
-            batches.push(self.build_dv_batch(file, referenced_data_file, &positions)?);
-        }
-        Ok(batches)
+        .boxed())
     }
 
     fn build_dv_batch(
@@ -231,109 +228,109 @@ impl<'a> PositionDeletesProjection<'a> {
         .map_err(Into::into)
     }
 
-    async fn read_parquet_delete_file(
-        &self,
+    async fn read_parquet_delete_file<'b>(
+        &'b self,
         store_ctx: &StoreContext,
-        file: &DataFile,
+        file: &'b DataFile,
         batch_size: usize,
         limit: usize,
-    ) -> Result<Vec<RecordBatch>> {
+    ) -> Result<BoxStream<'b, Result<RecordBatch>>> {
         let (store, path) = store_ctx.resolve(&file.file_path)?;
-        let bytes = store.get(&path).await?.bytes().await?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?
-            .with_batch_size(batch_size)
-            .build()?;
-
-        let mut batches = Vec::new();
-        let mut remaining = limit;
-
-        for batch_result in reader {
-            if remaining == 0 {
-                break;
-            }
-            let batch = batch_result?;
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let batch = if batch.num_rows() > remaining {
-                batch.slice(0, remaining)
-            } else {
-                batch
-            };
-            let num_rows = batch.num_rows();
-            let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.schema.fields().len());
-            for field in self.schema.fields() {
-                let array: ArrayRef = match field.name().as_str() {
-                    POS_DELETE_FILE_PATH_COL => {
-                        let col =
-                            batch
-                                .column_by_name(POS_DELETE_FILE_PATH_COL)
-                                .ok_or_else(|| {
+        let reader = ObjectStoreParquetReader::new(store, path, file.file_size_in_bytes, None);
+        let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
+        let projected = builder
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, field)| self.schema.index_of(field.name()).ok().map(|_| i));
+        let mask = ProjectionMask::roots(builder.parquet_schema(), projected);
+        let builder = builder.with_projection(mask).with_batch_size(batch_size);
+        let builder = if limit < usize::MAX {
+            builder.with_limit(limit)
+        } else {
+            builder
+        };
+        let stream = builder.build()?;
+        Ok(stream
+            .map(move |batch| {
+                let batch = batch?;
+                let num_rows = batch.num_rows();
+                let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.schema.fields().len());
+                for field in self.schema.fields() {
+                    let array: ArrayRef = match field.name().as_str() {
+                        POS_DELETE_FILE_PATH_COL => {
+                            let col = batch.column_by_name(POS_DELETE_FILE_PATH_COL).ok_or_else(
+                                || {
                                     exec_datafusion_err!(
                                         "Position delete file '{}' is missing '{}' column",
                                         file.file_path,
                                         POS_DELETE_FILE_PATH_COL
                                     )
+                                },
+                            )?;
+                            if col.data_type() == field.data_type() {
+                                Arc::clone(col)
+                            } else {
+                                cast(col, field.data_type())?
+                            }
+                        }
+                        POS_DELETE_POS_COL => {
+                            let col =
+                                batch.column_by_name(POS_DELETE_POS_COL).ok_or_else(|| {
+                                    exec_datafusion_err!(
+                                        "Position delete file '{}' is missing '{}' column",
+                                        file.file_path,
+                                        POS_DELETE_POS_COL
+                                    )
                                 })?;
-                        if col.data_type() == field.data_type() {
-                            Arc::clone(col)
-                        } else {
-                            cast(col, field.data_type())?
+                            if col.data_type() == field.data_type() {
+                                Arc::clone(col)
+                            } else {
+                                cast(col, field.data_type())?
+                            }
                         }
-                    }
-                    POS_DELETE_POS_COL => {
-                        let col = batch.column_by_name(POS_DELETE_POS_COL).ok_or_else(|| {
-                            exec_datafusion_err!(
-                                "Position delete file '{}' is missing '{}' column",
-                                file.file_path,
-                                POS_DELETE_POS_COL
-                            )
-                        })?;
-                        if col.data_type() == field.data_type() {
-                            Arc::clone(col)
-                        } else {
-                            cast(col, field.data_type())?
+                        POS_DELETE_ROW_COL => {
+                            if let Some(col) = batch.column_by_name(POS_DELETE_ROW_COL) {
+                                cast_array_with_schema_evolution(
+                                    col,
+                                    field,
+                                    &DEFAULT_CAST_OPTIONS,
+                                    StructFieldMatching::FieldId,
+                                )?
+                            } else {
+                                new_null_array(field.data_type(), num_rows)
+                            }
                         }
-                    }
-                    POS_DELETE_ROW_COL => {
-                        if let Some(col) = batch.column_by_name(POS_DELETE_ROW_COL) {
-                            cast_array_with_schema_evolution(
-                                col,
-                                field,
-                                &DEFAULT_CAST_OPTIONS,
-                                StructFieldMatching::FieldId,
-                            )?
-                        } else {
+                        "partition" => {
+                            let part = partition_value(self.metadata, file, &self.partition_type)?;
+                            part.to_array_of_size(num_rows)?
+                        }
+                        "spec_id" => {
+                            Arc::new(Int32Array::from(vec![file.partition_spec_id; num_rows]))
+                        }
+                        "delete_file_path" => {
+                            Arc::new(StringArray::from(vec![file.file_path.as_str(); num_rows]))
+                        }
+                        // A v3 table can still reference v2 Parquet deletes without a DV blob.
+                        "content_offset" | "content_size_in_bytes" => {
                             new_null_array(field.data_type(), num_rows)
                         }
-                    }
-                    "partition" => {
-                        let part = partition_value(self.metadata, file, &self.partition_type)?;
-                        part.to_array_of_size(num_rows)?
-                    }
-                    "spec_id" => Arc::new(Int32Array::from(vec![file.partition_spec_id; num_rows])),
-                    "delete_file_path" => {
-                        Arc::new(StringArray::from(vec![file.file_path.as_str(); num_rows]))
-                    }
-                    // A v3 table can still reference v2 Parquet deletes without a DV blob.
-                    "content_offset" | "content_size_in_bytes" => {
-                        new_null_array(field.data_type(), num_rows)
-                    }
-                    other => {
-                        return exec_err!(
-                            "Unknown Iceberg position_deletes metadata column: {other}"
-                        );
-                    }
-                };
-                columns.push(array);
-            }
-            batches.push(RecordBatch::try_new_with_options(
-                self.schema.clone(),
-                columns,
-                &RecordBatchOptions::new().with_row_count(Some(num_rows)),
-            )?);
-            remaining -= num_rows;
-        }
-        Ok(batches)
+                        other => {
+                            return exec_err!(
+                                "Unknown Iceberg position_deletes metadata column: {other}"
+                            );
+                        }
+                    };
+                    columns.push(array);
+                }
+                RecordBatch::try_new_with_options(
+                    self.schema.clone(),
+                    columns,
+                    &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+                )
+                .map_err(Into::into)
+            })
+            .boxed())
     }
 }
