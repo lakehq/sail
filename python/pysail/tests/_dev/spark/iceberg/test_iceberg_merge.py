@@ -630,6 +630,35 @@ def test_iceberg_merge_schema_evolution_cannot_omit_required_replacement_fields(
         _drop_table(spark, name)
 
 
+@pytest.mark.parametrize(
+    ("source", "predicate", "assignments", "expected"),
+    [
+        ("named_struct('x',21) r", "r.x=21", "r=s.r,v=r.x", (21, (21,))),
+        ("named_struct('a',named_struct('x',21)) r", "r.a.x=21", "r=s.r,v=r.a.x", (21, ((21,),))),
+        ("named_struct('x',21) t,22 x", "t.x=21", "x=s.x,v=t.x", (21, 22)),
+        (
+            "named_struct('x',21) r",
+            "r.x=21",
+            "r=s.r,v=transform(array(named_struct('x',7)), r -> r.x)[0]",
+            (7, (21,)),
+        ),
+    ],
+)
+def test_iceberg_merge_schema_evolution_keeps_source_paths(spark, tmp_path, source, predicate, assignments, expected):
+    name = "iceberg_merge_source_path"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, v INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_source_path VALUES (1,101),(2,102)")
+        spark.sql(f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name} t
+            USING (SELECT 1 id, {source}) s ON t.id=s.id AND {predicate}
+            WHEN MATCHED AND {predicate} THEN UPDATE SET {assignments}
+        """).collect()
+        assert spark.table(name).orderBy("id").collect() == [(1, *expected), (2, 102, None)]
+    finally:
+        _drop_table(spark, name)
+
+
 def test_iceberg_merge_schema_evolution_nested_conditions_and_sibling_updates(spark, tmp_path):
     name = "iceberg_merge_nested_condition"
     try:
