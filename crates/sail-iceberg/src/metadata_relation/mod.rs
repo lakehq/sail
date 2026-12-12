@@ -670,6 +670,36 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn all_manifests_preserves_missing_statistics() -> Result<()> {
+        let manifest = ManifestFile::builder()
+            .with_manifest_path("file:///table/metadata/legacy.avro")
+            .with_manifest_length(100)
+            .with_partition_spec_id(0)
+            .with_content(ManifestContentType::Data)
+            .with_sequence_number(0)
+            .with_min_sequence_number(0)
+            .with_added_snapshot_id(20)
+            .build()
+            .expect("valid manifest without statistics");
+        let batch =
+            manifests::batch_from_snapshot_manifest_files(&table_metadata(), &[(20, manifest)])?;
+        for name in [
+            "added_data_files_count",
+            "existing_data_files_count",
+            "deleted_data_files_count",
+            "partition_summaries",
+        ] {
+            assert!(
+                batch
+                    .column_by_name(name)
+                    .expect("statistics column")
+                    .is_null(0)
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn all_metadata_tables_and_time_travel_work_end_to_end() -> Result<()> {
         use std::sync::Arc;

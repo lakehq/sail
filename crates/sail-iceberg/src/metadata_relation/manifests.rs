@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::builder::{
     ArrayBuilder, BooleanBuilder, ListBuilder, StringBuilder, StructBuilder,
 };
-use datafusion::arrow::array::{BinaryArray, Int32Array, Int64Array, RecordBatch};
+use datafusion::arrow::array::{ArrayRef, BinaryArray, Int32Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion::common::{DataFusionError, Result};
 
@@ -18,16 +18,16 @@ use crate::table::files::{
     ManifestScope, SnapshotScope, scan_all_snapshot_manifests, scan_manifests,
 };
 
-pub(super) fn schema() -> Arc<ArrowSchema> {
-    Arc::new(ArrowSchema::new(vec![
+fn manifest_fields(all_snapshots: bool) -> Vec<Field> {
+    vec![
         Field::new("content", DataType::Int32, false),
         Field::new("path", DataType::Utf8, false),
         Field::new("length", DataType::Int64, false),
-        Field::new("partition_spec_id", DataType::Int32, false),
-        Field::new("added_snapshot_id", DataType::Int64, false),
-        Field::new("added_data_files_count", DataType::Int32, false),
-        Field::new("existing_data_files_count", DataType::Int32, false),
-        Field::new("deleted_data_files_count", DataType::Int32, false),
+        Field::new("partition_spec_id", DataType::Int32, all_snapshots),
+        Field::new("added_snapshot_id", DataType::Int64, all_snapshots),
+        Field::new("added_data_files_count", DataType::Int32, all_snapshots),
+        Field::new("existing_data_files_count", DataType::Int32, all_snapshots),
+        Field::new("deleted_data_files_count", DataType::Int32, all_snapshots),
         Field::new("added_delete_files_count", DataType::Int32, false),
         Field::new("existing_delete_files_count", DataType::Int32, false),
         Field::new("deleted_delete_files_count", DataType::Int32, false),
@@ -38,19 +38,19 @@ pub(super) fn schema() -> Arc<ArrowSchema> {
                 DataType::Struct(partition_summary_fields()),
                 false,
             ))),
-            false,
+            all_snapshots,
         ),
-    ]))
+    ]
+}
+
+pub(super) fn schema() -> Arc<ArrowSchema> {
+    Arc::new(ArrowSchema::new(manifest_fields(false)))
 }
 
 pub(super) fn all_manifests_schema() -> Arc<ArrowSchema> {
-    let mut fields = schema().fields().iter().cloned().collect::<Vec<_>>();
-    fields.push(Arc::new(Field::new(
-        "reference_snapshot_id",
-        DataType::Int64,
-        false,
-    )));
-    fields.push(Arc::new(Field::new("key_metadata", DataType::Binary, true)));
+    let mut fields = manifest_fields(true);
+    fields.push(Field::new("reference_snapshot_id", DataType::Int64, false));
+    fields.push(Field::new("key_metadata", DataType::Binary, true));
     Arc::new(ArrowSchema::new(fields))
 }
 
@@ -80,10 +80,9 @@ pub(super) fn batch_from_snapshot_manifest_files(
 ) -> Result<RecordBatch> {
     let manifests = pairs
         .iter()
-        .map(|(_, manifest)| manifest.clone())
+        .map(|(_, manifest)| manifest)
         .collect::<Vec<_>>();
-    let base = batch_from_manifest_files(metadata, &manifests)?;
-    let mut columns = base.columns().to_vec();
+    let mut columns = manifest_columns(metadata, &manifests, true)?;
     columns.push(Arc::new(Int64Array::from_iter_values(
         pairs.iter().map(|(snapshot_id, _)| *snapshot_id),
     )));
@@ -99,6 +98,16 @@ pub(super) fn batch_from_manifest_files(
     metadata: &TableMetadata,
     manifests: &[ManifestFile],
 ) -> Result<RecordBatch> {
+    let manifests = manifests.iter().collect::<Vec<_>>();
+    let columns = manifest_columns(metadata, &manifests, false)?;
+    RecordBatch::try_new(schema(), columns).map_err(Into::into)
+}
+
+fn manifest_columns(
+    metadata: &TableMetadata,
+    manifests: &[&ManifestFile],
+    all_snapshots: bool,
+) -> Result<Vec<ArrayRef>> {
     let content = manifests
         .iter()
         .map(|manifest| match &manifest.content {
@@ -124,8 +133,9 @@ pub(super) fn batch_from_manifest_files(
         .collect::<Vec<_>>();
 
     let data_count = |manifest: &ManifestFile, count: Option<i32>| match &manifest.content {
-        ManifestContentType::Data => count.unwrap_or(0),
-        ManifestContentType::Deletes => 0,
+        ManifestContentType::Data if all_snapshots => count,
+        ManifestContentType::Data => Some(count.unwrap_or(0)),
+        ManifestContentType::Deletes => Some(0),
     };
     let delete_count = |manifest: &ManifestFile, count: Option<i32>| match &manifest.content {
         ManifestContentType::Data => 0,
@@ -171,27 +181,27 @@ pub(super) fn batch_from_manifest_files(
         false,
     ));
     for manifest in manifests {
-        append_partition_summaries(&mut summaries, metadata, manifest)?;
+        if all_snapshots && manifest.partitions.is_none() {
+            summaries.append(false);
+        } else {
+            append_partition_summaries(&mut summaries, metadata, manifest)?;
+        }
     }
 
-    RecordBatch::try_new(
-        schema(),
-        vec![
-            Arc::new(Int32Array::from(content)),
-            Arc::new(datafusion::arrow::array::StringArray::from(paths)),
-            Arc::new(Int64Array::from(lengths)),
-            Arc::new(Int32Array::from(spec_ids)),
-            Arc::new(Int64Array::from(snapshot_ids)),
-            Arc::new(Int32Array::from(added_data)),
-            Arc::new(Int32Array::from(existing_data)),
-            Arc::new(Int32Array::from(deleted_data)),
-            Arc::new(Int32Array::from(added_deletes)),
-            Arc::new(Int32Array::from(existing_deletes)),
-            Arc::new(Int32Array::from(deleted_deletes)),
-            Arc::new(summaries.finish()),
-        ],
-    )
-    .map_err(Into::into)
+    Ok(vec![
+        Arc::new(Int32Array::from(content)),
+        Arc::new(datafusion::arrow::array::StringArray::from(paths)),
+        Arc::new(Int64Array::from(lengths)),
+        Arc::new(Int32Array::from(spec_ids)),
+        Arc::new(Int64Array::from(snapshot_ids)),
+        Arc::new(Int32Array::from(added_data)),
+        Arc::new(Int32Array::from(existing_data)),
+        Arc::new(Int32Array::from(deleted_data)),
+        Arc::new(Int32Array::from(added_deletes)),
+        Arc::new(Int32Array::from(existing_deletes)),
+        Arc::new(Int32Array::from(deleted_deletes)),
+        Arc::new(summaries.finish()),
+    ])
 }
 
 fn partition_summary_fields() -> Fields {
