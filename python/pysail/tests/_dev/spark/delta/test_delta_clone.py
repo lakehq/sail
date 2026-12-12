@@ -812,6 +812,7 @@ def test_clone_rejects_invalid_overrides_before_publication(spark, tmp_path, key
         ("option.targetFileSize", "bad", "invalid option"),
         ("delta.checkpointInterval", "2147483648", "invalid value for delta.checkpointInterval"),
         ("delta.dataSkippingNumIndexedCols", "2147483648", "invalid value for delta.dataSkippingNumIndexedCols"),
+        ("delta.isolationLevel", "unknown", "Invalid string for IsolationLevel"),
         ("delta.constraints.positive", "id > 0", "DELTA_ADD_CONSTRAINTS"),
         ("delta.dataSkippingStatsColumns", "absent", "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA"),
     ],
@@ -856,6 +857,38 @@ def test_clone_integer_overrides_allow_valid_bounds(spark, tmp_path, checkpoint,
     assert properties["delta.dataSkippingNumIndexedCols"] == str(indexed)
     spark.sql(f"INSERT INTO {dest} VALUES (42)")
     assert [row.id for row in spark.table(dest).collect()] == [42]
+
+
+@pytest.mark.integration
+def test_clone_isolation_overrides_allow_delta_spark_writes(spark, delta_jvm_spark, tmp_path):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    for verb, value, expected in [
+        ("CREATE", "write_serializable", "WriteSerializable"),
+        ("REPLACE", "SnApShOt_IsOlAtIoN", "SnapshotIsolation"),
+    ]:
+        spark.sql(f"{verb} TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('DELTA.ISOLATIONLEVEL'='{value}')")
+        properties = _effective(tmp_path / "dest", "metaData")["configuration"]
+        assert properties["delta.isolationLevel"] == expected
+        delta_jvm_spark.sql(f"INSERT INTO {dest} VALUES (2)")
+        assert [row.id for row in spark.table(dest).orderBy("id").collect()] == [1, 2]
+
+
+def test_clone_canonicalizes_inherited_isolation_without_changing_source(spark, tmp_path):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    # Older Sail versions persisted the accepted alias verbatim.
+    log = tmp_path / "source" / "_delta_log" / f"{0:020d}.json"
+    actions = _commits(tmp_path / "source")[0]
+    metadata = next(action["metaData"] for action in actions if "metaData" in action)
+    metadata["configuration"]["delta.isolationLevel"] = "write_serializable"
+    log.write_text("".join(f"{json.dumps(action)}\n" for action in actions))
+    log.with_suffix(".crc").unlink(missing_ok=True)
+    before = _tree(tmp_path / "source")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+    assert _effective(tmp_path / "dest", "metaData")["configuration"]["delta.isolationLevel"] == "WriteSerializable"
+    assert _tree(tmp_path / "source") == before
 
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/stats/StatsCollectionSuite.scala#L505-L635

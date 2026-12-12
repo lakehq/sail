@@ -287,8 +287,8 @@ where
         } else {
             raw_key.to_string()
         };
-        validate_table_property(&key, value.as_ref())?;
-        canonicalized.insert(key, value.as_ref().to_string());
+        let value = canonicalize_and_validate_table_property_value(&key, value.as_ref())?;
+        canonicalized.insert(key, value);
     }
     Ok(canonicalized)
 }
@@ -337,10 +337,8 @@ pub(crate) fn canonicalize_and_validate_alter_table_properties(
         } else {
             key.to_string()
         };
-        if is_delta_key {
-            validate_table_property(&key, value)?;
-        }
-        canonicalized.insert(key, value.to_string());
+        let value = canonicalize_and_validate_table_property_value(&key, value)?;
+        canonicalized.insert(key, value);
     }
     if canonicalized
         .get("delta.randomizeFilePrefixes")
@@ -486,12 +484,12 @@ pub fn route_table_property_key(key: &str) -> Option<String> {
     None
 }
 
-/// Validate modeled Delta table property values while allowing unknown properties through.
+/// Produce the value to persist for a modeled Delta property, preserving unknown values verbatim.
 ///
 /// Known properties are parsed using the same type-specific rules Delta snapshots rely on
 /// (boolean, positive integer, interval, column mapping mode, etc.). Unknown properties are
 /// accepted so they can still be persisted in `metaData.configuration`.
-fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
+fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> DeltaResult<String> {
     match key {
         "delta.appendOnly"
         | "delta.checkpoint.writeStatsAsJson"
@@ -589,9 +587,11 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
                 ))
             })
         }
-        "delta.isolationLevel" => IsolationLevel::from_str(value).map(|_| ()),
+        // Spark reads this value when writing and does not recognize Sail's snake_case aliases.
+        "delta.isolationLevel" => return Ok(IsolationLevel::from_str(value)?.as_ref().to_string()),
         _ => Ok(()),
-    }
+    }?;
+    Ok(value.to_string())
 }
 
 // SPDX-SnippetBegin
@@ -813,6 +813,33 @@ mod tests {
             Some(&"true".to_string())
         );
         assert_eq!(props.get("custom.key"), Some(&"value".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_aliases_are_readable_and_written_canonically() -> DeltaResult<()> {
+        let key = "delta.isolationLevel";
+        for (value, expected) in [
+            ("serialIZABLE", IsolationLevel::Serializable),
+            ("WriteSerializable", IsolationLevel::WriteSerializable),
+            ("WRITE_SERIALIZABLE", IsolationLevel::WriteSerializable),
+            ("snapshotisolation", IsolationLevel::SnapshotIsolation),
+            ("snapshot_isolation", IsolationLevel::SnapshotIsolation),
+        ] {
+            let existing = TableProperties::from([(key, value)]);
+            assert_eq!(existing.isolation_level(), expected);
+            let create = canonicalize_and_validate_table_properties([("isolation_level", value)])?;
+            let alter = canonicalize_and_validate_alter_table_properties(
+                &[("DELTA.ISOLATIONLEVEL", value), ("isolation_level", value)],
+                false,
+            )?;
+            assert_eq!(create.get(key).map(String::as_str), Some(expected.as_ref()));
+            assert_eq!(alter.get(key).map(String::as_str), Some(expected.as_ref()));
+            assert_eq!(
+                alter.get("isolation_level").map(String::as_str),
+                Some(value)
+            );
+        }
         Ok(())
     }
 

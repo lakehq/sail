@@ -10,7 +10,7 @@ use datafusion::arrow::datatypes::Schema as ArrowSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::schema::StructType;
-use crate::spec::{DeltaError as DeltaTableError, DeltaResult};
+use crate::spec::{DeltaError as DeltaTableError, DeltaResult, IsolationLevel};
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
@@ -118,6 +118,12 @@ impl Metadata {
         let mut configuration = self.configuration.clone();
         configuration.remove("delta.inCommitTimestampEnablementVersion");
         configuration.remove("delta.inCommitTimestampEnablementTimestamp");
+        // Older Sail snapshots may contain aliases that Spark cannot use for writes.
+        if let Some(value) = configuration.get_mut("delta.isolationLevel")
+            && let Ok(level) = value.parse::<IsolationLevel>()
+        {
+            *value = level.as_ref().to_string();
+        }
         Self {
             id: target.map_or_else(|| uuid::Uuid::new_v4().to_string(), |m| m.id.clone()),
             name: target.and_then(|m| m.name.clone()),
