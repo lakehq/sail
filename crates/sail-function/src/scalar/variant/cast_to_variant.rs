@@ -9,7 +9,7 @@ use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::scalar::ScalarValue;
-use datafusion_common::exec_err;
+use datafusion_common::{exec_err, internal_err};
 use parquet_variant_compute::{VariantType, cast_to_variant};
 use sail_common_datafusion::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
 
@@ -56,22 +56,34 @@ impl ScalarUDFImpl for CastToVariant {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Struct(Fields::from(vec![
-            Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, false),
-            variant_metadata_field(DataType::Binary, false),
-        ])))
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
-        let data_type = self.return_type(
-            args.arg_fields
-                .iter()
-                .map(|f| f.data_type().clone())
-                .collect::<Vec<_>>()
-                .as_slice(),
-        )?;
+        let [arg] = args.arg_fields else {
+            return exec_err!(
+                "{} requires 1 argument, got {}",
+                self.name(),
+                args.arg_fields.len()
+            );
+        };
+        let data_type = DataType::Struct(Fields::from(vec![
+            Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, false),
+            variant_metadata_field(DataType::Binary, false),
+        ]));
+        let nullable = arg.is_nullable()
+            || matches!(
+                arg.data_type(),
+                DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+                    | DataType::Date32
+                    | DataType::Date64
+            );
         Ok(Arc::new(
-            Field::new(self.name(), data_type, true).with_extension_type(VariantType),
+            Field::new(self.name(), data_type, nullable).with_extension_type(VariantType),
         ))
     }
 

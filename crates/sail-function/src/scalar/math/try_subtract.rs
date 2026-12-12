@@ -15,6 +15,8 @@ use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
+use sail_common_datafusion::metadata::widest_interval_metadata;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_types_exec_err};
 use crate::scalar::math::utils::try_op::{
@@ -96,7 +98,20 @@ impl ScalarUDFImpl for TrySubtract {
                 ));
             }
         };
-        Ok(Arc::new(Field::new(self.name(), data_type, true)))
+        let mut field = Field::new(self.name(), data_type, true);
+        if matches!(field.data_type(), DataType::Interval(YearMonth))
+            && let Some(interval) = widest_interval_metadata(
+                args.arg_fields
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .zip(args.scalar_arguments.iter().copied()),
+            )?
+        {
+            field
+                .metadata_mut()
+                .insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), interval);
+        }
+        Ok(Arc::new(field))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

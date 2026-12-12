@@ -8,7 +8,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit, TimestampMicrosecondType};
 use datafusion_common::arrow::array::PrimitiveArray;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -298,15 +298,21 @@ impl ScalarUDFImpl for Timestamp {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(self.timestamp_type())
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let nullable = match args.arg_fields {
-            [field] if field.data_type().is_numeric() => {
-                field.is_nullable() || field.data_type().is_floating()
+        let nullable = if self.is_try {
+            true
+        } else {
+            match args.arg_fields {
+                [field] if field.data_type().is_numeric() => {
+                    field.is_nullable() || field.data_type().is_floating()
+                }
+                _ => true,
             }
-            _ => true,
         };
         Ok(Arc::new(Field::new(
             self.name(),

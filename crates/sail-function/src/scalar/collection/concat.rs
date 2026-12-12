@@ -19,6 +19,7 @@ use datafusion_expr::{
 };
 use datafusion_functions_nested::concat::ArrayConcat;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
+use sail_common_datafusion::metadata::coerced_type_field;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -54,8 +55,7 @@ impl ScalarUDFImpl for Concat {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         internal_err!(
-            "{}: `return_type` should not be called; `return_field_from_args` is used instead",
-            self.name()
+            "`return_type` should not be called; `return_field_from_args` is used instead"
         )
     }
 
@@ -448,18 +448,18 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
                             Ordering::Greater => expr_type.unwrap_or_else(|| arg_type.clone()),
                             Ordering::Equal => {
                                 if let Some(expr_type) = expr_type {
-                                    merge_list_types(&expr_type, arg_type).ok_or_else(|| {
+                                    merge_list_types(&expr_type, arg_type)?.ok_or_else(|| {
                                         datafusion_common::plan_datafusion_err!(
                                             "It is not possible to concatenate arrays of different types. Expected: {expr_type}, got: {arg_type}"
                                         )
                                     })?
                                 } else {
-                                    arg_type.clone()
+                                    normalize_list_type(arg_type)?
                                 }
                             }
                             Ordering::Less => {
                                 max_dims = dims;
-                                arg_type.clone()
+                                normalize_list_type(arg_type)?
                             }
                         });
                     }
@@ -472,7 +472,13 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
             }
         }
         // All arrays had Null element type (e.g. array() + array()) — keep as List(Null)
-        Ok(expr_type.unwrap_or_else(|| arg_types[0].clone()))
+        match expr_type {
+            Some(expr_type) => Ok(expr_type),
+            None => match arg_types.first() {
+                Some(first) => normalize_list_type(first),
+                None => Ok(DataType::Utf8),
+            },
+        }
     } else if arg_types
         .iter()
         .all(|arg_type| matches!(arg_type, DataType::Binary))
@@ -498,24 +504,33 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
 }
 // SPDX-SnippetEnd
 
-fn merge_list_types(left: &DataType, right: &DataType) -> Option<DataType> {
+fn normalize_list_type(data_type: &DataType) -> Result<DataType> {
+    let field = Field::new("", data_type.clone(), false);
+    Ok(coerced_type_field(&field, &[&field])?.data_type().clone())
+}
+
+fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
     match (left, right) {
         (DataType::List(left), DataType::List(right)) => {
-            let data_type =
-                merge_list_types(left.data_type(), right.data_type()).or_else(|| {
+            let Some(data_type) =
+                merge_list_types(left.data_type(), right.data_type())?.or_else(|| {
                     // Leaf list item types may only differ by field/nullability metadata.
                     left.data_type()
                         .equals_datatype(right.data_type())
                         .then(|| left.data_type().clone())
-                })?;
-            Some(DataType::List(Arc::new(
-                left.as_ref()
-                    .clone()
-                    .with_data_type(data_type)
-                    .with_nullable(left.is_nullable() || right.is_nullable()),
-            )))
+                })
+            else {
+                return Ok(None);
+            };
+            let target = Field::new(
+                left.name(),
+                data_type,
+                left.is_nullable() || right.is_nullable(),
+            );
+            let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
+            Ok(Some(DataType::List(Arc::new(merged))))
         }
-        _ if left.equals_datatype(right) => Some(left.clone()),
-        _ => None,
+        _ if left.equals_datatype(right) => Ok(Some(left.clone())),
+        _ => Ok(None),
     }
 }

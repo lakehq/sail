@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, StructArray};
 use arrow_schema::{DataType, Field, Fields};
-use datafusion::common::{exec_datafusion_err, exec_err};
+use datafusion::common::{exec_datafusion_err, exec_err, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
@@ -75,22 +75,25 @@ impl ScalarUDFImpl for ToVariantObjectUdf {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Struct(Fields::from(vec![
-            Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, false),
-            variant_metadata_field(DataType::Binary, false),
-        ])))
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
-        let data_type = self.return_type(
-            args.arg_fields
-                .iter()
-                .map(|f| f.data_type().clone())
-                .collect::<Vec<_>>()
-                .as_slice(),
-        )?;
+        let [arg] = args.arg_fields else {
+            return Err(invalid_arg_count_exec_err(
+                self.name(),
+                (1, 1),
+                args.arg_fields.len(),
+            ));
+        };
+        let data_type = DataType::Struct(Fields::from(vec![
+            Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, false),
+            variant_metadata_field(DataType::Binary, false),
+        ]));
         Ok(Arc::new(
-            Field::new(self.name(), data_type, true).with_extension_type(VariantType),
+            Field::new(self.name(), data_type, arg.is_nullable()).with_extension_type(VariantType),
         ))
     }
 

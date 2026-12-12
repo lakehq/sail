@@ -19,6 +19,7 @@ use datafusion_expr::{
     ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use crate::scalar::utils::lambda::{evaluate_lambda_rows, scatter_active_rows};
 
@@ -119,9 +120,9 @@ impl HigherOrderUDFImpl for ArrayZipWith {
         list_element(self.name(), right, "second")?;
         let large_offsets =
             uses_large_offsets(left.data_type()) || uses_large_offsets(right.data_type());
-        let element_field = Arc::new(Field::new(
+        let element_field = Arc::new(field_with_type_metadata(
             Field::LIST_FIELD_DEFAULT_NAME,
-            lambda.data_type().clone(),
+            lambda,
             lambda.is_nullable(),
         ));
         let return_type = if large_offsets {

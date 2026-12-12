@@ -19,6 +19,7 @@ use datafusion_expr::{
     ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use rand::{RngExt, rng};
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use crate::scalar::math::utils::mersenne_twister::MersenneTwister;
 
@@ -66,12 +67,20 @@ impl ScalarUDFImpl for Shuffle {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!("return_field_from_args should be used instead")
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: datafusion_expr::ReturnFieldArgs) -> Result<FieldRef> {
-        // Shuffle returns an array with the same type and nullability as the input
-        Ok(Arc::clone(&args.arg_fields[0]))
+        let ([input] | [input, _]) = args.arg_fields else {
+            return exec_err!("shuffle expects 1 or 2 argument(s)");
+        };
+        Ok(Arc::new(field_with_type_metadata(
+            self.name(),
+            input,
+            input.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

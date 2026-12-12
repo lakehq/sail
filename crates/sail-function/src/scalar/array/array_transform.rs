@@ -27,6 +27,7 @@ use datafusion_expr::{
     ColumnarValue, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use super::utils::{ListValuesResult, coerce_single_list_arg, extract_list_values, index_array};
 use crate::scalar::utils::lambda::value_lambda_pair;
@@ -118,9 +119,9 @@ impl HigherOrderUDFImpl for ArrayTransform {
         // The element type of the result is the lambda body's return type, not
         // the input element type — this is what distinguishes `transform` (map)
         // from `filter` (which keeps the input element type).
-        let field = Arc::new(Field::new(
+        let field = Arc::new(field_with_type_metadata(
             Field::LIST_FIELD_DEFAULT_NAME,
-            lambda.data_type().clone(),
+            lambda,
             lambda.is_nullable(),
         ));
 

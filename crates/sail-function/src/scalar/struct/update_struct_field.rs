@@ -5,7 +5,9 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, StructArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::as_struct_array;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, plan_err};
+use datafusion_common::{
+    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
+};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -35,31 +37,21 @@ impl UpdateStructField {
     ) -> Result<DataType> {
         match data_type {
             DataType::Struct(fields) => {
-                if field_names.is_empty() {
+                let [current_field, rest @ ..] = field_names else {
                     return plan_err!("Field name cannot be empty");
-                }
+                };
 
-                let current_field = &field_names[0];
                 let mut new_fields = Vec::new();
                 let mut field_found = false;
 
                 for field in fields.iter() {
                     if field.name() == current_field {
                         field_found = true;
-                        if field_names.len() == 1 {
-                            new_fields.push(Arc::new(
-                                field
-                                    .as_ref()
-                                    .clone()
-                                    .with_data_type(new_field.data_type().clone())
-                                    .with_nullable(new_field.is_nullable()),
-                            ));
+                        if rest.is_empty() {
+                            new_fields.push(Arc::new(new_field.clone()));
                         } else {
-                            let new_data_type = Self::update_nested_field(
-                                field.data_type(),
-                                &field_names[1..],
-                                new_field,
-                            )?;
+                            let new_data_type =
+                                Self::update_nested_field(field.data_type(), rest, new_field)?;
                             new_fields.push(Arc::new(
                                 field.as_ref().clone().with_data_type(new_data_type),
                             ));
@@ -70,19 +62,20 @@ impl UpdateStructField {
                 }
 
                 if !field_found {
-                    if field_names.len() == 1 {
+                    if rest.is_empty() {
                         new_fields.push(Arc::new(new_field.clone()));
                     } else {
-                        let mut intermediate_type = new_field.data_type().clone();
-                        for field_name in field_names.iter().rev().skip(1) {
-                            intermediate_type = DataType::Struct(
-                                vec![Arc::new(Field::new(field_name, intermediate_type, true))]
-                                    .into(),
-                            );
+                        let mut nested_field = Arc::new(new_field.clone());
+                        for field_name in rest.iter().rev().skip(1) {
+                            nested_field = Arc::new(Field::new(
+                                field_name,
+                                DataType::Struct(vec![nested_field].into()),
+                                true,
+                            ));
                         }
                         new_fields.push(Arc::new(Field::new(
                             current_field,
-                            intermediate_type,
+                            DataType::Struct(vec![nested_field].into()),
                             true,
                         )));
                     }
@@ -155,23 +148,10 @@ impl ScalarUDFImpl for UpdateStructField {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if arg_types.len() != 2 {
-            return exec_err!(
-                "update_struct_field function requires 2 arguments, got {}",
-                arg_types.len()
-            );
-        }
-        let data_type = &arg_types[0];
-        let new_field_type = &arg_types[1];
-        let new_field = Field::new(
-            self.field_names
-                .last()
-                .ok_or_else(|| exec_datafusion_err!("empty attribute: {:?}", &self.field_names))?,
-            new_field_type.clone(),
-            true,
-        );
-        Self::update_nested_field(data_type, &self.field_names, &new_field)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
@@ -189,7 +169,8 @@ impl ScalarUDFImpl for UpdateStructField {
             field_name,
             value_field.data_type().clone(),
             value_field.is_nullable(),
-        );
+        )
+        .with_metadata(value_field.metadata().clone());
         let data_type =
             Self::update_nested_field(struct_field.data_type(), &self.field_names, &new_field)?;
         Ok(Arc::new(Field::new(

@@ -11,7 +11,7 @@ use datafusion::arrow::datatypes::{
     DataType, DurationMicrosecondType, Field, FieldRef, IntervalMonthDayNanoType, IntervalUnit,
     IntervalYearMonthType, TimeUnit, TimestampMicrosecondType,
 };
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -72,20 +72,21 @@ impl ScalarUDFImpl for TimestampAddInterval {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match arg_types.first() {
-            Some(t @ DataType::Timestamp(TimeUnit::Microsecond, _)) => Ok(t.clone()),
-            other => exec_err!("`spark_timestamp_add_interval` expects a TIMESTAMP, got {other:?}"),
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let arg_types = args
-            .arg_fields
-            .iter()
-            .map(|field| field.data_type().clone())
-            .collect::<Vec<_>>();
-        let data_type = self.return_type(&arg_types)?;
+        let data_type = match args.arg_fields.first().map(|field| field.data_type()) {
+            Some(t @ DataType::Timestamp(TimeUnit::Microsecond, _)) => t.clone(),
+            other => {
+                return exec_err!(
+                    "`spark_timestamp_add_interval` expects a TIMESTAMP, got {other:?}"
+                );
+            }
+        };
         let nullable =
             self.null_on_error || args.arg_fields.iter().any(|field| field.is_nullable());
         Ok(Arc::new(Field::new(self.name(), data_type, nullable)))

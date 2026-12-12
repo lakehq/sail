@@ -20,6 +20,7 @@ use datafusion_expr::{
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
 use sail_common::spec::{SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
+use sail_common_datafusion::metadata::{coerced_type_field, field_with_type_metadata};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 
 use crate::scalar::utils::lambda::{evaluate_lambda_rows, scatter_active_rows};
@@ -98,16 +99,22 @@ impl HigherOrderUDFImpl for MapZipWith {
                     self.ansi_mode,
                     &self.session_timezone,
                 )?;
+                let key_field = Arc::new(coerced_type_field(
+                    &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
+                    &[left_key.as_ref(), right_key.as_ref()],
+                )?);
                 Ok(LambdaParametersProgress::Complete(vec![vec![
-                    Arc::new(
-                        left_key
-                            .as_ref()
-                            .clone()
-                            .with_data_type(key_type)
-                            .with_nullable(false),
-                    ),
-                    Arc::new(left_value.as_ref().clone().with_nullable(true)),
-                    Arc::new(right_value.as_ref().clone().with_nullable(true)),
+                    key_field,
+                    Arc::new(field_with_type_metadata(
+                        left_value.name(),
+                        left_value.as_ref(),
+                        true,
+                    )),
+                    Arc::new(field_with_type_metadata(
+                        right_value.name(),
+                        right_value.as_ref(),
+                        true,
+                    )),
                 ]]))
             }
             [
@@ -135,19 +142,25 @@ impl HigherOrderUDFImpl for MapZipWith {
                     self.ansi_mode,
                     &self.session_timezone,
                 )?;
+                let key_field = Arc::new(coerced_type_field(
+                    &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
+                    &[left_key.as_ref(), right_key.as_ref()],
+                )?);
                 let dummy = Arc::new(Field::new("", DataType::Null, true));
                 Ok(LambdaParametersProgress::Complete(vec![
                     vec![dummy],
                     vec![
-                        Arc::new(
-                            left_key
-                                .as_ref()
-                                .clone()
-                                .with_data_type(key_type)
-                                .with_nullable(false),
-                        ),
-                        Arc::new(left_value.as_ref().clone().with_nullable(true)),
-                        Arc::new(right_value.as_ref().clone().with_nullable(true)),
+                        key_field,
+                        Arc::new(field_with_type_metadata(
+                            left_value.name(),
+                            left_value.as_ref(),
+                            true,
+                        )),
+                        Arc::new(field_with_type_metadata(
+                            right_value.name(),
+                            right_value.as_ref(),
+                            true,
+                        )),
                     ],
                 ]))
             }
@@ -166,14 +179,16 @@ impl HigherOrderUDFImpl for MapZipWith {
             self.ansi_mode,
             &self.session_timezone,
         )?;
-        let fields = Fields::from(vec![
-            Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
-            Field::new(
-                SAIL_MAP_VALUE_FIELD_NAME,
-                lambda.data_type().clone(),
-                lambda.is_nullable(),
-            ),
-        ]);
+        let key_field = coerced_type_field(
+            &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
+            &[left_key.as_ref(), right_key.as_ref()],
+        )?;
+        let value_field = field_with_type_metadata(
+            SAIL_MAP_VALUE_FIELD_NAME,
+            lambda.as_ref(),
+            lambda.is_nullable(),
+        );
+        let fields = Fields::from(vec![key_field, value_field]);
         Ok(Arc::new(Field::new(
             "",
             DataType::Map(

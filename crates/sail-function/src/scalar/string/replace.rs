@@ -8,7 +8,7 @@ use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::{as_generic_string_array, as_string_view_array};
 use datafusion_common::types::logical_string;
-use datafusion_common::{Result, exec_err};
+use datafusion_common::{Result, exec_err, internal_err};
 use datafusion_expr::type_coercion::binary::{binary_to_string_coercion, string_coercion};
 use datafusion_expr::{
     Coercion, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
@@ -55,29 +55,35 @@ impl ScalarUDFImpl for ReplaceFunc {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if let Some(coercion_data_type) = string_coercion(&arg_types[0], &arg_types[1])
-            .and_then(|dt| string_coercion(&dt, &arg_types[2]))
-            .or_else(|| {
-                binary_to_string_coercion(&arg_types[0], &arg_types[1])
-                    .and_then(|dt| binary_to_string_coercion(&dt, &arg_types[2]))
-            })
-        {
-            utf8_to_str_type(&coercion_data_type, "replace")
-        } else {
-            exec_err!("Unsupported data types for replace. Expected Utf8, LargeUtf8 or Utf8View")
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     // Like Spark, the result is nullable only if an argument is nullable.
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let arg_types = args
-            .arg_fields
-            .iter()
-            .map(|field| field.data_type().clone())
-            .collect::<Vec<_>>();
-        let nullable = args.arg_fields.iter().any(|field| field.is_nullable());
-        Ok(Field::new(self.name(), self.return_type(&arg_types)?, nullable).into())
+        let [arg0, arg1, arg2] = args.arg_fields else {
+            return exec_err!(
+                "replace requires 3 arguments, got {}",
+                args.arg_fields.len()
+            );
+        };
+        let data_type = if let Some(coercion_data_type) =
+            string_coercion(arg0.data_type(), arg1.data_type())
+                .and_then(|dt| string_coercion(&dt, arg2.data_type()))
+                .or_else(|| {
+                    binary_to_string_coercion(arg0.data_type(), arg1.data_type())
+                        .and_then(|dt| binary_to_string_coercion(&dt, arg2.data_type()))
+                }) {
+            utf8_to_str_type(&coercion_data_type, "replace")?
+        } else {
+            return exec_err!(
+                "Unsupported data types for replace. Expected Utf8, LargeUtf8 or Utf8View"
+            );
+        };
+        let nullable = arg0.is_nullable() || arg1.is_nullable() || arg2.is_nullable();
+        Ok(Field::new(self.name(), data_type, nullable).into())
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

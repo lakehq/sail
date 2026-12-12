@@ -6,9 +6,7 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, new_null_array};
 use arrow::compute::kernels::zip::zip;
 use arrow::compute::{and, is_not_null, is_null};
-use arrow::datatypes::{DataType, Field, FieldRef};
-use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
-use datafusion_common::metadata::FieldMetadata;
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::conditional_expressions::CaseBuilder;
@@ -20,11 +18,8 @@ use datafusion_expr::{
 };
 use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
-use sail_common_datafusion::metadata::{
-    coerced_fields_metadata, type_metadata, widest_interval_metadata,
-};
+use sail_common_datafusion::metadata::{coerced_type_field, widest_interval_metadata};
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_common_datafusion::uuid::{UUID_EXTENSION_NAME, UUID_METADATA_KEY, is_uuid_field};
 
 use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;
 
@@ -58,11 +53,13 @@ impl ScalarUDFImpl for CoalesceFunc {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!("return_field_from_args should be called instead")
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        // If any the arguments in coalesce is non-null, the result is non-null
+        // If any of the arguments in coalesce is non-null, the result is non-null
         let nullable = args.arg_fields.iter().all(|f| f.is_nullable());
         let Some(return_type) = args
             .arg_fields
@@ -73,40 +70,36 @@ impl ScalarUDFImpl for CoalesceFunc {
         else {
             return plan_err!("coalesce must have at least one argument");
         };
-        // Propagate field metadata (e.g. Arrow extension types) from the arguments that can
-        // supply a value; see `coerced_fields_metadata` for the merge semantics.
-        let metadata = coerced_fields_metadata(args.arg_fields.iter().map(|f| f.as_ref()))?;
-        // Keep only the type metadata of the arguments; see `type_metadata`. The interval
-        // range of the result is the widest range of the arguments, not that of the first one.
-        let mut metadata = type_metadata(&metadata).inner().clone();
-        // Untyped NULL is neutral, but typed fixed[16] (even NULL) must agree
-        // on UUID identity. Other extension types retain their merge semantics.
-        if metadata.get(UUID_METADATA_KEY).map(String::as_str) == Some(UUID_EXTENSION_NAME)
-            && (return_type != DataType::FixedSizeBinary(16)
-                || !args
-                    .arg_fields
-                    .iter()
-                    .filter(|field| !field.data_type().is_null())
-                    .all(|field| is_uuid_field(field)))
-        {
-            metadata.remove(UUID_METADATA_KEY);
-            metadata.remove(EXTENSION_TYPE_METADATA_KEY);
-        }
-        let fields = args
+        let sources = args
             .arg_fields
             .iter()
-            .map(|f| f.as_ref())
-            .zip(args.scalar_arguments.iter().copied());
-        match widest_interval_metadata(fields)? {
-            Some(interval) => {
-                metadata.insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), interval)
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>();
+        let mut field =
+            coerced_type_field(&Field::new(self.name(), return_type, nullable), &sources)?;
+        if matches!(
+            field.data_type(),
+            DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
+        ) {
+            let fields = args
+                .arg_fields
+                .iter()
+                .map(|f| f.as_ref())
+                .zip(args.scalar_arguments.iter().copied());
+            match widest_interval_metadata(fields)? {
+                Some(interval) => {
+                    field
+                        .metadata_mut()
+                        .insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), interval);
+                }
+                None => {
+                    field
+                        .metadata_mut()
+                        .remove(SAIL_SPARK_INTERVAL_METADATA_KEY);
+                }
             }
-            None => metadata.remove(SAIL_SPARK_INTERVAL_METADATA_KEY),
-        };
-        let metadata = FieldMetadata::from(metadata);
-        Ok(metadata
-            .add_to_field(Field::new(self.name(), return_type, nullable))
-            .into())
+        }
+        Ok(Arc::new(field))
     }
 
     /// coalesce evaluates to the first value which is not NULL
@@ -225,9 +218,10 @@ impl ScalarUDFImpl for CoalesceFunc {
         &self,
         args: &'a [Expr],
     ) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> {
-        let eager = vec![&args[0]];
-        let lazy = args[1..].iter().collect();
-        Some((eager, lazy))
+        let [first, rest @ ..] = args else {
+            return None;
+        };
+        Some((vec![first], rest.iter().collect()))
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
