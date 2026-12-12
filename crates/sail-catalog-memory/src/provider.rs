@@ -14,7 +14,7 @@ use sail_catalog::provider::{
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
     StageTableOptions, plain_lakehouse_create_table_metadata_requirement,
 };
-use sail_catalog::utils::quote_namespace_if_needed;
+use sail_catalog::utils::{quote_namespace_if_needed, resolve_local_table_dir};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement,
     TableStatus, alter_column_default, alter_column_type,
@@ -55,51 +55,56 @@ impl MemoryDatabase {
         Ok(())
     }
 
-    fn purge_directory(&self, table: &str) -> CatalogResult<Option<std::path::PathBuf>> {
-        let Some(TableKind::Table {
-            is_external: false,
-            location: Some(location),
-            ..
-        }) = self.tables.get(table).map(|status| &status.kind)
-        else {
-            return Ok(None);
-        };
-        let dir = sail_catalog::utils::resolve_local_table_dir(location, "DROP TABLE PURGE")?
-            .ok_or_else(|| {
-                CatalogError::NotSupported(format!(
-                    "DROP TABLE PURGE for non-local table location: {location}"
-                ))
-            })?;
-        if dir.file_name().is_none()
-            || std::env::current_dir().is_ok_and(|cwd| cwd.starts_with(&dir))
-        {
-            return Err(CatalogError::InvalidArgument(format!(
-                "Cannot purge the working directory or an ancestor: {}",
-                dir.display()
-            )));
-        }
-        // A renamed table keeps its original storage location. Recreating the old name can
-        // therefore leave two entries pointing to the same directory in this database.
-        for (name, status) in &self.tables {
-            if name != table
-                && let TableKind::Table {
-                    location: Some(other),
-                    ..
-                } = &status.kind
-                && let Some(other) =
-                    sail_catalog::utils::resolve_local_table_dir(other, "DROP TABLE PURGE")?
-                && other.starts_with(&dir)
-            {
-                return Ok(None);
-            }
-        }
-        Ok(Some(dir))
-    }
-
     fn changed(&mut self, table: &str) {
         self.table_generations
             .insert(table.to_string(), next_generation());
     }
+}
+
+/// Renames preserve storage and distinct databases can share a warehouse. Resolve aliases
+/// before deletion, keeping filesystem calls outside DashMap guards.
+fn purge_directory(dir: &std::path::Path, locations: Vec<String>) -> CatalogResult<()> {
+    let resolve = |path: &std::path::Path| -> CatalogResult<Option<std::path::PathBuf>> {
+        match path.canonicalize() {
+            Ok(path) => Ok(Some(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(CatalogError::External(format!(
+                "Cannot resolve table directory {}: {e}",
+                path.display()
+            ))),
+        }
+    };
+    let Some(actual) = resolve(dir)? else {
+        return Ok(());
+    };
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| CatalogError::External(format!("Cannot resolve working directory: {e}")))?;
+    if dir
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+        || actual.parent().is_none()
+        || cwd.starts_with(&actual)
+    {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Unsafe DROP TABLE PURGE location: {}",
+            dir.display()
+        )));
+    }
+    for location in locations {
+        if let Some(other) = resolve_local_table_dir(&location, "DROP TABLE PURGE")?
+            && (other.starts_with(dir)
+                || resolve(&other)?.is_some_and(|path| path.starts_with(&actual)))
+        {
+            return Ok(());
+        }
+    }
+    std::fs::remove_dir_all(dir).map_err(|e| {
+        CatalogError::External(format!(
+            "failed to purge table directory at {}: {e}",
+            dir.display()
+        ))
+    })
 }
 
 /// An in-memory catalog provider.
@@ -109,6 +114,8 @@ pub struct MemoryCatalogProvider {
     databases: Arc<DashMap<Namespace, MemoryDatabase>>,
     generation: u64,
     gate_acquisitions: AtomicU64,
+    // Take before namespace and table locks when installing a location or checking aliases.
+    location_gate: Arc<RwLock<()>>,
     namespace_gates: DashMap<Namespace, Arc<RwLock<()>>>,
     table_gates: DashMap<(Namespace, String), Arc<RwLock<()>>>,
 }
@@ -142,6 +149,7 @@ impl MemoryCatalogProvider {
             databases: Arc::new(databases),
             generation: next_generation(),
             gate_acquisitions: AtomicU64::new(0),
+            location_gate: Arc::default(),
             namespace_gates: DashMap::new(),
             table_gates: DashMap::new(),
             default_namespace: initial_database,
@@ -467,6 +475,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         database: &Namespace,
         options: CreateDatabaseOptions,
     ) -> CatalogResult<DatabaseStatus> {
+        let _location = self.location_gate.read().await;
         let _access = self.namespace_gate(database).write_owned().await;
         let CreateDatabaseOptions {
             if_not_exists,
@@ -576,6 +585,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
+        let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
         let CreateTableOptions {
             columns,
@@ -749,11 +759,10 @@ impl CatalogProvider for MemoryCatalogProvider {
     ) -> CatalogResult<()> {
         let DropTableOptions { if_exists, purge } = options;
         // Keep the alias check and deletion serialized with renames and re-creation.
-        let (namespace_guard, _access) = if purge {
-            (
-                Some(self.namespace_gate(database).write_owned().await),
-                None,
-            )
+        let (purge_guards, _access) = if purge {
+            let locations = self.location_gate.clone().write_owned().await;
+            let namespace = self.namespace_gate(database).write_owned().await;
+            (Some((locations, namespace)), None)
         } else {
             (None, Some(self.table_access(database, table).await))
         };
@@ -768,10 +777,19 @@ impl CatalogProvider for MemoryCatalogProvider {
                 ));
             };
             db.check_known(table)?;
-            let dir = if purge {
-                db.purge_directory(table)?
-            } else {
-                None
+            let dir = match db.tables.get(table).map(|status| &status.kind) {
+                Some(TableKind::Table {
+                    is_external: false,
+                    location: Some(location),
+                    ..
+                }) if purge => Some(
+                    resolve_local_table_dir(location, "DROP TABLE PURGE")?.ok_or_else(|| {
+                        CatalogError::NotSupported(format!(
+                            "DROP TABLE PURGE for non-local table location: {location}"
+                        ))
+                    })?,
+                ),
+                _ => None,
             };
             let Some(dir) = dir else {
                 db.changed(table);
@@ -786,17 +804,19 @@ impl CatalogProvider for MemoryCatalogProvider {
         let database = database.clone();
         let table = table.to_owned();
         tokio::task::spawn_blocking(move || -> CatalogResult<()> {
-            let _guard = namespace_guard;
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(CatalogError::External(format!(
-                        "failed to purge table directory at {}: {e}",
-                        dir.display()
-                    )));
+            let _guards = purge_guards;
+            let mut locations = Vec::new();
+            for db in databases.iter() {
+                locations.extend(db.status.location.iter().cloned());
+                for (name, status) in &db.tables {
+                    if (db.key() != &database || name != &table)
+                        && let Some(location) = status.kind.location()
+                    {
+                        locations.push(location.to_owned());
+                    }
                 }
             }
+            purge_directory(&dir, locations)?;
             if let Some(mut db) = databases.get_mut(&database) {
                 db.changed(&table);
                 db.tables.remove(&table);
@@ -870,6 +890,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         options: AlterTableOptions,
         schema: SchemaRef,
     ) -> CatalogResult<()> {
+        let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
         self.apply_table_alterations(database, table, vec![options], Some(schema.as_ref()))
     }
@@ -880,6 +901,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
+        let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
         self.apply_table_alterations(database, table, options, None)
     }

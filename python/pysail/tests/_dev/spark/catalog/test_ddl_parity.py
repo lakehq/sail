@@ -481,3 +481,18 @@ def test_purge_preserves_renamed_table_with_shared_directory(spark, managed_db):
     spark.sql(f"CREATE TABLE {first} (id INT) USING parquet")
     spark.sql(f"DROP TABLE {first} PURGE")
     assert spark.table(renamed).collect() == [(1,)]
+
+
+def test_purge_preserves_aliased_storage_in_other_database(spark, managed_db, tmp_path):
+    alias = tmp_path / "warehouse_alias"
+    alias.symlink_to(tmp_path / "warehouse", target_is_directory=True)
+    other = f"{managed_db}_alias"
+    spark.sql(f"CREATE DATABASE {other} LOCATION '{_escape(alias)}'")
+    try:
+        spark.sql(f"CREATE TABLE {managed_db}.item (id INT) USING parquet")
+        spark.sql(f"INSERT INTO {managed_db}.item VALUES (1)")
+        spark.sql(f"CREATE TABLE {other}.item (id INT) USING parquet")
+        spark.sql(f"DROP TABLE {other}.item PURGE")
+        assert spark.table(f"{managed_db}.item").collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {other} CASCADE")
