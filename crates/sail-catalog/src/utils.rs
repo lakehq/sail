@@ -99,3 +99,47 @@ pub fn get_property(properties: &HashMap<String, String>, key: &str) -> Option<S
         .find(|(k, _)| k.trim().to_lowercase() == key.trim().to_lowercase())
         .map(|(_, v)| v.clone())
 }
+
+/// Resolves a table location URI or filesystem path to a local directory path.
+/// Returns `Ok(None)` for remote URI schemes (such as `s3://`, `gs://`, `abfs://`).
+pub fn resolve_local_table_dir(
+    location: &str,
+    operation: &str,
+) -> CatalogResult<Option<std::path::PathBuf>> {
+    if location
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+    {
+        let path = url::Url::parse(location)
+            .ok()
+            .and_then(|url| url.to_file_path().ok());
+        return match path {
+            Some(path) => Ok(Some(path)),
+            None => Err(CatalogError::External(format!(
+                "{operation} cannot resolve the table location {location} to a local path"
+            ))),
+        };
+    }
+    if location.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    }) {
+        return Ok(None);
+    }
+    if location.is_empty() {
+        return Err(CatalogError::External(format!(
+            "{operation} requires a non-empty table location"
+        )));
+    }
+    let path = std::path::PathBuf::from(location);
+    if path.is_absolute() {
+        return Ok(Some(path));
+    }
+    let cwd = std::env::current_dir().map_err(|e| {
+        CatalogError::External(format!("{operation} cannot resolve table location: {e}"))
+    })?;
+    Ok(Some(cwd.join(path)))
+}
