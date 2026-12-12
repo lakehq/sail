@@ -29,7 +29,7 @@ pub use mapping::{
 };
 pub(crate) use mapping::{
     effective_column_mapping_mode, effective_column_mapping_mode_arrow,
-    resolve_physical_partition_columns,
+    resolve_physical_partition_columns, retain_column_mapping_max_id,
 };
 pub use normalize::{normalize_delta_schema, strip_column_mapping_metadata};
 pub use type_widening::{

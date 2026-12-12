@@ -17,6 +17,7 @@ use super::{optional_i64, optional_timestamp_micros};
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::LogStoreRef;
 use crate::physical_plan::merge_identity_high_water_marks;
+use crate::schema::retain_column_mapping_max_id;
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
     Add, CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, CommitAction, DeltaError,
@@ -203,6 +204,17 @@ pub(super) async fn execute(
         current_snapshot.metadata(),
         current_cm_mode,
     )?;
+    let mut restored_metadata =
+        retain_column_mapping_max_id(restored_metadata, current_snapshot.metadata());
+    if merged_protocol.supports_writer_feature(&crate::spec::TableFeature::RowTracking) {
+        let mut configuration = restored_metadata.configuration().clone();
+        crate::spec::update_materialized_row_tracking_column_names(
+            &merged_protocol,
+            Some(current_snapshot.metadata().configuration()),
+            &mut configuration,
+        );
+        restored_metadata = restored_metadata.with_configuration(configuration);
+    }
     if &restored_metadata != current_snapshot.metadata() {
         actions.push(CommitAction::Metadata(restored_metadata));
     }
