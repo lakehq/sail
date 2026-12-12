@@ -13,7 +13,7 @@ import pytest
 from pyspark.errors import PySparkException
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _assert_unchanged, _effective, _settings, _tree
+from pysail.tests._dev.spark.delta.utils import _assert_unchanged, _commits, _effective, _settings, _tree
 
 
 def _identifier(path):
@@ -176,6 +176,61 @@ def test_clone_with_row_tracking_and_cdf(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {src_name}")
 
 
+@pytest.fixture
+def tracked_clone(spark, tmp_path):
+    source = _identifier(tmp_path / "src")
+    dest = _identifier(tmp_path / "dest")
+    spark.sql(
+        f"CREATE TABLE {source} (id BIGINT) USING DELTA TBLPROPERTIES ("
+        "'delta.enableDeletionVectors'='true', 'delta.enableRowTracking'='true', 'delta.enableChangeDataFeed'='true')"
+    )
+    spark.range(10, 50, 10, 1).write.format("delta").mode("append").save(str(tmp_path / "src"))
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+    spark.sql(f"DELETE FROM {source} WHERE id = 20")
+    return source, dest
+
+
+@pytest.mark.parametrize("empty", [False, True], ids=["deletion-vector", "tombstone"])
+def test_clone_refresh_preserves_row_tracking(spark, tmp_path, tracked_clone, empty):
+    source, dest = tracked_clone
+    version = " VERSION AS OF 0" if empty else ""
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}{version}")
+    assert [r.id for r in spark.table(dest).orderBy("id").collect()] == ([] if empty else [10, 30, 40])
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 1")
+    assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [10, 20, 30, 40]
+
+    commits = _commits(tmp_path / "dest")
+    files = [
+        (version, key, action[key])
+        for version, actions in sorted(commits.items())
+        for action in actions
+        for key in ("add", "remove")
+        if key in action
+    ]
+    expected = [(0, "add", False), (1, "remove", False), (2, "add", False)]
+    if not empty:
+        expected.extend([(1, "add", True), (2, "remove", True)])
+    assert sorted((v, key, "deletionVector" in file) for v, key, file in files) == sorted(expected)
+    assert len({file["path"] for _, _, file in files}) == 1
+    assert {(file["baseRowId"], file["defaultRowCommitVersion"]) for _, _, file in files} == {(0, 0)}
+    assert all(file["extendedFileMetadata"] for _, key, file in files if key == "remove")
+    assert json.loads(_effective(tmp_path / "dest", "domainMetadata")["configuration"])["rowIdHighWaterMark"] == 3
+
+
+@pytest.mark.integration
+def test_clone_refresh_delta_spark_row_ids_and_changes(spark, delta_jvm_spark, tracked_clone):
+    source, dest = tracked_clone
+    query = f"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM {dest} ORDER BY id"
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
+    assert [tuple(r) for r in delta_jvm_spark.sql(query).collect()] == [(10, 0, 0), (30, 2, 0), (40, 3, 0)]
+    for session in (spark, delta_jvm_spark):
+        changes = session.sql(f"SELECT id, _change_type FROM table_changes('{escape_sql_string_literal(dest)}', 1, 1)")
+        assert [tuple(r) for r in changes.collect()] == [(20, "delete")]
+    delta_jvm_spark.sql(f"INSERT INTO {dest} VALUES (50)")
+    assert tuple(delta_jvm_spark.sql(query).collect()[-1]) == (50, 4, 2)
+    assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [10, 30, 40, 50]
+
+
 def test_clone_with_liquid_clustering_and_modern_features(spark, tmp_path):
     src_name = f"lc_src_{uuid.uuid4().hex}"
     dst_name = f"lc_dst_{uuid.uuid4().hex}"
@@ -283,15 +338,16 @@ def test_clone_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
     assert [r.id for r in spark.sql(f"SELECT id FROM {dest} ORDER BY id").collect()] == [1, 2]
 
 
-def test_clone_adjusts_equal_commit_mtimes(spark, tmp_path):
+@pytest.mark.parametrize("last_offset", [0, -1], ids=["tied", "reversed"])
+def test_clone_adjusts_commit_mtimes(spark, tmp_path, last_offset):
     source_path = tmp_path / "src"
     source = _identifier(source_path)
     spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA TBLPROPERTIES ('delta.enableInCommitTimestamps'='false')")
     spark.sql(f"INSERT INTO {source} VALUES (1)")
     spark.sql(f"INSERT INTO {source} VALUES (2)")
     millis = int(time.time()) * 1000
-    _set_commit_mtimes(source_path, millis - 1000, millis, millis)
-    for offset, expected in [(0, [1]), (1, [1, 2])]:
+    _set_commit_mtimes(source_path, millis - 1000, millis, millis + last_offset)
+    for offset, expected in [(-1, []), (0, [1]), (1, [1, 2])]:
         dest = _identifier(tmp_path / f"dest_{offset}")
         ts = datetime.datetime.fromtimestamp((millis + offset) / 1000, tz=datetime.timezone.utc).isoformat()
         spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '{ts}'")
@@ -317,12 +373,36 @@ def test_clone_historical_source_checks_latest_retention(spark, tmp_path):
         assert not (tmp_path / "dest").exists()
 
     spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 2")
+    before = _tree(tmp_path / "dest")
+    with pytest.raises(PySparkException, match="DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION"):
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 1").collect()
+    assert _tree(tmp_path / "dest") == before
     assert [r.id for r in spark.table(dest).collect()] == [1]
     with _settings(
         spark, **{"spark.databricks.delta.vacuum.enforceTimeTravelWithinDeletedFileRetentionDuration": "false"}
     ):
         spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 1")
     assert "delta.deletedFileRetentionDuration" not in _effective(tmp_path / "dest", "metaData")["configuration"]
+    assert [r.id for r in spark.table(dest).collect()] == [1]
+
+
+@pytest.mark.parametrize("checkpoint_interval", [3, 10], ids=["checkpoint", "json"])
+def test_clone_retention_uses_historical_in_commit_timestamp(spark, tmp_path, checkpoint_interval):
+    source_path = tmp_path / "src"
+    source = _identifier(source_path)
+    dest = _identifier(tmp_path / "dest")
+    spark.sql(
+        f"CREATE TABLE {source} (id INT) USING DELTA TBLPROPERTIES ("
+        f"'delta.enableInCommitTimestamps'='true', 'delta.checkpointInterval'='{checkpoint_interval}')"
+    )
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    spark.sql(f"ALTER TABLE {source} SET TBLPROPERTIES ('delta.enableInCommitTimestamps'='false')")
+    spark.sql(f"INSERT INTO {source} VALUES (2)")
+    assert (source_path / "_delta_log" / f"{3:020d}.checkpoint.parquet").exists() == (checkpoint_interval == 3)
+    millis = (int(time.time()) - 9 * 86400) * 1000
+    _set_commit_mtimes(source_path, millis - 1000, millis)
+
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 1")
     assert [r.id for r in spark.table(dest).collect()] == [1]
 
 
@@ -341,7 +421,8 @@ def test_clone_tblproperties_overrides(spark, tmp_path):
 
         spark.sql(
             f"CREATE TABLE {dst_name} SHALLOW CLONE {src_name} "
-            f"TBLPROPERTIES ('custom.b' = 'override', 'custom.c' = '3', 'delta.enableChangeDataFeed' = 'true') "
+            "TBLPROPERTIES ('custom.b' = 'override', 'custom.c' = '3', 'delta.enableChangeDataFeed' = 'true', "
+            "'option.metadata_as_data_read'='true', 'option.writeBatchSize'='64') "
             f"LOCATION '{escape_sql_string_literal(str(dst_path))}'"
         )
         props = {r.key: r.value for r in spark.sql(f"SHOW TBLPROPERTIES {dst_name}").collect()}
@@ -349,7 +430,8 @@ def test_clone_tblproperties_overrides(spark, tmp_path):
         assert props["custom.b"] == "override"
         assert props["custom.c"] == "3"
         assert props["delta.enableChangeDataFeed"] == "true"
-        assert [r.id for r in spark.sql(f"SELECT id FROM {dst_name}").collect()] == [10]
+        spark.sql(f"INSERT INTO {dst_name} VALUES (11)")
+        assert [r.id for r in spark.sql(f"SELECT id FROM {dst_name} ORDER BY id").collect()] == [10, 11]
 
         # Switching column mapping mode via TBLPROPERTIES override during CLONE must be rejected.
         bad_dst = _identifier(tmp_path / "bad_cm")
@@ -453,6 +535,9 @@ def test_clone_rejects_invalid_overrides_before_publication(spark, tmp_path, key
         ("__sail.catalog.table", "fake", "reserved"),
         ("is_managed_location", "true", "reserved"),
         ("option.is_managed_location", "true", "reserved"),
+        ("option.metadataAsDataRead", "bogus", "invalid option"),
+        ("option.writeBatchSize", "0", "invalid option"),
+        ("option.targetFileSize", "bad", "invalid option"),
         ("delta.constraints.positive", "id > 0", "DELTA_ADD_CONSTRAINTS"),
         ("delta.dataSkippingStatsColumns", "absent", "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA"),
     ],
@@ -488,12 +573,19 @@ def test_clone_rejects_unsafe_catalog_properties(spark, tmp_path, key, value, er
 def test_clone_stats_columns_use_logical_schema(spark, tmp_path):
     source = _identifier(tmp_path / "src")
     dest = _identifier(tmp_path / "dest")
-    spark.sql(
-        f"CREATE TABLE {source} (id INT, s STRUCT<x:INT, b:BOOLEAN>, b BOOLEAN, p INT) "
-        "USING DELTA PARTITIONED BY (p) TBLPROPERTIES ('delta.columnMapping.mode'='name')"
-    )
-    statement = f"CREATE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES"
+    name = f"stats_src_{uuid.uuid4().hex}"
+    location = escape_sql_string_literal(str(tmp_path / "src"))
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, s STRUCT<x:INT, b:BOOLEAN>, b BOOLEAN, p INT) "
+            f"USING DELTA PARTITIONED BY (p) LOCATION '{location}' TBLPROPERTIES ('delta.columnMapping.mode'='name')"
+        )
+        spark.sql(f"ALTER TABLE {name} ADD COLUMNS (new_field INT)")
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+    statement = f"CREATE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 0 TBLPROPERTIES"
     for columns, error in [
+        ("new_field", "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA"),
         ("s.missing", "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA"),
         ("id.x", "DELTA_COLUMN_PATH_NOT_NESTED"),
         ("p", "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_PARTITIONED_COLUMN"),

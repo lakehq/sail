@@ -109,6 +109,16 @@ pub fn parse_delta_log_replay_strategy(
     }
 }
 
+/// Parse the persisted options that will be applied to subsequent catalog reads and writes.
+pub(crate) fn validate_table_options(properties: &[(String, String)]) -> DataSourceResult<()> {
+    let layer = OptionLayer::TablePropertyList {
+        items: properties.to_vec(),
+    };
+    let _: r#gen::DeltaReadPartialOptions = layer.clone().build_partial_options()?;
+    let _: r#gen::DeltaWritePartialOptions = layer.build_partial_options()?;
+    Ok(())
+}
+
 impl r#gen::DeltaReadOptions {
     pub(crate) fn resolve_option_layers(options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         let mut partial = r#gen::DeltaReadPartialOptions::initialize();

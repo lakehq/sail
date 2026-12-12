@@ -28,8 +28,8 @@ use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
 use crate::spec::statistics::validate_stats_columns;
 use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
 use crate::spec::{
-    CLUSTERING_DOMAIN_NAME, CommitAction, DeletionVectorDescriptor, DeltaOperation, StorageType,
-    update_materialized_row_tracking_column_names,
+    Add, CLUSTERING_DOMAIN_NAME, CommitAction, DeletionVectorDescriptor, DeltaOperation,
+    RemoveOptions, StorageType, update_materialized_row_tracking_column_names,
 };
 use crate::table::{
     DeltaTable, create_logstore_with_object_store, find_commit_for_timestamp,
@@ -89,32 +89,18 @@ fn validate_snapshot(snapshot: &DeltaSnapshot) -> Result<()> {
     Ok(())
 }
 
-// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/SnapshotManagement.scala#L1648-L1682
 async fn load_clone_version(ctx: &TaskContext, table: &mut DeltaTable, version: i64) -> Result<()> {
-    let latest = table.snapshot()?;
+    let latest = table.snapshot()?.clone();
     if !(0..=latest.version()).contains(&version) {
         return plan_err!("SHALLOW CLONE source version {version} does not exist");
     }
     if version == latest.version() {
         return Ok(());
     }
-    if crate::options::session_bool(
-        ctx.session_config(),
-        "spark.databricks.delta.vacuum.enforceTimeTravelWithinDeletedFileRetentionDuration",
-        true,
-    )? {
-        let retention = latest.table_properties().deleted_file_retention_duration();
-        let millis = i64::try_from(retention.as_millis()).map_err(external)?;
-        if table.get_version_timestamp(version).await?
-            < chrono::Utc::now().timestamp_millis() - millis
-        {
-            return plan_err!(
-                "[DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION] Cannot time travel beyond delta.deletedFileRetentionDuration ({} HOURS)",
-                retention.as_secs() / 3600
-            );
-        }
-    }
     table.load_version(version).await?;
+    table
+        .check_time_travel_retention(ctx.session_config(), &latest)
+        .await?;
     validate_snapshot(table.snapshot()?)
 }
 
@@ -407,6 +393,8 @@ pub(crate) async fn prepare(
         partition_by: Some(identity_partition_fields(metadata.partition_columns())),
     };
 
+    crate::options::validate_table_options(&result_metadata.properties).map_err(external)?;
+
     let mut actions = vec![
         CommitAction::Protocol(protocol),
         CommitAction::Metadata(metadata),
@@ -419,27 +407,32 @@ pub(crate) async fn prepare(
     let mut metrics = CloneMetrics::default();
     let removed_at = chrono::Utc::now().timestamp_millis();
 
-    // Match physical files across equivalent URI spellings and DV identities, retaining the
-    // destination's log path for metadata updates. Delta reconciles actions by (path, DV).
+    // A physical path has at most one active Add. Row tracking belongs to the path,
+    // while action reconciliation also distinguishes the deletion vector.
+    let mut removed_tracking = HashMap::new();
+    for remove in old.iter().flat_map(|s| s.removes()) {
+        if remove.base_row_id.is_some() || remove.default_row_commit_version.is_some() {
+            let url = data_file_url(&destination_url, &remove.path)?;
+            removed_tracking.insert(url, (remove.base_row_id, remove.default_row_commit_version));
+        }
+    }
     let mut remaining = HashMap::new();
     for add in old.iter().flat_map(|s| s.adds()) {
         let url = data_file_url(&destination_url, &add.path)?;
-        let dv_id = add
-            .deletion_vector
-            .as_ref()
-            .map(DeletionVectorDescriptor::unique_id);
-        if remaining.insert((url, dv_id), add).is_some() {
+        if remaining.insert(url, add).is_some() {
             return plan_err!(
                 "SHALLOW CLONE destination has multiple entries for the same data file"
             );
         }
     }
+    let dv_id = |add: &Add| {
+        add.deletion_vector
+            .as_ref()
+            .map(DeletionVectorDescriptor::unique_id)
+    };
     let mut seen = HashSet::new();
     for add in source.adds() {
         let mut add = add.clone();
-        // Row IDs and commit versions belong to the destination log.
-        add.base_row_id = None;
-        add.default_row_commit_version = None;
         let absolute = data_file_url(&source_url, &add.path)?;
         // Check both the stored location and the physical location behind local symlinks.
         let physical = if absolute.scheme() == "file" {
@@ -464,30 +457,31 @@ pub(crate) async fn prepare(
                 dv,
             )?);
         }
-        let dv_id = add
-            .deletion_vector
-            .as_ref()
-            .map(DeletionVectorDescriptor::unique_id);
-        let key = (absolute.clone(), dv_id);
-        if !seen.insert(key.clone()) {
+        if !seen.insert(absolute.clone()) {
             return plan_err!("SHALLOW CLONE source has multiple entries for the same data file");
         }
         metrics.source_num_of_files += 1;
         metrics.source_table_size += add.size;
-        if let Some(previous) = remaining.remove(&key) {
+        add.data_change = true;
+        if let Some(previous) = remaining.get(&absolute).copied() {
             add.path.clone_from(&previous.path);
             add.base_row_id = previous.base_row_id;
             add.default_row_commit_version = previous.default_row_commit_version;
-            add.commit_version = previous.commit_version;
-            add.commit_timestamp = previous.commit_timestamp;
-            add.data_change = previous.data_change;
-            if &add == previous {
-                continue;
+            if dv_id(previous) == dv_id(&add) {
+                remaining.remove(&absolute);
+                add.commit_version = previous.commit_version;
+                add.commit_timestamp = previous.commit_timestamp;
+                add.data_change = previous.data_change;
+                if &add == previous {
+                    continue;
+                }
+                add.data_change = add.partition_values != previous.partition_values;
             }
-            add.data_change = add.partition_values != previous.partition_values;
         } else {
             add.path = format_delta_absolute_url(&absolute);
-            add.data_change = true;
+            // Only the destination can supply prior row IDs, including a retained tombstone.
+            (add.base_row_id, add.default_row_commit_version) =
+                removed_tracking.get(&absolute).copied().unwrap_or_default();
         }
         actions.push(CommitAction::Add(add));
     }
@@ -495,7 +489,13 @@ pub(crate) async fn prepare(
         metrics.num_removed_files += 1;
         metrics.removed_files_size += removed.size;
         actions.push(CommitAction::Remove(
-            removed.clone().into_remove(removed_at),
+            removed.clone().into_remove_with_options(
+                removed_at,
+                RemoveOptions {
+                    extended_file_metadata: Some(true),
+                    ..Default::default()
+                },
+            ),
         ));
     }
     let operation = DeltaOperation::Clone {

@@ -13,6 +13,7 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::prelude::SessionConfig;
 use datafusion_common::{DataFusionError, Result};
 use object_store::ObjectStore;
 use sail_catalog::lakehouse::DeltaRatifiedCommitResponse;
@@ -120,6 +121,34 @@ impl DeltaTable {
             snapshot.load_config().catalog_managed_commits.as_ref(),
         )
         .await
+    }
+
+    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/SnapshotManagement.scala#L1648-L1682
+    pub(crate) async fn check_time_travel_retention(
+        &self,
+        config: &SessionConfig,
+        latest: &DeltaSnapshot,
+    ) -> Result<()> {
+        let version = self.snapshot()?.version();
+        if version == latest.version()
+            || !crate::options::session_bool(
+                config,
+                "spark.databricks.delta.vacuum.enforceTimeTravelWithinDeletedFileRetentionDuration",
+                true,
+            )?
+        {
+            return Ok(());
+        }
+        let retention = latest.table_properties().deleted_file_retention_duration();
+        let millis = i64::try_from(retention.as_millis())
+            .map_err(|_| DeltaError::generic("Delta retention exceeds i64 milliseconds"))?;
+        if self.get_version_timestamp(version).await? < Utc::now().timestamp_millis() - millis {
+            return datafusion_common::plan_err!(
+                "[DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION] Cannot time travel beyond delta.deletedFileRetentionDuration ({} HOURS)",
+                retention.as_secs() / 3600
+            );
+        }
+        Ok(())
     }
 
     /// Updates the DeltaTable to the latest version by incrementally applying newer versions.
