@@ -38,6 +38,7 @@ pub fn is_file_table_option(format: &str, key: &str) -> bool {
     format_option
         || key.eq_ignore_ascii_case("option.timeZone")
         || key.eq_ignore_ascii_case("option.recursiveFileLookup")
+        || key.eq_ignore_ascii_case("option.ignoreInvalidPartitionPaths")
 }
 
 /// The mode for dealing with corrupt records during parsing, as Spark's `ParseMode`.

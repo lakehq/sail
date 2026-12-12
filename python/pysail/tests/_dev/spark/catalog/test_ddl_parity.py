@@ -132,10 +132,14 @@ def test_create_table_like_preserves_recursive_lookup(spark, managed_db, tmp_pat
     source, target = f"{managed_db}.source", f"{managed_db}.copy"
     path = tmp_path / "parts"
     spark.sql("SELECT 1 AS id").write.parquet(str(path / "nested"))
-    spark.sql(f"CREATE TABLE {source} (id INT) USING parquet OPTIONS (recursiveFileLookup='true')")
+    spark.sql(
+        f"CREATE TABLE {source} (id INT) USING parquet "
+        "OPTIONS (recursiveFileLookup='true', ignoreInvalidPartitionPaths='true')"
+    )
     spark.sql(f"CREATE TABLE {target} LIKE {source} LOCATION '{_escape(path)}'")
     ddl = spark.sql(f"SHOW CREATE TABLE {target}").first().createtab_stmt
     assert "'recursiveFileLookup' = 'true'" in ddl
+    assert "'ignoreInvalidPartitionPaths' = 'true'" in ddl
     assert spark.table(target).collect() == [(1,)]
 
 
