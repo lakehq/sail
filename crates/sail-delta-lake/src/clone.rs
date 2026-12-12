@@ -34,8 +34,9 @@ use crate::spec::{
     update_materialized_row_tracking_column_names,
 };
 use crate::table::{
-    DeltaTable, create_logstore_with_object_store, find_commit_for_timestamp,
-    open_table_with_object_store_and_table_config, parse_timestamp_as_of,
+    ChangeDataFeedSupport, DeltaTable, create_logstore_with_object_store,
+    find_commit_for_timestamp, open_table_with_object_store_and_table_config,
+    parse_timestamp_as_of,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
@@ -93,6 +94,10 @@ fn validate_cdf_deletes(previous: &DeltaSnapshot, source: &DeltaSnapshot) -> Res
             "Change data feed cannot read removed files with different partition columns"
         );
     }
+    Ok(())
+}
+
+fn validate_cdf_column_ids(previous: &DeltaSnapshot, source: &DeltaSnapshot) -> Result<()> {
     // A dropped column can still be present in a removed Parquet file. Another
     // branch may independently have assigned its ID to a different column.
     if previous.effective_column_mapping_mode() == ColumnMappingMode::Id
@@ -446,6 +451,14 @@ pub(crate) async fn prepare(
     crate::options::validate_table_options(&result_metadata.properties).map_err(external)?;
 
     let cdf_enabled = crate::change_data_feed::enabled(&metadata);
+    // Historical change feeds use the latest schema, including after a
+    // metadata-only refresh or one that turns off CDF for future commits.
+    if let Some(previous) = &old
+        && (cdf_enabled
+            || previous.change_data_feed_support() != ChangeDataFeedSupport::Unsupported)
+    {
+        validate_cdf_column_ids(previous, source)?;
+    }
     let mut actions = vec![
         CommitAction::Protocol(protocol),
         CommitAction::Metadata(metadata),

@@ -276,7 +276,8 @@ def test_clone_refresh_rejects_unreadable_cdf_deletes(spark, tmp_path, mapping, 
 
 @pytest.mark.parametrize(("mode", "allocation"), [("id", "reuse"), ("id", "fresh"), ("name", "reuse")])
 @pytest.mark.parametrize("nested", [False, True], ids=["column", "nested"])
-def test_clone_refresh_cdf_after_dropping_a_mapped_column(spark, tmp_path, mode, allocation, nested):
+@pytest.mark.parametrize("history", ["direct", "prior-delete"])
+def test_clone_refresh_cdf_after_dropping_a_mapped_column(spark, tmp_path, mode, allocation, nested, history):
     source, dest = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
     source_loc, dest_loc = [escape_sql_string_literal(str(tmp_path / name)) for name in ("src", "dest")]
     columns = "x STRUCT<id:INT>" if nested else "id INT"
@@ -292,6 +293,10 @@ def test_clone_refresh_cdf_after_dropping_a_mapped_column(spark, tmp_path, mode,
         spark.sql(f"ALTER TABLE {dest} ADD COLUMN {prefix}secret STRING")
         spark.sql(f"INSERT INTO {dest} VALUES ({old})")
         spark.sql(f"ALTER TABLE {dest} DROP COLUMN {prefix}secret")
+        if history == "prior-delete":
+            # The old file is removed in version 4. A later refresh changes
+            # how that version is read even if it removes no files of its own.
+            spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
         if allocation == "fresh":
             spark.sql(f"ALTER TABLE {source} ADD COLUMN {prefix}unused STRING")
             spark.sql(f"ALTER TABLE {source} DROP COLUMN {prefix}unused")
@@ -301,14 +306,25 @@ def test_clone_refresh_cdf_after_dropping_a_mapped_column(spark, tmp_path, mode,
         refresh = f"REPLACE TABLE {dest} SHALLOW CLONE {source}"
         if mode == "id" and allocation == "reuse":
             before = _tree(tmp_path / "dest")
-            with pytest.raises(PySparkException, match="Change data feed cannot read"):
-                spark.sql(refresh).collect()
-            assert _tree(tmp_path / "dest") == before
-            assert [tuple(row) for row in spark.sql(f"SELECT {prefix}id FROM {dest}").collect()] == [(1,)]
+            variants = [refresh]
+            if history == "prior-delete":
+                variants.extend(
+                    [
+                        f"{refresh} VERSION AS OF 1",
+                        f"{refresh} TBLPROPERTIES ('delta.enableChangeDataFeed'='false')",
+                    ]
+                )
+            for statement in variants:
+                with pytest.raises(PySparkException, match="Change data feed cannot read"):
+                    spark.sql(statement).collect()
+                assert _tree(tmp_path / "dest") == before
+            expected = [(1,)] if history == "direct" else []
+            assert [tuple(row) for row in spark.sql(f"SELECT {prefix}id FROM {dest}").collect()] == expected
         else:
             spark.sql(refresh)
+            end = 4 if history == "direct" else 5
             changes = spark.sql(
-                f"SELECT _change_type, {prefix}id, {prefix}public FROM table_changes('{dest}', 4, 4) ORDER BY {prefix}id"
+                f"SELECT _change_type, {prefix}id, {prefix}public FROM table_changes('{dest}', 4, {end}) ORDER BY {prefix}id"
             )
             assert [tuple(row) for row in changes.collect()] == [("delete", 1, None), ("insert", 2, "hello")]
     finally:
