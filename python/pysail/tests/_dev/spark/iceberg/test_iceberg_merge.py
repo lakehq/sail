@@ -910,6 +910,41 @@ def test_iceberg_merge_schema_evolution_new_struct_target_only_assignments(spark
         _drop_table(spark, name)
 
 
+@pytest.mark.parametrize("coercion", ["true", "false"])
+@pytest.mark.parametrize(
+    ("row_id", "actions"),
+    [
+        (3, "WHEN NOT MATCHED THEN INSERT *"),
+        (1, "WHEN MATCHED THEN UPDATE SET *"),
+        (3, "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"),
+    ],
+)
+def test_iceberg_merge_schema_evolution_untyped_null_struct_stars(spark, tmp_path, coercion, row_id, actions):
+    name = "iceberg_merge_null_struct_stars"
+    setting = "spark.sql.mergeNestedTypeCoercion.enabled"
+    original = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, coercion)
+        spark.sql(f"CREATE TABLE {name} (id INT, v STRUCT<a:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_null_struct_stars VALUES (1, named_struct('a',1))")
+        merge = f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name} t
+            USING (SELECT {row_id} id, NULL v, 7 extra) s ON t.id=s.id {actions}
+        """
+        if coercion == "true" and "UPDATE SET *" in actions:
+            before = _latest_metadata_path(tmp_path)
+            with pytest.raises(Exception, match="CANNOT_SAFELY_CAST"):
+                spark.sql(merge).collect()
+            assert _latest_metadata_path(tmp_path) == before
+        else:
+            spark.sql(merge).collect()
+            expected = [(1, None, 7)] if row_id == 1 else [(1, (1,), None), (3, None, 7)]
+            assert spark.table(name).orderBy("id").collect() == expected
+    finally:
+        spark.conf.set(setting, original)
+        _drop_table(spark, name)
+
+
 def test_iceberg_merge_schema_evolution_null_containers_and_binary(spark, tmp_path):
     name = "iceberg_merge_null_containers"
     try:

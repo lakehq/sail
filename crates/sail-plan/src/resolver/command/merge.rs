@@ -367,7 +367,7 @@ impl PlanResolver<'_> {
         });
         // Both stars use the same source. If any INSERT * is present,
         // its projection must be valid independently of matched rows.
-        let star_kind = if clauses.iter().any(|clause| {
+        let has_insert_star = clauses.iter().any(|clause| {
             matches!(
                 clause,
                 spec::MergeClause::NotMatchedByTarget(spec::MergeNotMatchedByTargetClause {
@@ -375,11 +375,7 @@ impl PlanResolver<'_> {
                     ..
                 })
             )
-        }) {
-            MergeAssignmentKind::InsertStar
-        } else {
-            MergeAssignmentKind::UpdateStar
-        };
+        });
         let mut expanded_star = false;
         let empty = Arc::new(DFSchema::empty());
         for clause in clauses.iter() {
@@ -407,6 +403,12 @@ impl PlanResolver<'_> {
                     action: spec::MergeNotMatchedByTargetAction::InsertAll,
                     ..
                 }) if !expanded_star => {
+                    // Matched clauses sort first, so the first expanded star
+                    // is an update if and only if an UPDATE * is present.
+                    let star_kind = MergeAssignmentKind::Star {
+                        update: matches!(clause, spec::MergeClause::Matched(_)),
+                        insert: has_insert_star,
+                    };
                     self.resolve_merge_star_fields(
                         fields,
                         source_schema,
@@ -1949,8 +1951,7 @@ enum MergePathIndex {
 
 #[derive(Clone, Copy)]
 enum MergeAssignmentKind {
-    UpdateStar,
-    InsertStar,
+    Star { update: bool, insert: bool },
     RebuiltStruct,
     Explicit,
 }
@@ -1969,13 +1970,15 @@ fn store_assignment_compatible(
     evolution: Option<MergeEvolutionAssignment>,
 ) -> bool {
     if let Some(evolution) = evolution {
-        // A direct NULL replaces a whole value. Only a star expands a
-        // struct into individual field assignments.
+        // INSERT * replaces the whole value. With nested coercion,
+        // UPDATE * needs a source struct to expand the child assignments.
         if write_type.is_null() {
-            return !(matches!(
-                evolution.kind,
-                MergeAssignmentKind::UpdateStar | MergeAssignmentKind::InsertStar
-            ) && matches!(target_type, DataType::Struct(_)));
+            return !(evolution.allow_missing_fields
+                && matches!(
+                    evolution.kind,
+                    MergeAssignmentKind::Star { update: true, .. }
+                )
+                && matches!(target_type, DataType::Struct(_)));
         }
         // Iceberg exposes BINARY columns as LargeBinary, while literals
         // have Binary storage. These are the same Spark type.
@@ -2057,8 +2060,15 @@ fn store_assignment_compatible(
         // fields against actual rows after sibling values have been restored.
         let rebuilt =
             evolution.is_some_and(|e| matches!(e.kind, MergeAssignmentKind::RebuiltStruct));
-        let preserves_target =
-            evolution.is_some_and(|e| matches!(e.kind, MergeAssignmentKind::UpdateStar));
+        let preserves_target = evolution.is_some_and(|e| {
+            matches!(
+                e.kind,
+                MergeAssignmentKind::Star {
+                    update: true,
+                    insert: false
+                }
+            )
+        });
         if !allow_missing_fields && write_fields.len() != target_fields.len() {
             return false;
         }
