@@ -680,6 +680,39 @@ def test_iceberg_merge_schema_evolution_assignment_reads_widened_type(spark, tmp
         _drop_table(spark, name)
 
 
+def test_iceberg_merge_schema_evolution_target_only_nested_values(spark, tmp_path):
+    name = "iceberg_merge_nested_rhs"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, v STRUCT<a:INT>, u STRING) USING iceberg LOCATION '{_uri_sql(tmp_path)}'"
+        )
+        spark.sql("INSERT INTO iceberg_merge_nested_rhs VALUES (1, named_struct('a',3), 'old'), (2, NULL, 'old')")
+        before = _latest_metadata_path(tmp_path)
+        merge = """
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_nested_rhs t
+            USING (SELECT 1 id, named_struct('a',5000000000L,'b',15) v) s ON t.id=s.id
+        """
+        for actions in (
+            "WHEN MATCHED THEN UPDATE SET v.B=s.v.B WHEN NOT MATCHED THEN INSERT *",
+            "WHEN MATCHED AND s.id=2 THEN UPDATE SET * WHEN MATCHED THEN UPDATE SET v.B=s.v.B",
+        ):
+            with pytest.raises(Exception, match="Ambiguous new MERGE fields"):
+                spark.sql(merge + actions).collect()
+        assert _latest_metadata_path(tmp_path) == before
+
+        actions = """
+            WHEN MATCHED THEN UPDATE SET v.a=s.v.a, v.b=s.v.b, u=typeof(t.v.a)
+            WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v.B=777, u=typeof(t.v.a)
+        """
+        spark.sql(merge + actions).collect()
+        assert spark.table(name).orderBy("id").collect() == [
+            (1, (5000000000, 15), "bigint"),
+            (2, (None, 777), "bigint"),
+        ]
+    finally:
+        _drop_table(spark, name)
+
+
 def test_iceberg_merge_schema_evolution_checks_nested_values_after_all_actions(spark, tmp_path):
     name = "iceberg_merge_nested_values"
     try:
@@ -750,6 +783,9 @@ def test_iceberg_merge_schema_evolution_star_assignment_order(spark, tmp_path, a
 @pytest.mark.parametrize(
     ("target_type", "source", "assignment"),
     [
+        ("STRING", "TRUE", "v=s.v, c=s.c"),
+        ("STRING", "DATE'2024-12-31'", "*"),
+        ("STRING", "X'4142'", "*"),
         ("DECIMAL(5,1)", "CAST(23.78 AS DECIMAL(10,2))", "*"),
         ("INT", "CAST(12.4 AS DOUBLE)", "v=s.v, c=s.c"),
         ("STRUCT<a:INT>", "named_struct('a', CAST(12.4 AS DOUBLE))", "v.a=s.v.a, c=s.c"),
@@ -759,7 +795,7 @@ def test_iceberg_merge_schema_evolution_star_assignment_order(spark, tmp_path, a
         ("MAP<INT,INT>", "map(CAST(12 AS BIGINT), 1)", "*"),
     ],
 )
-def test_iceberg_merge_schema_evolution_rejects_unsupported_numeric_changes(
+def test_iceberg_merge_schema_evolution_rejects_unsupported_type_changes(
     spark, tmp_path, target_type, source, assignment
 ):
     name = "iceberg_merge_numeric"
@@ -781,6 +817,9 @@ def test_iceberg_merge_schema_evolution_rejects_unsupported_numeric_changes(
         if target_type == "INT":
             spark.sql(merge + "v=CAST(s.v AS INT), c=s.c").collect()
             assert spark.table(name).collect() == [(1, 12, 9)]
+        elif source == "TRUE":
+            spark.sql(merge + "v=CAST(s.v AS STRING), c=s.c").collect()
+            assert spark.table(name).collect() == [(1, "true", 9)]
     finally:
         _drop_table(spark, name)
 

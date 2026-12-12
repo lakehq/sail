@@ -229,7 +229,7 @@ impl PlanResolver<'_> {
                 source_schema,
                 &resolved_source_field_names,
                 with_schema_evolution,
-                false,
+                None,
             )?;
         }
         self.validate_and_align_explicit_merge_assignment_types(
@@ -375,7 +375,7 @@ impl PlanResolver<'_> {
                         source_schema,
                         source_names,
                         true,
-                        true,
+                        Some(target_schema),
                     )?;
                     expanded_star = true;
                     continue;
@@ -389,6 +389,7 @@ impl PlanResolver<'_> {
                     target_table_name,
                     target_names,
                     target_schema,
+                    None,
                 )?;
                 let column = self
                     .resolve_merge_column(
@@ -574,30 +575,39 @@ impl PlanResolver<'_> {
                 // Spark resolves existing struct roots before schema evolution.
                 // New top-level names are available on the subsequent pass,
                 // but a missing child of a resolved root is already an error.
-                let values = if Arc::ptr_eq(read_target, &target_schema) {
-                    Arc::clone(read_target)
-                } else {
-                    let fields = read_target
+                if target_schema
+                    .fields()
+                    .iter()
+                    .zip(read_target.fields())
+                    .any(|(old, new)| {
+                        old.data_type().is_nested() && old.data_type() != new.data_type()
+                    })
+                {
+                    let fields = target_schema
                         .iter()
-                        .enumerate()
-                        .map(|(idx, (q, field))| {
-                            let field = target_schema
-                                .fields()
-                                .get(idx)
-                                .filter(|original| original.data_type().is_nested())
-                                .unwrap_or(field);
-                            (q.cloned(), Arc::clone(field))
-                        })
+                        .chain(read_target.iter().skip(target_schema.fields().len()))
+                        .map(|(q, field)| (q.cloned(), Arc::clone(field)))
                         .collect();
-                    Arc::new(DFSchema::new_with_metadata(
+                    let initial = Arc::new(DFSchema::new_with_metadata(
                         fields,
                         read_target.metadata().clone(),
-                    )?)
-                };
+                    )?);
+                    for (_, value) in &assignments {
+                        let value = merge_disambiguate_unqualified_plan_ids(
+                            value.clone(),
+                            state,
+                            &target_schema,
+                            &empty_source_schema,
+                            self.config.case_sensitive,
+                        );
+                        self.resolve_merge_assignment_value(value, &initial, state)
+                            .await?;
+                    }
+                }
                 let assignments = self
                     .resolve_merge_assignments(
                         assignments,
-                        &values,
+                        read_target,
                         target_schema.clone(),
                         &empty_source_schema,
                         evolution,
@@ -691,6 +701,7 @@ impl PlanResolver<'_> {
                     target_table_name,
                     &target_names,
                     &target_schema,
+                    evolution,
                 )?
             } else {
                 (column, vec![])
@@ -772,6 +783,7 @@ impl PlanResolver<'_> {
         target_table_name: &[String],
         target_names: &[String],
         target_schema: &DFSchema,
+        evolved: Option<&[Field]>,
     ) -> PlanResult<(spec::ObjectName, Vec<String>)> {
         // Strip only a matching qualifier. Quoted identifiers may contain dots.
         let parts = self.merge_target_path(&column, target_alias, target_table_name);
@@ -785,7 +797,9 @@ impl PlanResolver<'_> {
             return Ok((column, vec![]));
         };
         let mut path = Vec::with_capacity(children.len());
-        let mut data_type = target_schema.field(idx).data_type();
+        let mut data_type = evolved
+            .map_or_else(|| target_schema.field(idx), |fields| &fields[idx])
+            .data_type();
         for (i, part) in children.iter().enumerate() {
             let DataType::Struct(fields) = data_type else {
                 return Err(PlanError::invalid(
@@ -798,7 +812,7 @@ impl PlanResolver<'_> {
             {
                 path.push(field.name().clone());
                 data_type = field.data_type();
-            } else if i + 1 == children.len() {
+            } else if evolved.is_none() && i + 1 == children.len() {
                 path.push(part.as_ref().to_string());
             } else {
                 return Err(PlanError::invalid(
@@ -824,15 +838,12 @@ impl PlanResolver<'_> {
         source_schema: &DFSchema,
         state: &PlanResolverState,
     ) -> PlanResult<()> {
-        let target_type = target_schema
-            .fields()
-            .iter()
-            .find(|field| {
-                state
-                    .get_field_info(field.name())
-                    .is_ok_and(|info| info.name() == column)
-            })
-            .and_then(|field| merge_nested_type(field, path));
+        let original_field = target_schema.fields().iter().find(|field| {
+            state
+                .get_field_info(field.name())
+                .is_ok_and(|info| info.name() == column)
+        });
+        let target_type = original_field.and_then(|field| merge_nested_type(field, path));
         let mut requested_key = requested_key.iter().rev();
         let mut requested = requested.unwrap_or_default().iter().rev();
         let mut exact_target = true;
@@ -882,9 +893,53 @@ impl PlanResolver<'_> {
             .iter_mut()
             .find(|field| self.merge_names_equal(field.name(), column))
         {
+            if let Some(initial) = original_field {
+                self.validate_merge_added_names(
+                    initial.data_type(),
+                    field.data_type(),
+                    candidate.data_type(),
+                )?;
+            }
             *field = evolve_row_level_field(field, &candidate, self.config.case_sensitive, true)?;
         } else {
             fields.push(nullable_query_field(&candidate));
+        }
+        Ok(())
+    }
+
+    // Names of existing children resolve according to the session setting.
+    // Independent proposals for a new child must agree on its spelling.
+    fn validate_merge_added_names(
+        &self,
+        original: &DataType,
+        current: &DataType,
+        candidate: &DataType,
+    ) -> PlanResult<()> {
+        let (DataType::Struct(old), DataType::Struct(fields), DataType::Struct(incoming)) =
+            (original, current, candidate)
+        else {
+            return Ok(());
+        };
+        for child in incoming {
+            let Some(existing) = fields
+                .iter()
+                .find(|f| self.merge_names_equal(f.name(), child.name()))
+            else {
+                continue;
+            };
+            if let Some((_, initial)) = old.find(existing.name()) {
+                self.validate_merge_added_names(
+                    initial.data_type(),
+                    existing.data_type(),
+                    child.data_type(),
+                )?;
+            } else if existing.name() != child.name() {
+                return Err(PlanError::invalid(format!(
+                    "Ambiguous new MERGE fields `{}` and `{}`",
+                    existing.name(),
+                    child.name()
+                )));
+            }
         }
         Ok(())
     }
@@ -1268,8 +1323,9 @@ impl PlanResolver<'_> {
         source_schema: &datafusion_common::DFSchemaRef,
         source_names: &[String],
         with_schema_evolution: bool,
-        widen_types: bool,
+        original: Option<&DFSchema>,
     ) -> PlanResult<()> {
+        let widen_types = original.is_some();
         if widen_types {
             let mut seen = HashSet::with_capacity(source_names.len());
             for (name, field) in source_names.iter().zip(source_schema.fields()) {
@@ -1281,7 +1337,7 @@ impl PlanResolver<'_> {
                 self.validate_merge_nested_names(field.data_type())?;
             }
         }
-        for target_field in fields.iter_mut() {
+        for (index, target_field) in fields.iter_mut().enumerate() {
             let Some(source_index) = source_names
                 .iter()
                 .position(|source_name| self.merge_names_equal(source_name, target_field.name()))
@@ -1302,6 +1358,13 @@ impl PlanResolver<'_> {
             if with_schema_evolution
                 && (!widen_types || &source_names[source_index] == target_field.name())
             {
+                if let Some(initial) = original.and_then(|schema| schema.fields().get(index)) {
+                    self.validate_merge_added_names(
+                        initial.data_type(),
+                        target_field.data_type(),
+                        source_field.data_type(),
+                    )?;
+                }
                 *target_field = evolve_row_level_field(
                     target_field,
                     source_field,
@@ -1675,14 +1738,6 @@ fn rebuild_merge_struct(
         };
         names.push(field.name().clone());
         values.push(child);
-    }
-    for (path, value) in assignments {
-        if let [name] = path.as_slice()
-            && fields.find(name).is_none()
-        {
-            names.push(name.clone());
-            values.push(value.clone());
-        }
     }
     Ok(ScalarUDF::from(StructFromFields::new(names)).call(values))
 }

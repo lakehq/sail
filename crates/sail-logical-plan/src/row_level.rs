@@ -253,36 +253,41 @@ pub fn evolve_row_level_field(
         case_sensitive,
         widen_types,
     )?;
-    // A direct assignment requests a schema change. Falling back to a
-    // store assignment cast can silently round numbers or truncate time.
-    let source_type = source_field.data_type();
-    let changes_temporal_type = matches!(
-        (&evolved_type, source_type),
-        (
-            DataType::Date32 | DataType::Date64,
-            DataType::Timestamp(_, _)
-        ) | (
-            DataType::Timestamp(_, _),
-            DataType::Date32 | DataType::Date64
-        ) | (
-            DataType::Timestamp(_, None),
-            DataType::Timestamp(_, Some(_))
-        ) | (
-            DataType::Timestamp(_, Some(_)),
-            DataType::Timestamp(_, None)
-        )
-    );
-    if widen_types
-        && ((source_type.is_numeric() && &evolved_type != source_type) || changes_temporal_type)
-    {
+    // A direct assignment proposes a schema change. Only equivalent Arrow
+    // representations and Iceberg promotions are valid for primitive fields.
+    // A store-assignment cast here could round numbers or truncate time.
+    if widen_types && !valid_evolved_type(&evolved_type, source_field.data_type()) {
         return plan_err!(
-            "Cannot change column type: {}: {} -> {}",
+            "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot change column type: {}: {} -> {}",
             target_field.name(),
             target_field.data_type(),
             source_field.data_type()
         );
     }
     Ok(target_field.clone().with_data_type(evolved_type))
+}
+
+fn valid_evolved_type(evolved: &DataType, source: &DataType) -> bool {
+    // Matching containers have already checked their children recursively.
+    match (evolved, source) {
+        (DataType::Struct(_), DataType::Struct(_))
+        | (
+            DataType::List(_) | DataType::LargeList(_),
+            DataType::List(_) | DataType::LargeList(_),
+        )
+        | (DataType::Map(_, _), DataType::Map(_, _)) => true,
+        (DataType::Timestamp(unit, tz), DataType::Timestamp(other_unit, other_tz)) => {
+            unit == other_unit && tz.is_some() == other_tz.is_some()
+        }
+        _ => {
+            evolved == source
+                || (evolved.is_string() && source.is_string())
+                || (evolved.is_binary()
+                    && source.is_binary()
+                    && !matches!(evolved, DataType::FixedSizeBinary(_))
+                    && !matches!(source, DataType::FixedSizeBinary(_)))
+        }
+    }
 }
 
 fn widen_row_level_primitive_type(
