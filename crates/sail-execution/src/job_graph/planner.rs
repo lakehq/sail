@@ -266,13 +266,6 @@ impl ExecutionPlan for RangeShuffleExec {
         vec![&self.input]
     }
 
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-    ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
     #[expect(deprecated)]
     fn replace_children(
         self: Arc<Self>,
@@ -280,6 +273,13 @@ impl ExecutionPlan for RangeShuffleExec {
         _options: datafusion::physical_plan::ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         self.with_new_children(children)
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -2559,7 +2559,10 @@ mod tests {
                 assert!(matches!(input.mode, InputMode::Broadcast));
                 // In Storage mode the sole collector reads the producer once;
                 // otherwise each probe needs its own broadcast stream replica.
-                assert_eq!(graph.replicas(0), if storage { 1 } else { 4 });
+                assert_eq!(
+                    graph.replicas_with_max_attempts(0, 1),
+                    if storage { 1 } else { 4 }
+                );
             }
         }
     }
@@ -2849,7 +2852,7 @@ mod tests {
                 graph.stages[0].plan.output_partitioning().partition_count(),
                 4
             );
-            assert_eq!(graph.replicas(0), 4);
+            assert_eq!(graph.replicas_with_max_attempts(0, 1), 4);
         }
     }
 
@@ -3102,7 +3105,7 @@ mod tests {
                 .all(|x| matches!(x, InputMode::Rescale { partitions: 2 }))
         );
         // Each reference reads its own copy of the output at its own pace.
-        assert_eq!(graph.replicas(0), 3);
+        assert_eq!(graph.replicas_with_max_attempts(0, 1), 3);
         assert!(!graph.bounded_output(0));
 
         // The output of a shared CTE with a single reference has a single reader.
@@ -3111,7 +3114,7 @@ mod tests {
         let plan = Arc::new(SharedCteExec::new(scan(), vec![(cte, body)]));
         let graph = JobGraph::try_new(plan, flight_shuffle_options()).unwrap();
         assert_eq!(graph.stages.len(), 2);
-        assert_eq!(graph.replicas(0), 1);
+        assert_eq!(graph.replicas_with_max_attempts(0, 1), 1);
         assert!(graph.bounded_output(0));
     }
 
@@ -3306,7 +3309,10 @@ mod tests {
         let scalar = stages[0].plan.downcast_ref::<ScalarSubqueryExec>().unwrap();
         assert!(scalar.input().is::<FilterExec>());
         assert!(ScalarSubqueryResults::ptr_eq(scalar.results(), &results));
-        assert_eq!(graph.replicas(graph.stages.len() - 2), 2);
+        assert_eq!(
+            graph.replicas_with_max_attempts(graph.stages.len() - 2, 1),
+            2
+        );
     }
 
     #[test]
@@ -3692,7 +3698,10 @@ mod tests {
                 .plan
                 .output_partitioning()
                 .partition_count();
-            assert_eq!(graph.replicas(split_points), shuffle_partitions + 1);
+            assert_eq!(
+                graph.replicas_with_max_attempts(split_points, 1),
+                shuffle_partitions + 1
+            );
             // The sample runs before the split points, and the shuffle after them.
             for (s, stage) in graph.stages().iter().enumerate() {
                 if matches!(

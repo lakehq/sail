@@ -354,12 +354,6 @@ impl JobGraph {
         Ok(changed)
     }
 
-    /// Get the required number of output replicas for a single attempt of each consumer.
-    #[cfg(test)]
-    pub fn replicas(&self, stage: usize) -> usize {
-        self.replicas_with_max_attempts(stage, 1)
-    }
-
     /// Get the required number of output replicas for the given stage, accounting for up
     /// to `task_max_attempts` attempts of downstream consumer task regions that read across
     /// a non-pipelined phase cut without re-running `stage`.
