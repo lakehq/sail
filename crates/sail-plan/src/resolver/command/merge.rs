@@ -798,7 +798,7 @@ impl PlanResolver<'_> {
         };
         let mut path = Vec::with_capacity(children.len());
         let mut data_type = evolved
-            .map_or_else(|| target_schema.field(idx), |fields| &fields[idx])
+            .map_or_else(|| target_schema.field(idx).as_ref(), |fields| &fields[idx])
             .data_type();
         for (i, part) in children.iter().enumerate() {
             let DataType::Struct(fields) = data_type else {

@@ -270,6 +270,8 @@ pub fn evolve_row_level_field(
 fn valid_evolved_type(evolved: &DataType, source: &DataType) -> bool {
     // Matching containers have already checked their children recursively.
     match (evolved, source) {
+        // Untyped NULL leaves an existing field unchanged (Spark ResolveSchemaEvolution).
+        (_, DataType::Null) => true,
         (DataType::Struct(_), DataType::Struct(_))
         | (
             DataType::List(_) | DataType::LargeList(_),

@@ -680,6 +680,26 @@ def test_iceberg_merge_schema_evolution_assignment_reads_widened_type(spark, tmp
         _drop_table(spark, name)
 
 
+def test_iceberg_merge_schema_evolution_untyped_null_retains_existing_types(spark, tmp_path):
+    name = "iceberg_merge_existing_null"
+    try:
+        spark.sql(f"""
+            CREATE TABLE {name} (id INT, a INT, v STRUCT<a:INT>, items ARRAY<INT>)
+            USING iceberg LOCATION '{_uri_sql(tmp_path)}'
+        """)
+        spark.sql("INSERT INTO iceberg_merge_existing_null VALUES (1, 3, named_struct('a',3), array(3))")
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_existing_null t
+            USING (SELECT 1 id, NULL a, named_struct('a',NULL,'b',3) v, array(NULL) items, 7 extra) s
+            ON t.id=s.id WHEN MATCHED THEN UPDATE SET *
+        """).collect()
+        result = spark.table(name)
+        assert result.schema.simpleString() == "struct<id:int,a:int,v:struct<a:int,b:int>,items:array<int>,extra:int>"
+        assert result.collect() == [(1, None, (None, 3), [None], 7)]
+    finally:
+        _drop_table(spark, name)
+
+
 def test_iceberg_merge_schema_evolution_target_only_nested_values(spark, tmp_path):
     name = "iceberg_merge_nested_rhs"
     try:
