@@ -72,6 +72,15 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
+    /// An empty managed directory can already belong to a table in another
+    /// namespace, even before the first write creates its files.
+    async fn is_local_table_directory_registered(
+        &self,
+        _dir: &std::path::Path,
+    ) -> CatalogResult<bool> {
+        Ok(false)
+    }
+
     /// Whether database and table identifiers in this catalog are matched ASCII
     /// case-insensitively (for example, Unity Catalog folds object names to lowercase).
     /// Case-sensitive catalogs (such as Iceberg REST) return `false`.

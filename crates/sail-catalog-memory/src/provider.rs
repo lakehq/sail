@@ -14,7 +14,7 @@ use sail_catalog::provider::{
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
     StageTableOptions, plain_lakehouse_create_table_metadata_requirement,
 };
-use sail_catalog::utils::quote_namespace_if_needed;
+use sail_catalog::utils::{quote_namespace_if_needed, resolve_local_table_dir};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement,
     TableStatus, alter_column_default, alter_column_type,
@@ -419,6 +419,47 @@ impl CatalogProvider for MemoryCatalogProvider {
 
     fn is_session_local(&self) -> bool {
         true
+    }
+
+    async fn is_local_table_directory_registered(
+        &self,
+        dir: &std::path::Path,
+    ) -> CatalogResult<bool> {
+        let mut parents = HashSet::new();
+        for db in self.databases.iter() {
+            for status in db.tables.values() {
+                let Some(location) = status.kind.location() else {
+                    continue;
+                };
+                let Some(path) = resolve_local_table_dir(location, "CREATE TABLE")? else {
+                    continue;
+                };
+                if path == dir {
+                    return Ok(true);
+                }
+                if path.file_name() == dir.file_name()
+                    && let Some(parent) = path.parent()
+                {
+                    parents.insert(parent.to_path_buf());
+                }
+            }
+        }
+        // A warehouse may be a symlink. Resolve only matching directory names,
+        // outside the catalog locks, since the table directories can be absent.
+        if !parents.is_empty()
+            && let Some(parent) = dir.parent()
+            && let Ok(parent) = tokio::fs::canonicalize(parent).await
+        {
+            for other in parents {
+                if tokio::fs::canonicalize(other)
+                    .await
+                    .is_ok_and(|path| path == parent)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     async fn create_database(

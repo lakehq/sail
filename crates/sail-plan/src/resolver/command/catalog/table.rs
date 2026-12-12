@@ -659,13 +659,18 @@ impl PlanResolver<'_> {
         // An implicit managed location can later be truncated or purged. Do
         // not claim unrelated files already present in the warehouse.
         if let Some(dir) = sail_catalog::utils::resolve_local_table_dir(&location, "CREATE TABLE")?
-            && occupied_table_directory(&dir)
+        {
+            if occupied_table_directory(&dir)
                 .await
                 .map_err(datafusion_common::DataFusionError::IoError)?
-        {
-            return Err(PlanError::analysis(format!(
-                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
-            )));
+            {
+                return Err(PlanError::analysis(format!(
+                    "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
+                )));
+            }
+            if provider.is_local_table_directory_registered(&dir).await? {
+                return Ok(unique_location());
+            }
         }
         Ok(location)
     }
