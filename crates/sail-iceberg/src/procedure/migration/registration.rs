@@ -236,7 +236,10 @@ async fn stage_import_metadata(
             )));
         }
     }
-    cleanup.register(publication.path().clone());
+    cleanup.register_at(
+        std::sync::Arc::clone(publication.target_store(store)),
+        publication.path().clone(),
+    );
     Ok(cleanup)
 }
 

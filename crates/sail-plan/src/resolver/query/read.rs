@@ -293,7 +293,8 @@ impl PlanResolver<'_> {
         let (lookup, catalog_reference, lake_relation) = match lookup {
             Ok(lookup) => (lookup, reference.clone(), None),
             Err(error @ CatalogError::NotFound(_, _))
-            | Err(error @ CatalogError::NotSupported(_)) => {
+            | Err(error @ CatalogError::NotSupported(_))
+            | Err(error @ CatalogError::InvalidArgument(_)) => {
                 let Some((candidate_name, base_reference)) = reference.split_last() else {
                     return Err(error.into());
                 };

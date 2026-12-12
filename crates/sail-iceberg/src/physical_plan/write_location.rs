@@ -24,6 +24,16 @@ pub(crate) fn resolve_data_location_from_property_value(
     value: Option<&str>,
     table_url: &Url,
 ) -> Result<Option<Url>> {
+    resolve_storage_location_from_property_value("data", value, table_url, true, false)
+}
+
+fn resolve_storage_location_from_property_value(
+    kind: &str,
+    value: Option<&str>,
+    table_url: &Url,
+    allow_scheme_aliases: bool,
+    ignore_different_store: bool,
+) -> Result<Option<Url>> {
     let Some(raw) = value.map(str::trim) else {
         return Ok(None);
     };
@@ -32,31 +42,95 @@ pub(crate) fn resolve_data_location_from_property_value(
     }
 
     let normalized_path = raw.replace('\\', "/");
-    let mut data_url = match (
+    let mut resolved_url = match (
         crate::utils::parse_absolute_url(raw),
         crate::utils::file_url_from_absolute_path(&normalized_path),
     ) {
         (Some(property_url), _) => property_url,
         (None, Some(file_url)) => file_url,
         (None, None) => table_url.join(&normalized_path).map_err(|error| {
-            DataFusionError::Plan(format!("Invalid Iceberg data path: {error}"))
+            DataFusionError::Plan(format!("Invalid Iceberg {kind} path: {error}"))
         })?,
     };
 
-    let schemes_are_compatible =
-        sail_common_datafusion::catalog::canonical_storage_scheme(data_url.scheme())
-            == sail_common_datafusion::catalog::canonical_storage_scheme(table_url.scheme());
-    if !schemes_are_compatible || data_url.authority() != table_url.authority() {
+    let schemes_are_compatible = if allow_scheme_aliases {
+        sail_common_datafusion::catalog::canonical_storage_scheme(resolved_url.scheme())
+            == sail_common_datafusion::catalog::canonical_storage_scheme(table_url.scheme())
+    } else {
+        resolved_url.scheme() == table_url.scheme()
+    };
+    if !schemes_are_compatible || resolved_url.authority() != table_url.authority() {
+        if ignore_different_store {
+            return Ok(None);
+        }
         return Err(DataFusionError::Plan(format!(
-            "Iceberg data path {data_url} must use the same object store as table location \
+            "Iceberg {kind} path {resolved_url} must use the same object store as table location \
              {table_url}"
         )));
     }
 
-    if !data_url.path().ends_with('/') {
-        data_url.set_path(&format!("{}/", data_url.path()));
+    if !resolved_url.path().ends_with('/') {
+        resolved_url.set_path(&format!("{}/", resolved_url.path()));
     }
-    Ok(Some(data_url))
+    Ok(Some(resolved_url))
+}
+
+pub(crate) fn resolve_metadata_location_from_properties(
+    properties: &HashMap<String, String>,
+    table_url: &Url,
+) -> Result<Option<Url>> {
+    resolve_storage_location_from_property_value(
+        "metadata",
+        properties.get("write.metadata.path").map(String::as_str),
+        table_url,
+        false,
+        false,
+    )
+}
+
+/// Resolves `write.metadata.path` when it resides in the same object store as `table_url`.
+///
+/// Returns `Ok(None)` when the property is unset or points to a different store (for example,
+/// an external bucket used only for statistics files).
+pub(crate) fn resolve_same_store_metadata_location_from_properties(
+    properties: &HashMap<String, String>,
+    table_url: &Url,
+) -> Result<Option<Url>> {
+    resolve_storage_location_from_property_value(
+        "metadata",
+        properties.get("write.metadata.path").map(String::as_str),
+        table_url,
+        false,
+        true,
+    )
+}
+
+/// Resolves `(staging_path, metadata_uri)` for a metadata artifact such as a manifest
+/// or manifest list.
+///
+/// When `write.metadata.path` points to the same object store as `table_url`, both
+/// values are the full URI under that metadata directory (which `StoreContext::resolve`
+/// maps to `store.base`). Otherwise returns `("metadata/<filename>", <table_url>/metadata/<filename>)`.
+pub(crate) fn resolve_same_store_metadata_artifact(
+    properties: &HashMap<String, String>,
+    table_url: &Url,
+    filename: &str,
+) -> Result<(String, String)> {
+    if let Some(metadata_dir) =
+        resolve_same_store_metadata_location_from_properties(properties, table_url)?
+    {
+        let file_url = metadata_dir.join(filename).map_err(|error| {
+            DataFusionError::Plan(format!(
+                "Invalid Iceberg metadata file URL under {metadata_dir}: {error}"
+            ))
+        })?;
+        let uri = file_url.to_string();
+        Ok((uri.clone(), uri))
+    } else {
+        let rel = format!("metadata/{filename}");
+        let uri = crate::table::metadata_loader::table_metadata_location(table_url, &rel)?;
+        Ok((rel, uri))
+    }
 }
 
 pub(crate) fn resolve_data_location_from_properties(
@@ -203,6 +277,63 @@ mod tests {
         assert!(
             matches!(result, Err(DataFusionError::Plan(message)) if message.contains("must use the same object store"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_location_resolves_relative_external_and_local_paths()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let table_url = Url::parse("file:///tmp/iceberg/table/")?;
+
+        let relative = HashMap::from([("write.metadata.path".to_string(), "custom_meta".into())]);
+        assert_eq!(
+            resolve_metadata_location_from_properties(&relative, &table_url)?,
+            Some(Url::parse("file:///tmp/iceberg/table/custom_meta/")?)
+        );
+
+        let local_abs = HashMap::from([(
+            "write.metadata.path".to_string(),
+            "/tmp/iceberg/external-meta".into(),
+        )]);
+        assert_eq!(
+            resolve_metadata_location_from_properties(&local_abs, &table_url)?,
+            Some(Url::parse("file:///tmp/iceberg/external-meta/")?)
+        );
+
+        let s3_table = Url::parse("s3://bucket/warehouse/table/")?;
+        let external_prefix = HashMap::from([(
+            "write.metadata.path".to_string(),
+            "s3://bucket/shared-meta".into(),
+        )]);
+        let (staging, uri) =
+            resolve_same_store_metadata_artifact(&external_prefix, &s3_table, "manifest-1.avro")?;
+        assert_eq!(staging, "s3://bucket/shared-meta/manifest-1.avro");
+        assert_eq!(uri, "s3://bucket/shared-meta/manifest-1.avro");
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_location_rejects_mixed_scheme_aliases_and_falls_back_for_cross_bucket_artifacts()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let table_url = Url::parse("s3://bucket/table/")?;
+        let mixed_scheme = HashMap::from([(
+            "write.metadata.path".to_string(),
+            "s3a://bucket/meta/".into(),
+        )]);
+        assert!(matches!(
+            resolve_metadata_location_from_properties(&mixed_scheme, &table_url),
+            Err(DataFusionError::Plan(message)) if message.contains("must use the same object store")
+        ));
+
+        let other_bucket = HashMap::from([(
+            "write.metadata.path".to_string(),
+            "s3://other-bucket/meta".into(),
+        )]);
+        assert!(resolve_metadata_location_from_properties(&other_bucket, &table_url).is_err());
+        let (staging, uri) =
+            resolve_same_store_metadata_artifact(&other_bucket, &table_url, "snap-1.avro")?;
+        assert_eq!(staging, "metadata/snap-1.avro");
+        assert_eq!(uri, "s3://bucket/table/metadata/snap-1.avro");
         Ok(())
     }
 }

@@ -21,7 +21,6 @@ use crate::io::StoreContext;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::*;
 use crate::table::files::{ManifestScope, SnapshotScope, collect_live_files, scan_manifests};
-use crate::table::metadata_loader::table_metadata_location;
 
 pub(super) fn supports_import_format(format: &str) -> bool {
     format.eq_ignore_ascii_case("parquet") || format.eq_ignore_ascii_case("avro")
@@ -676,13 +675,15 @@ async fn prepare_append(
         let bytes = writer
             .to_avro_bytes_v2()
             .map_err(DataFusionError::Execution)?;
-        let path = format!("metadata/add-files-{}.avro", uuid::Uuid::new_v4());
+        let filename = format!("add-files-{}.avro", uuid::Uuid::new_v4());
+        let (path, manifest_uri) =
+            crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                &metadata.properties,
+                table_url,
+                &filename,
+            )?;
         let mut descriptor = writer
-            .into_manifest_file(
-                table_metadata_location(table_url, &path)?,
-                sequence_number,
-                snapshot_id,
-            )
+            .into_manifest_file(manifest_uri, sequence_number, snapshot_id)
             .map_err(DataFusionError::Execution)?;
         descriptor.manifest_length = bytes.len() as i64;
         descriptor.first_row_id = imported_first_row_id;
@@ -690,7 +691,13 @@ async fn prepare_append(
         manifests.push((path, bytes));
     }
     let parent = metadata.current_snapshot();
-    let list_path = format!("metadata/snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+    let list_filename = format!("snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+    let (list_path, manifest_list_uri) =
+        crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+            &metadata.properties,
+            table_url,
+            &list_filename,
+        )?;
     let bytes = list
         .to_bytes_with_context(ManifestListWriteContext {
             version: metadata.format_version,
@@ -700,7 +707,7 @@ async fn prepare_append(
             first_row_id,
         })
         .map_err(DataFusionError::Execution)?;
-    manifests.push((list_path.clone(), bytes));
+    manifests.push((list_path, bytes));
     let mut summary = Summary::new(Operation::Append)
         .with_property("added-data-files", count.to_string())
         .with_property("added-records", rows.to_string())
@@ -737,7 +744,7 @@ async fn prepare_append(
         .with_snapshot_id(snapshot_id)
         .with_sequence_number(sequence_number)
         .with_schema_id(metadata.current_schema_id)
-        .with_manifest_list(table_metadata_location(table_url, &list_path)?)
+        .with_manifest_list(manifest_list_uri)
         .with_summary(summary);
     if let Some(parent) = parent {
         snapshot = snapshot.with_parent_snapshot_id(parent.snapshot_id());

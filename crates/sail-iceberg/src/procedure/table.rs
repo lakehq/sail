@@ -78,7 +78,10 @@ impl ProcedureTable {
             return plan_err!("Iceberg procedure table does not match its bound call target");
         }
         if let Some(identity_location) = context.table_identity.table_uri.as_deref()
-            && identity_location != self.table_location
+            && !super::expire_snapshots::same_table_location(
+                identity_location,
+                &self.table_location,
+            )
         {
             return plan_err!(
                 "Iceberg procedure table location does not match its bound table identity"

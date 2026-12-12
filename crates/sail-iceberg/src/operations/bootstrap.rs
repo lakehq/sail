@@ -47,7 +47,13 @@ pub enum NewTableMetadataStyle {
 #[derive(Debug)]
 pub struct BootstrapResult {
     pub table_metadata: TableMetadata,
+    /// Object-store path for the written metadata file.
+    ///
+    /// Relative to `store.base` when `write.metadata.path` is configured for a unique commit,
+    /// and relative to `store.prefixed` otherwise.
     pub metadata_file: String,
+    /// Full metadata file URI or location published to the catalog.
+    pub metadata_location: String,
 }
 
 struct PreparedMetadataVersion {
@@ -129,6 +135,7 @@ async fn publish_metadata_version(
     Ok(BootstrapResult {
         table_metadata,
         metadata_file: publication.path().to_string(),
+        metadata_location: publication.location().to_string(),
     })
 }
 
@@ -205,6 +212,11 @@ pub(crate) async fn prepare_bootstrap_snapshot_for_commit(
         crate::spec::ManifestContentType::Data,
     );
 
+    let metadata_location =
+        crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties(
+            &table_metadata.properties,
+            table_url,
+        )?;
     let mut snapshot_producer = SnapshotProducer::new(
         &transaction,
         commit_info
@@ -214,6 +226,7 @@ pub(crate) async fn prepare_bootstrap_snapshot_for_commit(
         Some(manifest_metadata),
     )
     .with_bootstrap(true)
+    .with_metadata_location(metadata_location)
     .with_partition_specs(table_metadata.partition_specs.clone())
     .with_row_lineage_start_row_id(row_lineage_start_row_id)
     .with_write_path_mode(WritePathMode::Absolute)
@@ -312,6 +325,11 @@ pub async fn bootstrap_new_table_with_style(
     let row_lineage_start_row_id = (format_version >= FormatVersion::V3).then_some(0);
 
     // Use SnapshotProducer in bootstrap mode
+    let metadata_location =
+        crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties(
+            &table_properties,
+            table_url,
+        )?;
     let snapshot_producer = SnapshotProducer::new(
         &transaction,
         commit_info.data_files.clone(),
@@ -319,6 +337,7 @@ pub async fn bootstrap_new_table_with_style(
         Some(manifest_metadata),
     )
     .with_bootstrap(true)
+    .with_metadata_location(metadata_location)
     .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
     .with_snapshot_properties(commit_info.snapshot_properties.clone())
     .with_action_summary_properties(

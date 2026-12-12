@@ -1450,3 +1450,23 @@ async fn external_statistics_reachability_uses_the_store_and_key() {
         assert!(store.base.head(&key).await.is_ok());
     }
 }
+
+#[test]
+fn same_table_location_ignores_trailing_slashes() {
+    assert!(same_table_location(
+        "s3://bucket/warehouse/table/",
+        "s3://bucket/warehouse/table"
+    ));
+    assert!(same_table_location(
+        "s3://bucket/warehouse/table///",
+        "s3://bucket/warehouse/table"
+    ));
+    assert_eq!(strip_trailing_slashes("/"), "/");
+    assert_eq!(strip_trailing_slashes("///"), "/");
+    assert_eq!(strip_trailing_slashes("file:///"), "file:///");
+    assert_eq!(strip_trailing_slashes(""), "");
+    assert!(!same_table_location(
+        "s3://bucket/warehouse/table1",
+        "s3://bucket/warehouse/table2"
+    ));
+}

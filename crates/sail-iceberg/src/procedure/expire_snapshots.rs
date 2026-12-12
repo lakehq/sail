@@ -774,6 +774,20 @@ pub(crate) fn output(schema: SchemaRef, counts: [i64; 6]) -> Result<RecordBatch>
     )?)
 }
 
+pub(super) fn strip_trailing_slashes(mut location: &str) -> &str {
+    while location.len() > 1
+        && let Some(prefix) = location.strip_suffix('/')
+        && !prefix.ends_with("://")
+    {
+        location = prefix;
+    }
+    location
+}
+
+pub(super) fn same_table_location(left: &str, right: &str) -> bool {
+    strip_trailing_slashes(left) == strip_trailing_slashes(right)
+}
+
 impl Expiration {
     /// Called only after confirmed publication, with freshly loaded authoritative metadata.
     pub(crate) async fn finish(
@@ -786,7 +800,8 @@ impl Expiration {
     ) -> Result<RecordBatch> {
         let reachable = match current {
             Ok(metadata)
-                if metadata.table_uuid == self.table_uuid && metadata.location == self.location =>
+                if metadata.table_uuid == self.table_uuid
+                    && same_table_location(&metadata.location, &self.location) =>
             {
                 if !gc_enabled(&metadata) {
                     log::warn!(

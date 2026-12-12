@@ -437,6 +437,7 @@ pub struct SnapshotProducer<'a> {
     pub manifest_metadata: Option<crate::spec::manifest::ManifestMetadata>,
     pub partition_specs: Vec<PartitionSpec>,
     pub write_path_mode: crate::utils::WritePathMode,
+    metadata_location: Option<url::Url>,
     /// If true, create a snapshot with no parent (for bootstrap scenarios)
     pub is_bootstrap: bool,
     pub row_lineage_start_row_id: Option<i64>,
@@ -606,6 +607,7 @@ impl<'a> SnapshotProducer<'a> {
             manifest_metadata,
             partition_specs: Vec::new(),
             write_path_mode: crate::utils::WritePathMode::Absolute,
+            metadata_location: None,
             is_bootstrap: false,
             row_lineage_start_row_id: None,
             added_data_sequence_number: None,
@@ -655,6 +657,11 @@ impl<'a> SnapshotProducer<'a> {
         self
     }
 
+    pub(crate) fn with_metadata_location(mut self, metadata_location: Option<url::Url>) -> Self {
+        self.metadata_location = metadata_location;
+        self
+    }
+
     /// Enable bootstrap mode: create a snapshot with no parent.
     /// This is used when creating the first snapshot for a table.
     pub fn with_bootstrap(mut self, is_bootstrap: bool) -> Self {
@@ -692,6 +699,46 @@ impl<'a> SnapshotProducer<'a> {
         self
     }
 
+    async fn put_metadata_artifact(
+        &self,
+        store_ctx: &StoreContext,
+        filename: &str,
+        bytes: Vec<u8>,
+        cleanup: &mut CreatedPathCleanup,
+    ) -> Result<String, String> {
+        if let Some(metadata_dir) = &self.metadata_location {
+            let file_url = metadata_dir.join(filename).map_err(|error| {
+                format!("Invalid Iceberg metadata file URL under {metadata_dir}: {error}")
+            })?;
+            let object_path =
+                crate::utils::url_to_object_path(&file_url).map_err(|error| error.to_string())?;
+            store_ctx
+                .base
+                .put(
+                    &object_path,
+                    object_store::PutPayload::from(Bytes::from(bytes)),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            cleanup.register_at(store_ctx.base.clone(), object_path);
+            Ok(file_url.to_string())
+        } else {
+            let rel = format!("metadata/{filename}");
+            let path = ObjectPath::from(rel.as_str());
+            store_ctx
+                .prefixed
+                .put(&path, object_store::PutPayload::from(Bytes::from(bytes)))
+                .await
+                .map_err(|error| error.to_string())?;
+            cleanup.register(path);
+            Ok(join_table_uri(
+                self.tx.table_uri(),
+                &rel,
+                &self.write_path_mode,
+            ))
+        }
+    }
+
     async fn write_manifest(
         &self,
         store_ctx: &StoreContext,
@@ -699,29 +746,19 @@ impl<'a> SnapshotProducer<'a> {
         sequence_number: i64,
         snapshot_id: i64,
         first_row_id: Option<i64>,
-        created_paths: &mut Vec<ObjectPath>,
+        cleanup: &mut CreatedPathCleanup,
     ) -> Result<ManifestFile, String> {
         let manifest_bytes = writer.to_avro_bytes_v2()?;
         let manifest_len = i64::try_from(manifest_bytes.len())
             .map_err(|_| "Iceberg manifest length exceeds i64".to_string())?;
-        let manifest_rel = format!("metadata/manifest-{}.avro", uuid::Uuid::new_v4());
-        let manifest_path = ObjectPath::from(manifest_rel.as_str());
-        let mut manifest_file = writer.into_manifest_file(
-            join_table_uri(self.tx.table_uri(), &manifest_rel, &self.write_path_mode),
-            sequence_number,
-            snapshot_id,
-        )?;
+        let manifest_filename = format!("manifest-{}.avro", uuid::Uuid::new_v4());
+        let manifest_uri = self
+            .put_metadata_artifact(store_ctx, &manifest_filename, manifest_bytes, cleanup)
+            .await?;
+        let mut manifest_file =
+            writer.into_manifest_file(manifest_uri, sequence_number, snapshot_id)?;
         manifest_file.manifest_length = manifest_len;
         manifest_file.first_row_id = first_row_id;
-        store_ctx
-            .prefixed
-            .put(
-                &manifest_path,
-                object_store::PutPayload::from(Bytes::from(manifest_bytes)),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        created_paths.push(manifest_path);
         Ok(manifest_file)
     }
 
@@ -766,7 +803,7 @@ impl<'a> SnapshotProducer<'a> {
         remove_all: bool,
         sequence_number: i64,
         snapshot_id: i64,
-        created_paths: &mut Vec<ObjectPath>,
+        cleanup: &mut CreatedPathCleanup,
     ) -> Result<(Vec<ManifestFile>, RemovedPositionDeletes), String> {
         let replaced = self
             .added_delete_files
@@ -851,7 +888,7 @@ impl<'a> SnapshotProducer<'a> {
                     sequence_number,
                     snapshot_id,
                     None,
-                    created_paths,
+                    cleanup,
                 )
                 .await?,
             );
@@ -866,7 +903,7 @@ impl<'a> SnapshotProducer<'a> {
         removed_data_file_paths: &HashSet<String>,
         sequence_number: i64,
         snapshot_id: i64,
-        created_paths: &mut Vec<ObjectPath>,
+        cleanup: &mut CreatedPathCleanup,
     ) -> Result<(Vec<ManifestFile>, RewriteStats), String> {
         enum PlannedManifest {
             Reuse(ManifestFile),
@@ -1022,7 +1059,7 @@ impl<'a> SnapshotProducer<'a> {
                             sequence_number,
                             snapshot_id,
                             first_row_id,
-                            created_paths,
+                            cleanup,
                         )
                         .await?,
                     );
@@ -1051,10 +1088,7 @@ impl<'a> SnapshotProducer<'a> {
             .clone()
             .ok_or_else(|| "store context not available".to_string())?;
         let mut cleanup = CreatedPathCleanup::new(store_ctx);
-        match self
-            .build_action_commit(update_kind, &mut cleanup.created_paths)
-            .await
-        {
+        match self.build_action_commit(update_kind, &mut cleanup).await {
             Ok(action_commit) => Ok(PreparedSnapshotCommit {
                 action_commit,
                 cleanup,
@@ -1069,7 +1103,7 @@ impl<'a> SnapshotProducer<'a> {
     async fn build_action_commit(
         self,
         update_kind: SnapshotUpdateKind,
-        created_paths: &mut Vec<ObjectPath>,
+        cleanup: &mut CreatedPathCleanup,
     ) -> Result<ActionCommit, String> {
         let removed_data_file_paths = self
             .removed_data_file_paths
@@ -1240,7 +1274,7 @@ impl<'a> SnapshotProducer<'a> {
                 update_kind == SnapshotUpdateKind::Truncate,
                 new_sequence_number,
                 new_snapshot_id,
-                created_paths,
+                cleanup,
             )
             .await?;
         parent_manifest_entries = rewritten_deletes;
@@ -1290,7 +1324,7 @@ impl<'a> SnapshotProducer<'a> {
                     &removed_data_file_paths,
                     new_sequence_number,
                     new_snapshot_id,
-                    created_paths,
+                    cleanup,
                 )
                 .await?;
             parent_manifest_entries = rewritten_manifests;
@@ -1388,7 +1422,7 @@ impl<'a> SnapshotProducer<'a> {
                     new_sequence_number,
                     new_snapshot_id,
                     manifest_first_row_id,
-                    created_paths,
+                    cleanup,
                 )
                 .await?,
             );
@@ -1407,7 +1441,7 @@ impl<'a> SnapshotProducer<'a> {
                     new_sequence_number,
                     new_snapshot_id,
                     None,
-                    created_paths,
+                    cleanup,
                 )
                 .await?,
             );
@@ -1476,20 +1510,10 @@ impl<'a> SnapshotProducer<'a> {
             sequence_number: new_sequence_number,
             first_row_id: self.row_lineage_start_row_id,
         })?;
-        let list_rel = format!("metadata/snap-{}.avro", new_snapshot_id);
-        let list_path = object_store::path::Path::from(list_rel.as_str());
-        store_ctx
-            .prefixed
-            .put(
-                &list_path,
-                object_store::PutPayload::from(Bytes::from(list_bytes)),
-            )
-            .await
-            .map_err(|e| format!("{}", e))?;
-        created_paths.push(list_path);
-
-        let manifest_list_uri =
-            join_table_uri(self.tx.table_uri(), &list_rel, &self.write_path_mode);
+        let list_filename = format!("snap-{new_snapshot_id}.avro");
+        let manifest_list_uri = self
+            .put_metadata_artifact(store_ctx, &list_filename, list_bytes, cleanup)
+            .await?;
 
         let schema_id = if let Some(meta) = &self.manifest_metadata {
             meta.schema_id
@@ -2061,7 +2085,7 @@ mod tests {
             let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 1);
             let producer =
                 SnapshotProducer::new(&transaction, vec![], Some(store_ctx.clone()), None);
-            let mut created_paths = Vec::new();
+            let mut cleanup = CreatedPathCleanup::new(store_ctx.clone());
             let error = producer
                 .rewrite_parent_manifests(
                     &store_ctx,
@@ -2069,12 +2093,13 @@ mod tests {
                     &HashSet::from(["data/missing.parquet".to_string()]),
                     2,
                     11,
-                    &mut created_paths,
+                    &mut cleanup,
                 )
                 .await
                 .expect_err("missing removal path must fail");
             assert!(error.contains("data/missing.parquet"));
-            assert!(created_paths.is_empty());
+            assert!(cleanup.created_paths.is_empty());
+            assert!(cleanup.external_paths.is_empty());
         });
     }
 
@@ -2341,9 +2366,9 @@ mod tests {
             equality.content = DataContentType::EqualityDeletes;
             equality.equality_ids = vec![1];
             writer.add(equality);
-            let mut created_paths = vec![];
+            let mut cleanup = CreatedPathCleanup::new(store_ctx.clone());
             let parent = producer
-                .write_manifest(&store_ctx, writer, 3, 10, None, &mut created_paths)
+                .write_manifest(&store_ctx, writer, 3, 10, None, &mut cleanup)
                 .await
                 .expect("parent manifest");
             let (rewritten, removed) = producer
@@ -2354,10 +2379,11 @@ mod tests {
                     false,
                     4,
                     11,
-                    &mut created_paths,
+                    &mut cleanup,
                 )
                 .await
                 .expect("prune selected deletes");
+            cleanup.disarm();
             assert_eq!(removed.deletion_vectors, 1);
             assert_eq!(removed.position_delete_files, 2);
             assert_eq!(removed.equality_delete_files, 0);
@@ -2924,6 +2950,127 @@ mod tests {
                     );
                 }
             }
+        });
+    }
+
+    #[test]
+    fn snapshot_producer_honors_custom_metadata_location_and_cleans_up() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let table_url = url::Url::parse("s3://bucket/warehouse/table/").expect("table URL");
+            let custom_meta_url =
+                url::Url::parse("s3://bucket/external-meta/").expect("custom meta URL");
+            let base = Arc::new(object_store::memory::InMemory::new());
+            let store_ctx = StoreContext::new(base.clone(), &table_url).expect("store context");
+            let schema = Schema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])
+                .build()
+                .expect("schema");
+            let manifest_meta = ManifestMetadata::new(
+                Arc::new(schema),
+                0,
+                PartitionSpec::unpartitioned_spec(),
+                FormatVersion::V2,
+                ManifestContentType::Data,
+            );
+            let empty_snapshot = SnapshotBuilder::new()
+                .with_snapshot_id(0)
+                .with_sequence_number(0)
+                .with_manifest_list(String::new())
+                .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
+                .with_schema_id(0)
+                .build()
+                .expect("empty snapshot");
+            let transaction = Transaction::new(table_url.to_string(), empty_snapshot, 0);
+            let data_file = DataFile {
+                content: DataContentType::Data,
+                file_path: "s3://bucket/warehouse/table/data/00001.parquet".to_string(),
+                file_format: DataFileFormat::Parquet,
+                partition: vec![],
+                record_count: 2,
+                file_size_in_bytes: 64,
+                block_size_in_bytes: None,
+                column_sizes: HashMap::new(),
+                value_counts: HashMap::new(),
+                null_value_counts: HashMap::new(),
+                nan_value_counts: HashMap::new(),
+                lower_bounds: HashMap::new(),
+                upper_bounds: HashMap::new(),
+                key_metadata: None,
+                split_offsets: vec![],
+                equality_ids: vec![],
+                sort_order_id: None,
+                first_row_id: None,
+                partition_spec_id: 0,
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            };
+            let prepared = SnapshotProducer::new(
+                &transaction,
+                vec![data_file],
+                Some(store_ctx.clone()),
+                Some(manifest_meta),
+            )
+            .with_bootstrap(true)
+            .with_metadata_location(Some(custom_meta_url.clone()))
+            .prepare(SnapshotUpdateKind::FastAppend)
+            .await
+            .expect("prepare snapshot");
+
+            let snapshot = prepared
+                .action_commit()
+                .updates()
+                .iter()
+                .find_map(|update| match update {
+                    TableUpdate::AddSnapshot { snapshot } => Some(snapshot),
+                    _ => None,
+                })
+                .expect("added snapshot");
+            assert!(
+                snapshot
+                    .manifest_list()
+                    .starts_with(custom_meta_url.as_str()),
+                "unexpected manifest list URI: {}",
+                snapshot.manifest_list()
+            );
+            let manifest_list = crate::io::load_manifest_list(&store_ctx, snapshot.manifest_list())
+                .await
+                .expect("load manifest list");
+            assert_eq!(manifest_list.entries().len(), 1);
+            assert!(
+                manifest_list.entries()[0]
+                    .manifest_path
+                    .starts_with(custom_meta_url.as_str()),
+                "unexpected manifest URI: {}",
+                manifest_list.entries()[0].manifest_path
+            );
+
+            // Nothing should be written under <table_url>/metadata/.
+            let default_entries = store_ctx
+                .prefixed
+                .list(Some(&Path::from("metadata")))
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list default metadata");
+            assert!(default_entries.is_empty());
+
+            // Cleanup must delete both the manifest and manifest list from store.base.
+            prepared.cleanup().await;
+            let remaining = base
+                .list(Some(&Path::from("external-meta")))
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list external meta");
+            assert!(remaining.is_empty());
         });
     }
 }

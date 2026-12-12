@@ -787,7 +787,8 @@ impl IcebergRestCatalogProvider {
             .map_err(|error| {
                 if error.status() == Some(reqwest::StatusCode::NOT_FOUND)
                     && let Some(error_type) = error.error_type()
-                    && let Some(not_found) = Self::map_not_found_error(database, table, error_type)
+                    && let Some(not_found) =
+                        Self::map_not_found_error(database, table, error_type, error.message())
                 {
                     return not_found;
                 }
@@ -797,6 +798,9 @@ impl IcebergRestCatalogProvider {
                     quote_name_if_needed(table),
                     self.sanitized_api_error(&error)
                 );
+                if error.status() == Some(reqwest::StatusCode::BAD_REQUEST) {
+                    return CatalogError::InvalidArgument(message);
+                }
                 Self::map_http_status_error(error.status(), message)
             })?;
         if self.options.vended_credentials && access_delegation.is_some() {
@@ -810,20 +814,51 @@ impl IcebergRestCatalogProvider {
         database: &Namespace,
         table: &str,
         error_type: &str,
+        error_message: Option<&str>,
     ) -> Option<CatalogError> {
-        match error_type.trim() {
-            "NoSuchTableException" => Some(CatalogError::NotFound(
+        let table_not_found = || {
+            CatalogError::NotFound(
                 CatalogObject::Table,
                 format!(
                     "{}.{}",
                     quote_namespace_if_needed(database),
                     quote_name_if_needed(table)
                 ),
-            )),
-            "NoSuchNamespaceException" => Some(CatalogError::NotFound(
+            )
+        };
+        let namespace_not_found = || {
+            CatalogError::NotFound(
                 CatalogObject::Namespace,
                 quote_namespace_if_needed(database),
-            )),
+            )
+        };
+        match error_type.trim() {
+            "NoSuchTableException" => Some(table_not_found()),
+            "NoSuchNamespaceException" => Some(namespace_not_found()),
+            "EntityNotFoundException" => {
+                // AWS Glue returns `EntityNotFoundException` for both missing databases
+                // and missing tables. Inspect the earliest standalone entity keyword in the
+                // message so names containing `database` or `table` do not misclassify it.
+                let message = error_message?;
+                let first_keyword = message
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .find_map(|token| {
+                        if token.eq_ignore_ascii_case("database")
+                            || token.eq_ignore_ascii_case("namespace")
+                        {
+                            Some(CatalogObject::Namespace)
+                        } else if token.eq_ignore_ascii_case("table") {
+                            Some(CatalogObject::Table)
+                        } else {
+                            None
+                        }
+                    });
+                match first_keyword {
+                    Some(CatalogObject::Namespace) => Some(namespace_not_found()),
+                    Some(CatalogObject::Table) => Some(table_not_found()),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -1521,7 +1556,7 @@ impl IcebergRestCatalogProvider {
         .await?
         .map(|response| response.inner)
         .map_err(|e| match e.status().map(|status| status.as_u16()) {
-            Some(405 | 501) => CatalogError::NotSupported("get view".to_string()),
+            Some(405 | 406 | 501) => CatalogError::NotSupported("get view".to_string()),
             Some(404) => CatalogError::NotFound(
                 CatalogObject::View,
                 format!(
@@ -1594,7 +1629,7 @@ impl IcebergRestCatalogProvider {
                     Some(400) => CatalogError::CommitRejected(message),
                     Some(401) => CatalogError::Unauthorized(message),
                     Some(403) => CatalogError::Forbidden(message),
-                    Some(405 | 501) => CatalogError::NotSupported(message),
+                    Some(405 | 406 | 501) => CatalogError::NotSupported(message),
                     Some(429) => CatalogError::RateLimited(message),
                     _ => CatalogError::External(message),
                 }
@@ -2100,14 +2135,15 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 // which applies the canonical if_exists handling below.
                 Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
                 // The views endpoint is optional in the Iceberg REST spec, so a catalog
-                // that does not implement it answers 405 or 501. There are then no views
+                // that does not implement it answers 405, 406, or 501. There are then no views
                 // to cascade, so tolerate it and continue to the namespace drop. The tables
                 // endpoint is mandatory, so the list_tables arm above does not tolerate these
-                // statuses and a 405 or 501 there is surfaced as a genuine failure.
+                // statuses and a 405, 406, or 501 there is surfaced as a genuine failure.
                 Err(e)
                     if matches!(
                         e.status(),
                         Some(reqwest::StatusCode::METHOD_NOT_ALLOWED)
+                            | Some(reqwest::StatusCode::NOT_ACCEPTABLE)
                             | Some(reqwest::StatusCode::NOT_IMPLEMENTED)
                     ) => {}
                 Err(e) => {
@@ -3043,7 +3079,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     if error.status() == Some(reqwest::StatusCode::NOT_FOUND)
                         && let Some(error_type) = error.error_type()
                         && let Some(not_found) =
-                            Self::map_not_found_error(database, table, error_type)
+                            Self::map_not_found_error(database, table, error_type, error.message())
                     {
                         return Err(not_found);
                     }
@@ -3226,8 +3262,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             })
             .await?
             .map(|response| response.inner)
-            .map_err(|e| {
-                Self::map_http_status_error(e.status(), format!("Failed to create view: {e}"))
+            .map_err(|e| match e.status().map(|status| status.as_u16()) {
+                Some(405 | 406 | 501) => CatalogError::NotSupported("create view".to_string()),
+                _ => Self::map_http_status_error(e.status(), format!("Failed to create view: {e}")),
             })?;
 
         Self::load_view_result_to_status(&self.name, database, view, result)
@@ -3255,6 +3292,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 e if matches!(
                     e.status(),
                     Some(reqwest::StatusCode::METHOD_NOT_ALLOWED)
+                        | Some(reqwest::StatusCode::NOT_ACCEPTABLE)
                         | Some(reqwest::StatusCode::NOT_IMPLEMENTED)
                 ) =>
                 {
@@ -3302,6 +3340,18 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         {
             Ok(_) => Ok(()),
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
+            Err(e)
+                if matches!(
+                    e.status(),
+                    Some(
+                        reqwest::StatusCode::METHOD_NOT_ALLOWED
+                            | reqwest::StatusCode::NOT_ACCEPTABLE
+                            | reqwest::StatusCode::NOT_IMPLEMENTED
+                    )
+                ) =>
+            {
+                Err(CatalogError::NotSupported("drop view".to_string()))
+            }
             Err(e) => Err(Self::map_http_status_error(
                 e.status(),
                 format!("Failed to drop view: {e}"),
@@ -4169,17 +4219,35 @@ mod tests {
 
     #[tokio::test]
     async fn replacement_stages_only_a_genuine_missing_table() {
-        for (status, error_type, stages) in [
-            (404, "NoSuchTableException", true),
-            (404, "NoSuchNamespaceException", false),
-            (404, "NotFoundException", false),
-            (403, "ForbiddenException", false),
-            (503, "ServiceUnavailableException", false),
+        for (status, error_type, error_message, stages) in [
+            (404, "NoSuchTableException", "test failure", true),
+            (
+                404,
+                "EntityNotFoundException",
+                "Table table1 not found.",
+                true,
+            ),
+            (
+                404,
+                "EntityNotFoundException",
+                "Database db1 not found.",
+                false,
+            ),
+            (
+                404,
+                "EntityNotFoundException",
+                "Catalog 123 not found.",
+                false,
+            ),
+            (404, "NoSuchNamespaceException", "test failure", false),
+            (404, "NotFoundException", "test failure", false),
+            (403, "ForbiddenException", "test failure", false),
+            (503, "ServiceUnavailableException", "test failure", false),
         ] {
             for replace_only in [false, true] {
                 let context = TestContext::new(Some("rest")).await;
                 Mock::given(method("GET")).and(path("/v1/namespaces/db1/tables/table1"))
-                    .respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({"error":{"code":status,"type":error_type,"message":"test failure"}})))
+                    .respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({"error":{"code":status,"type":error_type,"message":error_message}})))
                     .mount(&context.server).await;
                 let mut response = create_table_response_with_access_session_hints();
                 response
@@ -4781,18 +4849,271 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_views_unsupported_endpoint() {
+        for status in [405, 406, 501] {
+            let ctx = TestContext::new(None).await;
+
+            Mock::given(method("GET"))
+                .and(path(ctx.path("/namespaces/ns1/views")))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&ctx.server)
+                .await;
+
+            let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+            let error = ctx.catalog.list_views(&namespace).await.unwrap_err();
+
+            assert!(matches!(error, CatalogError::NotSupported(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_view_unsupported_406() {
         let ctx = TestContext::new(None).await;
 
         Mock::given(method("GET"))
-            .and(path(ctx.path("/namespaces/ns1/views")))
-            .respond_with(ResponseTemplate::new(405))
+            .and(path(ctx.path("/namespaces/ns1/views/v1")))
+            .respond_with(ResponseTemplate::new(406))
             .mount(&ctx.server)
             .await;
 
         let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
-        let error = ctx.catalog.list_views(&namespace).await.unwrap_err();
+        let error = ctx.catalog.get_view(&namespace, "v1").await.unwrap_err();
 
         assert!(matches!(error, CatalogError::NotSupported(_)));
+    }
+
+    #[tokio::test]
+    async fn test_get_table_glue_rest_error_mapping() {
+        let ctx = TestContext::new(None).await;
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1/tables/missing")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 404,
+                    "type": "EntityNotFoundException",
+                    "message": "Table missing not found."
+                }
+            })))
+            .mount(&ctx.server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1/tables/database")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 404,
+                    "type": "EntityNotFoundException",
+                    "message": "Table database not found."
+                }
+            })))
+            .mount(&ctx.server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/missingdb/tables/table")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 404,
+                    "type": "EntityNotFoundException",
+                    "message": "Database missingdb not found."
+                }
+            })))
+            .mount(&ctx.server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/missingns/tables/t1")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 404,
+                    "type": "EntityNotFoundException",
+                    "message": "Namespace missingns not found."
+                }
+            })))
+            .mount(&ctx.server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1/tables/opaque")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 404,
+                    "type": "EntityNotFoundException",
+                    "message": "Catalog 123 not found."
+                }
+            })))
+            .mount(&ctx.server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1%1Ftbl1/tables/snapshots")))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "type": "IllegalArgumentException",
+                    "message": "Invalid namespace name."
+                }
+            })))
+            .mount(&ctx.server)
+            .await;
+
+        let db1 = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let missing_err = ctx.catalog.get_table(&db1, "missing").await.unwrap_err();
+        assert!(matches!(
+            missing_err,
+            CatalogError::NotFound(CatalogObject::Table, _)
+        ));
+
+        let table_named_db_err = ctx.catalog.get_table(&db1, "database").await.unwrap_err();
+        assert!(matches!(
+            table_named_db_err,
+            CatalogError::NotFound(CatalogObject::Table, _)
+        ));
+
+        let missing_db = Namespace::try_from(vec!["missingdb".to_string()]).unwrap();
+        let missing_db_err = ctx
+            .catalog
+            .get_table(&missing_db, "table")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            missing_db_err,
+            CatalogError::NotFound(CatalogObject::Namespace, _)
+        ));
+
+        let missing_ns = Namespace::try_from(vec!["missingns".to_string()]).unwrap();
+        let missing_ns_err = ctx.catalog.get_table(&missing_ns, "t1").await.unwrap_err();
+        assert!(matches!(
+            missing_ns_err,
+            CatalogError::NotFound(CatalogObject::Namespace, _)
+        ));
+
+        let opaque_err = ctx.catalog.get_table(&db1, "opaque").await.unwrap_err();
+        assert!(matches!(opaque_err, CatalogError::External(_)));
+
+        let nested = Namespace::try_from(vec!["db1".to_string(), "tbl1".to_string()]).unwrap();
+        let invalid_err = ctx
+            .catalog
+            .get_table(&nested, "snapshots")
+            .await
+            .unwrap_err();
+        assert!(matches!(invalid_err, CatalogError::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn test_view_mutations_unsupported_endpoints() {
+        for status in [405, 406, 501] {
+            let ctx = TestContext::new(None).await;
+            let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+
+            Mock::given(method("POST"))
+                .and(path(ctx.path("/namespaces/ns1/views")))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&ctx.server)
+                .await;
+
+            Mock::given(method("DELETE"))
+                .and(path(ctx.path("/namespaces/ns1/views/v1")))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&ctx.server)
+                .await;
+
+            let create_err = ctx
+                .catalog
+                .create_view(
+                    &namespace,
+                    "v1",
+                    CreateViewOptions {
+                        columns: vec![],
+                        definition: "SELECT 1".to_string(),
+                        if_not_exists: false,
+                        replace: false,
+                        comment: None,
+                        properties: vec![],
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(create_err, CatalogError::NotSupported(_)));
+
+            let drop_err = ctx
+                .catalog
+                .drop_view(&namespace, "v1", DropViewOptions { if_exists: false })
+                .await
+                .unwrap_err();
+            assert!(matches!(drop_err, CatalogError::NotSupported(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_replace_view_unsupported_406() {
+        let ctx = TestContext::new(None).await;
+        let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/ns1/views/v1"),
+            serde_json::json!({
+                "metadata-location": "s3://bucket/ns1/v1/metadata/v1.metadata.json",
+                "metadata": {
+                    "view-uuid": "11111111-1111-1111-1111-111111111111",
+                    "format-version": 1,
+                    "location": "s3://bucket/ns1/v1",
+                    "current-version-id": 1,
+                    "versions": [{
+                        "version-id": 1,
+                        "schema-id": 0,
+                        "timestamp-ms": 1700000000000_i64,
+                        "summary": {},
+                        "representations": [{
+                            "type": "sql",
+                            "sql": "SELECT 1 AS x",
+                            "dialect": "spark"
+                        }],
+                        "default-namespace": ["ns1"]
+                    }],
+                    "version-log": [{
+                        "timestamp-ms": 1700000000000_i64,
+                        "version-id": 1
+                    }],
+                    "schemas": [{
+                        "type": "struct",
+                        "schema-id": 0,
+                        "fields": [{
+                            "id": 1,
+                            "name": "x",
+                            "required": false,
+                            "type": "int"
+                        }]
+                    }],
+                    "properties": {}
+                }
+            }),
+        )
+        .await;
+
+        Mock::given(method("POST"))
+            .and(path(ctx.path("/namespaces/ns1/views/v1")))
+            .respond_with(ResponseTemplate::new(406))
+            .mount(&ctx.server)
+            .await;
+
+        let err = ctx
+            .catalog
+            .create_view(
+                &namespace,
+                "v1",
+                CreateViewOptions {
+                    columns: vec![],
+                    definition: "SELECT 2 AS x".to_string(),
+                    if_not_exists: false,
+                    replace: true,
+                    comment: None,
+                    properties: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotSupported(_)));
     }
 
     async fn test_drop_database_impl(name: Option<&str>) {
@@ -5050,41 +5371,43 @@ mod tests {
     async fn test_drop_database_cascade_tolerates_unimplemented_views_endpoint_impl(
         name: Option<&str>,
     ) {
-        let ctx = TestContext::new(name).await;
-        let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
-
-        ctx.mock_get_json(
-            &ctx.path("/namespaces/ns1/tables"),
-            serde_json::json!({ "identifiers": [] }),
-        )
-        .await;
-
-        // A catalog without a views endpoint may answer 501 instead of 405, which
+        // A catalog without a views endpoint may answer 406 or 501 instead of 405, which
         // must also be tolerated so the cascade still drops the namespace.
-        Mock::given(method("GET"))
-            .and(path(ctx.path("/namespaces/ns1/views").as_str()))
-            .respond_with(ResponseTemplate::new(501))
-            .mount(&ctx.server)
-            .await;
+        for status in [406, 501] {
+            let ctx = TestContext::new(name).await;
+            let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
 
-        Mock::given(method("DELETE"))
-            .and(path(ctx.path("/namespaces/ns1").as_str()))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(1)
-            .mount(&ctx.server)
-            .await;
-
-        let result = ctx
-            .catalog
-            .drop_database(
-                &namespace,
-                DropDatabaseOptions {
-                    if_exists: false,
-                    cascade: true,
-                },
+            ctx.mock_get_json(
+                &ctx.path("/namespaces/ns1/tables"),
+                serde_json::json!({ "identifiers": [] }),
             )
             .await;
-        assert!(result.is_ok());
+
+            Mock::given(method("GET"))
+                .and(path(ctx.path("/namespaces/ns1/views").as_str()))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&ctx.server)
+                .await;
+
+            Mock::given(method("DELETE"))
+                .and(path(ctx.path("/namespaces/ns1").as_str()))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+
+            let result = ctx
+                .catalog
+                .drop_database(
+                    &namespace,
+                    DropDatabaseOptions {
+                        if_exists: false,
+                        cascade: true,
+                    },
+                )
+                .await;
+            assert!(result.is_ok(), "status={status}");
+        }
     }
 
     #[tokio::test]
