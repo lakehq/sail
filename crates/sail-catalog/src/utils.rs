@@ -93,6 +93,26 @@ pub fn split_fqn_table(table: &[String]) -> CatalogResult<(&str, Namespace, &str
     Ok((catalog.as_str(), database, name.as_str()))
 }
 
+/// Resolve a second registration for the PURGE overlap check only. Never use
+/// this fallback to choose a deletion target.
+pub fn resolve_purge_reference(location: &str) -> CatalogResult<Option<std::path::PathBuf>> {
+    // An empty file source scans the current working directory.
+    let location = if location.is_empty() { "." } else { location };
+    resolve_local_table_dir(location, "DROP TABLE PURGE").or_else(|error| {
+        // A non-local file authority may be unsupported on this platform.
+        // Protect the corresponding local path if it could alias the target.
+        if let Ok(mut url) = url::Url::parse(location)
+            && url.scheme() == "file"
+            && url.host_str().is_some()
+            && url.set_host(None).is_ok()
+            && let Ok(path) = url.to_file_path()
+        {
+            return Ok(Some(path));
+        }
+        Err(error)
+    })
+}
+
 pub fn get_property(properties: &HashMap<String, String>, key: &str) -> Option<String> {
     properties
         .iter()
@@ -142,24 +162,4 @@ pub fn resolve_local_table_dir(
         CatalogError::External(format!("{operation} cannot resolve table location: {e}"))
     })?;
     Ok(Some(cwd.join(path)))
-}
-
-/// Resolve a second registration for the PURGE overlap check only. Never use
-/// this fallback to choose a deletion target.
-pub fn resolve_purge_reference(location: &str) -> CatalogResult<Option<std::path::PathBuf>> {
-    // An empty file source scans the current working directory.
-    let location = if location.is_empty() { "." } else { location };
-    resolve_local_table_dir(location, "DROP TABLE PURGE").or_else(|error| {
-        // A non-local file authority may be unsupported on this platform.
-        // Protect the corresponding local path if it could alias the target.
-        if let Ok(mut url) = url::Url::parse(location)
-            && url.scheme() == "file"
-            && url.host_str().is_some()
-            && url.set_host(None).is_ok()
-            && let Ok(path) = url.to_file_path()
-        {
-            return Ok(Some(path));
-        }
-        Err(error)
-    })
 }
