@@ -1007,6 +1007,93 @@ def test_truncate_rejects_invalid_boolean_partitions(spark, managed_db, tmp_path
         spark.conf.set(setting, previous)
 
 
+@pytest.mark.parametrize(
+    ("data_type", "value", "literal", "remaining"),
+    [
+        ("INT", "1", "1.5", 2),
+        ("INT", "-1", " -1.9 ", 2),
+        ("INT", "1", "invalid", 1),
+        ("TINYINT", "1", "257", 1),
+        ("SMALLINT", "1", "65537", 1),
+        ("BIGINT", "1", "9223372036854775808", 1),
+        ("DECIMAL(5,2)", "1.23", "1234.1", 1),
+        ("DATE", "DATE '2001-02-01'", "2001-02-29", 1),
+        ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ '2001-02-01 00:01:03'", "2001-02-29 00:00:00", 1),
+        ("TIMESTAMP", "TIMESTAMP '2001-02-01 00:01:03'", "2001-02-29 00:00:00", 1),
+        ("TIME", "TIME '01:02:03'", "invalid", 1),
+    ],
+)
+def test_truncate_legacy_partition_casts(spark, managed_db, tmp_path, data_type, value, literal, remaining):
+    table = f"{managed_db}.typed"
+    path = tmp_path / "warehouse" / "typed"
+    spark.sql(f"CREATE TABLE {table} (id INT, p {data_type}) USING parquet PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, {value}), (2, NULL)")
+    before = {p: p.read_bytes() for p in path.rglob("*.parquet")}
+    assert len(before) == 2
+    truncate = f"TRUNCATE TABLE {table} PARTITION (p='{literal}')"
+    setting = "spark.sql.storeAssignmentPolicy"
+    previous = spark.conf.get(setting)
+    try:
+        for policy in ["ANSI", "STRICT"]:
+            spark.conf.set(setting, policy)
+            with pytest.raises(Exception, match=r"(?i)cast|invalid timestamp"):
+                spark.sql(truncate).collect()
+            assert {p: p.read_bytes() for p in path.rglob("*.parquet")} == before
+
+        spark.conf.set(setting, "LEGACY")
+        spark.sql(truncate)
+        assert spark.sql(f"SELECT id FROM {table}").collect() == [(remaining,)]
+        files = list(path.rglob("*.parquet"))
+        assert len(files) == 1
+        assert files[0].read_bytes() == before[files[0]]
+        assert pq.ParquetFile(files[0]).read()["id"].to_pylist() == [remaining]
+    finally:
+        spark.conf.set(setting, previous)
+
+
+@pytest.mark.parametrize(
+    ("data_type", "literal"),
+    [("INTERVAL YEAR TO MONTH", "1-2"), ("INTERVAL DAY TO SECOND", "1 01:02:03")],
+)
+def test_truncate_legacy_interval_partitions(spark, managed_db, data_type, literal):
+    table = f"{managed_db}.spans"
+    spark.sql(f"CREATE TABLE {table} (id INT, p {data_type}) USING parquet PARTITIONED BY (p)")
+    qualifier = data_type.removeprefix("INTERVAL ")
+    spark.sql(f"INSERT INTO {table} VALUES (1, INTERVAL '{literal}' {qualifier}), (2, NULL)")
+    setting = "spark.sql.storeAssignmentPolicy"
+    previous = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, "LEGACY")
+        for invalid in ["invalid", "%31" + literal[1:]]:
+            with pytest.raises(Exception, match=r"(?i)interval"):
+                spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='{invalid}')").collect()
+        assert spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == [(1,), (2,)]
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='{literal}')")
+        assert spark.sql(f"SELECT id FROM {table}").collect() == [(2,)]
+    finally:
+        spark.conf.set(setting, previous)
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_truncate_legacy_assignment_policy(spark, managed_db, fmt):
+    table = f"{managed_db}.typed"
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING {fmt} PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (11, 1), (22, 2), (33, NULL)")
+    setting = "spark.sql.storeAssignmentPolicy"
+    previous = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, "LEGACY")
+        with pytest.raises(Exception, match=r"(?i)cast"):
+            spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='__HIVE_DEFAULT_PARTITION__')").collect()
+        assert spark.table(table).orderBy("id").collect() == [(11, 1), (22, 2), (33, None)]
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='1.5')")
+        assert spark.table(table).orderBy("id").collect() == [(22, 2), (33, None)]
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='invalid')")
+        assert spark.table(table).collect() == [(22, 2)]
+    finally:
+        spark.conf.set(setting, previous)
+
+
 def test_static_boolean_partition_assignment_policy(spark, managed_db):
     table = f"{managed_db}.flags"
     spark.sql(f"CREATE TABLE {table} (id INT, p BOOLEAN) USING parquet PARTITIONED BY (p)")

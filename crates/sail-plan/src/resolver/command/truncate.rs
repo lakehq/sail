@@ -22,6 +22,7 @@ use sail_logical_plan::barrier::BarrierNode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::command::insert::StaticPartitionOperation;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -298,7 +299,13 @@ impl PlanResolver<'_> {
             }
             let field = col_status.field();
             let scalar = self
-                .resolve_static_partition_value(value_expr, &field, true, state)
+                .resolve_static_partition_value(
+                    value_expr,
+                    &field,
+                    true,
+                    StaticPartitionOperation::Truncate,
+                    state,
+                )
                 .await?;
             let hive_val = if scalar.is_null() {
                 None
@@ -371,7 +378,13 @@ impl PlanResolver<'_> {
             }
             let (qualifier, field) = input_schema.qualified_field(idx);
             let scalar = self
-                .resolve_static_partition_value(value_expr, field.as_ref(), false, state)
+                .resolve_static_partition_value(
+                    value_expr,
+                    field.as_ref(),
+                    false,
+                    StaticPartitionOperation::Truncate,
+                    state,
+                )
                 .await?;
             let col_expr = col(Column::new(qualifier.cloned(), field.name().clone()));
             let condition = if scalar.is_null() {
