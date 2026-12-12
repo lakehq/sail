@@ -1168,6 +1168,68 @@ def test_clone_stats_columns_use_logical_schema(spark, tmp_path):
     assert [tuple(r) for r in spark.sql(f"SELECT id, s.x, s.b, b, p FROM {dest}").collect()] == [(1, 2, True, False, 4)]
 
 
+# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L840-L910
+@pytest.mark.parametrize(
+    ("override", "select_id"),
+    [
+        ("ID,ARR.element.X,M.value.X,M.key", True),
+        ("id,arr.element,arr.element.x,m.key,m.key", True),
+        ("arr.element,m.value,m.key", False),
+        ("s.a.element.value.y,s.a.element.key", False),
+        ("s,s.a.element.value.y", False),
+    ],
+)
+def test_clone_stats_columns_in_collections(spark, tmp_path, override, select_id):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    key = "delta.dataSkippingStatsColumns"
+    inherited = "id,arr.element.x,m.value.x,m.key"
+    spark.sql(
+        f"CREATE TABLE {source} (id INT, arr ARRAY<STRUCT<x:INT>>, m MAP<STRING,STRUCT<x:INT>>, "
+        "s STRUCT<a:ARRAY<MAP<STRING,STRUCT<y:INT>>>>) USING DELTA "
+        f"TBLPROPERTIES ('{key}'='{inherited}')"
+    )
+    spark.sql(
+        f"INSERT INTO {source} VALUES (1, array(named_struct('x', 2)), map('a', named_struct('x', 3)), "
+        "named_struct('a', array(map('b', named_struct('y', 4)))))"
+    )
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+    assert _effective(tmp_path / "dest", "metaData")["configuration"][key] == inherited
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('{key}'='{override}')")
+    assert _effective(tmp_path / "dest", "metaData")["configuration"][key] == override
+    spark.sql(f"INSERT INTO {dest} VALUES (5, NULL, NULL, NULL)")
+    stats = json.loads(_effective(tmp_path / "dest", "add")["stats"])
+    assert stats["numRecords"] == 1
+    # Spark validates element/key/value paths without collecting statistics for their values.
+    for metric, value in [("minValues", 5), ("maxValues", 5), ("nullCount", 0)]:
+        assert stats.get(metric, {}) == ({"id": value} if select_id else {})
+    assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 5]
+
+
+def test_clone_rejects_invalid_stats_columns_in_collections(spark, tmp_path):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    spark.sql(f"CREATE TABLE {source} (id INT, a ARRAY<STRUCT<x:INT>>, m MAP<STRING,STRUCT<x:INT>>) USING DELTA")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+    before = _tree(tmp_path / "dest")
+    for path, error in [
+        ("a.ELEMENT.x", "DELTA_INCORRECT_ARRAY_ACCESS_BY_NAME"),
+        ("a.x", "DELTA_INCORRECT_ARRAY_ACCESS_BY_NAME"),
+        ("m.Key", "DELTA_FOUND_MAP_TYPE_COLUMN"),
+        ("m.VALUE.x", "DELTA_FOUND_MAP_TYPE_COLUMN"),
+        ("m.x", "DELTA_FOUND_MAP_TYPE_COLUMN"),
+        ("a.element.missing", "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA"),
+        ("m.key.x", "DELTA_COLUMN_PATH_NOT_NESTED"),
+        ("m.value.x.bad", "DELTA_COLUMN_PATH_NOT_NESTED"),
+        ("a", "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE"),
+        ("m", "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE"),
+        ("a.element.x,a.element.x", "DELTA_DUPLICATE_DATA_SKIPPING_COLUMNS"),
+    ]:
+        with pytest.raises(PySparkException, match=error):
+            spark.sql(
+                f"REPLACE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('delta.dataSkippingStatsColumns'='{path}')"
+            ).collect()
+        assert _tree(tmp_path / "dest") == before
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize(
     ("inherited", "override"),
