@@ -26,10 +26,10 @@ use crate::ast::keywords::{
     Lazy, Like, Limit, Lines, Lite, Load, Local, Location, Map, Matched, Merge, Name, Namespace,
     Namespaces, No, Noscan, Not, Null, On, Optimize, Options, Or, Outputformat, Overwrite,
     Partition, Partitioned, Partitions, Properties, Purge, Recover, Refresh, Rename, Replace,
-    Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas, Serde, Serdeproperties, Set, Shallow, Show,
-    Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target, Tblproperties, Temp,
-    Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset, Update, Use, User,
-    Using, Vacuum, Values, Verbose, View, Views, When, With, Zone, Zorder,
+    Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas, Serde, Serdeproperties, Set,
+    Shallow, Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target,
+    Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset,
+    Update, Use, User, Using, Vacuum, Values, Verbose, View, Views, When, With, Zone, Zorder,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
