@@ -8,8 +8,12 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err, not_impl_err};
+use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use sail_common_datafusion::schema_evolution::{
+    StructFieldMatching, cast_array_with_schema_evolution,
+};
 
 use super::files::{partition_value, unified_partition_type};
 use crate::datasource::type_converter::iceberg_type_to_arrow;
@@ -293,12 +297,12 @@ impl<'a> PositionDeletesProjection<'a> {
                     }
                     POS_DELETE_ROW_COL => {
                         if let Some(col) = batch.column_by_name(POS_DELETE_ROW_COL) {
-                            if col.data_type() == field.data_type() {
-                                Arc::clone(col)
-                            } else {
-                                cast(col, field.data_type())
-                                    .unwrap_or_else(|_| new_null_array(field.data_type(), num_rows))
-                            }
+                            cast_array_with_schema_evolution(
+                                col,
+                                field,
+                                &DEFAULT_CAST_OPTIONS,
+                                StructFieldMatching::FieldId,
+                            )?
                         } else {
                             new_null_array(field.data_type(), num_rows)
                         }
@@ -310,6 +314,10 @@ impl<'a> PositionDeletesProjection<'a> {
                     "spec_id" => Arc::new(Int32Array::from(vec![file.partition_spec_id; num_rows])),
                     "delete_file_path" => {
                         Arc::new(StringArray::from(vec![file.file_path.as_str(); num_rows]))
+                    }
+                    // A v3 table can still reference v2 Parquet deletes without a DV blob.
+                    "content_offset" | "content_size_in_bytes" => {
+                        new_null_array(field.data_type(), num_rows)
                     }
                     other => {
                         return exec_err!(
