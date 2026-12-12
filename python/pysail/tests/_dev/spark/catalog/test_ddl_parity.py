@@ -552,10 +552,18 @@ def test_purge_preserves_files_inside_another_table(spark, managed_db, tmp_path,
         spark.sql(f"DROP DATABASE IF EXISTS {other} CASCADE")
 
 
-def test_purge_respects_iceberg_gc_disabled(spark, managed_db):
+@pytest.mark.parametrize("via_alias", [False, True])
+def test_purge_respects_iceberg_gc_disabled(spark, managed_db, tmp_path, via_alias):
     table = f"{managed_db}.protected"
-    spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg TBLPROPERTIES ('gc.enabled'='false')")
+    root = tmp_path / "warehouse" / "protected"
+    properties = "" if via_alias else "TBLPROPERTIES ('gc.enabled'='false')"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg {properties}")
     spark.sql(f"INSERT INTO {table} VALUES (1)")
+    if via_alias:
+        alias = f"{managed_db}.other"
+        spark.sql(f"CREATE TABLE {alias} USING iceberg LOCATION '{_escape(root)}'")
+        spark.sql(f"ALTER TABLE {alias} SET TBLPROPERTIES ('gc.enabled'='false')")
+        spark.sql(f"DROP TABLE {alias}")
     with pytest.raises(Exception, match="GC is disabled"):
         spark.sql(f"DROP TABLE {table} PURGE").collect()
     assert spark.table(table).collect() == [(1,)]

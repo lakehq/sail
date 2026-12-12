@@ -795,29 +795,14 @@ impl CatalogProvider for MemoryCatalogProvider {
                 Some(TableKind::Table {
                     is_external: false,
                     location: Some(location),
-                    format,
-                    properties,
                     ..
-                }) if purge => {
-                    if format.eq_ignore_ascii_case("iceberg")
-                        && properties.iter().any(|(key, value)| {
-                            key == "gc.enabled" && !value.eq_ignore_ascii_case("true")
-                        })
-                    {
-                        return Err(CatalogError::InvalidArgument(
-                            "Cannot purge Iceberg table: GC is disabled".into(),
-                        ));
-                    }
-                    Some(
-                        resolve_local_table_dir(location, "DROP TABLE PURGE")?.ok_or_else(
-                            || {
-                                CatalogError::NotSupported(format!(
-                                    "DROP TABLE PURGE for non-local table location: {location}"
-                                ))
-                            },
-                        )?,
-                    )
-                }
+                }) if purge => Some(
+                    resolve_local_table_dir(location, "DROP TABLE PURGE")?.ok_or_else(|| {
+                        CatalogError::NotSupported(format!(
+                            "DROP TABLE PURGE for non-local table location: {location}"
+                        ))
+                    })?,
+                ),
                 _ => None,
             };
             let Some(dir) = dir else {

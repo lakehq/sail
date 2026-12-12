@@ -874,14 +874,25 @@ impl CatalogCommand {
                 )?
             }
             CatalogCommand::DropTable { table, options } => {
-                // Gate the pre-drop lookup on an active listing cache so default
+                let (provider, ns, name) = manager.resolve_object(&table)?;
+                // Local managed tables can change through a second registration. Validate
+                // the current Iceberg metadata before authorizing a filesystem purge.
+                if options.purge && provider.is_session_local() {
+                    match provider.get_table(&ns, &name).await {
+                        Ok(status) => validate_local_purge(ctx, &status.kind).await?,
+                        Err(CatalogError::NotFound(_, _)) if options.if_exists => {
+                            return Ok(display.bools().to_record_batch(vec![true])?);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                // Gate remote pre-drop lookups on an active listing cache so default
                 // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
                 // Use `get_table` (not `get_table_or_view`) so a temporary view of the same name
                 // does not shadow the catalog table that `drop_table` actually drops. Run the
                 // drop, listing-cache guard, and vended-credential eviction in a
                 // completion-preserving task whenever either is active so caller cancellation
                 // cannot release the guard prematurely or skip credential eviction.
-                let (provider, ns, name) = manager.resolve_object(&table)?;
                 let cache_scope = ListingCacheScope::resolve(ctx);
                 let cred_eviction =
                     prepare_table_storage_credentials_eviction(ctx, manager, &table);
@@ -1865,6 +1876,37 @@ async fn prepare_create_table_storage_metadata(
         iceberg_publication,
         cleanup_guard,
     }))
+}
+
+async fn validate_local_purge(ctx: &TaskContext, kind: &TableKind) -> CatalogResult<()> {
+    let TableKind::Table {
+        format,
+        is_external: false,
+        location: Some(location),
+        ..
+    } = kind
+    else {
+        return Ok(());
+    };
+    if !format.eq_ignore_ascii_case("iceberg") {
+        return Ok(());
+    }
+    let metadata = ctx
+        .extension::<DataSourceRegistry>()?
+        .get_lake_source(format)?
+        .infer_table_metadata(ctx, location, None, None, TableMetadataRequest::Properties)
+        .await?
+        .ok_or_else(|| CatalogError::InvalidArgument("Cannot verify Iceberg GC policy".into()))?;
+    if metadata
+        .properties
+        .iter()
+        .any(|(key, value)| key == "gc.enabled" && !value.eq_ignore_ascii_case("true"))
+    {
+        return Err(CatalogError::InvalidArgument(
+            "Cannot purge Iceberg table: GC is disabled".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Read the current definition for SHOW CREATE and CREATE TABLE LIKE. A path write can
