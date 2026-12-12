@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, StructArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::logical_expr::{Accumulator, Signature, Volatility};
-use datafusion_common::Result;
+use datafusion_common::{Result, internal_err};
 use datafusion_expr::AggregateUDFImpl;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 
@@ -50,7 +50,15 @@ impl AggregateUDFImpl for PySparkBatchCollectorUDF {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        get_struct_array_type(&self.input_types, &self.input_names)
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, _arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(
+            self.name(),
+            get_struct_array_type(&self.input_types, &self.input_names)?,
+            true,
+        )))
     }
 
     fn accumulator(&self, _acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {

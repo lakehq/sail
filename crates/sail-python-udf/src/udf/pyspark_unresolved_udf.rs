@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion::arrow::datatypes::DataType;
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::Result;
 use datafusion_common::internal_err;
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use sail_common::spec;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -73,8 +77,14 @@ impl ScalarUDFImpl for PySparkUnresolvedUDF {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
         match &self.output_type {
-            Some(t) => Ok(t.clone()),
+            Some(t) => Ok(Arc::new(Field::new(self.name(), t.clone(), true))),
             None => internal_err!(
                 "unresolved UDF {} has no scalar return type; \
                  dynamic-return UDTFs must be resolved during query analysis before scalar use",

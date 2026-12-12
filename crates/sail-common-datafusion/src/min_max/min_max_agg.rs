@@ -9,22 +9,22 @@ use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::mem::{size_of, size_of_val};
 use std::ops::Deref;
+use std::sync::Arc;
 
 use arrow::array::{ArrayRef, ArrowPrimitiveType, downcast_primitive};
 use arrow::datatypes::{DataType, FieldRef, Float16Type, Float32Type, Float64Type};
-use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::function::AccumulatorArgs;
 use datafusion_expr::{
     Accumulator, AggregateUDFImpl, DistinctHandling, GroupsAccumulator, SetMonotonicity, Signature,
-    StatisticsArgs, Volatility, udaf_default_return_field,
+    StatisticsArgs, Volatility,
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use datafusion_physical_expr::expressions;
 
 use crate::float_semantics::{float_gt, float_lt};
-use crate::metadata::type_metadata;
+use crate::metadata::field_with_type_metadata;
 use crate::min_max::common::{MaxAccumulator, MinAccumulator, MinMaxValue};
 use crate::min_max::min_max_bytes::MinMaxBytesAccumulator;
 use crate::min_max::min_max_struct::MinMaxStructAccumulator;
@@ -267,9 +267,15 @@ impl FromColumnStatistics for Max {
 /// Returns the field of the result of `min` or `max`. The result has the type of the argument,
 /// so it keeps the metadata of the argument field, such as an extension type.
 fn min_max_return_field(func: &impl AggregateUDFImpl, arg_fields: &[FieldRef]) -> Result<FieldRef> {
-    let field = udaf_default_return_field(func, arg_fields)?;
+    let [arg] = arg_fields else {
+        return plan_err!(
+            "{} was called with {} arguments. It requires only 1.",
+            func.name(),
+            arg_fields.len()
+        );
+    };
     // Keep only the type metadata of the argument; see `type_metadata`.
-    Ok(type_metadata(&FieldMetadata::from(arg_fields[0].as_ref())).add_to_field_ref(field))
+    Ok(Arc::new(field_with_type_metadata(func.name(), arg, true)))
 }
 
 impl AggregateUDFImpl for Max {
@@ -282,8 +288,8 @@ impl AggregateUDFImpl for Max {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        Ok(arg_types[0].to_owned())
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
@@ -496,8 +502,8 @@ impl AggregateUDFImpl for Min {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        Ok(arg_types[0].to_owned())
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
@@ -914,8 +920,6 @@ impl<T: PartialOrd> MovingMax<T> {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
-    use std::sync::Arc;
-
     use arrow::array::{
         Array, AsArray, DictionaryArray, Float32Array, Int8Array, Int32Array, IntervalDayTimeArray,
         IntervalMonthDayNanoArray, IntervalYearMonthArray, PrimitiveArray, StringArray,

@@ -1993,12 +1993,14 @@ mod test {
     use std::sync::Arc;
 
     use arrow::datatypes::DataType::Utf8;
-    use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder, TimeUnit};
+    use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaBuilder, TimeUnit};
     use datafusion::functions_aggregate::average::AvgAccumulator;
     use datafusion::optimizer::{Analyzer, AnalyzerRule};
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::tree_node::{TransformedResult, TreeNode, TreeNodeRecursion};
-    use datafusion_common::{DFSchema, DFSchemaRef, Result, ScalarValue, Spans, TableReference};
+    use datafusion_common::{
+        DFSchema, DFSchemaRef, Result, ScalarValue, Spans, TableReference, internal_err,
+    };
     use datafusion_expr::expr::{
         self, InSubquery, Like, ScalarFunction, SetComparison, SetQuantifier,
     };
@@ -2007,9 +2009,10 @@ mod test {
     use datafusion_expr::{
         AccumulatorFactoryFunction, AggregateUDF, BinaryExpr, Case, ColumnarValue, Expr,
         ExprSchemable, Filter, Limit, LogicalPlan, LogicalPlanBuilder, MaterializedCte,
-        MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator, ScalarFunctionArgs,
-        ScalarUDF, ScalarUDFImpl, Signature, SimpleAggregateUDF, Subquery, Union, Volatility, cast,
-        col, create_udaf, exists, grouping_set, in_subquery, is_true, lit, placeholder,
+        MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator, ReturnFieldArgs,
+        ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SimpleAggregateUDF, Subquery,
+        Union, Volatility, cast, col, create_udaf, exists, grouping_set, in_subquery, is_true, lit,
+        placeholder,
     };
     use insta::assert_snapshot;
 
@@ -2544,8 +2547,14 @@ mod test {
             &self.signature
         }
 
-        fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
-            Ok(Utf8)
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            internal_err!(
+                "`return_type` should not be called; `return_field_from_args` is used instead"
+            )
+        }
+
+        fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+            Ok(Arc::new(Field::new(self.name(), Utf8, true)))
         }
 
         fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -2567,8 +2576,14 @@ mod test {
             &SIGNATURE
         }
 
-        fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
-            Ok(Utf8)
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            internal_err!(
+                "`return_type` should not be called; `return_field_from_args` is used instead"
+            )
+        }
+
+        fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+            Ok(Arc::new(Field::new(self.name(), Utf8, true)))
         }
 
         fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {

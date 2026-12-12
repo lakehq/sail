@@ -3,14 +3,15 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::StringArray;
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion::common::config::ConfigOptions;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion_common::cast::as_string_array;
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
 };
 
 use crate::spec::utils::decode_path;
@@ -50,7 +51,20 @@ impl ScalarUDFImpl for DeltaDecodePath {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
+            return exec_err!("delta_decode_path requires one argument");
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Utf8,
+            arg.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -79,7 +93,6 @@ impl ScalarUDFImpl for DeltaDecodePath {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::RecordBatch;
-    use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::common::config::ConfigOptions;
     use datafusion::physical_expr::expressions::{Column, Literal};
     use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};

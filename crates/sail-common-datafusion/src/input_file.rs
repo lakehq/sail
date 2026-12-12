@@ -58,11 +58,10 @@ impl ScalarUDFImpl for InputFileBlockStartFunc {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if !arg_types.is_empty() {
-            return internal_err!("input_file_block_start expects no arguments");
-        }
-        Ok(DataType::Int64)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
@@ -112,11 +111,10 @@ impl ScalarUDFImpl for InputFileBlockLengthFunc {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if !arg_types.is_empty() {
-            return internal_err!("input_file_block_length expects no arguments");
-        }
-        Ok(DataType::Int64)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
