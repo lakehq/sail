@@ -248,19 +248,21 @@ def test_restore_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
     assert spark.table(table).collect() == [Row(id=1)]
 
 
-@pytest.mark.parametrize("in_commit_timestamps", [False, True], ids=["mtime", "ict"])
-def test_restore_timestamp_after_log_cleanup(spark, tmp_path, in_commit_timestamps):
+@pytest.mark.parametrize(
+    ("in_commit_timestamps", "pruned"), [(False, 3), (False, 1), (True, 3)], ids=["mtime", "mtime-partial", "ict"]
+)
+def test_restore_timestamp_after_log_cleanup(spark, tmp_path, in_commit_timestamps, pruned):
     path = tmp_path / "restore"
     table = f"delta.`{path}`"
     spark.sql(
         f"CREATE TABLE {table} (id INT) USING delta TBLPROPERTIES ("
         f"'delta.enableInCommitTimestamps' = '{str(in_commit_timestamps).lower()}', 'delta.checkpointInterval' = '3')"
     ).collect()
-    for value in range(1, 5):
+    for value in range(1, 6):
         spark.sql(f"INSERT INTO {table} VALUES ({value})").collect()
     log = path / "_delta_log"
     assert (log / f"{3:020d}.checkpoint.parquet").is_file()
-    for version in range(3):
+    for version in range(pruned):
         (log / f"{version:020d}.json").unlink()
         (log / f"{version:020d}.crc").unlink(missing_ok=True)
 
@@ -269,10 +271,19 @@ def test_restore_timestamp_after_log_cleanup(spark, tmp_path, in_commit_timestam
             action["commitInfo"]["inCommitTimestamp"] for action in _commits(path)[3] if "commitInfo" in action
         )
     else:
-        millis = (log / f"{3:020d}.json").stat().st_mtime_ns // 1_000_000
+        # Unreplayable JSON files with the same mtime as the checkpoint must not shift later timestamps.
+        millis = (int(time.time()) - 60) * 1000
+        for version in range(pruned, 6):
+            ns = (millis + max(0, version - 3)) * 1_000_000
+            os.utime(log / f"{version:020d}.json", ns=(ns, ns))
+        latest = datetime.fromtimestamp((millis + 2) / 1000, tz=timezone.utc).isoformat()
+        before = _tree(path)
+        assert spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF '{latest}'").collect() == []
+        assert _tree(path) == before
+
     timestamp = datetime.fromtimestamp(millis / 1000, tz=timezone.utc).isoformat()
     result = spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF '{timestamp}'").first()
-    assert result.num_removed_files == 1
+    assert result.num_removed_files == 2
     assert spark.table(table).orderBy("id").collect() == [Row(id=1), Row(id=2), Row(id=3)]
     assert _effective(path, "commitInfo")["operation"] == "RESTORE"
 
