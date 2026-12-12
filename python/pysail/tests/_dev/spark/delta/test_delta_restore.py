@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from pyspark.errors import PySparkException
 from pyspark.sql import Row
+from pyspark.sql.types import StringType, StructField, StructType
 
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.delta.utils import _commits, _effective, _settings, _tree
@@ -188,7 +189,13 @@ def test_restore_to_current_version_noop(spark, restore_table):
     spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # v1
     before_commits = _commits(path)
 
-    assert spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect() == []
+    result = spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1")
+    assert result.schema == StructType([])
+    assert result.collect() == []
+    # Other empty maintenance results retain their declared columns.
+    dry_run = spark.sql(f"VACUUM {name} DRY RUN")
+    assert dry_run.schema == StructType([StructField("path", StringType(), True)])
+    assert dry_run.collect() == []
     assert _commits(path) == before_commits
     assert spark.table(name).orderBy("id").collect() == [Row(id=1, val="a")]
 
@@ -212,7 +219,9 @@ def test_restore_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
 
     with pytest.raises(PySparkException, match="DELTA_CANNOT_RESTORE_TIMESTAMP_GREATER"):
         spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF '{future.isoformat()}'").collect()
-    assert spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF '{latest.isoformat()}'").collect() == []
+    result = spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF '{latest.isoformat()}'")
+    assert result.schema == StructType([])
+    assert result.collect() == []
     assert _tree(path) == before
     assert spark.table(table).collect() == [Row(id=1)]
 

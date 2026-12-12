@@ -198,7 +198,7 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                     ("timestamp", from_ast_expression(value)?)
                 }
             };
-            delta_table_procedure("restore", target, vec![(key.into(), value)])
+            delta_table_procedure(RESTORE_PROCEDURE, target, vec![(key.into(), value)])
         }
         Statement::ConvertToDelta {
             convert: _,
@@ -3006,6 +3006,20 @@ fn lakehouse_string(value: String) -> spec::Expr {
     spec::Expr::Literal(spec::Literal::Utf8 { value: Some(value) })
 }
 
+const DELTA_FORMAT: &str = "delta";
+const RESTORE_PROCEDURE: &str = "restore";
+
+// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaAnalysis.scala#L527-L533
+pub fn omit_schema_on_empty_result(command: &spec::CommandPlan) -> bool {
+    match &command.node {
+        spec::CommandNode::WithRelations { root, .. } => omit_schema_on_empty_result(root),
+        spec::CommandNode::CallTableProcedure {
+            format, procedure, ..
+        } => format == DELTA_FORMAT && procedure == RESTORE_PROCEDURE,
+        _ => false,
+    }
+}
+
 fn delta_table_procedure(
     procedure: &str,
     target: Either<
@@ -3020,7 +3034,7 @@ fn delta_table_procedure(
     };
     Ok(spec::Plan::Command(spec::CommandPlan::new(
         spec::CommandNode::CallTableProcedure {
-            format: "delta".to_string(),
+            format: DELTA_FORMAT.to_string(),
             procedure: procedure.to_string(),
             target,
             arguments,
