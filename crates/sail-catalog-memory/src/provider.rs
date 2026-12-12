@@ -55,6 +55,47 @@ impl MemoryDatabase {
         Ok(())
     }
 
+    fn purge_directory(&self, table: &str) -> CatalogResult<Option<std::path::PathBuf>> {
+        let Some(TableKind::Table {
+            is_external: false,
+            location: Some(location),
+            ..
+        }) = self.tables.get(table).map(|status| &status.kind)
+        else {
+            return Ok(None);
+        };
+        let dir = sail_catalog::utils::resolve_local_table_dir(location, "DROP TABLE PURGE")?
+            .ok_or_else(|| {
+                CatalogError::NotSupported(format!(
+                    "DROP TABLE PURGE for non-local table location: {location}"
+                ))
+            })?;
+        if dir.file_name().is_none()
+            || std::env::current_dir().is_ok_and(|cwd| cwd.starts_with(&dir))
+        {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Cannot purge the working directory or an ancestor: {}",
+                dir.display()
+            )));
+        }
+        // A renamed table keeps its original storage location. Recreating the old name can
+        // therefore leave two entries pointing to the same directory in this database.
+        for (name, status) in &self.tables {
+            if name != table
+                && let TableKind::Table {
+                    location: Some(other),
+                    ..
+                } = &status.kind
+                && let Some(other) =
+                    sail_catalog::utils::resolve_local_table_dir(other, "DROP TABLE PURGE")?
+                && other.starts_with(&dir)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(dir))
+    }
+
     fn changed(&mut self, table: &str) {
         self.table_generations
             .insert(table.to_string(), next_generation());
@@ -706,67 +747,64 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: DropTableOptions,
     ) -> CatalogResult<()> {
-        let _access = self.table_access(database, table).await;
-        // In Spark, `DROP TABLE ... PURGE` deletes underlying data for managed tables
-        // and leaves external table data untouched.
         let DropTableOptions { if_exists, purge } = options;
-        let removed_managed_location = match self.databases.get_mut(database) {
-            Some(mut db) => {
-                db.check_known(table)?;
-                db.changed(table);
-                match db.tables.remove(table) {
-                    Some(entry) => match entry.kind {
-                        TableKind::Table {
-                            is_external: false,
-                            location,
-                            ..
-                        } if purge => location,
-                        _ => None,
-                    },
-                    None if if_exists => None,
-                    None => {
-                        return Err(CatalogError::NotFound(
-                            CatalogObject::Table,
-                            table.to_string(),
-                        ));
-                    }
-                }
-            }
-            _ => {
-                if if_exists {
-                    None
-                } else {
-                    return Err(CatalogError::NotFound(
-                        CatalogObject::Database,
-                        quote_namespace_if_needed(database),
-                    ));
-                }
-            }
+        // Keep the alias check and deletion serialized with renames and re-creation.
+        let (namespace_guard, _access) = if purge {
+            (
+                Some(self.namespace_gate(database).write_owned().await),
+                None,
+            )
+        } else {
+            (None, Some(self.table_access(database, table).await))
         };
-        if let Some(location) = removed_managed_location
-            && let Some(dir) =
-                sail_catalog::utils::resolve_local_table_dir(&location, "DROP TABLE PURGE")?
-        {
-            if dir.parent().is_none() {
-                return Err(CatalogError::External(format!(
-                    "DROP TABLE PURGE on filesystem root is not allowed: {}",
-                    dir.display()
-                )));
-            }
-            tokio::task::spawn_blocking(move || -> CatalogResult<()> {
-                match std::fs::remove_dir_all(&dir) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(CatalogError::External(format!(
+        let dir = {
+            let Some(mut db) = self.databases.get_mut(database) else {
+                if if_exists {
+                    return Ok(());
+                }
+                return Err(CatalogError::NotFound(
+                    CatalogObject::Database,
+                    quote_namespace_if_needed(database),
+                ));
+            };
+            db.check_known(table)?;
+            let dir = if purge {
+                db.purge_directory(table)?
+            } else {
+                None
+            };
+            let Some(dir) = dir else {
+                db.changed(table);
+                if db.tables.remove(table).is_some() || if_exists {
+                    return Ok(());
+                }
+                return Err(CatalogError::NotFound(CatalogObject::Table, table.into()));
+            };
+            dir
+        };
+        let databases = self.databases.clone();
+        let database = database.clone();
+        let table = table.to_owned();
+        tokio::task::spawn_blocking(move || -> CatalogResult<()> {
+            let _guard = namespace_guard;
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(CatalogError::External(format!(
                         "failed to purge table directory at {}: {e}",
                         dir.display()
-                    ))),
+                    )));
                 }
-            })
-            .await
-            .map_err(|e| CatalogError::External(format!("DROP TABLE PURGE task failed: {e}")))??;
-        }
-        Ok(())
+            }
+            if let Some(mut db) = databases.get_mut(&database) {
+                db.changed(&table);
+                db.tables.remove(&table);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| CatalogError::External(format!("DROP TABLE PURGE task failed: {e}")))?
     }
 
     async fn rename_table(

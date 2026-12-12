@@ -9,6 +9,9 @@ use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
 use sail_common_datafusion::catalog::display::{
     PropertyRedaction, PropertyRedactor, TableListing, is_user_table_property,
 };
+use sail_common_datafusion::catalog::managed::{
+    PREVIOUS_METADATA_LOCATION_KEY, is_metadata_location_key,
+};
 use sail_common_datafusion::catalog::{
     FunctionStatus, LakehouseExecutionContext, LakehouseOperation, PartitionTransform,
     TableAccessCleanupGuard, TableKind,
@@ -1601,8 +1604,16 @@ impl CatalogCommand {
                     }
                     let cache_invalidation = ListingCacheInvalidation::from_local_path(ctx, &dir);
                     tokio::task::spawn_blocking(move || -> CatalogResult<()> {
+                        let full_spec = !partition.is_empty() && partition.len() == partition_columns.len();
+                        let missing_partition = || CatalogError::InvalidArgument(format!(
+                            "[PARTITIONS_NOT_FOUND] The specified partition cannot be found in table `{}`.",
+                            status.name
+                        ));
                         // Like Spark, recreate the directory if it is gone.
                         if !dir.exists() {
+                            if full_spec {
+                                return Err(missing_partition());
+                            }
                             // Arm the guard right before filesystem mutation so invalidation runs
                             // on every exit path (including error, panic, or async cancellation).
                             let _cache_guard =
@@ -1637,8 +1648,8 @@ impl CatalogCommand {
                         // loses its partition directories; otherwise the table
                         // directory is replaced by an empty one with the same
                         // permissions.
-                        if partition_columns.is_empty() {
-                            replace_with_empty_dir(&dir)
+                        let matched = if partition_columns.is_empty() {
+                            replace_with_empty_dir(&dir).map(|()| true)
                         } else {
                             clear_partition_dirs(&dir, &partition_columns, &partition)
                         }
@@ -1647,7 +1658,11 @@ impl CatalogCommand {
                                 "failed to truncate table directory at {}: {e}",
                                 dir.display()
                             ))
-                        })
+                        })?;
+                        if full_spec && !matched {
+                            return Err(missing_partition());
+                        }
+                        Ok(())
                     })
                     .await
                     .map_err(|e| {
@@ -2083,42 +2098,7 @@ fn lake_source_create_table_info(
 /// path is taken literally, and a relative path is resolved against the current directory.
 /// A location with any other scheme is not local.
 fn local_table_dir(location: &str) -> CatalogResult<Option<std::path::PathBuf>> {
-    if location
-        .get(..5)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
-    {
-        let path = url::Url::parse(location)
-            .ok()
-            .and_then(|url| url.to_file_path().ok());
-        return match path {
-            Some(path) => Ok(Some(path)),
-            None => Err(CatalogError::External(format!(
-                "TRUNCATE TABLE cannot resolve the table location {location} to a local path"
-            ))),
-        };
-    }
-    if location.split_once(':').is_some_and(|(scheme, _)| {
-        scheme.len() > 1
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    }) {
-        return Ok(None);
-    }
-    if location.is_empty() {
-        return Err(CatalogError::External(
-            "TRUNCATE TABLE requires a non-empty table location".to_string(),
-        ));
-    }
-    let path = std::path::PathBuf::from(location);
-    if path.is_absolute() {
-        return Ok(Some(path));
-    }
-    let cwd = std::env::current_dir().map_err(|e| {
-        CatalogError::External(format!("TRUNCATE TABLE cannot resolve table location: {e}"))
-    })?;
-    Ok(Some(cwd.join(path)))
+    crate::utils::resolve_local_table_dir(location, "TRUNCATE TABLE")
 }
 
 /// Empties the partition directories of a Hive-partitioned table (`col=value/...`, one level per
@@ -2130,10 +2110,12 @@ fn clear_partition_dirs(
     dir: &std::path::Path,
     columns: &[String],
     partition_filter: &[(String, Option<String>)],
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let Some((column, rest)) = columns.split_first() else {
-        return replace_with_empty_dir(dir);
+        replace_with_empty_dir(dir)?;
+        return Ok(true);
     };
+    let mut matched = false;
     let expected_filter = partition_filter
         .iter()
         .find(|(col, _)| col.eq_ignore_ascii_case(column))
@@ -2142,33 +2124,29 @@ fn clear_partition_dirs(
         let entry = entry?;
         let path = entry.path();
         // `Path::is_dir` follows symlinks, as the table reads do.
-        let matched_value = path.is_dir().then(|| {
-            entry.file_name().to_str().and_then(|name| {
-                sail_common::utils::hive_partition::partition_value_for_column(name, column, false)
-                    .map(str::to_string)
-            })
-        });
-        let Some(Some(raw_value)) = matched_value else {
+        let name = entry.file_name();
+        let Some(raw_value) = name.to_str().and_then(|name| {
+            sail_common::utils::hive_partition::partition_value_for_column(name, column, false)
+        }) else {
             continue;
         };
+        if !path.is_dir() {
+            continue;
+        }
         let matches = match expected_filter {
             None => true,
             Some(None) | Some(Some("")) => {
                 raw_value == sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
             }
             Some(Some(expected)) => {
-                sail_common::utils::hive_partition::unescape_path_name(&raw_value) == expected
-                    || raw_value
-                        == sail_common::utils::hive_partition::get_partition_value_string(Some(
-                            expected,
-                        ))
+                sail_common::utils::hive_partition::unescape_path_name(raw_value) == expected
             }
         };
         if matches {
-            clear_partition_dirs(&path, rest, partition_filter)?;
+            matched |= clear_partition_dirs(&path, rest, partition_filter)?;
         }
     }
-    Ok(())
+    Ok(matched)
 }
 
 /// Replaces `dir` with an empty directory that has the same permissions. The old contents are
@@ -2381,6 +2359,17 @@ fn format_table_column_ddl(
     if let Some(gen_expr) = &col.generated_always_as {
         def.push_str(&format!(" GENERATED ALWAYS AS ({gen_expr})"));
     }
+    if let Some(identity) = &col.identity {
+        let mode = if identity.allow_explicit_insert {
+            "BY DEFAULT"
+        } else {
+            "ALWAYS"
+        };
+        def.push_str(&format!(
+            " GENERATED {mode} AS IDENTITY (START WITH {} INCREMENT BY {})",
+            identity.start, identity.step
+        ));
+    }
     if let Some(comment) = &col.comment {
         def.push_str(&format!(" COMMENT '{}'", escape_sql_string(comment)));
     }
@@ -2480,21 +2469,20 @@ fn format_show_create_table(
             properties,
             is_external,
         } => {
-            if as_serde && is_lakehouse_format(format) {
+            if as_serde {
                 return Err(CatalogError::NotSupported(format!(
-                    "SHOW CREATE TABLE AS SERDE is not supported for {format} table `{}`.",
+                    "[UNSUPPORTED_SHOW_CREATE_TABLE.ON_DATA_SOURCE_TABLE_WITH_AS_SERDE] SHOW CREATE TABLE AS SERDE is not supported for {format} table `{}`.",
                     status.name
                 )));
             }
             let mut ddl = format!("CREATE TABLE {qualified_name}");
             if !columns.is_empty() {
                 ddl.push_str(" (\n");
-                let cols = columns
+                let entries = columns
                     .iter()
                     .map(format_table_column_ddl)
-                    .collect::<CatalogResult<Vec<_>>>()?
-                    .join(",\n");
-                ddl.push_str(&cols);
+                    .collect::<CatalogResult<Vec<_>>>()?;
+                ddl.push_str(&entries.join(",\n"));
                 ddl.push(')');
             }
             ddl.push('\n');
@@ -2504,14 +2492,17 @@ fn format_show_create_table(
                 if let Some(opt_key) = k.strip_prefix("option.") {
                     options.insert(opt_key.to_string(), v.clone());
                 } else if !is_internal_show_create_property(k) {
+                    if format.eq_ignore_ascii_case("iceberg")
+                        && (is_metadata_location_key(k.trim())
+                            || k.trim()
+                                .eq_ignore_ascii_case(PREVIOUS_METADATA_LOCATION_KEY))
+                    {
+                        continue;
+                    }
                     user_props.insert(k.clone(), v.clone());
                 }
             }
-            if as_serde {
-                ddl.push_str(&format!("STORED AS {}\n", format.to_ascii_uppercase()));
-            } else {
-                ddl.push_str(&format!("USING {format}\n"));
-            }
+            ddl.push_str(&format!("USING {format}\n"));
             if !options.is_empty() {
                 ddl.push_str("OPTIONS (\n");
                 ddl.push_str(&format_sql_property_list(&options, redactor)?);
@@ -4605,8 +4596,10 @@ mod tests {
         assert!(!ddl.contains("LOCATION"));
         assert!(ddl.contains("'custom.prop' = 'val'"));
 
-        let serde_ddl = format_show_create_table(&managed_table, true, &redactor)?;
-        assert!(serde_ddl.contains("STORED AS PARQUET"));
+        assert!(matches!(
+            format_show_create_table(&managed_table, true, &redactor),
+            Err(CatalogError::NotSupported(_))
+        ));
 
         let view = TableStatus {
             catalog: Some("sail".to_string()),
