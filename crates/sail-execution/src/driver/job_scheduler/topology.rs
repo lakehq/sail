@@ -280,11 +280,17 @@ impl JobTopology {
             .collect();
         let mut visited_regions = 0usize;
         while let Some(u) = ready.pop_front() {
-            visited_regions = visited_regions.saturating_add(1);
+            visited_regions = visited_regions.checked_add(1).ok_or_else(|| {
+                ExecutionError::InternalError("visited task region count overflow".to_string())
+            })?;
             if let Some(next_regions) = dependents.get(u) {
                 for &v in next_regions {
                     if let Some(deg) = in_degree.get_mut(v) {
-                        *deg = deg.saturating_sub(1);
+                        *deg = deg.checked_sub(1).ok_or_else(|| {
+                            ExecutionError::InternalError(format!(
+                                "task region {v} in-degree underflow"
+                            ))
+                        })?;
                         if *deg == 0 {
                             ready.push_back(v);
                         }

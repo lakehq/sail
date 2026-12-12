@@ -1387,7 +1387,7 @@ fn can_reuse_single_partition_precondition_input(
     let input = placeholder.input();
     let stage = input.stage;
     stage >= stage_start
-        && stage.saturating_add(1) == graph.stages.len()
+        && graph.stages.len().checked_sub(1) == Some(stage)
         && matches!(input.mode, InputMode::Shuffle | InputMode::Forward)
         && planned.plan.output_partitioning().partition_count() == 1
         && (matches!(
@@ -2064,9 +2064,14 @@ fn find_stage_barriers(stages: &[Stage]) -> ExecutionResult<Vec<StageBarrier>> {
     let mut entry_gates = vec![BTreeSet::new(); n];
     let mut waits = vec![BTreeSet::new(); n];
     let max_iterations = n
-        .saturating_mul(all_preconditions.len())
-        .saturating_mul(2)
-        .saturating_add(2);
+        .checked_mul(all_preconditions.len())
+        .and_then(|x| x.checked_mul(2))
+        .and_then(|x| x.checked_add(2))
+        .ok_or_else(|| {
+            ExecutionError::InternalError(
+                "stage barrier fixed-point iteration bound overflow".to_string(),
+            )
+        })?;
     let mut converged = false;
 
     for _ in 0..max_iterations {

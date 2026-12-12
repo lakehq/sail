@@ -660,14 +660,14 @@ fn resolve(
             let all_ctes = vec![true; shared.ctes().len()];
             ensure_ctes_resolved(shared, &all_ctes, &mut resolved_ctes, &context).await?;
             let resolved_input = resolve(post_barrier_input, Arc::clone(&context)).await?;
-            let mut children = Vec::with_capacity(shared.ctes().len().saturating_add(1));
-            children.push(resolved_input);
-            children.extend(
-                resolved_ctes
-                    .into_iter()
-                    .zip(shared.ctes())
-                    .map(|(resolved, (_, orig))| resolved.unwrap_or_else(|| Arc::clone(orig))),
-            );
+            let children = std::iter::once(resolved_input)
+                .chain(
+                    resolved_ctes
+                        .into_iter()
+                        .zip(shared.ctes())
+                        .map(|(resolved, (_, orig))| resolved.unwrap_or_else(|| Arc::clone(orig))),
+                )
+                .collect();
             return replace_children_if_necessary(plan, children);
         }
         let mut children = vec![];
