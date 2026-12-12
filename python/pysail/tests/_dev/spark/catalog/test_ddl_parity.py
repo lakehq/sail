@@ -378,6 +378,37 @@ def test_truncate_partition_uses_writer_format(spark, managed_db, data_type, val
         spark.conf.set(setting, previous)
 
 
+@pytest.mark.parametrize(
+    ("fmt", "change", "error"),
+    [
+        ("delta", None, "not a valid partition column"),
+        ("iceberg", "DROP PARTITION FIELD p", "non-partitioned"),
+        ("iceberg", "REPLACE PARTITION FIELD p WITH bucket(4, p) AS p_bucket", "only supported on identity"),
+    ],
+)
+def test_truncate_rejects_stale_partition_spec(spark, managed_db, tmp_path, fmt, change, error):
+    table = f"{managed_db}.sales"
+    path = tmp_path / "warehouse" / "sales"
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING {fmt} PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, 1), (2, 2)")
+    if fmt == "iceberg":
+        alias = f"{managed_db}.alias"
+        spark.sql(f"CREATE TABLE {alias} USING iceberg LOCATION '{_escape(path)}'")
+        spark.sql(f"ALTER TABLE {alias} {change}")
+    else:
+        data = spark.createDataFrame([(1, 1), (2, 2)], "id INT, p INT")
+        data.write.format(fmt).mode("overwrite").option("overwriteSchema", "true").partitionBy("id").save(str(path))
+    before = {p: p.read_bytes() for p in path.rglob("*") if p.is_file()}
+    assert before
+    with pytest.raises(Exception, match=error):
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p=1)").collect()
+    assert {p: p.read_bytes() for p in path.rglob("*") if p.is_file()} == before
+    assert spark.table(table).orderBy("id").collect() == [(1, 1), (2, 2)]
+    if fmt == "delta":
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (id=2)")
+        assert spark.table(table).collect() == [(1, 1)]
+
+
 def test_truncate_partition_rejects_empty_value(spark, managed_db):
     table = f"{managed_db}.empty_value"
     spark.sql(f"CREATE TABLE {table} (id INT, p STRING) USING parquet PARTITIONED BY (p)")

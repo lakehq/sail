@@ -9,7 +9,9 @@ use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
-use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform, TableKind};
+use sail_common_datafusion::catalog::{
+    CatalogPartitionField, PartitionTransform, TableKind, identity_partition_fields,
+};
 use sail_common_datafusion::datasource::{DataSourceRegistry, DeleteInfo, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::RowLevelOperation;
@@ -38,7 +40,6 @@ impl PlanResolver<'_> {
         // Resolve views before format paths, including temporary views shadowing tables.
         let manager = self.ctx.extension::<CatalogManager>()?;
         let reference: Vec<String> = table.clone().into();
-        let mut catalog_partition_by: Option<Vec<CatalogPartitionField>> = None;
         let lookup_table = match Self::lookup_catalog_table_or_view(&manager, &reference, state)
             .await
         {
@@ -88,9 +89,6 @@ impl PlanResolver<'_> {
                                 partition: resolved_partition,
                             });
                         }
-                        if !partition_by.is_empty() {
-                            catalog_partition_by = Some(partition_by.clone());
-                        }
                         // A namespace named delta/iceberg is not a format path. Preserve
                         // the catalog resolution for both target metadata and its read plan.
                         match &lookup.1 {
@@ -115,11 +113,7 @@ impl PlanResolver<'_> {
                     && !base_reference.is_empty()
                     && let Ok(base_lookup) =
                         Self::lookup_catalog_table_or_view(&manager, base_reference, state).await
-                    && let TableKind::Table {
-                        format,
-                        partition_by,
-                        ..
-                    } = &base_lookup.0.kind
+                    && let TableKind::Table { format, .. } = &base_lookup.0.kind
                     && let Some(lake_source) = registry.get_lake_source_if_supported(format)?
                     && let Some(relation_provider) = lake_source.relation_provider()
                     && !matches!(
@@ -127,9 +121,6 @@ impl PlanResolver<'_> {
                         sail_common_datafusion::lakerelation::LakeRelationResolution::Unrecognized
                     )
                 {
-                    if !partition_by.is_empty() {
-                        catalog_partition_by = Some(partition_by.clone());
-                    }
                     table
                 } else {
                     return Err(error.into());
@@ -154,28 +145,30 @@ impl PlanResolver<'_> {
                 )
                 .await?
         } else {
-            let partition_by = match catalog_partition_by {
-                Some(fields) => fields,
-                None => {
-                    let metadata = source
-                        .infer_metadata(
-                            &self.ctx.state(),
-                            SourceInfo {
-                                paths: vec![target.location.clone()],
-                                lakehouse_table: target.lakehouse_table.clone(),
-                                schema: None,
-                                constraints: Default::default(),
-                                partition_by: vec![],
-                                bucket_by: None,
-                                sort_order: vec![],
-                                options: target.options.clone(),
-                                read_case_sensitive: self.config.case_sensitive,
-                                snapshot_pins: state.existing_lake_snapshot_pins(),
-                            },
-                        )
-                        .await?;
-                    metadata.partition_by.unwrap_or_default()
-                }
+            // A path write or a second registration can change the partition spec
+            // without updating this catalog entry. Delta targets already carry the
+            // snapshot's identity columns. Other formats also need the transforms.
+            let partition_by = if target.format == "delta" {
+                identity_partition_fields(&target.partition_by)
+            } else {
+                let metadata = source
+                    .infer_metadata(
+                        &self.ctx.state(),
+                        SourceInfo {
+                            paths: vec![target.location.clone()],
+                            lakehouse_table: target.lakehouse_table.clone(),
+                            schema: None,
+                            constraints: Default::default(),
+                            partition_by: vec![],
+                            bucket_by: None,
+                            sort_order: vec![],
+                            options: target.options.clone(),
+                            read_case_sensitive: self.config.case_sensitive,
+                            snapshot_pins: state.existing_lake_snapshot_pins(),
+                        },
+                    )
+                    .await?;
+                metadata.partition_by.unwrap_or_default()
             };
             let input_schema = target_plan.schema().clone();
             let resolved_target_field_names = Self::get_field_names(&input_schema, state)?;
