@@ -16,11 +16,11 @@ use url::Url;
 use super::{optional_i64, optional_timestamp_micros};
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::LogStoreRef;
+use crate::physical_plan::merge_identity_high_water_marks;
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
-    Add, CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, ColumnMetadataKey,
-    CommitAction, DeltaError, DeltaOperation, DomainMetadata, LogicalFileKey, Metadata,
-    MetadataValue, ROW_TRACKING_DOMAIN_NAME, StructField, StructType, TransactionError,
+    Add, CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, CommitAction, DeltaError,
+    DeltaOperation, DomainMetadata, LogicalFileKey, ROW_TRACKING_DOMAIN_NAME, TransactionError,
     logical_file_key,
 };
 use crate::table::{DeltaTable, find_version_for_timestamp};
@@ -339,73 +339,6 @@ fn build_metrics_batch(
             Arc::new(Int64Array::from(vec![restored_files_size])),
         ],
     )?)
-}
-
-fn merge_identity_high_water_marks(
-    target_metadata: &Metadata,
-    target_cm_mode: ColumnMappingMode,
-    current_metadata: &Metadata,
-    current_cm_mode: ColumnMappingMode,
-) -> Result<Metadata> {
-    let current_schema = current_metadata.parse_schema()?;
-    let mut current_hwms: HashMap<String, i64> = HashMap::new();
-    for field in current_schema.fields() {
-        if let Some(MetadataValue::Number(hwm)) = field
-            .metadata()
-            .get(ColumnMetadataKey::IdentityHighWaterMark.as_ref())
-        {
-            current_hwms.insert(field.physical_name(current_cm_mode).to_string(), *hwm);
-        }
-    }
-    if current_hwms.is_empty() {
-        return Ok(target_metadata.clone());
-    }
-
-    let target_schema = target_metadata.parse_schema()?;
-    let mut changed = false;
-    let mut updated_fields: Vec<StructField> = Vec::with_capacity(target_schema.fields().len());
-    for field in target_schema.fields() {
-        let mut updated = field.clone();
-        let phys_name = field.physical_name(target_cm_mode);
-        let step = match field
-            .metadata()
-            .get(ColumnMetadataKey::IdentityStep.as_ref())
-        {
-            Some(MetadataValue::Number(s)) => Some(*s),
-            _ => None,
-        };
-        if let (Some(step), Some(&current_hwm)) = (step, current_hwms.get(phys_name)) {
-            let existing_hwm = match field
-                .metadata()
-                .get(ColumnMetadataKey::IdentityHighWaterMark.as_ref())
-            {
-                Some(MetadataValue::Number(v)) => Some(*v),
-                _ => None,
-            };
-            let merged_hwm = match existing_hwm {
-                None => current_hwm,
-                Some(prev) if step > 0 => prev.max(current_hwm),
-                Some(prev) => prev.min(current_hwm),
-            };
-            if existing_hwm != Some(merged_hwm) {
-                updated.metadata.insert(
-                    ColumnMetadataKey::IdentityHighWaterMark
-                        .as_ref()
-                        .to_string(),
-                    MetadataValue::Number(merged_hwm),
-                );
-                changed = true;
-            }
-        }
-        updated_fields.push(updated);
-    }
-
-    if !changed {
-        return Ok(target_metadata.clone());
-    }
-
-    let merged_schema = StructType::try_new(updated_fields)?;
-    Ok(target_metadata.clone().with_schema(&merged_schema)?)
 }
 
 fn sum_sizes<'a>(mut adds: impl Iterator<Item = &'a Add>) -> Result<i64> {
