@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::num::NonZeroU8;
 use std::sync::{Arc, LazyLock};
 
-use arrow::datatypes::{Date32Type, Decimal128Type, DecimalType};
+use arrow::datatypes::{Date32Type, Decimal128Type, Decimal256Type, DecimalType, i256};
 use arrow_schema::{DataType, Field, FieldRef, IntervalUnit, Schema, SchemaRef, TimeUnit};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
 use chrono::NaiveDate;
@@ -650,7 +650,12 @@ pub fn cast_catalog_partition_value(
                 "invalid boolean partition value: {value}"
             )),
         },
-        DataType::Decimal128(precision, scale) => catalog_decimal(&value, *precision, *scale),
+        DataType::Decimal32(precision, scale)
+        | DataType::Decimal64(precision, scale)
+        | DataType::Decimal128(precision, scale)
+        | DataType::Decimal256(precision, scale) => {
+            catalog_decimal(&value, *precision, *scale).and_then(|v| v.cast_to(ty))
+        }
         DataType::Float32 => java_float::<f32>(catalog_float_literal(&value))
             .map(|v| ScalarValue::Float32(Some(v)))
             .ok_or_else(|| plan_datafusion_err!("invalid float partition value: {value}")),
@@ -701,7 +706,7 @@ fn catalog_decimal(value: &str, precision: u8, scale: i8) -> Result<ScalarValue>
         i128::from(decimal.digits()) - i128::from(decimal.fractional_digit_count());
     // Bound exponent expansion before rounding a scientific-notation value to the target scale.
     let unscaled = if decimal.is_zero() || digits_before_point < -i128::from(scale) {
-        0
+        Zero::zero()
     } else if digits_before_point > i128::from(precision) - i128::from(scale) {
         return Err(invalid());
     } else {
@@ -709,9 +714,16 @@ fn catalog_decimal(value: &str, precision: u8, scale: i8) -> Result<ScalarValue>
             .with_scale_round(i64::from(scale), RoundingMode::HalfUp)
             .into_bigint_and_exponent()
             .0
-            .to_i128()
-            .ok_or_else(invalid)?
     };
+    if precision > Decimal128Type::MAX_PRECISION {
+        let unscaled = unscaled
+            .to_string()
+            .parse::<i256>()
+            .map_err(|_| invalid())?;
+        Decimal256Type::validate_decimal_precision(unscaled, precision, scale)?;
+        return Ok(ScalarValue::Decimal256(Some(unscaled), precision, scale));
+    }
+    let unscaled = unscaled.to_i128().ok_or_else(invalid)?;
     Decimal128Type::validate_decimal_precision(unscaled, precision, scale)?;
     Ok(ScalarValue::Decimal128(Some(unscaled), precision, scale))
 }
@@ -1209,6 +1221,29 @@ mod tests {
             value,
             ScalarValue::TimestampMicrosecond(Some(0), Some("UTC".into()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_partition_casts_preserve_width_and_validate_the_exponent() -> Result<()> {
+        for expected in [
+            ScalarValue::Decimal32(Some(1235), 8, 2),
+            ScalarValue::Decimal64(Some(1235), 16, 2),
+            ScalarValue::Decimal128(Some(1235), 38, 2),
+            ScalarValue::Decimal256(Some(i256::from(1235)), 76, 2),
+        ] {
+            let ty = expected.data_type();
+            assert_eq!(
+                cast_catalog_partition_value("１２.３４５".into(), &ty, true, "UTC")?,
+                expected
+            );
+            let invalid = "0e999999999999";
+            assert!(cast_catalog_partition_value(invalid.into(), &ty, true, "UTC").is_err());
+            assert_eq!(
+                cast_catalog_partition_value(invalid.into(), &ty, false, "UTC")?,
+                ScalarValue::try_from(&ty)?
+            );
+        }
         Ok(())
     }
 

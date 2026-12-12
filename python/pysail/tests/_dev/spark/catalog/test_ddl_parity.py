@@ -1038,10 +1038,16 @@ def test_truncate_rejects_invalid_boolean_partitions(spark, managed_db, tmp_path
         ("SMALLINT", "1", "65537", 1),
         ("BIGINT", "1", "9223372036854775808", 1),
         ("DECIMAL(5,2)", "1.23", "1234.1", 1),
+        ("DECIMAL(8,2)", "0", "0e999999999999", 1),
+        ("DECIMAL(39,2)", "0", "0e999999999999", 1),
         ("DATE", "DATE '2001-02-01'", "2001-02-29", 1),
         ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ '2001-02-01 00:01:03'", "2001-02-29 00:00:00", 1),
         ("TIMESTAMP", "TIMESTAMP '2001-02-01 00:01:03'", "2001-02-29 00:00:00", 1),
         ("TIME", "TIME '01:02:03'", "invalid", 1),
+        ("TIME", "TIME '00:00:00.000001'", "1", 1),
+        ("TIME", "TIME '00:01:00'", "00:00:60", 1),
+        ("TIME(3)", "CAST(TIME '00:00:00.001' AS TIME(3))", "1", 1),
+        ("TIME(0)", "CAST(TIME '00:00:01' AS TIME(0))", "1", 1),
     ],
 )
 def test_truncate_legacy_partition_casts(spark, managed_db, tmp_path, data_type, value, literal, remaining):
@@ -1057,7 +1063,9 @@ def test_truncate_legacy_partition_casts(spark, managed_db, tmp_path, data_type,
     try:
         for policy in ["ANSI", "STRICT"]:
             spark.conf.set(setting, policy)
-            with pytest.raises(Exception, match=r"(?i)cast|invalid timestamp"):
+            with pytest.raises(
+                Exception, match=r"(?i)cast|invalid timestamp|invalid decimal|(?:integer|time) partition value"
+            ):
                 spark.sql(truncate).collect()
             assert {p: p.read_bytes() for p in path.rglob("*.parquet")} == before
 
@@ -1068,6 +1076,31 @@ def test_truncate_legacy_partition_casts(spark, managed_db, tmp_path, data_type,
         assert len(files) == 1
         assert files[0].read_bytes() == before[files[0]]
         assert pq.ParquetFile(files[0]).read()["id"].to_pylist() == [remaining]
+    finally:
+        spark.conf.set(setting, previous)
+
+
+@pytest.mark.parametrize("policy", ["ANSI", "STRICT", "LEGACY"])
+@pytest.mark.parametrize(
+    ("data_type", "value", "literal"),
+    [
+        ("TIME", "TIME '01:02:03'", "1:2:3"),
+        ("TIME", "TIME '13:02:03'", "01:02:03PM"),
+        ("TIME(3)", "CAST(TIME '01:02:03' AS TIME(3))", "1:2:3"),
+        ("DECIMAL(8,2)", "12.30", "\uff11\uff12.\uff13"),
+        ("DECIMAL(39,2)", "12.30", "\uff11\uff12.\uff13"),
+    ],
+)
+def test_truncate_valid_partition_literals(spark, managed_db, data_type, value, literal, policy):
+    table = f"{managed_db}.typed"
+    spark.sql(f"CREATE TABLE {table} (id INT, p {data_type}) USING parquet PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, {value}), (2, NULL)")
+    setting = "spark.sql.storeAssignmentPolicy"
+    previous = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, policy)
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='{literal}')")
+        assert spark.sql(f"SELECT id FROM {table}").collect() == [(2,)]
     finally:
         spark.conf.set(setting, previous)
 

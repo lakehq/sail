@@ -323,20 +323,19 @@ impl PlanResolver<'_> {
         }
         let legacy = self.config.store_assignment_policy == StoreAssignmentPolicy::Legacy;
         let truncate = matches!(operation, StaticPartitionOperation::Truncate);
-        // Arrow accepts boolean prefixes such as "fals" and misses Java float literals.
-        // LEGACY truncation also casts fractional strings to integers toward zero and
-        // selects the NULL partition on malformed or overflowing scalar values.
+        // Arrow can read a bare number as a time or an invalid decimal exponent as
+        // zero. Use Spark's partition casts for TRUNCATE under every policy.
+        // INSERT already uses these casts for boolean and floating-point literals.
         let use_catalog_cast = |ty: &DataType| {
             matches!(
                 ty,
                 DataType::Boolean | DataType::Float32 | DataType::Float64
-            ) || (legacy
-                && truncate
+            ) || (truncate
                 && (ty.is_signed_integer()
+                    || ty.is_decimal()
                     || matches!(
                         ty,
-                        DataType::Decimal128(_, _)
-                            | DataType::Date32
+                        DataType::Date32
                             | DataType::Time32(_)
                             | DataType::Time64(_)
                             | DataType::Timestamp(_, _)
