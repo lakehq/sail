@@ -406,13 +406,16 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             let table = from_ast_object_name(name)?;
             let (definition, query) = from_ast_table_definition(definition)?;
-            let node = if let Some((_, source)) = like {
-                spec::CommandNode::CreateTableLike {
+            if let Some((_, source)) = like {
+                let node = spec::CommandNode::CreateTableLike {
                     table,
                     source: from_ast_object_name(source)?,
                     definition,
-                }
-            } else if let Some((_, _, source)) = clone {
+                };
+                return Ok(spec::Plan::Command(spec::CommandPlan::new(node)));
+            }
+
+            let node = if let Some((_, _, source)) = clone {
                 if query.is_some() {
                     return Err(SqlError::invalid("SHALLOW CLONE cannot have AS SELECT"));
                 }
