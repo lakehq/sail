@@ -89,12 +89,13 @@ def test_create_table_like_formats(spark, managed_db, fmt):
 
 
 @pytest.mark.parametrize(("separator", "clause"), [("delimiter", ""), ("sep", "USING CSV")])
-def test_create_table_like_file_options(spark, managed_db, tmp_path, separator, clause):
+@pytest.mark.parametrize("provider", ["CSV", "`org.apache.spark.sql.execution.datasources.csv.CSVFileFormat`"])
+def test_create_table_like_file_options(spark, managed_db, tmp_path, separator, clause, provider):
     source = f"{managed_db}.source"
     target = f"{managed_db}.copy"
     path = tmp_path / "csv_src"
     spark.sql(
-        f"CREATE TABLE {source} (id INT, txt STRING) USING CSV "
+        f"CREATE TABLE {source} (id INT, txt STRING) USING {provider} "
         f"OPTIONS ({separator}='|', header='true', password='private') LOCATION '{_escape(path)}'"
     )
     spark.sql(f"INSERT INTO {source} VALUES (2, 'src')")
@@ -108,6 +109,54 @@ def test_create_table_like_file_options(spark, managed_db, tmp_path, separator, 
     ddl = spark.sql(f"SHOW CREATE TABLE {target}").first().createtab_stmt
     assert "password" not in ddl
     assert "LOCATION" not in ddl
+    spark.sql(ddl.replace("`copy`", "`replay`"))
+    assert spark.table(f"{managed_db}.replay").schema.fieldNames() == ["id", "txt"]
+
+
+@pytest.mark.parametrize(
+    ("fmt", "options"),
+    [("parquet", ""), ("csv", "OPTIONS (header='true', delimiter='|', inferSchema='true')")],
+)
+def test_file_ddl_infers_registered_source_schema(spark, managed_db, tmp_path, fmt, options):
+    written, alias, target = (f"{managed_db}.{name}" for name in ["written", "alias", "copy"])
+    path = tmp_path / "source"
+    storage = f"USING {fmt} {options} LOCATION '{_escape(path)}'"
+    spark.sql(f"CREATE TABLE {written} (id INT, name STRING) {storage}")
+    spark.sql(f"INSERT INTO {written} VALUES (5, 'oak')")
+    spark.sql(f"CREATE TABLE {alias} {storage}")
+    expected = spark.table(alias).schema
+    assert expected.fieldNames() == ["id", "name"]
+    ddl = spark.sql(f"SHOW CREATE TABLE {alias}").first().createtab_stmt
+    assert "`id`" in ddl
+    assert "`name` STRING" in ddl
+    spark.sql(f"CREATE TABLE {target} LIKE {alias}")
+    assert spark.table(target).schema.simpleString() == expected.simpleString()
+    spark.sql(f"INSERT INTO {target} VALUES (6, 'ash')")
+    assert spark.table(target).collect() == [(6, "ash")]
+    assert spark.table(alias).collect() == [(5, "oak")]
+
+
+@pytest.mark.parametrize("if_exists", [False, True])
+def test_create_table_like_target_is_independent_of_temp_view(spark, managed_db, if_exists):
+    previous = spark.catalog.currentDatabase()
+    spark.sql(f"USE {managed_db}")
+    try:
+        spark.sql("CREATE TABLE source (id INT) USING parquet")
+        spark.sql("CREATE TEMPORARY VIEW cpv AS SELECT 2 AS original")
+        create = "CREATE TABLE IF NOT EXISTS" if if_exists else "CREATE TABLE"
+        spark.sql(f"{create} cpv LIKE source")
+        assert spark.table("cpv").collect() == [(2,)]
+        assert spark.table(f"{managed_db}.cpv").schema.fieldNames() == ["id"]
+    finally:
+        spark.catalog.dropTempView("cpv")
+        spark.sql(f"USE {previous}")
+
+
+def test_create_table_like_rejects_unknown_provider(spark, managed_db):
+    spark.sql(f"CREATE TABLE {managed_db}.source (id INT) USING parquet")
+    with pytest.raises(Exception, match="unknownfmt"):
+        spark.sql(f"CREATE TABLE {managed_db}.copy LIKE {managed_db}.source USING unknownfmt").collect()
+    assert not spark.catalog.tableExists(f"{managed_db}.copy")
 
 
 @pytest.mark.parametrize("warehouse", ["shared", "uri", "symlink"])

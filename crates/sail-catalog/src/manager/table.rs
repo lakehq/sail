@@ -606,6 +606,14 @@ impl CatalogManager {
         if let Some(view) = self.find_temporary_view(reference).await? {
             return Ok(view);
         }
+        self.get_catalog_table_or_view(reference).await
+    }
+
+    /// A permanent CREATE target and a temporary view may share a name.
+    pub(crate) async fn get_catalog_table_or_view<T: AsRef<str>>(
+        &self,
+        reference: &[T],
+    ) -> CatalogResult<TableStatus> {
         self.get_catalog_table_or_view_with(reference, self.get_table(reference), |status| status)
             .await
     }

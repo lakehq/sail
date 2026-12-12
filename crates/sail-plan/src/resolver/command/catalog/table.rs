@@ -85,7 +85,7 @@ impl PlanResolver<'_> {
         definition: spec::TableDefinition,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        use sail_common_datafusion::datasource::is_lakehouse_format;
+        use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
 
         let spec::TableDefinition {
             external,
@@ -158,8 +158,16 @@ impl PlanResolver<'_> {
         )
         .await?;
 
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let format = if let Some(file_format) = file_format {
-            self.resolve_catalog_data_source_format(Some(file_format))?
+            let format = self.resolve_catalog_data_source_format(Some(file_format))?;
+            let target = manager.resolve_fully_qualified_object_name(table.parts())?;
+            if let Some(catalog) = target.first()
+                && manager.session_local_catalog_provider(catalog)?.is_some()
+            {
+                registry.get_data_source(&format)?;
+            }
+            format
         } else if let Some(source_format) = source_status.kind.format() {
             source_format.to_owned()
         } else {
@@ -200,10 +208,13 @@ impl PlanResolver<'_> {
                             && !is_delta_coordinated_property(key)
                             && !properties.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
                     });
-                } else if source_format.eq_ignore_ascii_case(&format) {
+                } else if let Some(target) = registry.get_data_source_if_registered(&format)?
+                    && let Some(source) = registry.get_data_source_if_registered(&source_format)?
+                    && target.name().eq_ignore_ascii_case(source.name())
+                {
                     inherited_properties = source_properties;
                     inherited_properties.retain(|(key, _)| {
-                        sail_data_source::options::is_file_table_option(&format, key)
+                        sail_data_source::options::is_file_table_option(target.name(), key)
                             && !options.iter().any(|(k, _)| {
                                 key.strip_prefix("option.")
                                     .is_some_and(|option| option.eq_ignore_ascii_case(k))

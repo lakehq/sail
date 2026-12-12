@@ -2,7 +2,7 @@
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
-use datafusion::execution::TaskContext;
+use datafusion::execution::{SessionStateBuilder, TaskContext};
 use sail_cache::scope::{ListingCacheInvalidation, ListingCacheScope};
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
@@ -16,11 +16,13 @@ use sail_common_datafusion::catalog::{
     FunctionStatus, LakehouseExecutionContext, LakehouseOperation, PartitionTransform,
     TableAccessCleanupGuard, TableKind,
 };
-use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
+use sail_common_datafusion::datasource::{
+    DataSourceRegistry, OptionLayer, SourceInfo, is_lakehouse_format,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     CloneMetrics, DeltaCreateOptions, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
-    LakeSourceCreateTableResult, TableMetadataRequest,
+    LakeSourceCreateTableResult, LakeSourceMetadata, TableMetadataRequest,
 };
 use sail_common_datafusion::session::plan::PlanService;
 use serde::{Deserialize, Serialize};
@@ -45,7 +47,7 @@ use crate::storage_credentials::{
     prepare_resolved_table_storage_credentials_eviction,
     prepare_table_storage_credentials_eviction,
 };
-use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
+use crate::utils::{quote_name_if_needed, quote_names_if_needed, quote_namespace_if_needed};
 
 fn clone_result_schema() -> CatalogResult<SchemaRef> {
     // Declare every metric nullable even when all six values are populated.
@@ -552,7 +554,7 @@ impl CatalogCommand {
                     }
                     let mut stage_options = options.clone();
                     if !stage_options.is_external {
-                        let existing_table = manager.get_table_or_view(&table).await.ok();
+                        let existing_table = manager.get_catalog_table_or_view(&table).await.ok();
                         let is_rest = manager
                             .plan_lakehouse_create(
                                 &table,
@@ -602,7 +604,7 @@ impl CatalogCommand {
                     }
                 }
                 let existed_before = if options.mode.ignore_if_exists() {
-                    match manager.get_table_or_view(&table).await {
+                    match manager.get_catalog_table_or_view(&table).await {
                         Ok(_) => true,
                         Err(CatalogError::NotFound(_, _)) => false,
                         Err(e) => return Err(e),
@@ -1762,7 +1764,7 @@ async fn prepare_create_table_storage_metadata(
         options.mode,
         CreateTableMode::Create | CreateTableMode::Replace
     ) {
-        match manager.get_table_or_view(table).await {
+        match manager.get_catalog_table_or_view(table).await {
             Ok(_) if !options.mode.is_replace() => {
                 return Err(CatalogError::AlreadyExists(
                     CatalogObject::Table,
@@ -1975,12 +1977,17 @@ async fn hydrate_lakehouse_table_metadata(
         columns,
         location: Some(location),
         format,
+        properties,
+        partition_by,
         ..
     } = &table_status.kind
     else {
         return Ok(());
     };
-    if !is_lakehouse_format(format) {
+    let infer_file_schema = request == TableMetadataRequest::Definition
+        && columns.is_empty()
+        && !is_lakehouse_format(format);
+    if !is_lakehouse_format(format) && !infer_file_schema {
         return Ok(());
     }
     let table: Vec<_> = table_status
@@ -2003,12 +2010,12 @@ async fn hydrate_lakehouse_table_metadata(
     let Ok(registry) = ctx.extension::<DataSourceRegistry>() else {
         return Ok(());
     };
-    let Some(lake_source) = registry
+    let lake_source = registry
         .get_lake_source_if_supported(format)
-        .map_err(|e| CatalogError::External(e.to_string()))?
-    else {
+        .map_err(|e| CatalogError::External(e.to_string()))?;
+    if lake_source.is_none() && !infer_file_schema {
         return Ok(());
-    };
+    }
     let resolved = manager
         .resolve_lakehouse_table_status(&table, table_status, LakehouseOperation::Read)
         .await?;
@@ -2023,6 +2030,50 @@ async fn hydrate_lakehouse_table_metadata(
     }
     install_table_storage_credentials(ctx, &table, &resolved, resolved.initial_credentials.clone())
         .await?;
+    let location = resolved.status.location.as_deref().unwrap_or(location);
+    let Some(lake_source) = lake_source else {
+        // A file registration can defer schema inference until the first read.
+        // Use its reader and options so SHOW CREATE and LIKE see the same columns.
+        let source = registry.get_data_source(format)?;
+        if !source.supports_registered_partitions() {
+            return Ok(());
+        }
+        let session = SessionStateBuilder::new()
+            .with_default_features()
+            .with_session_id(ctx.session_id())
+            .with_config(ctx.session_config().clone())
+            .with_runtime_env(ctx.runtime_env())
+            .build();
+        let info = SourceInfo {
+            paths: vec![location.to_string()],
+            lakehouse_table: Some(resolved.execution),
+            schema: None,
+            constraints: Default::default(),
+            partition_by: partition_by
+                .iter()
+                .map(|field| field.column.clone())
+                .collect(),
+            bucket_by: None,
+            sort_order: vec![],
+            options: vec![OptionLayer::TablePropertyList {
+                items: properties.clone(),
+            }],
+            read_case_sensitive: false,
+            snapshot_pins: None,
+        };
+        let metadata = LakeSourceMetadata {
+            schema: source.infer_schema(&session, info).await?,
+            properties: vec![],
+            partition_by: None,
+        };
+        sail_common_datafusion::lakesource::apply_lake_source_metadata_to_table_status(
+            table_status,
+            metadata,
+            false,
+            false,
+        );
+        return Ok(());
+    };
     let pointer = sail_common_datafusion::catalog::managed::metadata_location_value(
         resolved
             .status
@@ -2031,7 +2082,6 @@ async fn hydrate_lakehouse_table_metadata(
             .map(|(key, value)| (key.as_str(), value.as_str())),
     )
     .map(str::to_owned);
-    let location = resolved.status.location.as_deref().unwrap_or(location);
     let Some(mut metadata) = lake_source
         .infer_table_metadata(ctx, location, Some(resolved.execution), pointer, request)
         .await
@@ -2633,7 +2683,7 @@ fn format_show_create_table(
                     user_props.insert(k.clone(), v.clone());
                 }
             }
-            ddl.push_str(&format!("USING {format}\n"));
+            ddl.push_str(&format!("USING {}\n", quote_name_if_needed(format)));
             if !options.is_empty() {
                 ddl.push_str("OPTIONS (\n");
                 ddl.push_str(&format_sql_property_list(&options, redactor)?);
