@@ -154,6 +154,17 @@ impl PlanResolver<'_> {
         }
         let (condition_target, bindings) =
             self.merge_read_target(target_schema, &write_fields, state)?;
+        if iceberg_evolution {
+            self.validate_initial_merge_reads(
+                &on_condition_expr,
+                &clauses,
+                target_schema,
+                source_schema,
+                &condition_target,
+                state,
+            )
+            .await?;
+        }
         let condition_schema = if bindings.is_empty() {
             Arc::clone(&merge_schema)
         } else {
@@ -354,6 +365,21 @@ impl PlanResolver<'_> {
             spec::MergeClause::NotMatchedByTarget(_) => 1,
             spec::MergeClause::NotMatchedBySource(_) => 2,
         });
+        // Both stars use the same source. If any INSERT * is present,
+        // its projection must be valid independently of matched rows.
+        let star_kind = if clauses.iter().any(|clause| {
+            matches!(
+                clause,
+                spec::MergeClause::NotMatchedByTarget(spec::MergeNotMatchedByTargetClause {
+                    action: spec::MergeNotMatchedByTargetAction::InsertAll,
+                    ..
+                })
+            )
+        }) {
+            MergeAssignmentKind::InsertStar
+        } else {
+            MergeAssignmentKind::UpdateStar
+        };
         let mut expanded_star = false;
         let empty = Arc::new(DFSchema::empty());
         for clause in clauses.iter() {
@@ -386,7 +412,7 @@ impl PlanResolver<'_> {
                         source_schema,
                         source_names,
                         true,
-                        Some(target_schema),
+                        Some((target_schema, star_kind)),
                     )?;
                     expanded_star = true;
                     continue;
@@ -439,6 +465,76 @@ impl PlanResolver<'_> {
                     source_schema,
                     state,
                 )?;
+            }
+        }
+        Ok(())
+    }
+
+    // In Spark's first pass, an unresolved root may be introduced by
+    // evolution. A missing child on an already resolved struct is an error
+    // in ON, matched conditions and target-only RHS values. A target-only
+    // condition, however, sees the final schema.
+    async fn validate_initial_merge_reads(
+        &self,
+        on: &spec::Expr,
+        clauses: &[spec::MergeClause],
+        target: &datafusion_common::DFSchemaRef,
+        source: &datafusion_common::DFSchemaRef,
+        evolved: &datafusion_common::DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<()> {
+        if !target
+            .fields()
+            .iter()
+            .zip(evolved.fields())
+            .any(|(old, new)| old.data_type().is_nested() && old.data_type() != new.data_type())
+        {
+            return Ok(());
+        }
+        let fields = target
+            .iter()
+            .chain(evolved.iter().skip(target.fields().len()))
+            .map(|(q, field)| (q.cloned(), Arc::clone(field)))
+            .collect();
+        let initial = Arc::new(DFSchema::new_with_metadata(
+            fields,
+            evolved.metadata().clone(),
+        )?);
+        let joined = Arc::new(build_join_schema(&initial, source, &JoinType::Inner)?);
+        self.resolve_expression(on.clone(), &joined, state).await?;
+        let empty = Arc::new(DFSchema::empty());
+        for clause in clauses {
+            match clause {
+                spec::MergeClause::Matched(spec::MergeMatchedClause {
+                    condition: Some(condition),
+                    ..
+                }) => {
+                    let expr = merge_disambiguate_unqualified_plan_ids(
+                        condition.expr.clone(),
+                        state,
+                        target,
+                        source,
+                        self.config.case_sensitive,
+                    );
+                    self.resolve_expression(expr, &joined, state).await?;
+                }
+                spec::MergeClause::NotMatchedBySource(spec::MergeNotMatchedBySourceClause {
+                    action: spec::MergeNotMatchedBySourceAction::UpdateSet(assignments),
+                    ..
+                }) => {
+                    for (_, value) in assignments {
+                        let value = merge_disambiguate_unqualified_plan_ids(
+                            value.clone(),
+                            state,
+                            target,
+                            &empty,
+                            self.config.case_sensitive,
+                        );
+                        self.resolve_merge_assignment_value(value, &initial, state)
+                            .await?;
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -583,38 +679,6 @@ impl PlanResolver<'_> {
         let action = match clause.action {
             spec::MergeNotMatchedBySourceAction::Delete => MergeNotMatchedBySourceAction::Delete,
             spec::MergeNotMatchedBySourceAction::UpdateSet(assignments) => {
-                // Spark resolves existing struct roots before schema evolution.
-                // New top-level names are available on the subsequent pass,
-                // but a missing child of a resolved root is already an error.
-                if target_schema
-                    .fields()
-                    .iter()
-                    .zip(read_target.fields())
-                    .any(|(old, new)| {
-                        old.data_type().is_nested() && old.data_type() != new.data_type()
-                    })
-                {
-                    let fields = target_schema
-                        .iter()
-                        .chain(read_target.iter().skip(target_schema.fields().len()))
-                        .map(|(q, field)| (q.cloned(), Arc::clone(field)))
-                        .collect();
-                    let initial = Arc::new(DFSchema::new_with_metadata(
-                        fields,
-                        read_target.metadata().clone(),
-                    )?);
-                    for (_, value) in &assignments {
-                        let value = merge_disambiguate_unqualified_plan_ids(
-                            value.clone(),
-                            state,
-                            &target_schema,
-                            &empty_source_schema,
-                            self.config.case_sensitive,
-                        );
-                        self.resolve_merge_assignment_value(value, &initial, state)
-                            .await?;
-                    }
-                }
                 let assignments = self
                     .resolve_merge_assignments(
                         assignments,
@@ -1361,8 +1425,9 @@ impl PlanResolver<'_> {
         source_schema: &datafusion_common::DFSchemaRef,
         source_names: &[String],
         with_schema_evolution: bool,
-        original: Option<&DFSchema>,
+        evolution: Option<(&DFSchema, MergeAssignmentKind)>,
     ) -> PlanResult<()> {
+        let (original, star_kind) = evolution.unzip();
         let widen_types = original.is_some();
         if widen_types {
             let mut seen = HashSet::with_capacity(source_names.len());
@@ -1422,8 +1487,8 @@ impl PlanResolver<'_> {
                 source_field.data_type(),
                 target_field.data_type(),
                 target_field.name(),
-                widen_types.then_some(MergeEvolutionAssignment {
-                    kind: MergeAssignmentKind::Star,
+                star_kind.map(|kind| MergeEvolutionAssignment {
+                    kind,
                     allow_missing_fields: self.config.merge_nested_type_coercion,
                 }),
             )?;
@@ -1884,7 +1949,8 @@ enum MergePathIndex {
 
 #[derive(Clone, Copy)]
 enum MergeAssignmentKind {
-    Star,
+    UpdateStar,
+    InsertStar,
     RebuiltStruct,
     Explicit,
 }
@@ -1906,8 +1972,10 @@ fn store_assignment_compatible(
         // A direct NULL replaces a whole value. Only a star expands a
         // struct into individual field assignments.
         if write_type.is_null() {
-            return !(matches!(evolution.kind, MergeAssignmentKind::Star)
-                && matches!(target_type, DataType::Struct(_)));
+            return !(matches!(
+                evolution.kind,
+                MergeAssignmentKind::UpdateStar | MergeAssignmentKind::InsertStar
+            ) && matches!(target_type, DataType::Struct(_)));
         }
         // Iceberg exposes BINARY columns as LargeBinary, while literals
         // have Binary storage. These are the same Spark type.
@@ -1940,6 +2008,12 @@ fn store_assignment_compatible(
         );
     }
 
+    // Updating a collection replaces every element. No sibling values can
+    // be inherited from the old collection, even for an UPDATE star.
+    let collection = evolution.map(|policy| MergeEvolutionAssignment {
+        kind: MergeAssignmentKind::Explicit,
+        ..policy
+    });
     if let (Some(write_field), Some(target_field)) = (
         list_element_field(write_type),
         list_element_field(target_type),
@@ -1950,7 +2024,7 @@ fn store_assignment_compatible(
                 target_field.data_type(),
                 policy,
                 case_sensitive,
-                evolution,
+                collection,
             );
     }
 
@@ -1963,14 +2037,14 @@ fn store_assignment_compatible(
                 target_key.data_type(),
                 policy,
                 case_sensitive,
-                evolution,
+                collection,
             )
             && store_assignment_compatible(
                 write_value.data_type(),
                 target_value.data_type(),
                 policy,
                 case_sensitive,
-                evolution,
+                collection,
             );
     }
 
@@ -1983,7 +2057,8 @@ fn store_assignment_compatible(
         // fields against actual rows after sibling values have been restored.
         let rebuilt =
             evolution.is_some_and(|e| matches!(e.kind, MergeAssignmentKind::RebuiltStruct));
-        let star = evolution.is_some_and(|e| matches!(e.kind, MergeAssignmentKind::Star));
+        let preserves_target =
+            evolution.is_some_and(|e| matches!(e.kind, MergeAssignmentKind::UpdateStar));
         if !allow_missing_fields && write_fields.len() != target_fields.len() {
             return false;
         }
@@ -2024,7 +2099,7 @@ fn store_assignment_compatible(
                 .filter(|write_field| field_names_eq(write_field.name(), target_field.name()));
             match matching_fields.next() {
                 Some(_) => matching_fields.next().is_none(),
-                None => allow_missing_fields && (star || target_field.is_nullable()),
+                None => allow_missing_fields && (preserves_target || target_field.is_nullable()),
             }
         });
     }

@@ -558,6 +558,78 @@ def test_iceberg_merge_schema_evolution_conditions_use_new_target_fields(spark, 
         _drop_table(spark, name)
 
 
+def test_iceberg_merge_schema_evolution_resolves_existing_struct_roots_first(spark, tmp_path):
+    name = "iceberg_merge_initial_struct"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, v STRUCT<a:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_initial_struct VALUES (1,named_struct('a',1)), (2,NULL)")
+        merge = """
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_initial_struct t
+            USING (SELECT 1 id, named_struct('a',11,'b',99) v) s ON t.id=s.id
+        """
+        before = _latest_metadata_path(tmp_path)
+        for clauses in (
+            "AND t.v.b IS NOT NULL WHEN NOT MATCHED THEN INSERT *",
+            "AND t.v.b IS NULL WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT *",
+            "WHEN MATCHED AND t.v.b IS NULL THEN UPDATE SET v.b=s.v.b",
+        ):
+            with pytest.raises(Exception, match="cannot resolve attribute"):
+                spark.sql(merge + clauses).collect()
+        assert _latest_metadata_path(tmp_path) == before
+        clauses = """
+            WHEN MATCHED AND t.v.a=1 THEN UPDATE SET v.b=s.v.b
+            WHEN NOT MATCHED BY SOURCE AND t.v.b IS NULL THEN UPDATE SET v.b=9
+        """
+        spark.sql(merge + clauses).collect()
+        assert spark.table(name).orderBy("id").collect() == [(1, (1, 99)), (2, (None, 9))]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize(
+    ("target", "source", "clauses"),
+    [
+        ("STRUCT<a:INT,b:INT NOT NULL>", "named_struct('c',7)", "WHEN NOT MATCHED THEN INSERT *"),
+        (
+            "STRUCT<a:INT,b:INT NOT NULL>",
+            "named_struct('c',7)",
+            "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *",
+        ),
+        (
+            "ARRAY<STRUCT<a:INT,b:INT NOT NULL>>",
+            "CAST(array() AS ARRAY<STRUCT<a:INT,c:INT>>)",
+            "WHEN MATCHED THEN UPDATE SET *",
+        ),
+        (
+            "MAP<STRING,STRUCT<a:INT,b:INT NOT NULL>>",
+            "CAST(NULL AS MAP<STRING,STRUCT<a:INT,c:INT>>)",
+            "WHEN MATCHED THEN UPDATE SET *",
+        ),
+    ],
+)
+def test_iceberg_merge_schema_evolution_cannot_omit_required_replacement_fields(
+    spark, tmp_path, target, source, clauses
+):
+    name = "iceberg_merge_required_replacement"
+    setting = "spark.sql.mergeNestedTypeCoercion.enabled"
+    original = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, "true")
+        spark.sql(f"CREATE TABLE {name} (id INT, v {target}) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_required_replacement VALUES (1,NULL)")
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match="CANNOT_SAFELY_CAST"):
+            spark.sql(f"""
+                MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                USING (SELECT 1 id, {source} v) s ON t.id=s.id {clauses}
+            """).collect()
+        assert _latest_metadata_path(tmp_path) == before
+        assert spark.table(name).collect() == [(1, None)]
+    finally:
+        spark.conf.set(setting, original)
+        _drop_table(spark, name)
+
+
 def test_iceberg_merge_schema_evolution_nested_conditions_and_sibling_updates(spark, tmp_path):
     name = "iceberg_merge_nested_condition"
     try:
@@ -569,7 +641,7 @@ def test_iceberg_merge_schema_evolution_nested_conditions_and_sibling_updates(sp
         spark.sql("""
             MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_nested_condition t
             USING (SELECT id, named_struct('a',5,'c',id*11) v FROM VALUES (1),(2) src(id)) s ON t.id = s.id
-            WHEN MATCHED AND t.id=1 AND t.v.c IS NULL THEN UPDATE SET v.a=s.v.a
+            WHEN MATCHED AND t.id=1 AND t.v.b IS NOT NULL THEN UPDATE SET v.a=s.v.a
             WHEN MATCHED THEN UPDATE SET v.c=s.v.c
         """).collect()
         assert spark.table(name).orderBy("id").collect() == [(1, (5, 8, None)), (2, (2, 9, 22))]
