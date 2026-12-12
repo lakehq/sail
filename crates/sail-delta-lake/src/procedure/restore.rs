@@ -17,11 +17,11 @@ use super::{optional_i64, optional_timestamp_micros};
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::LogStoreRef;
 use crate::snapshot::DeltaSnapshot;
-use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
 use crate::spec::{
     Add, CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, ColumnMetadataKey,
     CommitAction, DeltaError, DeltaOperation, DomainMetadata, LogicalFileKey, Metadata,
-    MetadataValue, ROW_TRACKING_DOMAIN_NAME, StructField, StructType, logical_file_key,
+    MetadataValue, ROW_TRACKING_DOMAIN_NAME, StructField, StructType, TransactionError,
+    logical_file_key,
 };
 use crate::table::{DeltaTable, find_version_for_timestamp};
 use crate::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
@@ -153,12 +153,16 @@ pub(super) async fn execute(
     let files_to_remove: Vec<&Add> = current_snapshot
         .adds()
         .iter()
-        .filter(|add| !target_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref())))
+        .filter(|add| {
+            !target_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
+        })
         .collect();
     let files_to_add: Vec<&Add> = target_snapshot
         .adds()
         .iter()
-        .filter(|add| !current_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref())))
+        .filter(|add| {
+            !current_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
+        })
         .collect();
 
     let ignore_missing_files = options
@@ -170,7 +174,7 @@ pub(super) async fn execute(
 
     if !ignore_missing_files && !files_to_add.is_empty() {
         verify_restored_files_exist(
-            log_store.object_store(None),
+            log_store.root_object_store(None),
             current_snapshot.table_url(),
             target_version,
             &files_to_add,
@@ -284,13 +288,24 @@ pub(super) async fn execute(
     .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
     .collect();
 
-    CommitBuilder::from(
+    let commit = CommitBuilder::from(
         CommitProperties::from_session_config(session.config())?
             .with_operation_metrics(commit_metrics),
     )
+    // The file diff is valid only for the exact snapshot it was computed against.
+    .with_max_retries(0)
     .with_actions(actions)
     .build(Some(current_snapshot), log_store, operation)
-    .await?;
+    .await;
+    if matches!(
+        commit,
+        Err(DeltaError::Transaction(
+            TransactionError::MaxCommitAttempts(_)
+        ))
+    ) {
+        return exec_err!("Cannot RESTORE because the table changed concurrently");
+    }
+    commit?;
 
     build_metrics_batch(
         invocation,
@@ -408,21 +423,18 @@ async fn verify_restored_files_exist(
     files_to_add: &[&Add],
     concurrency: usize,
 ) -> Result<()> {
-    let mut paths_to_check: Vec<(Path, String)> = Vec::new();
-    let mut seen: HashSet<Path> = HashSet::new();
-
+    let mut paths_to_check = HashMap::new();
     for add in files_to_add {
-        if let Some(path) = resolve_table_relative_path(table_url, &add.path)?
-            && seen.insert(path.clone())
-        {
-            paths_to_check.push((path, add.path.clone()));
-        }
+        // Shallow clones can reference files outside the table prefix.
+        let url = crate::clone::data_file_url(table_url, &add.path)?;
+        paths_to_check.insert(Path::from_url_path(url.path())?, add.path.clone());
         if let Some(dv) = add.deletion_vector.as_ref()
-            && let Some(dv_url) = resolve_dv_absolute_path(table_url, dv)?
-            && let Some(dv_path) = relative_path(table_url, &dv_url)?
-            && seen.insert(dv_path.clone())
+            && let Some(url) = resolve_dv_absolute_path(table_url, dv)?
         {
-            paths_to_check.push((dv_path, dv_url.to_string()));
+            if url.scheme() != table_url.scheme() || url.authority() != table_url.authority() {
+                return plan_err!("RESTORE cannot verify deletion vectors across object stores");
+            }
+            paths_to_check.insert(Path::from_url_path(url.path())?, url.to_string());
         }
     }
 
@@ -445,50 +457,6 @@ async fn verify_restored_files_exist(
         .await?;
 
     Ok(())
-}
-
-fn resolve_table_relative_path(root: &Url, path: &str) -> Result<Option<Path>> {
-    let is_absolute_uri = absolute_uri_parts(path).is_some();
-    let decoded = decode_path(path).map_err(DeltaError::generic_err)?;
-    let decoded_str = decoded.as_str();
-    let absolute_uri = absolute_uri_parts(decoded_str).filter(|_| is_absolute_uri);
-    let encoded = encode_path(decoded_str);
-    let mut url = if let Some((scheme, rest)) = absolute_uri {
-        if scheme.eq_ignore_ascii_case(root.scheme())
-            && (!rest.starts_with("//") || rest.starts_with("///"))
-        {
-            let mut qualified = root.clone();
-            qualified.set_path(&encode_path(rest.strip_prefix("//").unwrap_or(rest)));
-            Ok(qualified)
-        } else {
-            Url::parse(&encoded)
-        }
-    } else if decoded_str.starts_with('/') {
-        root.join(&encoded)
-    } else {
-        root.join(&format!("./{encoded}"))
-    }
-    .map_err(DeltaError::generic_err)?;
-
-    if url.scheme() == root.scheme() && url.host_str().is_none() {
-        let mut qualified = root.clone();
-        qualified.set_path(url.path());
-        url = qualified;
-    }
-
-    relative_path(root, &url)
-}
-
-fn relative_path(root: &Url, url: &Url) -> Result<Option<Path>> {
-    if root.scheme() != url.scheme()
-        || root.host_str() != url.host_str()
-        || root.port() != url.port()
-    {
-        return Ok(None);
-    }
-    let base = Path::from_url_path(root.path())?;
-    let path = Path::from_url_path(url.path())?;
-    Ok(path.prefix_match(&base).map(Path::from_iter))
 }
 
 #[cfg(test)]
@@ -516,7 +484,10 @@ mod tests {
     };
     use crate::transaction::CommitBuilder;
 
-    fn make_invocation(version: Option<i64>, timestamp_micros: Option<i64>) -> LakeProcedureInvocation {
+    fn make_invocation(
+        version: Option<i64>,
+        timestamp_micros: Option<i64>,
+    ) -> LakeProcedureInvocation {
         let procedure = super::super::descriptor(DeltaCommandType::Restore);
         let mut arguments = vec![LakeProcedureValue::Null; procedure.parameters.len()];
         arguments[0] = LakeProcedureValue::Utf8("test_table".to_string());
@@ -564,7 +535,7 @@ mod tests {
         store: Arc<InMemory>,
         name: &str,
     ) -> Result<(LogStoreRef, Metadata, Protocol)> {
-        let url = Url::parse(&format!("memory:///{name}/"))
+        let url = Url::parse(&format!("memory://{name}/"))
             .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
         let log_store = default_logstore(store.clone(), store, &url, &StorageConfig);
         let protocol = Protocol::new(1, 2, None, None);
@@ -597,8 +568,13 @@ mod tests {
 
     async fn load_latest(log_store: &LogStoreRef) -> Result<Arc<DeltaSnapshot>> {
         Ok(Arc::new(
-            DeltaSnapshot::try_new(log_store.as_ref(), DeltaSnapshotConfig::default(), None, None)
-                .await?,
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await?,
         ))
     }
 
@@ -698,6 +674,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_rejects_concurrent_blind_append() -> Result<()> {
+        let session = SessionContext::new().state();
+        let store = Arc::new(InMemory::new());
+        let (log_store, metadata, _) = setup_table(store.clone(), "restore_conflict").await?;
+        let properties = HashMap::from([(
+            "delta.isolationLevel".to_string(),
+            "WriteSerializable".to_string(),
+        )]);
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Metadata(
+                metadata.with_configuration(properties.clone()),
+            )])
+            .build(
+                Some(load_latest(&log_store).await?),
+                log_store.clone(),
+                DeltaOperation::SetTableProperties { properties },
+            )
+            .await?;
+
+        let append = |snapshot, add| {
+            CommitBuilder::default()
+                .with_actions(vec![CommitAction::Add(add)])
+                .build(
+                    Some(snapshot),
+                    log_store.clone(),
+                    DeltaOperation::Write {
+                        mode: SaveMode::Append,
+                        partition_by: None,
+                        predicate: None,
+                        overwrite_scope: None,
+                    },
+                )
+        };
+        append(
+            load_latest(&log_store).await?,
+            put_file(&store, "first.parquet", 100).await?,
+        )
+        .await?;
+        let read_snapshot = load_latest(&log_store).await?;
+        append(
+            read_snapshot.clone(),
+            put_file(&store, "concurrent.parquet", 100).await?,
+        )
+        .await?;
+
+        let result = execute(
+            &session,
+            read_snapshot,
+            log_store.clone(),
+            &make_invocation(Some(1), None),
+            &BTreeMap::new(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(datafusion_common::DataFusionError::Execution(message)) if message.contains("changed concurrently"))
+        );
+        let latest = load_latest(&log_store).await?;
+        assert_eq!(latest.version(), 3);
+        assert_eq!(latest.adds().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn restore_metadata_preserves_upgraded_protocol() -> Result<()> {
         let session = SessionContext::new().state();
         let store = Arc::new(InMemory::new());
@@ -719,7 +758,10 @@ mod tests {
             ])?,
             vec![],
             0,
-            HashMap::from([("delta.enableDeletionVectors".to_string(), "true".to_string())]),
+            HashMap::from([(
+                "delta.enableDeletionVectors".to_string(),
+                "true".to_string(),
+            )]),
         )?;
         let s0 = load_latest(&log_store).await?;
         CommitBuilder::default()
@@ -833,10 +875,9 @@ mod tests {
         assert_eq!(s3.adds()[0].path, "f1.parquet");
 
         // Verify CommitInfo in v3 log entry.
-        let bytes = log_store
-            .read_commit_entry(3)
-            .await?
-            .ok_or_else(|| datafusion::common::internal_datafusion_err!("expected commit entry 3"))?;
+        let bytes = log_store.read_commit_entry(3).await?.ok_or_else(|| {
+            datafusion::common::internal_datafusion_err!("expected commit entry 3")
+        })?;
         let actions = crate::delta_log::get_actions(3, &bytes)?;
         let commit_info = actions
             .iter()
@@ -846,12 +887,9 @@ mod tests {
             })
             .ok_or_else(|| datafusion::common::internal_datafusion_err!("expected CommitInfo"))?;
         assert_eq!(commit_info.operation.as_deref(), Some("RESTORE"));
-        let params = commit_info
-            .operation_parameters
-            .as_ref()
-            .ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("expected operationParameters")
-            })?;
+        let params = commit_info.operation_parameters.as_ref().ok_or_else(|| {
+            datafusion::common::internal_datafusion_err!("expected operationParameters")
+        })?;
         assert!(params.contains_key("timestamp"));
         let metrics = commit_info
             .info
@@ -892,7 +930,7 @@ mod tests {
     async fn restore_handles_deletion_vectors() -> Result<()> {
         let session = SessionContext::new().state();
         let store = Arc::new(InMemory::new());
-        let url = Url::parse("memory:///restore_dv/")
+        let url = Url::parse("memory://restore_dv/")
             .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
         let log_store = default_logstore(store.clone(), store.clone(), &url, &StorageConfig);
         let protocol = Protocol::new(
@@ -907,7 +945,10 @@ mod tests {
             StructType::try_new([StructField::not_null("id", DataType::LONG)])?,
             vec![],
             0,
-            HashMap::from([("delta.enableDeletionVectors".to_string(), "true".to_string())]),
+            HashMap::from([(
+                "delta.enableDeletionVectors".to_string(),
+                "true".to_string(),
+            )]),
         )?;
         CommitBuilder::default()
             .with_actions(vec![
@@ -1013,11 +1054,7 @@ mod tests {
             .with_actions(vec![CommitAction::Remove(
                 f1.clone().into_remove(1_700_000_002_000),
             )])
-            .build(
-                Some(s1),
-                log_store.clone(),
-                DeltaOperation::Truncate {},
-            )
+            .build(Some(s1), log_store.clone(), DeltaOperation::Truncate {})
             .await?;
 
         let s2 = load_latest(&log_store).await?;
@@ -1101,7 +1138,8 @@ mod tests {
             .await,
         )?;
         assert!(
-            err.to_string().contains("No version of the Delta table exists"),
+            err.to_string()
+                .contains("No version of the Delta table exists"),
             "{err}"
         );
 

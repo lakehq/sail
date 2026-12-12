@@ -1537,11 +1537,10 @@ impl CommitBuilder {
     //     self
     // }
 
-    // /// Maximum number of times to retry the transaction before failing to commit
-    // pub fn with_max_retries(mut self, max_retries: usize) -> Self {
-    //     self.max_retries = max_retries;
-    //     self
-    // }
+    pub(crate) fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
 
     // /// Specify all the post commit hook properties
     // pub fn with_post_commit_hook(mut self, post_commit_hook: PostCommitHookProperties) -> Self {

@@ -421,3 +421,27 @@ def test_restore_delta_spark_interoperability(spark, delta_jvm_spark, tmp_path):
         Row(id=20, val="y"),
         Row(id=30, val="w"),
     ]
+
+
+def test_restore_shallow_clone_verifies_source_files(spark, tmp_path):
+    source_path = tmp_path / "source space #"
+    clone_path = tmp_path / "clone"
+    source = f"delta.`{source_path}`"
+    clone = f"delta.`{clone_path}`"
+    spark.sql(f"CREATE TABLE {source} (id BIGINT) USING delta").collect()
+    spark.sql(f"INSERT INTO {source} VALUES (1)").collect()
+    spark.sql(f"CREATE TABLE {clone} SHALLOW CLONE {source}").collect()
+    spark.sql(f"INSERT OVERWRITE {clone} VALUES (2)").collect()
+
+    spark.sql(f"RESTORE TABLE {clone} TO VERSION AS OF 0").collect()
+    assert spark.table(clone).collect() == [Row(id=1)]
+    spark.sql(f"RESTORE TABLE {clone} TO VERSION AS OF 1").collect()
+    before = _tree(clone_path)
+    (source_file,) = source_path.glob("*.parquet")
+    source_file.unlink()
+    with pytest.raises(Exception, match="is missing"):
+        spark.sql(f"RESTORE TABLE {clone} TO VERSION AS OF 0").collect()
+    assert _tree(clone_path) == before
+    assert spark.table(clone).collect() == [Row(id=2)]
+    with _settings(spark, **{"spark.sql.files.ignoreMissingFiles": "true"}):
+        assert spark.sql(f"RESTORE TABLE {clone} TO VERSION AS OF 0").first().num_restored_files == 1
