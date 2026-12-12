@@ -209,20 +209,30 @@ def test_create_table_like_rejects_unknown_provider(spark, managed_db):
     assert not spark.catalog.tableExists(f"{managed_db}.copy")
 
 
-@pytest.mark.parametrize("warehouse", ["shared", "uri", "symlink"])
+@pytest.mark.parametrize("warehouse", ["shared", "uri", "symlink", "table-symlink", "dangling-symlink"])
 def test_create_table_like_avoids_empty_table_in_shared_warehouse(spark, managed_db, tmp_path, warehouse):
     path = tmp_path / "warehouse"
     if warehouse == "symlink":
         alias = tmp_path / "alias"
         alias.symlink_to(path, target_is_directory=True)
         path = alias
+    source_location = ""
+    if warehouse in ("table-symlink", "dangling-symlink"):
+        target_dir = path / "item"
+        if warehouse == "table-symlink":
+            target_dir.mkdir()
+        alias = tmp_path / "source_alias"
+        alias.symlink_to(target_dir.relative_to(tmp_path), target_is_directory=True)
+        source_location = f" LOCATION '{_escape(alias)}'"
     location = path.as_uri() if warehouse == "uri" else _escape(path)
     other = f"{managed_db}_other"
     source, target = f"{managed_db}.item", f"{other}.item"
     spark.sql(f"CREATE DATABASE {other} LOCATION '{location}'")
     try:
-        spark.sql(f"CREATE TABLE {source} (id INT, p INT) USING parquet PARTITIONED BY (p)")
+        spark.sql(f"CREATE TABLE {source} (id INT, p INT) USING parquet PARTITIONED BY (p){source_location}")
         spark.sql(f"CREATE TABLE {target} LIKE {source}")
+        if warehouse == "dangling-symlink":
+            (path / "item").mkdir()
         spark.sql(f"INSERT INTO {source} VALUES (11, 1), (12, 2)")
         assert spark.table(target).collect() == []
         with pytest.raises(Exception, match="PARTITIONS_NOT_FOUND"):
@@ -233,6 +243,17 @@ def test_create_table_like_avoids_empty_table_in_shared_warehouse(spark, managed
         assert spark.table(source).orderBy("id").collect() == [(11, 1), (12, 2)]
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {other} CASCADE")
+
+
+@pytest.mark.parametrize("location", ["file://otherhost/bad", ""], ids=["remote-host", "empty"])
+def test_create_table_like_ignores_unrelated_unresolvable_locations(spark, managed_db, location):
+    source, target = f"{managed_db}.source", f"{managed_db}.copy"
+    spark.sql(f"CREATE TABLE {source} (id INT) USING parquet")
+    spark.sql(f"CREATE TABLE {managed_db}.other (id INT) USING parquet LOCATION '{location}'")
+    spark.sql(f"CREATE TABLE {target} LIKE {source}")
+    spark.sql(f"INSERT INTO {target} VALUES (1)")
+    assert spark.table(target).collect() == [(1,)]
+    assert spark.table(source).collect() == []
 
 
 @pytest.mark.parametrize("fmt", ["delta", "iceberg"])
