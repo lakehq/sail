@@ -42,8 +42,9 @@ pub use features::{
 };
 
 use crate::delta_log::{
-    LogStoreRef, StorageConfig, default_logstore, latest_version_from_entries,
-    list_delta_log_entries_from, non_ict_timestamps, parse_commit_version_from_location,
+    LogStoreRef, StorageConfig, complete_checkpoint_file_sets, default_logstore,
+    latest_version_from_entries, list_delta_log_entries_from, non_ict_timestamps,
+    parse_checkpoint_version_from_location, parse_commit_version_from_location,
     resolve_version_timestamp, version_uses_in_commit_timestamps,
 };
 use crate::logical::table_source::DeltaTableSource;
@@ -1726,7 +1727,7 @@ pub(crate) async fn find_commit_for_timestamp(
         .and_then(CatalogManagedCommitSet::latest_replay_version)
         .or_else(|| latest_version_from_entries(&entries))
         .ok_or(DeltaError::MissingVersion)?;
-    let earliest_version = entries
+    let first_commit = entries
         .iter()
         .filter_map(|meta| parse_commit_version_from_location(&meta.location))
         .chain(
@@ -1735,7 +1736,24 @@ pub(crate) async fn find_commit_for_timestamp(
                 .flat_map(|set| set.commits.iter().map(|commit| commit.version)),
         )
         .min()
-        .unwrap_or(latest_version);
+        .ok_or(DeltaError::MissingVersion)?;
+    // Cleanup may leave JSON files older than the first replayable snapshot.
+    // Their mtimes must not push the timestamps of retained commits forward.
+    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaHistoryManager.scala#L376-L428
+    let earliest_version = if first_commit == 0 {
+        0
+    } else {
+        let checkpoints = entries
+            .iter()
+            .filter(|meta| parse_checkpoint_version_from_location(&meta.location).is_some())
+            .cloned();
+        complete_checkpoint_file_sets(checkpoints)
+            .iter()
+            .map(|checkpoint| checkpoint.version())
+            .find(|version| *version >= first_commit - 1)
+            .ok_or(DeltaError::MissingVersion)?
+            .max(first_commit)
+    };
     if table.version() != Some(latest_version) {
         table.load_version(latest_version).await?;
     }

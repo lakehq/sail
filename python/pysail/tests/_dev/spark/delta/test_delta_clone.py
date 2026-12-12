@@ -354,6 +354,30 @@ def test_clone_adjusts_commit_mtimes(spark, tmp_path, last_offset):
         assert [r.id for r in spark.table(dest).orderBy("id").collect()] == expected
 
 
+def test_clone_timestamp_ignores_commits_before_recreatable_history(spark, tmp_path):
+    path = tmp_path / "src"
+    source = _identifier(path)
+    spark.sql(
+        f"CREATE TABLE {source} (id INT) USING DELTA TBLPROPERTIES ("
+        "'delta.enableInCommitTimestamps'='false', 'delta.checkpointInterval'='3')"
+    )
+    for i in range(1, 6):
+        spark.sql(f"INSERT INTO {source} VALUES ({i})")
+    millis = (int(time.time()) - 3600) * 1000
+    _set_commit_mtimes(path, millis, millis, millis, millis, millis + 1, millis + 2)
+    log = path / "_delta_log"
+    assert (log / f"{3:020d}.checkpoint.parquet").exists()
+    (log / f"{0:020d}.json").unlink()
+    (log / f"{0:020d}.crc").unlink(missing_ok=True)
+
+    # Versions 1 and 2 can no longer be replayed. Their tied mtimes must not shift the checkpoint's timestamp.
+    for offset in (2, 1, 0):
+        dest = _identifier(tmp_path / f"dest_{offset}")
+        ts = datetime.datetime.fromtimestamp((millis + offset) / 1000, tz=datetime.timezone.utc).isoformat()
+        spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '{ts}'")
+        assert [r.id for r in spark.table(dest).orderBy("id").collect()] == list(range(1, 4 + offset))
+
+
 def test_clone_historical_source_checks_latest_retention(spark, tmp_path):
     source_path = tmp_path / "src"
     source = _identifier(source_path)
