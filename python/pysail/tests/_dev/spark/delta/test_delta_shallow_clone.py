@@ -433,8 +433,8 @@ def test_existing_path_clone_skips_source(spark, tmp_path, source_kind):
     assert _logs(destination) == before
 
 
-@pytest.mark.parametrize("alias", ["path", "uri", "symlink", "table-symlink", "dangling-symlink"])
-def test_clone_avoids_empty_table_in_shared_warehouse(spark, tmp_path, alias):
+@pytest.mark.parametrize("alias", ["path", "uri", "symlink", "table-symlink", "dangling-symlink", "cwd"])
+def test_clone_avoids_empty_table_in_shared_warehouse(spark, tmp_path, monkeypatch, alias):
     first, second = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
     source = _identifier(tmp_path / "source")
     warehouse = tmp_path / "warehouse"
@@ -450,7 +450,11 @@ def test_clone_avoids_empty_table_in_shared_warehouse(spark, tmp_path, alias):
             target.mkdir()
         link = tmp_path / "external"
         link.symlink_to(target.relative_to(tmp_path), target_is_directory=True)
-        table_location = f" LOCATION '{escape_sql_string_literal(str(link))}'"
+        table_location = f" LOCATION '{escape_sql_string_literal(str(link))}/'"
+    elif alias == "cwd":
+        (warehouse / "item").mkdir()
+        monkeypatch.chdir(warehouse / "item")
+        table_location = " LOCATION ''"
     location = other.as_uri() if alias == "uri" else str(other)
     spark.sql(f"CREATE DATABASE {first} LOCATION '{escape_sql_string_literal(str(warehouse))}'")
     try:
@@ -462,8 +466,11 @@ def test_clone_avoids_empty_table_in_shared_warehouse(spark, tmp_path, alias):
         assert not (warehouse / "item" / "_delta_log").exists()
         if alias == "dangling-symlink":
             (warehouse / "item").mkdir()
-        spark.sql(f"INSERT INTO {first}.item VALUES (3)")
-        assert [row.id for row in spark.table(f"{first}.item").collect()] == [3]
+        if alias == "cwd":
+            assert spark.table(f"{first}.item").collect() == []
+        else:
+            spark.sql(f"INSERT INTO {first}.item VALUES (3)")
+            assert [row.id for row in spark.table(f"{first}.item").collect()] == [3]
         assert [row.id for row in spark.table(f"{second}.item").orderBy("id").collect()] == [0, 2]
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {second} CASCADE")

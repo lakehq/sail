@@ -46,10 +46,13 @@ fn physical_table_directory(mut path: std::path::PathBuf) -> Option<std::path::P
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
-        if let Ok(target) = path.read_link() {
-            path = path.parent()?.join(target);
+        // read_link needs the link itself, without a trailing directory separator.
+        let parent = path.parent()?;
+        let name = path.file_name()?;
+        if let Ok(target) = parent.join(name).read_link() {
+            path = parent.join(target);
         } else {
-            missing.push(path.file_name()?.to_owned());
+            missing.push(name.to_owned());
             path.pop();
         }
     }
@@ -453,6 +456,8 @@ impl CatalogProvider for MemoryCatalogProvider {
                 let Some(location) = status.kind.location() else {
                     continue;
                 };
+                // An empty file source scans the working directory.
+                let location = if location.is_empty() { "." } else { location };
                 // A registered table may use a location that cannot be resolved
                 // locally. Only the requested CREATE location must be valid.
                 let Ok(Some(path)) = resolve_local_table_dir(location, "CREATE TABLE") else {
