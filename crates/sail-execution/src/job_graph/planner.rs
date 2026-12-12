@@ -2560,7 +2560,7 @@ mod tests {
                 // In Storage mode the sole collector reads the producer once;
                 // otherwise each probe needs its own broadcast stream replica.
                 assert_eq!(
-                    graph.replicas_with_max_attempts(0, 1),
+                    graph.replicas_with_max_attempts(0, 1).unwrap(),
                     if storage { 1 } else { 4 }
                 );
             }
@@ -2852,7 +2852,7 @@ mod tests {
                 graph.stages[0].plan.output_partitioning().partition_count(),
                 4
             );
-            assert_eq!(graph.replicas_with_max_attempts(0, 1), 4);
+            assert_eq!(graph.replicas_with_max_attempts(0, 1).unwrap(), 4);
         }
     }
 
@@ -3105,7 +3105,7 @@ mod tests {
                 .all(|x| matches!(x, InputMode::Rescale { partitions: 2 }))
         );
         // Each reference reads its own copy of the output at its own pace.
-        assert_eq!(graph.replicas_with_max_attempts(0, 1), 3);
+        assert_eq!(graph.replicas_with_max_attempts(0, 1).unwrap(), 3);
         assert!(!graph.bounded_output(0));
 
         // The output of a shared CTE with a single reference has a single reader.
@@ -3114,7 +3114,7 @@ mod tests {
         let plan = Arc::new(SharedCteExec::new(scan(), vec![(cte, body)]));
         let graph = JobGraph::try_new(plan, flight_shuffle_options()).unwrap();
         assert_eq!(graph.stages.len(), 2);
-        assert_eq!(graph.replicas_with_max_attempts(0, 1), 1);
+        assert_eq!(graph.replicas_with_max_attempts(0, 1).unwrap(), 1);
         assert!(graph.bounded_output(0));
     }
 
@@ -3310,7 +3310,9 @@ mod tests {
         assert!(scalar.input().is::<FilterExec>());
         assert!(ScalarSubqueryResults::ptr_eq(scalar.results(), &results));
         assert_eq!(
-            graph.replicas_with_max_attempts(graph.stages.len() - 2, 1),
+            graph
+                .replicas_with_max_attempts(graph.stages.len() - 2, 1)
+                .unwrap(),
             2
         );
     }
@@ -3699,7 +3701,7 @@ mod tests {
                 .output_partitioning()
                 .partition_count();
             assert_eq!(
-                graph.replicas_with_max_attempts(split_points, 1),
+                graph.replicas_with_max_attempts(split_points, 1).unwrap(),
                 shuffle_partitions + 1
             );
             // The sample runs before the split points, and the shuffle after them.

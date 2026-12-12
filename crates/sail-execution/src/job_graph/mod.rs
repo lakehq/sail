@@ -357,7 +357,11 @@ impl JobGraph {
     /// Get the required number of output replicas for the given stage, accounting for up
     /// to `task_max_attempts` attempts of downstream consumer task regions that read across
     /// a non-pipelined phase cut without re-running `stage`.
-    pub fn replicas_with_max_attempts(&self, stage: usize, task_max_attempts: usize) -> usize {
+    pub fn replicas_with_max_attempts(
+        &self,
+        stage: usize,
+        task_max_attempts: usize,
+    ) -> ExecutionResult<usize> {
         let max_attempts = task_max_attempts.max(1);
         let replicas = self
             .stages
@@ -381,10 +385,10 @@ impl JobGraph {
                                 x.plan.output_partitioning().partition_count()
                             }
                         };
-                        base.saturating_mul(attempts)
+                        base.checked_mul(attempts)
                     })
             })
-            .fold(0usize, usize::saturating_add);
+            .try_fold(0usize, |acc, count| acc.checked_add(count?));
         // The driver reads the split points of a range shuffle once for their number.
         let driver_reads = self
             .range_shuffles
@@ -392,7 +396,14 @@ impl JobGraph {
             .filter(|shuffle| shuffle.split_points == stage)
             .count();
         // ensure one replica for final stages for the job output
-        replicas.saturating_add(driver_reads).max(1)
+        replicas
+            .and_then(|replicas| replicas.checked_add(driver_reads))
+            .map(|replicas| replicas.max(1))
+            .ok_or_else(|| {
+                ExecutionError::InternalError(format!(
+                    "output replica count overflow for stage {stage}"
+                ))
+            })
     }
 
     /// Whether the tasks of the given stage wait for the readers of their output

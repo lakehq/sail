@@ -1432,7 +1432,7 @@ impl<'a> TaskOutputBuilder<'a> {
                 replicas: self
                     .job
                     .graph
-                    .replicas_with_max_attempts(self.key.stage, self.task_max_attempts),
+                    .replicas_with_max_attempts(self.key.stage, self.task_max_attempts)?,
                 bounded: self.job.graph.bounded_output(self.key.stage),
             },
             OutputMode::Blocking => TaskOutputLocator::Blocking,
