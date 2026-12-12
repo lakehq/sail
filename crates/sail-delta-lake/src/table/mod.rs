@@ -40,7 +40,11 @@ pub use features::{
     ChangeDataFeedSupport, ChangeDataFeedToken, ColumnMappingToken, DeletionVectorToken,
 };
 
-use crate::delta_log::{LogStoreRef, StorageConfig, default_logstore, resolve_version_timestamp};
+use crate::delta_log::{
+    LogStoreRef, StorageConfig, default_logstore, latest_version_from_entries,
+    list_delta_log_entries_from, non_ict_timestamps, parse_commit_version_from_location,
+    resolve_version_timestamp, version_uses_in_commit_timestamps,
+};
 use crate::logical::table_source::DeltaTableSource;
 use crate::options::r#gen::DeltaReadOptions;
 use crate::schema::{
@@ -1704,59 +1708,68 @@ async fn find_version_for_timestamp(
     table: &mut DeltaTable,
     datetime: DateTime<Utc>,
 ) -> DeltaResult<i64> {
+    Ok(find_commit_for_timestamp(table, datetime).await?.0)
+}
+
+/// Returns the version and effective commit time in milliseconds.
+async fn find_commit_for_timestamp(
+    table: &mut DeltaTable,
+    datetime: DateTime<Utc>,
+) -> DeltaResult<(i64, i64)> {
     let log_store = table.log_store();
-    let latest_version = match table
-        .config
-        .catalog_managed_commits
-        .as_ref()
-        .and_then(|commits| commits.latest_replay_version())
-    {
-        Some(version) => version,
-        None => log_store.get_latest_version(0).await?,
-    };
+    let entries = list_delta_log_entries_from(log_store.object_store(None), 0).await?;
+    let catalog = table.config.catalog_managed_commits.as_ref();
+    let latest_version = catalog
+        .and_then(CatalogManagedCommitSet::latest_replay_version)
+        .or_else(|| latest_version_from_entries(&entries))
+        .ok_or(DeltaError::MissingVersion)?;
+    let earliest_version = entries
+        .iter()
+        .filter_map(|meta| parse_commit_version_from_location(&meta.location))
+        .chain(
+            catalog
+                .into_iter()
+                .flat_map(|set| set.commits.iter().map(|commit| commit.version)),
+        )
+        .min()
+        .unwrap_or(latest_version);
     if table.version() != Some(latest_version) {
         table.load_version(latest_version).await?;
     }
     let snapshot = table.snapshot()?;
-    let (mut min_version, mut max_version) =
-        if let Some((enablement_version, enablement_timestamp)) =
-            snapshot.in_commit_timestamp_enablement()
-        {
-            if datetime.timestamp_millis() >= enablement_timestamp {
-                (enablement_version, latest_version)
-            } else if enablement_version == 0 {
-                return Err(DeltaError::MissingVersion);
-            } else {
-                (0, enablement_version - 1)
-            }
-        } else {
-            (0, latest_version)
-        };
-
     let target_ts = datetime.timestamp_millis();
-    let mut target_version = -1;
+    let (mut min_version, mut max_version) = match snapshot.in_commit_timestamp_enablement() {
+        Some((version, timestamp)) if target_ts >= timestamp => {
+            (earliest_version.max(version), latest_version)
+        }
+        Some((version, _)) => (earliest_version, version - 1),
+        None => (earliest_version, latest_version),
+    };
+    if min_version > max_version {
+        return Err(DeltaError::MissingVersion);
+    }
+    if !version_uses_in_commit_timestamps(max_version, snapshot.protocol(), snapshot.metadata()) {
+        return non_ict_timestamps(snapshot, &log_store, entries, min_version..=max_version)
+            .await?
+            .into_iter()
+            .rev()
+            .find(|(_, timestamp)| *timestamp <= target_ts)
+            .ok_or(DeltaError::MissingVersion);
+    }
 
-    // Binary search to find the correct version
+    // In-commit timestamps are already strictly increasing.
+    let mut target = None;
     while min_version <= max_version {
         let pivot = min_version + (max_version - min_version) / 2;
         let pivot_ts = table.get_version_timestamp(pivot).await?;
-
         if pivot_ts <= target_ts {
-            // This version is a potential candidate, try to find a newer one
-            target_version = pivot;
+            target = Some((pivot, pivot_ts));
             min_version = pivot + 1;
         } else {
-            // This version is too new, search in older versions
             max_version = pivot - 1;
         }
     }
-
-    if target_version == -1 {
-        // If no version was found, it means the provided timestamp is before the first commit.
-        Err(DeltaError::MissingVersion)
-    } else {
-        Ok(target_version)
-    }
+    target.ok_or(DeltaError::MissingVersion)
 }
 
 pub(crate) fn parse_timestamp_as_of(timestamp: &str) -> DeltaResult<DateTime<Utc>> {
