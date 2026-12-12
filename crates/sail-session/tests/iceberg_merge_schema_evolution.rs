@@ -81,10 +81,17 @@ fn create_test_session() -> TestResult<SessionContext> {
 }
 
 async fn execute_sql(ctx: &SessionContext, sql: &str) -> TestResult<Vec<RecordBatch>> {
+    execute_sql_with_config(ctx, sql, PlanConfig::default()).await
+}
+
+async fn execute_sql_with_config(
+    ctx: &SessionContext,
+    sql: &str,
+    config: PlanConfig,
+) -> TestResult<Vec<RecordBatch>> {
     let ast = parse_one_statement(sql)?;
     let spec_plan = from_ast_statement(ast)?;
-    let config = Arc::new(PlanConfig::default());
-    let resolver = PlanResolver::new(ctx, config);
+    let resolver = PlanResolver::new(ctx, Arc::new(config));
     let named_plan = resolver.resolve_named_plan(spec_plan).await?;
     let state = ctx.state();
     let physical_plan = state.create_physical_plan(&named_plan.plan).await?;
@@ -875,16 +882,25 @@ async fn test_iceberg_merge_with_schema_evolution_nested_struct_source_has_fewer
     )
     .await?;
 
-    execute_sql(
-        &ctx,
-        "MERGE WITH SCHEMA EVOLUTION INTO t AS target \
+    let merge = "MERGE WITH SCHEMA EVOLUTION INTO t AS target \
          USING (SELECT * FROM VALUES \
             (1, named_struct('c1', 10, 'c2', 'a')), \
             (3, named_struct('c1', 30, 'c2', 'c')) \
             AS src(id, s)) AS source \
          ON target.id = source.id \
          WHEN MATCHED THEN UPDATE SET * \
-         WHEN NOT MATCHED THEN INSERT *",
+         WHEN NOT MATCHED THEN INSERT *";
+    let err = execute_sql(&ctx, merge)
+        .await
+        .expect_err("missing c3 must require coercion");
+    assert!(err.to_string().contains("CANNOT_SAFELY_CAST"));
+    execute_sql_with_config(
+        &ctx,
+        merge,
+        PlanConfig {
+            merge_nested_type_coercion: true,
+            ..PlanConfig::default()
+        },
     )
     .await?;
 

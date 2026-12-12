@@ -253,11 +253,27 @@ pub fn evolve_row_level_field(
         case_sensitive,
         widen_types,
     )?;
-    // A direct numeric assignment requests a schema change. Falling back to
-    // a store assignment cast here can silently round or truncate the source.
+    // A direct assignment requests a schema change. Falling back to a
+    // store assignment cast can silently round numbers or truncate time.
+    let source_type = source_field.data_type();
+    let changes_temporal_type = matches!(
+        (&evolved_type, source_type),
+        (
+            DataType::Date32 | DataType::Date64,
+            DataType::Timestamp(_, _)
+        ) | (
+            DataType::Timestamp(_, _),
+            DataType::Date32 | DataType::Date64
+        ) | (
+            DataType::Timestamp(_, None),
+            DataType::Timestamp(_, Some(_))
+        ) | (
+            DataType::Timestamp(_, Some(_)),
+            DataType::Timestamp(_, None)
+        )
+    );
     if widen_types
-        && source_field.data_type().is_numeric()
-        && &evolved_type != source_field.data_type()
+        && ((source_type.is_numeric() && &evolved_type != source_type) || changes_temporal_type)
     {
         return plan_err!(
             "Cannot change column type: {}: {} -> {}",

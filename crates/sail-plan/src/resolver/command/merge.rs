@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, JoinType, ScalarValue};
 use datafusion_expr::utils::{expr_to_columns, find_aggregate_exprs, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF, build_join_schema, lit};
@@ -58,7 +58,7 @@ impl PlanResolver<'_> {
             target_alias,
             source,
             on_condition,
-            clauses,
+            mut clauses,
             with_schema_evolution,
         } = merge;
 
@@ -120,17 +120,24 @@ impl PlanResolver<'_> {
             source_schema,
             self.config.case_sensitive,
         );
-        let on_condition = self
-            .resolve_expression(on_condition_expr, &merge_schema, state)
-            .await?;
-        if Self::expr_contains_default_column_value(&on_condition)? {
-            return Err(PlanError::invalid(
-                "DEFAULT is not allowed in a MERGE search condition",
-            ));
+        // A condition may reference a field introduced by a later action.
+        // Resolve it after collecting all schema changes, keeping the original
+        // source/target scopes for the assignment expressions.
+        let mut matched_conditions = vec![];
+        let mut target_only_conditions = vec![];
+        if iceberg_evolution {
+            for clause in &mut clauses {
+                match clause {
+                    spec::MergeClause::Matched(clause) => {
+                        matched_conditions.push(clause.condition.take())
+                    }
+                    spec::MergeClause::NotMatchedBySource(clause) => {
+                        target_only_conditions.push(clause.condition.take())
+                    }
+                    spec::MergeClause::NotMatchedByTarget(_) => {}
+                }
+            }
         }
-        validate_merge_condition(&on_condition)?;
-        let (join_key_pairs, residual_predicates, target_only_predicates) =
-            analyze_merge_join(&on_condition, &merge_schema, target_schema.clone());
 
         let mut write_fields = target_schema
             .fields()
@@ -151,6 +158,57 @@ impl PlanResolver<'_> {
                 state,
             )
             .await?;
+        let (condition_target, bindings) =
+            self.merge_condition_target(target_schema, &write_fields, state)?;
+        let condition_schema = if bindings.is_empty() {
+            Arc::clone(&merge_schema)
+        } else {
+            Arc::new(build_join_schema(
+                &condition_target,
+                source_schema,
+                &JoinType::Inner,
+            )?)
+        };
+        let on_condition = self
+            .resolve_expression(on_condition_expr, &condition_schema, state)
+            .await?;
+        let on_condition = bind_merge_condition(on_condition, &bindings)?;
+        if Self::expr_contains_default_column_value(&on_condition)? {
+            return Err(PlanError::invalid(
+                "DEFAULT is not allowed in a MERGE search condition",
+            ));
+        }
+        validate_merge_condition(&on_condition)?;
+        let (join_key_pairs, residual_predicates, target_only_predicates) =
+            analyze_merge_join(&on_condition, &merge_schema, target_schema.clone());
+
+        let empty = Arc::new(DFSchema::empty());
+        for (condition, slot, schema, source) in matched_conditions
+            .into_iter()
+            .zip(&mut matched_clauses)
+            .map(|(expr, clause)| {
+                (
+                    expr,
+                    &mut clause.condition,
+                    &condition_schema,
+                    source_schema,
+                )
+            })
+            .chain(
+                target_only_conditions
+                    .into_iter()
+                    .zip(&mut not_matched_by_source)
+                    .map(|(expr, clause)| (expr, &mut clause.condition, &condition_target, &empty)),
+            )
+        {
+            if let Some(mut resolved) = self
+                .resolve_merge_optional_condition(condition, schema, target_schema, source, state)
+                .await?
+            {
+                resolved.expr = bind_merge_condition(resolved.expr, &bindings)?;
+                *slot = Some(resolved);
+            }
+        }
         let identity_columns = self.validate_merge_identity_columns(
             target_schema,
             &resolved_target_field_names,
@@ -600,6 +658,22 @@ impl PlanResolver<'_> {
                     state,
                 )?;
             }
+            // Check the assigned value itself, before rebuilding its parent.
+            // A leaf update preserves siblings even with coercion disabled.
+            if let Some(fields) = evolution.as_deref()
+                && !self.config.merge_nested_type_coercion
+                && let Some(field) = fields
+                    .iter()
+                    .find(|f| self.merge_names_equal(f.name(), &column))
+                && let Some(target_type) = merge_nested_type(field, &path)
+                && target_type.is_nested()
+            {
+                self.validate_store_assignment_type(
+                    &value.get_type(merge_schema)?,
+                    target_type,
+                    &column,
+                )?;
+            }
             if let Some((_, assignments)) = groups
                 .iter_mut()
                 .find(|(name, _)| self.merge_names_equal(name, &column))
@@ -703,7 +777,7 @@ impl PlanResolver<'_> {
         source_schema: &DFSchema,
         state: &PlanResolverState,
     ) -> PlanResult<()> {
-        let mut target_type = target_schema
+        let target_type = target_schema
             .fields()
             .iter()
             .find(|field| {
@@ -711,15 +785,7 @@ impl PlanResolver<'_> {
                     .get_field_info(field.name())
                     .is_ok_and(|info| info.name() == column)
             })
-            .map(|field| field.data_type());
-        for part in path {
-            target_type = match target_type {
-                Some(DataType::Struct(children)) => {
-                    children.find(part).map(|(_, child)| child.data_type())
-                }
-                _ => None,
-            };
-        }
+            .and_then(|field| merge_nested_type(field, path));
         let source = path.iter().rev().try_fold(value, |source, part| {
             let Expr::ScalarFunction(function) = source else {
                 return None;
@@ -934,6 +1000,50 @@ impl PlanResolver<'_> {
         })
     }
 
+    // The target scan still reads the old schema. Bind new fields to typed
+    // NULLs and project evolved structs by name before evaluating predicates.
+    fn merge_condition_target(
+        &self,
+        target_schema: &datafusion_common::DFSchemaRef,
+        fields: &[Field],
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(datafusion_common::DFSchemaRef, HashMap<String, Expr>)> {
+        let qualifier = target_schema.iter().find_map(|(q, _)| q).cloned();
+        let mut columns = Vec::with_capacity(fields.len());
+        let mut bindings = HashMap::new();
+        for (idx, field) in fields.iter().enumerate() {
+            let value = if let Some(original) = target_schema.fields().get(idx) {
+                let (q, _) = target_schema.qualified_field(idx);
+                if !field.data_type().is_nested() || field.data_type() == original.data_type() {
+                    columns.push((q.cloned(), Arc::clone(original)));
+                    continue;
+                }
+                align_row_level_value(
+                    Expr::Column(Column::from_name(original.name())),
+                    original.data_type(),
+                    field.data_type(),
+                    self.config.case_sensitive,
+                    StructFieldAlignment::FillMissingWithNull,
+                    &self.config.session_timezone_label(),
+                )?
+            } else {
+                lit(ScalarValue::try_new_null(field.data_type())?)
+            };
+            let id = if let Some(original) = target_schema.fields().get(idx) {
+                original.name().clone()
+            } else {
+                state.register_field_name(field.name())
+            };
+            columns.push((qualifier.clone(), Arc::new(field.clone().with_name(&id))));
+            bindings.insert(id, value);
+        }
+        if bindings.is_empty() {
+            return Ok((Arc::clone(target_schema), bindings));
+        }
+        let schema = DFSchema::new_with_metadata(columns, target_schema.metadata().clone())?;
+        Ok((Arc::new(schema), bindings))
+    }
+
     async fn resolve_merge_optional_condition(
         &self,
         expression: Option<spec::ExprWithSource>,
@@ -1142,7 +1252,7 @@ impl PlanResolver<'_> {
                 source_field.data_type(),
                 target_field.data_type(),
                 target_field.name(),
-                widen_types,
+                widen_types && self.config.merge_nested_type_coercion,
             )?;
         }
         if with_schema_evolution {
@@ -1352,7 +1462,8 @@ impl PlanResolver<'_> {
     ) -> PlanResult<()> {
         let align_assignment = |column: &str,
                                 value: &mut Expr,
-                                value_schema: &datafusion_common::DFSchemaRef|
+                                value_schema: &datafusion_common::DFSchemaRef,
+                                allow_missing: bool|
          -> PlanResult<()> {
             let write_type = value.get_type(value_schema)?;
             let field = match evolved {
@@ -1371,7 +1482,7 @@ impl PlanResolver<'_> {
                 &write_type,
                 field.data_type(),
                 column,
-                evolved.is_some(),
+                evolved.is_some() && allow_missing,
             )?;
             *value = align_row_level_value(
                 value.clone(),
@@ -1391,14 +1502,24 @@ impl PlanResolver<'_> {
         for clause in matched_clauses {
             if let MergeMatchedAction::UpdateSet(assignments) = &mut clause.action {
                 for assignment in assignments {
-                    align_assignment(&assignment.column, &mut assignment.value, merge_schema)?;
+                    align_assignment(
+                        &assignment.column,
+                        &mut assignment.value,
+                        merge_schema,
+                        true,
+                    )?;
                 }
             }
         }
         for clause in not_matched_by_source_clauses {
             if let MergeNotMatchedBySourceAction::UpdateSet(assignments) = &mut clause.action {
                 for assignment in assignments {
-                    align_assignment(&assignment.column, &mut assignment.value, target_schema)?;
+                    align_assignment(
+                        &assignment.column,
+                        &mut assignment.value,
+                        target_schema,
+                        true,
+                    )?;
                 }
             }
         }
@@ -1407,7 +1528,12 @@ impl PlanResolver<'_> {
                 &mut clause.action
             {
                 for (column, value) in columns.iter().zip(values.iter_mut()) {
-                    align_assignment(column, value, source_schema)?;
+                    align_assignment(
+                        column,
+                        value,
+                        source_schema,
+                        self.config.merge_nested_type_coercion,
+                    )?;
                 }
             }
         }
@@ -1449,6 +1575,31 @@ impl PlanResolver<'_> {
             )))
         }
     }
+}
+
+fn merge_nested_type<'a>(field: &'a Field, path: &[String]) -> Option<&'a DataType> {
+    path.iter().try_fold(field.data_type(), |data_type, part| {
+        let DataType::Struct(fields) = data_type else {
+            return None;
+        };
+        fields.find(part).map(|(_, child)| child.data_type())
+    })
+}
+
+fn bind_merge_condition(condition: Expr, bindings: &HashMap<String, Expr>) -> PlanResult<Expr> {
+    if bindings.is_empty() {
+        return Ok(condition);
+    }
+    Ok(condition
+        .transform_up(|expr| {
+            if let Expr::Column(column) = &expr
+                && let Some(value) = bindings.get(&column.name)
+            {
+                return Ok(Transformed::yes(value.clone()));
+            }
+            Ok(Transformed::no(expr))
+        })?
+        .data)
 }
 
 fn rebuild_merge_struct(

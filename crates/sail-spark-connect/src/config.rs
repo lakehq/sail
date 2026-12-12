@@ -363,6 +363,14 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             output.legacy_type_coercion_datetime_to_string = value;
         }
 
+        if let Some(value) = config
+            .get_option(SparkConfigKey::SPARK_SQL_MERGE_NESTED_TYPE_COERCION_ENABLED)
+            .map(|x| x.trim().to_lowercase().parse::<bool>())
+            .transpose()?
+        {
+            output.merge_nested_type_coercion = value;
+        }
+
         if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_STORE_ASSIGNMENT_POLICY) {
             output.store_assignment_policy = match value.trim().to_ascii_uppercase().as_str() {
                 "ANSI" => StoreAssignmentPolicy::Ansi,

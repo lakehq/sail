@@ -489,7 +489,10 @@ def test_iceberg_merge_schema_evolution_nested_assignment(spark, tmp_path, mode)
 @pytest.mark.parametrize("mode", ["merge-on-read", "copy-on-write"])
 def test_iceberg_merge_schema_evolution_collection_structs(spark, tmp_path, mode):
     name = "iceberg_merge_collection_structs"
+    setting = "spark.sql.mergeNestedTypeCoercion.enabled"
+    original = spark.conf.get(setting)
     try:
+        spark.conf.set(setting, "true")
         spark.sql(f"""
             CREATE TABLE {name} (id INT, v ARRAY<STRUCT<a:INT,b:INT>>, w MAP<STRING,STRUCT<a:INT>>)
             USING iceberg LOCATION '{_uri_sql(tmp_path)}'
@@ -523,6 +526,109 @@ def test_iceberg_merge_schema_evolution_collection_structs(spark, tmp_path, mode
         array, mapping = [field["type"] for field in schema["fields"][1:]]
         assert [(f["name"], f["id"]) for f in array["element"]["fields"]] == [("a", 5), ("b", 6), ("c", 10)]
         assert [(f["name"], f["id"]) for f in mapping["value"]["fields"]] == [("a", 9), ("c", 11)]
+    finally:
+        spark.conf.set(setting, original)
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize(
+    ("condition", "actions", "expected"),
+    [
+        ("AND t.extra IS NULL", "WHEN MATCHED THEN UPDATE SET *", [(1, 22), (2, None)]),
+        ("", "WHEN MATCHED AND t.extra IS NULL THEN UPDATE SET extra=s.extra", [(1, 22), (2, None)]),
+        (
+            "",
+            "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED BY SOURCE AND extra IS NULL THEN UPDATE SET extra=33",
+            [(1, 22), (2, 33)],
+        ),
+    ],
+)
+def test_iceberg_merge_schema_evolution_conditions_use_new_target_fields(spark, tmp_path, condition, actions, expected):
+    name = "iceberg_merge_condition"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_condition VALUES (1), (2)")
+        spark.sql(f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name} t
+            USING (SELECT 1 id, 22 extra) s ON t.id = s.id {condition}
+            {actions}
+        """).collect()
+        assert spark.table(name).orderBy("id").collect() == expected
+    finally:
+        _drop_table(spark, name)
+
+
+def test_iceberg_merge_schema_evolution_nested_conditions_and_sibling_updates(spark, tmp_path):
+    name = "iceberg_merge_nested_condition"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, v STRUCT<a:INT,b:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("""
+            INSERT INTO iceberg_merge_nested_condition VALUES
+                (1, named_struct('a',1,'b',8)), (2, named_struct('a',2,'b',9))
+        """)
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_nested_condition t
+            USING (SELECT id, named_struct('a',5,'c',id*11) v FROM VALUES (1),(2) src(id)) s ON t.id = s.id
+            WHEN MATCHED AND t.id=1 AND t.v.c IS NULL THEN UPDATE SET v.a=s.v.a
+            WHEN MATCHED THEN UPDATE SET v.c=s.v.c
+        """).collect()
+        assert spark.table(name).orderBy("id").collect() == [(1, (5, 8, None)), (2, (2, 9, 22))]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize(
+    ("action", "source_id", "expected"),
+    [
+        ("WHEN MATCHED THEN UPDATE SET v=s.v", 1, [(1, (20, None))]),
+        ("WHEN MATCHED THEN UPDATE SET *", 1, [(1, (20, 8))]),
+        ("WHEN NOT MATCHED THEN INSERT *", 2, [(1, (1, 8)), (2, (20, None))]),
+        ("WHEN NOT MATCHED THEN INSERT (id,v) VALUES (s.id,s.v)", 2, [(1, (1, 8)), (2, (20, None))]),
+    ],
+)
+def test_iceberg_merge_schema_evolution_requires_nested_coercion(spark, tmp_path, action, source_id, expected):
+    name = "iceberg_merge_nested_coercion"
+    setting = "spark.sql.mergeNestedTypeCoercion.enabled"
+    original = spark.conf.get(setting)
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, v STRUCT<a:INT,b:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_nested_coercion VALUES (1, named_struct('a',1,'b',8))")
+        before = _latest_metadata_path(tmp_path)
+        merge = f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name} t
+            USING (SELECT {source_id} id, named_struct('a',20) v) s ON t.id = s.id
+            {action}
+        """
+        spark.conf.set(setting, "false")
+        with pytest.raises(Exception, match="CANNOT_SAFELY_CAST"):
+            spark.sql(merge).collect()
+        assert _latest_metadata_path(tmp_path) == before
+        assert spark.table(name).collect() == [(1, (1, 8))]
+        spark.conf.set(setting, "true")
+        spark.sql(merge).collect()
+        assert spark.table(name).orderBy("id").collect() == expected
+    finally:
+        spark.conf.set(setting, original)
+        _drop_table(spark, name)
+
+
+def test_iceberg_merge_schema_evolution_requires_explicit_timestamp_to_date_cast(spark, tmp_path):
+    name = "iceberg_merge_date"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, v DATE) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_date VALUES (1, DATE'2020-01-01')")
+        before = _latest_metadata_path(tmp_path)
+        merge = """
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_date t
+            USING (SELECT 1 id, TIMESTAMP'2026-11-01 22:33:59' v, 90 d) s ON t.id=s.id
+            WHEN MATCHED THEN UPDATE SET
+        """
+        for action in ("*", "v=s.v, d=s.d"):
+            with pytest.raises(Exception, match="Cannot change column type"):
+                spark.sql(merge + action).collect()
+            assert _latest_metadata_path(tmp_path) == before
+        spark.sql(merge + "v=CAST(s.v AS DATE), d=s.d").collect()
+        assert spark.sql("SELECT id, CAST(v AS STRING), d FROM iceberg_merge_date").collect() == [(1, "2026-11-01", 90)]
     finally:
         _drop_table(spark, name)
 
@@ -741,7 +847,10 @@ def test_iceberg_merge_schema_evolution_checks_ambiguous_star_columns(spark, tmp
 @pytest.mark.parametrize("mode", ["merge-on-read", "copy-on-write"])
 def test_iceberg_merge_schema_evolution_preserves_target_fields_for_null_struct(spark, tmp_path, mode):
     name = "iceberg_merge_null_struct"
+    setting = "spark.sql.mergeNestedTypeCoercion.enabled"
+    original = spark.conf.get(setting)
     try:
+        spark.conf.set(setting, "true")
         spark.sql(f"""
             CREATE TABLE {name} (id INT, val STRUCT<inner_val:STRUCT<a:INT,b:INT>>, plain STRUCT<c:INT>)
             USING iceberg LOCATION '{_uri_sql(tmp_path)}'
@@ -769,6 +878,7 @@ def test_iceberg_merge_schema_evolution_preserves_target_fields_for_null_struct(
             (4, ((None, None),), None),
         ]
     finally:
+        spark.conf.set(setting, original)
         _drop_table(spark, name)
 
 
