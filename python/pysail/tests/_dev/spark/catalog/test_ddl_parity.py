@@ -88,6 +88,28 @@ def test_create_table_like_formats(spark, managed_db, fmt):
         spark.sql(f"DROP TABLE IF EXISTS {src}")
 
 
+@pytest.mark.parametrize(("separator", "clause"), [("delimiter", ""), ("sep", "USING CSV")])
+def test_create_table_like_file_options(spark, managed_db, tmp_path, separator, clause):
+    source = f"{managed_db}.source"
+    target = f"{managed_db}.copy"
+    path = tmp_path / "csv_src"
+    spark.sql(
+        f"CREATE TABLE {source} (id INT, txt STRING) USING CSV "
+        f"OPTIONS ({separator}='|', header='true', password='private') LOCATION '{_escape(path)}'"
+    )
+    spark.sql(f"INSERT INTO {source} VALUES (2, 'src')")
+    spark.sql(f"CREATE TABLE {target} LIKE {source} {clause}")
+    assert spark.table(target).collect() == []
+    spark.sql(f"INSERT INTO {target} VALUES (1, 'abc')")
+    files = list((tmp_path / "warehouse" / "copy").glob("*.csv"))
+    assert [file.read_text() for file in files] == ["id|txt\n1|abc\n"]
+    assert spark.table(target).collect() == [(1, "abc")]
+    assert spark.table(source).collect() == [(2, "src")]
+    ddl = spark.sql(f"SHOW CREATE TABLE {target}").first().createtab_stmt
+    assert "password" not in ddl
+    assert "LOCATION" not in ddl
+
+
 @pytest.mark.parametrize("fmt", ["delta", "iceberg"])
 def test_table_definition_after_path_schema_evolution(spark, managed_db, tmp_path, fmt):
     source = f"{managed_db}.evolved"

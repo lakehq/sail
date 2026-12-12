@@ -197,6 +197,15 @@ impl PlanResolver<'_> {
                             && !is_delta_coordinated_property(key)
                             && !properties.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
                     });
+                } else if source_format.eq_ignore_ascii_case(&format) {
+                    inherited_properties = source_properties;
+                    inherited_properties.retain(|(key, _)| {
+                        sail_data_source::options::is_file_table_option(&format, key)
+                            && !options.iter().any(|(k, _)| {
+                                key.strip_prefix("option.")
+                                    .is_some_and(|option| option.eq_ignore_ascii_case(k))
+                            })
+                    });
                 }
                 (columns, constraints, partition_by, sort_by, bucket_by)
             }
