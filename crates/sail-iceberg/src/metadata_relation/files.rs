@@ -8,7 +8,6 @@ use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchem
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 
 use crate::datasource::type_converter::iceberg_type_to_arrow;
-use crate::spec::schema::visit_fields_bfs;
 use crate::spec::types::values::{Literal, PrimitiveLiteral};
 use crate::spec::types::{ListType, MapType, NestedField, PrimitiveType, StructType, Type};
 use crate::spec::{DataContentType, DataFile, DataFileFormat, ManifestEntry, TableMetadata};
@@ -545,21 +544,35 @@ pub(super) fn readable_fields(metadata: &TableMetadata) -> Result<Vec<ReadableFi
     let schema = metadata.current_schema().ok_or_else(|| {
         DataFusionError::Plan("Iceberg table metadata is missing the current schema".to_string())
     })?;
-    let mut fields = Vec::new();
-    visit_fields_bfs(schema, |id, field| {
-        // Iceberg treats variant as a separate type, outside the primitive
-        // columns that contribute to readable_metrics.
-        if let Type::Primitive(primitive) = field.field_type.as_ref()
-            && !matches!(primitive, PrimitiveType::Variant)
-            && let Some(name) = schema.name_by_field_id(id)
-        {
-            fields.push(ReadableField {
-                id,
-                name: name.to_string(),
+    // Metrics use Iceberg's full field paths, including every element, key and
+    // value component. A lookup by the short column name can skip list levels.
+    fn collect(field: &NestedField, name: String, fields: &mut Vec<ReadableField>) {
+        match field.field_type.as_ref() {
+            // Iceberg treats variant as a separate type, outside the primitive
+            // columns that contribute to readable_metrics.
+            Type::Primitive(PrimitiveType::Variant) => {}
+            Type::Primitive(primitive) => fields.push(ReadableField {
+                id: field.id,
+                name,
                 primitive: primitive.clone(),
-            });
+            }),
+            Type::Struct(children) => {
+                for child in children.fields() {
+                    collect(child, format!("{name}.{}", child.name), fields);
+                }
+            }
+            Type::List(list) => collect(&list.element_field, format!("{name}.element"), fields),
+            Type::Map(map) => {
+                collect(&map.key_field, format!("{name}.key"), fields);
+                collect(&map.value_field, format!("{name}.value"), fields);
+            }
         }
-    });
+    }
+
+    let mut fields = Vec::new();
+    for field in schema.fields() {
+        collect(field, field.name.clone(), &mut fields);
+    }
     fields.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(fields)
 }

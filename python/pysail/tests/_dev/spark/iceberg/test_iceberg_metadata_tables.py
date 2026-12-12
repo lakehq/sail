@@ -641,6 +641,24 @@ def test_manifest_timestamp_bounds(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+def test_readable_metrics_use_full_collection_paths(spark, tmp_path):
+    name = "metadata_nested_metrics"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (a ARRAY<STRUCT<x: INT>>, b ARRAY<ARRAY<INT>>, c MAP<STRING, ARRAY<INT>>) "
+            f"USING iceberg LOCATION '{escape_sql_string_literal(tmp_path.as_uri())}'"
+        )
+        spark.sql(f"INSERT INTO {name} SELECT array(named_struct('x', 1)), array(array(2)), map('k', array(3))")
+        names = ["a.element.x", "b.element.element", "c.key", "c.value.element"]
+        for relation in ("files", "data_files", "all_data_files", "all_files", "entries", "all_entries"):
+            frame = spark.table(f"{name}.{relation}")
+            assert frame.schema["readable_metrics"].dataType.names == names
+            bounds = frame.select(*(f"readable_metrics.`{field}`.lower_bound" for field in names))
+            assert bounds.collect() == [(1, 2, "k", 3)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
 @pytest.mark.parametrize("with_id", [True, False])
 def test_readable_metrics_exclude_variant(spark, tmp_path, with_id):
     name = "metadata_variant_metrics"

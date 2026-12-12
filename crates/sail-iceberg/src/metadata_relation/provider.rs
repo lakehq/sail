@@ -31,7 +31,13 @@ pub(crate) async fn metadata_relation_provider(
         ));
     }
     let table = Arc::new(Table::load_with_session(session, table_url, metadata_location).await?);
-    let snapshot_id = if relation_type.supports_time_travel() {
+    let snapshot_id = if relation_type == IcebergMetadataRelationType::PositionDeletes {
+        // Only the position deletes metadata table inherits the base table's
+        // write.wap.enabled property. Explicit read selectors take precedence.
+        let mut options = options.clone();
+        crate::wap::apply_wap_read_branch(session, table.metadata(), &mut options)?;
+        table.resolve_metadata_snapshot_id(&options)?
+    } else if relation_type.supports_time_travel() {
         table.resolve_metadata_snapshot_id(options)?
     } else {
         // A named branch is valid only when it resolves to the scan's current snapshot.
