@@ -3306,6 +3306,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let cwd = std::env::current_dir()?;
         assert_eq!(crate::utils::resolve_purge_reference("")?, Some(cwd));
+        #[cfg(unix)]
+        assert_eq!(
+            crate::utils::resolve_purge_reference("file://otherhost/tmp/a%20b")?,
+            Some(std::path::PathBuf::from("/tmp/a b"))
+        );
         assert!(crate::utils::resolve_purge_reference("file://[invalid/path").is_err());
         Ok(())
     }

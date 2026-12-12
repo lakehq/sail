@@ -104,7 +104,7 @@ pub fn resolve_purge_reference(location: &str) -> CatalogResult<Option<std::path
         if let Ok(mut url) = url::Url::parse(location)
             && url.scheme() == "file"
             && url.host_str().is_some()
-            && url.set_host(None).is_ok()
+            && url.set_host(Some("localhost")).is_ok()
             && let Ok(path) = url.to_file_path()
         {
             return Ok(Some(path));
