@@ -67,23 +67,15 @@ impl PlanResolver<'_> {
         }
 
         let target_metadata = self.resolve_row_level_target(&target, state).await?;
-        let with_schema_evolution = if target_metadata.format.eq_ignore_ascii_case("iceberg") {
-            let auto_evolution_enabled = Self::table_property_bool(
-                &target_metadata.options,
-                "write.spark.auto-schema-evolution.enabled",
-            )
-            .unwrap_or(true);
-            let accept_any_schema = Self::table_property_bool(
-                &target_metadata.options,
-                "write.spark.accept-any-schema",
-            )
-            .unwrap_or(false);
-            (with_schema_evolution && auto_evolution_enabled) || accept_any_schema
-        } else {
-            with_schema_evolution
-        };
-        let iceberg_evolution =
-            with_schema_evolution && target_metadata.format.eq_ignore_ascii_case("iceberg");
+        let is_iceberg = target_metadata.format.eq_ignore_ascii_case("iceberg");
+        let with_schema_evolution = with_schema_evolution
+            && (!is_iceberg
+                || Self::table_property_bool(
+                    &target_metadata.options,
+                    "write.spark.auto-schema-evolution.enabled",
+                )
+                .unwrap_or(true));
+        let iceberg_evolution = with_schema_evolution && is_iceberg;
 
         let target_alias_string = target_alias
             .as_ref()
@@ -1188,60 +1180,41 @@ impl PlanResolver<'_> {
             }
         }
 
-        // Pass 1: collect evolved types from all explicit assignments.
-        let mut record_assignment = |column: &str,
-                                     value: &Expr,
-                                     value_schema: &datafusion_common::DFSchemaRef|
-         -> PlanResult<()> {
-            let write_type = value.get_type(value_schema)?;
-            if let Some(target_index) = target_schema.index_of_column_by_name(None, column) {
-                let target_name = target_names.get(target_index).ok_or_else(|| {
-                    PlanError::invalid(
-                        "MERGE target field name is missing during assignment validation",
-                    )
-                })?;
-                let candidate = Field::new(target_name, write_type, true);
-                evolved_target_fields[target_index] = evolve_row_level_field(
-                    &evolved_target_fields[target_index],
-                    &candidate,
+        // Only direct copies from a same-named source column trigger evolution. Other
+        // assignments may still use a field evolved by a different clause.
+        let mut record_assignment = |column: &str, value: &Expr| {
+            let Expr::Column(source) = value else {
+                return;
+            };
+            let Some(source_index) = source_schema.index_of_column_by_name(None, &source.name)
+            else {
+                return;
+            };
+            let target_index = target_schema.index_of_column_by_name(None, column);
+            let target_name = target_index.map_or(column, |index| target_names[index].as_str());
+            if !self.merge_names_equal(target_name, &source_names[source_index]) {
+                return;
+            }
+            let source_field = source_schema.field(source_index);
+            if let Some(index) = target_index {
+                evolved_target_fields[index] = evolve_row_level_field(
+                    &evolved_target_fields[index],
+                    source_field,
                     self.config.case_sensitive,
                     widen_types,
                 );
-            } else if let Some((_, existing_type)) = evolved_new_columns
-                .iter_mut()
-                .find(|(name, _)| self.merge_names_equal(name, column))
+            } else if !evolved_new_columns
+                .iter()
+                .any(|(name, _)| self.merge_names_equal(name, column))
             {
-                if matches!(existing_type, DataType::Null) {
-                    *existing_type = write_type;
-                } else if !matches!(write_type, DataType::Null) {
-                    let base = Field::new(column, existing_type.clone(), true);
-                    let candidate = Field::new(column, write_type, true);
-                    *existing_type = evolve_row_level_field(
-                        &base,
-                        &candidate,
-                        self.config.case_sensitive,
-                        widen_types,
-                    )
-                    .data_type()
-                    .clone();
-                }
-            } else {
-                evolved_new_columns.push((column.to_string(), write_type));
+                evolved_new_columns.push((column.to_string(), source_field.data_type().clone()));
             }
-            Ok(())
         };
 
         for clause in matched_clauses.iter() {
             if let MergeMatchedAction::UpdateSet(assignments) = &clause.action {
                 for assignment in assignments {
-                    record_assignment(&assignment.column, &assignment.value, merge_schema)?;
-                }
-            }
-        }
-        for clause in not_matched_by_source_clauses.iter() {
-            if let MergeNotMatchedBySourceAction::UpdateSet(assignments) = &clause.action {
-                for assignment in assignments {
-                    record_assignment(&assignment.column, &assignment.value, target_schema)?;
+                    record_assignment(&assignment.column, &assignment.value);
                 }
             }
         }
@@ -1249,12 +1222,12 @@ impl PlanResolver<'_> {
             if let MergeNotMatchedByTargetAction::InsertColumns { columns, values } = &clause.action
             {
                 for (column, value) in columns.iter().zip(values.iter()) {
-                    record_assignment(column, value, source_schema)?;
+                    record_assignment(column, value);
                 }
             }
         }
 
-        // Pass 2: validate and align all explicit assignments against final evolved types.
+        // Validate and align every assignment against the resulting schema.
         let align_assignment = |column: &str,
                                 value: &mut Expr,
                                 value_schema: &datafusion_common::DFSchemaRef|

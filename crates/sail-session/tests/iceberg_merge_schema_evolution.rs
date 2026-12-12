@@ -227,10 +227,10 @@ async fn test_iceberg_merge_with_schema_evolution_explicit_assignments_and_inser
         execute_sql(
             &ctx,
             "MERGE WITH SCHEMA EVOLUTION INTO t AS target \
-             USING (SELECT * FROM VALUES (1, 'updated', 'tag-1'), (3, 'inserted', 'tag-3') AS s(id, value, src_tag)) AS source \
+             USING (SELECT * FROM VALUES (1, 'updated', 'tag-1'), (3, 'inserted', 'tag-3') AS s(id, value, new_col)) AS source \
              ON target.id = source.id \
-             WHEN MATCHED THEN UPDATE SET target.value = source.value, target.new_col = source.src_tag \
-             WHEN NOT MATCHED THEN INSERT (id, value, new_col) VALUES (source.id, source.value, source.src_tag)",
+             WHEN MATCHED THEN UPDATE SET target.value = source.value, target.new_col = source.new_col \
+             WHEN NOT MATCHED THEN INSERT (id, value, new_col) VALUES (source.id, source.value, source.new_col)",
         )
         .await?;
 
@@ -491,7 +491,7 @@ async fn test_iceberg_merge_accept_any_schema_table_property() -> TestResult {
     .await?;
     execute_sql(&ctx, "INSERT INTO t VALUES (1, 'old'), (2, 'keep')").await?;
 
-    // No explicit WITH SCHEMA EVOLUTION clause — enabled via table property.
+    // Accepting unaligned input does not request a schema change for MERGE.
     execute_sql(
         &ctx,
         "MERGE INTO t AS target \
@@ -499,6 +499,20 @@ async fn test_iceberg_merge_accept_any_schema_table_property() -> TestResult {
          ON target.id = source.id \
          WHEN MATCHED THEN UPDATE SET * \
          WHEN NOT MATCHED THEN INSERT *",
+    )
+    .await?;
+
+    let meta = latest_metadata(&table_dir)?;
+    assert_eq!(meta.schemas.len(), 1);
+    assert_eq!(meta.current_schema_id, 0);
+    assert_eq!(meta.last_column_id, 2);
+
+    execute_sql(
+        &ctx,
+        "MERGE WITH SCHEMA EVOLUTION INTO t AS target \
+         USING (SELECT * FROM VALUES (1, 'new', 42), (3, 'ins', 99) AS s(id, value, extra)) AS source \
+         ON target.id = source.id \
+         WHEN MATCHED THEN UPDATE SET *",
     )
     .await?;
 

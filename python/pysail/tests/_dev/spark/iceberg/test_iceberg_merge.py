@@ -380,6 +380,31 @@ def test_iceberg_merge_rejects_position_deletes_on_v1_table(spark, tmp_path):
         _drop_table(spark, table_name)
 
 
+@pytest.mark.parametrize(
+    "action",
+    [
+        "WHEN MATCHED THEN UPDATE SET typo = s.extra",
+        "WHEN NOT MATCHED THEN INSERT (id, typo) VALUES (s.id, s.extra)",
+        "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET typo = 1",
+    ],
+)
+def test_iceberg_merge_schema_evolution_rejects_unrelated_assignments(spark, tmp_path, action):
+    name = "iceberg_merge_unrelated"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql(f"INSERT INTO {name} VALUES (1)")  # noqa: S608
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match="Cannot resolve MERGE target column `typo`"):
+            spark.sql(f"""
+                MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                USING (SELECT 2 AS id, 7 AS extra) s ON t.id = s.id
+                {action}
+            """).collect()
+        assert _latest_metadata_path(tmp_path) == before
+    finally:
+        _drop_table(spark, name)
+
+
 @pytest.mark.parametrize("column", ["_row_id", "_LAST_UPDATED_SEQUENCE_NUMBER", "__sail_file_row_index"])
 def test_iceberg_merge_rejects_reserved_evolved_columns(spark, tmp_path, column):
     name = "iceberg_merge_reserved"
