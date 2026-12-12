@@ -79,20 +79,30 @@ fn table_url(path: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn validate_cdf_deletes(previous: &DeltaSnapshot, source: &DeltaSnapshot) -> Result<()> {
-    crate::change_data_feed::validate_read_schema(
-        previous.schema(),
-        source.schema(),
-        previous.version(),
-    )?;
+async fn validate_cdf_layout(
+    destination: &DeltaTable,
+    source: &DeltaSnapshot,
+    records_deletes: bool,
+) -> Result<()> {
+    let previous = destination.snapshot()?;
+    // A refresh has no CDC files. Readers project removals under the new schema.
+    if records_deletes {
+        crate::change_data_feed::validate_read_schema(
+            previous.schema(),
+            source.schema(),
+            previous.version(),
+        )?;
+    }
+    // Deletion vector scans also project older changes using the latest
+    // partition layout, even if this refresh only adds files or metadata.
     let previous_partitions = previous.metadata().partition_columns();
     let partitions = source.metadata().partition_columns();
-    if previous_partitions.len() != partitions.len()
-        || previous_partitions.iter().any(|p| !partitions.contains(p))
+    let changed = previous_partitions.len() != partitions.len()
+        || previous_partitions.iter().any(|p| !partitions.contains(p));
+    if changed
+        && (records_deletes || crate::change_data_feed::has_retained_changes(destination).await?)
     {
-        return plan_err!(
-            "Change data feed cannot read removed files with different partition columns"
-        );
+        return plan_err!("Change data feed cannot read changes with different partition columns");
     }
     Ok(())
 }
@@ -549,13 +559,8 @@ pub(crate) async fn prepare(
         }
         actions.push(CommitAction::Add(add));
     }
-    // A refresh has no CDC files. Readers decode removed files under the new schema,
-    // so incompatible physical mappings would silently corrupt the delete records.
-    if cdf_enabled
-        && !remaining.is_empty()
-        && let Some(previous) = &old
-    {
-        validate_cdf_deletes(previous, source)?;
+    if let Some(destination) = &destination_table {
+        validate_cdf_layout(destination, source, cdf_enabled && !remaining.is_empty()).await?;
     }
     for removed in remaining.into_values() {
         metrics.num_removed_files += 1;

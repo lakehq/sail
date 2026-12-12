@@ -270,8 +270,53 @@ def test_clone_refresh_rejects_unreadable_cdf_deletes(spark, tmp_path, mapping, 
     assert _tree(tmp_path / "dest") == before
     assert [tuple(r) for r in spark.sql(f"SELECT id, price FROM {dest}").collect()] == [(11, 900)]
 
-    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {second} TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
-    assert [tuple(r) for r in spark.sql(f"SELECT id, price FROM {dest}").collect()] == [(12, 800)]
+    disabled = f"REPLACE TABLE {dest} SHALLOW CLONE {second} TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+    if old_partition != new_partition:
+        # Even a disabled feed can be queried up to the previous commit.
+        with pytest.raises(PySparkException, match="Change data feed cannot read"):
+            spark.sql(disabled).collect()
+        assert _tree(tmp_path / "dest") == before
+    else:
+        spark.sql(disabled)
+        assert [tuple(r) for r in spark.sql(f"SELECT id, price FROM {dest}").collect()] == [(12, 800)]
+
+
+@pytest.mark.parametrize("prior_feed", ["empty", "disabled", "recorded"])
+def test_clone_refresh_partition_change_after_deletion_vectors(spark, tmp_path, prior_feed):
+    first, second, dest = [_identifier(tmp_path / name) for name in ("first", "second", "dest")]
+    for table, column in [(first, "id"), (second, "price")]:
+        cdf = "false" if prior_feed == "disabled" and table == first else "true"
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, price INT) USING DELTA PARTITIONED BY ({column}) "
+            f"TBLPROPERTIES ('delta.enableChangeDataFeed'='{cdf}', 'delta.enableDeletionVectors'='true')"
+        )
+    if prior_feed != "empty":
+        spark.sql(f"INSERT INTO {first} VALUES (1, 111), (1, 112), (1, 113)")
+        spark.sql(f"DELETE FROM {first} WHERE price = 112")
+        assert any(action.get("add", {}).get("deletionVector") for action in _actions(tmp_path / "first"))
+    spark.sql(f"INSERT INTO {second} VALUES (2, 222)")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {first}")
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {first} VERSION AS OF 0")
+    refresh = f"REPLACE TABLE {dest} SHALLOW CLONE {second}"
+    if prior_feed == "recorded":
+        before = _tree(tmp_path / "dest")
+        for suffix in ["", " VERSION AS OF 0", " TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"]:
+            with pytest.raises(PySparkException, match="Change data feed cannot read"):
+                spark.sql(refresh + suffix).collect()
+            assert _tree(tmp_path / "dest") == before
+        changes = spark.sql(
+            f"SELECT _commit_version, _change_type, id, price FROM table_changes('{escape_sql_string_literal(dest)}', 0, 1) "
+            "ORDER BY _commit_version, price"
+        )
+        assert [tuple(row) for row in changes.collect()] == [
+            (0, "insert", 1, 111),
+            (0, "insert", 1, 113),
+            (1, "delete", 1, 111),
+            (1, "delete", 1, 113),
+        ]
+    else:
+        spark.sql(refresh)
+        assert [tuple(row) for row in spark.sql(f"SELECT * FROM {dest}").collect()] == [(2, 222)]
 
 
 @pytest.mark.parametrize(("mode", "allocation"), [("id", "reuse"), ("id", "fresh"), ("name", "reuse")])

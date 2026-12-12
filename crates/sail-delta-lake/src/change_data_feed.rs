@@ -29,15 +29,15 @@ use crate::datasource::{
 };
 use crate::delta_log::{
     LogStoreRef, get_actions, list_delta_log_entries_from, non_ict_timestamps,
-    resolve_commit_timestamp_from_actions, resolve_effective_protocol_and_metadata,
-    version_uses_in_commit_timestamps,
+    parse_commit_version_from_location, resolve_commit_timestamp_from_actions,
+    resolve_effective_protocol_and_metadata, version_uses_in_commit_timestamps,
 };
 use crate::options::r#gen::DeltaReadOptions;
 use crate::physical::scan_planner::{align_delta_scan_output, build_eager_adds_input};
 use crate::physical_plan::DeltaScanByAddsExec;
 use crate::schema::get_physical_schema;
 use crate::spec::{Action, Add, Metadata, Remove, StructType, commit_path};
-use crate::table::{DeltaSnapshot, DeltaTable, parse_timestamp_as_of};
+use crate::table::{ChangeDataFeedSupport, DeltaSnapshot, DeltaTable, parse_timestamp_as_of};
 
 pub(crate) const CHANGE_TYPE_COLUMN: &str = "_change_type";
 
@@ -46,6 +46,50 @@ pub(crate) fn enabled(metadata: &Metadata) -> bool {
         .configuration()
         .get("delta.enableChangeDataFeed")
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+fn contains_changes(actions: &[Action]) -> bool {
+    actions.iter().any(|action| match action {
+        Action::Cdc(_) => true,
+        Action::Add(add) => add.data_change,
+        Action::Remove(remove) => remove.data_change,
+        _ => false,
+    })
+}
+
+/// A partition change can affect older CDF reads even when the destination
+/// is now empty. Check retained commits only for such layout changes.
+pub(crate) async fn has_retained_changes(table: &DeltaTable) -> Result<bool> {
+    let snapshot = table.snapshot()?;
+    if snapshot.change_data_feed_support() == ChangeDataFeedSupport::Unsupported {
+        return Ok(false);
+    }
+    let log_store = table.log_store();
+    let mut versions = list_delta_log_entries_from(log_store.object_store(None), 0)
+        .await?
+        .iter()
+        .filter_map(|entry| parse_commit_version_from_location(&entry.location))
+        .filter(|version| *version <= snapshot.version())
+        .collect::<Vec<_>>();
+    versions.sort_unstable();
+    // If cleanup removed the metadata that governed the earliest retained
+    // files, conservatively protect those changes as well.
+    let mut active = true;
+    for version in versions {
+        let Some(bytes) = log_store.read_commit_entry(version).await? else {
+            continue;
+        };
+        let actions = get_actions(version, &bytes)?;
+        for action in &actions {
+            if let Action::Metadata(metadata) = action {
+                active = enabled(metadata);
+            }
+        }
+        if active && contains_changes(&actions) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn validate_schema(schema: &Schema) -> Result<()> {
@@ -302,12 +346,7 @@ impl ChangeDataFeedSource {
             current.ensure_data_read_supported()?;
             // A metadata-only version has no rows to project into the read schema.
             // In particular, an empty clone can acquire required fields on refresh.
-            if !actions.iter().any(|action| match action {
-                Action::Cdc(_) => true,
-                Action::Add(add) => add.data_change,
-                Action::Remove(remove) => remove.data_change,
-                _ => false,
-            }) {
+            if !contains_changes(&actions) {
                 continue;
             }
             validate_read_schema(current.schema(), snapshot.schema(), version)?;
