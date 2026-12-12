@@ -100,6 +100,43 @@ def test_table_definition_after_path_schema_evolution(spark, managed_db, tmp_pat
     assert spark.table(target).collect() == []
 
 
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_create_table_like_after_rename(spark, managed_db, fmt):
+    table, previous = f"{managed_db}.sales", f"{managed_db}.previous"
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING {fmt} PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, 1), (2, 2)")
+    spark.sql(f"ALTER TABLE {table} RENAME TO {previous}")
+    spark.sql(f"CREATE TABLE {table} LIKE {previous}")
+    assert spark.table(table).collect() == []
+    if fmt == "parquet":
+        with pytest.raises(Exception, match="PARTITIONS_NOT_FOUND"):
+            spark.sql(f"TRUNCATE TABLE {table} PARTITION (p=1)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (3, 1), (4, 2)")
+    spark.sql(f"TRUNCATE TABLE {table} PARTITION (p=1)")
+    assert spark.table(table).collect() == [(4, 2)]
+    assert spark.table(previous).orderBy("id").collect() == [(1, 1), (2, 2)]
+
+
+@pytest.mark.parametrize("like", [True, False])
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_managed_create_rejects_occupied_location(spark, managed_db, tmp_path, fmt, like):
+    table = f"{managed_db}.occupied"
+    path = tmp_path / "warehouse" / "occupied"
+    path.mkdir()
+    sentinel = path / "sentinel.txt"
+    sentinel.write_bytes(b"unrelated")
+    definition = f"(id INT) USING {fmt}"
+    if like:
+        spark.sql(f"CREATE TABLE {managed_db}.src {definition}")
+        definition = f"LIKE {managed_db}.src"
+    with pytest.raises(Exception, match="LOCATION_ALREADY_EXISTS"):
+        spark.sql(f"CREATE TABLE {table} {definition}").collect()
+    assert not spark.catalog.tableExists(table)
+    spark.sql(f"DROP TABLE IF EXISTS {table} PURGE")
+    assert list(path.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"unrelated"
+
+
 def test_create_table_like_overrides_format_location_and_properties(spark, tmp_path):
     src = "ddl_like_override_src"
     dst = "ddl_like_override_dst"
@@ -609,7 +646,7 @@ def test_drop_table_purge_managed_and_external(spark, managed_db, tmp_path, fmt)
         spark.sql(f"DROP TABLE IF EXISTS {external}")
 
 
-def test_purge_preserves_renamed_table_with_shared_directory(spark, managed_db):
+def test_purge_preserves_renamed_table_after_recreation(spark, managed_db):
     first = f"{managed_db}.original"
     renamed = f"{managed_db}.renamed"
     spark.sql(f"CREATE TABLE {first} (id INT) USING parquet")
@@ -627,9 +664,11 @@ def test_purge_preserves_aliased_storage_in_other_database(spark, managed_db, tm
     spark.sql(f"CREATE DATABASE {other} LOCATION '{_escape(alias)}'")
     try:
         spark.sql(f"CREATE TABLE {managed_db}.item (id INT) USING parquet")
-        spark.sql(f"INSERT INTO {managed_db}.item VALUES (1)")
         spark.sql(f"CREATE TABLE {other}.item (id INT) USING parquet")
+        spark.sql(f"INSERT INTO {managed_db}.item VALUES (1)")
         spark.sql(f"DROP TABLE {other}.item PURGE")
+        with pytest.raises(Exception, match="LOCATION_ALREADY_EXISTS"):
+            spark.sql(f"CREATE TABLE {other}.item (id INT) USING parquet").collect()
         assert spark.table(f"{managed_db}.item").collect() == [(1,)]
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {other} CASCADE")
@@ -639,15 +678,17 @@ def test_purge_preserves_aliased_storage_in_other_database(spark, managed_db, tm
 def test_purge_preserves_files_inside_another_table(spark, managed_db, tmp_path, fmt, child):
     parent = f"{managed_db}.parent"
     root = tmp_path / "warehouse" / "parent"
-    spark.sql(f"CREATE TABLE {parent} (id INT) USING {fmt}")
-    spark.sql(f"INSERT INTO {parent} VALUES (1)")
     other = f"{managed_db}_nested"
     spark.sql(f"CREATE DATABASE {other} LOCATION '{_escape(root)}'")
     try:
         spark.sql(f"CREATE TABLE {other}.{child} (id INT) USING parquet")
+        spark.sql(f"CREATE TABLE {parent} (id INT) USING {fmt}")
+        spark.sql(f"INSERT INTO {parent} VALUES (1)")
         before = {p: p.read_bytes() for p in (root / child).rglob("*") if p.is_file()}
         assert before
         spark.sql(f"DROP TABLE {other}.{child} PURGE")
+        with pytest.raises(Exception, match="LOCATION_ALREADY_EXISTS"):
+            spark.sql(f"CREATE TABLE {other}.{child} (id INT) USING parquet").collect()
         assert not spark.catalog.tableExists(f"{other}.{child}")
         assert {p: p.read_bytes() for p in (root / child).rglob("*") if p.is_file()} == before
         assert spark.table(parent).collect() == [(1,)]

@@ -10,6 +10,7 @@ use sail_catalog::provider::{
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
+    TableKind,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
@@ -18,6 +19,19 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
+
+async fn occupied_table_directory(dir: &std::path::Path) -> std::io::Result<bool> {
+    match tokio::fs::symlink_metadata(dir).await {
+        Ok(meta) => Ok(!meta.is_dir()
+            || tokio::fs::read_dir(dir)
+                .await?
+                .next_entry()
+                .await?
+                .is_some()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
 
 impl PlanResolver<'_> {
     fn resolve_column_change(
@@ -68,7 +82,6 @@ impl PlanResolver<'_> {
         source: spec::ObjectName,
         definition: spec::TableDefinition,
     ) -> PlanResult<LogicalPlan> {
-        use sail_common_datafusion::catalog::TableKind;
         use sail_common_datafusion::datasource::is_lakehouse_format;
 
         let spec::TableDefinition {
@@ -769,31 +782,51 @@ impl PlanResolver<'_> {
         // Note that this is different from how Spark handles table locations
         // for the default catalog.
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
-        let location = catalog_manager
-            .get_database_by_qualifier(qualifier)
-            .await?
-            .location;
-        // FIXME: Avoid reusing a renamed table's directory when recreating its
-        // old name, while preserving the default location naming scheme.
-        let (base, suffix) = match &location {
-            Some(loc) => (
-                loc.trim_end_matches(object_store::path::DELIMITER),
-                String::new(),
-            ),
-            None => (
-                self.config
-                    .default_warehouse_directory
-                    .trim_end_matches(object_store::path::DELIMITER),
-                format!("-{}", uuid::Uuid::new_v4()),
-            ),
+        let database = catalog_manager.get_database_by_qualifier(qualifier).await?;
+        let base = database
+            .location
+            .as_deref()
+            .unwrap_or(&self.config.default_warehouse_directory);
+        let delimiter = object_store::path::DELIMITER;
+        let location = format!("{}{delimiter}{name}", base.trim_end_matches(delimiter));
+        let unique_location = || format!("{location}-{}", uuid::Uuid::new_v4());
+        if database.location.is_none() {
+            return Ok(unique_location());
+        }
+        let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)?
+        else {
+            return Ok(location);
         };
-        Ok(format!(
-            "{}{}{}{}",
-            base,
-            object_store::path::DELIMITER,
-            name,
-            suffix,
-        ))
+        // Session-local renames keep the original storage location. A new
+        // table with the old name must not share that directory.
+        let tables = provider.list_tables(&database.database.try_into()?).await?;
+        if let Some(existing) = tables.iter().find(|table| table.name == last.as_ref())
+            && let TableKind::Table {
+                location: Some(current),
+                is_external: false,
+                ..
+            } = &existing.kind
+        {
+            return Ok(current.clone());
+        }
+        if tables
+            .iter()
+            .any(|other| other.kind.location() == Some(location.as_str()))
+        {
+            return Ok(unique_location());
+        }
+        // An implicit managed location can later be truncated or purged. Do
+        // not claim unrelated files already present in the warehouse.
+        if let Some(dir) = sail_catalog::utils::resolve_local_table_dir(&location, "CREATE TABLE")?
+            && occupied_table_directory(&dir)
+                .await
+                .map_err(datafusion_common::DataFusionError::IoError)?
+        {
+            return Err(PlanError::analysis(format!(
+                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
+            )));
+        }
+        Ok(location)
     }
 
     fn resolve_catalog_table_partition_by(
