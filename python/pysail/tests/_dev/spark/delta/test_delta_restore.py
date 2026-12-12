@@ -586,10 +586,9 @@ def test_restore_delta_spark_interoperability(spark, delta_jvm_spark, tmp_path):
         .options(readChangeFeed="true", startingVersion=4, endingVersion=4)
         .load(str(p1))
         .select("id", "_change_type", "_commit_version")
-        .orderBy("id")
         .collect()
     )
-    assert changes == [
+    assert sorted(changes) == [
         Row(id=1, _change_type="insert", _commit_version=4),
         Row(id=3, _change_type="delete", _commit_version=4),
     ]
