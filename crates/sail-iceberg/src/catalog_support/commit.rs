@@ -319,18 +319,20 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 .await
                 .map_err(|e| DataFusionError::External(Box::new(e)));
         }
-        let snapshot_count = match metadata {
-            Some(metadata) if has_capability(LakehouseCapability::IcebergSnapshotCount)? => {
-                Some(metadata.snapshots.len())
-            }
-            _ => None,
-        };
         let options = metadata_location_update_options(
             existing_properties,
             previous_metadata_location,
             new_metadata_location,
-            snapshot_count,
         );
+        if let Some(metadata) = metadata
+            && has_capability(LakehouseCapability::IcebergSnapshotProperties)?
+        {
+            let [clear, set] = snapshot_property_updates(metadata);
+            return manager
+                .alter_table_atomically(self.catalog_table, vec![options, clear, set])
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+        }
         manager
             .alter_table(self.catalog_table, options)
             .await
@@ -414,7 +416,6 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             existing_properties,
             Some(previous_metadata_location),
             new_metadata_location,
-            None,
         )];
         options.extend(changes);
         manager
@@ -428,7 +429,6 @@ fn metadata_location_update_options(
     existing_properties: &[(String, String)],
     previous_metadata_location: Option<&str>,
     new_metadata_location: &str,
-    snapshot_count: Option<usize>,
 ) -> AlterTableOptions {
     let metadata_location_key = existing_metadata_location_key(existing_properties)
         .map(ToString::to_string)
@@ -440,10 +440,37 @@ fn metadata_location_update_options(
             previous_metadata_location.to_string(),
         ));
     }
-    if let Some(count) = snapshot_count {
-        properties.push(("snapshot-count".to_string(), count.to_string()));
-    }
     AlterTableOptions::SetTableProperties { properties }
+}
+
+// [CREDIT]: https://github.com/apache/iceberg/blob/6976e020b894f6a6777704df2b8c4458cb291ae9/hive-metastore/src/main/java/org/apache/iceberg/hive/HMSTablePropertyHelper.java#L199-L235
+fn snapshot_property_updates(metadata: &TableMetadata) -> [AlterTableOptions; 2] {
+    const ID: &str = "current-snapshot-id";
+    const TIMESTAMP: &str = "current-snapshot-timestamp-ms";
+    const SUMMARY: &str = "current-snapshot-summary";
+    const MAX_HIVE_PROPERTY_SIZE: usize = 32_672;
+
+    let mut properties = vec![(
+        "snapshot-count".into(),
+        metadata.snapshots.len().to_string(),
+    )];
+    if let Some(snapshot) = metadata.current_snapshot() {
+        properties.push((ID.into(), snapshot.snapshot_id().to_string()));
+        properties.push((TIMESTAMP.into(), snapshot.timestamp_ms().to_string()));
+        // Java measures the serialized summary in UTF-16 code units and omits the operation.
+        if let Ok(summary) = serde_json::to_string(&snapshot.summary().additional_properties)
+            && summary.encode_utf16().count() <= MAX_HIVE_PROPERTY_SIZE
+        {
+            properties.push((SUMMARY.into(), summary));
+        }
+    }
+    [
+        AlterTableOptions::UnsetTableProperties {
+            keys: vec![ID.into(), TIMESTAMP.into(), SUMMARY.into()],
+            if_exists: true,
+        },
+        AlterTableOptions::SetTableProperties { properties },
+    ]
 }
 
 fn metadata_directory(metadata_location: &str) -> Option<&str> {

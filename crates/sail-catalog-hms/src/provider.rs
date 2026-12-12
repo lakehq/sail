@@ -943,7 +943,7 @@ impl CatalogProvider for HmsCatalogProvider {
         use sail_catalog::lakehouse::LakehouseCapability;
         vec![
             LakehouseCapability::IcebergImportRegistration,
-            LakehouseCapability::IcebergSnapshotCount,
+            LakehouseCapability::IcebergSnapshotProperties,
             LakehouseCapability::IcebergPointerGarbageCollection,
         ]
     }

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import urllib.parse
 from pathlib import PurePosixPath
@@ -78,7 +79,8 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     name = f"{hms_s3_database}.{table}"
     spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg")
     spark.sql(f"INSERT INTO {name} VALUES (1)")
-    stale_pointer = _metadata_location(jvm_spark, hms_s3_database, table)
+    initial = _catalog_properties(jvm_spark, hms_s3_database, table)
+    stale_pointer = initial["metadata_location"]
     spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
     before_pointer, metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
     # The Hive Iceberg catalog uses metadata_location even when other spellings are present.
@@ -86,7 +88,16 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     assert properties["metadata_location"] == before_pointer != stale_pointer
     assert len(metadata["snapshots"]) == 2
     assert properties["snapshot-count"] == "2"
-    _set_catalog_properties(jvm_spark, hms_s3_database, table, {**properties, "metadata-location": stale_pointer})
+    current = next(s for s in metadata["snapshots"] if s["snapshot-id"] == metadata["current-snapshot-id"])
+    assert properties["current-snapshot-id"] == str(current["snapshot-id"]) != initial["current-snapshot-id"]
+    assert properties["current-snapshot-timestamp-ms"] == str(current["timestamp-ms"])
+    summary = {k: v for k, v in current["summary"].items() if k != "operation"}
+    assert json.loads(properties["current-snapshot-summary"]) == summary
+    # Simulate a catalog that still displays statistics from the snapshot about to expire.
+    stale_stats = {k: v for k, v in initial.items() if k.startswith("current-snapshot-")}
+    _set_catalog_properties(
+        jvm_spark, hms_s3_database, table, {**properties, **stale_stats, "metadata-location": stale_pointer}
+    )
     spark.createDataFrame([(before_pointer,)], ["file_path"]).selectExpr(
         "file_path", "TIMESTAMP '2000-01-01' AS last_modified"
     ).createOrReplaceTempView("hms_current_metadata")
@@ -110,6 +121,9 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     assert properties.get("previous_metadata_location") == before_pointer
     assert len(updated["snapshots"]) == 1
     assert properties["snapshot-count"] == "1"
+    assert properties["current-snapshot-id"] == str(updated["current-snapshot-id"]) == str(current["snapshot-id"])
+    assert properties["current-snapshot-timestamp-ms"] == str(current["timestamp-ms"])
+    assert json.loads(properties["current-snapshot-summary"]) == summary
     assert [row.id for row in spark.table(name).collect()] == [2]
     assert [row.id for row in jvm_spark.table(f"iceberg.{name}").collect()] == [2]
 
@@ -148,6 +162,26 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     jvm_spark.sql(f"INSERT INTO iceberg.{name} VALUES (3)")
     assert spark.table(name).orderBy("id").collect() == [(2,), (3,)]
     assert jvm_spark.sql(f"SELECT id FROM iceberg.{name} ORDER BY id").collect() == [(2,), (3,)]
+
+
+def test_hms_omits_oversized_snapshot_summary(spark, jvm_spark, hms_s3_database, hms_s3_env):
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
+
+    table = "snapshot_summary"
+    name = f"{hms_s3_database}.{table}"
+    jvm_spark.sql(f"CREATE TABLE iceberg.{name} (id BIGINT) USING iceberg")
+    jvm_spark.sql(f"INSERT INTO iceberg.{name} VALUES (1)")
+    assert "current-snapshot-summary" in _catalog_properties(jvm_spark, hms_s3_database, table)
+
+    value = "x" * 32_672
+    spark.range(2, 3).writeTo(name).option("snapshot-property.note", value).append()
+    _, metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    current = next(s for s in metadata["snapshots"] if s["snapshot-id"] == metadata["current-snapshot-id"])
+    assert current["summary"]["note"] == value
+    properties = _catalog_properties(jvm_spark, hms_s3_database, table)
+    assert properties["current-snapshot-id"] == str(current["snapshot-id"])
+    assert properties["current-snapshot-timestamp-ms"] == str(current["timestamp-ms"])
+    assert "current-snapshot-summary" not in properties
 
 
 def test_sail_insert_advances_hms_iceberg_metadata_location(

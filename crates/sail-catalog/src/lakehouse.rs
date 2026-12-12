@@ -39,8 +39,8 @@ pub enum LakehouseCapability {
     IcebergRestScanPlanning,
     IcebergImportRegistration,
     IcebergTableDisplay,
-    /// The catalog mirrors the snapshot count alongside the Iceberg metadata pointer.
-    IcebergSnapshotCount,
+    /// The catalog mirrors snapshot statistics alongside the Iceberg metadata pointer.
+    IcebergSnapshotProperties,
     /// The catalog owns the durable metadata pointer used to determine file reachability.
     IcebergPointerGarbageCollection,
     VersionedCatalogReferences,
