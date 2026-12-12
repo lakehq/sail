@@ -145,7 +145,8 @@ def test_clone_with_row_tracking_and_cdf(spark, tmp_path):
         ]
         dst_adds = [a["add"] for a in _actions(dst_path) if "add" in a]
         dst_row_meta = sorted((a["baseRowId"], a["defaultRowCommitVersion"]) for a in dst_adds)
-        assert dst_row_meta and all(version == 0 for _, version in dst_row_meta)
+        assert dst_row_meta
+        assert all(version == 0 for _, version in dst_row_meta)
         dst_hwm = max(
             json.loads(a["domainMetadata"]["configuration"])["rowIdHighWaterMark"]
             for a in _actions(dst_path)

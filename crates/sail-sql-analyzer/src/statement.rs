@@ -366,7 +366,9 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 return Err(SqlError::todo("LIKE in CREATE TABLE"));
             }
             if clone.is_some() && temporary.is_some() {
-                return Err(SqlError::invalid("CLONE cannot create a temporary table"));
+                return Err(SqlError::invalid(
+                    "SHALLOW CLONE cannot create a temporary table",
+                ));
             }
             let definition = TableDefinition {
                 external: external.is_some(),
@@ -381,14 +383,13 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let table = from_ast_object_name(name)?;
             let (definition, query) = from_ast_table_definition(definition)?;
             let node = if let Some(sail_sql_parser::ast::statement::CloneTableClause {
-                shallow: _,
-                clone: _,
                 source,
                 temporal,
+                ..
             }) = clone
             {
                 if query.is_some() {
-                    return Err(SqlError::invalid("CLONE cannot have AS SELECT"));
+                    return Err(SqlError::invalid("SHALLOW CLONE cannot have AS SELECT"));
                 }
                 let temporal = temporal
                     .map(|temporal| crate::query::from_ast_temporal(*temporal).map(Box::new))
@@ -434,14 +435,13 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let table = from_ast_object_name(name)?;
             let (definition, query) = from_ast_table_definition(definition)?;
             let node = if let Some(sail_sql_parser::ast::statement::CloneTableClause {
-                shallow: _,
-                clone: _,
                 source,
                 temporal,
+                ..
             }) = clone
             {
                 if query.is_some() {
-                    return Err(SqlError::invalid("CLONE cannot have AS SELECT"));
+                    return Err(SqlError::invalid("SHALLOW CLONE cannot have AS SELECT"));
                 }
                 let temporal = temporal
                     .map(|temporal| crate::query::from_ast_temporal(*temporal).map(Box::new))

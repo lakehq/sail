@@ -39,7 +39,7 @@ async fn resolve_source(
         .is_some_and(|state| state.catalog_managed == DeltaCatalogManaged::Yes)
     {
         return Err(CatalogError::NotSupported(
-            "CLONE of catalog-coordinated Delta tables".into(),
+            "SHALLOW CLONE of catalog-coordinated Delta tables".into(),
         ));
     }
     install_table_storage_credentials(ctx, source, &resolved, resolved.initial_credentials.clone())
@@ -61,13 +61,13 @@ fn table_location(kind: &TableKind) -> CatalogResult<(&str, bool)> {
                 .any(|(key, _)| is_delta_coordinated_property(key))
             {
                 return Err(CatalogError::NotSupported(
-                    "CLONE of catalog-coordinated Delta tables".into(),
+                    "SHALLOW CLONE of catalog-coordinated Delta tables".into(),
                 ));
             }
             Ok((location, *is_external))
         }
         _ => Err(CatalogError::NotSupported(
-            "CLONE requires Delta tables".into(),
+            "SHALLOW CLONE requires Delta tables".into(),
         )),
     }
 }
@@ -98,7 +98,7 @@ impl StageTableOptions {
             let (old_location, external) = table_location(&status.kind)?;
             if location.as_deref().is_some_and(|path| path != old_location) {
                 return Err(CatalogError::NotSupported(
-                    "relocating a Delta table during CLONE".into(),
+                    "relocating a Delta table during SHALLOW CLONE".into(),
                 ));
             }
             (old_location.to_string(), external)

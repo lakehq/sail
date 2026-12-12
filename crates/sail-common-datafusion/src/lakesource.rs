@@ -515,7 +515,7 @@ pub trait LakeSource: DataSource {
         options: LakeSourceCloneOptions,
     ) -> Result<LakeSourceClone> {
         let _ = (ctx, source, destination, mode, options);
-        not_impl_err!("CLONE is not supported for '{}'", self.name())
+        not_impl_err!("SHALLOW CLONE is not supported for '{}'", self.name())
     }
 
     /// Prepares an in-place conversion of Parquet files into a lakehouse table.

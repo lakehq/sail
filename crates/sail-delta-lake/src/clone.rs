@@ -78,7 +78,7 @@ fn validate_snapshot(snapshot: &DeltaSnapshot) -> Result<()> {
             .keys()
             .any(|key| is_delta_coordinated_property(key))
     {
-        return not_impl_err!("CLONE of catalog-coordinated Delta tables");
+        return not_impl_err!("SHALLOW CLONE of catalog-coordinated Delta tables");
     }
     Ok(())
 }

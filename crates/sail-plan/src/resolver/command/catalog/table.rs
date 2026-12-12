@@ -82,7 +82,7 @@ impl PlanResolver<'_> {
             || !definition.options.is_empty()
         {
             return Err(PlanError::unsupported(
-                "CLONE supports only LOCATION and TBLPROPERTIES; schema and layout are inherited from the source",
+                "SHALLOW CLONE supports only LOCATION and TBLPROPERTIES; schema and layout are inherited from the source",
             ));
         }
         let (version_as_of, timestamp_as_of) = self
