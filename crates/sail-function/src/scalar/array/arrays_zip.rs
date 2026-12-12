@@ -9,12 +9,14 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, take};
-use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion_common::{DataFusionError, Result, arrow_err, exec_err, plan_err};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::{DataFusionError, Result, arrow_err, exec_err, internal_err, plan_err};
 use datafusion_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 use sail_common::spec::SAIL_LIST_FIELD_NAME;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use crate::scalar::r#struct::struct_from_fields::to_struct_array;
 
@@ -63,10 +65,17 @@ impl ScalarUDFImpl for ArraysZip {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let params = arg_types
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let params = args
+            .arg_fields
             .iter()
-            .map(get_list_params)
+            .map(|f| get_list_params(f.data_type()))
             .collect::<Result<Vec<_>>>()?;
 
         let field_names = self.get_field_names(params.len());
@@ -91,11 +100,16 @@ impl ScalarUDFImpl for ArraysZip {
             .ok()
             .flatten();
 
-        Ok(match (is_large, fixed_size_opt) {
+        let data_type = match (is_large, fixed_size_opt) {
             (true, _) => DataType::LargeList(struct_field),
             (false, Some(fixed_size)) => DataType::FixedSizeList(struct_field, fixed_size),
             _ => DataType::List(struct_field),
-        })
+        };
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|f| f.is_nullable() || f.data_type().is_null());
+        Ok(Arc::new(Field::new(self.name(), data_type, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -194,15 +208,18 @@ fn default_field_names(count: usize) -> Vec<String> {
     (0..count).map(|i| format!("{i}")).collect::<Vec<_>>()
 }
 
-/// Build the struct field for the list result, preserving metadata from inner fields.
-fn struct_result_field(inner_fields: &[Arc<Field>], field_names: &[String]) -> Arc<Field> {
-    let fields = field_names
+/// Build the struct child fields for the list result, keeping only logical-type metadata.
+fn struct_child_fields(inner_fields: &[Arc<Field>], field_names: &[String]) -> Vec<Arc<Field>> {
+    field_names
         .iter()
         .zip(inner_fields)
-        .map(|(name, f)| {
-            Field::new(name, f.data_type().clone(), true).with_metadata(f.metadata().clone())
-        })
-        .collect::<Vec<_>>();
+        .map(|(name, f)| Arc::new(field_with_type_metadata(name, f.as_ref(), true)))
+        .collect()
+}
+
+/// Build the struct field for the list result, preserving logical-type metadata from inner fields.
+fn struct_result_field(inner_fields: &[Arc<Field>], field_names: &[String]) -> Arc<Field> {
+    let fields = struct_child_fields(inner_fields, field_names);
     Arc::new(Field::new_struct(SAIL_LIST_FIELD_NAME, fields, false))
 }
 
@@ -263,16 +280,7 @@ fn arrays_zip_fixed_size(
         .map(|arr| arr.as_fixed_size_list())
         .collect::<Vec<_>>();
 
-    // Create fields with nullable=true, preserving metadata from inner fields
-    let arg_fields: Vec<Arc<Field>> = inner_fields
-        .iter()
-        .zip(field_names.iter())
-        .map(|(f, name)| {
-            Arc::new(
-                Field::new(name, f.data_type().clone(), true).with_metadata(f.metadata().clone()),
-            )
-        })
-        .collect();
+    let arg_fields = struct_child_fields(&inner_fields, &field_names);
 
     let values = to_struct_array(
         lists
@@ -298,16 +306,7 @@ fn arrays_zip_generic<O: OffsetSizeTrait>(
 ) -> Result<ArrayRef> {
     let (num_rows, inner_fields, field_names) = num_rows_inner_fields_and_names(args, field_names)?;
 
-    // Create fields with nullable=true, preserving metadata from inner fields
-    let arg_fields: Vec<Arc<Field>> = inner_fields
-        .iter()
-        .zip(field_names.iter())
-        .map(|(f, name)| {
-            Arc::new(
-                Field::new(name, f.data_type().clone(), true).with_metadata(f.metadata().clone()),
-            )
-        })
-        .collect();
+    let arg_fields = struct_child_fields(&inner_fields, &field_names);
 
     let casted_lists = args
         .iter()

@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{Result, plan_err};
+use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion_common::{Result, internal_err, plan_err};
 use datafusion_expr::{
-    ColumnarValue, LogicalPlan, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
+    Volatility,
 };
 
 /// A placeholder UDF used to represent a table input in UDTF arguments.
@@ -37,7 +38,13 @@ impl ScalarUDFImpl for TableInput {
         &self.signature
     }
 
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
         plan_err!(
             "{} should be rewritten during logical plan analysis",
             self.name()

@@ -8,9 +8,13 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute;
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{Result, ScalarValue, exec_err, plan_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::utils::take_function_args;
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -47,44 +51,79 @@ impl ScalarUDFImpl for ArrayCompact {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match &arg_types[0] {
-            DataType::List(_) | DataType::LargeList(_) => Ok(arg_types[0].clone()),
-            DataType::Null => Ok(DataType::Null),
-            _ => plan_err!(
-                "spark_array_compact can only accept List or LargeList, got {:?}",
-                arg_types[0]
-            ),
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = take_function_args(self.name(), args.arg_fields)?;
+        let data_type = match arg.data_type() {
+            DataType::List(f) => DataType::List(Arc::new(field_with_type_metadata(
+                f.name(),
+                f.as_ref(),
+                false,
+            ))),
+            DataType::LargeList(f) => DataType::LargeList(Arc::new(field_with_type_metadata(
+                f.name(),
+                f.as_ref(),
+                false,
+            ))),
+            DataType::Null => DataType::Null,
+            other => {
+                return plan_err!(
+                    "spark_array_compact can only accept List or LargeList, got {other:?}"
+                );
+            }
+        };
+        let nullable = arg.is_nullable() || arg.data_type().is_null();
+        Ok(Arc::new(Field::new(self.name(), data_type, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
-        if args[0].data_type() == DataType::Null {
+        let ScalarFunctionArgs {
+            args, return_field, ..
+        } = args;
+        let [arg] = args.as_slice() else {
+            return exec_err!("spark_array_compact needs exactly one argument");
+        };
+        if arg.data_type() == DataType::Null {
             return Ok(ColumnarValue::Scalar(ScalarValue::Null));
         }
-        make_scalar_function(array_compact_inner)(&args)
+        let target_field = match return_field.data_type() {
+            DataType::List(f) | DataType::LargeList(f) => Arc::clone(f),
+            other => {
+                return exec_err!(
+                    "spark_array_compact return type must be List or LargeList, got {other:?}"
+                );
+            }
+        };
+        make_scalar_function(move |arrays| array_compact_inner(arrays, &target_field))(&args)
     }
 }
 
-fn array_compact_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
-    if args.len() != 1 {
+fn array_compact_inner(args: &[ArrayRef], target_field: &FieldRef) -> Result<ArrayRef> {
+    let [arg] = args else {
         return exec_err!("spark_array_compact needs exactly one argument");
-    }
-    match args[0].data_type() {
+    };
+    match arg.data_type() {
         DataType::List(_) => {
-            let list = as_list_array(&args[0]);
-            array_compact_generic::<i32>(list)
+            let list = as_list_array(arg);
+            array_compact_generic::<i32>(list, target_field)
         }
         DataType::LargeList(_) => {
-            let list = as_large_list_array(&args[0]);
-            array_compact_generic::<i64>(list)
+            let list = as_large_list_array(arg);
+            array_compact_generic::<i64>(list, target_field)
         }
         other => exec_err!("spark_array_compact does not support type: {:?}", other),
     }
 }
 
-fn array_compact_generic<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> Result<ArrayRef> {
+fn array_compact_generic<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    target_field: &FieldRef,
+) -> Result<ArrayRef> {
     let values = list.values();
     let values_nulls = values.logical_nulls();
     let offsets = list.offsets();
@@ -122,13 +161,8 @@ fn array_compact_generic<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> Resu
     let keep_mask = BooleanArray::from(keep);
     let new_values = compute::filter(values.as_ref(), &keep_mask)?;
 
-    let field = match list.data_type() {
-        DataType::List(f) | DataType::LargeList(f) => f.clone(),
-        _ => unreachable!(),
-    };
-
     Ok(Arc::new(GenericListArray::<O>::try_new(
-        field,
+        Arc::clone(target_field),
         OffsetBuffer::new(new_offsets.into()),
         new_values,
         list.nulls().cloned(),

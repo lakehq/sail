@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, AsArray, IntervalYearMonthArray};
 use datafusion::arrow::compute::try_binary;
-use datafusion::arrow::datatypes::{DataType, Int32Type, IntervalUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int32Type, IntervalUnit};
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::types::NativeType;
-use datafusion_common::{Result, ScalarValue, plan_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 
 use crate::error::invalid_arg_count_exec_err;
 
@@ -43,7 +45,28 @@ impl ScalarUDFImpl for MakeYmInterval {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Interval(IntervalUnit::YearMonth))
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        if args.arg_fields.len() > 2 {
+            return Err(invalid_arg_count_exec_err(
+                "make_ym_interval",
+                (0, 2),
+                args.arg_fields.len(),
+            ));
+        }
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|f| f.is_nullable() || f.data_type().is_null());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Interval(IntervalUnit::YearMonth),
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

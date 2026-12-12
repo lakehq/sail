@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -12,12 +13,14 @@ use datafusion_common::arrow::datatypes::IntervalMonthDayNanoType;
 use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
 use datafusion_common::types::logical_string;
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
+};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_expr_common::signature::{Coercion, TypeSignatureClass};
-use sail_common::spec::SparkIntervalMetadata;
+use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_sql_analyzer::literal::interval::{IntervalValue, parse_interval_with_qualifier};
 use sail_sql_analyzer::parser::parse_interval;
@@ -70,7 +73,28 @@ macro_rules! define_interval_udf {
             }
 
             fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-                Ok($return_type)
+                internal_err!(
+                    "`return_type` should not be called; `return_field_from_args` is used instead"
+                )
+            }
+
+            fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+                let mut field = Field::new(self.name(), $return_type, true);
+                if matches!(
+                    field.data_type(),
+                    DataType::Interval(IntervalUnit::YearMonth)
+                        | DataType::Duration(TimeUnit::Microsecond)
+                ) && let Some(qualifier) = self.qualifier
+                {
+                    let json = qualifier
+                        .to_json()
+                        .map_err(|e| DataFusionError::Internal(e.to_string()))?;
+                    field = field.with_metadata(HashMap::from([(
+                        SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                        json,
+                    )]));
+                }
+                Ok(Arc::new(field))
             }
 
             fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -157,7 +181,9 @@ impl ScalarUDFImpl for YearMonthIntervalMonths {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Int32)
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
@@ -239,7 +265,19 @@ impl ScalarUDFImpl for DayTimeIntervalToCalendarInterval {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Interval(IntervalUnit::MonthDayNano))
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [field] = take_function_args(self.name(), args.arg_fields)?;
+        // CalendarInterval is unqualified; do not retain `SAIL::spark::interval`.
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Interval(IntervalUnit::MonthDayNano),
+            field.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

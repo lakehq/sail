@@ -8,12 +8,14 @@ use arrow::array::{
 };
 use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Date32Type, Decimal128Type, Field, Float32Type, Float64Type,
-    Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
+    ArrowPrimitiveType, DataType, Date32Type, Decimal128Type, Field, FieldRef, Float32Type,
+    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
 };
-use datafusion::common::{DataFusionError, Result as DataFusionResult, ScalarValue, exec_err};
+use datafusion::common::{
+    DataFusionError, Result as DataFusionResult, ScalarValue, exec_err, internal_err,
+};
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use num::Float;
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
@@ -47,7 +49,17 @@ impl ScalarUDFImpl for ArrayPosition {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> DataFusionResult<DataType> {
-        Ok(DataType::Int64)
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> DataFusionResult<FieldRef> {
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|f| f.is_nullable() || f.data_type().is_null());
+        Ok(Arc::new(Field::new(self.name(), DataType::Int64, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
@@ -136,8 +148,9 @@ fn spark_array_position(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFus
 }
 
 fn array_position_inner(args: &[ArrayRef]) -> Result<ArrayRef, DataFusionError> {
-    let array = &args[0];
-    let element = &args[1];
+    let [array, element] = args else {
+        return exec_err!("array_position function takes exactly two arguments");
+    };
 
     match array.data_type() {
         DataType::List(_) => generic_array_position::<i32>(array, element),

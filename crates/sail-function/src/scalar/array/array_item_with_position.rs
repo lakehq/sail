@@ -12,8 +12,9 @@ use datafusion::arrow::datatypes::{
 use datafusion::common::cast::{as_large_list_array, as_list_array};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarUDFImpl, Signature, Volatility};
-use datafusion_common::exec_err;
-use datafusion_expr::ScalarFunctionArgs;
+use datafusion_common::{exec_err, internal_err};
+use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs};
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ArrayItemWithPosition {
@@ -35,10 +36,10 @@ impl ArrayItemWithPosition {
 
     fn item_fields<P: ArrowPrimitiveType>(field: &FieldRef) -> Fields {
         Fields::from(vec![
-            Arc::new(Field::new("pos", P::DATA_TYPE, field.is_nullable())),
-            Arc::new(Field::new(
+            Arc::new(Field::new("pos", P::DATA_TYPE, false)),
+            Arc::new(field_with_type_metadata(
                 "col",
-                field.data_type().clone(),
+                field.as_ref(),
                 field.is_nullable(),
             )),
         ])
@@ -73,10 +74,7 @@ impl ArrayItemWithPosition {
             None,
         )?;
         Ok(Arc::new(GenericListArray::<P::Native>::try_new(
-            Arc::new(Field::new_list_field(
-                Self::item_type::<P>(field),
-                field.is_nullable(),
-            )),
+            Arc::new(Field::new_list_field(Self::item_type::<P>(field), false)),
             array.offsets().clone(),
             Arc::new(values),
             array.nulls().cloned(),
@@ -93,31 +91,41 @@ impl ScalarUDFImpl for ArrayItemWithPosition {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let out = match arg_types {
-            [DataType::List(f)] => DataType::List(Arc::new(Field::new_list_field(
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
+            return internal_err!("{} should only be called with a list", self.name());
+        };
+        let data_type = match arg.data_type() {
+            DataType::List(f) => DataType::List(Arc::new(Field::new_list_field(
                 Self::item_type::<Int32Type>(f),
-                f.is_nullable(),
+                false,
             ))),
-            [DataType::LargeList(f)] => DataType::LargeList(Arc::new(Field::new_list_field(
+            DataType::LargeList(f) => DataType::LargeList(Arc::new(Field::new_list_field(
                 Self::item_type::<Int64Type>(f),
-                f.is_nullable(),
+                false,
             ))),
-            [DataType::FixedSizeList(f, n)] => DataType::FixedSizeList(
+            DataType::FixedSizeList(f, n) => DataType::FixedSizeList(
                 Arc::new(Field::new_list_field(
                     Self::item_type::<Int32Type>(f),
-                    f.is_nullable(),
+                    false,
                 )),
                 *n,
             ),
             _ => {
-                return Err(DataFusionError::Internal(format!(
-                    "{} should only be called with a list",
-                    self.name()
-                )));
+                return internal_err!("{} should only be called with a list", self.name());
             }
         };
-        Ok(out)
+        Ok(Arc::new(Field::new(
+            self.name(),
+            data_type,
+            arg.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
