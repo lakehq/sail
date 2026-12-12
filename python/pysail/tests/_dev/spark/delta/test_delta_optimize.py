@@ -334,6 +334,21 @@ def test_optimize_zorder_history_preserves_requested_columns(spark, semantic_tab
     assert spark.table(name).orderBy("id").collect() == [Row(id=1, part="a"), Row(id=2, part="a")]
 
 
+def test_optimize_zorder_history_quotes_only_dotted_segments(spark, tmp_path):
+    table = f"delta.`{tmp_path / 'quoted'}`"
+    spark.sql(
+        f"CREATE TABLE {table} (`x-y` INT, `a.b` INT, `名` INT, `a b` INT, `000` INT, s STRUCT<`c.d`: INT>) "
+        "USING delta TBLPROPERTIES ('delta.columnMapping.mode'='name')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, 2, 3, 4, 5, named_struct('c.d', 6))").collect()  # noqa: S608
+    before = spark.table(table).collect()
+    spark.sql(f"OPTIMIZE {table} ZORDER BY (`x-y`, `a.b`, `名`, `a b`, `000`, S.`c.d`, `X-Y`)").collect()
+    history = spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()
+    assert history.operation == "OPTIMIZE"
+    assert json.loads(history.operationParameters["zOrderBy"]) == ["x-y", "`a.b`", "名", "a b", "000", "S.`c.d`", "X-Y"]
+    assert spark.table(table).collect() == before
+
+
 @pytest.mark.parametrize(
     ("x_type", "prefix"),
     [

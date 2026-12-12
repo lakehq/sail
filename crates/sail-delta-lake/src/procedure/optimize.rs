@@ -143,10 +143,18 @@ pub(crate) async fn plan(
                 );
             }
         }
-        // Delta history records the requested spelling, while sort expressions use schema names.
+        // Delta history uses Spark's UnresolvedAttribute.name, which quotes only path
+        // segments containing dots. Sort expressions still use the resolved schema names.
         let names = parsed
-            .iter()
-            .map(|path| crate::clustering::format_logical_column_path(path))
+            .into_iter()
+            .map(|mut path| {
+                for part in &mut path {
+                    if part.contains('.') {
+                        *part = format!("`{part}`");
+                    }
+                }
+                path.join(".")
+            })
             .collect::<Vec<_>>();
         (columns, names)
     } else {
