@@ -41,9 +41,14 @@ impl PlanResolver<'_> {
         // Resolve views before format paths, including temporary views shadowing tables.
         let manager = self.ctx.extension::<CatalogManager>()?;
         let reference: Vec<String> = table.clone().into();
-        let lookup_table = match Self::lookup_catalog_table_or_view(&manager, &reference, state)
-            .await
+        let lookup = match manager
+            .find_ddl_temporary_view(&reference, self.config.case_sensitive)
+            .await?
         {
+            Some(view) => Ok(Arc::new((view, None))),
+            None => Self::lookup_catalog_table_or_view(&manager, &reference, state).await,
+        };
+        let lookup_table = match lookup {
             Ok(lookup) => {
                 let status = &lookup.0;
                 match &status.kind {

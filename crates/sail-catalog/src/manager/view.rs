@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{TableKind, TableStatus};
 
 use crate::error::{CatalogError, CatalogResult};
@@ -123,10 +124,55 @@ impl CatalogManager {
         view: &[T],
         options: DropViewOptions,
     ) -> CatalogResult<()> {
-        if self.try_drop_temporary_view(view, options.if_exists)? {
+        if self.try_drop_temporary_view(view, options.if_exists, true)? {
             return Ok(());
         }
         self.drop_view(view, options).await
+    }
+
+    // Spark compares the reserved global temporary namespace independently
+    // of the session's case-sensitivity setting for view names.
+    fn is_global_temp_namespace<T: AsRef<str>>(&self, parts: &[T]) -> CatalogResult<bool> {
+        let state = self.state()?;
+        let namespace = &state.global_temporary_database;
+        Ok(parts.len() == namespace.tail.len() + 1
+            && std::iter::once(&namespace.head)
+                .chain(&namespace.tail)
+                .zip(parts)
+                .all(|(expected, actual)| {
+                    spark_case_insensitive_name_eq(expected, actual.as_ref())
+                }))
+    }
+
+    /// Resolve temporary views for table DDL without changing provider lookups.
+    pub async fn find_ddl_temporary_view<T: AsRef<str>>(
+        &self,
+        reference: &[T],
+        case_sensitive: bool,
+    ) -> CatalogResult<Option<TableStatus>> {
+        if let [name] = reference {
+            let Some(key) = self
+                .temporary_views
+                .resolve_name(name.as_ref(), case_sensitive)?
+            else {
+                return Ok(None);
+            };
+            return self.get_temporary_view(&key).await.map(Some);
+        }
+        if let [namespace @ .., name] = reference
+            && self.is_global_temp_namespace(namespace)?
+        {
+            let key = GLOBAL_TEMPORARY_VIEW_MANAGER
+                .resolve_name(name.as_ref(), case_sensitive)?
+                .ok_or_else(|| {
+                    CatalogError::NotFound(
+                        crate::error::CatalogObject::TemporaryView,
+                        name.as_ref().to_string(),
+                    )
+                })?;
+            return self.get_global_temporary_view(&key).await.map(Some);
+        }
+        Ok(None)
     }
 
     /// DROP TABLE and DROP VIEW both resolve temporary views before catalog objects.
@@ -136,18 +182,27 @@ impl CatalogManager {
         &self,
         view: &[T],
         if_exists: bool,
+        case_sensitive: bool,
     ) -> CatalogResult<bool> {
         if let [name] = view {
-            return match self.temporary_views.drop_view(name.as_ref(), false) {
+            return match self.temporary_views.drop_view_with_case(
+                name.as_ref(),
+                false,
+                case_sensitive,
+            ) {
                 Ok(()) => Ok(true),
                 Err(CatalogError::NotFound(_, _)) => Ok(false),
                 Err(e) => Err(e),
             };
         }
         if let [x @ .., name] = view
-            && self.state()?.is_global_temporary_view_database(x)
+            && self.is_global_temp_namespace(x)?
         {
-            GLOBAL_TEMPORARY_VIEW_MANAGER.drop_view(name.as_ref(), if_exists)?;
+            GLOBAL_TEMPORARY_VIEW_MANAGER.drop_view_with_case(
+                name.as_ref(),
+                if_exists,
+                case_sensitive,
+            )?;
             return Ok(true);
         }
         Ok(false)

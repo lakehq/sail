@@ -1240,6 +1240,100 @@ def test_drop_table_resolves_shadowing_temp_view(spark, managed_db, shadowed_tab
         assert not path.exists()
 
 
+@pytest.mark.parametrize("purge", [False, True])
+@pytest.mark.parametrize(("sensitive", "qualified"), [(False, False), (False, True), (True, False), (True, True)])
+def test_table_ddl_resolves_mixed_case_temp_view(spark, managed_db, tmp_path, sensitive, qualified, purge):
+    setting = "spark.sql.caseSensitive"
+    previous = spark.conf.get(setting)
+    database = spark.catalog.currentDatabase()
+    table = f"{managed_db}.sales"
+    path = tmp_path / "warehouse" / "sales"
+    target = table if qualified else "sales"
+    try:
+        spark.conf.set(setting, str(sensitive).lower())
+        spark.sql(f"USE {managed_db}")
+        spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING parquet PARTITIONED BY (p)")
+        spark.sql(f"INSERT INTO {table} VALUES (1, 2)")
+        files = {p: p.read_bytes() for p in path.rglob("*.parquet")}
+        assert files
+        spark.sql("CREATE TEMPORARY VIEW Sales AS SELECT 9 AS from_view")
+        spark.sql(f"CREATE TABLE view_copy LIKE {target}")
+        shadowed = not sensitive and not qualified
+        if shadowed:
+            assert spark.table("view_copy").columns == ["from_view"]
+            with pytest.raises(Exception, match="temporary view"):
+                spark.sql(f"SHOW CREATE TABLE {target}").collect()
+            with pytest.raises(Exception, match="EXPECT_TABLE_NOT_VIEW"):
+                spark.sql(f"TRUNCATE TABLE {target} PARTITION (p=2)").collect()
+        else:
+            assert spark.table("view_copy").columns == ["id", "p"]
+            assert "PARTITIONED BY" in spark.sql(f"SHOW CREATE TABLE {target}").first().createtab_stmt
+        suffix = " PURGE" if purge else ""
+        spark.sql(f"DROP TABLE {target}{suffix}")
+        if shadowed:
+            assert spark.table(table).collect() == [(1, 2)]
+            assert {p: p.read_bytes() for p in path.rglob("*.parquet")} == files
+            assert not any(
+                row.isTemporary and row.tableName.lower() == "sales" for row in spark.sql("SHOW TABLES").collect()
+            )
+        else:
+            assert spark.table("Sales").collect() == [(9,)]
+            assert not spark.catalog.tableExists(table)
+            if purge:
+                assert not path.exists()
+    finally:
+        spark.catalog.dropTempView("Sales")
+        spark.sql(f"USE {database}")
+        spark.conf.set(setting, previous)
+
+
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_mixed_case_temp_view_protects_lakehouse_table(spark, managed_db, tmp_path, fmt):
+    database = spark.catalog.currentDatabase()
+    path = tmp_path / "warehouse" / "sales"
+    try:
+        spark.sql(f"USE {managed_db}")
+        spark.sql(f"CREATE TABLE sales (id INT, p INT) USING {fmt} PARTITIONED BY (p)")
+        spark.sql("INSERT INTO sales VALUES (1, 2)")
+        spark.sql("CREATE TEMPORARY VIEW Sales AS SELECT 9 AS from_view")
+        files = {p: p.read_bytes() for p in path.rglob("*") if p.is_file()}
+        assert files
+        with pytest.raises(Exception, match="EXPECT_TABLE_NOT_VIEW"):
+            spark.sql("TRUNCATE TABLE sales PARTITION (p=2)").collect()
+        spark.sql("DROP TABLE IF EXISTS sales PURGE")
+        assert spark.table(f"{managed_db}.sales").collect() == [(1, 2)]
+        assert {p: p.read_bytes() for p in path.rglob("*") if p.is_file()} == files
+    finally:
+        spark.catalog.dropTempView("Sales")
+        spark.sql(f"USE {database}")
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_table_ddl_resolves_global_temp_view_case(spark, managed_db, sensitive):
+    setting = "spark.sql.caseSensitive"
+    previous = spark.conf.get(setting)
+    name = f"{managed_db}_Sales"
+    target = f"GLOBAL_TEMP.{name if sensitive else name.lower()}"
+    try:
+        spark.conf.set(setting, str(sensitive).lower())
+        spark.sql(f"CREATE GLOBAL TEMPORARY VIEW {name} AS SELECT 9 AS from_view")
+        if sensitive:
+            with pytest.raises(Exception, match="not found"):
+                spark.sql(f"DROP TABLE global_temp.{name.lower()} PURGE").collect()
+        else:
+            spark.sql(f"CREATE TABLE {managed_db}.copy LIKE {target}")
+            assert spark.table(f"{managed_db}.copy").columns == ["from_view"]
+        with pytest.raises(Exception, match="temporary view"):
+            spark.sql(f"SHOW CREATE TABLE {target}").collect()
+        with pytest.raises(Exception, match="EXPECT_TABLE_NOT_VIEW"):
+            spark.sql(f"TRUNCATE TABLE {target} PARTITION (from_view=9)").collect()
+        spark.sql(f"DROP TABLE {target} PURGE")
+        assert not spark.catalog.tableExists(f"global_temp.{name}")
+    finally:
+        spark.catalog.dropGlobalTempView(name)
+        spark.conf.set(setting, previous)
+
+
 @pytest.mark.parametrize("scope", ["TEMPORARY", "GLOBAL TEMPORARY"])
 @pytest.mark.parametrize("if_exists", [False, True])
 def test_drop_table_purge_temp_view_only(spark, managed_db, scope, if_exists):

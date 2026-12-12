@@ -249,6 +249,7 @@ impl PlanResolver<'_> {
                 purge,
             } => self.resolve_catalog_command(CatalogCommand::DropTable {
                 table: table.into(),
+                case_sensitive: self.config.case_sensitive,
                 options: DropTableOptions { if_exists, purge },
             }),
             CommandNode::RecoverPartitions { .. } => {

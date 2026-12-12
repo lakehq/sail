@@ -159,6 +159,8 @@ pub enum CatalogCommand {
     DropTable {
         table: Vec<String>,
         options: DropTableOptions,
+        #[serde(default)]
+        case_sensitive: bool,
     },
     RenameTable {
         table: Vec<String>,
@@ -879,8 +881,12 @@ impl CatalogCommand {
                         .collect(),
                 )?
             }
-            CatalogCommand::DropTable { table, options } => {
-                if manager.try_drop_temporary_view(&table, options.if_exists)? {
+            CatalogCommand::DropTable {
+                table,
+                options,
+                case_sensitive,
+            } => {
+                if manager.try_drop_temporary_view(&table, options.if_exists, case_sensitive)? {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
                 let (provider, ns, name) = manager.resolve_object(&table)?;
@@ -1416,7 +1422,13 @@ impl CatalogCommand {
                 case_sensitive,
                 redaction,
             } => {
-                let mut table_status = manager.get_table_or_view(&table).await?;
+                let mut table_status = match manager
+                    .find_ddl_temporary_view(&table, case_sensitive)
+                    .await?
+                {
+                    Some(view) => view,
+                    None => manager.get_catalog_table_or_view(&table).await?,
+                };
                 hydrate_show_create_definition(ctx, manager, &mut table_status, case_sensitive)
                     .await?;
                 let ddl = format_show_create_table(&table_status, as_serde, &redaction.compile()?)?;
@@ -1965,7 +1977,17 @@ pub async fn resolve_table_like_source(
     case_sensitive: bool,
 ) -> CatalogResult<TableKind> {
     let Some(path) = manager.delta_table_path(source).await? else {
-        let mut status = manager.get_table_or_view(source).await?;
+        // LIKE resolves the source namespace exactly in case-sensitive mode.
+        let mut status = if case_sensitive {
+            manager.get_table_or_view(source).await?
+        } else if let Some(view) = manager
+            .find_ddl_temporary_view(source, case_sensitive)
+            .await?
+        {
+            view
+        } else {
+            manager.get_catalog_table_or_view(source).await?
+        };
         hydrate_table_definition(ctx, manager, &mut status, case_sensitive).await?;
         return Ok(status.kind);
     };
@@ -4243,6 +4265,7 @@ mod tests {
             Some(CatalogError::Forbidden("denied".to_string()));
         let res = CatalogCommand::DropTable {
             table: vec!["db1".to_string(), "t1".to_string()],
+            case_sensitive: false,
             options: DropTableOptions {
                 if_exists: false,
                 purge: false,
@@ -4258,6 +4281,7 @@ mod tests {
         );
         let res = CatalogCommand::DropTable {
             table: vec!["db1".to_string(), "t1".to_string()],
+            case_sensitive: false,
             options: DropTableOptions {
                 if_exists: false,
                 purge: false,
@@ -4281,6 +4305,7 @@ mod tests {
             let task_ctx = ctx.task_ctx();
             let fut = CatalogCommand::DropTable {
                 table: vec!["db1".to_string(), "t1".to_string()],
+                case_sensitive: false,
                 options: DropTableOptions {
                     if_exists: false,
                     purge: false,
