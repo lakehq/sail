@@ -104,16 +104,7 @@ pub(super) async fn execute(
         return Ok(RecordBatch::new_empty(invocation.procedure.schema()));
     }
 
-    table
-        .check_time_travel_retention(session.config(), target_version)
-        .await?;
-    let target_snapshot = Arc::new(
-        DeltaSnapshot::try_new(
-            log_store.as_ref(),
-            current_snapshot.load_config().clone(),
-            Some(target_version),
-            None,
-        )
+    table.load_version(target_version)
         .await
         .map_err(|err| {
             if matches!(err, DeltaError::MissingVersion) {
@@ -123,8 +114,11 @@ pub(super) async fn execute(
             } else {
                 err
             }
-        })?,
-    );
+        })?;
+    table
+        .check_time_travel_retention(session.config(), &current_snapshot)
+        .await?;
+    let target_snapshot = table.snapshot()?;
 
     // [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L106-L139
     let current_cm_mode = current_snapshot.effective_column_mapping_mode();

@@ -310,6 +310,29 @@ def test_restore_respects_latest_deleted_file_retention(spark, tmp_path):
     assert spark.table(table).collect() == [Row(id=1)]
 
 
+@pytest.mark.parametrize("checkpoint_interval", [3, 10], ids=["checkpoint", "replay"])
+def test_restore_retention_uses_target_commit_timestamp(spark, tmp_path, checkpoint_interval):
+    path = tmp_path / "restore"
+    table = f"delta.`{path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT) USING delta TBLPROPERTIES ("
+        f"'delta.enableInCommitTimestamps' = 'true', 'delta.checkpointInterval' = '{checkpoint_interval}')"
+    )
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')")
+    spark.sql(f"INSERT INTO {table} VALUES (2)")
+    log = path / "_delta_log"
+    assert (log / f"{3:020d}.checkpoint.parquet").is_file() == (checkpoint_interval == 3)
+    # The target has a recent in-commit timestamp even though its file time is outside retention.
+    for version in [0, 1]:
+        old = int(time.time()) - 9 * 86400 + version
+        os.utime(log / f"{version:020d}.json", (old, old))
+
+    spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF 1").collect()
+    assert spark.table(table).collect() == [Row(id=1)]
+    assert _effective(path, "metaData")["configuration"]["delta.enableInCommitTimestamps"] == "true"
+
+
 def test_restore_preserves_current_in_commit_timestamp_enablement(spark, tmp_path):
     path = tmp_path / "restore"
     table = f"delta.`{path}`"

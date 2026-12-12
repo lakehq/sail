@@ -127,9 +127,9 @@ impl DeltaTable {
     pub(crate) async fn check_time_travel_retention(
         &self,
         config: &SessionConfig,
-        version: i64,
+        latest: &DeltaSnapshot,
     ) -> Result<()> {
-        let latest = self.snapshot()?;
+        let version = self.snapshot()?.version();
         if version == latest.version()
             || !crate::options::session_bool(
                 config,
