@@ -233,12 +233,13 @@ impl MergeRowMetrics {
         }
     }
 
-    fn accumulate_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        self.uses_source_metric |= batch
-            .schema()
-            .column_with_name(MERGE_SOURCE_METRIC_COLUMN)
-            .is_some();
-        let source_metric_column = SourceMetricColumn::try_from_batch(batch)?;
+    fn accumulate_batch(&mut self, batch: &RecordBatch, count_source: bool) -> Result<()> {
+        let source_metric_column = if count_source {
+            SourceMetricColumn::try_from_batch(batch)?
+        } else {
+            SourceMetricColumn::None
+        };
+        self.uses_source_metric |= !matches!(source_metric_column, SourceMetricColumn::None);
         let Some((index, _)) = batch.schema().column_with_name(OPERATION_COLUMN) else {
             return Ok(());
         };
@@ -874,7 +875,8 @@ impl DeltaWriterExec {
             let mut total_rows = 0u64;
             let mut data = stream;
             let mut write_time_ms: u64 = 0;
-            let uses_writer_metrics = options.row_level_metrics || integrated_change_data;
+            let uses_writer_metrics = options.is_metric_column(OPERATION_COLUMN);
+            let count_source = options.is_metric_column(MERGE_SOURCE_METRIC_COLUMN);
             let mut merge_row_metrics = if uses_writer_metrics {
                 MergeRowMetrics::try_new(data.schema().as_ref())?
             } else {
@@ -920,9 +922,9 @@ impl DeltaWriterExec {
                     batch
                 };
                 let batch = if uses_writer_metrics {
-                    merge_row_metrics.accumulate_batch(&batch)?;
+                    merge_row_metrics.accumulate_batch(&batch, count_source)?;
                     let batch = Self::filter_metric_only_operation_rows(batch)?;
-                    Self::strip_metric_columns(batch)?
+                    Self::strip_metric_columns(batch, &options)?
                 } else {
                     batch
                 };
@@ -1240,38 +1242,18 @@ impl DeltaWriterExec {
         })
     }
 
-    fn is_writer_metric_column(name: &str) -> bool {
-        name == OPERATION_COLUMN || name == MERGE_SOURCE_METRIC_COLUMN
-    }
-
-    fn strip_metric_columns(batch: RecordBatch) -> Result<RecordBatch> {
-        if !batch
-            .schema()
-            .fields()
-            .iter()
-            .any(|field| Self::is_writer_metric_column(field.name()))
-        {
-            return Ok(batch);
-        }
-        let fields = batch
+    fn strip_metric_columns(
+        batch: RecordBatch,
+        options: &DeltaWriterExecOptions,
+    ) -> Result<RecordBatch> {
+        let indices = batch
             .schema()
             .fields()
             .iter()
             .enumerate()
-            .filter(|(_, field)| !Self::is_writer_metric_column(field.name()))
-            .map(|(_, field)| field.as_ref().clone())
+            .filter_map(|(index, field)| (!options.is_metric_column(field.name())).then_some(index))
             .collect::<Vec<_>>();
-        let columns = batch
-            .columns()
-            .iter()
-            .enumerate()
-            .filter(|(column_index, _)| {
-                !Self::is_writer_metric_column(batch.schema().field(*column_index).name())
-            })
-            .map(|(_, column)| Arc::clone(column))
-            .collect::<Vec<_>>();
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+        Ok(batch.project(&indices)?)
     }
 
     fn filter_metric_only_operation_rows(batch: RecordBatch) -> Result<RecordBatch> {
@@ -1711,7 +1693,7 @@ mod tests {
                 (metrics.updated, metrics.copied, metrics.deleted),
                 (0, 0, 0)
             );
-            metrics.accumulate_batch(&RecordBatch::new_empty(schema))?;
+            metrics.accumulate_batch(&RecordBatch::new_empty(schema), false)?;
             assert!(metrics.uses_operation);
             assert_eq!(
                 (metrics.updated, metrics.copied, metrics.deleted),

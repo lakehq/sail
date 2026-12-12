@@ -125,7 +125,7 @@ pub(crate) async fn build_row_level_rewrite_plan(
         DataFusionError::Plan("pre-expanded row-level plan missing expanded input".to_string())
     })?;
 
-    options.row_level_metrics = true;
+    options.row_level_command = Some(row_level_info.command);
     options.merge_change_data_preimage = row_level_info.change_data_preimage.clone();
     let operation = row_level_info.operation.clone();
     if options.merge_change_data_preimage.is_some() {
@@ -285,7 +285,7 @@ pub(crate) async fn assemble_row_level_mor_plan(
         options.merge_schema = true;
     }
 
-    options.row_level_metrics = true;
+    options.row_level_command = Some(row_level_info.command);
     options.merge_change_data_preimage = row_level_info.change_data_preimage.clone();
     options.merge_on_read = true;
     if options.merge_change_data_preimage.is_some() {
