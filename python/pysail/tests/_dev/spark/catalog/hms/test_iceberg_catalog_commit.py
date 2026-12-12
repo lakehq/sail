@@ -128,7 +128,7 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     assert _metadata_location(jvm_spark, hms_s3_database, table) == after_pointer
     jvm_spark.sql(f"INSERT INTO iceberg.{name} VALUES (3)")
     assert spark.table(name).orderBy("id").collect() == [(2,), (3,)]
-    assert jvm_spark.table(f"iceberg.{name}").orderBy("id").collect() == [(2,), (3,)]
+    assert jvm_spark.sql(f"SELECT id FROM iceberg.{name} ORDER BY id").collect() == [(2,), (3,)]
 
 
 def test_sail_insert_advances_hms_iceberg_metadata_location(
