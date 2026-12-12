@@ -59,7 +59,16 @@ fn contains_changes(actions: &[Action]) -> bool {
 
 /// A layout change can affect older CDF reads even when the destination is
 /// now empty. Only inspect history for a potentially incompatible change.
-pub(crate) async fn has_retained_changes(table: &DeltaTable) -> Result<bool> {
+pub(crate) async fn files_with_dropped_columns<'a>(
+    table: &DeltaTable,
+    deletes: Option<impl Iterator<Item = &'a Add>>,
+    validate_layout: impl Fn() -> Result<()>,
+) -> Result<HashMap<String, Option<i64>>> {
+    if deletes.is_some() {
+        validate_layout()?;
+    }
+    let mut files = HashMap::new();
+    let mut dropped = false;
     let snapshot = table.snapshot()?;
     let log_store = table.log_store();
     let mut versions = list_delta_log_entries_from(log_store.object_store(None), 0)
@@ -77,21 +86,50 @@ pub(crate) async fn has_retained_changes(table: &DeltaTable) -> Result<bool> {
         let Some(bytes) = log_store.read_commit_entry(version).await? else {
             continue;
         };
-        if previous != Some(version - 1) {
+        if version != 0 && previous != Some(version - 1) {
             active = true;
+            dropped = true;
         }
         previous = Some(version);
         let actions = get_actions(version, &bytes)?;
         for action in &actions {
             if let Action::Metadata(metadata) = action {
                 active = enabled(metadata);
+                // A later clone can fill a gap with a different physical name.
+                // That does not make the earlier files safe to reinterpret.
+                if !dropped {
+                    dropped = crate::schema::mapping::may_have_dropped_columns(metadata)?;
+                }
             }
         }
-        if active && contains_changes(&actions) {
-            return Ok(true);
+        if !active || !contains_changes(&actions) {
+            continue;
+        }
+        validate_layout()?;
+        if dropped {
+            // As in a CDF scan, explicit CDC files supersede inferred changes.
+            let cdc = actions
+                .iter()
+                .any(|action| matches!(action, Action::Cdc(_)));
+            for action in actions {
+                let (path, size) = match action {
+                    Action::Cdc(file) => (file.path, Some(file.size)),
+                    Action::Add(add) if !cdc && add.data_change => (add.path, Some(add.size)),
+                    Action::Remove(remove) if !cdc && remove.data_change => {
+                        (remove.path, remove.size)
+                    }
+                    _ => continue,
+                };
+                files.entry(path).or_insert(size);
+            }
         }
     }
-    Ok(false)
+    if let Some(deletes) = deletes
+        && (dropped || crate::schema::mapping::may_have_dropped_columns(snapshot.metadata())?)
+    {
+        files.extend(deletes.map(|add| (add.path.clone(), Some(add.size))));
+    }
+    Ok(files)
 }
 
 pub(crate) fn validate_schema(schema: &Schema) -> Result<()> {

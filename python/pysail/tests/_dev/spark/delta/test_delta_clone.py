@@ -236,11 +236,21 @@ def test_clone_refresh_delta_spark_row_ids_and_changes(spark, delta_jvm_spark, t
     [
         ("name", "", ""),
         ("id", "", ""),
+        ("name", "PARTITIONED BY (id)", "PARTITIONED BY (id)"),
+        ("id", "PARTITIONED BY (id)", "PARTITIONED BY (id)"),
         ("none", "PARTITIONED BY (id)", "PARTITIONED BY (price)"),
         ("none", "PARTITIONED BY (id)", ""),
         ("none", "", "PARTITIONED BY (price)"),
     ],
-    ids=["physical-names", "reordered-ids", "switch-partition", "remove-partition", "add-partition"],
+    ids=[
+        "physical-names",
+        "reordered-ids",
+        "mapped-partition-name",
+        "mapped-partition-id",
+        "switch-partition",
+        "remove-partition",
+        "add-partition",
+    ],
 )
 def test_clone_refresh_rejects_unreadable_cdf_deletes(spark, tmp_path, mapping, old_partition, new_partition):
     first, second, dest = [_identifier(tmp_path / name) for name in ("first", "second", "dest")]
@@ -271,8 +281,9 @@ def test_clone_refresh_rejects_unreadable_cdf_deletes(spark, tmp_path, mapping, 
     assert [tuple(r) for r in spark.sql(f"SELECT id, price FROM {dest}").collect()] == [(11, 900)]
 
     disabled = f"REPLACE TABLE {dest} SHALLOW CLONE {second} TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
-    if old_partition != new_partition:
-        # Even a disabled feed can be queried up to the previous commit.
+    if old_partition != new_partition or (mapping != "none" and old_partition):
+        # Even a disabled feed can be queried up to the previous commit. The
+        # same logical partition name can have different physical names.
         with pytest.raises(PySparkException, match="Change data feed cannot read"):
             spark.sql(disabled).collect()
         assert _tree(tmp_path / "dest") == before
@@ -408,6 +419,64 @@ def test_clone_refresh_cdf_after_dropping_a_mapped_column(spark, tmp_path, mode,
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {dest}")
         spark.sql(f"DROP TABLE IF EXISTS {source}")
+
+
+@pytest.mark.parametrize("prior_delete", [False, True], ids=["direct", "prior-delete"])
+@pytest.mark.parametrize("layout", ["same-id", "higher-id", "nested"])
+def test_clone_refresh_cdf_after_upgrading_column_mapping(spark, tmp_path, prior_delete, layout):
+    first, second, dest = [f"clone_{uuid.uuid4().hex}" for _ in range(3)]
+    nested = layout == "nested"
+    prefix = "x." if nested else ""
+    try:
+        # Upgrading existing data to name mapping keeps the original Parquet names.
+        for name, table, row, value in [("first", first, 1, "private"), ("second", second, 2, "visible")]:
+            extra = table == second and layout == "higher-id"
+            columns = f"id INT, {'price INT, ' if extra else ''}salary STRING"
+            values = f"{row}, {'42, ' if extra else ''}'{value}'"
+            if nested:
+                columns = "x STRUCT<id:INT, salary:STRING>"
+                values = f"named_struct('id', {row}, 'salary', '{value}')"
+            location = escape_sql_string_literal(str(tmp_path / name))
+            spark.sql(
+                f"CREATE TABLE {table} ({columns}) USING DELTA LOCATION '{location}' "
+                "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+            )
+            spark.sql(f"INSERT INTO {table} VALUES ({values})")
+            spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.columnMapping.mode'='name')")
+        spark.sql(f"ALTER TABLE {first} DROP COLUMN {prefix}salary")
+        spark.sql(f"ALTER TABLE {second} RENAME COLUMN {prefix}salary TO public")
+        location = escape_sql_string_literal(str(tmp_path / "dest"))
+        spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {first} LOCATION '{location}'")
+        if prior_delete:
+            spark.sql(f"DELETE FROM {dest}")
+
+        before = _tree(tmp_path / "dest")
+        refresh = f"REPLACE TABLE {dest} SHALLOW CLONE {second}"
+        for suffix in ["", " TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"]:
+            with pytest.raises(PySparkException, match=r"Change data feed cannot read.*physical column"):
+                spark.sql(refresh + suffix).collect()
+            assert _tree(tmp_path / "dest") == before
+        assert [r[0] for r in spark.sql(f"SELECT {prefix}id FROM {dest}").collect()] == ([] if prior_delete else [1])
+        history = f"SELECT _change_type, {prefix}id FROM table_changes('{dest}', 0) ORDER BY _commit_version"
+        expected = [("insert", 1)] + ([("delete", 1)] if prior_delete else [])
+        assert [tuple(r) for r in spark.sql(history).collect()] == expected
+
+        # The same logical addition with a fresh physical name is safe.
+        spark.sql(f"ALTER TABLE {second} DROP COLUMN {prefix}public")
+        spark.sql(f"ALTER TABLE {second} ADD COLUMN {prefix}public STRING")
+        spark.sql(f"UPDATE {second} SET {prefix}public = 'visible'")
+        spark.sql(refresh)
+        rows = spark.sql(
+            f"SELECT _change_type, {prefix}id, {prefix}public FROM table_changes('{dest}', 0) ORDER BY _commit_version, {prefix}id"
+        )
+        assert [tuple(r) for r in rows.collect()] == [
+            ("insert", 1, None),
+            ("delete", 1, None),
+            ("insert", 2, "visible"),
+        ]
+    finally:
+        for table in [dest, second, first]:
+            spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
 @pytest.mark.parametrize(

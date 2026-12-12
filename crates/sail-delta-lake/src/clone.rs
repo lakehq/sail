@@ -2,11 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use datafusion::arrow::datatypes::Field;
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
+use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use sail_common::spec::CreateTableMode;
 use sail_common_datafusion::catalog::delta::{
     is_delta_coordinated_property, is_user_forbidden_reserved_delta_property,
@@ -16,6 +18,7 @@ use sail_common_datafusion::datasource::CATALOG_TABLE_OPTION;
 use sail_common_datafusion::lakesource::{
     CloneMetrics, LakeSourceClone, LakeSourceCloneOptions, LakeSourceMetadata,
 };
+use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use sail_data_source::{canonical_local_path, resolve_table_url};
 use url::Url;
 
@@ -24,7 +27,7 @@ use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::schema::manager::{
     is_check_constraint_property, protocol_for_existing_table, strip_protocol_properties,
 };
-use crate::schema::{ColumnMappingBase, column_mapping_mode};
+use crate::schema::{ColumnMappingBase, arrow_field_physical_name, column_mapping_mode};
 use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
 use crate::spec::statistics::validate_stats_columns;
 use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
@@ -79,12 +82,62 @@ fn table_url(path: &str) -> Result<Url> {
     Ok(url)
 }
 
+// Delta paths use element/key/value for collection members. Parquet wrapper
+// field names vary by writer, so only use physical names for actual struct fields.
+fn physical_paths(schema: &Schema, mode: ColumnMappingMode) -> HashSet<Vec<String>> {
+    fn visit(
+        data_type: &DataType,
+        mode: ColumnMappingMode,
+        path: &mut Vec<String>,
+        paths: &mut HashSet<Vec<String>>,
+    ) {
+        match data_type {
+            DataType::Struct(fields) => {
+                for field in fields {
+                    path.push(arrow_field_physical_name(field, mode).to_owned());
+                    paths.insert(path.clone());
+                    visit(field.data_type(), mode, path, paths);
+                    path.pop();
+                }
+            }
+            DataType::List(entry)
+            | DataType::LargeList(entry)
+            | DataType::FixedSizeList(entry, _) => {
+                path.push("element".into());
+                visit(entry.data_type(), mode, path, paths);
+                path.pop();
+            }
+            DataType::Map(entries, _) => {
+                if let DataType::Struct(fields) = entries.data_type() {
+                    for (name, field) in ["key", "value"].into_iter().zip(fields) {
+                        path.push(name.into());
+                        visit(field.data_type(), mode, path, paths);
+                        path.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut paths = HashSet::new();
+    visit(
+        &DataType::Struct(schema.fields().clone()),
+        mode,
+        &mut Vec::new(),
+        &mut paths,
+    );
+    paths
+}
+
 async fn validate_cdf_layout(
+    ctx: &TaskContext,
     destination: &DeltaTable,
     source: &DeltaSnapshot,
-    records_deletes: bool,
+    cdf_enabled: bool,
+    remaining: &HashMap<Url, &Add>,
 ) -> Result<()> {
     let previous = destination.snapshot()?;
+    let records_deletes = cdf_enabled && !remaining.is_empty();
     if !records_deletes && previous.change_data_feed_support() == ChangeDataFeedSupport::Unsupported
     {
         return Ok(());
@@ -97,27 +150,72 @@ async fn validate_cdf_layout(
             previous.version(),
         )?;
     }
-    // Deletion vector scans also project older changes using the latest
-    // partition layout, even if this refresh only adds files or metadata.
-    let previous_partitions = previous.metadata().partition_columns();
-    let partitions = source.metadata().partition_columns();
+    // Partition values are resolved by physical name in both mapping modes.
+    let previous_partitions = previous.physical_partition_columns();
+    let partitions = source.physical_partition_columns();
     let changed = previous_partitions.len() != partitions.len()
         || previous_partitions.iter().any(|p| !partitions.contains(p));
     let reused = reused_column_id(previous, source)?;
-    if !changed && reused.is_none() {
+    let mode = previous.effective_column_mapping_mode();
+    let mut added = HashSet::new();
+    if mode != ColumnMappingMode::None && previous.schema() != source.schema() {
+        let active = physical_paths(previous.schema(), mode);
+        added = physical_paths(source.schema(), mode);
+        added.retain(|path| !active.contains(path));
+    }
+    if !changed && reused.is_none() && added.is_empty() {
         return Ok(());
     }
     // Historical changes can still be queried after disabling the feed. A
     // metadata-only history, however, has no rows to project under this schema.
-    if !records_deletes && !crate::change_data_feed::has_retained_changes(destination).await? {
-        return Ok(());
-    }
-    if let Some(id) = reused {
-        return plan_err!(
-            "Change data feed cannot read removed files with a reused column mapping ID {id}"
-        );
-    }
-    plan_err!("Change data feed cannot read changes with different partition columns")
+    let deletes = records_deletes.then_some(remaining.values().copied());
+    let files = crate::change_data_feed::files_with_dropped_columns(destination, deletes, || {
+        if let Some(id) = reused {
+            return plan_err!(
+                "Change data feed cannot read removed files with a reused column mapping ID {id}"
+            );
+        }
+        if changed {
+            return plan_err!(
+                "Change data feed cannot read changes with different partition columns"
+            );
+        }
+        Ok(())
+    })
+    .await?;
+
+    // After a mapping upgrade, dropped fields still have their original Parquet
+    // names. Only the footer can identify them if the first commit was a clone.
+    let log = destination.log_store();
+    let root = &log.config().location;
+    let store = &log.root_object_store(None);
+    let options = &ctx.session_config().options().execution;
+    let added = &added;
+    futures::stream::iter(files)
+        .map(|(path, size)| async move {
+            let location = crate::datasource::scan::rewrite_data_file_location(root, &path)?;
+            let size = match size {
+                Some(size) => u64::try_from(size).map_err(external)?,
+                None => store.head(&location).await?.size,
+            };
+            let reader = ObjectStoreParquetReader::new(
+                store.clone(),
+                location,
+                size,
+                options.parquet.metadata_size_hint,
+            );
+            let footer = ParquetRecordBatchStreamBuilder::new(reader).await?;
+            let paths = physical_paths(footer.schema(), ColumnMappingMode::None);
+            if let Some(path) = added.intersection(&paths).next() {
+                return plan_err!(
+                    "Change data feed cannot read files with a reused physical column path {path:?}"
+                );
+            }
+            Ok::<_, DataFusionError>(())
+        })
+        .buffer_unordered(options.meta_fetch_concurrency.get())
+        .try_collect::<()>()
+        .await
 }
 
 fn reused_column_id(previous: &DeltaSnapshot, source: &DeltaSnapshot) -> Result<Option<i64>> {
@@ -560,7 +658,7 @@ pub(crate) async fn prepare(
         actions.push(CommitAction::Add(add));
     }
     if let Some(destination) = &destination_table {
-        validate_cdf_layout(destination, source, cdf_enabled && !remaining.is_empty()).await?;
+        validate_cdf_layout(ctx, destination, source, cdf_enabled, &remaining).await?;
     }
     for removed in remaining.into_values() {
         metrics.num_removed_files += 1;
@@ -622,4 +720,37 @@ pub(crate) async fn prepare(
             }
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_paths_normalize_collection_wrappers_and_preserve_field_boundaries() {
+        let leaf = Field::new("public", DataType::Utf8, true).with_metadata(HashMap::from([(
+            ColumnMetadataKey::ColumnMappingPhysicalName
+                .as_ref()
+                .to_owned(),
+            "salary.net".to_string(),
+        )]));
+        let value = Field::new_list("values", Field::new_struct("item", vec![leaf], true), true);
+        let schema = Schema::new(vec![Field::new_map(
+            "x",
+            "entries",
+            Field::new("keys", DataType::Int32, false),
+            value,
+            false,
+            true,
+        )]);
+        assert_eq!(
+            physical_paths(&schema, ColumnMappingMode::Name),
+            HashSet::from([
+                vec!["x".to_string()],
+                ["x", "value", "element", "salary.net"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ])
+        );
+    }
 }
