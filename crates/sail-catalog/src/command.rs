@@ -2524,12 +2524,79 @@ fn format_qualified_sql_name(status: &sail_common_datafusion::catalog::TableStat
 }
 
 fn format_sql_field_type(field: &datafusion::arrow::datatypes::Field) -> CatalogResult<String> {
+    use sail_common::geoarrow::extension::GeoArrowWkbType;
+    use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
+
     if sail_common_datafusion::uuid::is_uuid_field(field) {
         Ok("UUID".to_string())
     } else if sail_common_datafusion::variant::is_variant_storage_field(field) {
         Ok("VARIANT".to_string())
+    } else if field.extension_type_name() == Some(GeoArrowWkbType::NAME) {
+        let geo = field
+            .try_extension_type::<GeoArrowWkbType>()
+            .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?
+            .metadata;
+        let kind = if geo.edges.is_some() {
+            "GEOGRAPHY"
+        } else {
+            "GEOMETRY"
+        };
+        let srid = match geo.crs.map(|crs| crs.authority_code()).as_deref() {
+            None => "ANY",
+            Some("OGC:CRS84") => "4326",
+            Some("EPSG:3857") if geo.edges.is_none() => "3857",
+            Some("SRID:0") if geo.edges.is_none() => "0",
+            Some(crs) => {
+                return Err(CatalogError::NotSupported(format!(
+                    "unsupported {kind} coordinate reference system: {crs}"
+                )));
+            }
+        };
+        Ok(format!("{kind}({srid})"))
+    } else if let Some(raw) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) {
+        format_sql_interval_type(field.data_type(), raw)
     } else {
         format_sql_data_type(field.data_type())
+    }
+}
+
+fn format_sql_interval_type(
+    data_type: &datafusion::arrow::datatypes::DataType,
+    raw: &str,
+) -> CatalogResult<String> {
+    use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
+    use sail_common::spec::{IntervalFieldType, SparkIntervalMetadata};
+
+    let interval = SparkIntervalMetadata::from_json(raw)
+        .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
+    if !matches!(
+        (interval, data_type),
+        (
+            SparkIntervalMetadata::YearMonth { .. },
+            DataType::Interval(IntervalUnit::YearMonth)
+        ) | (
+            SparkIntervalMetadata::DayTime { .. },
+            DataType::Duration(TimeUnit::Microsecond)
+        )
+    ) {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Spark interval metadata does not match Arrow type {data_type}"
+        )));
+    }
+    let unit = |field| match field {
+        IntervalFieldType::Year => "YEAR",
+        IntervalFieldType::Month => "MONTH",
+        IntervalFieldType::Day => "DAY",
+        IntervalFieldType::Hour => "HOUR",
+        IntervalFieldType::Minute => "MINUTE",
+        IntervalFieldType::Second => "SECOND",
+    };
+    let start = unit(interval.start_field());
+    let end = unit(interval.end_field());
+    if start == end {
+        Ok(format!("INTERVAL {start}"))
+    } else {
+        Ok(format!("INTERVAL {start} TO {end}"))
     }
 }
 

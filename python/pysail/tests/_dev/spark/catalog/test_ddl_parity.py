@@ -731,6 +731,30 @@ def test_show_create_table_lakehouse_formats(spark, managed_db, fmt):
         spark.sql(f"DROP TABLE IF EXISTS {tbl}")
 
 
+@pytest.mark.parametrize(
+    "sql_type",
+    [
+        "INTERVAL HOUR TO MINUTE",
+        "INTERVAL YEAR",
+        "INTERVAL MONTH",
+        "GEOMETRY(0)",
+        "GEOMETRY(3857)",
+        "GEOMETRY(4326)",
+        "GEOMETRY(ANY)",
+        "GEOGRAPHY(4326)",
+        "GEOGRAPHY(ANY)",
+    ],
+)
+def test_show_create_preserves_logical_field_types(spark, managed_db, sql_type):
+    source = f"{managed_db}.logical_src"
+    spark.sql(f"CREATE TABLE {source} (a {sql_type}, b STRUCT<c: {sql_type}>) USING parquet")
+    ddl = spark.sql(f"SHOW CREATE TABLE {source}").first().createtab_stmt
+    assert f"`a` {sql_type}," in ddl
+    assert f"`b` STRUCT<`c`: {sql_type}>" in ddl
+    spark.sql(ddl.replace("`logical_src`", "`logical_copy`"))
+    assert spark.table(f"{managed_db}.logical_copy").schema == spark.table(source).schema
+
+
 @pytest.mark.parametrize("fmt", ["delta", "iceberg"])
 def test_show_create_preserves_nested_fields(spark, managed_db, fmt):
     source, target = f"{managed_db}.nested_src", f"{managed_db}.nested_copy"
