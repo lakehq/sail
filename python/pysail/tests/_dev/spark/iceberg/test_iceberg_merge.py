@@ -647,6 +647,11 @@ def test_iceberg_merge_schema_evolution_requires_explicit_timestamp_to_date_cast
             "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED BY SOURCE THEN UPDATE SET a=coalesce(t.extra, 27)",
             [(1, 3, 50), (2, 27, None)],
         ),
+        (
+            "50 extra",
+            "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED BY SOURCE THEN UPDATE SET a=coalesce(extra, 27)",
+            [(1, 3, 50), (2, 27, None)],
+        ),
     ],
 )
 def test_iceberg_merge_schema_evolution_reads_final_target_types(spark, tmp_path, source, clauses, expected):
@@ -684,7 +689,7 @@ def test_iceberg_merge_schema_evolution_rejects_colliding_dotted_names(spark, tm
     name = "iceberg_merge_paths"
     try:
         spark.sql(f"""
-            CREATE TABLE {name} (id INT, v STRUCT<a:INT>, items ARRAY<INT>, vals MAP<STRING,INT>)
+            CREATE TABLE {name} (id INT, v STRUCT<a:INT>, items ARRAY<STRUCT<a:INT>>, vals MAP<STRING,STRUCT<a:INT>>)
             USING iceberg LOCATION '{_uri_sql(tmp_path)}'
         """)
         spark.sql("INSERT INTO iceberg_merge_paths VALUES (1, named_struct('a',1), NULL, NULL)")
@@ -695,7 +700,11 @@ def test_iceberg_merge_schema_evolution_rejects_colliding_dotted_names(spark, tm
             ("88 `v.a`", "`v.a`=s.`v.a`"),
             ("named_struct('a',3,'b',9) v, 88 `v.b`", "*"),
             ("88 `items.element`", "*"),
+            ("88 `items.element.a`", "*"),
+            ("88 `items.a`", "*"),
             ("88 `vals.value`", "*"),
+            ("88 `vals.value.a`", "*"),
+            ("88 `vals.a`", "*"),
         ]:
             with pytest.raises(Exception, match="Ambiguous source column"):
                 spark.sql(f"""
@@ -710,6 +719,66 @@ def test_iceberg_merge_schema_evolution_rejects_colliding_dotted_names(spark, tm
         """).collect()
         assert spark.sql("SELECT `q.a` FROM iceberg_merge_paths").collect() == [(88,)]
     finally:
+        _drop_table(spark, name)
+
+
+def test_iceberg_merge_schema_evolution_struct_parent_spelling(spark, tmp_path):
+    name = "iceberg_merge_struct_spelling"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, v STRUCT<a:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_struct_spelling VALUES (1, named_struct('a',1))")
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match="Cannot change column type"):
+            spark.sql("""
+                MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_struct_spelling t
+                USING (SELECT 1 id, named_struct('a',42,'c',39) v) s ON t.id=s.id
+                WHEN MATCHED THEN UPDATE SET V.c=s.V.c
+            """).collect()
+        assert _latest_metadata_path(tmp_path) == before
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_struct_spelling t
+            USING (SELECT 1 id, named_struct('a',42) v, 8 extra) s ON t.id=s.id
+            WHEN MATCHED THEN UPDATE SET V=s.V, extra=s.extra
+        """).collect()
+        assert spark.table(name).collect() == [(1, (42,), 8)]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize("assignment", ["*", "v.c=s.v.c"])
+def test_iceberg_merge_schema_evolution_preserves_required_siblings(spark, tmp_path, assignment):
+    name = "iceberg_merge_required_sibling"
+    setting = "spark.sql.mergeNestedTypeCoercion.enabled"
+    original = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, "true")
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, v STRUCT<a:INT NOT NULL>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'"
+        )
+        spark.sql("""
+            INSERT INTO iceberg_merge_required_sibling VALUES (1,named_struct('a',7)),(2,named_struct('a',8)),(3,NULL)
+        """)
+
+        def merge(row_id):
+            spark.sql(f"""
+                MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                USING (SELECT {row_id} id, named_struct('c',304) v) s ON t.id=s.id
+                WHEN MATCHED THEN UPDATE SET {assignment}
+            """).collect()
+
+        merge(2)
+        rows = [(1, (7, None)), (2, (8, 304)), (3, None)]
+        assert spark.table(name).orderBy("id").collect() == rows
+        metadata = _find_latest_metadata(tmp_path)
+        schema = next(s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"])
+        assert schema["fields"][1]["type"]["fields"][0]["required"] is True
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match=r"non-nullable|null values|not nullable"):
+            merge(3)
+        assert _latest_metadata_path(tmp_path) == before
+        assert spark.table(name).orderBy("id").collect() == rows
+    finally:
+        spark.conf.set(setting, original)
         _drop_table(spark, name)
 
 

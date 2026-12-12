@@ -140,9 +140,16 @@ impl PlanResolver<'_> {
                 state,
             )
             .await?;
-            let mut paths = HashSet::new();
-            for field in &write_fields {
-                self.validate_merge_field_paths(field.data_type(), field.name(), &mut paths, true)?;
+            for index in [MergePathIndex::Canonical, MergePathIndex::Short] {
+                let mut paths = HashSet::new();
+                for field in &write_fields {
+                    self.validate_merge_field_paths(
+                        field.data_type(),
+                        field.name(),
+                        &mut paths,
+                        index,
+                    )?;
+                }
             }
         }
         let (condition_target, bindings) =
@@ -888,12 +895,12 @@ impl PlanResolver<'_> {
             return Ok(());
         }
         let mut data_type = value.get_type(source_schema)?;
-        if !exact_target && target_type.is_some_and(|current| current != &data_type) {
-            return Err(PlanError::invalid(format!(
-                "Cannot change column type for a differently cased field in `{column}`"
-            )));
-        }
-        self.validate_merge_field_paths(&data_type, column, &mut HashSet::new(), false)?;
+        self.validate_merge_field_paths(
+            &data_type,
+            column,
+            &mut HashSet::new(),
+            MergePathIndex::Source,
+        )?;
         for part in path.iter().rev() {
             data_type = DataType::Struct(vec![Field::new(part, data_type, true)].into());
         }
@@ -903,6 +910,22 @@ impl PlanResolver<'_> {
             .find(|field| self.merge_names_equal(field.name(), column))
         {
             if let Some(initial) = original_field {
+                // A lookup may fold case. Iceberg needs the stored spelling
+                // if this assignment changes the original physical schema.
+                if !exact_target
+                    && evolve_row_level_field(
+                        initial,
+                        &candidate,
+                        self.config.case_sensitive,
+                        true,
+                    )?
+                    .data_type()
+                        != initial.data_type()
+                {
+                    return Err(PlanError::invalid(format!(
+                        "Cannot change column type for a differently cased field in `{column}`"
+                    )));
+                }
                 self.validate_merge_added_names(
                     initial.data_type(),
                     field.data_type(),
@@ -1161,7 +1184,9 @@ impl PlanResolver<'_> {
             let id = if let Some(original) = target_schema.fields().get(idx) {
                 original.name().clone()
             } else {
-                state.register_field_name(field.name())
+                let id = state.register_field_name(field.name());
+                state.register_plan_id_for_field(&id, MERGE_TARGET_DEFAULT_PLAN_ID)?;
+                id
             };
             columns.push((qualifier.clone(), Arc::new(field.clone().with_name(&id))));
             bindings.insert(id, value);
@@ -1342,7 +1367,12 @@ impl PlanResolver<'_> {
         if widen_types {
             let mut seen = HashSet::with_capacity(source_names.len());
             for (name, field) in source_names.iter().zip(source_schema.fields()) {
-                self.validate_merge_field_paths(field.data_type(), name, &mut seen, false)?;
+                self.validate_merge_field_paths(
+                    field.data_type(),
+                    name,
+                    &mut seen,
+                    MergePathIndex::Source,
+                )?;
             }
         }
         for (index, target_field) in fields.iter_mut().enumerate() {
@@ -1393,7 +1423,7 @@ impl PlanResolver<'_> {
                 target_field.data_type(),
                 target_field.name(),
                 widen_types.then_some(MergeEvolutionAssignment {
-                    from_star: true,
+                    kind: MergeAssignmentKind::Star,
                     allow_missing_fields: self.config.merge_nested_type_coercion,
                 }),
             )?;
@@ -1423,11 +1453,13 @@ impl PlanResolver<'_> {
         data_type: &DataType,
         path: &str,
         seen: &mut HashSet<String>,
-        final_schema: bool,
+        index: MergePathIndex,
     ) -> PlanResult<()> {
         // Iceberg stores both narrow integer types as INT. Accepting the
         // addition would make the same direct assignment fail on replay.
-        if final_schema && matches!(data_type, DataType::Int8 | DataType::Int16) {
+        if matches!(index, MergePathIndex::Canonical)
+            && matches!(data_type, DataType::Int8 | DataType::Int16)
+        {
             return Err(PlanError::invalid(format!(
                 "Cannot add Iceberg MERGE column `{path}` with type {data_type}. Cast the source field to INT"
             )));
@@ -1437,13 +1469,24 @@ impl PlanResolver<'_> {
                 "Ambiguous source column `{path}` for MERGE schema evolution"
             )));
         }
+        // IndexByName also resolves array-of-struct and map-of-struct
+        // children by their short paths, omitting element or value.
+        let data_type = if matches!(index, MergePathIndex::Short) {
+            list_element_field(data_type)
+                .map(|f| f.data_type())
+                .or_else(|| map_fields(data_type).map(|(_, value)| value.data_type()))
+                .filter(|ty| matches!(ty, DataType::Struct(_)))
+                .unwrap_or(data_type)
+        } else {
+            data_type
+        };
         if let DataType::Struct(fields) = data_type {
             for field in fields {
                 self.validate_merge_field_paths(
                     field.data_type(),
                     &format!("{path}.{}", field.name()),
                     seen,
-                    final_schema,
+                    index,
                 )?;
             }
         } else if let Some(element) = list_element_field(data_type) {
@@ -1451,20 +1494,15 @@ impl PlanResolver<'_> {
                 element.data_type(),
                 &format!("{path}.element"),
                 seen,
-                final_schema,
+                index,
             )?;
         } else if let Some((key, value)) = map_fields(data_type) {
-            self.validate_merge_field_paths(
-                key.data_type(),
-                &format!("{path}.key"),
-                seen,
-                final_schema,
-            )?;
+            self.validate_merge_field_paths(key.data_type(), &format!("{path}.key"), seen, index)?;
             self.validate_merge_field_paths(
                 value.data_type(),
                 &format!("{path}.value"),
                 seen,
-                final_schema,
+                index,
             )?;
         }
         Ok(())
@@ -1660,7 +1698,11 @@ impl PlanResolver<'_> {
                 field.data_type(),
                 column,
                 evolved.map(|_| MergeEvolutionAssignment {
-                    from_star: false,
+                    kind: if matches!(value, Expr::ScalarFunction(f) if f.func.inner().is::<StructFromFields>()) {
+                        MergeAssignmentKind::RebuiltStruct
+                    } else {
+                        MergeAssignmentKind::Explicit
+                    },
                     allow_missing_fields: self.config.merge_nested_type_coercion,
                 }),
             )?;
@@ -1834,8 +1876,22 @@ fn validate_merge_clause_order(clauses: &[spec::MergeClause]) -> PlanResult<()> 
 }
 
 #[derive(Clone, Copy)]
+enum MergePathIndex {
+    Source,
+    Canonical,
+    Short,
+}
+
+#[derive(Clone, Copy)]
+enum MergeAssignmentKind {
+    Star,
+    RebuiltStruct,
+    Explicit,
+}
+
+#[derive(Clone, Copy)]
 struct MergeEvolutionAssignment {
-    from_star: bool,
+    kind: MergeAssignmentKind,
     allow_missing_fields: bool,
 }
 
@@ -1850,7 +1906,8 @@ fn store_assignment_compatible(
         // A direct NULL replaces a whole value. Only a star expands a
         // struct into individual field assignments.
         if write_type.is_null() {
-            return !(evolution.from_star && matches!(target_type, DataType::Struct(_)));
+            return !(matches!(evolution.kind, MergeAssignmentKind::Star)
+                && matches!(target_type, DataType::Struct(_)));
         }
         // Iceberg exposes BINARY columns as LargeBinary, while literals
         // have Binary storage. These are the same Spark type.
@@ -1921,6 +1978,12 @@ fn store_assignment_compatible(
         (write_type, target_type)
     {
         let allow_missing_fields = evolution.is_some_and(|e| e.allow_missing_fields);
+        // Reading a child of a nullable struct produces a nullable expression
+        // even when that child is required. The final cast checks required
+        // fields against actual rows after sibling values have been restored.
+        let rebuilt =
+            evolution.is_some_and(|e| matches!(e.kind, MergeAssignmentKind::RebuiltStruct));
+        let star = evolution.is_some_and(|e| matches!(e.kind, MergeAssignmentKind::Star));
         if !allow_missing_fields && write_fields.len() != target_fields.len() {
             return false;
         }
@@ -1939,7 +2002,11 @@ fn store_assignment_compatible(
                 return false;
             };
             matching_targets.next().is_none()
-                && resolvable_nullability(write_field.is_nullable(), target_field.is_nullable())
+                && (rebuilt
+                    || resolvable_nullability(
+                        write_field.is_nullable(),
+                        target_field.is_nullable(),
+                    ))
                 && store_assignment_compatible(
                     write_field.data_type(),
                     target_field.data_type(),
@@ -1957,7 +2024,7 @@ fn store_assignment_compatible(
                 .filter(|write_field| field_names_eq(write_field.name(), target_field.name()));
             match matching_fields.next() {
                 Some(_) => matching_fields.next().is_none(),
-                None => allow_missing_fields && target_field.is_nullable(),
+                None => allow_missing_fields && (star || target_field.is_nullable()),
             }
         });
     }
