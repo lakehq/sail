@@ -281,7 +281,8 @@ def test_show_create_table_redacts_options_and_properties(spark, managed_db):
         assert "'password' = '*********(redacted)'" in ddl
         assert "'compression' = 'snappy'" in ddl
         assert "'owner.team' = 'analytics'" in ddl
-        assert "private-option" not in ddl and "private-prop" not in ddl
+        assert "private-option" not in ddl
+        assert "private-prop" not in ddl
     finally:
         spark.conf.set(setting, previous)
 
