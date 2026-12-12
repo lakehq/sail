@@ -324,6 +324,34 @@ def test_clone_refresh_partition_change_after_deletion_vectors(spark, tmp_path, 
         assert [tuple(row) for row in spark.sql(f"SELECT * FROM {dest}").collect()] == [(2, 222)]
 
 
+@pytest.mark.parametrize("forward", ["metadata", "insert"])
+def test_clone_refresh_restores_mapped_column_without_recorded_changes(spark, tmp_path, forward):
+    source = f"clone_{uuid.uuid4().hex}"
+    dest = _identifier(tmp_path / "dest")
+    location = escape_sql_string_literal(str(tmp_path / "source"))
+    try:
+        spark.sql(
+            f"CREATE TABLE {source} (id INT) USING DELTA LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.columnMapping.mode'='id', 'delta.enableChangeDataFeed'='true')"
+        )
+        spark.sql(f"ALTER TABLE {source} ADD COLUMN label STRING")
+        spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 0")
+        assert spark.table(dest).columns == ["id"]
+        if forward == "metadata":
+            spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
+            assert spark.table(dest).columns == ["id", "label"]
+        spark.sql(f"INSERT INTO {source} VALUES (1, 'present')")
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
+        assert [tuple(row) for row in spark.table(dest).collect()] == [(1, "present")]
+        changes = spark.sql(
+            f"SELECT _change_type, id, label FROM table_changes('{escape_sql_string_literal(dest)}', 0)"
+        )
+        assert [tuple(row) for row in changes.collect()] == [("insert", 1, "present")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {source}")
+
+
 @pytest.mark.parametrize(("mode", "allocation"), [("id", "reuse"), ("id", "fresh"), ("name", "reuse")])
 @pytest.mark.parametrize("nested", [False, True], ids=["column", "nested"])
 @pytest.mark.parametrize("history", ["direct", "prior-delete"])

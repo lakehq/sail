@@ -37,7 +37,7 @@ use crate::physical::scan_planner::{align_delta_scan_output, build_eager_adds_in
 use crate::physical_plan::DeltaScanByAddsExec;
 use crate::schema::get_physical_schema;
 use crate::spec::{Action, Add, Metadata, Remove, StructType, commit_path};
-use crate::table::{ChangeDataFeedSupport, DeltaSnapshot, DeltaTable, parse_timestamp_as_of};
+use crate::table::{DeltaSnapshot, DeltaTable, parse_timestamp_as_of};
 
 pub(crate) const CHANGE_TYPE_COLUMN: &str = "_change_type";
 
@@ -57,13 +57,10 @@ fn contains_changes(actions: &[Action]) -> bool {
     })
 }
 
-/// A partition change can affect older CDF reads even when the destination
-/// is now empty. Check retained commits only for such layout changes.
+/// A layout change can affect older CDF reads even when the destination is
+/// now empty. Only inspect history for a potentially incompatible change.
 pub(crate) async fn has_retained_changes(table: &DeltaTable) -> Result<bool> {
     let snapshot = table.snapshot()?;
-    if snapshot.change_data_feed_support() == ChangeDataFeedSupport::Unsupported {
-        return Ok(false);
-    }
     let log_store = table.log_store();
     let mut versions = list_delta_log_entries_from(log_store.object_store(None), 0)
         .await?

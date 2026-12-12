@@ -85,6 +85,10 @@ async fn validate_cdf_layout(
     records_deletes: bool,
 ) -> Result<()> {
     let previous = destination.snapshot()?;
+    if !records_deletes && previous.change_data_feed_support() == ChangeDataFeedSupport::Unsupported
+    {
+        return Ok(());
+    }
     // A refresh has no CDC files. Readers project removals under the new schema.
     if records_deletes {
         crate::change_data_feed::validate_read_schema(
@@ -99,15 +103,24 @@ async fn validate_cdf_layout(
     let partitions = source.metadata().partition_columns();
     let changed = previous_partitions.len() != partitions.len()
         || previous_partitions.iter().any(|p| !partitions.contains(p));
-    if changed
-        && (records_deletes || crate::change_data_feed::has_retained_changes(destination).await?)
-    {
-        return plan_err!("Change data feed cannot read changes with different partition columns");
+    let reused = reused_column_id(previous, source)?;
+    if !changed && reused.is_none() {
+        return Ok(());
     }
-    Ok(())
+    // Historical changes can still be queried after disabling the feed. A
+    // metadata-only history, however, has no rows to project under this schema.
+    if !records_deletes && !crate::change_data_feed::has_retained_changes(destination).await? {
+        return Ok(());
+    }
+    if let Some(id) = reused {
+        return plan_err!(
+            "Change data feed cannot read removed files with a reused column mapping ID {id}"
+        );
+    }
+    plan_err!("Change data feed cannot read changes with different partition columns")
 }
 
-fn validate_cdf_column_ids(previous: &DeltaSnapshot, source: &DeltaSnapshot) -> Result<()> {
+fn reused_column_id(previous: &DeltaSnapshot, source: &DeltaSnapshot) -> Result<Option<i64>> {
     // A dropped column can still be present in a removed Parquet file. Another
     // branch may independently have assigned its ID to a different column.
     if previous.effective_column_mapping_mode() == ColumnMappingMode::Id
@@ -126,19 +139,14 @@ fn validate_cdf_column_ids(previous: &DeltaSnapshot, source: &DeltaSnapshot) -> 
             .into_iter()
             .filter_map(column_id)
             .collect::<HashSet<_>>();
-        if let Some(id) = source
+        return Ok(source
             .schema()
             .flattened_fields()
             .into_iter()
             .filter_map(column_id)
-            .find(|id| *id <= used && !active.contains(id))
-        {
-            return plan_err!(
-                "Change data feed cannot read removed files with a reused column mapping ID {id}"
-            );
-        }
+            .find(|id| *id <= used && !active.contains(id)));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn validate_snapshot(snapshot: &DeltaSnapshot) -> Result<()> {
@@ -461,14 +469,6 @@ pub(crate) async fn prepare(
     crate::options::validate_table_options(&result_metadata.properties).map_err(external)?;
 
     let cdf_enabled = crate::change_data_feed::enabled(&metadata);
-    // Historical change feeds use the latest schema, including after a
-    // metadata-only refresh or one that turns off CDF for future commits.
-    if let Some(previous) = &old
-        && (cdf_enabled
-            || previous.change_data_feed_support() != ChangeDataFeedSupport::Unsupported)
-    {
-        validate_cdf_column_ids(previous, source)?;
-    }
     let mut actions = vec![
         CommitAction::Protocol(protocol),
         CommitAction::Metadata(metadata),
