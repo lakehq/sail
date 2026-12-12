@@ -1282,7 +1282,7 @@ def test_table_ddl_resolves_mixed_case_temp_view(spark, managed_db, tmp_path, se
             if purge:
                 assert not path.exists()
     finally:
-        spark.catalog.dropTempView("Sales")
+        spark.sql("DROP VIEW IF EXISTS Sales")
         spark.sql(f"USE {database}")
         spark.conf.set(setting, previous)
 
@@ -1304,7 +1304,7 @@ def test_mixed_case_temp_view_protects_lakehouse_table(spark, managed_db, tmp_pa
         assert spark.table(f"{managed_db}.sales").collect() == [(1, 2)]
         assert {p: p.read_bytes() for p in path.rglob("*") if p.is_file()} == files
     finally:
-        spark.catalog.dropTempView("Sales")
+        spark.sql("DROP VIEW IF EXISTS Sales")
         spark.sql(f"USE {database}")
 
 
