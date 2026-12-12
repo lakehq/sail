@@ -3,8 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{Column, DFSchema, ScalarValue};
+use datafusion_common::{Column, DFSchema};
 use datafusion_expr::{EmptyRelation, Expr, Extension, LogicalPlan, col, lit};
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::CatalogError;
@@ -15,6 +14,7 @@ use sail_common_datafusion::datasource::{DataSourceRegistry, DeleteInfo, SourceI
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::RowLevelOperation;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_data_source::listing::format_partition_scalar_value;
 use sail_logical_plan::barrier::BarrierNode;
 
 use crate::error::{PlanError, PlanResult};
@@ -267,10 +267,20 @@ impl PlanResolver<'_> {
                     part_field.column
                 )));
             };
+            let field = col_status.field();
             let scalar = self
-                .resolve_static_partition_value(value_expr, &col_status.field(), false, state)
+                .resolve_static_partition_value(value_expr, &field, true, state)
                 .await?;
-            let hive_val = scalar_to_hive_partition_value(&scalar)?;
+            let hive_val = if scalar.is_null() {
+                None
+            } else {
+                Some(format_partition_scalar_value(
+                    &field,
+                    &scalar,
+                    Some(&self.config.session_timezone),
+                    self.config.ansi_mode,
+                )?)
+            };
             resolved.push((part_field.column.clone(), hive_val));
         }
         Ok(resolved)
@@ -353,18 +363,5 @@ impl PlanResolver<'_> {
         predicates.into_iter().reduce(Expr::and).ok_or_else(|| {
             PlanError::invalid("TRUNCATE TABLE PARTITION requires at least one partition column")
         })
-    }
-}
-
-fn scalar_to_hive_partition_value(scalar: &ScalarValue) -> PlanResult<Option<String>> {
-    if scalar.is_null() {
-        return Ok(None);
-    }
-    let str_scalar = scalar.cast_to(&DataType::Utf8)?;
-    match str_scalar {
-        ScalarValue::Utf8(value) => Ok(value),
-        _ => Err(PlanError::internal(
-            "expected Utf8 scalar when formatting partition value",
-        )),
     }
 }

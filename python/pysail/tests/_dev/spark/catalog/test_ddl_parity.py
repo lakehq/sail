@@ -356,6 +356,57 @@ def test_show_create_table_view_and_temp_view(spark):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("data_type", "value"),
+    [
+        ("TIMESTAMP", "TIMESTAMP '2024-11-23 01:02:03.4'"),
+        ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ '2024-11-23 01:02:03.4'"),
+        ("DOUBLE", "1.23E19"),
+    ],
+)
+def test_truncate_partition_uses_writer_format(spark, managed_db, data_type, value):
+    table = f"{managed_db}.typed"
+    setting = "spark.sql.session.timeZone"
+    previous = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, "Asia/Tokyo")
+        spark.sql(f"CREATE TABLE {table} (id INT, p {data_type}) USING parquet PARTITIONED BY (p)")
+        spark.sql(f"INSERT INTO {table} VALUES (1, {value}), (2, NULL)")
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = {value})")
+        assert spark.table(table).collect() == [(2, None)]
+    finally:
+        spark.conf.set(setting, previous)
+
+
+def test_truncate_partition_rejects_empty_value(spark, managed_db):
+    table = f"{managed_db}.empty_value"
+    spark.sql(f"CREATE TABLE {table} (id INT, p STRING) USING parquet PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, NULL)")
+    with pytest.raises(Exception, match="empty string"):
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = '')").collect()
+    assert spark.table(table).collect() == [(1, None)]
+
+
+def test_truncate_partition_distinguishes_escaped_values_from_null(spark, managed_db, tmp_path):
+    table = f"{managed_db}.escaped"
+    root = tmp_path / "warehouse" / "escaped"
+    spark.sql(f"CREATE TABLE {table} (id INT, p STRING) USING parquet PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, NULL), (2, 'literal'), (3, 'a/b'), (4, 'a%2Fb')")
+    # A percent-encoded marker denotes a literal string. Only the raw marker represents NULL.
+    (root / "p=literal").rename(root / "p=%5F_HIVE_DEFAULT_PARTITION__")
+    assert spark.table(table).orderBy("id").collect() == [
+        (1, None),
+        (2, "__HIVE_DEFAULT_PARTITION__"),
+        (3, "a/b"),
+        (4, "a%2Fb"),
+    ]
+    spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = '__HIVE_DEFAULT_PARTITION__')")
+    spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = 'a%2Fb')")
+    assert spark.table(table).orderBy("id").collect() == [(1, None), (3, "a/b")]
+    spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = NULL)")
+    assert spark.table(table).collect() == [(3, "a/b")]
+
+
 @pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
 def test_truncate_table_partition_full_and_partial(spark, managed_db, fmt):
     tbl = f"{managed_db}.ddl_trunc_part_{fmt}"

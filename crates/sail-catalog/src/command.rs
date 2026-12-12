@@ -2186,13 +2186,14 @@ fn clear_partition_dirs(
         if !path.is_dir() {
             continue;
         }
+        // As in listing scans, recognize the NULL marker before unescaping literals.
+        let is_null = raw_value == sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
         let matches = match expected_filter {
             None => true,
-            Some(None) | Some(Some("")) => {
-                raw_value == sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
-            }
+            Some(None) => is_null,
             Some(Some(expected)) => {
-                sail_common::utils::hive_partition::unescape_path_name(raw_value) == expected
+                !is_null
+                    && sail_common::utils::hive_partition::unescape_path_name(raw_value) == expected
             }
         };
         if matches {
