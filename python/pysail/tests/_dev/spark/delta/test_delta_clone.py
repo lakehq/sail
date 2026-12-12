@@ -274,6 +274,48 @@ def test_clone_refresh_rejects_unreadable_cdf_deletes(spark, tmp_path, mapping, 
     assert [tuple(r) for r in spark.sql(f"SELECT id, price FROM {dest}").collect()] == [(12, 800)]
 
 
+@pytest.mark.parametrize(("mode", "allocation"), [("id", "reuse"), ("id", "fresh"), ("name", "reuse")])
+@pytest.mark.parametrize("nested", [False, True], ids=["column", "nested"])
+def test_clone_refresh_cdf_after_dropping_a_mapped_column(spark, tmp_path, mode, allocation, nested):
+    source, dest = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
+    source_loc, dest_loc = [escape_sql_string_literal(str(tmp_path / name)) for name in ("src", "dest")]
+    columns = "x STRUCT<id:INT>" if nested else "id INT"
+    prefix = "x." if nested else ""
+    old = "named_struct('id', 1, 'secret', 'private')" if nested else "1, 'private'"
+    new = "named_struct('id', 2, 'public', 'hello')" if nested else "2, 'hello'"
+    try:
+        spark.sql(
+            f"CREATE TABLE {source} ({columns}) USING DELTA LOCATION '{source_loc}' "
+            f"TBLPROPERTIES ('delta.enableChangeDataFeed'='true', 'delta.columnMapping.mode'='{mode}')"
+        )
+        spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} LOCATION '{dest_loc}'")
+        spark.sql(f"ALTER TABLE {dest} ADD COLUMN {prefix}secret STRING")
+        spark.sql(f"INSERT INTO {dest} VALUES ({old})")
+        spark.sql(f"ALTER TABLE {dest} DROP COLUMN {prefix}secret")
+        if allocation == "fresh":
+            spark.sql(f"ALTER TABLE {source} ADD COLUMN {prefix}unused STRING")
+            spark.sql(f"ALTER TABLE {source} DROP COLUMN {prefix}unused")
+        spark.sql(f"ALTER TABLE {source} ADD COLUMN {prefix}public STRING")
+        spark.sql(f"INSERT INTO {source} VALUES ({new})")
+
+        refresh = f"REPLACE TABLE {dest} SHALLOW CLONE {source}"
+        if mode == "id" and allocation == "reuse":
+            before = _tree(tmp_path / "dest")
+            with pytest.raises(PySparkException, match="Change data feed cannot read"):
+                spark.sql(refresh).collect()
+            assert _tree(tmp_path / "dest") == before
+            assert [tuple(row) for row in spark.sql(f"SELECT {prefix}id FROM {dest}").collect()] == [(1,)]
+        else:
+            spark.sql(refresh)
+            changes = spark.sql(
+                f"SELECT _change_type, {prefix}id, {prefix}public FROM table_changes('{dest}', 4, 4) ORDER BY {prefix}id"
+            )
+            assert [tuple(row) for row in changes.collect()] == [("delete", 1, None), ("insert", 2, "hello")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dest}")
+        spark.sql(f"DROP TABLE IF EXISTS {source}")
+
+
 @pytest.mark.parametrize(
     ("columns", "values"),
     [

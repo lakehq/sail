@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use datafusion::arrow::datatypes::Field;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
 use futures::TryStreamExt;
@@ -20,16 +21,17 @@ use url::Url;
 
 use crate::DeltaTableError;
 use crate::deletion_vector::resolve_dv_absolute_path;
-use crate::schema::column_mapping_mode;
 use crate::schema::manager::{
     is_check_constraint_property, protocol_for_existing_table, strip_protocol_properties,
 };
+use crate::schema::{ColumnMappingBase, column_mapping_mode};
 use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
 use crate::spec::statistics::validate_stats_columns;
 use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
 use crate::spec::{
-    Add, CLUSTERING_DOMAIN_NAME, CommitAction, DeletionVectorDescriptor, DeltaOperation,
-    RemoveOptions, StorageType, update_materialized_row_tracking_column_names,
+    Add, CLUSTERING_DOMAIN_NAME, ColumnMappingMode, ColumnMetadataKey, CommitAction,
+    DeletionVectorDescriptor, DeltaOperation, RemoveOptions, StorageType,
+    update_materialized_row_tracking_column_names,
 };
 use crate::table::{
     DeltaTable, create_logstore_with_object_store, find_commit_for_timestamp,
@@ -74,6 +76,54 @@ fn table_url(path: &str) -> Result<Url> {
         url.set_path(&format!("{}/", url.path()));
     }
     Ok(url)
+}
+
+fn validate_cdf_deletes(previous: &DeltaSnapshot, source: &DeltaSnapshot) -> Result<()> {
+    crate::change_data_feed::validate_read_schema(
+        previous.schema(),
+        source.schema(),
+        previous.version(),
+    )?;
+    let previous_partitions = previous.metadata().partition_columns();
+    let partitions = source.metadata().partition_columns();
+    if previous_partitions.len() != partitions.len()
+        || previous_partitions.iter().any(|p| !partitions.contains(p))
+    {
+        return plan_err!(
+            "Change data feed cannot read removed files with different partition columns"
+        );
+    }
+    // A dropped column can still be present in a removed Parquet file. Another
+    // branch may independently have assigned its ID to a different column.
+    if previous.effective_column_mapping_mode() == ColumnMappingMode::Id
+        && let Some(ColumnMappingBase::After(used)) = ColumnMappingBase::replacing(previous)?
+    {
+        let column_id = |field: &Field| {
+            field
+                .metadata()
+                .get(ColumnMetadataKey::ColumnMappingId.as_ref())?
+                .parse::<i64>()
+                .ok()
+        };
+        let active = previous
+            .schema()
+            .flattened_fields()
+            .into_iter()
+            .filter_map(column_id)
+            .collect::<HashSet<_>>();
+        if let Some(id) = source
+            .schema()
+            .flattened_fields()
+            .into_iter()
+            .filter_map(column_id)
+            .find(|id| *id <= used && !active.contains(id))
+        {
+            return plan_err!(
+                "Change data feed cannot read removed files with a reused column mapping ID {id}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn validate_snapshot(snapshot: &DeltaSnapshot) -> Result<()> {
@@ -492,20 +542,7 @@ pub(crate) async fn prepare(
         && !remaining.is_empty()
         && let Some(previous) = &old
     {
-        crate::change_data_feed::validate_read_schema(
-            previous.schema(),
-            source.schema(),
-            previous.version(),
-        )?;
-        let previous_partitions = previous.metadata().partition_columns();
-        let partitions = source.metadata().partition_columns();
-        if previous_partitions.len() != partitions.len()
-            || previous_partitions.iter().any(|p| !partitions.contains(p))
-        {
-            return plan_err!(
-                "Change data feed cannot read removed files with different partition columns"
-            );
-        }
+        validate_cdf_deletes(previous, source)?;
     }
     for removed in remaining.into_values() {
         metrics.num_removed_files += 1;
