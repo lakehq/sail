@@ -113,6 +113,32 @@ def test_create_table_like_file_options(spark, managed_db, tmp_path, separator, 
     assert spark.table(f"{managed_db}.replay").schema.fieldNames() == ["id", "txt"]
 
 
+def test_create_table_like_preserves_partition_time_zone(spark, managed_db, tmp_path):
+    source, target = f"{managed_db}.source", f"{managed_db}.copy"
+    location = _escape(tmp_path / "parts")
+    spark.sql(
+        f"CREATE TABLE {source} (id INT, k TIMESTAMP) USING parquet OPTIONS (tImEzOnE='Asia/Tokyo') "
+        f"PARTITIONED BY (k) LOCATION '{location}'"
+    )
+    spark.sql(f"INSERT INTO {source} SELECT 1, timestamp_micros(0)")
+    spark.sql(f"CREATE TABLE {target} LIKE {source} LOCATION '{location}'")
+    ddl = spark.sql(f"SHOW CREATE TABLE {target}").first().createtab_stmt
+    assert "'Asia/Tokyo'" in ddl
+    for table in [source, target]:
+        assert spark.table(table).selectExpr("unix_micros(k)").collect() == [(0,)]
+
+
+def test_create_table_like_preserves_recursive_lookup(spark, managed_db, tmp_path):
+    source, target = f"{managed_db}.source", f"{managed_db}.copy"
+    path = tmp_path / "parts"
+    spark.sql("SELECT 1 AS id").write.parquet(str(path / "nested"))
+    spark.sql(f"CREATE TABLE {source} (id INT) USING parquet OPTIONS (recursiveFileLookup='true')")
+    spark.sql(f"CREATE TABLE {target} LIKE {source} LOCATION '{_escape(path)}'")
+    ddl = spark.sql(f"SHOW CREATE TABLE {target}").first().createtab_stmt
+    assert "'recursiveFileLookup' = 'true'" in ddl
+    assert spark.table(target).collect() == [(1,)]
+
+
 @pytest.mark.parametrize(
     ("fmt", "options"),
     [("parquet", ""), ("csv", "OPTIONS (header='true', delimiter='|', inferSchema='true')")],
