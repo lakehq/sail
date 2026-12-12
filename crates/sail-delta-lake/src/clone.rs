@@ -308,6 +308,7 @@ pub(crate) async fn prepare(
             old_snapshot.metadata(),
             old_cm,
         )?;
+        metadata = crate::schema::retain_column_mapping_max_id(metadata, old_snapshot.metadata());
     }
 
     let base_protocol = old

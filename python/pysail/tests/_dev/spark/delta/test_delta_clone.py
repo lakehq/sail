@@ -365,3 +365,19 @@ def test_clone_rejects_invalid_overrides_before_publication(spark, tmp_path, key
     with pytest.raises(PySparkException, match=r"(?i)(property|configuration)"):
         spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('{key}' = '{value}')").collect()
     assert not (tmp_path / "dest").exists()
+
+
+def test_clone_refresh_keeps_assigned_column_ids(spark, tmp_path):
+    source = _identifier(tmp_path / "src")
+    dest = f"clone_{uuid.uuid4().hex}"
+    location = escape_sql_string_literal(str(tmp_path / "dest"))
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA TBLPROPERTIES ('delta.columnMapping.mode' = 'name')")
+    try:
+        spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} LOCATION '{location}'")
+        spark.sql(f"ALTER TABLE {dest} ADD COLUMNS (old_field INT)")
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
+        spark.sql(f"ALTER TABLE {dest} ADD COLUMNS (new_field INT)")
+        metadata = [a["metaData"] for a in _actions(tmp_path / "dest") if "metaData" in a]
+        assert [int(m["configuration"]["delta.columnMapping.maxColumnId"]) for m in metadata] == [1, 2, 2, 3]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dest}")
