@@ -2035,9 +2035,6 @@ async fn hydrate_lakehouse_table_metadata(
         // A file registration can defer schema inference until the first read.
         // Use its reader and options so SHOW CREATE and LIKE see the same columns.
         let source = registry.get_data_source(format)?;
-        if !source.supports_registered_partitions() {
-            return Ok(());
-        }
         let session = SessionStateBuilder::new()
             .with_default_features()
             .with_session_id(ctx.session_id())
@@ -2061,10 +2058,16 @@ async fn hydrate_lakehouse_table_metadata(
             read_case_sensitive: false,
             snapshot_pins: None,
         };
+        let Some((schema, partitions)) = source.infer_file_table_schema(&session, info).await?
+        else {
+            return Ok(());
+        };
         let metadata = LakeSourceMetadata {
-            schema: source.infer_schema(&session, info).await?,
+            schema,
             properties: vec![],
-            partition_by: None,
+            partition_by: Some(sail_common_datafusion::catalog::identity_partition_fields(
+                &partitions,
+            )),
         };
         sail_common_datafusion::lakesource::apply_lake_source_metadata_to_table_status(
             table_status,

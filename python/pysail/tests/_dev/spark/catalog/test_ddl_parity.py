@@ -136,6 +136,23 @@ def test_file_ddl_infers_registered_source_schema(spark, managed_db, tmp_path, f
     assert spark.table(alias).collect() == [(5, "oak")]
 
 
+def test_file_ddl_recovers_discovered_partitions(spark, managed_db, tmp_path):
+    source, alias, target = (f"{managed_db}.{name}" for name in ["source", "alias", "copy"])
+    location = _escape(tmp_path / "parts")
+    spark.sql(f"CREATE TABLE {source} (id INT, p INT) USING parquet PARTITIONED BY (p) LOCATION '{location}'")
+    spark.sql(f"INSERT INTO {source} VALUES (1, 1), (2, 2)")
+    spark.sql(f"CREATE TABLE {alias} USING parquet LOCATION '{location}'")
+    spark.sql(f"CREATE TABLE {target} LIKE {alias}")
+    assert spark.table(target).schema.simpleString() == spark.table(alias).schema.simpleString()
+    for table in [alias, target]:
+        ddl = spark.sql(f"SHOW CREATE TABLE {table}").first().createtab_stmt
+        assert "PARTITIONED BY (`p`)" in ddl
+    spark.sql(f"INSERT INTO {target} VALUES (3, 1), (4, 2)")
+    spark.sql(f"TRUNCATE TABLE {target} PARTITION (p=1)")
+    assert spark.table(target).selectExpr("id", "CAST(p AS INT)").collect() == [(4, 2)]
+    assert spark.table(source).orderBy("id").collect() == [(1, 1), (2, 2)]
+
+
 @pytest.mark.parametrize("if_exists", [False, True])
 def test_create_table_like_target_is_independent_of_temp_view(spark, managed_db, if_exists):
     previous = spark.catalog.currentDatabase()
