@@ -5,7 +5,6 @@ Feature: split output schema
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null literal input to split yields the schema Spark declares
       When query
         """
@@ -18,7 +17,6 @@ Feature: split output schema
          |    |-- element: string (containsNull = false)
         """
 
-    @sail-bug
     Scenario: a non-null column input to split yields the schema Spark declares
       When query
         """
@@ -31,7 +29,6 @@ Feature: split output schema
          |    |-- element: string (containsNull = false)
         """
 
-    @sail-bug
     Scenario: a nullable column input to split stays nullable
       When query
         """

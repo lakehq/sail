@@ -158,7 +158,6 @@ Feature: schema_of_variant
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null literal input to schema_of_variant yields the schema Spark declares
       When query
         """

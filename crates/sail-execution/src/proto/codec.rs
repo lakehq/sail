@@ -4815,8 +4815,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = FloatToDecimal::new(precision, scale, null_on_overflow);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf { session_timezone }) => {
-                let udf = DateFormat::new(Arc::from(session_timezone));
+            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
+                session_timezone,
+                nullable,
+            }) => {
+                let udf = if nullable {
+                    DateFormat::new_nullable(Arc::from(session_timezone))
+                } else {
+                    DateFormat::new(Arc::from(session_timezone))
+                };
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkMapFromArrays(r#gen::SparkMapFromArraysUdf { last_value_wins }) => {
@@ -5506,7 +5513,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })
         } else if let Some(func) = node.inner().downcast_ref::<DateFormat>() {
             let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf { session_timezone })
+            let nullable = func.nullable();
+            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
+                session_timezone,
+                nullable,
+            })
         } else if let Some(func) = node.inner().downcast_ref::<StructFromFields>() {
             let field_names = func.field_names().to_vec();
             UdfKind::StructFunction(r#gen::StructFunctionUdf { field_names })
@@ -12939,8 +12950,14 @@ mod tests {
     #[test]
     fn test_round_trip_spark_date_format_round_trip() -> Result<()> {
         let decoded = round_trip_udf(ScalarUDF::from(DateFormat::new(Arc::from("UTC"))))?;
+        let udf = downcast_udf::<DateFormat>(&decoded, "SparkDateFormat")?;
+        assert_eq!(udf.session_timezone(), "UTC");
+        assert!(!udf.nullable());
 
-        assert!(decoded.inner().downcast_ref::<DateFormat>().is_some());
+        let decoded = round_trip_udf(ScalarUDF::from(DateFormat::new_nullable(Arc::from("UTC"))))?;
+        let udf = downcast_udf::<DateFormat>(&decoded, "SparkDateFormat")?;
+        assert_eq!(udf.session_timezone(), "UTC");
+        assert!(udf.nullable());
         Ok(())
     }
 

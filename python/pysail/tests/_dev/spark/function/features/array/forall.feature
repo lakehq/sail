@@ -301,7 +301,6 @@ Feature: forall higher-order function
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null array literal yields a non-nullable boolean
       When query
         """
@@ -325,7 +324,6 @@ Feature: forall higher-order function
          |-- result: boolean (nullable = true)
         """
 
-    @sail-bug
     Scenario: a non-null array column yields a non-nullable boolean
       When query
         """

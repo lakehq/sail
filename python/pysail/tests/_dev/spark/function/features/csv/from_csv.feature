@@ -84,7 +84,6 @@ Feature: from_csv column display name matches Spark
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null csv literal yields a struct
       When query
         """
@@ -98,7 +97,6 @@ Feature: from_csv column display name matches Spark
          |    |-- b: integer (nullable = true)
         """
 
-    @sail-bug
     Scenario: a non-null csv column yields a struct
       When query
         """

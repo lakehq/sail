@@ -30,6 +30,7 @@ use crate::scalar::datetime::utils::format::{
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DateFormat {
     session_timezone: Arc<str>,
+    nullable: bool,
     signature: Signature,
 }
 
@@ -37,12 +38,25 @@ impl DateFormat {
     pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
             session_timezone,
+            nullable: false,
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+
+    pub fn new_nullable(session_timezone: Arc<str>) -> Self {
+        Self {
+            session_timezone,
+            nullable: true,
             signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
 
     pub fn session_timezone(&self) -> &str {
         &self.session_timezone
+    }
+
+    pub fn nullable(&self) -> bool {
+        self.nullable
     }
 }
 
@@ -65,10 +79,14 @@ impl ScalarUDFImpl for DateFormat {
         let [timestamp_field, format_field] = take_function_args(self.name(), args.arg_fields)?;
         // Spark casts string input to Timestamp before `DateFormatClass` (`Cast.forceNullable = true`).
         // Sail parses string input internally and returns NULL on unparseable strings.
-        let nullable = matches!(
-            timestamp_field.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
-        ) || timestamp_field.is_nullable()
+        // `from_unixtime` uses `DateFormat::new_nullable`, matching Spark's `FromUnixTime`
+        // (`override def nullable: Boolean = true`).
+        let nullable = self.nullable
+            || matches!(
+                timestamp_field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
+            )
+            || timestamp_field.is_nullable()
             || format_field.is_nullable()
             || format_field.data_type().is_null();
         Ok(Arc::new(Field::new(self.name(), DataType::Utf8, nullable)))

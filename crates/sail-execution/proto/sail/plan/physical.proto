@@ -486,6 +486,7 @@ message SparkFloatToDecimalUdf {
 
 message SparkDateFormatUdf {
   string session_timezone = 1;
+  bool nullable = 2;
 }
 
 message SparkMapFromArraysUdf {
