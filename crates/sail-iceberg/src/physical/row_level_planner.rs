@@ -12,6 +12,7 @@ use datafusion::logical_expr::utils::conjunction;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::PhysicalPlanner;
+use sail_common_datafusion::catalog::CatalogPartitionField;
 use sail_common_datafusion::datasource::{PhysicalSinkMode, RowLevelCommand, RowLevelWriteMode};
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_data_source::options::ResolveOptions;
@@ -24,11 +25,13 @@ use crate::lake_source::{
 };
 use crate::operations::SnapshotUpdateKind;
 use crate::operations::conflict::RowLevelConflictValidation;
+use crate::operations::helpers::format_version_for_schema;
 use crate::options::r#gen::IcebergWriteOptions;
 use crate::physical_plan::action_schema::{CommitMeta, encode_commit_meta};
 use crate::physical_plan::merge_row_projection::IcebergMergeRowProjection;
 use crate::physical_plan::{
-    IcebergCommitExec, IcebergWriterExec, IcebergWriterExecOptions, prepare_iceberg_write_context,
+    IcebergCommitExec, IcebergWriteContext, IcebergWriterExec, IcebergWriterExecOptions,
+    prepare_iceberg_write_context,
 };
 use crate::table::Table;
 
@@ -96,26 +99,14 @@ async fn plan_iceberg_merge_on_read(
     let (writer_options, commit_target) =
         resolve_row_level_writer_options(session, node, table.metadata())?;
 
-    let data_rows_schema = row_level_write_schema(write_plan.schema(), &table, &writer_options)?;
-    let mut write_context = prepare_iceberg_write_context(
-        &table_url,
-        Some(table.metadata()),
+    let (write_context, commit_expected_snapshot_id) = prepare_row_level_write_context(
+        node,
+        write_plan.schema(),
+        &table,
         &writer_options,
         &partition_columns,
-        &PhysicalSinkMode::Append,
-        data_rows_schema.as_ref(),
-    )?;
-    let commit_expected_snapshot_id = apply_row_level_expected_snapshot_requirements(
-        table.metadata(),
         &commit_target,
-        node.expected_snapshot_id(),
-        &mut write_context.requirements,
-    );
-    if let Some(base_table) = write_context.base_table.as_mut() {
-        base_table.current_snapshot_id = node.expected_snapshot_id().flatten();
-    }
-    write_context.operation =
-        crate::operation_metrics::IcebergOperation::from_row_level(node.command());
+    )?;
     let writer: Arc<dyn ExecutionPlan> = Arc::new(IcebergWriterExec::new_merge(
         Arc::clone(write_plan),
         table_url.clone(),
@@ -194,26 +185,14 @@ async fn plan_iceberg_copy_on_write(
         }
         _ => return plan_err!("Unknown Iceberg write distribution mode: {mode}"),
     };
-    let data_schema = row_level_write_schema(input.schema(), &table, &writer_options)?;
-    let mut write_context = prepare_iceberg_write_context(
-        &table_url,
-        Some(table.metadata()),
+    let (write_context, commit_expected_snapshot_id) = prepare_row_level_write_context(
+        node,
+        input.schema(),
+        &table,
         &writer_options,
         &partition_columns,
-        &PhysicalSinkMode::Append,
-        data_schema.as_ref(),
-    )?;
-    let commit_expected_snapshot_id = apply_row_level_expected_snapshot_requirements(
-        table.metadata(),
         &commit_target,
-        node.expected_snapshot_id(),
-        &mut write_context.requirements,
-    );
-    if let Some(base_table) = write_context.base_table.as_mut() {
-        base_table.current_snapshot_id = node.expected_snapshot_id().flatten();
-    }
-    write_context.operation =
-        crate::operation_metrics::IcebergOperation::from_row_level(node.command());
+    )?;
     let writer = Arc::new(IcebergWriterExec::new_copy_on_write(
         Arc::clone(input),
         table_url.clone(),
@@ -410,6 +389,49 @@ fn ensure_current_row_level_mode(table: &Table, node: &RowLevelWriteNode) -> Res
         );
     }
     Ok(())
+}
+
+fn prepare_row_level_write_context(
+    node: &RowLevelWriteNode,
+    input: SchemaRef,
+    table: &Table,
+    options: &IcebergWriterExecOptions,
+    partition_columns: &[CatalogPartitionField],
+    commit_target: &crate::wap::SnapshotCommitTarget,
+) -> Result<(IcebergWriteContext, Option<Option<i64>>)> {
+    let data_schema = row_level_write_schema(input, table, options)?;
+    let mut context = prepare_iceberg_write_context(
+        table.table_url(),
+        Some(table.metadata()),
+        options,
+        partition_columns,
+        &PhysicalSinkMode::Append,
+        data_schema.as_ref(),
+    )?;
+    // The writer chooses position deletes or deletion vectors using the existing format version.
+    // MERGE schema evolution must not upgrade the table after those files have been written.
+    if node.with_schema_evolution() && context.commit_writer_schema {
+        let required = format_version_for_schema(&context.writer_schema);
+        let current = table.metadata().format_version;
+        if required > current {
+            return plan_err!(
+                "Iceberg MERGE schema evolution requires format-version {}, but the table uses format-version {}",
+                required as u8,
+                current as u8
+            );
+        }
+    }
+    let expected_snapshot_id = apply_row_level_expected_snapshot_requirements(
+        table.metadata(),
+        commit_target,
+        node.expected_snapshot_id(),
+        &mut context.requirements,
+    );
+    if let Some(base_table) = context.base_table.as_mut() {
+        base_table.current_snapshot_id = node.expected_snapshot_id().flatten();
+    }
+    context.operation = crate::operation_metrics::IcebergOperation::from_row_level(node.command());
+    Ok((context, expected_snapshot_id))
 }
 
 fn row_level_write_schema(

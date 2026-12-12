@@ -427,6 +427,42 @@ def test_iceberg_merge_rejects_reserved_evolved_columns(spark, tmp_path, column)
         _drop_table(spark, name)
 
 
+@pytest.mark.parametrize("mode", ["merge-on-read", "copy-on-write"])
+@pytest.mark.parametrize("version", [2, 3])
+def test_iceberg_merge_schema_evolution_preserves_format_version(spark, tmp_path, mode, version):
+    name = "iceberg_merge_null_type"
+    try:
+        spark.sql(f"""
+            CREATE TABLE {name} (id INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}'
+            TBLPROPERTIES ('format-version'='{version}', 'write.merge.mode'='{mode}')
+        """)
+        spark.sql("INSERT INTO iceberg_merge_null_type VALUES (1)")
+
+        def merge(expression):
+            spark.sql(f"""
+                MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                USING (SELECT id, {expression} AS extra FROM VALUES (1), (2) AS src(id)) s ON t.id = s.id
+                WHEN MATCHED THEN UPDATE SET *
+                WHEN NOT MATCHED THEN INSERT *
+            """).collect()  # noqa: S608
+
+        if version == 2:
+            before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+            for expression in ("NULL", "named_struct('nested', NULL)"):
+                with pytest.raises(Exception, match="MERGE schema evolution requires format-version 3"):
+                    merge(expression)
+                assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+                assert spark.table(name).collect() == [(1,)]
+            merge("CAST(NULL AS INT)")
+        else:
+            merge("NULL")
+        assert spark.table(name).orderBy("id").collect() == [(1, None), (2, None)]
+        assert spark.table(name).schema["extra"].dataType.simpleString() == ("int" if version == 2 else "void")
+        assert _find_latest_metadata(tmp_path)["format-version"] == version
+    finally:
+        _drop_table(spark, name)
+
+
 def test_iceberg_merge_schema_evolution_checks_ambiguous_star_columns(spark, tmp_path):
     name = "iceberg_merge_case_sensitive_evolution"
     setting = "spark.sql.caseSensitive"
