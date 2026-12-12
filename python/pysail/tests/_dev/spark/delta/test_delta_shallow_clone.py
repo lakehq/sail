@@ -324,7 +324,7 @@ def test_clone_occupied_default_location_allows_explicit_destination(spark, tmp_
     try:
         spark.range(1).write.format("delta").save(str(tmp_path / "source"))
         occupied = warehouse / "occupied"
-        occupied.mkdir()
+        occupied.mkdir(parents=True)
         sentinel = occupied / "sentinel"
         sentinel.write_bytes(b"unrelated")
         with pytest.raises(AnalysisException, match="LOCATION_ALREADY_EXISTS"):
