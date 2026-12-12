@@ -173,6 +173,22 @@ def test_create_table_like_errors(spark):
         spark.sql("CREATE TABLE ddl_like_err (a INT) LIKE ddl_nonexistent_source_table").collect()
 
 
+@pytest.mark.parametrize(
+    ("statement", "clause"),
+    [
+        ("CREATE TABLE {dst} LIKE {src} OPTIONS (path 'elsewhere')", "OPTIONS"),
+        ("CREATE TABLE {dst} LIKE {src} COMMENT 'comment'", "COMMENT"),
+        ("CREATE EXTERNAL TABLE {dst} LIKE {src}", "EXTERNAL"),
+    ],
+)
+def test_like_rejects_unsupported_clauses(spark, managed_db, statement, clause):
+    src, dst = f"{managed_db}.src", f"{managed_db}.dst"
+    spark.sql(f"CREATE TABLE {src} (id INT) USING parquet")
+    with pytest.raises(Exception, match=clause):
+        spark.sql(statement.format(src=src, dst=dst)).collect()
+    assert not spark.catalog.tableExists(dst)
+
+
 # ---------------------------------------------------------------------------
 # 2. SHOW CREATE TABLE
 # ---------------------------------------------------------------------------
@@ -514,3 +530,32 @@ def test_purge_preserves_aliased_storage_in_other_database(spark, managed_db, tm
         assert spark.table(f"{managed_db}.item").collect() == [(1,)]
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {other} CASCADE")
+
+
+@pytest.mark.parametrize(("fmt", "child"), [("delta", "_delta_log"), ("iceberg", "data")])
+def test_purge_preserves_files_inside_another_table(spark, managed_db, tmp_path, fmt, child):
+    parent = f"{managed_db}.parent"
+    root = tmp_path / "warehouse" / "parent"
+    spark.sql(f"CREATE TABLE {parent} (id INT) USING {fmt}")
+    spark.sql(f"INSERT INTO {parent} VALUES (1)")
+    other = f"{managed_db}_nested"
+    spark.sql(f"CREATE DATABASE {other} LOCATION '{_escape(root)}'")
+    try:
+        spark.sql(f"CREATE TABLE {other}.{child} (id INT) USING parquet")
+        before = {p: p.read_bytes() for p in (root / child).rglob("*") if p.is_file()}
+        assert before
+        spark.sql(f"DROP TABLE {other}.{child} PURGE")
+        assert not spark.catalog.tableExists(f"{other}.{child}")
+        assert {p: p.read_bytes() for p in (root / child).rglob("*") if p.is_file()} == before
+        assert spark.table(parent).collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {other} CASCADE")
+
+
+def test_purge_respects_iceberg_gc_disabled(spark, managed_db):
+    table = f"{managed_db}.protected"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg TBLPROPERTIES ('gc.enabled'='false')")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    with pytest.raises(Exception, match="GC is disabled"):
+        spark.sql(f"DROP TABLE {table} PURGE").collect()
+    assert spark.table(table).collect() == [(1,)]

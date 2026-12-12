@@ -405,6 +405,21 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 query: r#as,
             };
             if let Some((_, source)) = like {
+                if definition.external {
+                    return Err(SqlError::invalid(
+                        "EXTERNAL is not allowed with CREATE TABLE ... LIKE",
+                    ));
+                }
+                if definition.clauses.options.is_some() {
+                    return Err(SqlError::invalid(
+                        "OPTIONS is not allowed with CREATE TABLE ... LIKE",
+                    ));
+                }
+                if definition.clauses.comment.is_some() {
+                    return Err(SqlError::invalid(
+                        "COMMENT is not allowed with CREATE TABLE ... LIKE",
+                    ));
+                }
                 let node = spec::CommandNode::CreateTableLike {
                     table: from_ast_object_name(name)?,
                     source: from_ast_object_name(source)?,

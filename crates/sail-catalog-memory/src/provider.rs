@@ -61,9 +61,14 @@ impl MemoryDatabase {
     }
 }
 
+enum CatalogLocation {
+    Database(String),
+    Table(String),
+}
+
 /// Renames preserve storage and distinct databases can share a warehouse. Resolve aliases
 /// before deletion, keeping filesystem calls outside DashMap guards.
-fn purge_directory(dir: &std::path::Path, locations: Vec<String>) -> CatalogResult<()> {
+fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> CatalogResult<()> {
     let resolve = |path: &std::path::Path| -> CatalogResult<Option<std::path::PathBuf>> {
         match path.canonicalize() {
             Ok(path) => Ok(Some(path)),
@@ -92,9 +97,18 @@ fn purge_directory(dir: &std::path::Path, locations: Vec<String>) -> CatalogResu
         )));
     }
     for location in locations {
+        // Database warehouses normally contain the target. A table containing the
+        // target can own files inside it, such as Delta logs or Iceberg data.
+        let (location, table) = match location {
+            CatalogLocation::Database(path) => (path, false),
+            CatalogLocation::Table(path) => (path, true),
+        };
+        let overlaps = |target: &std::path::Path, other: &std::path::Path| {
+            other.starts_with(target) || (table && target.starts_with(other))
+        };
         if let Some(other) = resolve_local_table_dir(&location, "DROP TABLE PURGE")?
-            && (other.starts_with(dir)
-                || resolve(&other)?.is_some_and(|path| path.starts_with(&actual)))
+            && (overlaps(dir, &other)
+                || resolve(&other)?.is_some_and(|path| overlaps(&actual, &path)))
         {
             return Ok(());
         }
@@ -781,14 +795,29 @@ impl CatalogProvider for MemoryCatalogProvider {
                 Some(TableKind::Table {
                     is_external: false,
                     location: Some(location),
+                    format,
+                    properties,
                     ..
-                }) if purge => Some(
-                    resolve_local_table_dir(location, "DROP TABLE PURGE")?.ok_or_else(|| {
-                        CatalogError::NotSupported(format!(
-                            "DROP TABLE PURGE for non-local table location: {location}"
-                        ))
-                    })?,
-                ),
+                }) if purge => {
+                    if format.eq_ignore_ascii_case("iceberg")
+                        && properties.iter().any(|(key, value)| {
+                            key == "gc.enabled" && !value.eq_ignore_ascii_case("true")
+                        })
+                    {
+                        return Err(CatalogError::InvalidArgument(
+                            "Cannot purge Iceberg table: GC is disabled".into(),
+                        ));
+                    }
+                    Some(
+                        resolve_local_table_dir(location, "DROP TABLE PURGE")?.ok_or_else(
+                            || {
+                                CatalogError::NotSupported(format!(
+                                    "DROP TABLE PURGE for non-local table location: {location}"
+                                ))
+                            },
+                        )?,
+                    )
+                }
                 _ => None,
             };
             let Some(dir) = dir else {
@@ -807,12 +836,18 @@ impl CatalogProvider for MemoryCatalogProvider {
             let _guards = purge_guards;
             let mut locations = Vec::new();
             for db in databases.iter() {
-                locations.extend(db.status.location.iter().cloned());
+                locations.extend(
+                    db.status
+                        .location
+                        .iter()
+                        .cloned()
+                        .map(CatalogLocation::Database),
+                );
                 for (name, status) in &db.tables {
                     if (db.key() != &database || name != &table)
                         && let Some(location) = status.kind.location()
                     {
-                        locations.push(location.to_owned());
+                        locations.push(CatalogLocation::Table(location.to_owned()));
                     }
                 }
             }
