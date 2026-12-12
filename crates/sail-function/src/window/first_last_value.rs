@@ -14,6 +14,7 @@ use datafusion::logical_expr::{
     WindowUDFImpl,
 };
 use datafusion::scalar::ScalarValue;
+use datafusion_common::exec_err;
 use sail_common_datafusion::metadata::field_with_type_metadata;
 
 pub fn spark_first_value_udwf(ignore_nulls: bool) -> Arc<WindowUDF> {
@@ -123,7 +124,9 @@ struct FirstLastValueEvaluator {
 
 impl PartitionEvaluator for FirstLastValueEvaluator {
     fn evaluate(&mut self, values: &[ArrayRef], range: &Range<usize>) -> Result<ScalarValue> {
-        let array = &values[0];
+        let Some(array) = values.first() else {
+            return exec_err!("first_value/last_value requires an argument");
+        };
         if range.start == range.end {
             return ScalarValue::try_from(array.data_type());
         }
@@ -145,16 +148,16 @@ impl PartitionEvaluator for FirstLastValueEvaluator {
 impl FirstLastValueEvaluator {
     fn valid_index(&self, array: &ArrayRef, range: &Range<usize>) -> Option<usize> {
         if self.ignore_nulls {
-            let slice = array.slice(range.start, range.end - range.start);
-            if let Some(nulls) = slice.nulls()
+            let slice = array.slice(range.start, range.end.saturating_sub(range.start));
+            if let Some(nulls) = slice.logical_nulls()
                 && nulls.null_count() > 0
             {
-                return self.valid_index_with_nulls(nulls, range.start);
+                return self.valid_index_with_nulls(&nulls, range.start);
             }
         }
         match self.kind {
             FirstLastValueKind::First => Some(range.start),
-            FirstLastValueKind::Last => Some(range.end - 1),
+            FirstLastValueKind::Last => range.end.checked_sub(1),
         }
     }
 

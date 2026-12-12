@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
@@ -325,6 +325,121 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         data_type,
         target.is_nullable(),
     )))
+}
+
+/// Makes nested fields of `data_type` nullable if the corresponding fields of `source` are
+/// nullable.
+fn with_nested_nullability(data_type: DataType, source: &DataType) -> DataType {
+    let field = |field: &FieldRef, source: &FieldRef| {
+        let data_type = with_nested_nullability(field.data_type().clone(), source.data_type());
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(data_type)
+                .with_nullable(field.is_nullable() || source.is_nullable()),
+        )
+    };
+    match (&data_type, source) {
+        (DataType::Struct(fields), DataType::Struct(sources)) => {
+            let unique_names = fields
+                .iter()
+                .map(|field| field.name())
+                .collect::<BTreeSet<_>>()
+                .len()
+                == fields.len();
+            let by_name = (unique_names && sources.len() == fields.len())
+                .then(|| {
+                    sources
+                        .iter()
+                        .map(|field| (field.name(), field))
+                        .collect::<BTreeMap<_, _>>()
+                })
+                .filter(|by_name| {
+                    by_name.len() == fields.len()
+                        && fields
+                            .iter()
+                            .all(|field| by_name.contains_key(field.name()))
+                });
+            let aligned = if let Some(by_name) = by_name {
+                fields
+                    .iter()
+                    .filter_map(|f| by_name.get(f.name()).copied())
+                    .collect::<Vec<_>>()
+            } else if fields.len() == sources.len() {
+                sources.iter().collect::<Vec<_>>()
+            } else {
+                return data_type;
+            };
+            DataType::Struct(
+                fields
+                    .iter()
+                    .zip(aligned)
+                    .map(|(f, source)| field(f, source))
+                    .collect(),
+            )
+        }
+        (
+            DataType::List(f)
+            | DataType::LargeList(f)
+            | DataType::FixedSizeList(f, _)
+            | DataType::ListView(f)
+            | DataType::LargeListView(f),
+            DataType::List(source)
+            | DataType::LargeList(source)
+            | DataType::FixedSizeList(source, _)
+            | DataType::ListView(source)
+            | DataType::LargeListView(source),
+        ) => match &data_type {
+            DataType::List(_) => DataType::List(field(f, source)),
+            DataType::LargeList(_) => DataType::LargeList(field(f, source)),
+            DataType::FixedSizeList(_, size) => DataType::FixedSizeList(field(f, source), *size),
+            DataType::ListView(_) => DataType::ListView(field(f, source)),
+            DataType::LargeListView(_) => DataType::LargeListView(field(f, source)),
+            _ => data_type,
+        },
+        (DataType::Map(f, sorted), DataType::Map(source, _)) => {
+            DataType::Map(field(f, source), *sorted)
+        }
+        (DataType::Union(fields, mode), DataType::Union(source_fields, _)) => {
+            let coerced = fields
+                .iter()
+                .map(|(id, f)| {
+                    let merged = source_fields
+                        .iter()
+                        .find(|(source_id, _)| *source_id == id)
+                        .map_or_else(|| Arc::clone(f), |(_, sf)| field(f, sf));
+                    (id, merged)
+                })
+                .collect();
+            DataType::Union(coerced, *mode)
+        }
+        (DataType::RunEndEncoded(run_ends, values), DataType::RunEndEncoded(_, source_values)) => {
+            DataType::RunEndEncoded(Arc::clone(run_ends), field(values, source_values))
+        }
+        _ => data_type,
+    }
+}
+
+/// Resolves nested field nullability and logical-type metadata (interval qualifiers, extension
+/// types, UUID consensus, Variant markers) for a coerced common type across `sources`.
+pub fn coerce_nested_type(
+    target: DataType,
+    sources: &[&DataType],
+) -> Result<DataType, DataFusionError> {
+    if !target.is_nested() {
+        return Ok(target);
+    }
+    let target = sources
+        .iter()
+        .fold(target, |acc, source| with_nested_nullability(acc, source));
+    let source_fields = sources
+        .iter()
+        .map(|data_type| Field::new("", (*data_type).clone(), true))
+        .collect::<Vec<_>>();
+    let source_refs = source_fields.iter().collect::<Vec<_>>();
+    let coerced = coerced_type_field(&Field::new("", target, true), &source_refs)?;
+    Ok(coerced.data_type().clone())
 }
 
 /// The Spark interval metadata of a value that may come from any one of the fields, such as

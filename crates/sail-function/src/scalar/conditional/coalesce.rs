@@ -18,7 +18,9 @@ use datafusion_expr::{
 };
 use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
-use sail_common_datafusion::metadata::{coerced_type_field, widest_interval_metadata};
+use sail_common_datafusion::metadata::{
+    coerce_nested_type, coerced_type_field, widest_interval_metadata,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;
@@ -238,7 +240,15 @@ impl ScalarUDFImpl for CoalesceFunc {
         {
             return Ok(arg_types.to_vec());
         }
-        try_type_union_resolution(arg_types)
+        let mut coerced = try_type_union_resolution(arg_types)?;
+        if let Some(common) = coerced.first()
+            && common.is_nested()
+        {
+            let sources = arg_types.iter().collect::<Vec<_>>();
+            let resolved = coerce_nested_type(common.clone(), &sources)?;
+            coerced.fill(resolved);
+        }
+        Ok(coerced)
     }
 }
 

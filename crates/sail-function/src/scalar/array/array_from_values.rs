@@ -17,7 +17,7 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
-use sail_common_datafusion::metadata::coerced_type_field;
+use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
@@ -163,17 +163,10 @@ impl ScalarUDFImpl for ArrayFromValues {
         } else {
             new_type
         };
-        // Resolve nested qualifiers before analyzer casts replace the source fields.
-        let sources = arg_types
-            .iter()
-            .map(|data_type| Field::new_list_field(data_type.clone(), true))
-            .collect::<Vec<_>>();
-        let new_type = coerced_type_field(
-            &Field::new_list_field(new_type, true),
-            &sources.iter().collect::<Vec<_>>(),
-        )?
-        .data_type()
-        .clone();
+        // Resolve nested nullability and logical-type qualifiers before analyzer casts
+        // replace the source fields.
+        let sources = arg_types.iter().collect::<Vec<_>>();
+        let new_type = coerce_nested_type(new_type, &sources)?;
         // Keep untyped NULL neutral for logical type consensus. The array builder
         // already accepts NullArray.
         Ok(arg_types

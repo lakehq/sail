@@ -110,9 +110,10 @@ impl TreeNodeRewriter for ExplodeRewriter<'_> {
 
         let name = self.state.next_field_id();
         // DataFusion allows null padding in every unnested field. A single non-outer
-        // map generator instead drops null/empty maps and emits only valid entries.
-        // Refine the parent struct, not its children, retaining value nullability.
-        let map_entry = if matches!(null_handling, NullHandling::Drop) {
+        // struct generator (`posexplode` on lists, `explode`/`posexplode` on maps)
+        // instead drops null/empty collections and emits only valid entry structs.
+        // Refine the parent struct, not its children, retaining child nullability.
+        let entry = if matches!(null_handling, NullHandling::Drop) {
             ScalarUDF::from(MapExplodeEntry::default()).call(vec![ident(&name)])
         } else {
             ident(&name)
@@ -122,8 +123,8 @@ impl TreeNodeRewriter for ExplodeRewriter<'_> {
             (ExplodeDataType::List, false, false) => vec![ident(&name).alias("col")],
             (ExplodeDataType::List, true, false) => {
                 vec![
-                    ident(&name).field("pos").alias("pos"),
-                    ident(&name).field("col").alias("col"),
+                    entry.clone().field("pos").alias("pos"),
+                    entry.field("col").alias("col"),
                 ]
             }
             (ExplodeDataType::List, _, true) => match return_field.data_type() {
@@ -148,21 +149,18 @@ impl TreeNodeRewriter for ExplodeRewriter<'_> {
             }?,
             (ExplodeDataType::Map, false, _) => {
                 vec![
-                    map_entry.clone().field(key_name.as_str()).alias("key"),
-                    map_entry.clone().field(value_name.as_str()).alias("value"),
+                    entry.clone().field(key_name.as_str()).alias("key"),
+                    entry.field(value_name.as_str()).alias("value"),
                 ]
             }
             (ExplodeDataType::Map, true, _) => vec![
-                map_entry.clone().field("pos").alias("pos"),
-                map_entry
+                entry.clone().field("pos").alias("pos"),
+                entry
                     .clone()
                     .field("col")
                     .field(key_name.as_str())
                     .alias("key"),
-                map_entry
-                    .field("col")
-                    .field(value_name.as_str())
-                    .alias("value"),
+                entry.field("col").field(value_name.as_str()).alias("value"),
             ],
         };
 

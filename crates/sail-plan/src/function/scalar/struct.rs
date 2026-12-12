@@ -35,14 +35,18 @@ fn r#struct(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
 fn named_struct(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let (pairs, remainder) = input.arguments.as_chunks::<2>();
-    // DataFusion rejects empty field names. Spark accepts them, including duplicates.
-    if remainder.is_empty() && pairs.iter().any(|[name, _]| {
-        matches!(name, Expr::Literal(value, _) if value.try_as_str().flatten() == Some(""))
-    }) {
-        let names = pairs.iter().map(|[name, _]| match name {
-            Expr::Literal(value, _) => value.try_as_str().flatten().map(str::to_owned),
-            _ => None,
-        }).collect::<Option<Vec<_>>>();
+    // Lower valid constant-key `named_struct` calls to Sail's `StructFromFields`,
+    // matching Spark's `CreateNamedStruct` (preserving child nullability, metadata,
+    // empty/duplicate field names, and non-nullable outer struct). Invalid arity or
+    // non-string/null keys fall through to DataFusion's `named_struct` for diagnostics.
+    if !pairs.is_empty() && remainder.is_empty() {
+        let names = pairs
+            .iter()
+            .map(|[name, _]| match name {
+                Expr::Literal(value, _) => value.try_as_str().flatten().map(str::to_owned),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
         if let Some(names) = names {
             let values = pairs.iter().map(|[_, value]| value.clone()).collect();
             return Ok(ScalarUDF::from(StructFromFields::new(names)).call(values));

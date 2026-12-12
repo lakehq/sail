@@ -42,7 +42,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use arrow::compute::can_cast_types;
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit};
+use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use datafusion::optimizer::AnalyzerRule;
 use datafusion_common::config::ConfigOptions;
@@ -70,6 +70,7 @@ use datafusion_expr::{
     is_not_false, is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
 use itertools::{Itertools as _, izip};
+use sail_common_datafusion::metadata::coerce_nested_type;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     BinaryTypeCoercer, comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
     type_union_coercion,
@@ -1565,17 +1566,8 @@ pub fn case_result_type(then_types: &[DataType], else_type: Option<&DataType>) -
         .try_fold(first_type.clone(), |common_type, data_type| {
             type_union_coercion(&common_type, data_type)
         })?;
-    // The common type of nested values may not keep their field metadata (e.g. interval qualifiers).
-    // TODO: Widen different interval qualifiers (e.g. YEAR and MONTH to YEAR TO MONTH) instead of
-    //  keeping the first one.
-    Some(
-        then_types
-            .iter()
-            .chain(else_type)
-            .fold(common_type, |common_type, data_type| {
-                with_nested_field_metadata(common_type, data_type)
-            }),
-    )
+    let sources = then_types.iter().chain(else_type).collect::<Vec<_>>();
+    coerce_nested_type(common_type, &sources).ok()
 }
 
 /// Casts a result value of a CASE expression from its type to the common type of the values.
@@ -1602,76 +1594,6 @@ pub fn cast_nested_value(value: Expr, data_type: &DataType) -> Expr {
         Expr::Cast(Cast::new(Box::new(value), data_type.clone()))
     } else {
         value
-    }
-}
-
-/// Fills in missing field metadata of a nested data type from a data type of the same shape, and
-/// makes its nested fields nullable if the corresponding fields are nullable.
-fn with_nested_field_metadata(data_type: DataType, source: &DataType) -> DataType {
-    let field = |field: &FieldRef, source: &FieldRef| {
-        let data_type = with_nested_field_metadata(field.data_type().clone(), source.data_type());
-        let mut field = field
-            .as_ref()
-            .clone()
-            .with_data_type(data_type)
-            .with_nullable(field.is_nullable() || source.is_nullable());
-        if field.metadata().is_empty() {
-            field.set_metadata(source.metadata().clone());
-        }
-        Arc::new(field)
-    };
-    match (&data_type, source) {
-        (DataType::Struct(fields), DataType::Struct(sources)) => {
-            let aligned = fields.len() == sources.len()
-                && fields
-                    .iter()
-                    .zip(sources)
-                    .all(|(f, s)| f.name() == s.name());
-            let sources = if aligned {
-                // Repeated names identify different fields when their positions agree.
-                sources.iter().collect()
-            } else {
-                match fields
-                    .iter()
-                    .map(|field| sources.find(field.name()).map(|(_, source)| source))
-                    .collect::<Option<Vec<_>>>()
-                {
-                    Some(sources) => sources,
-                    None if fields.len() == sources.len() => sources.iter().collect(),
-                    None => return data_type,
-                }
-            };
-            DataType::Struct(
-                fields
-                    .iter()
-                    .zip(sources)
-                    .map(|(f, source)| field(f, source))
-                    .collect(),
-            )
-        }
-        (
-            DataType::List(f)
-            | DataType::LargeList(f)
-            | DataType::FixedSizeList(f, _)
-            | DataType::ListView(f)
-            | DataType::LargeListView(f),
-            DataType::List(source)
-            | DataType::LargeList(source)
-            | DataType::FixedSizeList(source, _)
-            | DataType::ListView(source)
-            | DataType::LargeListView(source),
-        ) => match &data_type {
-            DataType::List(_) => DataType::List(field(f, source)),
-            DataType::LargeList(_) => DataType::LargeList(field(f, source)),
-            DataType::FixedSizeList(_, size) => DataType::FixedSizeList(field(f, source), *size),
-            DataType::ListView(_) => DataType::ListView(field(f, source)),
-            DataType::LargeListView(_) => DataType::LargeListView(field(f, source)),
-            _ => data_type,
-        },
-        (DataType::Map(f, sorted), DataType::Map(source, _)) => {
-            DataType::Map(field(f, source), *sorted)
-        }
-        _ => data_type,
     }
 }
 
