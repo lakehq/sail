@@ -659,6 +659,32 @@ def test_iceberg_merge_schema_evolution_keeps_source_paths(spark, tmp_path, sour
         _drop_table(spark, name)
 
 
+def test_iceberg_merge_schema_evolution_keeps_original_target_paths(spark, tmp_path):
+    name = "iceberg_merge_target_path"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, v INT, t STRUCT<x:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql(
+            "INSERT INTO iceberg_merge_target_path VALUES (1,101,named_struct('x',56)),(2,102,named_struct('x',7))"
+        )
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match="ambiguous attribute"):
+            spark.sql("""
+                MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_target_path t
+                USING (SELECT 1 id,22 x,named_struct('x',21) t) s ON t.id=s.id AND t.x=56
+                WHEN MATCHED THEN UPDATE SET x=s.x
+            """).collect()
+        assert _latest_metadata_path(tmp_path) == before
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_target_path t
+            USING (SELECT 1 id,22 x) s ON t.id=s.id AND t.x=56
+            WHEN MATCHED THEN UPDATE SET t.x=12,x=s.x,v=t.x
+            WHEN NOT MATCHED BY SOURCE AND t.x=7 THEN UPDATE SET v=t.x
+        """).collect()
+        assert spark.table(name).orderBy("id").collect() == [(1, 56, (12,), 22), (2, 7, (7,), None)]
+    finally:
+        _drop_table(spark, name)
+
+
 def test_iceberg_merge_schema_evolution_nested_conditions_and_sibling_updates(spark, tmp_path):
     name = "iceberg_merge_nested_condition"
     try:

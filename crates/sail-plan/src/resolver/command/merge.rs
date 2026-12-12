@@ -47,6 +47,7 @@ use crate::resolver::state::PlanResolverState;
 
 const MERGE_TARGET_DEFAULT_PLAN_ID: i64 = i64::MIN + 4242;
 const MERGE_SOURCE_DEFAULT_PLAN_ID: i64 = i64::MIN + 4243;
+const MERGE_ORIGINAL_JOIN_PLAN_ID: i64 = i64::MIN + 4244;
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_command_merge_into(
@@ -113,6 +114,11 @@ impl PlanResolver<'_> {
             &JoinType::Inner,
         )?);
 
+        if iceberg_evolution {
+            // Keep a common ID for the original inputs. It preserves both
+            // qualifier precedence and ambiguity before new roots appear.
+            state.register_plan_schema(&merge_schema, MERGE_ORIGINAL_JOIN_PLAN_ID)?;
+        }
         let on_condition_source = on_condition.source;
         let on_condition_expr = merge_disambiguate_unqualified_plan_ids(
             on_condition.expr,
@@ -569,7 +575,7 @@ impl PlanResolver<'_> {
                             target,
                             &empty,
                             self.config.case_sensitive,
-                            false,
+                            true,
                         );
                         self.resolve_merge_assignment_value(value, &initial, state)
                             .await?;
@@ -715,7 +721,7 @@ impl PlanResolver<'_> {
                 read_target,
                 &target_schema,
                 &empty_source_schema,
-                false,
+                evolution.is_some(),
                 state,
             )
             .await?;
@@ -819,7 +825,9 @@ impl PlanResolver<'_> {
                     target_alias,
                     target_table_name,
                     &target_names,
-                    &target_schema,
+                    state
+                        .get_plan_schema(MERGE_TARGET_DEFAULT_PLAN_ID)
+                        .unwrap_or(&target_schema),
                     evolution,
                 )?
             } else {
@@ -905,8 +913,21 @@ impl PlanResolver<'_> {
         target_schema: &DFSchema,
         evolved: Option<&[Field]>,
     ) -> PlanResult<(spec::ObjectName, Vec<String>)> {
-        // Strip only a matching qualifier. Quoted identifiers may contain dots.
-        let parts = self.merge_target_path(&column, target_alias, target_table_name);
+        // A name like t.x may reference the existing struct t even when
+        // t is the target alias. A qualified original root takes precedence.
+        let mut parts = self.merge_target_path(&column, target_alias, target_table_name);
+        let original_root = |part: &spec::Identifier| {
+            target_names
+                .iter()
+                .take(target_schema.fields().len())
+                .any(|name| self.merge_names_equal(name, part.as_ref()))
+        };
+        if parts.len() < column.parts().len()
+            && !parts.first().is_some_and(original_root)
+            && column.parts().first().is_some_and(original_root)
+        {
+            parts = column.parts();
+        }
         let [root, children @ ..] = parts else {
             return Err(PlanError::invalid("Empty MERGE assignment target"));
         };
@@ -1320,7 +1341,7 @@ impl PlanResolver<'_> {
         schema: &datafusion_common::DFSchemaRef,
         target_schema: &datafusion_common::DFSchemaRef,
         source_schema: &datafusion_common::DFSchemaRef,
-        bind_source_paths: bool,
+        bind_initial_paths: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<Option<ExprWithSource>> {
         match expression {
@@ -1333,7 +1354,7 @@ impl PlanResolver<'_> {
                             target_schema,
                             source_schema,
                             self.config.case_sensitive,
-                            bind_source_paths,
+                            bind_initial_paths,
                         ),
                         schema,
                         state,
@@ -2434,41 +2455,29 @@ fn validate_merge_condition(condition: &Expr) -> PlanResult<()> {
     Ok(())
 }
 
-fn merge_schema_has_column_name(
-    schema: &datafusion_common::DFSchemaRef,
-    state: &PlanResolverState,
-    name: &str,
-    case_sensitive: bool,
-) -> bool {
-    schema.iter().any(|(_qualifier, field)| {
-        state.get_field_info(field.name()).is_ok_and(|info| {
-            !info.is_hidden()
-                && if case_sensitive {
-                    info.name() == name
-                } else {
-                    info.name().eq_ignore_ascii_case(name)
-                }
-        })
-    })
-}
-
-fn merge_has_qualified_root(
+fn merge_schema_has_root(
     schema: &DFSchema,
     state: &PlanResolverState,
     parts: &[spec::Identifier],
     case_sensitive: bool,
 ) -> bool {
     let mut qualifier = Vec::new();
-    parts.windows(2).any(|pair| {
-        qualifier.push(pair[0].as_ref().to_string());
-        let root = pair[1].as_ref();
-        schema.iter().any(|(q, field)| {
-            qualifier_matches(Some(&qualifier), q, case_sensitive, state)
+    for part in parts {
+        let root = part.as_ref();
+        let requested = (!qualifier.is_empty()).then_some(&qualifier);
+        if schema.iter().any(|(q, field)| {
+            qualifier_matches(requested, q, case_sensitive, state)
                 && state.get_field_info(field.name()).is_ok_and(|info| {
-                    info.matches(root, None) && (!case_sensitive || info.name() == root)
+                    (!info.is_hidden() || requested.is_some())
+                        && info.matches(root, None)
+                        && (!case_sensitive || info.name() == root)
                 })
-        })
-    })
+        }) {
+            return true;
+        }
+        qualifier.push(root.to_string());
+    }
+    false
 }
 
 /// Disambiguate unqualified MERGE references against the target and source schemas.
@@ -2478,7 +2487,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
     target_schema: &datafusion_common::DFSchemaRef,
     source_schema: &datafusion_common::DFSchemaRef,
     case_sensitive: bool,
-    bind_source_paths: bool,
+    bind_initial_paths: bool,
 ) -> spec::Expr {
     use spec::Expr;
 
@@ -2490,31 +2499,31 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
         } => {
             let plan_id = name.parts().first().and_then(|root| {
                 let root = root.as_ref();
-                if bind_source_paths && state.resolve_lambda_parameter(root).is_some() {
+                if bind_initial_paths && state.resolve_lambda_parameter(root).is_some() {
                     return None;
                 }
-                let bare = name.parts().len() == 1;
-                if !bare && !bind_source_paths {
+                let has_root = |schema: &DFSchema| {
+                    merge_schema_has_root(schema, state, name.parts(), case_sensitive)
+                };
+                if name.parts().len() == 1 {
+                    return if has_root(target_schema) {
+                        Some(MERGE_TARGET_DEFAULT_PLAN_ID)
+                    } else {
+                        has_root(source_schema).then_some(MERGE_SOURCE_DEFAULT_PLAN_ID)
+                    };
+                }
+                if !bind_initial_paths {
                     return None;
                 }
-                if merge_schema_has_column_name(target_schema, state, root, case_sensitive) {
-                    return bare.then_some(MERGE_TARGET_DEFAULT_PLAN_ID);
-                }
-                // A new target root must not shadow an already resolved
-                // source path. An original qualified target like t.id
-                // still takes precedence over a source struct named t.
-                if !merge_schema_has_column_name(source_schema, state, root, case_sensitive)
-                    || (!bare
-                        && merge_has_qualified_root(
-                            target_schema,
-                            state,
-                            name.parts(),
-                            case_sensitive,
-                        ))
-                {
-                    return None;
-                }
-                Some(MERGE_SOURCE_DEFAULT_PLAN_ID)
+                // A new target column x must not redirect an existing
+                // nested reference t.x to a qualified column of alias t.
+                // Unresolved roots can still bind to the evolved schema.
+                let original = if source_schema.fields().is_empty() {
+                    MERGE_TARGET_DEFAULT_PLAN_ID
+                } else {
+                    MERGE_ORIGINAL_JOIN_PLAN_ID
+                };
+                has_root(state.get_plan_schema(original)?).then_some(MERGE_ORIGINAL_JOIN_PLAN_ID)
             });
             Expr::UnresolvedAttribute {
                 name,
@@ -2536,7 +2545,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                         target_schema,
                         source_schema,
                         case_sensitive,
-                        bind_source_paths,
+                        bind_initial_paths,
                     )
                 })
                 .collect();
@@ -2563,7 +2572,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             name,
             metadata,
@@ -2580,7 +2589,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             cast_to_type,
             naming,
@@ -2601,7 +2610,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             ..sort
         }),
@@ -2626,7 +2635,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                     target_schema,
                     source_schema,
                     case_sensitive,
-                    bind_source_paths,
+                    bind_initial_paths,
                 )),
                 arguments,
             }
@@ -2641,7 +2650,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             window,
         },
@@ -2652,7 +2661,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             extraction: Box::new(merge_disambiguate_unqualified_plan_ids(
                 *extraction,
@@ -2660,7 +2669,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
         },
         Expr::UpdateFields {
@@ -2674,7 +2683,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             field_name,
             value_expression: value_expression.map(|v| {
@@ -2684,7 +2693,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                     target_schema,
                     source_schema,
                     case_sensitive,
-                    bind_source_paths,
+                    bind_initial_paths,
                 ))
             }),
         },
@@ -2704,7 +2713,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                         target_schema,
                         source_schema,
                         case_sensitive,
-                        bind_source_paths,
+                        bind_initial_paths,
                     )
                 })
                 .collect(),
@@ -2720,7 +2729,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                         target_schema,
                         source_schema,
                         case_sensitive,
-                        bind_source_paths,
+                        bind_initial_paths,
                     )
                 })
                 .collect(),
@@ -2735,7 +2744,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                         target_schema,
                         source_schema,
                         case_sensitive,
-                        bind_source_paths,
+                        bind_initial_paths,
                     )
                 })
                 .collect(),
@@ -2751,7 +2760,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                                 target_schema,
                                 source_schema,
                                 case_sensitive,
-                                bind_source_paths,
+                                bind_initial_paths,
                             )
                         })
                         .collect()
@@ -2769,7 +2778,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             subquery,
             negated,
@@ -2787,7 +2796,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             list: list
                 .into_iter()
@@ -2798,7 +2807,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                         target_schema,
                         source_schema,
                         case_sensitive,
-                        bind_source_paths,
+                        bind_initial_paths,
                     )
                 })
                 .collect(),
@@ -2810,7 +2819,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
             target_schema,
             source_schema,
             case_sensitive,
-            bind_source_paths,
+            bind_initial_paths,
         ))),
         Expr::IsNotFalse(e) => Expr::IsNotFalse(Box::new(merge_disambiguate_unqualified_plan_ids(
             *e,
@@ -2818,7 +2827,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
             target_schema,
             source_schema,
             case_sensitive,
-            bind_source_paths,
+            bind_initial_paths,
         ))),
         Expr::IsTrue(e) => Expr::IsTrue(Box::new(merge_disambiguate_unqualified_plan_ids(
             *e,
@@ -2826,7 +2835,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
             target_schema,
             source_schema,
             case_sensitive,
-            bind_source_paths,
+            bind_initial_paths,
         ))),
         Expr::IsNotTrue(e) => Expr::IsNotTrue(Box::new(merge_disambiguate_unqualified_plan_ids(
             *e,
@@ -2834,7 +2843,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
             target_schema,
             source_schema,
             case_sensitive,
-            bind_source_paths,
+            bind_initial_paths,
         ))),
         Expr::IsNull(e) => Expr::IsNull(Box::new(merge_disambiguate_unqualified_plan_ids(
             *e,
@@ -2842,7 +2851,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
             target_schema,
             source_schema,
             case_sensitive,
-            bind_source_paths,
+            bind_initial_paths,
         ))),
         Expr::IsNotNull(e) => Expr::IsNotNull(Box::new(merge_disambiguate_unqualified_plan_ids(
             *e,
@@ -2850,7 +2859,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
             target_schema,
             source_schema,
             case_sensitive,
-            bind_source_paths,
+            bind_initial_paths,
         ))),
         Expr::IsUnknown(e) => Expr::IsUnknown(Box::new(merge_disambiguate_unqualified_plan_ids(
             *e,
@@ -2858,7 +2867,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
             target_schema,
             source_schema,
             case_sensitive,
-            bind_source_paths,
+            bind_initial_paths,
         ))),
         Expr::IsNotUnknown(e) => {
             Expr::IsNotUnknown(Box::new(merge_disambiguate_unqualified_plan_ids(
@@ -2867,7 +2876,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )))
         }
         Expr::Between {
@@ -2882,7 +2891,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             negated,
             low: Box::new(merge_disambiguate_unqualified_plan_ids(
@@ -2891,7 +2900,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             high: Box::new(merge_disambiguate_unqualified_plan_ids(
                 *high,
@@ -2899,7 +2908,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
         },
         Expr::IsDistinctFrom { left, right } => Expr::IsDistinctFrom {
@@ -2909,7 +2918,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             right: Box::new(merge_disambiguate_unqualified_plan_ids(
                 *right,
@@ -2917,7 +2926,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
         },
         Expr::IsNotDistinctFrom { left, right } => Expr::IsNotDistinctFrom {
@@ -2927,7 +2936,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             right: Box::new(merge_disambiguate_unqualified_plan_ids(
                 *right,
@@ -2935,7 +2944,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
         },
         Expr::SimilarTo {
@@ -2951,7 +2960,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             pattern: Box::new(merge_disambiguate_unqualified_plan_ids(
                 *pattern,
@@ -2959,7 +2968,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
             negated,
             escape_char,
@@ -2972,7 +2981,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
         },
         Expr::UnresolvedDate { .. } => expr,
@@ -2984,7 +2993,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
         },
         Expr::Subquery {
@@ -3004,7 +3013,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                         target_schema,
                         source_schema,
                         case_sensitive,
-                        bind_source_paths,
+                        bind_initial_paths,
                     )
                 })
                 .collect(),
@@ -3019,7 +3028,7 @@ pub(super) fn merge_disambiguate_unqualified_plan_ids(
                 target_schema,
                 source_schema,
                 case_sensitive,
-                bind_source_paths,
+                bind_initial_paths,
             )),
         },
     }
