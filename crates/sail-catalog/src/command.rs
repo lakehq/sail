@@ -2480,7 +2480,11 @@ fn format_sql_data_type(
                         quote_sql_ident(field.name()),
                         format_sql_field_type(field)?
                     );
-                    if let Some(comment) = field.metadata().get("comment") {
+                    if !field.is_nullable() {
+                        entry.push_str(" NOT NULL");
+                    }
+                    let metadata = field.metadata();
+                    if let Some(comment) = metadata.get("comment").or_else(|| metadata.get("doc")) {
                         entry.push_str(&format!(" COMMENT '{}'", escape_sql_string(comment)));
                     }
                     Ok(entry)
@@ -4695,8 +4699,9 @@ mod tests {
         };
 
         let struct_type = DataType::Struct(Fields::from(vec![
-            Field::new("x", DataType::Int32, true),
-            Field::new("y", DataType::Utf8, true),
+            Field::new("x", DataType::Int32, false),
+            Field::new("y`z", DataType::Utf8, true)
+                .with_metadata([("doc".to_string(), "owner's note".to_string())].into()),
         ]));
         let managed_table = TableStatus {
             catalog: Some("sail".to_string()),
@@ -4770,7 +4775,9 @@ mod tests {
         let ddl = format_show_create_table(&managed_table, false, &redactor)?;
         assert!(ddl.contains("CREATE TABLE `sail`.`default`.`events`"));
         assert!(ddl.contains("`id` BIGINT NOT NULL COMMENT 'primary key'"));
-        assert!(ddl.contains("`payload` STRUCT<`x`: INT, `y`: STRING>"));
+        assert!(ddl.contains(
+            r"`payload` STRUCT<`x`: INT NOT NULL, `y``z`: STRING COMMENT 'owner\'s note'>"
+        ));
         assert!(ddl.contains("USING parquet"));
         assert!(ddl.contains("PARTITIONED BY (`dt`)"));
         assert!(ddl.contains("CLUSTERED BY (`id`)"));

@@ -569,6 +569,21 @@ def test_show_create_table_lakehouse_formats(spark, managed_db, fmt):
 
 
 @pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_show_create_preserves_nested_fields(spark, managed_db, fmt):
+    source, target = f"{managed_db}.nested_src", f"{managed_db}.nested_copy"
+    nested = r"STRUCT<`key`: INT NOT NULL, `x``y`: STRING COMMENT 'owner\'s note'> NOT NULL"
+    items = "ARRAY<STRUCT<`k`: INT NOT NULL>>"
+    spark.sql(f"CREATE TABLE {source} (payload {nested}, items {items}) USING {fmt}")
+    ddl = spark.sql(f"SHOW CREATE TABLE {source}").first().createtab_stmt
+    assert f"`payload` {nested}" in ddl
+    assert f"`items` {items}" in ddl
+    spark.sql(ddl.replace("`nested_src`", "`nested_copy`"))
+    assert spark.table(target).schema == spark.table(source).schema
+    if fmt == "iceberg":
+        spark.sql(f"ALTER TABLE {target} SET IDENTIFIER FIELDS payload.key")
+
+
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
 def test_show_create_refreshes_changed_properties(spark, managed_db, tmp_path, fmt):
     table, alias = f"{managed_db}.sales", f"{managed_db}.alias"
     path = tmp_path / "warehouse" / "sales"
