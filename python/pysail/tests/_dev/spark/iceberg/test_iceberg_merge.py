@@ -528,6 +528,73 @@ def test_iceberg_merge_schema_evolution_collection_structs(spark, tmp_path, mode
 
 
 @pytest.mark.parametrize(
+    ("actions", "added"),
+    [
+        (
+            "WHEN MATCHED AND t.id=1 THEN UPDATE SET * WHEN MATCHED THEN UPDATE SET v.d=s.v.d "
+            "WHEN NOT MATCHED THEN INSERT (id,d) VALUES (s.id,s.d)",
+            ["c", "d"],
+        ),
+        (
+            "WHEN MATCHED THEN UPDATE SET d=s.d, v.d=s.v.d WHEN NOT MATCHED THEN INSERT *",
+            ["d", "c"],
+        ),
+    ],
+)
+def test_iceberg_merge_schema_evolution_star_assignment_order(spark, tmp_path, actions, added):
+    name = "iceberg_merge_order"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, v STRUCT<a:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_order VALUES (1, named_struct('a', 5))")
+        spark.sql(f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name} t
+            USING (SELECT 1 id, named_struct('a',5,'c',8,'d',9) v, 10 c, 100 d) s ON t.id = s.id
+            {actions}
+        """).collect()
+        schema = spark.table(name).schema
+        assert schema.names == ["id", "v", *added]
+        assert schema["v"].dataType.names == ["a", *added]
+        spark.sql("INSERT INTO iceberg_merge_order VALUES (2, NULL, 20, 200)")
+        row = spark.table(name).where("id = 2").first()
+        assert (row["c"], row["d"]) == ((20, 200) if added == ["c", "d"] else (200, 20))
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize(
+    ("row_id", "first_action"),
+    [
+        (1, "WHEN MATCHED THEN UPDATE SET *"),
+        (1, "WHEN MATCHED THEN UPDATE SET v.items=s.v.items, w=s.w, z=s.z"),
+        (2, "WHEN NOT MATCHED THEN INSERT (id, v, w, z) VALUES (s.id, s.v, s.w, s.z)"),
+    ],
+)
+def test_iceberg_merge_schema_evolution_new_collection_fields_are_nullable(spark, tmp_path, row_id, first_action):
+    name = "iceberg_merge_nullable_collections"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, v STRUCT<a:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_nullable_collections VALUES (1, named_struct('a', 5))")
+        for value, action in [("1", first_action), ("CAST(NULL AS INT)", "WHEN MATCHED THEN UPDATE SET *")]:
+            spark.sql(f"""
+                MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                USING (
+                    SELECT {row_id} id, named_struct('a', 5, 'items', array({value})) v,
+                           array({value}) w, map('key', {value}) z
+                ) s ON t.id = s.id
+                {action}
+            """).collect()
+            metadata = _find_latest_metadata(tmp_path)
+            schema = next(s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"])
+            struct, array, mapping = [field["type"] for field in schema["fields"][1:]]
+            assert struct["fields"][1]["type"]["element-required"] is False
+            assert array["element-required"] is False
+            assert mapping["value-required"] is False
+        assert spark.table(name).where(f"id = {row_id}").collect() == [(row_id, (5, [None]), [None], {"key": None})]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize(
     "column",
     [
         "_row_id",

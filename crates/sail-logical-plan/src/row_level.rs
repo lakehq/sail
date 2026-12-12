@@ -24,6 +24,7 @@ use sail_common_datafusion::datasource::{
     RowLevelOperationType, RowLevelTarget, RowLevelWriteMode, UpdateAssignment, UpdateInfo,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
@@ -312,7 +313,13 @@ fn evolve_row_level_data_type(
                         widen_types,
                     );
                 } else {
-                    evolved_fields.push(source_child.as_ref().clone().with_nullable(true));
+                    // Spark makes newly added Iceberg fields nullable recursively.
+                    // Existing fields retain their declared nullability.
+                    evolved_fields.push(if widen_types {
+                        nullable_query_field(source_child)
+                    } else {
+                        source_child.as_ref().clone().with_nullable(true)
+                    });
                 }
             }
             DataType::Struct(evolved_fields.into())

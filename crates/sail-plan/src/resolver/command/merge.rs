@@ -17,6 +17,7 @@ use sail_common_datafusion::datasource::{DataSourceRegistry, MergeInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::RowLevelOperation;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::schema::nullable_query_field;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_plan::merge::{
     MergeAssignment, MergeIntoOptions, MergeMatchedAction, MergeMatchedClause,
@@ -143,6 +144,7 @@ impl PlanResolver<'_> {
                 &merge_schema,
                 target_schema.clone(),
                 source_schema.clone(),
+                &resolved_source_field_names,
                 iceberg_evolution.then_some(&mut write_fields),
                 target_alias_string.as_deref(),
                 &target_metadata.table_name,
@@ -183,13 +185,13 @@ impl PlanResolver<'_> {
             || not_matched_by_target
                 .iter()
                 .any(|clause| matches!(clause.action, MergeNotMatchedByTargetAction::InsertAll));
-        if has_star {
+        if has_star && !iceberg_evolution {
             self.resolve_merge_star_fields(
                 &mut write_fields,
                 source_schema,
                 &resolved_source_field_names,
                 with_schema_evolution,
-                iceberg_evolution,
+                false,
             )?;
         }
         self.validate_and_align_explicit_merge_assignment_types(
@@ -283,10 +285,11 @@ impl PlanResolver<'_> {
     #[expect(clippy::too_many_arguments)]
     async fn resolve_merge_clauses(
         &self,
-        clauses: Vec<spec::MergeClause>,
+        mut clauses: Vec<spec::MergeClause>,
         merge_schema: &datafusion_common::DFSchemaRef,
         target_schema: datafusion_common::DFSchemaRef,
         source_schema: datafusion_common::DFSchemaRef,
+        source_names: &[String],
         mut evolution: Option<&mut Vec<Field>>,
         target_alias: Option<&str>,
         target_table_name: &[String],
@@ -300,7 +303,36 @@ impl PlanResolver<'_> {
         let mut not_matched_by_source = vec![];
         let mut not_matched_by_target = vec![];
 
+        // Spark collects schema changes from matched actions before insert actions.
+        // Expand the first star in place so later explicit assignments cannot
+        // reorder additions, including fields inside existing structs.
+        if evolution.is_some() {
+            clauses.sort_by_key(|clause| match clause {
+                spec::MergeClause::Matched(_) => 0,
+                spec::MergeClause::NotMatchedByTarget(_) => 1,
+                spec::MergeClause::NotMatchedBySource(_) => 2,
+            });
+        }
+        let mut expanded_star = false;
         for clause in clauses {
+            if let Some(fields) = evolution.as_deref_mut()
+                && !expanded_star
+                && matches!(
+                    &clause,
+                    spec::MergeClause::Matched(spec::MergeMatchedClause {
+                        action: spec::MergeMatchedAction::UpdateAll,
+                        ..
+                    }) | spec::MergeClause::NotMatchedByTarget(
+                        spec::MergeNotMatchedByTargetClause {
+                            action: spec::MergeNotMatchedByTargetAction::InsertAll,
+                            ..
+                        }
+                    )
+                )
+            {
+                self.resolve_merge_star_fields(fields, &source_schema, source_names, true, true)?;
+                expanded_star = true;
+            }
             match clause {
                 spec::MergeClause::Matched(inner) => {
                     matched.push(
@@ -661,7 +693,6 @@ impl PlanResolver<'_> {
 
     // An unresolved assignment must qualify independently, even if another clause
     // would add the same field. Compare the resolved paths before inserting casts.
-    #[expect(clippy::too_many_arguments)]
     fn evolve_merge_assignment(
         &self,
         fields: &mut Vec<Field>,
@@ -726,7 +757,7 @@ impl PlanResolver<'_> {
         {
             *field = evolve_row_level_field(field, &candidate, self.config.case_sensitive, true);
         } else {
-            fields.push(candidate);
+            fields.push(nullable_query_field(&candidate));
         }
         Ok(())
     }
@@ -1120,7 +1151,12 @@ impl PlanResolver<'_> {
                     .iter()
                     .any(|target| self.merge_names_equal(target.name(), name))
                 {
-                    fields.push(field.as_ref().clone().with_name(name).with_nullable(true));
+                    let added = if widen_types {
+                        nullable_query_field(field)
+                    } else {
+                        field.as_ref().clone().with_nullable(true)
+                    };
+                    fields.push(added.with_name(name));
                 }
             }
         }
