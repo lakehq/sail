@@ -145,6 +145,29 @@ def test_create_table_like_after_rename(spark, managed_db, fmt):
     assert spark.table(previous).orderBy("id").collect() == [(1, 1), (2, 2)]
 
 
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_existing_external_table_ignores_occupied_default(spark, managed_db, tmp_path, fmt):
+    table = f"{managed_db}.existing"
+    source = f"{managed_db}.source"
+    occupied = tmp_path / "warehouse" / "existing"
+    occupied.mkdir()
+    sentinel = occupied / "sentinel"
+    sentinel.write_bytes(b"unrelated")
+    external = tmp_path / "external"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING {fmt} LOCATION '{_escape(external)}'")
+    spark.sql(f"INSERT INTO {table} VALUES (7)")
+    spark.sql(f"CREATE TABLE {source} (other STRING) USING {fmt}")
+    before = {file: file.read_bytes() for file in external.rglob("*") if file.is_file()}
+    assert before
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} (other STRING) USING {fmt}")
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} LIKE {source}")
+    assert spark.table(table).collect() == [(7,)]
+    spark.sql(f"DROP TABLE {table} PURGE")
+    assert {file: file.read_bytes() for file in external.rglob("*") if file.is_file()} == before
+    assert list(occupied.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"unrelated"
+
+
 @pytest.mark.parametrize("like", [True, False])
 @pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
 def test_managed_create_rejects_occupied_location(spark, managed_db, tmp_path, fmt, like):
