@@ -59,11 +59,16 @@ pub fn is_supported_zorder_type(data_type: &DataType) -> bool {
 pub fn parse_zorder_clause(clause: &str) -> Result<Vec<Vec<String>>> {
     let mut s = clause.trim();
     // Strip optional leading `ZORDER` + whitespace + `BY` (case-insensitive).
-    if s.len() >= 6 && s[..6].eq_ignore_ascii_case("zorder") {
+    if s.get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("zorder"))
+    {
         let after_zorder = &s[6..];
         if after_zorder.starts_with(|c: char| c.is_ascii_whitespace()) {
             let after_ws = after_zorder.trim_start();
-            if after_ws.len() >= 2 && after_ws[..2].eq_ignore_ascii_case("by") {
+            if after_ws
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("by"))
+            {
                 let after_by = &after_ws[2..];
                 if after_by.is_empty()
                     || after_by.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
@@ -214,7 +219,9 @@ pub fn resolve_and_validate_zorder_columns(
     case_sensitive: bool,
 ) -> DeltaResult<Vec<ResolvedZOrderColumn>> {
     if requested.is_empty() {
-        return Err(DeltaError::generic("ZORDER BY requires at least one column"));
+        return Err(DeltaError::generic(
+            "ZORDER BY requires at least one column",
+        ));
     }
 
     let mut resolved = Vec::with_capacity(requested.len());
@@ -249,10 +256,9 @@ pub fn resolve_and_validate_zorder_columns(
             )));
         }
 
-        if resolved
-            .iter()
-            .any(|seen: &ResolvedZOrderColumn| physical_path_eq(&seen.physical_path, &physical_path))
-        {
+        if resolved.iter().any(|seen: &ResolvedZOrderColumn| {
+            physical_path_eq(&seen.physical_path, &physical_path)
+        }) {
             return Err(DeltaError::generic(format!(
                 "Duplicate ZORDER BY column '{}'",
                 canonical_logical.join(".")
@@ -853,9 +859,11 @@ pub fn extract_zorder_coord_bounds(
                 else {
                     continue;
                 };
-                if let Some(coord) =
-                    stat_value_to_sortable_u64(stat_val, &col.data_type, &string_boundaries[col_idx])
-                {
+                if let Some(coord) = stat_value_to_sortable_u64(
+                    stat_val,
+                    &col.data_type,
+                    &string_boundaries[col_idx],
+                ) {
                     bounds[col_idx] = match bounds[col_idx] {
                         None => Some((coord, coord)),
                         Some((lo, hi)) => Some((lo.min(coord), hi.max(coord))),
@@ -1028,8 +1036,18 @@ mod tests {
         let batch = RecordBatch::try_new(
             schema,
             vec![
-                Arc::new(Int32Array::from(vec![Some(0), Some(100), Some(0), Some(100)])),
-                Arc::new(Int64Array::from(vec![Some(0), Some(0), Some(100), Some(100)])),
+                Arc::new(Int32Array::from(vec![
+                    Some(0),
+                    Some(100),
+                    Some(0),
+                    Some(100),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(0),
+                    Some(0),
+                    Some(100),
+                    Some(100),
+                ])),
             ],
         )
         .unwrap();

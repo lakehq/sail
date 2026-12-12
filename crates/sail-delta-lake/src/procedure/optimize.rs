@@ -16,6 +16,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::expressions::PhysicalSortExpr;
 use datafusion_physical_expr::utils::reassign_expr_columns;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -40,7 +41,8 @@ use crate::physical_plan::{
 };
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
-    Action, Add, CommitAction, DeltaError, DeltaOperation, RemoveOptions, TableFeature,
+    Action, Add, CommitAction, DeltaError, DeltaOperation, RemoveOptions, StructType, TableFeature,
+    physical_path_eq, selected_stats_physical_paths,
 };
 use crate::table::{
     DeltaPinAccess, is_catalog_managed_commit, load_delta_read_state,
@@ -93,19 +95,55 @@ pub(crate) async fn plan(
             return plan_err!("ZORDER BY is not supported on liquid-clustered tables");
         }
         let parsed = crate::clustering::zorder::parse_zorder_clause(clause)?;
-        let delta_schema = crate::spec::StructType::try_from(snapshot.schema())?;
-        let case_sensitive = !session
-            .config()
-            .options()
-            .sql_parser
-            .enable_ident_normalization;
-        crate::clustering::zorder::resolve_and_validate_zorder_columns(
+        let delta_schema = StructType::try_from(snapshot.schema())?;
+        let partition_columns = snapshot.metadata().partition_columns();
+        let mode = snapshot.effective_column_mapping_mode();
+        let option = |key: &str, default| -> Result<bool> {
+            options
+                .get(key)
+                .map(|value| value.trim().to_ascii_lowercase().parse::<bool>())
+                .transpose()
+                .map_err(|e| DeltaError::generic(format!("{key}: {e}")).into())
+                .map(|v| v.unwrap_or(default))
+        };
+        let columns = crate::clustering::zorder::resolve_and_validate_zorder_columns(
             &delta_schema,
-            snapshot.effective_column_mapping_mode(),
-            snapshot.metadata().partition_columns(),
+            mode,
+            partition_columns,
             &parsed,
-            case_sensitive,
-        )?
+            option("spark.sql.caseSensitive", false)?,
+        )?;
+        const CHECK_STATS: &str =
+            "spark.databricks.delta.optimize.zorder.checkStatsCollection.enabled";
+        if option(CHECK_STATS, true)? {
+            let fields = delta_schema
+                .fields()
+                .filter(|field| {
+                    !partition_columns
+                        .iter()
+                        .any(|part| spark_case_insensitive_name_eq(field.name(), part))
+                })
+                .cloned();
+            let data_schema = StructType::try_new(fields)?;
+            let selected =
+                selected_stats_physical_paths(&data_schema, snapshot.table_properties(), mode, &[]);
+            let missing = columns
+                .iter()
+                .filter(|column| {
+                    !selected.iter().any(|stat| {
+                        physical_path_eq(stat.physical_path.path(), &column.physical_path)
+                    })
+                })
+                .map(|column| crate::clustering::format_logical_column_path(&column.logical_path))
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                return plan_err!(
+                    "[DELTA_ZORDERING_ON_COLUMN_WITHOUT_STATS] ZORDER BY requires statistics collection on [{}]. Set {CHECK_STATS}=false to disable this check.",
+                    missing.join(", ")
+                );
+            }
+        }
+        columns
     } else {
         vec![]
     };

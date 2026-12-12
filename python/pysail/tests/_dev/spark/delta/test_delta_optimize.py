@@ -407,3 +407,27 @@ def test_optimize_zorder_types_nulls_and_errors(spark, tmp_path, request):
     assert metrics.numFilesRemoved == 2
     assert metrics.numFilesAdded == 1
     assert spark.table(name).orderBy("i", "l").collect() == rows_before
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeZOrderSuite.scala#L163-L197
+@pytest.mark.parametrize("mapping", ["none", "name", "id"])
+def test_zorder_requires_statistics(spark, tmp_path, mapping):
+    path = tmp_path / "stats"
+    table = f"delta.`{path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, nested STRUCT<a: INT, b: INT>) USING delta "
+        f"TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '2', 'delta.columnMapping.mode' = '{mapping}')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, named_struct('a', 2, 'b', 3))").collect()  # noqa: S608
+    before = _tree(path)
+    sql = f"OPTIMIZE {table} ZORDER BY (nested.b)"
+    with pytest.raises(Exception, match="DELTA_ZORDERING_ON_COLUMN_WITHOUT_STATS"):
+        spark.sql(sql).collect()
+    assert _tree(path) == before
+    with _settings(spark, **{"spark.sql.caseSensitive": "true"}), pytest.raises(Exception, match="not found"):
+        spark.sql(f"OPTIMIZE {table} ZORDER BY (NESTED.A)").collect()
+    assert _tree(path) == before
+    assert spark.sql(f"OPTIMIZE {table} ZORDER BY (NESTED.A)").first().metrics.numFilesRemoved == 1
+    with _settings(spark, **{"spark.databricks.delta.optimize.zorder.checkStatsCollection.enabled": "false"}):
+        assert spark.sql(sql).first().metrics.numFilesRemoved == 1
+    assert spark.table(table).collect() == [Row(id=1, nested=Row(a=2, b=3))]
