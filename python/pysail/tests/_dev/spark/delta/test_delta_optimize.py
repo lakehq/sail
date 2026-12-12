@@ -353,6 +353,8 @@ def test_optimize_zorder_history_quotes_only_dotted_segments(spark, tmp_path):
     ("x_type", "prefix"),
     [
         ("INT", ""),
+        ("FLOAT", ""),
+        ("DOUBLE", ""),
         ("DECIMAL(10,2)", "100."),
         ("DECIMAL(38,2)", "123456789012345678901234567890123456."),
     ],
@@ -411,6 +413,37 @@ def test_optimize_zorder_clustering_tightens_minmax_stats(spark, tmp_path, reque
         f"WHERE x BETWEEN {x_value(5)} AND {x_value(10)} AND y BETWEEN 12 AND 18"
     )
     assert filtered.first()[0] == 42
+
+
+@pytest.mark.parametrize("x_type", ["INT", "STRING"])
+def test_optimize_zorder_uses_partition_local_bounds(spark, tmp_path, x_type):
+    path = tmp_path / "partition_bounds"
+    table = f"delta.`{path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (x {x_type}, y INT, pad STRING, part INT) USING delta PARTITIONED BY (part)"
+    ).collect()
+    # Two identical grids with disjoint numeric domains or long, partition-specific prefixes.
+    x_expr = "part * 1000000 + i" if x_type == "INT" else "concat(repeat(if(part = 0, 'a', 'z'), 12), chr(48 + i))"
+    for batch in range(8):
+        spark.sql(
+            f"INSERT INTO {table} SELECT {x_expr}, y, concat(repeat('p', 200), '_', id), part "  # noqa: S608
+            f"FROM (SELECT id, CAST(floor(id / 512) AS INT) AS part, CAST(id % 64 AS INT) AS i, "
+            f"CAST(floor(id % 512 / 64) * 8 + {batch} AS INT) AS y FROM range(1024))"
+        ).collect()
+    before = spark.table(table).orderBy("part", "x", "y").collect()
+    assert len(before) == 8192
+    with _settings(spark, **{"spark.databricks.delta.optimize.maxFileSize": "4096"}):
+        metrics = spark.sql(f"OPTIMIZE {table} ZORDER BY (x, y)").first().metrics
+    assert metrics.partitionsOptimized == 2
+    assert spark.table(table).orderBy("part", "x", "y").collect() == before
+    files = _active_files(path)
+    for part in (0, 1):
+        x = part * 1_000_000 + 32 if x_type == "INT" else ("a" if part == 0 else "z") * 12 + chr(80)
+        stats = [json.loads(f.stats) for f in files if f.partitionValues["part"] == str(part)]
+        assert len(stats) >= 4
+        for column, midpoint in [("x", x), ("y", 32)]:
+            candidates = [s for s in stats if s["minValues"][column] <= midpoint <= s["maxValues"][column]]
+            assert 0 < len(candidates) < len(stats)
 
 
 def test_optimize_zorder_types_nulls_and_errors(spark, tmp_path, request):

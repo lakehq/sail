@@ -623,19 +623,23 @@ fn zorder_array_to_sortable_u64(
         }
         DataType::Float32 => {
             let arr = downcast::<Float32Array>(array)?;
+            let bounds = float_bounds(bounds);
             for (i, slot) in out.iter_mut().enumerate() {
                 if !arr.is_null(i) {
-                    *slot = ((f32_to_sortable_u32(arr.value(i)) as u64) << 32).max(1);
+                    *slot = float_coord(f64::from(arr.value(i)), bounds);
                 }
             }
+            return Ok(out);
         }
         DataType::Float64 => {
             let arr = downcast::<Float64Array>(array)?;
+            let bounds = float_bounds(bounds);
             for (i, slot) in out.iter_mut().enumerate() {
                 if !arr.is_null(i) {
-                    *slot = f64_to_sortable_u64(arr.value(i)).max(1);
+                    *slot = float_coord(arr.value(i), bounds);
                 }
             }
+            return Ok(out);
         }
         DataType::Decimal128(_, _) => {
             let arr = downcast::<Decimal128Array>(array)?;
@@ -776,17 +780,46 @@ fn zorder_array_to_sortable_u64(
     Ok(out)
 }
 
+// Sortable IEEE keys preserve order for collecting and transporting bounds, but their
+// distances depend on the exponent. Normalize in the numeric domain for interleaving.
+fn float_bounds(bounds: Option<(i128, i128)>) -> Option<(f64, f64)> {
+    let decode = |key: i128| {
+        let bits = key as u64;
+        let sign = 1_u64 << 63;
+        f64::from_bits(if bits & sign != 0 { bits ^ sign } else { !bits })
+    };
+    let (lo, hi) = bounds?;
+    let (lo, hi) = (decode(lo), decode(hi));
+    (lo.is_finite() && hi.is_finite() && lo < hi).then_some((lo, hi))
+}
+
 #[inline]
-fn f32_to_sortable_u32(v: f32) -> u32 {
-    if v.is_nan() {
-        return u32::MAX;
+fn float_coord(value: f64, bounds: Option<(f64, f64)>) -> u64 {
+    let Some((lo, hi)) = bounds else {
+        return f64_to_sortable_u64(value).max(1);
+    };
+    // Reserve distinct coordinates for nulls, infinities and NaN.
+    if value.is_nan() {
+        return u64::MAX;
     }
-    let bits = v.to_bits();
-    if (bits & 0x8000_0000) != 0 {
-        !bits
+    if value <= lo {
+        return if value.is_infinite() { 1 } else { 2 };
+    }
+    if value >= hi {
+        return if value.is_infinite() {
+            u64::MAX - 1
+        } else {
+            u64::MAX - 2
+        };
+    }
+    let span = hi - lo;
+    let ratio = if span.is_infinite() {
+        // Opposite-sign finite endpoints may overflow on subtraction.
+        (value * 0.5 - lo * 0.5) / (hi * 0.5 - lo * 0.5)
     } else {
-        bits ^ 0x8000_0000
-    }
+        (value - lo) / span
+    };
+    ((ratio * u64::MAX as f64) as u64).clamp(2, u64::MAX - 2)
 }
 
 #[inline]
@@ -895,10 +928,12 @@ fn stat_value_to_coord(
     ) {
         return match ScalarConverter::stat_value_to_arrow_scalar_value(stat, data_type).ok()?? {
             ScalarValue::Decimal128(value, _, _) => value,
-            ScalarValue::Float32(Some(v)) => {
-                Some(i128::from(((f32_to_sortable_u32(v) as u64) << 32).max(1)))
+            ScalarValue::Float32(Some(v)) if v.is_finite() => {
+                Some(i128::from(f64_to_sortable_u64(f64::from(v))))
             }
-            ScalarValue::Float64(Some(v)) => Some(i128::from(f64_to_sortable_u64(v).max(1))),
+            ScalarValue::Float64(Some(v)) if v.is_finite() => {
+                Some(i128::from(f64_to_sortable_u64(v)))
+            }
             _ => None,
         };
     }
@@ -1082,6 +1117,46 @@ mod tests {
         assert!(keys.value(0) < keys.value(2));
         assert!(keys.value(2) < keys.value(1));
         assert!(keys.value(1) < keys.value(3));
+    }
+
+    #[test]
+    fn float_bounds_use_numeric_distance_and_preserve_special_values() {
+        let min = f64_to_sortable_u64(-f64::MAX);
+        let max = f64_to_sortable_u64(f64::MAX);
+        let values = Float64Array::from(vec![
+            None,
+            Some(f64::NEG_INFINITY),
+            Some(-f64::MAX),
+            Some(-0.0),
+            Some(0.0),
+            Some(f64::MAX),
+            Some(f64::INFINITY),
+            Some(f64::NAN),
+        ]);
+        let coords =
+            zorder_array_to_sortable_u64(&values, &[], Some((min.into(), max.into()))).unwrap();
+        assert_eq!(
+            coords,
+            [
+                0,
+                1,
+                2,
+                1 << 63,
+                1 << 63,
+                u64::MAX - 2,
+                u64::MAX - 1,
+                u64::MAX
+            ]
+        );
+        assert_eq!(
+            float_coord(f64::from_bits(1), Some((0.0, f64::from_bits(2)))),
+            1 << 63
+        );
+        assert_eq!(float_bounds(Some((min.into(), u64::MAX.into()))), None);
+        for ty in [DataType::Float32, DataType::Float64] {
+            let stat = StatValue::String("NaN".to_string());
+            assert_eq!(stat_value_to_coord(&stat, &ty, &[]), None);
+        }
     }
 
     #[test]
