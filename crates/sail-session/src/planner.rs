@@ -520,9 +520,12 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
         } else if let Some(node) = node.as_any().downcast_ref::<RangeNode>() {
             let schema = UserDefinedLogicalNode::schema(node).inner().clone();
             let projection = (0..schema.fields().len()).collect();
+            // Keep default `None` at 1 partition until `CoalescePartitionsExec` / `collect()`
+            // preserves partition index order rather than merging in arrival order.
+            let num_partitions = node.num_partitions().unwrap_or(1);
             Arc::new(RangeExec::try_new(
                 node.range().clone(),
-                node.num_partitions(),
+                num_partitions,
                 schema,
                 projection,
             )?)
@@ -1416,7 +1419,7 @@ mod tests {
     /// generated output name.
     fn range(name: &str, end: i64) -> datafusion_common::Result<LogicalPlan> {
         Ok(LogicalPlan::Extension(datafusion_expr::Extension {
-            node: Arc::new(RangeNode::try_new(name.to_string(), 0, end, 1, 2)?),
+            node: Arc::new(RangeNode::try_new(name.to_string(), 0, end, 1, Some(2))?),
         }))
     }
 

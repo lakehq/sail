@@ -41,12 +41,8 @@ impl PlanResolver<'_> {
             num_partitions,
         } = range;
         let start = start.unwrap_or(0);
-        // TODO: use parallelism in Spark configuration as the default
-        let num_partitions = num_partitions.unwrap_or(1);
-        if num_partitions < 1 {
-            return Err(PlanError::invalid(format!(
-                "invalid number of partitions: {num_partitions}"
-            )));
+        if matches!(num_partitions, Some(0)) {
+            return Err(PlanError::invalid("invalid number of partitions: 0"));
         }
         let alias = state.register_field_name("id");
         Ok(LogicalPlan::Extension(Extension {
