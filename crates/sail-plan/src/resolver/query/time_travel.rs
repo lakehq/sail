@@ -54,7 +54,15 @@ impl PlanResolver<'_> {
                 Ok((Some(version), None))
             }
             spec::TableTemporal::Timestamp { value } => {
-                let timestamp = self.evaluate_time_travel_timestamp(value, state).await?;
+                // Delta CLONE resolves an instant in the session zone even when the default
+                // SQL timestamp type is TIMESTAMP_NTZ.
+                let timestamp = self
+                    .evaluate_time_travel_timestamp(
+                        value,
+                        &spec::TimestampType::WithLocalTimeZone,
+                        state,
+                    )
+                    .await?;
                 Ok((None, Some(timestamp)))
             }
         }
@@ -68,7 +76,8 @@ impl PlanResolver<'_> {
         match temporal {
             spec::TableTemporal::Timestamp { value } => Ok(vec![(
                 "timestampAsOf".to_string(),
-                self.evaluate_time_travel_timestamp(value, state).await?,
+                self.evaluate_time_travel_timestamp(value, &spec::TimestampType::Configured, state)
+                    .await?,
             )]),
             spec::TableTemporal::Version { value } => Ok(vec![(
                 "versionAsOf".to_string(),
@@ -87,7 +96,8 @@ impl PlanResolver<'_> {
         match temporal {
             spec::TableTemporal::Timestamp { value } => Ok(vec![(
                 "timestampAsOf".to_string(),
-                self.evaluate_time_travel_timestamp(value, state).await?,
+                self.evaluate_time_travel_timestamp(value, &spec::TimestampType::Configured, state)
+                    .await?,
             )]),
             spec::TableTemporal::Version { value } => {
                 match self
@@ -108,6 +118,7 @@ impl PlanResolver<'_> {
     async fn evaluate_time_travel_timestamp(
         &self,
         expr: spec::Expr,
+        timestamp_type: &spec::TimestampType,
         state: &mut PlanResolverState,
     ) -> PlanResult<String> {
         let resolved = self
@@ -117,7 +128,7 @@ impl PlanResolver<'_> {
             Box::new(resolved),
             DataType::Timestamp(
                 TimeUnit::Microsecond,
-                self.resolve_timezone(&spec::TimestampType::Configured)?,
+                self.resolve_timezone(timestamp_type)?,
             ),
         ));
         let scalar = self.execute_time_travel_scalar(timestamp).await?;

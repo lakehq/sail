@@ -557,6 +557,29 @@ def _set_commit_mtimes(path, *timestamps):
         os.utime(path / "_delta_log" / f"{version:020d}.json", ns=(ns, ns))
 
 
+@pytest.mark.parametrize("timestamp_type", ["TIMESTAMP_LTZ", "TIMESTAMP_NTZ"])
+def test_clone_timestamp_uses_session_zone_and_honors_explicit_offsets(spark, tmp_path, timestamp_type):
+    source = _identifier(tmp_path / "src")
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA TBLPROPERTIES ('delta.enableInCommitTimestamps'='false')")
+    for i in range(1, 4):
+        spark.sql(f"INSERT INTO {source} VALUES ({i})")
+    yesterday = datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=1)
+    midnight = datetime.datetime.combine(yesterday, datetime.time(), tzinfo=datetime.timezone.utc)
+    commits = [midnight + datetime.timedelta(hours=h) for h in (9, 13, 17, 21)]
+    _set_commit_mtimes(tmp_path / "src", *(int(commit.timestamp()) * 1000 for commit in commits))
+
+    settings = {"spark.sql.session.timeZone": "Asia/Tokyo", "spark.sql.timestampType": timestamp_type}
+    with _settings(spark, **settings):
+        for i, (when, version) in enumerate(
+            [("19:00:00", 0), ("23:00:00", 1), ("19:00:00+00:00", 2), ("10:00:00-04:00", 1), ("19:00:00+09:00", 0)]
+        ):
+            path = tmp_path / f"dest_{i}"
+            dest = _identifier(path)
+            spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '{yesterday} {when}'")
+            assert _effective(path, "commitInfo")["operationParameters"]["sourceVersion"] == str(version)
+            assert [row.id for row in spark.table(dest).orderBy("id").collect()] == list(range(1, version + 1))
+
+
 @pytest.mark.parametrize("in_commit_timestamps", [False, True], ids=["mtime", "ict"])
 def test_clone_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
     source = _identifier(tmp_path / "src")
