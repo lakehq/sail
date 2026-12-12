@@ -9,6 +9,7 @@ use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
+use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
@@ -17,9 +18,11 @@ use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{DataSourceRegistry, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_data_source::listing::cast_catalog_partition_value;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::TimestampParser;
 
+use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::command::write::{
@@ -308,6 +311,19 @@ impl PlanResolver<'_> {
             )));
         }
         let value = match (field.data_type(), value) {
+            // Arrow accepts boolean prefixes such as "fals", which can select
+            // unintended rows for TRUNCATE or INSERT OVERWRITE. Use Spark's
+            // partition casts, including Java floating-point literals. A SQL
+            // literal is not a catalog's encoded NULL partition marker.
+            (
+                ty @ (DataType::Boolean | DataType::Float32 | DataType::Float64),
+                ScalarValue::Utf8(Some(text)),
+            ) if text != DEFAULT_PARTITION_NAME => cast_catalog_partition_value(
+                text,
+                ty,
+                self.config.store_assignment_policy != StoreAssignmentPolicy::Legacy,
+                &self.config.session_timezone,
+            )?,
             (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
                 let timezone = zone.as_ref().map(|_| self.config.session_timezone.as_ref());
                 ScalarValue::TimestampMicrosecond(

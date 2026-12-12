@@ -765,6 +765,60 @@ def test_truncate_rejects_stale_partition_spec(spark, managed_db, tmp_path, fmt,
         assert spark.table(table).collect() == [(1, 1)]
 
 
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+@pytest.mark.parametrize("ansi", ["true", "false"])
+def test_truncate_rejects_invalid_boolean_partitions(spark, managed_db, tmp_path, fmt, ansi):
+    table = f"{managed_db}.flags"
+    path = tmp_path / "warehouse" / "flags"
+    spark.sql(f"CREATE TABLE {table} (id INT, p BOOLEAN) USING {fmt} PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (11, true), (22, false), (33, NULL)")
+    before = {p: p.read_bytes() for p in path.rglob("*") if p.is_file()}
+    assert before
+    setting = "spark.sql.ansi.enabled"
+    previous = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, ansi)
+        for value in ["on", "fals", "tru", "off"]:
+            with pytest.raises(Exception, match="invalid boolean partition value"):
+                spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = '{value}')").collect()
+        assert {p: p.read_bytes() for p in path.rglob("*") if p.is_file()} == before
+        assert spark.table(table).orderBy("id").collect() == [(11, True), (22, False), (33, None)]
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = ' YeS ')")
+        assert spark.table(table).orderBy("id").collect() == [(22, False), (33, None)]
+    finally:
+        spark.conf.set(setting, previous)
+
+
+def test_static_boolean_partition_assignment_policy(spark, managed_db):
+    table = f"{managed_db}.flags"
+    spark.sql(f"CREATE TABLE {table} (id INT, p BOOLEAN) USING parquet PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} PARTITION (p='no') SELECT 1")
+    setting = "spark.sql.storeAssignmentPolicy"
+    previous = spark.conf.get(setting)
+    try:
+        for policy in ["ANSI", "STRICT"]:
+            spark.conf.set(setting, policy)
+            with pytest.raises(Exception, match="invalid boolean partition value"):
+                spark.sql(f"INSERT OVERWRITE {table} PARTITION (p='fals') SELECT 2")
+            assert spark.table(table).collect() == [(1, False)]
+        spark.conf.set(setting, "LEGACY")
+        spark.sql(f"INSERT INTO {table} PARTITION (p='fals') SELECT 3")
+        assert spark.table(table).orderBy("id").collect() == [(1, False), (3, None)]
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (p='on')")
+        assert spark.table(table).collect() == [(1, False)]
+    finally:
+        spark.conf.set(setting, previous)
+
+
+@pytest.mark.parametrize(("data_type", "literal"), [("DOUBLE", "1D"), ("FLOAT", "0x1p0")])
+def test_truncate_partition_accepts_java_float_literals(spark, managed_db, data_type, literal):
+    table = f"{managed_db}.typed"
+    spark.sql(f"CREATE TABLE {table} (id INT, p {data_type}) USING parquet PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, 1), (2, NULL)")
+    spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = '{literal}')")
+    assert spark.table(table).collect() == [(2, None)]
+
+
 def test_truncate_partition_rejects_empty_value(spark, managed_db):
     table = f"{managed_db}.empty_value"
     spark.sql(f"CREATE TABLE {table} (id INT, p STRING) USING parquet PARTITIONED BY (p)")
