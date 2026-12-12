@@ -268,6 +268,25 @@ fn reused_column_id(previous: &DeltaSnapshot, source: &DeltaSnapshot) -> Result<
     Ok(None)
 }
 
+/// CLONE infers implicit features from a complete, validated version pair.
+/// A legacy writer can imply at most reader version 2. Metadata features and
+/// both table protocols contribute their requirements independently.
+// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/actions/actions.scala#L461-L486
+fn normalize_clone_protocol_overrides(overrides: &mut HashMap<String, String>) -> Result<()> {
+    const READER: &str = "delta.minReaderVersion";
+    const WRITER: &str = "delta.minWriterVersion";
+    let (Some(reader), Some(writer)) = (overrides.get(READER), overrides.get(WRITER)) else {
+        overrides.remove(READER);
+        overrides.remove(WRITER);
+        return Ok(());
+    };
+    if reader.parse::<i32>().map_err(external)? == 3 && writer.parse::<i32>().map_err(external)? < 7
+    {
+        overrides.insert(READER.into(), "2".into());
+    }
+    Ok(())
+}
+
 fn validate_snapshot(snapshot: &DeltaSnapshot) -> Result<()> {
     if snapshot.protocol().is_catalog_managed()
         || snapshot
@@ -507,8 +526,9 @@ pub(crate) async fn prepare(
                 return plan_err!("Cannot modify table property '{key}'");
             }
         }
-        let overrides =
+        let mut overrides =
             crate::lake_source::validate_delta_property_overrides(ctx.session_config(), &pairs)?;
+        normalize_clone_protocol_overrides(&mut overrides)?;
         let mut configuration = metadata.configuration().clone();
         for (key, value) in overrides {
             configuration.insert(key, value);

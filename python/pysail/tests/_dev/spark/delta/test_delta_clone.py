@@ -829,6 +829,65 @@ def test_clone_retention_uses_historical_in_commit_timestamp(spark, tmp_path, ch
     assert [r.id for r in spark.table(dest).collect()] == [1]
 
 
+# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/CloneTableSuiteBase.scala#L529-L567
+@pytest.mark.parametrize(
+    ("versions", "feature", "reader", "writer", "enabled"),
+    [
+        ((3, None), "delta.enableDeletionVectors", 3, 7, "deletionVectors"),
+        ((None, 4), "delta.enableDeletionVectors", 3, 7, "deletionVectors"),
+        ((3, 2), "delta.enableDeletionVectors", 3, 7, "deletionVectors"),
+        ((3, None), "delta.enableTypeWidening", 3, 7, "typeWidening"),
+        ((3, None), "delta.enableChangeDataFeed", 1, 7, "changeDataFeed"),
+        ((3, None), None, 1, 2, None),
+        ((None, 4), None, 1, 2, None),
+        ((3, 2), None, 1, 2, None),
+        ((2, 5), None, 2, 5, None),
+    ],
+)
+def test_clone_protocol_from_version_and_feature_overrides(spark, tmp_path, versions, feature, reader, writer, enabled):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    spark.sql(f"INSERT INTO {source} VALUES (1), (2)")
+    keys = ("delta.minReaderVersion", "delta.minWriterVersion")
+    properties = [f"'{k}'='{v}'" for k, v in zip(keys, versions, strict=True) if v is not None]
+    if feature:
+        properties.append(f"'{feature}'='true'")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ({', '.join(properties)})")
+    protocol = _effective(tmp_path / "dest", "protocol")
+    assert (protocol["minReaderVersion"], protocol["minWriterVersion"]) == (reader, writer)
+    assert set(protocol.get("readerFeatures", [])) == ({enabled} if reader == 3 else set())
+    assert set(protocol.get("writerFeatures", [])) == ({"appendOnly", "invariants", enabled} if writer == 7 else set())
+    config = _effective(tmp_path / "dest", "metaData")["configuration"]
+    assert not set(keys).intersection(config)
+    if feature:
+        assert config[feature] == "true"
+    assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 2]
+    assert _effective(tmp_path / "source", "protocol") == {"minReaderVersion": 1, "minWriterVersion": 2}
+
+
+def test_clone_refresh_protocol_retains_features_and_validates_versions(spark, tmp_path):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+    refresh = f"REPLACE TABLE {dest} SHALLOW CLONE {source}"
+    spark.sql(f"{refresh} TBLPROPERTIES ('delta.minReaderVersion'='3', 'delta.enableDeletionVectors'='true')")
+    upgraded = _effective(tmp_path / "dest", "protocol")
+    assert upgraded["readerFeatures"] == ["deletionVectors"]
+    assert "deletionVectors" in upgraded["writerFeatures"]
+    spark.sql(f"{refresh} TBLPROPERTIES ('delta.minReaderVersion'='3', 'delta.minWriterVersion'='2')")
+    assert _effective(tmp_path / "dest", "protocol") == upgraded
+    chained = _identifier(tmp_path / "chained")
+    spark.sql(f"CREATE TABLE {chained} SHALLOW CLONE {dest} TBLPROPERTIES ('delta.minWriterVersion'='2')")
+    assert _effective(tmp_path / "chained", "protocol") == upgraded
+    before = _tree(tmp_path / "dest")
+    for key, value in [("delta.minReaderVersion", 4), ("delta.minWriterVersion", 8)]:
+        with pytest.raises(PySparkException, match=key):
+            spark.sql(f"{refresh} TBLPROPERTIES ('{key}'='{value}')").collect()
+        assert _tree(tmp_path / "dest") == before
+    assert spark.table(dest).first().id == 1
+
+
 def test_clone_tblproperties_overrides(spark, tmp_path):
     src_name = f"prop_src_{uuid.uuid4().hex}"
     dst_name = f"prop_dst_{uuid.uuid4().hex}"
