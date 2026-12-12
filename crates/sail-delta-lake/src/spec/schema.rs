@@ -248,17 +248,30 @@ fn parse_column_name(
 
 fn parse_simple_column_name_field(chars: &mut ColumnNameChars<'_>) -> DeltaResult<String> {
     let mut field = String::new();
-    let mut first = true;
     while let Some(c) = chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '_') {
-        if first && c.is_ascii_digit() {
-            return Err(DeltaTableError::generic(format!(
-                "unescaped column field cannot start with a digit {c:?}"
-            )));
-        }
         field.push(c);
-        first = false;
+    }
+    // Spark allows leading digits in identifiers unless the entire token is a numeric literal.
+    if is_numeric_column_token(&field) {
+        return Err(DeltaTableError::generic(format!(
+            "numeric column field {field:?} must be enclosed in backticks"
+        )));
     }
     Ok(field)
+}
+
+// [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/antlr4/org/apache/spark/sql/catalyst/parser/SqlBaseLexer.g4#L632-L679
+fn is_numeric_column_token(field: &str) -> bool {
+    let suffix = field.trim_start_matches(|c: char| c.is_ascii_digit());
+    if suffix.len() == field.len() {
+        return false;
+    }
+    let suffix = suffix.to_ascii_uppercase();
+    if let Some(exponent) = suffix.strip_prefix('E') {
+        let unit = exponent.trim_start_matches(|c: char| c.is_ascii_digit());
+        return unit.len() < exponent.len() && matches!(unit, "" | "F" | "D" | "BD");
+    }
+    matches!(suffix.as_str(), "" | "L" | "S" | "Y" | "F" | "D" | "BD")
 }
 
 fn parse_escaped_column_name_field(chars: &mut ColumnNameChars<'_>) -> DeltaResult<String> {
@@ -983,6 +996,30 @@ mod tests {
                 ColumnName::new(["nested", "dot,comma"]),
             ]
         );
+    }
+
+    #[test]
+    fn column_name_list_distinguishes_identifiers_from_numeric_literals() {
+        let columns =
+            ColumnName::parse_column_name_list("2026_sales, s.1a, 1e, 1E2L, `42`").unwrap();
+        assert_eq!(
+            columns,
+            vec![
+                ColumnName::new(["2026_sales"]),
+                ColumnName::new(["s", "1a"]),
+                ColumnName::new(["1e"]),
+                ColumnName::new(["1E2L"]),
+                ColumnName::new(["42"]),
+            ]
+        );
+        for literal in [
+            "42", "1L", "2s", "3Y", "4f", "5D", "6bd", "7e2", "8E3d", "9e4BD",
+        ] {
+            assert!(
+                ColumnName::parse_column_name_list(literal).is_err(),
+                "{literal}"
+            );
+        }
     }
 
     #[test]

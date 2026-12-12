@@ -977,6 +977,33 @@ def test_clone_stats_columns_use_logical_schema(spark, tmp_path):
     assert [tuple(r) for r in spark.sql(f"SELECT id, s.x, s.b, b, p FROM {dest}").collect()] == [(1, 2, True, False, 4)]
 
 
+@pytest.mark.integration
+def test_clone_stats_columns_starting_with_digits(spark, delta_jvm_spark, tmp_path):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    key = "delta.dataSkippingStatsColumns"
+    delta_jvm_spark.sql(
+        f"CREATE TABLE {source} (id INT, `2026_sales` BIGINT) USING DELTA TBLPROPERTIES ('{key}'='2026_sales,id')"
+    )
+    delta_jvm_spark.sql(f"INSERT INTO {source} VALUES (1, 100), (2, NULL)")
+    before = _tree(tmp_path / "source")
+
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+    assert _effective(tmp_path / "dest", "metaData")["configuration"][key] == "2026_sales,id"
+    assert [tuple(row) for row in spark.sql(f"SELECT * FROM {dest} ORDER BY id").collect()] == [(1, 100), (2, None)]
+
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 1 TBLPROPERTIES ('{key}'='2026_sales')")
+    assert _effective(tmp_path / "dest", "metaData")["configuration"][key] == "2026_sales"
+    spark.sql(f"INSERT INTO {dest} VALUES (3, 250)")
+    stats = json.loads(_effective(tmp_path / "dest", "add")["stats"])
+    assert stats["minValues"] == stats["maxValues"] == {"2026_sales": 250}
+    assert [tuple(row) for row in delta_jvm_spark.sql(f"SELECT * FROM {dest} ORDER BY id").collect()] == [
+        (1, 100),
+        (2, None),
+        (3, 250),
+    ]
+    assert _tree(tmp_path / "source") == before
+
+
 def test_clone_refresh_keeps_assigned_column_ids(spark, tmp_path):
     source = _identifier(tmp_path / "src")
     dest = f"clone_{uuid.uuid4().hex}"
