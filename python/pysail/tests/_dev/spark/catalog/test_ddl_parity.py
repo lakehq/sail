@@ -10,12 +10,18 @@ Contract references:
 - apache/iceberg@2234c54: TestRestDropPurgeTable
 """
 
+import json
 import re
 from pathlib import Path
 
 import pytest
 
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
+
+
+def _delta_create_actions(path: Path) -> dict:
+    log = path / "_delta_log" / "00000000000000000000.json"
+    return {k: v for line in log.read_text().splitlines() for k, v in json.loads(line).items()}
 
 
 def _escape(path: Path) -> str:
@@ -135,6 +141,68 @@ def test_managed_create_rejects_occupied_location(spark, managed_db, tmp_path, f
     spark.sql(f"DROP TABLE IF EXISTS {table} PURGE")
     assert list(path.iterdir()) == [sentinel]
     assert sentinel.read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize(
+    ("clause", "tag"), [("USING delta", "hello"), ("TBLPROPERTIES ('tag'='override')", "override")]
+)
+def test_delta_like_copies_configuration_and_enforces_checks(spark, managed_db, tmp_path, clause, tag):
+    src, dst = f"{managed_db}.src", f"{managed_db}.dst"
+    spark.sql(
+        f"CREATE TABLE {src} (id INT) USING delta COMMENT 'sales' "
+        "TBLPROPERTIES ('tag'='hello', 'delta.appendOnly'='true')"
+    )
+    spark.sql(f"ALTER TABLE {src} ADD CONSTRAINT onlypos CHECK (id > 0)")
+    spark.sql(f"INSERT INTO {src} VALUES (1)")
+    spark.sql(f"CREATE TABLE {dst} LIKE {src} {clause}")
+    actions = _delta_create_actions(tmp_path / "warehouse" / "dst")
+    assert actions["protocol"]["minWriterVersion"] == 3
+    assert actions["metaData"]["description"] == "sales"
+    assert actions["metaData"]["configuration"] == {
+        "tag": tag,
+        "delta.appendOnly": "true",
+        "delta.constraints.onlypos": "id > 0",
+    }
+    with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+        spark.sql(f"INSERT INTO {dst} VALUES (-1)").collect()
+    assert spark.table(dst).collect() == []
+    spark.sql(f"INSERT INTO {dst} VALUES (2)")
+    assert spark.table(dst).collect() == [(2,)]
+    assert spark.table(src).collect() == [(1,)]
+
+
+def test_like_does_not_apply_delta_properties_to_parquet(spark, managed_db):
+    source, target = f"{managed_db}.source", f"{managed_db}.target"
+    spark.sql(f"CREATE TABLE {source} (id INT) USING delta COMMENT 'source' TBLPROPERTIES ('tag'='old')")
+    spark.sql(f"CREATE TABLE {target} LIKE {source} USING parquet")
+    ddl = spark.sql(f"SHOW CREATE TABLE {target}").first().createtab_stmt
+    assert "USING parquet" in ddl
+    assert "COMMENT" not in ddl
+    assert "TBLPROPERTIES" not in ddl
+
+
+def test_delta_like_and_show_create_refresh_storage_identities(spark, managed_db, tmp_path):
+    source = f"{managed_db}.source"
+    spark.sql(
+        f"CREATE TABLE {source} (id INT) USING delta TBLPROPERTIES "
+        "('custom.key'='value', 'delta.enableRowTracking'='true', 'delta.columnMapping.mode'='name')"
+    )
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    ddl = spark.sql(f"SHOW CREATE TABLE {source}").first().createtab_stmt
+    assert "materialized" not in ddl
+    assert "maxColumnId" not in ddl
+    assert "delta.feature." not in ddl
+    spark.sql(ddl.replace("`source`", "`replay`"))
+    spark.sql(f"CREATE TABLE {managed_db}.copy LIKE {source}")
+    identities = []
+    for name in ("source", "replay", "copy"):
+        actions = _delta_create_actions(tmp_path / "warehouse" / name)
+        config = actions["metaData"]["configuration"]
+        assert config["custom.key"] == "value"
+        assert config["delta.enableRowTracking"] == "true"
+        assert config["delta.columnMapping.mode"] == "name"
+        identities.append(config["delta.rowTracking.materializedRowIdColumnName"])
+    assert len(set(identities)) == 3
 
 
 def test_create_table_like_overrides_format_location_and_properties(spark, tmp_path):
@@ -323,6 +391,35 @@ def test_show_create_table_lakehouse_formats(spark, managed_db, fmt):
             spark.sql(f"SHOW CREATE TABLE {tbl} AS SERDE").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_show_create_refreshes_changed_properties(spark, managed_db, tmp_path, fmt):
+    table, alias = f"{managed_db}.sales", f"{managed_db}.alias"
+    path = tmp_path / "warehouse" / "sales"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT) USING {fmt} OPTIONS ('compression'='snappy') COMMENT 'sales' "
+        "TBLPROPERTIES ('tag'='old', 'obsolete'='gone')"
+    )
+    spark.sql(f"CREATE TABLE {alias} USING {fmt} LOCATION '{_escape(path)}'")
+    spark.sql(f"ALTER TABLE {alias} SET TBLPROPERTIES ('tag'='new', 'extra'='added', 'password'='private')")
+    spark.sql(f"ALTER TABLE {alias} UNSET TBLPROPERTIES ('obsolete', 'comment')")
+    ddl = spark.sql(f"SHOW CREATE TABLE {table}").first().createtab_stmt
+    assert "OPTIONS (\n  'compression' = 'snappy')" in ddl
+    assert "COMMENT" not in ddl
+    assert ddl.split("TBLPROPERTIES (")[1] == (
+        "\n  'extra' = 'added',\n  'password' = '*********(redacted)',\n  'tag' = 'new')\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("fmt", "key", "value"), [("delta", "delta.minWriterVersion", "3"), ("iceberg", "format-version", "1")]
+)
+def test_show_create_preserves_explicit_format_version(spark, managed_db, fmt, key, value):
+    table = f"{managed_db}.versioned"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING {fmt} TBLPROPERTIES ('{key}'='{value}')")
+    ddl = spark.sql(f"SHOW CREATE TABLE {table}").first().createtab_stmt
+    assert f"'{key}' = '{value}'" in ddl
 
 
 def test_show_create_table_preserves_identity(spark, managed_db):

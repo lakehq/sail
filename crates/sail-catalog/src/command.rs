@@ -1910,7 +1910,7 @@ async fn validate_local_purge(ctx: &TaskContext, kind: &TableKind) -> CatalogRes
 }
 
 /// Read the current definition for SHOW CREATE and CREATE TABLE LIKE. A path write can
-/// evolve the schema or partitioning without updating the catalog's copy.
+/// evolve the schema, partitioning or properties without updating the catalog's copy.
 pub async fn hydrate_table_definition(
     ctx: &TaskContext,
     manager: &CatalogManager,
@@ -1995,7 +1995,7 @@ async fn hydrate_lakehouse_table_metadata(
     )
     .map(str::to_owned);
     let location = resolved.status.location.as_deref().unwrap_or(location);
-    let Some(metadata) = lake_source
+    let Some(mut metadata) = lake_source
         .infer_table_metadata(ctx, location, Some(resolved.execution), pointer, request)
         .await
         .map_err(|e| CatalogError::External(e.to_string()))?
@@ -2003,8 +2003,41 @@ async fn hydrate_lakehouse_table_metadata(
         return Ok(());
     };
     if !use_iceberg_metadata || request == TableMetadataRequest::Definition {
-        let refresh_properties = matches!(request, TableMetadataRequest::Schema { extended: true })
-            && format.eq_ignore_ascii_case("delta");
+        let refresh_properties = request == TableMetadataRequest::Definition
+            || (matches!(request, TableMetadataRequest::Schema { extended: true })
+                && format.eq_ignore_ascii_case("delta"));
+        if request == TableMetadataRequest::Definition
+            && let TableKind::Table {
+                properties,
+                comment,
+                format,
+                ..
+            } = &mut table_status.kind
+        {
+            // Only include synthetic format properties that the user declared.
+            // Storage properties may have been removed since catalog registration.
+            metadata.properties.retain(|(key, _)| {
+                if key.starts_with("option.") || key.starts_with("__sail.") {
+                    return false;
+                }
+                let synthetic = if format.eq_ignore_ascii_case("delta") {
+                    key.eq_ignore_ascii_case("delta.minReaderVersion")
+                        || key.eq_ignore_ascii_case("delta.minWriterVersion")
+                        || key.to_ascii_lowercase().starts_with("delta.feature.")
+                } else {
+                    key == "format-version"
+                };
+                !synthetic
+                    || properties
+                        .iter()
+                        .any(|(catalog_key, _)| catalog_key.eq_ignore_ascii_case(key))
+            });
+            *comment = metadata
+                .properties
+                .iter()
+                .position(|(key, _)| key == "comment")
+                .map(|index| metadata.properties.swap_remove(index).1);
+        }
         sail_common_datafusion::lakesource::apply_lake_source_metadata_to_table_status(
             table_status,
             metadata,

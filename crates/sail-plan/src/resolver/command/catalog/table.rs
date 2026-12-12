@@ -8,6 +8,8 @@ use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
 };
 use sail_common::spec;
+use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
+use sail_common_datafusion::catalog::display::is_user_table_property;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
     TableKind,
@@ -155,34 +157,53 @@ impl PlanResolver<'_> {
         )
         .await?;
 
+        let format = if let Some(file_format) = file_format {
+            self.resolve_catalog_data_source_format(Some(file_format))?
+        } else if let Some(source_format) = source_status.kind.format() {
+            source_format.to_owned()
+        } else {
+            self.resolve_catalog_data_source_format(None)?
+        };
+        let mut inherited_properties = Vec::new();
+        let mut comment = comment;
         let (
             source_columns,
             source_constraints,
             source_partition_by,
-            source_format,
             source_sort_by,
             source_bucket_by,
         ) = match source_status.kind {
             TableKind::Table {
                 columns,
                 constraints,
-                format,
+                format: source_format,
                 partition_by,
                 sort_by,
                 bucket_by,
+                properties: source_properties,
+                comment: source_comment,
                 ..
-            } => (
-                columns,
-                constraints,
-                partition_by,
-                Some(format),
-                sort_by,
-                bucket_by,
-            ),
+            } => {
+                // Delta stores CHECK constraints in its table configuration.
+                if source_format.eq_ignore_ascii_case("delta")
+                    && format.eq_ignore_ascii_case("delta")
+                {
+                    comment = comment.or(source_comment);
+                    inherited_properties = source_properties;
+                    inherited_properties.retain(|(key, _)| {
+                        !key.starts_with("option.")
+                            && !key.starts_with("__sail.")
+                            && is_user_table_property(key)
+                            && !is_delta_coordinated_property(key)
+                            && !properties.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
+                    });
+                }
+                (columns, constraints, partition_by, sort_by, bucket_by)
+            }
             TableKind::View { columns, .. }
             | TableKind::TemporaryView { columns, .. }
             | TableKind::GlobalTemporaryView { columns, .. } => {
-                (columns, vec![], vec![], None, vec![], None)
+                (columns, vec![], vec![], vec![], None)
             }
         };
 
@@ -200,22 +221,15 @@ impl PlanResolver<'_> {
             })
             .collect();
 
-        let format = if let Some(file_format) = file_format {
-            self.resolve_catalog_data_source_format(Some(file_format))?
-        } else if let Some(source_format) = source_format {
-            source_format
-        } else {
-            self.resolve_catalog_data_source_format(None)?
-        };
-
         let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
         let location = if let Some(location) = location {
             location
         } else {
             self.resolve_default_table_location(&table).await?
         };
-        let properties = properties
+        let properties = inherited_properties
             .into_iter()
+            .chain(properties)
             .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
             .collect();
 

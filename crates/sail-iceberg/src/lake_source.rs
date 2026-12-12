@@ -435,6 +435,17 @@ impl LakeSource for IcebergLakeSource {
             schema: Arc::new(schema),
             properties: if path_properties {
                 metadata.properties.clone().into_iter().collect()
+            } else if request == TableMetadataRequest::Definition {
+                metadata
+                    .properties
+                    .iter()
+                    .filter(|(key, _)| !crate::properties::is_reserved_iceberg_table_property(key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .chain(std::iter::once((
+                        "format-version".to_string(),
+                        (metadata.format_version as i32).to_string(),
+                    )))
+                    .collect()
             } else if matches!(request, TableMetadataRequest::Schema { extended: true }) {
                 spark_table_properties(metadata)?
             } else {
