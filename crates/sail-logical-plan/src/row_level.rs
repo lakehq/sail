@@ -246,14 +246,27 @@ pub fn evolve_row_level_field(
     source_field: &Field,
     case_sensitive: bool,
     widen_types: bool,
-) -> Field {
+) -> Result<Field> {
     let evolved_type = evolve_row_level_data_type(
         target_field.data_type(),
         source_field.data_type(),
         case_sensitive,
         widen_types,
-    );
-    target_field.clone().with_data_type(evolved_type)
+    )?;
+    // A direct numeric assignment requests a schema change. Falling back to
+    // a store assignment cast here can silently round or truncate the source.
+    if widen_types
+        && source_field.data_type().is_numeric()
+        && &evolved_type != source_field.data_type()
+    {
+        return plan_err!(
+            "Cannot change column type: {}: {} -> {}",
+            target_field.name(),
+            target_field.data_type(),
+            source_field.data_type()
+        );
+    }
+    Ok(target_field.clone().with_data_type(evolved_type))
 }
 
 fn widen_row_level_primitive_type(
@@ -287,8 +300,8 @@ fn evolve_row_level_data_type(
     source_type: &DataType,
     case_sensitive: bool,
     widen_types: bool,
-) -> DataType {
-    match (target_type, source_type) {
+) -> Result<DataType> {
+    let evolved_type = match (target_type, source_type) {
         (DataType::Struct(target_fields), DataType::Struct(source_fields)) => {
             let names_equal = |left: &str, right: &str| {
                 if case_sensitive {
@@ -311,7 +324,7 @@ fn evolve_row_level_data_type(
                         source_child.as_ref(),
                         case_sensitive,
                         widen_types,
-                    );
+                    )?;
                 } else {
                     // Spark makes newly added Iceberg fields nullable recursively.
                     // Existing fields retain their declared nullability.
@@ -333,7 +346,7 @@ fn evolve_row_level_data_type(
                 source_elem,
                 case_sensitive,
                 widen_types,
-            ));
+            )?);
             if matches!(target_type, DataType::LargeList(_)) {
                 DataType::LargeList(element)
             } else {
@@ -348,12 +361,22 @@ fn evolve_row_level_data_type(
                 && target_kv.len() == 2
                 && source_kv.len() == 2
             {
+                // Iceberg map keys are immutable, even for otherwise legal promotions.
+                let key = evolve_row_level_field(
+                    &target_kv[0],
+                    &source_kv[0],
+                    case_sensitive,
+                    widen_types,
+                )?;
+                if key.data_type() != target_kv[0].data_type() {
+                    return plan_err!("Cannot change column type for an Iceberg map key");
+                }
                 let value_field = Arc::new(evolve_row_level_field(
                     &target_kv[1],
                     &source_kv[1],
                     case_sensitive,
                     widen_types,
-                ));
+                )?);
                 let entries_struct =
                     DataType::Struct(vec![Arc::clone(&target_kv[0]), value_field].into());
                 DataType::Map(
@@ -372,7 +395,8 @@ fn evolve_row_level_data_type(
         _ if widen_types => widen_row_level_primitive_type(target_type, source_type)
             .unwrap_or_else(|| target_type.clone()),
         _ => target_type.clone(),
-    }
+    };
+    Ok(evolved_type)
 }
 
 /// Sparse logical plans required to materialize a row-level write.

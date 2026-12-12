@@ -562,6 +562,44 @@ def test_iceberg_merge_schema_evolution_star_assignment_order(spark, tmp_path, a
 
 
 @pytest.mark.parametrize(
+    ("target_type", "source", "assignment"),
+    [
+        ("DECIMAL(5,1)", "CAST(23.78 AS DECIMAL(10,2))", "*"),
+        ("INT", "CAST(12.4 AS DOUBLE)", "v=s.v, c=s.c"),
+        ("STRUCT<a:INT>", "named_struct('a', CAST(12.4 AS DOUBLE))", "v.a=s.v.a, c=s.c"),
+        ("ARRAY<INT>", "array(CAST(12.4 AS DOUBLE))", "*"),
+        ("MAP<STRING,INT>", "map('key', CAST(12.4 AS DOUBLE))", "*"),
+        ("MAP<INT,INT>", "map(CAST(12.4 AS DOUBLE), 1)", "*"),
+        ("MAP<INT,INT>", "map(CAST(12 AS BIGINT), 1)", "*"),
+    ],
+)
+def test_iceberg_merge_schema_evolution_rejects_unsupported_numeric_changes(
+    spark, tmp_path, target_type, source, assignment
+):
+    name = "iceberg_merge_numeric"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, v {target_type}) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_numeric VALUES (1, NULL)")
+        before = _latest_metadata_path(tmp_path)
+        files = _parquet_file_paths(tmp_path)
+        merge = f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name} t
+            USING (SELECT 1 id, {source} v, 9 c) s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET
+        """
+        with pytest.raises(Exception, match="Cannot change column type"):
+            spark.sql(merge + assignment).collect()
+        assert _latest_metadata_path(tmp_path) == before
+        assert _parquet_file_paths(tmp_path) == files
+        assert spark.table(name).collect() == [(1, None)]
+        if target_type == "INT":
+            spark.sql(merge + "v=CAST(s.v AS INT), c=s.c").collect()
+            assert spark.table(name).collect() == [(1, 12, 9)]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize(
     ("row_id", "first_action"),
     [
         (1, "WHEN MATCHED THEN UPDATE SET *"),

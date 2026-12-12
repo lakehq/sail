@@ -755,7 +755,7 @@ impl PlanResolver<'_> {
             .iter_mut()
             .find(|field| self.merge_names_equal(field.name(), column))
         {
-            *field = evolve_row_level_field(field, &candidate, self.config.case_sensitive, true);
+            *field = evolve_row_level_field(field, &candidate, self.config.case_sensitive, true)?;
         } else {
             fields.push(nullable_query_field(&candidate));
         }
@@ -1136,7 +1136,7 @@ impl PlanResolver<'_> {
                     source_field,
                     self.config.case_sensitive,
                     widen_types,
-                );
+                )?;
             }
             self.validate_store_assignment_type_with_evolution(
                 source_field.data_type(),
