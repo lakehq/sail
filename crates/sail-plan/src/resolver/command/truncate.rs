@@ -350,10 +350,9 @@ impl PlanResolver<'_> {
             };
             predicates.push(condition);
         }
-        predicates
-            .into_iter()
-            .reduce(Expr::and)
-            .ok_or_else(|| PlanError::invalid("TRUNCATE TABLE PARTITION requires at least one partition column"))
+        predicates.into_iter().reduce(Expr::and).ok_or_else(|| {
+            PlanError::invalid("TRUNCATE TABLE PARTITION requires at least one partition column")
+        })
     }
 }
 

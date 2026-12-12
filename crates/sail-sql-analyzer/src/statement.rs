@@ -521,7 +521,10 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             name,
             partition,
         } => {
-            let partition = partition.map(from_ast_partition).transpose()?.unwrap_or_default();
+            let partition = partition
+                .map(from_ast_partition)
+                .transpose()?
+                .unwrap_or_default();
             for (col, val) in &partition {
                 if val.is_none() {
                     return Err(SqlError::invalid(format!(

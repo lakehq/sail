@@ -714,9 +714,7 @@ mod tests {
         assert!(
             from_ast_statement(parse_one_statement("CREATE OR REPLACE TABLE t2 LIKE t1")?).is_err()
         );
-        assert!(
-            from_ast_statement(parse_one_statement("CREATE TEMP TABLE t2 LIKE t1")?).is_err()
-        );
+        assert!(from_ast_statement(parse_one_statement("CREATE TEMP TABLE t2 LIKE t1")?).is_err());
         assert!(
             from_ast_statement(parse_one_statement("CREATE TABLE t2 (a INT) LIKE t1")?).is_err()
         );
