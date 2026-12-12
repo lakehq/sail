@@ -15,7 +15,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::take_arrays;
-use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::utils::{adjust_offsets_for_slice, list_values, take_function_args};
 use datafusion_common::{Result, exec_err, plan_err};
 use datafusion_expr::{
@@ -134,9 +134,13 @@ impl HigherOrderUDFImpl for ArrayAggregate {
             );
         }
 
-        Ok(Arc::new(field_with_type_metadata(
+        // DataFusion 56's `Expr::HigherOrderFunction::to_field` constructs lambda
+        // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
+        // whereas physical planning keeps `body.return_field()`. Do not copy
+        // `finish.metadata()` here so logical and physical schemas stay identical.
+        Ok(Arc::new(Field::new(
             "",
-            finish,
+            finish.data_type().clone(),
             list.is_nullable() || finish.is_nullable(),
         )))
     }

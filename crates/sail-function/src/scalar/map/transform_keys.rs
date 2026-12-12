@@ -15,7 +15,6 @@ use datafusion_expr::{
     ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
-use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use crate::scalar::map::utils::map_deduplicate_keys;
 use crate::scalar::utils::lambda::value_lambda_pair;
@@ -131,7 +130,11 @@ impl HigherOrderUDFImpl for TransformKeys {
         let (key, value) = entry_fields(self.name(), entries)?;
         // Only the key type changes. A map key is never nullable: a null key
         // raises an error at evaluation time rather than widening the field.
-        let key = Arc::new(field_with_type_metadata(key.name(), lambda, false));
+        // DataFusion 56's `Expr::HigherOrderFunction::to_field` constructs lambda
+        // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
+        // whereas physical planning keeps `body.return_field()`. Do not copy
+        // `lambda.metadata()` here so logical and physical schemas stay identical.
+        let key = Arc::new(Field::new(key.name(), lambda.data_type().clone(), false));
         let entries = Arc::new(Field::new(
             entries.name(),
             DataType::Struct(Fields::from(vec![key, value])),

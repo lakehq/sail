@@ -15,7 +15,6 @@ use datafusion_expr::{
     ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
-use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use crate::scalar::utils::lambda::value_lambda_pair;
 
@@ -104,9 +103,13 @@ impl HigherOrderUDFImpl for TransformValues {
         // Only the value type changes: the lambda's return type and nullability
         // replace the input's, while the key field and the entries struct keep
         // their names so the result stays a well-formed Arrow map.
-        let value = Arc::new(field_with_type_metadata(
+        // DataFusion 56's `Expr::HigherOrderFunction::to_field` constructs lambda
+        // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
+        // whereas physical planning keeps `body.return_field()`. Do not copy
+        // `lambda.metadata()` here so logical and physical schemas stay identical.
+        let value = Arc::new(Field::new(
             value.name(),
-            lambda,
+            lambda.data_type().clone(),
             lambda.is_nullable(),
         ));
         let entries = Arc::new(Field::new(

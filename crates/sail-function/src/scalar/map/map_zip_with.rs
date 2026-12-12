@@ -183,9 +183,13 @@ impl HigherOrderUDFImpl for MapZipWith {
             &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
             &[left_key.as_ref(), right_key.as_ref()],
         )?;
-        let value_field = field_with_type_metadata(
+        // DataFusion 56's `Expr::HigherOrderFunction::to_field` constructs lambda
+        // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
+        // whereas physical planning keeps `body.return_field()`. Do not copy
+        // `lambda.metadata()` here so logical and physical schemas stay identical.
+        let value_field = Field::new(
             SAIL_MAP_VALUE_FIELD_NAME,
-            lambda.as_ref(),
+            lambda.data_type().clone(),
             lambda.is_nullable(),
         );
         let fields = Fields::from(vec![key_field, value_field]);
