@@ -240,6 +240,33 @@ def test_restore_partitioned_and_append_only_table(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+def test_restore_preserves_unrelated_domains(spark, tmp_path):
+    path = tmp_path / "domains"
+    table = f"delta.`{path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT) USING delta TBLPROPERTIES ('delta.feature.domainMetadata' = 'supported')"
+    ).collect()
+    log = path / "_delta_log"
+
+    def write_domains(version, *domains):
+        actions = [json.dumps({"domainMetadata": domain}) for domain in domains]
+        (log / f"{version:020d}.json").write_text("\n".join(actions) + "\n")
+
+    old = {"domain": "app.old", "configuration": "1", "removed": False}
+    initial = {"domain": "app.updated", "configuration": "1", "removed": False}
+    updated = {**initial, "configuration": "2"}
+    added = {"domain": "app.added", "configuration": "2", "removed": False}
+    write_domains(1, old, initial)
+    write_domains(2, {**old, "removed": True}, updated, added)
+    spark.sql(f"INSERT INTO {table} VALUES (1)").collect()
+
+    assert spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF 1").first().num_removed_files == 1
+    assert not any("domainMetadata" in action for action in _read_commit_actions(path, 4))
+    checksum = json.loads((log / f"{4:020d}.crc").read_text())
+    assert sorted(checksum["domainMetadata"], key=lambda item: item["domain"]) == [added, updated]
+    assert spark.table(table).collect() == []
+
+
 def test_restore_preserves_identity_high_water_mark(spark, tmp_path):
     name = "delta_restore_identity"
     path = tmp_path / "restore_identity"

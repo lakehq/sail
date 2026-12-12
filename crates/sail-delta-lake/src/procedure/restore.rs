@@ -21,8 +21,7 @@ use crate::schema::retain_column_mapping_max_id;
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
     Add, CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, CommitAction, DeltaError,
-    DeltaOperation, DomainMetadata, LogicalFileKey, ROW_TRACKING_DOMAIN_NAME, TransactionError,
-    logical_file_key,
+    DeltaOperation, LogicalFileKey, TransactionError, logical_file_key,
 };
 use crate::table::{DeltaTable, find_version_for_timestamp};
 use crate::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
@@ -217,8 +216,8 @@ pub(super) async fn execute(
     }
 
     // [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/main/scala/org/apache/spark/sql/delta/DomainMetadataUtils.scala#L113-L145
-    // Restore non-row-tracking domain metadata (e.g. liquid clustering) when supported.
-    // Row tracking domain metadata is managed automatically by CommitBuilder.
+    // Restore clustering only. CommitBuilder maintains row tracking, and unrelated domains
+    // must retain their current state.
     if merged_protocol.supports_domain_metadata() {
         let target_clustering = target_snapshot
             .domain_metadata()
@@ -239,27 +238,6 @@ pub(super) async fn execute(
                 }
             }
             _ => {}
-        }
-
-        for (domain, target_dm) in target_snapshot.domain_metadata() {
-            if domain == ROW_TRACKING_DOMAIN_NAME || domain == CLUSTERING_DOMAIN_NAME {
-                continue;
-            }
-            if current_snapshot.domain_metadata().get(domain) != Some(target_dm) {
-                actions.push(CommitAction::DomainMetadata(target_dm.clone()));
-            }
-        }
-        for domain in current_snapshot.domain_metadata().keys() {
-            if domain == ROW_TRACKING_DOMAIN_NAME || domain == CLUSTERING_DOMAIN_NAME {
-                continue;
-            }
-            if !target_snapshot.domain_metadata().contains_key(domain) {
-                actions.push(CommitAction::DomainMetadata(DomainMetadata {
-                    domain: domain.clone(),
-                    configuration: String::new(),
-                    removed: true,
-                }));
-            }
         }
     }
 
