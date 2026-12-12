@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 from pyspark.errors import AnalysisException, PySparkException
 
+from pysail.testing.spark.session import spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/bb1057f4367f555b01e299fd1690d85aafc0ac4c/spark/src/test/scala/org/apache/spark/sql/delta/CloneTableSuiteBase.scala#L100-L255
@@ -493,3 +494,59 @@ def test_clone_ignores_unrelated_invalid_location(spark, tmp_path, location):
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {second} CASCADE")
         spark.sql(f"DROP DATABASE IF EXISTS {first} CASCADE")
+
+
+@pytest.mark.parametrize("alias", ["missing", "symlink", "encoded", "database"])
+def test_clone_resolves_dot_segments_before_warehouse_symlinks(spark, tmp_path, alias):
+    database, owner = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
+    source = _identifier(tmp_path / "source")
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir()
+    if alias in ("symlink", "database"):
+        nested = tmp_path / "other" / "nested"
+        nested.mkdir(parents=True)
+        (warehouse / "nested").symlink_to(nested, target_is_directory=True)
+    base = warehouse / "nested" / ".."
+    db_location = base if alias == "database" else warehouse
+    table_location = str((warehouse if alias == "database" else base) / "item")
+    if alias == "encoded":
+        table_location = f"{warehouse.as_uri()}/nested/%2e%2E/%69tem"
+    spark.sql(f"CREATE DATABASE {database} LOCATION '{escape_sql_string_literal(str(db_location))}'")
+    try:
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        spark.sql(
+            f"CREATE TABLE {owner} (id BIGINT) USING PARQUET LOCATION '{escape_sql_string_literal(table_location)}'"
+        )
+        spark.sql(f"CREATE TABLE {database}.item SHALLOW CLONE {source}")
+        spark.sql(f"INSERT INTO {database}.item VALUES (2)")
+        assert spark.table(owner).collect() == []
+        assert not (warehouse / "item" / "_delta_log").exists()
+        spark.sql(f"INSERT INTO {owner} VALUES (42)")
+        assert [row.id for row in spark.table(owner).collect()] == [42]
+        assert [row.id for row in spark.table(f"{database}.item").orderBy("id").collect()] == [0, 2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {owner}")
+        spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+def test_unrelated_uncertain_clone_does_not_block_managed_tables(remote, tmp_path):
+    # A directory in place of the first commit fails publication after the
+    # catalog reservation. Keep the uncertain table in a separate session.
+    denied = tmp_path / "denied"
+    (denied / "_delta_log" / "00000000000000000000.json").mkdir(parents=True)
+    source = _identifier(tmp_path / "source")
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        spark.sql(f"CREATE DATABASE clones LOCATION '{escape_sql_string_literal(str(tmp_path / 'warehouse'))}'")
+        spark.sql(f"CREATE TABLE clones.present SHALLOW CLONE {source}")
+        with pytest.raises(PySparkException, match="commit state unknown"):
+            spark.sql(
+                f"CREATE TABLE clones.failed SHALLOW CLONE {source} LOCATION '{escape_sql_string_literal(str(denied))}'"
+            ).collect()
+        spark.sql(f"CREATE TABLE IF NOT EXISTS clones.present SHALLOW CLONE {source}")
+        spark.sql(f"CREATE TABLE clones.other SHALLOW CLONE {source}")
+        spark.sql("CREATE TABLE clones.regular (id INT) USING PARQUET")
+        assert [row.id for row in spark.table("clones.other").collect()] == [0]
+        with pytest.raises(PySparkException, match="storage reconciliation"):
+            spark.sql(f"CREATE TABLE IF NOT EXISTS clones.failed SHALLOW CLONE {source}").collect()
