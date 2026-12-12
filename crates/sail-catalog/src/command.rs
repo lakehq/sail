@@ -6,7 +6,9 @@ use datafusion::execution::TaskContext;
 use sail_cache::scope::{ListingCacheInvalidation, ListingCacheScope};
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
-use sail_common_datafusion::catalog::display::{PropertyRedaction, TableListing};
+use sail_common_datafusion::catalog::display::{
+    PropertyRedaction, PropertyRedactor, TableListing, is_user_table_property,
+};
 use sail_common_datafusion::catalog::{
     FunctionStatus, LakehouseExecutionContext, LakehouseOperation, PartitionTransform,
     TableAccessCleanupGuard, TableKind,
@@ -225,6 +227,8 @@ pub enum CatalogCommand {
     ShowCreateTable {
         table: Vec<String>,
         as_serde: bool,
+        #[serde(default)]
+        redaction: PropertyRedaction,
     },
     TruncateTable {
         table: Vec<String>,
@@ -1385,10 +1389,21 @@ impl CatalogCommand {
 
                 serializer.build_record_batch(&rows)?
             }
-            CatalogCommand::ShowCreateTable { table, as_serde } => {
+            CatalogCommand::ShowCreateTable {
+                table,
+                as_serde,
+                redaction,
+            } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_missing_lakehouse_columns(ctx, manager, &table, &mut table_status).await?;
-                let ddl = format_show_create_table(&table_status, as_serde)?;
+                hydrate_lakehouse_table_metadata(
+                    ctx,
+                    manager,
+                    &mut table_status,
+                    TableMetadataRequest::Schema { extended: true },
+                    false,
+                )
+                .await?;
+                let ddl = format_show_create_table(&table_status, as_serde, &redaction.compile()?)?;
                 let serializer = ArrowSerializer::default();
                 serializer.build_record_batch(&[ShowCreateTableRow {
                     createtab_stmt: ddl,
@@ -2253,7 +2268,9 @@ fn format_sql_field_type(field: &datafusion::arrow::datatypes::Field) -> Catalog
     }
 }
 
-fn format_sql_data_type(data_type: &datafusion::arrow::datatypes::DataType) -> CatalogResult<String> {
+fn format_sql_data_type(
+    data_type: &datafusion::arrow::datatypes::DataType,
+) -> CatalogResult<String> {
     use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 
     match data_type {
@@ -2291,9 +2308,7 @@ fn format_sql_data_type(data_type: &datafusion::arrow::datatypes::DataType) -> C
         | DataType::LargeList(field)
         | DataType::FixedSizeList(field, _)
         | DataType::ListView(field)
-        | DataType::LargeListView(field) => {
-            Ok(format!("ARRAY<{}>", format_sql_field_type(field)?))
-        }
+        | DataType::LargeListView(field) => Ok(format!("ARRAY<{}>", format_sql_field_type(field)?)),
         DataType::Struct(fields) => {
             let formatted = fields
                 .iter()
@@ -2373,31 +2388,31 @@ fn format_table_column_ddl(
 }
 
 fn is_internal_show_create_property(key: &str) -> bool {
-    matches!(
-        key,
-        "comment"
-            | "collation"
-            | "location"
-            | "provider"
-            | "owner"
-            | "external"
-            | "EXTERNAL"
-            | "is_managed_location"
-            | "table_type"
-    )
+    !is_user_table_property(key) || key == "EXTERNAL"
 }
 
-fn format_sql_property_list(props: &std::collections::BTreeMap<String, String>) -> String {
-    props
+fn format_sql_property_list(
+    props: &std::collections::BTreeMap<String, String>,
+    redactor: &PropertyRedactor,
+) -> CatalogResult<String> {
+    let entries = props
         .iter()
-        .map(|(k, v)| format!("  '{}' = '{}'", escape_sql_string(k), escape_sql_string(v)))
-        .collect::<Vec<_>>()
-        .join(",\n")
+        .map(|(key, value)| {
+            let value = redactor.value(key, value)?;
+            Ok(format!(
+                "  '{}' = '{}'",
+                escape_sql_string(key),
+                escape_sql_string(value)
+            ))
+        })
+        .collect::<CatalogResult<Vec<_>>>()?;
+    Ok(entries.join(",\n"))
 }
 
 fn format_show_create_table(
     status: &sail_common_datafusion::catalog::TableStatus,
     as_serde: bool,
+    redactor: &PropertyRedactor,
 ) -> CatalogResult<String> {
     let qualified_name = format_qualified_sql_name(status);
     match &status.kind {
@@ -2447,7 +2462,7 @@ fn format_show_create_table(
                 .collect();
             if !user_props.is_empty() {
                 ddl.push_str("TBLPROPERTIES (\n");
-                ddl.push_str(&format_sql_property_list(&user_props));
+                ddl.push_str(&format_sql_property_list(&user_props, redactor)?);
                 ddl.push_str(")\n");
             }
             ddl.push_str(&format!("AS {definition}\n"));
@@ -2499,7 +2514,7 @@ fn format_show_create_table(
             }
             if !options.is_empty() {
                 ddl.push_str("OPTIONS (\n");
-                ddl.push_str(&format_sql_property_list(&options));
+                ddl.push_str(&format_sql_property_list(&options, redactor)?);
                 ddl.push_str(")\n");
             }
             if !partition_by.is_empty() {
@@ -2542,7 +2557,7 @@ fn format_show_create_table(
             }
             if !user_props.is_empty() {
                 ddl.push_str("TBLPROPERTIES (\n");
-                ddl.push_str(&format_sql_property_list(&user_props));
+                ddl.push_str(&format_sql_property_list(&user_props, redactor)?);
                 ddl.push_str(")\n");
             }
             Ok(ddl)
@@ -4576,7 +4591,8 @@ mod tests {
             catalog_metadata: vec![],
         };
 
-        let ddl = format_show_create_table(&managed_table, false)?;
+        let redactor = PropertyRedaction::default().compile()?;
+        let ddl = format_show_create_table(&managed_table, false, &redactor)?;
         assert!(ddl.contains("CREATE TABLE `sail`.`default`.`events`"));
         assert!(ddl.contains("`id` BIGINT NOT NULL COMMENT 'primary key'"));
         assert!(ddl.contains("`payload` STRUCT<`x`: INT, `y`: STRING>"));
@@ -4589,7 +4605,7 @@ mod tests {
         assert!(!ddl.contains("LOCATION"));
         assert!(ddl.contains("'custom.prop' = 'val'"));
 
-        let serde_ddl = format_show_create_table(&managed_table, true)?;
+        let serde_ddl = format_show_create_table(&managed_table, true, &redactor)?;
         assert!(serde_ddl.contains("STORED AS PARQUET"));
 
         let view = TableStatus {
@@ -4616,12 +4632,12 @@ mod tests {
             },
             catalog_metadata: vec![],
         };
-        let view_ddl = format_show_create_table(&view, false)?;
+        let view_ddl = format_show_create_table(&view, false, &redactor)?;
         assert!(view_ddl.contains("CREATE VIEW `sail`.`default`.`v_events`"));
         assert!(view_ddl.contains("COMMENT 'my view'"));
         assert!(view_ddl.contains("AS SELECT id FROM events"));
         assert!(matches!(
-            format_show_create_table(&view, true),
+            format_show_create_table(&view, true, &redactor),
             Err(CatalogError::NotSupported(_))
         ));
 
@@ -4645,7 +4661,11 @@ mod tests {
         let cols = vec!["year".to_string(), "month".to_string()];
 
         // Partial partition spec: only year=2024 is cleared.
-        clear_partition_dirs(tmp.path(), &cols, &[("year".to_string(), Some("2024".to_string()))])?;
+        clear_partition_dirs(
+            tmp.path(),
+            &cols,
+            &[("year".to_string(), Some("2024".to_string()))],
+        )?;
         assert!(!y24_m1.join("part-0.parquet").exists());
         assert!(!y24_m2.join("part-0.parquet").exists());
         assert!(y25_m1.join("part-0.parquet").exists());

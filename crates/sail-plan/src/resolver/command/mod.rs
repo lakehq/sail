@@ -92,6 +92,7 @@ impl PlanResolver<'_> {
             }
             CommandNode::ShowCreateTable { table, as_serde } => {
                 self.resolve_catalog_command(CatalogCommand::ShowCreateTable {
+                    redaction: self.config.property_redaction.clone(),
                     table: table.into(),
                     as_serde,
                 })

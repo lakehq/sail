@@ -255,6 +255,27 @@ def test_show_create_table_lakehouse_formats(spark, managed_db, fmt):
         spark.sql(f"DROP TABLE IF EXISTS {tbl}")
 
 
+def test_show_create_table_redacts_options_and_properties(spark, managed_db):
+    table = f"{managed_db}.masked"
+    setting = "spark.sql.redaction.options.regex"
+    previous = spark.conf.get(setting)
+    try:
+        spark.conf.set(setting, "^maskme$")
+        spark.sql(
+            f"CREATE TABLE {table} (id INT) USING parquet "
+            "OPTIONS ('maskme' = 'private-option', 'compression' = 'snappy') "
+            "TBLPROPERTIES ('password' = 'private-prop', 'owner.team' = 'analytics')"
+        )
+        ddl = spark.sql(f"SHOW CREATE TABLE {table}").first().createtab_stmt
+        assert "'maskme' = '*********(redacted)'" in ddl
+        assert "'password' = '*********(redacted)'" in ddl
+        assert "'compression' = 'snappy'" in ddl
+        assert "'owner.team' = 'analytics'" in ddl
+        assert "private-option" not in ddl and "private-prop" not in ddl
+    finally:
+        spark.conf.set(setting, previous)
+
+
 def test_show_create_table_view_and_temp_view(spark):
     base = "ddl_show_create_view_base"
     view = "ddl_show_create_view"
