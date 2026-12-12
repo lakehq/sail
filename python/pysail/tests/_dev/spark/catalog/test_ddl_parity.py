@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 
 def _delta_create_actions(path: Path) -> dict:
@@ -340,19 +340,32 @@ def test_delta_like_copies_configuration_and_enforces_checks(spark, managed_db, 
     assert spark.table(src).collect() == [(1,)]
 
 
-@pytest.mark.parametrize("by_path", [False, True])
-def test_delta_like_preserves_registered_source_protocol(spark, managed_db, tmp_path, by_path):
-    source, alias = f"{managed_db}.source", f"{managed_db}.alias"
+@pytest.mark.parametrize(
+    ("source_by_path", "target_by_path", "clause"),
+    [
+        (False, False, "USING delta"),
+        (False, True, "USING delta"),
+        (True, False, ""),
+        (True, False, "USING delta"),
+        (True, True, ""),
+    ],
+)
+def test_delta_like_preserves_source_protocol(spark, managed_db, tmp_path, source_by_path, target_by_path, clause):
     source_path = tmp_path / "warehouse" / "source"
     target_path = tmp_path / "warehouse" / "copy"
-    target = f"delta.`{target_path}`" if by_path else f"{managed_db}.copy"
+    source = f"delta.`{escape_sql_identifier(str(source_path))}`" if source_by_path else f"{managed_db}.source"
+    target = f"delta.`{escape_sql_identifier(str(target_path))}`" if target_by_path else f"{managed_db}.copy"
     spark.sql(
         f"CREATE TABLE {source} (id INT, p INT) USING delta PARTITIONED BY (p) COMMENT 'source' "
         "TBLPROPERTIES ('delta.minReaderVersion'='2', 'delta.minWriterVersion'='5', 'tag'='version')"
     )
     spark.sql(f"INSERT INTO {source} VALUES (1, 2)")
-    spark.sql(f"CREATE TABLE {alias} USING delta LOCATION '{_escape(source_path)}'")
-    spark.sql(f"CREATE TABLE {target} LIKE {alias} USING delta")
+    like_source = source
+    if not source_by_path:
+        like_source = f"{managed_db}.alias"
+        spark.sql(f"CREATE TABLE {like_source} USING delta LOCATION '{_escape(source_path)}'")
+    before = {p: p.read_bytes() for p in source_path.rglob("*") if p.is_file()}
+    spark.sql(f"CREATE TABLE {target} LIKE {like_source} {clause}")
     assert spark.table(target).collect() == []
     actions = _delta_create_actions(target_path)
     assert actions["protocol"] == {"minReaderVersion": 2, "minWriterVersion": 5}
@@ -361,9 +374,32 @@ def test_delta_like_preserves_registered_source_protocol(spark, managed_db, tmp_
     assert actions["metaData"]["configuration"] == {"tag": "version"}
     assert actions["metaData"]["id"] != _delta_create_actions(source_path)["metaData"]["id"]
     spark.sql(f"INSERT INTO {target} VALUES (3, 4)")
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {target} LIKE {alias} USING delta")
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {target} LIKE {like_source} {clause}")
     assert spark.table(target).collect() == [(3, 4)]
     assert spark.table(source).collect() == [(1, 2)]
+    assert {p: p.read_bytes() for p in source_path.rglob("*") if p.is_file()} == before
+
+
+def test_delta_like_missing_path_leaves_no_target(spark, managed_db, tmp_path):
+    source = tmp_path / "missing"
+    target = f"{managed_db}.copy"
+    with pytest.raises(Exception, match="(?i)not found"):
+        spark.sql(f"CREATE TABLE {target} LIKE delta.`{escape_sql_identifier(str(source))}`").collect()
+    assert not spark.catalog.tableExists(target)
+    assert not (tmp_path / "warehouse" / "copy").exists()
+    assert not source.exists()
+
+
+def test_delta_like_resolves_named_source_in_delta_namespace(spark, managed_db, tmp_path):
+    spark.sql(f"CREATE DATABASE delta LOCATION '{_escape(tmp_path / 'delta_db')}'")
+    try:
+        spark.sql("CREATE TABLE delta.named (id INT) USING parquet")
+        spark.sql(f"CREATE TABLE {managed_db}.copy LIKE delta.named")
+        ddl = spark.sql(f"SHOW CREATE TABLE {managed_db}.copy").first().createtab_stmt
+        assert "USING parquet" in ddl
+        assert spark.table(f"{managed_db}.copy").columns == ["id"]
+    finally:
+        spark.sql("DROP DATABASE delta CASCADE")
 
 
 def test_delta_like_from_file_table_inherits_user_properties(spark, managed_db, tmp_path):

@@ -1948,9 +1948,50 @@ async fn hydrate_show_create_definition(
     Ok(())
 }
 
+/// Resolve named sources through the catalog and path sources directly from the Delta log.
+pub async fn resolve_table_like_source(
+    ctx: &TaskContext,
+    manager: &CatalogManager,
+    source: &[String],
+) -> CatalogResult<TableKind> {
+    let Some(path) = manager.delta_table_path(source).await? else {
+        let mut status = manager.get_table_or_view(source).await?;
+        hydrate_table_definition(ctx, manager, &mut status).await?;
+        return Ok(status.kind);
+    };
+    let metadata = ctx
+        .extension::<DataSourceRegistry>()?
+        .get_lake_source("delta")?
+        .infer_table_metadata(ctx, path, None, None, TableMetadataRequest::Definition)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(CatalogObject::Table, path.to_string()))?;
+    // Apply the same field and property filtering as a registered table, without
+    // registering the source or granting the target ownership of its location.
+    let mut status = sail_common_datafusion::catalog::TableStatus {
+        catalog: None,
+        database: vec![],
+        name: path.to_string(),
+        catalog_metadata: vec![],
+        kind: TableKind::Table {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: Some(path.to_string()),
+            format: "delta".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            properties: vec![],
+            is_external: true,
+        },
+    };
+    apply_table_definition_metadata(&mut status, metadata);
+    Ok(status.kind)
+}
+
 /// Read the current definition for SHOW CREATE and CREATE TABLE LIKE. A path write can
 /// evolve the schema, partitioning or properties without updating the catalog's copy.
-pub async fn hydrate_table_definition(
+async fn hydrate_table_definition(
     ctx: &TaskContext,
     manager: &CatalogManager,
     status: &mut sail_common_datafusion::catalog::TableStatus,
@@ -1963,6 +2004,27 @@ pub async fn hydrate_table_definition(
         false,
     )
     .await
+}
+
+fn apply_table_definition_metadata(
+    status: &mut sail_common_datafusion::catalog::TableStatus,
+    mut metadata: LakeSourceMetadata,
+) {
+    if let TableKind::Table { comment, .. } = &mut status.kind {
+        // Keep catalog-only options. Other properties may have been removed
+        // in storage since catalog registration.
+        metadata
+            .properties
+            .retain(|(key, _)| !key.starts_with("option.") && !key.starts_with("__sail."));
+        *comment = metadata
+            .properties
+            .iter()
+            .position(|(key, _)| key == "comment")
+            .map(|index| metadata.properties.swap_remove(index).1);
+    }
+    sail_common_datafusion::lakesource::apply_lake_source_metadata_to_table_status(
+        status, metadata, true, false,
+    );
 }
 
 async fn hydrate_lakehouse_table_metadata(
@@ -2085,31 +2147,20 @@ async fn hydrate_lakehouse_table_metadata(
             .map(|(key, value)| (key.as_str(), value.as_str())),
     )
     .map(str::to_owned);
-    let Some(mut metadata) = lake_source
+    let Some(metadata) = lake_source
         .infer_table_metadata(ctx, location, Some(resolved.execution), pointer, request)
         .await
         .map_err(|e| CatalogError::External(e.to_string()))?
     else {
         return Ok(());
     };
-    if !use_iceberg_metadata || request == TableMetadataRequest::Definition {
-        let refresh_properties = request == TableMetadataRequest::Definition
-            || (matches!(request, TableMetadataRequest::Schema { extended: true })
-                && format.eq_ignore_ascii_case("delta"));
-        if request == TableMetadataRequest::Definition
-            && let TableKind::Table { comment, .. } = &mut table_status.kind
-        {
-            // Keep catalog-only options. Other properties may have been removed
-            // in storage since catalog registration.
-            metadata
-                .properties
-                .retain(|(key, _)| !key.starts_with("option.") && !key.starts_with("__sail."));
-            *comment = metadata
-                .properties
-                .iter()
-                .position(|(key, _)| key == "comment")
-                .map(|index| metadata.properties.swap_remove(index).1);
-        }
+    if request == TableMetadataRequest::Definition {
+        apply_table_definition_metadata(table_status, metadata);
+        return Ok(());
+    }
+    if !use_iceberg_metadata {
+        let refresh_properties = matches!(request, TableMetadataRequest::Schema { extended: true })
+            && format.eq_ignore_ascii_case("delta");
         sail_common_datafusion::lakesource::apply_lake_source_metadata_to_table_status(
             table_status,
             metadata,

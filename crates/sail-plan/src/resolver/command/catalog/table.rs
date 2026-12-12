@@ -150,11 +150,10 @@ impl PlanResolver<'_> {
 
         let manager = self.ctx.extension::<CatalogManager>()?;
         let source_ref: Vec<String> = source.into();
-        let mut source_status = manager.get_table_or_view(&source_ref).await?;
-        sail_catalog::command::hydrate_table_definition(
+        let source_kind = sail_catalog::command::resolve_table_like_source(
             &self.ctx.task_ctx(),
             &manager,
-            &mut source_status,
+            &source_ref,
         )
         .await?;
 
@@ -168,7 +167,7 @@ impl PlanResolver<'_> {
                 registry.get_data_source(&format)?;
             }
             format
-        } else if let Some(source_format) = source_status.kind.format() {
+        } else if let Some(source_format) = source_kind.format() {
             source_format.to_owned()
         } else {
             self.resolve_catalog_data_source_format(None)?
@@ -181,7 +180,7 @@ impl PlanResolver<'_> {
             source_partition_by,
             source_sort_by,
             source_bucket_by,
-        ) = match source_status.kind {
+        ) = match source_kind {
             TableKind::Table {
                 columns,
                 constraints,
