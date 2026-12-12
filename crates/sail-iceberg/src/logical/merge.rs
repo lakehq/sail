@@ -129,6 +129,11 @@ pub fn expand_merge_node(info: MergeInfo) -> Result<LogicalPlan> {
                 || target_presence_only,
             reserved_write_columns: &[
                 MERGE_ROW_INDEX_COLUMN,
+                "_file",
+                "_pos",
+                "_deleted",
+                "_spec_id",
+                "_partition",
                 crate::row_lineage::ROW_ID_COLUMN,
                 crate::row_lineage::LAST_UPDATED_SEQUENCE_COLUMN,
             ],

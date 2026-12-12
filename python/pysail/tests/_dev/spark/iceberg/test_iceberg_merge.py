@@ -381,20 +381,31 @@ def test_iceberg_merge_rejects_position_deletes_on_v1_table(spark, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "action",
+    ("column", "action"),
     [
-        "WHEN MATCHED THEN UPDATE SET typo = s.extra",
-        "WHEN NOT MATCHED THEN INSERT (id, typo) VALUES (s.id, s.extra)",
-        "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET typo = 1",
+        ("typo", "WHEN MATCHED THEN UPDATE SET typo = s.extra"),
+        ("typo", "WHEN NOT MATCHED THEN INSERT (id, typo) VALUES (s.id, s.extra)"),
+        ("typo", "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET typo = 1"),
+        ("EXTRA", "WHEN MATCHED THEN UPDATE SET EXTRA = s.extra"),
+        (
+            "extra",
+            "WHEN MATCHED THEN UPDATE SET extra = s.extra+7 "
+            "WHEN NOT MATCHED THEN INSERT (id, extra) VALUES (s.id, s.extra)",
+        ),
+        (
+            "extra",
+            "WHEN MATCHED THEN UPDATE SET extra = s.extra "
+            "WHEN NOT MATCHED THEN INSERT (id, extra) VALUES (s.id, DEFAULT)",
+        ),
     ],
 )
-def test_iceberg_merge_schema_evolution_rejects_unrelated_assignments(spark, tmp_path, action):
+def test_iceberg_merge_schema_evolution_rejects_unrelated_assignments(spark, tmp_path, column, action):
     name = "iceberg_merge_unrelated"
     try:
         spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
         spark.sql(f"INSERT INTO {name} VALUES (1)")  # noqa: S608
         before = _latest_metadata_path(tmp_path)
-        with pytest.raises(Exception, match="Cannot resolve MERGE target column `typo`"):
+        with pytest.raises(Exception, match=f"Cannot resolve MERGE target column `{column}`"):
             spark.sql(f"""
                 MERGE WITH SCHEMA EVOLUTION INTO {name} t
                 USING (SELECT 2 AS id, 7 AS extra) s ON t.id = s.id
@@ -405,7 +416,130 @@ def test_iceberg_merge_schema_evolution_rejects_unrelated_assignments(spark, tmp
         _drop_table(spark, name)
 
 
-@pytest.mark.parametrize("column", ["_row_id", "_LAST_UPDATED_SEQUENCE_NUMBER", "__sail_file_row_index"])
+@pytest.mark.parametrize("mode", ["merge-on-read", "copy-on-write"])
+@pytest.mark.parametrize(
+    "action",
+    [
+        "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *",
+        "WHEN MATCHED THEN UPDATE SET `#0` = s.`#0`, `#2` = s.`#2` "
+        "WHEN NOT MATCHED THEN INSERT (id, `#0`, `#2`) VALUES (s.id, s.`#0`, s.`#2`)",
+    ],
+)
+def test_iceberg_merge_schema_evolution_quoted_column_names(spark, tmp_path, mode, action):
+    name = "iceberg_merge_quoted"
+    try:
+        spark.sql(f"""
+            CREATE TABLE {name} (id INT, a INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}'
+            TBLPROPERTIES ('format-version'='2', 'write.merge.mode'='{mode}')
+        """)
+        spark.sql("INSERT INTO iceberg_merge_quoted VALUES (1, 2), (2, 4)")
+        for row_id in (1, 3):
+            spark.sql(f"""
+                MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                USING (SELECT {row_id} id, 3 `#0`, 5 `#2`) s ON t.id = s.id
+                {action}
+            """).collect()
+        assert spark.table(name).schema.names == ["id", "a", "#0", "#2"]
+        assert spark.sql("SELECT * FROM iceberg_merge_quoted ORDER BY id").collect() == [
+            (1, 2, 3, 5),
+            (2, 4, None, None),
+            (3, None, 3, 5),
+        ]
+        assert _find_latest_metadata(tmp_path)["last-column-id"] == 4
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize("mode", ["merge-on-read", "copy-on-write"])
+def test_iceberg_merge_schema_evolution_nested_assignment(spark, tmp_path, mode):
+    name = "iceberg_merge_nested_assignment"
+    try:
+        spark.sql(f"""
+            CREATE TABLE {name} (id INT, v STRUCT<a:INT,b:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'
+            TBLPROPERTIES ('format-version'='2', 'write.merge.mode'='{mode}')
+        """)
+        spark.sql("""
+            INSERT INTO iceberg_merge_nested_assignment VALUES
+                (1, named_struct('a',1,'b',8)), (2, NULL), (4, named_struct('a',7,'b',9))
+        """)
+        merge = """
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_nested_assignment t
+            USING (
+                SELECT id, named_struct('c',id*11,'d',id*12) v FROM VALUES (1),(2),(3) src(id)
+            ) s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET
+        """
+        before = _latest_metadata_path(tmp_path)
+        for invalid in ("v.c=s.v.d", "v.c=s.v.c+1", "v.c=s.v.c,v=s.v"):
+            with pytest.raises(Exception, match=r"Cannot resolve MERGE target column|Multiple assignments"):
+                spark.sql(merge + invalid).collect()
+            assert _latest_metadata_path(tmp_path) == before
+
+        spark.sql(merge + "v.c=s.v.c").collect()
+        assert spark.table(name).schema["v"].dataType.names == ["a", "b", "c"]
+        assert spark.table(name).orderBy("id").collect() == [
+            (1, (1, 8, 11)),
+            (2, (None, None, 22)),
+            (4, (7, 9, None)),
+        ]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize("mode", ["merge-on-read", "copy-on-write"])
+def test_iceberg_merge_schema_evolution_collection_structs(spark, tmp_path, mode):
+    name = "iceberg_merge_collection_structs"
+    try:
+        spark.sql(f"""
+            CREATE TABLE {name} (id INT, v ARRAY<STRUCT<a:INT,b:INT>>, w MAP<STRING,STRUCT<a:INT>>)
+            USING iceberg LOCATION '{_uri_sql(tmp_path)}'
+            TBLPROPERTIES ('format-version'='2', 'write.merge.mode'='{mode}')
+        """)
+        spark.sql("""
+            INSERT INTO iceberg_merge_collection_structs VALUES
+                (1, array(named_struct('a',1,'b',8)), map('k', named_struct('a',1))),
+                (2, array(named_struct('a',3,'b',9)), map('k', named_struct('a',3)))
+        """)
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_collection_structs t
+            USING (
+                SELECT id, array(named_struct('c',id*11,'a',5000000000L+id),NULL) v,
+                       map('k',named_struct('c',id*13,'a',id*2)) w
+                FROM VALUES (1),(3) src(id)
+            ) s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT *
+        """).collect()
+        assert spark.table(name).schema.simpleString() == (
+            "struct<id:int,v:array<struct<a:bigint,b:int,c:int>>,w:map<string,struct<a:int,c:int>>>"
+        )
+        assert spark.table(name).orderBy("id").collect() == [
+            (1, [(5000000001, None, 11), None], {"k": (2, 13)}),
+            (2, [(3, 9, None)], {"k": (3, None)}),
+            (3, [(5000000003, None, 33), None], {"k": (6, 39)}),
+        ]
+        metadata = _find_latest_metadata(tmp_path)
+        schema = next(s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"])
+        array, mapping = [field["type"] for field in schema["fields"][1:]]
+        assert [(f["name"], f["id"]) for f in array["element"]["fields"]] == [("a", 5), ("b", 6), ("c", 10)]
+        assert [(f["name"], f["id"]) for f in mapping["value"]["fields"]] == [("a", 9), ("c", 11)]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "_row_id",
+        "_LAST_UPDATED_SEQUENCE_NUMBER",
+        "__sail_file_row_index",
+        "_file",
+        "_pos",
+        "_deleted",
+        "_spec_id",
+        "_partition",
+    ],
+)
 def test_iceberg_merge_rejects_reserved_evolved_columns(spark, tmp_path, column):
     name = "iceberg_merge_reserved"
     try:
@@ -463,7 +597,15 @@ def test_iceberg_merge_schema_evolution_preserves_format_version(spark, tmp_path
         _drop_table(spark, name)
 
 
-def test_iceberg_merge_schema_evolution_checks_ambiguous_star_columns(spark, tmp_path):
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("44 AS score, 88 AS SCORE", (1, 44, 88)),
+        ("named_struct('a',44,'A',88) v", (1, (44, 88))),
+        ("array(named_struct('a',44,'A',88)) v", (1, [(44, 88)])),
+    ],
+)
+def test_iceberg_merge_schema_evolution_checks_ambiguous_star_columns(spark, tmp_path, source, expected):
     name = "iceberg_merge_case_sensitive_evolution"
     setting = "spark.sql.caseSensitive"
     original = spark.conf.get(setting)
@@ -473,7 +615,7 @@ def test_iceberg_merge_schema_evolution_checks_ambiguous_star_columns(spark, tmp
         before = _latest_metadata_path(tmp_path)
         merge = f"""
             MERGE WITH SCHEMA EVOLUTION INTO {name} t
-            USING (SELECT 1 AS id, 44 AS score, 88 AS SCORE) s ON t.id = s.id
+            USING (SELECT 1 AS id, {source}) s ON t.id = s.id
             WHEN MATCHED THEN UPDATE SET *
             WHEN NOT MATCHED THEN INSERT *
         """
@@ -485,7 +627,7 @@ def test_iceberg_merge_schema_evolution_checks_ambiguous_star_columns(spark, tmp
 
         spark.conf.set(setting, "true")
         spark.sql(merge).collect()
-        assert spark.table(name).collect() == [(1, 44, 88)]
+        assert spark.table(name).collect() == [expected]
     finally:
         spark.conf.set(setting, original)
         _drop_table(spark, name)

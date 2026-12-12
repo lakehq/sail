@@ -11,9 +11,10 @@ use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, plan_err,
 };
+use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource, UserDefinedLogicalNodeCore,
-    cast, col, lit, when,
+    Expr, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource,
+    UserDefinedLogicalNodeCore, cast, col, lit, when,
 };
 use educe::Educe;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
@@ -24,7 +25,9 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
+use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::check_constraints::apply_delta_check_constraint_filter;
@@ -91,6 +94,60 @@ fn align_row_level_value_inner(
 ) -> Result<(Expr, bool)> {
     if source_type == target_type {
         return Ok((value, false));
+    }
+
+    // Collection values replace the old collection as a whole. Align each element
+    // by name and fill missing fields with null, even for UPDATE SET *.
+    let collection = match (source_type, target_type) {
+        (
+            DataType::List(source) | DataType::LargeList(source),
+            DataType::List(target) | DataType::LargeList(target),
+        ) => Some((source, target, false)),
+        (DataType::Map(source, _), DataType::Map(target, _)) => {
+            match (source.data_type(), target.data_type()) {
+                (DataType::Struct(source), DataType::Struct(target))
+                    if source.len() == 2 && target.len() == 2 =>
+                {
+                    Some((&source[1], &target[1], true))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some((source, target, is_map)) = collection
+        && source.data_type().is_nested()
+        && source.data_type() != target.data_type()
+    {
+        let parameter = "__sail_value".to_string();
+        let variable = Expr::LambdaVariable(LambdaVariable::new(
+            parameter.clone(),
+            Some(Arc::clone(source)),
+        ));
+        let body = align_row_level_value(
+            variable,
+            source.data_type(),
+            target.data_type(),
+            case_sensitive,
+            StructFieldAlignment::FillMissingWithNull,
+            session_timezone_label,
+        )?;
+        let (function, params) = if is_map {
+            (
+                HigherOrderUDF::new_from_impl(TransformValues::new()),
+                vec!["__sail_key".to_string(), parameter],
+            )
+        } else {
+            (
+                HigherOrderUDF::new_from_impl(ArrayTransform::new()),
+                vec![parameter],
+            )
+        };
+        let transformed = Expr::HigherOrderFunction(HigherOrderFunction::new(
+            Arc::new(function),
+            vec![value, Expr::Lambda(Lambda::new(params, body))],
+        ));
+        return Ok((cast(transformed, target_type.clone()), false));
     }
 
     let (DataType::Struct(source_fields), DataType::Struct(target_fields)) =
@@ -260,26 +317,20 @@ fn evolve_row_level_data_type(
             }
             DataType::Struct(evolved_fields.into())
         }
-        (DataType::List(target_elem), DataType::List(source_elem)) if widen_types => {
-            if let Some(widened) =
-                widen_row_level_primitive_type(target_elem.data_type(), source_elem.data_type())
-            {
-                DataType::List(Arc::new(
-                    target_elem.as_ref().clone().with_data_type(widened),
-                ))
+        (
+            DataType::List(target_elem) | DataType::LargeList(target_elem),
+            DataType::List(source_elem) | DataType::LargeList(source_elem),
+        ) if widen_types => {
+            let element = Arc::new(evolve_row_level_field(
+                target_elem,
+                source_elem,
+                case_sensitive,
+                widen_types,
+            ));
+            if matches!(target_type, DataType::LargeList(_)) {
+                DataType::LargeList(element)
             } else {
-                target_type.clone()
-            }
-        }
-        (DataType::LargeList(target_elem), DataType::LargeList(source_elem)) if widen_types => {
-            if let Some(widened) =
-                widen_row_level_primitive_type(target_elem.data_type(), source_elem.data_type())
-            {
-                DataType::LargeList(Arc::new(
-                    target_elem.as_ref().clone().with_data_type(widened),
-                ))
-            } else {
-                target_type.clone()
+                DataType::List(element)
             }
         }
         (DataType::Map(target_entries, sorted), DataType::Map(source_entries, _))
@@ -289,12 +340,13 @@ fn evolve_row_level_data_type(
                 (target_entries.data_type(), source_entries.data_type())
                 && target_kv.len() == 2
                 && source_kv.len() == 2
-                && let Some(widened) = widen_row_level_primitive_type(
-                    target_kv[1].data_type(),
-                    source_kv[1].data_type(),
-                )
             {
-                let value_field = Arc::new(target_kv[1].as_ref().clone().with_data_type(widened));
+                let value_field = Arc::new(evolve_row_level_field(
+                    &target_kv[1],
+                    &source_kv[1],
+                    case_sensitive,
+                    widen_types,
+                ));
                 let entries_struct =
                     DataType::Struct(vec![Arc::clone(&target_kv[0]), value_field].into());
                 DataType::Map(
