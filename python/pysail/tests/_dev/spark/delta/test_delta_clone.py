@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import time
 import uuid
 
@@ -12,6 +13,7 @@ import pytest
 from pyspark.errors import PySparkException
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
+from pysail.tests._dev.spark.delta.utils import _assert_unchanged, _effective, _settings, _tree
 
 
 def _identifier(path):
@@ -246,6 +248,12 @@ def test_clone_version_as_of_and_timestamp_as_of(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {src_name}")
 
 
+def _set_commit_mtimes(path, *timestamps):
+    for version, millis in enumerate(timestamps):
+        ns = millis * 1_000_000
+        os.utime(path / "_delta_log" / f"{version:020d}.json", ns=(ns, ns))
+
+
 @pytest.mark.parametrize("in_commit_timestamps", [False, True], ids=["mtime", "ict"])
 def test_clone_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
     source = _identifier(tmp_path / "src")
@@ -259,7 +267,8 @@ def test_clone_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
     if in_commit_timestamps:
         latest = [a["commitInfo"] for a in _actions(tmp_path / "src") if "commitInfo" in a][-1]["inCommitTimestamp"]
     else:
-        latest = (tmp_path / "src" / "_delta_log" / f"{1:020d}.json").stat().st_mtime_ns // 1_000_000
+        latest = int(time.time()) * 1000
+        _set_commit_mtimes(tmp_path / "src", latest - 1000, latest)
 
     def timestamp(millis):
         return datetime.datetime.fromtimestamp(millis / 1000, tz=datetime.timezone.utc).isoformat()
@@ -272,6 +281,49 @@ def test_clone_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
         spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '{timestamp(latest + 1)}'").collect()
     assert _actions(dest_path) == before
     assert [r.id for r in spark.sql(f"SELECT id FROM {dest} ORDER BY id").collect()] == [1, 2]
+
+
+def test_clone_adjusts_equal_commit_mtimes(spark, tmp_path):
+    source_path = tmp_path / "src"
+    source = _identifier(source_path)
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA TBLPROPERTIES ('delta.enableInCommitTimestamps'='false')")
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    spark.sql(f"INSERT INTO {source} VALUES (2)")
+    millis = int(time.time()) * 1000
+    _set_commit_mtimes(source_path, millis - 1000, millis, millis)
+    for offset, expected in [(0, [1]), (1, [1, 2])]:
+        dest = _identifier(tmp_path / f"dest_{offset}")
+        ts = datetime.datetime.fromtimestamp((millis + offset) / 1000, tz=datetime.timezone.utc).isoformat()
+        spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '{ts}'")
+        assert [r.id for r in spark.table(dest).orderBy("id").collect()] == expected
+
+
+def test_clone_historical_source_checks_latest_retention(spark, tmp_path):
+    source_path = tmp_path / "src"
+    source = _identifier(source_path)
+    dest = _identifier(tmp_path / "dest")
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA TBLPROPERTIES ('delta.enableInCommitTimestamps'='false')")
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    spark.sql(f"ALTER TABLE {source} SET TBLPROPERTIES ('delta.deletedFileRetentionDuration'='interval 1 day')")
+    millis = (int(time.time()) - 2 * 86400) * 1000
+    _set_commit_mtimes(source_path, millis - 1000, millis, millis + 1000)
+
+    ts = datetime.datetime.fromtimestamp(millis / 1000, tz=datetime.timezone.utc).isoformat()
+    for spec in ("VERSION AS OF 1", f"TIMESTAMP AS OF '{ts}'"):
+        with pytest.raises(
+            PySparkException, match="DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION"
+        ):
+            spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} {spec}").collect()
+        assert not (tmp_path / "dest").exists()
+
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 2")
+    assert [r.id for r in spark.table(dest).collect()] == [1]
+    with _settings(
+        spark, **{"spark.databricks.delta.vacuum.enforceTimeTravelWithinDeletedFileRetentionDuration": "false"}
+    ):
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} VERSION AS OF 1")
+    assert "delta.deletedFileRetentionDuration" not in _effective(tmp_path / "dest", "metaData")["configuration"]
+    assert [r.id for r in spark.table(dest).collect()] == [1]
 
 
 def test_clone_tblproperties_overrides(spark, tmp_path):
@@ -393,6 +445,69 @@ def test_clone_rejects_invalid_overrides_before_publication(spark, tmp_path, key
     with pytest.raises(PySparkException, match=r"(?i)(property|configuration)"):
         spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('{key}' = '{value}')").collect()
     assert not (tmp_path / "dest").exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "error"),
+    [
+        ("__sail.catalog.table", "fake", "reserved"),
+        ("is_managed_location", "true", "reserved"),
+        ("option.is_managed_location", "true", "reserved"),
+        ("delta.constraints.positive", "id > 0", "DELTA_ADD_CONSTRAINTS"),
+        ("delta.dataSkippingStatsColumns", "absent", "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA"),
+    ],
+)
+def test_clone_rejects_unsafe_catalog_properties(spark, tmp_path, key, value, error):
+    source = _identifier(tmp_path / "src")
+    dest = f"clone_{uuid.uuid4().hex}"
+    dest_path = tmp_path / "dest"
+    location = escape_sql_string_literal(str(dest_path))
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    spark.sql(f"INSERT INTO {source} VALUES (-1)")
+    properties = f"TBLPROPERTIES ('{key}' = '{value}')"
+    try:
+        with _settings(spark, **{"spark.databricks.delta.allowArbitraryProperties.enabled": "true"}):
+            with pytest.raises(PySparkException, match=error):
+                spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} {properties} LOCATION '{location}'").collect()
+            assert not spark.catalog.tableExists(dest)
+            assert not dest_path.exists()
+
+            spark.sql(f"CREATE TABLE {dest} (id INT) USING DELTA LOCATION '{location}'")
+            spark.sql(f"INSERT INTO {dest} VALUES (2)")
+            rows, schema, before = spark.table(dest).collect(), spark.table(dest).schema, _tree(dest_path)
+            with pytest.raises(PySparkException, match=error):
+                spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} {properties}").collect()
+            _assert_unchanged(spark, dest, dest_path, before, rows, schema)
+        spark.sql(f"INSERT INTO {dest} VALUES (3)")
+        assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [2, 3]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dest}")
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/stats/StatsCollectionSuite.scala#L505-L635
+def test_clone_stats_columns_use_logical_schema(spark, tmp_path):
+    source = _identifier(tmp_path / "src")
+    dest = _identifier(tmp_path / "dest")
+    spark.sql(
+        f"CREATE TABLE {source} (id INT, s STRUCT<x:INT, b:BOOLEAN>, b BOOLEAN, p INT) "
+        "USING DELTA PARTITIONED BY (p) TBLPROPERTIES ('delta.columnMapping.mode'='name')"
+    )
+    statement = f"CREATE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES"
+    for columns, error in [
+        ("s.missing", "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA"),
+        ("id.x", "DELTA_COLUMN_PATH_NOT_NESTED"),
+        ("p", "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_PARTITIONED_COLUMN"),
+        ("b", "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE"),
+        ("s,s.x", "DELTA_DUPLICATE_DATA_SKIPPING_COLUMNS"),
+    ]:
+        with pytest.raises(PySparkException, match=error):
+            spark.sql(f"{statement} ('delta.dataSkippingStatsColumns'='{columns}')").collect()
+        assert not (tmp_path / "dest").exists()
+
+    spark.sql(f"{statement} ('delta.dataSkippingStatsColumns'='ID,S.X,s.b')")
+    assert _effective(tmp_path / "dest", "metaData")["configuration"]["delta.dataSkippingStatsColumns"] == "ID,S.X,s.b"
+    spark.sql(f"INSERT INTO {dest} VALUES (1, named_struct('x', 2, 'b', true), false, 4)")
+    assert [tuple(r) for r in spark.sql(f"SELECT id, s.x, s.b, b, p FROM {dest}").collect()] == [(1, 2, True, False, 4)]
 
 
 def test_clone_refresh_keeps_assigned_column_ids(spark, tmp_path):

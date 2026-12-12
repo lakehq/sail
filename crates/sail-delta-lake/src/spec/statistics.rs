@@ -22,7 +22,7 @@ use crate::spec::fields::{
     STATS_FIELD_NUM_RECORDS, STATS_FIELD_TIGHT_BOUNDS,
 };
 use crate::spec::{
-    ColumnMappingMode, ColumnName, DataSkippingNumIndexedCols, DataType, DeltaResult,
+    ColumnMappingMode, ColumnName, DataSkippingNumIndexedCols, DataType, DeltaResult, Metadata,
     PrimitiveType, Schema, StructField, StructType, TableProperties,
 };
 
@@ -564,6 +564,75 @@ impl<'s> BaseStatsSelector<'_, 's> {
         }
         result
     }
+}
+
+// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/stats/StatisticsCollection.scala#L514-L623
+pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
+    let Some(value) = metadata
+        .configuration()
+        .get("delta.dataSkippingStatsColumns")
+    else {
+        return Ok(());
+    };
+    let schema = DataType::from(metadata.parse_schema()?);
+    let mut columns = ColumnName::parse_column_name_list(value)?;
+    for column in &columns {
+        if let [name] = column.path()
+            && metadata
+                .partition_columns()
+                .iter()
+                .any(|p| spark_case_insensitive_name_eq(p, name))
+        {
+            return Err(DeltaTableError::generic(format!(
+                "[DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_PARTITIONED_COLUMN] Data skipping is not supported for partition column '{name}'"
+            )));
+        }
+        let mut ty = &schema;
+        if column.is_empty() {
+            return Err(DeltaTableError::generic(
+                "Empty column in delta.dataSkippingStatsColumns",
+            ));
+        }
+        for part in column.path() {
+            let DataType::Struct(fields) = ty else {
+                return Err(DeltaTableError::generic(format!(
+                    "[DELTA_COLUMN_PATH_NOT_NESTED] Expected a nested field while resolving '{}'",
+                    column.join(".")
+                )));
+            };
+            let Some(field) = fields
+                .fields()
+                .find(|f| spark_case_insensitive_name_eq(f.name(), part))
+            else {
+                return Err(DeltaTableError::generic(format!(
+                    "[DELTA_COLUMN_NOT_FOUND_IN_SCHEMA] Couldn't find column '{}' in the table schema",
+                    column.join(".")
+                )));
+            };
+            ty = field.data_type();
+        }
+        // Struct children can contribute null counts even when they have no min/max.
+        if column.len() == 1
+            && !matches!(ty, DataType::Struct(_))
+            && !is_skipping_eligible_datatype(ty, true)
+        {
+            return Err(DeltaTableError::generic(format!(
+                "[DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE] Data skipping is not supported for column '{}' of type {ty}",
+                column.join(".")
+            )));
+        }
+    }
+    // A struct selects its entire subtree, so an explicit child would be counted twice.
+    columns.sort_unstable();
+    for [parent, child] in columns.array_windows() {
+        if child.starts_with(parent) {
+            return Err(DeltaTableError::generic(format!(
+                "[DELTA_DUPLICATE_DATA_SKIPPING_COLUMNS] Duplicate data skipping column '{}'",
+                child.join(".")
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn base_stats_schema(

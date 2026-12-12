@@ -7,8 +7,11 @@ use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
 use futures::TryStreamExt;
 use object_store::path::Path;
 use sail_common::spec::CreateTableMode;
-use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
+use sail_common_datafusion::catalog::delta::{
+    is_delta_coordinated_property, is_user_forbidden_reserved_delta_property,
+};
 use sail_common_datafusion::catalog::identity_partition_fields;
+use sail_common_datafusion::datasource::CATALOG_TABLE_OPTION;
 use sail_common_datafusion::lakesource::{
     CloneMetrics, LakeSourceClone, LakeSourceCloneOptions, LakeSourceMetadata,
 };
@@ -18,16 +21,19 @@ use url::Url;
 use crate::DeltaTableError;
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::schema::column_mapping_mode;
-use crate::schema::manager::{protocol_for_existing_table, strip_protocol_properties};
+use crate::schema::manager::{
+    is_check_constraint_property, protocol_for_existing_table, strip_protocol_properties,
+};
 use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
+use crate::spec::statistics::validate_stats_columns;
 use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
 use crate::spec::{
     CLUSTERING_DOMAIN_NAME, CommitAction, DeletionVectorDescriptor, DeltaOperation, StorageType,
     update_materialized_row_tracking_column_names,
 };
 use crate::table::{
-    create_logstore_with_object_store, open_table_with_object_store_and_table_config,
-    resolve_timestamp_as_of,
+    DeltaTable, create_logstore_with_object_store, find_commit_for_timestamp,
+    open_table_with_object_store_and_table_config, parse_timestamp_as_of,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
@@ -81,6 +87,35 @@ fn validate_snapshot(snapshot: &DeltaSnapshot) -> Result<()> {
         return not_impl_err!("SHALLOW CLONE of catalog-coordinated Delta tables");
     }
     Ok(())
+}
+
+// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/SnapshotManagement.scala#L1648-L1682
+async fn load_clone_version(ctx: &TaskContext, table: &mut DeltaTable, version: i64) -> Result<()> {
+    let latest = table.snapshot()?;
+    if !(0..=latest.version()).contains(&version) {
+        return plan_err!("SHALLOW CLONE source version {version} does not exist");
+    }
+    if version == latest.version() {
+        return Ok(());
+    }
+    if crate::options::session_bool(
+        ctx.session_config(),
+        "spark.databricks.delta.vacuum.enforceTimeTravelWithinDeletedFileRetentionDuration",
+        true,
+    )? {
+        let retention = latest.table_properties().deleted_file_retention_duration();
+        let millis = i64::try_from(retention.as_millis()).map_err(external)?;
+        if table.get_version_timestamp(version).await?
+            < chrono::Utc::now().timestamp_millis() - millis
+        {
+            return plan_err!(
+                "[DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION] Cannot time travel beyond delta.deletedFileRetentionDuration ({} HOURS)",
+                retention.as_secs() / 3600
+            );
+        }
+    }
+    table.load_version(version).await?;
+    validate_snapshot(table.snapshot()?)
 }
 
 fn format_delta_absolute_url(url: &Url) -> String {
@@ -245,18 +280,27 @@ pub(crate) async fn prepare(
     .await?;
     validate_snapshot(source_table.snapshot()?)?;
     if let Some(version) = options.version_as_of {
-        if !(0..=source_table.snapshot()?.version()).contains(&version) {
-            return plan_err!("SHALLOW CLONE source version {version} does not exist");
-        }
-        source_table.load_version(version).await?;
+        load_clone_version(ctx, &mut source_table, version).await?;
     } else if let Some(timestamp) = options.timestamp_as_of.as_deref() {
-        let version = resolve_timestamp_as_of(&mut source_table, timestamp, false).await?;
-        source_table.load_version(version).await?;
+        let datetime = parse_timestamp_as_of(timestamp)?;
+        let (version, commit_millis) =
+            match find_commit_for_timestamp(&mut source_table, datetime).await {
+                Ok(commit) => commit,
+                Err(DeltaTableError::MissingVersion) => {
+                    return plan_err!(
+                        "No version of the Delta table exists at or before timestamp {timestamp}"
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            };
+        if source_table.version() == Some(version) && datetime.timestamp_millis() > commit_millis {
+            return plan_err!(
+                "[DELTA_TIMESTAMP_GREATER_THAN_COMMIT] Timestamp {timestamp} is after the table's latest version ({version})"
+            );
+        }
+        load_clone_version(ctx, &mut source_table, version).await?;
     }
     let source = source_table.snapshot()?;
-    if options.version_as_of.is_some() || options.timestamp_as_of.is_some() {
-        validate_snapshot(source)?;
-    }
 
     let mut metadata = source
         .metadata()
@@ -269,6 +313,11 @@ pub(crate) async fn prepare(
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect::<Vec<_>>();
         for (key, _) in &pairs {
+            if is_check_constraint_property(key) {
+                return plan_err!(
+                    "[DELTA_ADD_CONSTRAINTS] Please use ALTER TABLE ADD CONSTRAINT to add CHECK constraints. Invalid property: {key}"
+                );
+            }
             if [
                 "delta.columnMapping.maxColumnId",
                 "delta.inCommitTimestampEnablementVersion",
@@ -288,6 +337,17 @@ pub(crate) async fn prepare(
         }
         metadata = metadata.with_configuration(configuration);
     }
+
+    if let Some(key) = metadata.configuration().keys().find(|key| {
+        is_user_forbidden_reserved_delta_property(key)
+            || key
+                .strip_prefix("option.")
+                .unwrap_or(key)
+                .eq_ignore_ascii_case(CATALOG_TABLE_OPTION)
+    }) {
+        return plan_err!("Cannot set reserved table property '{key}'");
+    }
+    validate_stats_columns(&metadata)?;
 
     let source_cm = column_mapping_mode(source.metadata().configuration());
     let target_cm = column_mapping_mode(metadata.configuration());

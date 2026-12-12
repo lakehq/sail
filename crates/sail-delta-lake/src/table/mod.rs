@@ -1642,14 +1642,14 @@ fn refresh_catalog_delta_map_entries(catalog_entries: &Field, snapshot_entries: 
     }
 }
 
-/// Resolve a timestamp against the latest snapshot before loading historical data.
-pub(crate) async fn resolve_timestamp_as_of(
+/// Loads the latest version of the table that was committed at or before the timestamp.
+async fn load_table_as_of_timestamp(
     table: &mut DeltaTable,
     timestamp: &str,
-    allow_after_latest: bool,
-) -> Result<i64> {
+    original_require_files: bool,
+) -> Result<()> {
     let datetime = parse_timestamp_as_of(timestamp)?;
-    let target_version = find_version_for_timestamp(table, datetime)
+    let (target_version, _) = find_commit_for_timestamp(table, datetime)
         .await
         .map_err(|e| {
             if matches!(e, DeltaTableError::MissingVersion) {
@@ -1660,24 +1660,6 @@ pub(crate) async fn resolve_timestamp_as_of(
                 e
             }
         })?;
-    if !allow_after_latest
-        && table.version() == Some(target_version)
-        && datetime.timestamp_millis() > table.get_version_timestamp(target_version).await?
-    {
-        return datafusion_common::plan_err!(
-            "[DELTA_TIMESTAMP_GREATER_THAN_COMMIT] Timestamp {timestamp} is after the table's latest version ({target_version})"
-        );
-    }
-    Ok(target_version)
-}
-
-/// Loads the latest version of the table that was committed at or before the timestamp.
-async fn load_table_as_of_timestamp(
-    table: &mut DeltaTable,
-    timestamp: &str,
-    original_require_files: bool,
-) -> Result<()> {
-    let target_version = resolve_timestamp_as_of(table, timestamp, true).await?;
     let mut trimmed = false;
     if let Some(commits) = table.config.catalog_managed_commits.as_mut() {
         let prev_len = commits.commits.len();
@@ -1703,16 +1685,8 @@ async fn load_table_as_of_timestamp(
     Ok(())
 }
 
-/// Finds the latest version of the table that was committed at or before a given timestamp.
-async fn find_version_for_timestamp(
-    table: &mut DeltaTable,
-    datetime: DateTime<Utc>,
-) -> DeltaResult<i64> {
-    Ok(find_commit_for_timestamp(table, datetime).await?.0)
-}
-
-/// Returns the version and effective commit time in milliseconds.
-async fn find_commit_for_timestamp(
+/// Returns the version and effective time in milliseconds of the latest commit at or before the timestamp.
+pub(crate) async fn find_commit_for_timestamp(
     table: &mut DeltaTable,
     datetime: DateTime<Utc>,
 ) -> DeltaResult<(i64, i64)> {
