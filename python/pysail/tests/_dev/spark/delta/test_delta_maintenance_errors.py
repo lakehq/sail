@@ -276,7 +276,7 @@ def test_clone_destination_modes(spark, semantic_table, tmp_path, destination_ki
 @pytest.mark.parametrize("destination_kind", ["missing", "delta", "parquet", "self"])
 @pytest.mark.parametrize(
     "clause",
-    ["VERSION AS OF 99", "TIMESTAMP AS OF '2020-01-01'"],
+    ["VERSION AS OF 99", "VERSION AS OF -1", "TIMESTAMP AS OF '2020-01-01'"],
 )
 def test_historical_clone_protects_both_tables(spark, semantic_table, tmp_path, destination_kind, clause):
     name, source = semantic_table

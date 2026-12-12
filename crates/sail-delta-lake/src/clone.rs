@@ -137,41 +137,6 @@ fn resolve_shallow_dv(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DvIdentity {
-    storage: String,
-    offset: Option<i32>,
-    size_in_bytes: i32,
-    cardinality: i64,
-}
-
-fn dv_identity(root: &Url, dv: Option<&DeletionVectorDescriptor>) -> Result<Option<DvIdentity>> {
-    let Some(dv) = dv else {
-        return Ok(None);
-    };
-    let storage = match dv.storage_type {
-        StorageType::Inline => format!("i:{}", dv.path_or_inline_dv),
-        StorageType::UuidRelativePath | StorageType::AbsolutePath => {
-            let url = resolve_dv_absolute_path(root, dv)
-                .map_err(external)?
-                .ok_or_else(|| DataFusionError::Plan("missing deletion vector path".into()))?;
-            let url = if url.scheme() == "file" {
-                Url::from_file_path(canonical_local_path(&url)?)
-                    .map_err(|_| DataFusionError::Plan("invalid local Delta path".into()))?
-            } else {
-                url
-            };
-            format!("p:{url}")
-        }
-    };
-    Ok(Some(DvIdentity {
-        storage,
-        offset: dv.offset,
-        size_in_bytes: dv.size_in_bytes,
-        cardinality: dv.cardinality,
-    }))
-}
-
 pub(crate) async fn prepare(
     ctx: &TaskContext,
     source: futures::future::BoxFuture<'_, Result<String>>,
@@ -278,13 +243,19 @@ pub(crate) async fn prepare(
         DeltaSnapshotConfig::default(),
     )
     .await?;
+    validate_snapshot(source_table.snapshot()?)?;
     if let Some(version) = options.version_as_of {
+        if !(0..=source_table.snapshot()?.version()).contains(&version) {
+            return plan_err!("SHALLOW CLONE source version {version} does not exist");
+        }
         source_table.load_version(version).await?;
     } else if let Some(timestamp) = options.timestamp_as_of.as_deref() {
         load_table_as_of_timestamp(&mut source_table, timestamp, true).await?;
     }
     let source = source_table.snapshot()?;
-    validate_snapshot(source)?;
+    if options.version_as_of.is_some() || options.timestamp_as_of.is_some() {
+        validate_snapshot(source)?;
+    }
 
     let mut metadata = source
         .metadata()
@@ -368,7 +339,10 @@ pub(crate) async fn prepare(
     let mut remaining = HashMap::new();
     for add in old.iter().flat_map(|s| s.adds()) {
         let url = data_file_url(&destination_url, &add.path)?;
-        let dv_id = dv_identity(&destination_url, add.deletion_vector.as_ref())?;
+        let dv_id = add
+            .deletion_vector
+            .as_ref()
+            .map(DeletionVectorDescriptor::unique_id);
         if remaining.insert((url, dv_id), add).is_some() {
             return plan_err!(
                 "SHALLOW CLONE destination has multiple entries for the same data file"
@@ -405,7 +379,10 @@ pub(crate) async fn prepare(
                 dv,
             )?);
         }
-        let dv_id = dv_identity(&destination_url, add.deletion_vector.as_ref())?;
+        let dv_id = add
+            .deletion_vector
+            .as_ref()
+            .map(DeletionVectorDescriptor::unique_id);
         let key = (absolute.clone(), dv_id);
         if !seen.insert(key.clone()) {
             return plan_err!("SHALLOW CLONE source has multiple entries for the same data file");
