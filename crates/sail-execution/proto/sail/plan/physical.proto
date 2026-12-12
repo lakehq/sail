@@ -246,7 +246,9 @@ message HigherOrderUdf {
   }
 }
 
-message CoalesceLazyUdf {}
+message CoalesceLazyUdf {
+  map<string, string> return_metadata = 1;
+}
 
 message SparkMapZipWithUdf {
   bool ansi_mode = 1;

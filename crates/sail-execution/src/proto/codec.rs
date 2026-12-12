@@ -12464,6 +12464,78 @@ mod tests {
         )
     }
 
+    #[test]
+    fn test_round_trip_distributed_coalesce_lazy_with_metadata() -> Result<()> {
+        use std::collections::{BTreeMap, HashMap};
+
+        use datafusion::arrow::array::{ArrayRef, FixedSizeBinaryArray};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::common::DFSchema;
+        use datafusion::logical_expr::ExprSchemable;
+        use datafusion::logical_expr::execution_props::ExecutionProps;
+        use datafusion::physical_expr::create_physical_expr;
+        use sail_common_datafusion::uuid::{UUID_EXTENSION_NAME, UUID_METADATA_KEY};
+        use sail_function::scalar::conditional::coalesce_lazy::CoalesceLazy;
+
+        let uuid_meta = BTreeMap::from([(
+            UUID_METADATA_KEY.to_string(),
+            UUID_EXTENSION_NAME.to_string(),
+        )]);
+        let field_meta = HashMap::from([(
+            UUID_METADATA_KEY.to_string(),
+            UUID_EXTENSION_NAME.to_string(),
+        )]);
+        let fields = vec![
+            Field::new("a", DataType::FixedSizeBinary(16), true).with_metadata(field_meta.clone()),
+            Field::new("b", DataType::FixedSizeBinary(16), true).with_metadata(field_meta.clone()),
+        ];
+        let schema = Arc::new(Schema::new(fields.clone()));
+        let dfschema = DFSchema::from_unqualified_fields(fields.into(), HashMap::new())?;
+        let logical = CoalesceLazy::call_with_metadata(
+            vec![
+                datafusion::logical_expr::col("a"),
+                datafusion::logical_expr::col("b"),
+            ],
+            uuid_meta.clone(),
+        )?;
+        let (_, logical_field) = logical.to_field(&dfschema)?;
+        assert_eq!(logical_field.metadata(), &field_meta);
+
+        let physical = create_physical_expr(
+            &logical,
+            &dfschema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )?;
+        let physical_field = physical.return_field(schema.as_ref())?;
+        assert_eq!(physical_field.metadata(), &field_meta);
+
+        let decoded = round_trip_expr(&physical, schema.as_ref())?;
+        let hof = as_hof(&decoded)?;
+        let udf_any = hof.fun().inner().as_ref() as &dyn std::any::Any;
+        let decoded_udf = udf_any
+            .downcast_ref::<CoalesceLazy>()
+            .ok_or_else(|| plan_datafusion_err!("decoded HOF should be CoalesceLazy"))?;
+        assert_eq!(decoded_udf.return_metadata(), Some(&uuid_meta));
+        assert_eq!(decoded_udf, &CoalesceLazy::with_metadata(uuid_meta));
+        assert_eq!(decoded.return_field(schema.as_ref())?, physical_field);
+
+        let a_array: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some([1_u8; 16].as_slice()), None, None].into_iter(),
+            16,
+        )?);
+        let b_array: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [
+                Some([2_u8; 16].as_slice()),
+                Some([3_u8; 16].as_slice()),
+                None,
+            ]
+            .into_iter(),
+            16,
+        )?);
+        assert_same_result(&physical, &decoded, schema, vec![a_array, b_array])
+    }
+
     /// A right-only comparator routed to `ArraySort::new_swapped()`. Proves
     /// the `swapped` flag survives encode/decode.
     #[test]

@@ -8,7 +8,7 @@ use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::format_state_name;
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDFImpl, Signature, TypeSignature, Volatility,
+    Accumulator, AggregateUDFImpl, Expr, Signature, TypeSignature, Volatility,
 };
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, internal_err, plan_err};
 
@@ -79,6 +79,28 @@ impl CountMinSketch {
     pub fn validate_config(eps: f64, confidence: f64) -> Result<()> {
         CountMinSketchState::validate_dimensions(eps, confidence).map(|_| ())
     }
+
+    pub fn try_bind_args(&self, args: &[Expr]) -> Option<Self> {
+        if self.config.is_some() {
+            return None;
+        }
+        let [_value, eps_expr, conf_expr, seed_expr] = args else {
+            return None;
+        };
+        let Expr::Literal(ScalarValue::Float64(Some(eps)), _) = eps_expr else {
+            return None;
+        };
+        let Expr::Literal(ScalarValue::Float64(Some(confidence)), _) = conf_expr else {
+            return None;
+        };
+        let seed = match seed_expr {
+            Expr::Literal(ScalarValue::Int32(Some(seed)), _) => *seed,
+            Expr::Literal(ScalarValue::Int64(Some(seed)), _) => *seed as i32,
+            _ => return None,
+        };
+        Self::validate_config(*eps, *confidence).ok()?;
+        Some(Self::with_config(*eps, *confidence, seed))
+    }
 }
 
 impl AggregateUDFImpl for CountMinSketch {
@@ -95,8 +117,7 @@ impl AggregateUDFImpl for CountMinSketch {
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
-        let arg_types: Vec<DataType> = arg_fields.iter().map(|f| f.data_type().clone()).collect();
-        validate_count_min_sketch_types(&arg_types)?;
+        validate_count_min_sketch_types(arg_fields)?;
         Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
     }
 
@@ -176,15 +197,15 @@ impl Accumulator for CountMinSketchAccumulator {
     }
 }
 
-fn validate_count_min_sketch_types(arg_types: &[DataType]) -> Result<()> {
-    let [input, eps, confidence, seed] = arg_types else {
+fn validate_count_min_sketch_types(arg_fields: &[FieldRef]) -> Result<()> {
+    let [input, eps, confidence, seed] = arg_fields else {
         return Err(invalid_arg_count_exec_err(
             "count_min_sketch",
             (4, 4),
-            arg_types.len(),
+            arg_fields.len(),
         ));
     };
-    match input {
+    match input.data_type() {
         DataType::Int8
         | DataType::Int16
         | DataType::Int32
@@ -202,16 +223,23 @@ fn validate_count_min_sketch_types(arg_types: &[DataType]) -> Result<()> {
             ));
         }
     }
-    if !matches!(eps, DataType::Float64) {
-        return exec_err!("count_min_sketch requires a double eps argument, got {eps}");
-    }
-    if !matches!(confidence, DataType::Float64) {
+    if !matches!(eps.data_type(), DataType::Float64) {
         return exec_err!(
-            "count_min_sketch requires a double confidence argument, got {confidence}"
+            "count_min_sketch requires a double eps argument, got {}",
+            eps.data_type()
         );
     }
-    if !matches!(seed, DataType::Int32 | DataType::Int64) {
-        return exec_err!("count_min_sketch requires an integer seed argument, got {seed}");
+    if !matches!(confidence.data_type(), DataType::Float64) {
+        return exec_err!(
+            "count_min_sketch requires a double confidence argument, got {}",
+            confidence.data_type()
+        );
+    }
+    if !matches!(seed.data_type(), DataType::Int32 | DataType::Int64) {
+        return exec_err!(
+            "count_min_sketch requires an integer seed argument, got {}",
+            seed.data_type()
+        );
     }
     Ok(())
 }

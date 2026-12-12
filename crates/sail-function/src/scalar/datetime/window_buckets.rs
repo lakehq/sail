@@ -62,21 +62,19 @@ impl ScalarUDFImpl for WindowBuckets {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let tz = match args.arg_fields {
-            [field] => match field.data_type() {
-                DataType::Timestamp(TimeUnit::Microsecond, tz) => tz.clone(),
-                other => {
-                    return plan_err!(
-                        "window_buckets expects a single Timestamp(Microsecond, *) argument, got [{other:?}]"
-                    );
-                }
-            },
-            other => {
-                let types = other.iter().map(|f| f.data_type()).collect::<Vec<_>>();
-                return plan_err!(
-                    "window_buckets expects a single Timestamp(Microsecond, *) argument, got {types:?}"
-                );
-            }
+        let tz = if let [field] = args.arg_fields
+            && let DataType::Timestamp(TimeUnit::Microsecond, tz) = field.data_type()
+        {
+            tz.clone()
+        } else {
+            let types = args
+                .arg_fields
+                .iter()
+                .map(|f| f.data_type())
+                .collect::<Vec<_>>();
+            return plan_err!(
+                "window_buckets expects a single Timestamp(Microsecond, *) argument, got {types:?}"
+            );
         };
         let field_type = DataType::Timestamp(TimeUnit::Microsecond, tz);
         let item = DataType::Struct(Fields::from(vec![

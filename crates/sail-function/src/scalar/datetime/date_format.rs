@@ -45,9 +45,8 @@ impl DateFormat {
 
     pub fn new_nullable(session_timezone: Arc<str>) -> Self {
         Self {
-            session_timezone,
             nullable: true,
-            signature: Signature::variadic_any(Volatility::Immutable),
+            ..Self::new(session_timezone)
         }
     }
 

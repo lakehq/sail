@@ -14,7 +14,6 @@ use datafusion_expr::{
 };
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
-use sail_function::sketch::DEFAULT_HLL_LG_CONFIG_K as DEFAULT_LG_CONFIG_K;
 
 use crate::nested_cast::rewrite_plan_casts;
 
@@ -103,48 +102,15 @@ fn is_unbound_sketch_udaf(func: &AggregateUDF) -> bool {
 }
 
 fn bind_sketch_udaf(func: &AggregateUDF, args: &[Expr]) -> Option<Arc<AggregateUDF>> {
-    if let Some(udaf) = func.inner().downcast_ref::<CountMinSketch>()
-        && udaf.config().is_none()
-    {
-        let [_value, eps_expr, conf_expr, seed_expr] = args else {
-            return None;
-        };
-        let Expr::Literal(ScalarValue::Float64(Some(eps)), _) = eps_expr else {
-            return None;
-        };
-        let Expr::Literal(ScalarValue::Float64(Some(confidence)), _) = conf_expr else {
-            return None;
-        };
-        let seed = match seed_expr {
-            Expr::Literal(ScalarValue::Int32(Some(seed)), _) => *seed,
-            Expr::Literal(ScalarValue::Int64(Some(seed)), _) => *seed as i32,
-            _ => return None,
-        };
-        CountMinSketch::validate_config(*eps, *confidence).ok()?;
-        return Some(Arc::new(AggregateUDF::from(CountMinSketch::with_config(
-            *eps,
-            *confidence,
-            seed,
-        ))));
+    if let Some(udaf) = func.inner().downcast_ref::<CountMinSketch>() {
+        return udaf
+            .try_bind_args(args)
+            .map(|bound| Arc::new(AggregateUDF::from(bound)));
     }
-    if let Some(udaf) = func.inner().downcast_ref::<HllSketchAgg>()
-        && udaf.lg_config_k().is_none()
-    {
-        let lg_config_k = match args {
-            [_value] => HllSketchAgg::validate_lg_config_k(DEFAULT_LG_CONFIG_K).ok()?,
-            [_value, lg_k_expr] => {
-                let value = match lg_k_expr {
-                    Expr::Literal(ScalarValue::Int32(Some(v)), _) => *v,
-                    Expr::Literal(ScalarValue::Int64(Some(v)), _) => i32::try_from(*v).ok()?,
-                    _ => return None,
-                };
-                HllSketchAgg::validate_lg_config_k(value).ok()?
-            }
-            _ => return None,
-        };
-        return Some(Arc::new(AggregateUDF::from(
-            HllSketchAgg::with_lg_config_k(lg_config_k),
-        )));
+    if let Some(udaf) = func.inner().downcast_ref::<HllSketchAgg>() {
+        return udaf
+            .try_bind_args(args)
+            .map(|bound| Arc::new(AggregateUDF::from(bound)));
     }
     None
 }
@@ -493,6 +459,7 @@ mod tests {
     fn binds_count_min_sketch_and_hll_sketch_configs() -> Result<()> {
         use datafusion::optimizer::OptimizerContext;
         use datafusion_expr::{EmptyRelation, LogicalPlanBuilder};
+        use sail_function::sketch::DEFAULT_HLL_LG_CONFIG_K as DEFAULT_LG_CONFIG_K;
 
         let table = EmptyRelation {
             produce_one_row: false,
@@ -575,11 +542,22 @@ mod tests {
             })?;
         assert_eq!(invalid_cms.config(), None);
 
+        assert!(matches!(
+            funcs[1].default_value(&DataType::Binary)?,
+            ScalarValue::Binary(Some(bytes)) if !bytes.is_empty()
+        ));
+        assert!(matches!(
+            funcs[2].default_value(&DataType::Binary)?,
+            ScalarValue::Binary(Some(bytes)) if !bytes.is_empty()
+        ));
+        assert!(funcs[3].default_value(&DataType::Binary).is_err());
+
         let invalid_hll = funcs[4]
             .inner()
             .downcast_ref::<HllSketchAgg>()
             .ok_or_else(|| datafusion_common::internal_datafusion_err!("expected HllSketchAgg"))?;
         assert_eq!(invalid_hll.lg_config_k(), None);
+        assert!(funcs[4].default_value(&DataType::Binary).is_err());
 
         // Also verify WindowFunction(AggregateUDF(_)) binding.
         let win_expr = Expr::WindowFunction(Box::new(datafusion_expr::expr::WindowFunction::new(

@@ -55,8 +55,7 @@ impl AggregateUDFImpl for ThetaSketchAgg {
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
-        let arg_types: Vec<DataType> = arg_fields.iter().map(|f| f.data_type().clone()).collect();
-        validate_theta_sketch_agg_types("theta_sketch_agg", &arg_types)?;
+        validate_theta_sketch_agg_types("theta_sketch_agg", arg_fields)?;
         Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
     }
 
@@ -117,8 +116,7 @@ impl AggregateUDFImpl for ThetaUnionAgg {
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
-        let arg_types: Vec<DataType> = arg_fields.iter().map(|f| f.data_type().clone()).collect();
-        validate_binary_agg_types("theta_union_agg", &arg_types, true)?;
+        validate_binary_agg_types("theta_union_agg", arg_fields, true)?;
         Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
     }
 
@@ -176,8 +174,7 @@ impl AggregateUDFImpl for ThetaIntersectionAgg {
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
-        let arg_types: Vec<DataType> = arg_fields.iter().map(|f| f.data_type().clone()).collect();
-        validate_binary_agg_types("theta_intersection_agg", &arg_types, false)?;
+        validate_binary_agg_types("theta_intersection_agg", arg_fields, false)?;
         Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
     }
 
@@ -458,14 +455,14 @@ fn resolve_lg_nom_entries(args: &AccumulatorArgs, index: usize, function_name: &
     validate_lg_nom_entries(value, function_name)
 }
 
-fn validate_theta_sketch_agg_types(function_name: &str, arg_types: &[DataType]) -> Result<()> {
-    let (input, lg_nom_entries) = match arg_types {
-        [input] => (input, None),
-        [input, lg_nom_entries] => (input, Some(lg_nom_entries)),
+fn validate_theta_sketch_agg_types(function_name: &str, arg_fields: &[FieldRef]) -> Result<()> {
+    let (input, lg_nom_entries) = match arg_fields {
+        [input] => (input.data_type(), None),
+        [input, lg_nom_entries] => (input.data_type(), Some(lg_nom_entries.data_type())),
         _ => {
             return exec_err!(
                 "{function_name} requires 1 or 2 arguments, got {}",
-                arg_types.len()
+                arg_fields.len()
             );
         }
     };
@@ -499,16 +496,16 @@ fn validate_theta_sketch_agg_types(function_name: &str, arg_types: &[DataType]) 
 
 fn validate_binary_agg_types(
     function_name: &str,
-    arg_types: &[DataType],
+    arg_fields: &[FieldRef],
     has_lg_nom_entries: bool,
 ) -> Result<()> {
-    let (input, lg_nom_entries) = match (arg_types, has_lg_nom_entries) {
-        ([input], _) => (input, None),
-        ([input, lg_nom_entries], true) => (input, Some(lg_nom_entries)),
+    let (input, lg_nom_entries) = match (arg_fields, has_lg_nom_entries) {
+        ([input], _) => (input.data_type(), None),
+        ([input, lg_nom_entries], true) => (input.data_type(), Some(lg_nom_entries.data_type())),
         _ => {
             return exec_err!(
                 "{function_name} received invalid argument count: {}",
-                arg_types.len()
+                arg_fields.len()
             );
         }
     };

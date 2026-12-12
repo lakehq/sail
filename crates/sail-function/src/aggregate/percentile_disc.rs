@@ -13,7 +13,9 @@ use datafusion::arrow::datatypes::{
     Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalUnit, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
 };
-use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err, internal_err};
+use datafusion::common::{
+    DataFusionError, Result, ScalarValue, exec_err, internal_datafusion_err, internal_err,
+};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::format_state_name;
 use datafusion::logical_expr::{
@@ -581,11 +583,19 @@ impl Accumulator for MultiPercentileDiscAccumulator {
         let mut sorted = std::mem::take(&mut self.all_values);
         sorted.sort_unstable_by(|a, b| a.total_cmp(b));
         let len = sorted.len();
-        let values_array = Float64Array::from_iter_values(
-            self.percentiles
-                .iter()
-                .map(|&p| sorted[percentile_disc_index(len, p, self.descending)]),
-        );
+        let values = self
+            .percentiles
+            .iter()
+            .map(|&p| {
+                let idx = percentile_disc_index(len, p, self.descending);
+                sorted.get(idx).copied().ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "percentile_disc index {idx} out of bounds for length {len}"
+                    )
+                })
+            })
+            .collect::<Result<Vec<f64>>>()?;
+        let values_array = Float64Array::from(values);
         let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, values_array.len() as i32]));
         let list_array = ListArray::new(
             Arc::new(Field::new_list_field(DataType::Float64, false)),

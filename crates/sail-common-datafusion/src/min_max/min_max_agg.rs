@@ -274,7 +274,6 @@ fn min_max_return_field(func: &impl AggregateUDFImpl, arg_fields: &[FieldRef]) -
             arg_fields.len()
         );
     };
-    // Keep only the type metadata of the argument; see `type_metadata`.
     Ok(Arc::new(field_with_type_metadata(func.name(), arg, true)))
 }
 

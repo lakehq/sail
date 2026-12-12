@@ -50,8 +50,12 @@ impl ScalarUDFImpl for VectorCosineSimilarity {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let arg_types: Vec<&DataType> = args.arg_fields.iter().map(|f| f.data_type()).collect();
-        if arg_types.len() != 2 || !arg_types.iter().copied().all(is_float_vector) {
+        let valid = matches!(
+            args.arg_fields,
+            [left, right] if is_float_vector(left.data_type()) && is_float_vector(right.data_type())
+        );
+        if !valid {
+            let arg_types: Vec<&DataType> = args.arg_fields.iter().map(|f| f.data_type()).collect();
             return plan_err!(
                 "vector_cosine_similarity expects two ARRAY<FLOAT> arguments, got {arg_types:?}"
             );

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
@@ -118,11 +118,63 @@ pub fn type_metadata(metadata: &FieldMetadata) -> FieldMetadata {
 /// (stripping column, catalog, and storage metadata), using the caller's `name`
 /// and `nullable`.
 pub fn field_with_type_metadata(name: impl Into<String>, source: &Field, nullable: bool) -> Field {
-    type_metadata(&FieldMetadata::from(source)).add_to_field(Field::new(
-        name,
-        source.data_type().clone(),
-        nullable,
-    ))
+    let field = Field::new(name, source.data_type().clone(), nullable);
+    let source_metadata = source.metadata();
+    if source_metadata.is_empty() {
+        return field;
+    }
+    let mut filtered: HashMap<String, String> = HashMap::new();
+    for (key, value) in source_metadata {
+        if TYPE_METADATA_KEYS.contains(&key.as_str()) {
+            filtered.insert(key.clone(), value.clone());
+        }
+    }
+    if filtered.is_empty() {
+        field
+    } else {
+        field.with_metadata(filtered)
+    }
+}
+
+fn has_aligned_field_names(target_fields: &[FieldRef], source_fields: &[FieldRef]) -> bool {
+    target_fields.len() == source_fields.len()
+        && target_fields
+            .iter()
+            .zip(source_fields)
+            .all(|(t, s)| t.name() == s.name())
+}
+
+fn has_unique_field_names(fields: &[FieldRef]) -> bool {
+    let mut seen = BTreeSet::new();
+    fields
+        .iter()
+        .all(|field| seen.insert(field.name().as_str()))
+}
+
+/// Builds a name-to-field lookup map when `target_fields` and `source_fields` have the same
+/// length and contain the same unique set of field names in a different order. Returns `None`
+/// when names already align positionally or cannot be uniquely matched by name, signaling
+/// positional lookup.
+fn struct_fields_by_name<'a>(
+    target_fields: &[FieldRef],
+    source_fields: &'a [FieldRef],
+    target_unique_names: bool,
+) -> Option<BTreeMap<&'a str, &'a FieldRef>> {
+    if !target_unique_names
+        || source_fields.len() != target_fields.len()
+        || has_aligned_field_names(target_fields, source_fields)
+    {
+        return None;
+    }
+    let by_name: BTreeMap<&'a str, &'a FieldRef> = source_fields
+        .iter()
+        .map(|field| (field.name().as_str(), field))
+        .collect();
+    (by_name.len() == target_fields.len()
+        && target_fields
+            .iter()
+            .all(|field| by_name.contains_key(field.name().as_str())))
+    .then_some(by_name)
 }
 
 fn mark_variant_storage_type(data_type: &DataType) -> DataType {
@@ -228,33 +280,26 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
             DataType::Struct(fields) => {
                 // Decide alignment once per source, not once per child. Repeated full-struct
                 // name scans make metadata propagation cubic for wide structs.
-                let unique_names = fields
-                    .iter()
-                    .map(|field| field.name())
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    == fields.len();
-                let sources = sources
+                let struct_sources = sources
                     .iter()
                     .filter_map(|source| match source.data_type() {
-                        DataType::Struct(fields) => Some(fields),
+                        DataType::Struct(source_fields) => Some(source_fields),
                         _ => None,
                     })
+                    .collect::<Vec<_>>();
+                let unique_names = if struct_sources
+                    .iter()
+                    .all(|source| has_aligned_field_names(fields, source))
+                {
+                    false
+                } else {
+                    has_unique_field_names(fields)
+                };
+                let sources = struct_sources
+                    .into_iter()
                     .map(|source| {
-                        // Duplicate names cannot identify a field uniquely; keep positions.
-                        let by_name = (unique_names && source.len() == fields.len())
-                            .then(|| {
-                                source
-                                    .iter()
-                                    .map(|field| (field.name(), field))
-                                    .collect::<BTreeMap<_, _>>()
-                            })
-                            .filter(|by_name| {
-                                by_name.len() == fields.len()
-                                    && fields
-                                        .iter()
-                                        .all(|field| by_name.contains_key(field.name()))
-                            });
+                        // Duplicate or already-aligned names use positional lookup.
+                        let by_name = struct_fields_by_name(fields, source, unique_names);
                         (source, by_name)
                     })
                     .collect::<Vec<_>>();
@@ -268,7 +313,7 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
                                 .filter_map(|(source, by_name)| {
                                     by_name.as_ref().map_or_else(
                                         || source.get(index),
-                                        |by_name| by_name.get(field.name()).copied(),
+                                        |by_name| by_name.get(field.name().as_str()).copied(),
                                     )
                                 })
                                 .map(AsRef::as_ref)
@@ -330,8 +375,15 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
 /// Makes nested fields of `data_type` nullable if the corresponding fields of `source` are
 /// nullable.
 fn with_nested_nullability(data_type: DataType, source: &DataType) -> DataType {
+    if crate::variant::is_marked_variant_storage_type(&data_type) {
+        return data_type;
+    }
     let field = |field: &FieldRef, source: &FieldRef| {
-        let data_type = with_nested_nullability(field.data_type().clone(), source.data_type());
+        let data_type = if crate::schema::is_opaque_storage_field(field) {
+            field.data_type().clone()
+        } else {
+            with_nested_nullability(field.data_type().clone(), source.data_type())
+        };
         Arc::new(
             field
                 .as_ref()
@@ -342,29 +394,20 @@ fn with_nested_nullability(data_type: DataType, source: &DataType) -> DataType {
     };
     match (&data_type, source) {
         (DataType::Struct(fields), DataType::Struct(sources)) => {
-            let unique_names = fields
-                .iter()
-                .map(|field| field.name())
-                .collect::<BTreeSet<_>>()
-                .len()
-                == fields.len();
-            let by_name = (unique_names && sources.len() == fields.len())
-                .then(|| {
-                    sources
+            if has_aligned_field_names(fields, sources) {
+                return DataType::Struct(
+                    fields
                         .iter()
-                        .map(|field| (field.name(), field))
-                        .collect::<BTreeMap<_, _>>()
-                })
-                .filter(|by_name| {
-                    by_name.len() == fields.len()
-                        && fields
-                            .iter()
-                            .all(|field| by_name.contains_key(field.name()))
-                });
+                        .zip(sources.iter())
+                        .map(|(f, source)| field(f, source))
+                        .collect(),
+                );
+            }
+            let by_name = struct_fields_by_name(fields, sources, has_unique_field_names(fields));
             let aligned = if let Some(by_name) = by_name {
                 fields
                     .iter()
-                    .filter_map(|f| by_name.get(f.name()).copied())
+                    .filter_map(|f| by_name.get(f.name().as_str()).copied())
                     .collect::<Vec<_>>()
             } else if fields.len() == sources.len() {
                 sources.iter().collect::<Vec<_>>()
@@ -1262,6 +1305,94 @@ mod tests {
         };
         assert!(!crate::uuid::is_uuid_field(dropped_vals));
         assert!(dropped_vals.metadata().is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn with_nested_nullability_preserves_variant_inner_nullability() -> Result<(), DataFusionError>
+    {
+        use crate::variant::{VariantType, variant_metadata_field};
+
+        let non_null_marked_variant = DataType::Struct(
+            vec![
+                variant_metadata_field(DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+        let nullable_marked_variant = DataType::Struct(
+            vec![
+                variant_metadata_field(DataType::Binary, true),
+                Field::new("value", DataType::Binary, true),
+            ]
+            .into(),
+        );
+        let non_null_unmarked_variant = DataType::Struct(
+            vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+        let nullable_unmarked_variant = DataType::Struct(
+            vec![
+                Field::new("metadata", DataType::Binary, true),
+                Field::new("value", DataType::Binary, true),
+            ]
+            .into(),
+        );
+
+        // 1. Direct marked Variant storage struct is not mutated by nullable source fields.
+        let direct =
+            with_nested_nullability(non_null_marked_variant.clone(), &nullable_marked_variant);
+        assert_eq!(direct, non_null_marked_variant);
+
+        // 2. Variant fields inside a Struct widen outer nullability while keeping inner
+        //    `metadata` and `value` non-nullable (both marked-only and extension-annotated).
+        let target_struct = DataType::Struct(
+            vec![
+                Field::new("marked", non_null_marked_variant.clone(), false),
+                Field::new("ext", non_null_unmarked_variant.clone(), false)
+                    .with_extension_type(VariantType),
+                Field::new("regular", DataType::Int32, false),
+            ]
+            .into(),
+        );
+        let source_struct = DataType::Struct(
+            vec![
+                Field::new("marked", nullable_marked_variant.clone(), true),
+                Field::new("ext", nullable_unmarked_variant.clone(), true)
+                    .with_extension_type(VariantType),
+                Field::new("regular", DataType::Int32, true),
+            ]
+            .into(),
+        );
+        let merged = with_nested_nullability(target_struct, &source_struct);
+        let DataType::Struct(fields) = merged else {
+            return datafusion_common::internal_err!("expected struct");
+        };
+        assert!(fields[0].is_nullable());
+        assert_eq!(fields[0].data_type(), &non_null_marked_variant);
+        assert!(fields[1].is_nullable());
+        assert_eq!(fields[1].data_type(), &non_null_unmarked_variant);
+        assert!(fields[2].is_nullable());
+
+        // 3. Variant element inside a List widens outer element nullability while keeping inner
+        //    storage fields non-nullable.
+        let target_list = DataType::List(Arc::new(
+            Field::new_list_field(non_null_unmarked_variant.clone(), false)
+                .with_extension_type(VariantType),
+        ));
+        let source_list = DataType::List(Arc::new(
+            Field::new_list_field(nullable_unmarked_variant, true).with_extension_type(VariantType),
+        ));
+        let merged_list = with_nested_nullability(target_list, &source_list);
+        let DataType::List(elem) = merged_list else {
+            return datafusion_common::internal_err!("expected list");
+        };
+        assert!(elem.is_nullable());
+        assert_eq!(elem.data_type(), &non_null_unmarked_variant);
 
         Ok(())
     }

@@ -196,8 +196,12 @@ pub(super) fn try_encode_higher_order_udf(
             session_timezone: sequence.session_timezone().to_owned(),
             ansi_mode: sequence.ansi_mode(),
         })
-    } else if udf_inner.is::<CoalesceLazy>() {
-        HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf {})
+    } else if let Some(coalesce_lazy) = udf_inner.downcast_ref::<CoalesceLazy>() {
+        let return_metadata = coalesce_lazy
+            .return_metadata()
+            .map(|meta| meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf { return_metadata })
     } else if let Some(convert_tz) = udf_inner.downcast_ref::<ConvertTzLazy>() {
         HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
             classic: convert_tz.classic(),

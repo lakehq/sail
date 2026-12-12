@@ -209,18 +209,17 @@ impl AggregateUDFImpl for ArrayAgg {
             return exec_err!("array_agg expects 1 argument, got 0");
         };
         let item_field = array_agg_item_field(field);
-        let data_type = field.data_type().clone();
         let ignore_nulls = args.ignore_nulls && field.is_nullable();
         if args.is_distinct {
             return Ok(Box::new(
-                DistinctArrayAggGroupsAccumulator::new(
-                    data_type,
+                DistinctArrayAggGroupsAccumulator::from_item_field(
+                    item_field,
                     distinct_sort_options(&args)?,
                     ignore_nulls,
-                )
-                .with_item_field(item_field),
+                ),
             ));
         }
+        let data_type = field.data_type().clone();
         Ok(Box::new(
             ArrayAggGroupsAccumulator::new(data_type, ignore_nulls).with_item_field(item_field),
         ))
@@ -662,9 +661,14 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
         opt_filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> Result<()> {
-        assert_eq!(values.len(), 1, "single argument to update_batch");
+        let [value] = values else {
+            return internal_err!(
+                "expected 1 argument for array_agg update_batch, got {}",
+                values.len()
+            );
+        };
         // Store batches in the declared type; see `cast_to_declared`.
-        let input = &cast_to_declared(&values[0], self.item_field.data_type())?;
+        let input = &cast_to_declared(value, self.item_field.data_type())?;
 
         self.num_groups = self.num_groups.max(total_num_groups);
 
@@ -949,9 +953,22 @@ struct DistinctArrayAggGroupsAccumulator {
 }
 
 impl DistinctArrayAggGroupsAccumulator {
+    #[cfg(test)]
     fn new(datatype: DataType, sort_options: Option<SortOptions>, ignore_nulls: bool) -> Self {
+        Self::from_item_field(
+            Arc::new(Field::new_list_field(datatype, true)),
+            sort_options,
+            ignore_nulls,
+        )
+    }
+
+    fn from_item_field(
+        item_field: FieldRef,
+        sort_options: Option<SortOptions>,
+        ignore_nulls: bool,
+    ) -> Self {
         Self {
-            item_field: Arc::new(Field::new_list_field(datatype, true)),
+            item_field,
             sort_options,
             ignore_nulls,
             converter: None,
@@ -964,11 +981,6 @@ impl DistinctArrayAggGroupsAccumulator {
             random_state: RandomState::default(),
             distinct_metric: None,
         }
-    }
-
-    fn with_item_field(mut self, item_field: FieldRef) -> Self {
-        self.item_field = item_field;
-        self
     }
 
     fn converter(&mut self, data_type: &DataType) -> Result<&RowConverter> {
@@ -1202,13 +1214,11 @@ impl GroupsAccumulator for DistinctArrayAggGroupsAccumulator {
             EmitTo::All => {
                 let converter = self.converter.take();
                 let distinct_metric = self.distinct_metric.take();
-                let item_field = Arc::clone(&self.item_field);
-                *self = Self::new(
-                    item_field.data_type().clone(),
+                *self = Self::from_item_field(
+                    Arc::clone(&self.item_field),
                     self.sort_options,
                     self.ignore_nulls,
-                )
-                .with_item_field(item_field);
+                );
                 self.distinct_metric = distinct_metric;
                 // Keep the converter: the runtime type does not change.
                 if let Some(converter) = converter {
@@ -1556,8 +1566,14 @@ impl Accumulator for DistinctArrayAggAccumulator {
         let rows: Vec<Row<'_>> = live_indices.iter().map(|&i| group_rows[i].row()).collect();
         let arrays = converter.convert_rows(rows)?;
 
+        let [decoded] = arrays.as_slice() else {
+            return internal_err!(
+                "expected 1 column from distinct array_agg RowConverter, got {}",
+                arrays.len()
+            );
+        };
         let datatype = self.item_field.data_type();
-        let decoded = cast_to_declared(&arrays[0], datatype)?;
+        let decoded = cast_to_declared(decoded, datatype)?;
         Ok(SingleRowListArrayBuilder::new(decoded)
             .with_field(self.item_field.as_ref())
             .build_list_scalar())

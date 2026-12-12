@@ -12,7 +12,9 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion_common::{Result, internal_err, plan_err};
 
-use crate::schema_evolution::{StructFieldMatching, find_matching_struct_field};
+use crate::schema_evolution::{
+    StructFieldMatching, find_matching_struct_field, has_exact_positional_names,
+};
 use crate::uuid::is_uuid_field;
 
 /// Planning records the physical integer type or fixed decimal byte width on the per-file
@@ -114,14 +116,26 @@ pub fn validate_parquet_field(
             validate_parquet_field(path, requested, &plain, matching)?;
         }
         (DataType::Struct(actual), DataType::Struct(fields)) => {
-            for field in fields {
-                if let Some((_, source)) = find_matching_struct_field(actual, field, matching)? {
+            if has_exact_positional_names(actual, fields, matching) {
+                for (source, field) in actual.iter().zip(fields.iter()) {
                     validate_parquet_field(
                         &format!("{path}.{}", field.name()),
                         field,
                         source,
                         matching,
                     )?;
+                }
+            } else {
+                for field in fields {
+                    if let Some((_, source)) = find_matching_struct_field(actual, field, matching)?
+                    {
+                        validate_parquet_field(
+                            &format!("{path}.{}", field.name()),
+                            field,
+                            source,
+                            matching,
+                        )?;
+                    }
                 }
             }
         }

@@ -110,7 +110,7 @@ impl ScalarUDFImpl for CoalesceFunc {
     /// re-evaluating a volatile argument or to preserve or strip field
     /// metadata); evaluates each argument exactly once.
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let return_type = args.return_field.data_type().clone();
+        let return_field = args.return_field;
         let args = args.args;
         // do not accept 0 arguments.
         if args.is_empty() {
@@ -119,6 +119,20 @@ impl ScalarUDFImpl for CoalesceFunc {
                 args.len()
             );
         }
+        if let [arg] = args.as_slice() {
+            let arg_matches_return = match arg {
+                ColumnarValue::Array(array) => {
+                    !array.data_type().is_null() && array.data_type() == return_field.data_type()
+                }
+                ColumnarValue::Scalar(scalar) => {
+                    !scalar.data_type().is_null() && scalar.data_type() == *return_field.data_type()
+                }
+            };
+            if arg_matches_return {
+                return args.one();
+            }
+        }
+        let return_type = return_field.data_type().clone();
 
         let mut return_array = args.iter().filter_map(|x| match x {
             ColumnarValue::Array(array) => Some(array.len()),
@@ -172,47 +186,65 @@ impl ScalarUDFImpl for CoalesceFunc {
             return plan_err!("coalesce must have at least one argument");
         }
 
+        if let [arg] = args.as_slice() {
+            let (_, arg_field) = arg.to_field(info.schema())?;
+            if !arg_field.metadata().is_empty() {
+                let scalar_argument = match arg {
+                    Expr::Literal(v, _) => Some(v),
+                    _ => None,
+                };
+                let return_field = self.return_field_from_args(ReturnFieldArgs {
+                    arg_fields: &[Arc::clone(&arg_field)],
+                    scalar_arguments: &[scalar_argument],
+                })?;
+                if arg_field.metadata() != return_field.metadata() {
+                    // Keep `CoalesceFunc` so non-type column metadata (e.g. `comment`,
+                    // `PARQUET:field_id`) is stripped as required by `return_field_from_args`.
+                    return Ok(ExprSimplifyResult::Original(args));
+                }
+            }
+            return Ok(ExprSimplifyResult::Simplified(args.one()?));
+        }
+
         let arg_fields: Vec<FieldRef> = args
             .iter()
             .map(|arg| arg.to_field(info.schema()).map(|(_, f)| f))
             .collect::<Result<Vec<_>>>()?;
-        let scalar_arguments = args
-            .iter()
-            .map(|arg| match arg {
-                Expr::Literal(v, _) => Some(v),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let return_field = self.return_field_from_args(ReturnFieldArgs {
-            arg_fields: &arg_fields,
-            scalar_arguments: &scalar_arguments,
-        })?;
-
-        if args.len() == 1 {
-            if arg_fields
-                .first()
-                .is_some_and(|field| field.metadata() == return_field.metadata())
-            {
-                return Ok(ExprSimplifyResult::Simplified(args.one()?));
+        if arg_fields.iter().any(|f| !f.metadata().is_empty()) {
+            let scalar_arguments = args
+                .iter()
+                .map(|arg| match arg {
+                    Expr::Literal(v, _) => Some(v),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let return_field = self.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &arg_fields,
+                scalar_arguments: &scalar_arguments,
+            })?;
+            if !return_field.metadata().is_empty() {
+                // Upstream DataFusion 56's `Expr::Case::to_field` drops top-level field
+                // metadata (e.g. `arrow.uuid`, `geoarrow.wkb`, `SAIL::spark::interval`,
+                // `SAIL::spark::udt`). Keep `CoalesceFunc` when all later arguments are
+                // columns or literals (cheap and cannot fail, same invariant as the
+                // volatile path below); otherwise rewrite to `CoalesceLazy` carrying the
+                // resolved return metadata so both short-circuit evaluation and top-level
+                // metadata are preserved.
+                if args
+                    .get(1..)
+                    .is_some_and(|rest| rest.iter().all(is_column_or_literal))
+                {
+                    return Ok(ExprSimplifyResult::Original(args));
+                }
+                let metadata = return_field
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                return Ok(ExprSimplifyResult::Simplified(
+                    CoalesceLazy::call_with_metadata(args, metadata)?,
+                ));
             }
-            // Keep `CoalesceFunc` so non-type column metadata (e.g. `comment`,
-            // `PARQUET:field_id`) is stripped as required by `return_field_from_args`.
-            return Ok(ExprSimplifyResult::Original(args));
-        }
-
-        // Upstream DataFusion 56's `Expr::Case::to_field` drops top-level field
-        // metadata (e.g. `arrow.uuid`, `geoarrow.wkb`, `SAIL::spark::interval`,
-        // `SAIL::spark::udt`). Keep `CoalesceFunc` when the return field carries
-        // top-level metadata and all later arguments are columns or literals
-        // (cheap and cannot fail, same invariant as the volatile path below);
-        // non-column/literal fallbacks fall through to the lazy `CASE` / volatile
-        // path to preserve short-circuit evaluation.
-        if !return_field.metadata().is_empty()
-            && args
-                .get(1..)
-                .is_some_and(|rest| rest.iter().all(is_column_or_literal))
-        {
-            return Ok(ExprSimplifyResult::Original(args));
         }
 
         // `coalesce(a, b)` is rewritten to the (lazy, fast)
@@ -314,7 +346,7 @@ mod tests {
     use crate::scalar::math::random::Random;
     use crate::scalar::misc::raise_error::RaiseError;
 
-    // The result keeps only the type metadata of the arguments; see `type_metadata`.
+    // The result keeps only the type metadata of the arguments; see `coerced_type_field`.
     #[test]
     fn coalesce_return_field_keeps_only_type_metadata() -> Result<()> {
         use datafusion::arrow::datatypes::Field;
@@ -386,15 +418,38 @@ mod tests {
                 assert!(field.is_nullable());
                 assert_eq!(is_uuid_field(&field), expected);
                 assert_eq!(field.metadata().len(), usize::from(expected));
-                let lazy =
-                    CoalesceLazy::new().return_field_from_args(HigherOrderReturnFieldArgs {
-                        arg_fields: &[
-                            ValueOrLambda::Value(Arc::clone(&fields[0])),
-                            ValueOrLambda::Lambda(Arc::clone(&fields[1])),
-                        ],
-                        scalar_arguments: &scalars,
-                    })?;
+                let lazy_udf = if field.metadata().is_empty() {
+                    CoalesceLazy::new()
+                } else {
+                    CoalesceLazy::with_metadata(
+                        field
+                            .metadata()
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    )
+                };
+                let lazy = lazy_udf.return_field_from_args(HigherOrderReturnFieldArgs {
+                    arg_fields: &[
+                        ValueOrLambda::Value(Arc::clone(&fields[0])),
+                        ValueOrLambda::Lambda(Arc::clone(&fields[1])),
+                    ],
+                    scalar_arguments: &scalars,
+                })?;
                 assert_eq!(field, lazy);
+                let stripped_lambda = Arc::new(Field::new(
+                    fields[1].name(),
+                    fields[1].data_type().clone(),
+                    fields[1].is_nullable(),
+                ));
+                let lazy_logical = lazy_udf.return_field_from_args(HigherOrderReturnFieldArgs {
+                    arg_fields: &[
+                        ValueOrLambda::Value(Arc::clone(&fields[0])),
+                        ValueOrLambda::Lambda(stripped_lambda),
+                    ],
+                    scalar_arguments: &scalars,
+                })?;
+                assert_eq!(lazy_logical, lazy);
             }
         }
         // A stale marker on a different physical type must never survive.
@@ -1038,14 +1093,20 @@ mod tests {
             ExprSimplifyResult::Original(args) if args == vec![col("uuid"), col("uuid")]
         ));
 
-        // Multi-arg with top-level type metadata and a non-column/literal fallback falls
-        // through to Case to preserve lazy short-circuit evaluation.
+        // Multi-arg with top-level type metadata and a non-column/literal fallback simplifies
+        // to `CoalesceLazy` carrying return metadata so both lazy short-circuit evaluation
+        // and top-level metadata (`arrow.uuid`) are preserved.
         let nested = coalesce(vec![col("uuid"), col("uuid")]);
         let result = func.simplify(vec![col("uuid"), nested], &info)?;
         let ExprSimplifyResult::Simplified(expr) = result else {
-            return internal_err!("expected Case simplification");
+            return internal_err!("expected CoalesceLazy simplification");
         };
-        assert!(matches!(expr, Expr::Case(_)));
+        assert!(matches!(expr, Expr::HigherOrderFunction(_)));
+        let (_, field) = expr.to_field(schema.as_ref())?;
+        assert_eq!(
+            field.metadata().get(UUID_METADATA_KEY).map(String::as_str),
+            Some(UUID_EXTENSION_NAME)
+        );
 
         // Multi-arg without top-level metadata still simplifies to Case.
         let result = func.simplify(vec![col("plain"), col("plain")], &info)?;

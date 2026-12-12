@@ -54,6 +54,35 @@ impl MapZipWith {
     pub fn session_timezone(&self) -> &str {
         &self.session_timezone
     }
+
+    fn zip_lambda_params(&self, left: &FieldRef, right: &FieldRef) -> Result<Vec<FieldRef>> {
+        let (left_key, left_value, _) = map_fields(self.name(), left)?;
+        let (right_key, right_value, _) = map_fields(self.name(), right)?;
+        let key_type = common_map_key_type(
+            self.name(),
+            &left_key,
+            &right_key,
+            self.ansi_mode,
+            &self.session_timezone,
+        )?;
+        let key_field = Arc::new(coerced_type_field(
+            &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
+            &[left_key.as_ref(), right_key.as_ref()],
+        )?);
+        Ok(vec![
+            key_field,
+            Arc::new(field_with_type_metadata(
+                left_value.name(),
+                left_value.as_ref(),
+                true,
+            )),
+            Arc::new(field_with_type_metadata(
+                right_value.name(),
+                right_value.as_ref(),
+                true,
+            )),
+        ])
+    }
 }
 
 impl HigherOrderUDFImpl for MapZipWith {
@@ -89,34 +118,9 @@ impl HigherOrderUDFImpl for MapZipWith {
                 ValueOrLambda::Value(left),
                 ValueOrLambda::Value(right),
                 ValueOrLambda::Lambda(_),
-            ] => {
-                let (left_key, left_value, _) = map_fields(self.name(), left)?;
-                let (right_key, right_value, _) = map_fields(self.name(), right)?;
-                let key_type = common_map_key_type(
-                    self.name(),
-                    &left_key,
-                    &right_key,
-                    self.ansi_mode,
-                    &self.session_timezone,
-                )?;
-                let key_field = Arc::new(coerced_type_field(
-                    &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
-                    &[left_key.as_ref(), right_key.as_ref()],
-                )?);
-                Ok(LambdaParametersProgress::Complete(vec![vec![
-                    key_field,
-                    Arc::new(field_with_type_metadata(
-                        left_value.name(),
-                        left_value.as_ref(),
-                        true,
-                    )),
-                    Arc::new(field_with_type_metadata(
-                        right_value.name(),
-                        right_value.as_ref(),
-                        true,
-                    )),
-                ]]))
-            }
+            ] => Ok(LambdaParametersProgress::Complete(vec![
+                self.zip_lambda_params(left, right)?,
+            ])),
             [
                 ValueOrLambda::Value(_),
                 ValueOrLambda::Lambda(None),
@@ -133,35 +137,10 @@ impl HigherOrderUDFImpl for MapZipWith {
                 ValueOrLambda::Lambda(Some(right)),
                 ValueOrLambda::Lambda(_),
             ] => {
-                let (left_key, left_value, _) = map_fields(self.name(), left)?;
-                let (right_key, right_value, _) = map_fields(self.name(), right)?;
-                let key_type = common_map_key_type(
-                    self.name(),
-                    &left_key,
-                    &right_key,
-                    self.ansi_mode,
-                    &self.session_timezone,
-                )?;
-                let key_field = Arc::new(coerced_type_field(
-                    &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
-                    &[left_key.as_ref(), right_key.as_ref()],
-                )?);
                 let dummy = Arc::new(Field::new("", DataType::Null, true));
                 Ok(LambdaParametersProgress::Complete(vec![
                     vec![dummy],
-                    vec![
-                        key_field,
-                        Arc::new(field_with_type_metadata(
-                            left_value.name(),
-                            left_value.as_ref(),
-                            true,
-                        )),
-                        Arc::new(field_with_type_metadata(
-                            right_value.name(),
-                            right_value.as_ref(),
-                            true,
-                        )),
-                    ],
+                    self.zip_lambda_params(left, right)?,
                 ]))
             }
             _ => plan_err!("{} expects map inputs and a lambda", self.name()),

@@ -59,7 +59,7 @@ impl ScalarUDFImpl for Reverse {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let Some(arg) = args.args.first().filter(|_| args.args.len() == 1) else {
+        let [arg] = args.args.as_slice() else {
             return exec_err!("array_reverse needs one argument");
         };
         match arg.data_type() {

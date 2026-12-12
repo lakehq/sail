@@ -770,7 +770,7 @@ mod tests {
         Ok(())
     }
 
-    // -------- signature / return_type --------
+    // -------- signature / return_field --------
 
     fn arg_field(dt: DataType) -> FieldRef {
         Arc::new(Field::new("x", dt, true))

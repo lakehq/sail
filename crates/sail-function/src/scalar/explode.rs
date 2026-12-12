@@ -9,7 +9,8 @@ use datafusion_common::{exec_err, internal_err, plan_err};
 use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs};
 use sail_common_datafusion::metadata::field_with_type_metadata;
 
-/// Marks an entry from a non-outer map generator as non-null after unnest.
+/// Marks an entry from a non-outer struct generator (map explode/posexplode or
+/// list posexplode) as non-null after unnest.
 /// Unnest's generic schema allows padding, but this lowering emits no padded rows.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MapExplodeEntry {
@@ -59,7 +60,7 @@ impl ScalarUDFImpl for MapExplodeEntry {
             ColumnarValue::Scalar(value) => value.is_null(),
         };
         if has_null {
-            return exec_err!("non-outer map generator produced a null entry");
+            return exec_err!("non-outer generator produced a null entry");
         }
         Ok(value)
     }
