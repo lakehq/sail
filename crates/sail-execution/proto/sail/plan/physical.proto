@@ -162,7 +162,12 @@ message ExtendedPhysicalExprNode {
     SchemaEvolutionDefaultExprNode schema_evolution_default = 6;
     Float16LiteralExprNode float16_literal = 7;
     HilbertKeyExprNode hilbert_key = 8;
+    ScalarUdfMetadataExprNode scalar_udf_metadata = 9;
   }
+}
+
+message ScalarUdfMetadataExprNode {
+  map<string, string> metadata = 1;
 }
 
 message HilbertKeyExprNode {

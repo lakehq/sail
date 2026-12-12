@@ -50,9 +50,10 @@ use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::coerce_string_sum_arguments;
 use crate::function::common::{
-    WinFunction, WinFunctionInput, count_min_sketch_args, get_arguments_and_null_treatment,
-    get_null_treatment, hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
-    normalize_distinct_floats, theta_args_with_default_lg,
+    WinFunction, WinFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
+    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
+    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
+    theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -529,8 +530,8 @@ fn collect_set(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let arg = arguments.one()?;
-    let element_type = arg.get_type(function_context.schema)?;
-    let arg = normalize_distinct_floats(arg, &element_type);
+    let (_, element_field) = arg.to_field(function_context.schema)?;
+    let arg = normalize_distinct_floats(arg, element_field.data_type());
     let null_treatment = get_null_treatment(Some(ignore_nulls.unwrap_or(true)));
     let agg = expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
@@ -546,7 +547,7 @@ fn collect_set(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             distinct: true,
         },
     }));
-    Ok(coalesce_to_empty_array(agg, &element_type))
+    coalesce_to_empty_array(agg, element_field.as_ref())
 }
 
 fn array_agg_compacted(input: WinFunctionInput) -> PlanResult<expr::Expr> {
@@ -560,9 +561,9 @@ fn array_agg_compacted(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let arg = arguments.one()?;
-    let element_type = arg.get_type(function_context.schema)?;
+    let (_, element_field) = arg.to_field(function_context.schema)?;
     let arg = if distinct {
-        normalize_distinct_floats(arg, &element_type)
+        normalize_distinct_floats(arg, element_field.data_type())
     } else {
         arg
     };
@@ -582,14 +583,7 @@ fn array_agg_compacted(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             distinct,
         },
     }));
-    Ok(coalesce_to_empty_array(agg, &element_type))
-}
-
-/// Spark's `collect_list`/`collect_set` return an empty array for an empty window frame, but
-/// DataFusion's `array_agg` returns NULL over zero rows.
-fn coalesce_to_empty_array(agg: expr::Expr, element_type: &DataType) -> expr::Expr {
-    let empty = ScalarValue::List(ScalarValue::new_list_nullable(&[], element_type));
-    ScalarUDF::from(CoalesceFunc::new()).call(vec![agg, lit(empty)])
+    coalesce_to_empty_array(agg, element_field.as_ref())
 }
 
 fn listagg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
