@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::IntervalUnit::{MonthDayNano, YearMonth};
 use datafusion::arrow::datatypes::TimeUnit::Microsecond;
 use datafusion::arrow::datatypes::{
-    DataType, Date32Type, DurationMicrosecondType, Field, FieldRef, Int32Type, Int64Type,
+    DataType, Date32Type, DurationMicrosecondType, FieldRef, Int32Type, Int64Type,
     IntervalMonthDayNanoType, IntervalYearMonthType, TimestampMicrosecondType,
 };
 use datafusion_common::{Result, internal_err};
@@ -18,7 +16,7 @@ use crate::error::{invalid_arg_count_exec_err, unsupported_data_types_exec_err};
 use crate::scalar::math::utils::try_op::{
     add_months, binary_op_scalar_or_array, try_add_interval_monthdaynano, try_binary_op_date32_i32,
     try_binary_op_primitive, try_op_date32_interval_yearmonth, try_op_date32_monthdaynano,
-    try_op_interval_yearmonth, try_op_timestamp_duration,
+    try_op_interval_yearmonth, try_op_return_field, try_op_timestamp_duration,
 };
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -93,7 +91,7 @@ impl ScalarUDFImpl for TryAdd {
                 ));
             }
         };
-        Ok(Arc::new(Field::new(self.name(), data_type, true)))
+        try_op_return_field(self.name(), data_type, &args)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

@@ -5,9 +5,9 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, NullArray, NullBufferBuilder, StructArray};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, exec_err};
+use datafusion_common::{Result, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
@@ -48,23 +48,23 @@ impl ScalarUDFImpl for MapFromArrays {
         self.delegate.signature()
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [keys, values] = take_function_args("map_from_arrays", arg_types)?;
-        map_type_from_key_value_fields(
-            get_element_field(keys)?.as_ref(),
-            get_element_field(values)?.as_ref(),
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
         )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let types = args
-            .arg_fields
-            .iter()
-            .map(|field| field.data_type().clone())
-            .collect::<Vec<_>>();
-        let data_type = self.return_type(&types)?;
-        let field = self.delegate.return_field_from_args(args)?;
-        Ok(Arc::new(field.as_ref().clone().with_data_type(data_type)))
+        let [keys, values] = take_function_args(self.name(), args.arg_fields)?;
+        let data_type = map_type_from_key_value_fields(
+            get_element_field(keys.data_type())?.as_ref(),
+            get_element_field(values.data_type())?.as_ref(),
+        )?;
+        let nullable = keys.is_nullable()
+            || values.is_nullable()
+            || keys.data_type().is_null()
+            || values.data_type().is_null();
+        Ok(Arc::new(Field::new(self.name(), data_type, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -128,26 +128,23 @@ impl ScalarUDFImpl for MapFromEntries {
         self.delegate.signature()
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [entries] = take_function_args("map_from_entries", arg_types)?;
-        let element = get_element_field(entries)?;
-        if let DataType::Struct(fields) = element.data_type() {
-            let [key, value] = take_function_args("map_from_entries", fields.as_ref())?;
-            map_type_from_key_value_fields(key, value)
-        } else {
-            exec_err!("map_from_entries: expected array<struct<key, value>>")
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let types = args
-            .arg_fields
-            .iter()
-            .map(|field| field.data_type().clone())
-            .collect::<Vec<_>>();
-        let data_type = self.return_type(&types)?;
-        let field = self.delegate.return_field_from_args(args)?;
-        Ok(Arc::new(field.as_ref().clone().with_data_type(data_type)))
+        let [entries] = take_function_args(self.name(), args.arg_fields)?;
+        let element = get_element_field(entries.data_type())?;
+        let data_type = if let DataType::Struct(fields) = element.data_type() {
+            let [key, value] = take_function_args(self.name(), fields.as_ref())?;
+            map_type_from_key_value_fields(key, value)?
+        } else {
+            return exec_err!("map_from_entries: expected array<struct<key, value>>");
+        };
+        let nullable = entries.is_nullable() || element.is_nullable();
+        Ok(Arc::new(Field::new(self.name(), data_type, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -214,7 +211,6 @@ fn map_from_entries_inner(
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::new_null_array;
-    use datafusion::arrow::datatypes::Field;
     use sail_common_datafusion::uuid::{UUID_EXTENSION_NAME, UUID_METADATA_KEY};
 
     use super::*;
@@ -235,8 +231,17 @@ mod tests {
                 ),
             ))
         });
-        let output = function.return_type(&types)?;
-        let DataType::Map(entries, _) = &output else {
+        let arg_fields = types
+            .iter()
+            .enumerate()
+            .map(|(i, dt)| Arc::new(Field::new(format!("arg{i}"), dt.clone(), true)))
+            .collect::<Vec<_>>();
+        let output_field = function.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &[None, None],
+        })?;
+        let output = output_field.data_type();
+        let DataType::Map(entries, _) = output else {
             return exec_err!("expected map");
         };
         let DataType::Struct(fields) = entries.data_type() else {
@@ -247,8 +252,8 @@ mod tests {
             assert!(!field.metadata().contains_key("PARQUET:field_id"));
         }
         let arrays = types.map(|data_type| new_null_array(&data_type, 1));
-        let result = map_from_arrays_inner(&arrays, false, &output)?;
-        assert_eq!(result.data_type(), &output);
+        let result = map_from_arrays_inner(&arrays, false, output)?;
+        assert_eq!(result.data_type(), output);
         assert!(result.is_null(0));
         Ok(())
     }

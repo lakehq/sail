@@ -21,7 +21,7 @@ pub(crate) struct CountMinSketchState {
 }
 
 impl CountMinSketchState {
-    pub(crate) fn new(eps: f64, confidence: f64, seed: i32) -> Result<Self> {
+    pub(crate) fn validate_dimensions(eps: f64, confidence: f64) -> Result<(usize, usize, usize)> {
         validate_parameters(eps, confidence)?;
         let width = (2.0 / eps).ceil();
         let depth = (-(-confidence).ln_1p() / 2.0_f64.ln()).ceil();
@@ -36,6 +36,11 @@ impl CountMinSketchState {
         let entries = depth.checked_mul(width).ok_or_else(|| {
             DataFusionError::Execution("count_min_sketch table size overflow".to_string())
         })?;
+        Ok((width, depth, entries))
+    }
+
+    pub(crate) fn new(eps: f64, confidence: f64, seed: i32) -> Result<Self> {
+        let (width, depth, entries) = Self::validate_dimensions(eps, confidence)?;
         let mut rng = JavaRandom::new(seed as i64 as u64);
         let hash_a = (0..depth)
             .map(|_| {

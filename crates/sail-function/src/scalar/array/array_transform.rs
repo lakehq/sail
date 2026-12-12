@@ -118,8 +118,11 @@ impl HigherOrderUDFImpl for ArrayTransform {
         // The element type of the result is the lambda body's return type, not
         // the input element type — this is what distinguishes `transform` (map)
         // from `filter` (which keeps the input element type).
-        let field = Arc::new(Field::new(
-            Field::LIST_FIELD_DEFAULT_NAME,
+        // DataFusion 56's `Expr::HigherOrderFunction::to_field` constructs lambda
+        // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
+        // whereas physical planning keeps `body.return_field()`. Do not copy
+        // `lambda.metadata()` here so logical and physical schemas stay identical.
+        let field = Arc::new(Field::new_list_field(
             lambda.data_type().clone(),
             lambda.is_nullable(),
         ));

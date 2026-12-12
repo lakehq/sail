@@ -11,6 +11,7 @@ use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit}
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
+use sail_common_datafusion::metadata::coerce_nested_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
@@ -689,9 +690,18 @@ fn cast_nested_coalesce_arguments(
     else {
         return expr::Expr::ScalarFunction(function);
     };
-    let Ok(coerced_types) = try_type_union_resolution(&data_types) else {
+    let Ok(mut coerced_types) = try_type_union_resolution(&data_types) else {
         return expr::Expr::ScalarFunction(function);
     };
+    if let Some(common) = coerced_types.first()
+        && common.is_nested()
+    {
+        let sources = data_types.iter().collect::<Vec<_>>();
+        let Ok(resolved) = coerce_nested_type(common.clone(), &sources) else {
+            return expr::Expr::ScalarFunction(function);
+        };
+        coerced_types.fill(resolved);
+    }
     function.args = function
         .args
         .into_iter()
@@ -1478,7 +1488,8 @@ mod tests {
 
     #[test]
     fn case_result_values_keep_nested_field_metadata() -> Result<()> {
-        let metadata = HashMap::from([("key".to_string(), "value".to_string())]);
+        let metadata =
+            HashMap::from([("ARROW:extension:name".to_string(), "custom.ext".to_string())]);
         let fields = |n: DataType| {
             Fields::from(vec![
                 Field::new("v", DataType::Int32, true).with_metadata(metadata.clone()),

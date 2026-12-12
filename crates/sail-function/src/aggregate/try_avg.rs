@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt::{Debug, Formatter};
+use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array,
@@ -10,7 +11,7 @@ use datafusion::arrow::datatypes::{
     DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalUnit, IntervalYearMonthType,
 };
 use datafusion_common::arrow::datatypes::Float64Type;
-use datafusion_common::{DataFusionError, ScalarValue, downcast_value};
+use datafusion_common::{DataFusionError, ScalarValue, downcast_value, internal_err, plan_err};
 use datafusion_expr::AggregateUDFImpl;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
@@ -460,27 +461,34 @@ impl AggregateUDFImpl for TryAvg {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, DataFusionError> {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, DataFusionError> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef, DataFusionError> {
         use DataType::*;
 
-        let dt = &arg_types[0];
-        let result_type = match *dt {
+        let [arg] = arg_fields else {
+            return plan_err!(
+                "try_avg: exactly 1 argument expected, got {}",
+                arg_fields.len()
+            );
+        };
+        let result_type = match arg.data_type() {
             Null => Float64,
             Decimal128(p, s) => {
                 let p2 = std::cmp::min(p + 10, 38);
-                Decimal128(p2, s)
+                Decimal128(p2, *s)
             }
             Interval(IntervalUnit::YearMonth) => Interval(IntervalUnit::YearMonth),
             Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => Float64,
             Float16 | Float32 | Float64 => Float64,
-            ref other => {
-                return Err(DataFusionError::Plan(format!(
-                    "try_avg: unsupported type: {other:?}"
-                )));
+            other => {
+                return plan_err!("try_avg: unsupported type: {other:?}");
             }
         };
 
-        Ok(result_type)
+        Ok(Arc::new(Field::new(self.name(), result_type, true)))
     }
 
     fn accumulator(
@@ -762,16 +770,27 @@ mod tests {
         Ok(())
     }
 
-    // -------- signature / return_type --------
+    // -------- signature / return_field --------
+
+    fn arg_field(dt: DataType) -> FieldRef {
+        Arc::new(Field::new("x", dt, true))
+    }
 
     #[test]
     fn try_avg_return_type_matches_input() -> datafusion::common::Result<()> {
         let f = TryAvg::new();
-        assert_eq!(f.return_type(&[DataType::Int64])?, DataType::Float64);
-        assert_eq!(f.return_type(&[DataType::Float64])?, DataType::Float64);
         assert_eq!(
-            f.return_type(&[DataType::Decimal128(10, 2)])?,
-            DataType::Decimal128(20, 2)
+            f.return_field(&[arg_field(DataType::Int64)])?.data_type(),
+            &DataType::Float64
+        );
+        assert_eq!(
+            f.return_field(&[arg_field(DataType::Float64)])?.data_type(),
+            &DataType::Float64
+        );
+        assert_eq!(
+            f.return_field(&[arg_field(DataType::Decimal128(10, 2))])?
+                .data_type(),
+            &DataType::Decimal128(20, 2)
         );
         Ok(())
     }
@@ -800,8 +819,9 @@ mod tests {
     fn try_avg_interval_yearmonth_return_type() -> datafusion::common::Result<()> {
         let f = TryAvg::new();
         assert_eq!(
-            f.return_type(&[DataType::Interval(IntervalUnit::YearMonth)])?,
-            DataType::Interval(IntervalUnit::YearMonth)
+            f.return_field(&[arg_field(DataType::Interval(IntervalUnit::YearMonth))])?
+                .data_type(),
+            &DataType::Interval(IntervalUnit::YearMonth)
         );
         Ok(())
     }
@@ -815,8 +835,9 @@ mod tests {
         // input: DECIMAL(10,2)  -> return DECIMAL(20,2)
         let f = TryAvg::new();
         assert_eq!(
-            f.return_type(&[DataType::Decimal128(10, 2)])?,
-            DataType::Decimal128(20, 2),
+            f.return_field(&[arg_field(DataType::Decimal128(10, 2))])?
+                .data_type(),
+            &DataType::Decimal128(20, 2),
             "Spark needs precision+10"
         );
 
@@ -833,8 +854,9 @@ mod tests {
         // vals [90000,20000] => sum=110000,count=2 => avg=55000
         let f = TryAvg::new();
         assert_eq!(
-            f.return_type(&[DataType::Decimal128(5, 0)])?,
-            DataType::Decimal128(15, 0)
+            f.return_field(&[arg_field(DataType::Decimal128(5, 0))])?
+                .data_type(),
+            &DataType::Decimal128(15, 0)
         );
 
         let mut acc = TryAvgAccumulator::new(DataType::Decimal128(15, 0));
@@ -850,8 +872,9 @@ mod tests {
     fn decimal_38_0_max_precision_overflows_to_null() -> datafusion::common::Result<()> {
         let f = TryAvg::new();
         assert_eq!(
-            f.return_type(&[DataType::Decimal128(38, 0)])?,
-            DataType::Decimal128(38, 0)
+            f.return_field(&[arg_field(DataType::Decimal128(38, 0))])?
+                .data_type(),
+            &DataType::Decimal128(38, 0)
         );
         let ten_pow_38_minus_1 = {
             let p10 = super::pow10_i128(38)

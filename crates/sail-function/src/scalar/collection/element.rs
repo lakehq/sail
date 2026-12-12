@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion_common::{Result, ScalarValue, exec_err};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
 };
 use datafusion_functions_nested::extract::ArrayElement;
 use datafusion_functions_nested::map_extract::MapExtract;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -66,15 +67,10 @@ impl ScalarUDFImpl for CollectionElement {
         }
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if self.map {
-            match MapExtract::new().return_type(arg_types)? {
-                DataType::List(field) => Ok(field.data_type().clone()),
-                other => Ok(other),
-            }
-        } else {
-            ArrayElement::new().return_type(arg_types)
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
@@ -87,18 +83,15 @@ impl ScalarUDFImpl for CollectionElement {
                 let DataType::Struct(fields) = entries.data_type() else {
                     return exec_err!("expected map entries struct");
                 };
-                &fields[1]
+                let [_, value] = fields.as_ref() else {
+                    return exec_err!("expected map entries struct with key and value fields");
+                };
+                value
             }
             DataType::Null => return Ok(Arc::new(Field::new(self.name(), DataType::Null, true))),
             other => return exec_err!("{} does not support {other}", self.name()),
         };
-        Ok(Arc::new(
-            field
-                .as_ref()
-                .clone()
-                .with_name(self.name())
-                .with_nullable(true),
-        ))
+        Ok(Arc::new(field_with_type_metadata(self.name(), field, true)))
     }
 
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -113,16 +106,11 @@ impl ScalarUDFImpl for CollectionElement {
             .collect();
         if self.map {
             let mut extract_args = args.clone();
-            let arg_types = extract_args
-                .args
-                .iter()
-                .map(ColumnarValue::data_type)
-                .collect::<Vec<_>>();
-            let extract_field = Arc::new(Field::new(
-                "map_extract",
-                MapExtract::new().return_type(&arg_types)?,
-                true,
-            ));
+            let scalar_arguments = vec![None; extract_args.arg_fields.len()];
+            let extract_field = MapExtract::new().return_field_from_args(ReturnFieldArgs {
+                arg_fields: &extract_args.arg_fields,
+                scalar_arguments: &scalar_arguments,
+            })?;
             extract_args.return_field = Arc::clone(&extract_field);
             let extracted = MapExtract::new().invoke_with_args(extract_args)?;
             let rows = match &extracted {

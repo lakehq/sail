@@ -501,12 +501,14 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use datafusion::arrow::datatypes::FieldRef;
     use datafusion::common::config::{ConfigEntry, ConfigExtension, ExtensionOptions};
-    use datafusion::common::{DataFusionError, ScalarValue};
+    use datafusion::common::{DataFusionError, ScalarValue, internal_err};
     use datafusion::execution::SessionStateBuilder;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::logical_expr::{
-        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+        ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+        Volatility,
     };
     use datafusion::prelude::SessionConfig;
     use pyo3::Python;
@@ -791,7 +793,16 @@ mod tests {
         }
 
         fn return_type(&self, _arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
-            Ok(DataType::Utf8)
+            internal_err!(
+                "`return_type` should not be called; `return_field_from_args` is used instead"
+            )
+        }
+
+        fn return_field_from_args(
+            &self,
+            _args: ReturnFieldArgs,
+        ) -> datafusion::common::Result<FieldRef> {
+            Ok(Arc::new(Field::new(self.name(), DataType::Utf8, false)))
         }
 
         fn invoke_with_args(

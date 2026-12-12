@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef};
@@ -32,6 +33,7 @@ use crate::scalar::utils::lambda::{evaluate_lambda_all_rows, evaluate_lambda_row
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct CoalesceLazy {
     signature: HigherOrderSignature,
+    return_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl Default for CoalesceLazy {
@@ -44,11 +46,34 @@ impl CoalesceLazy {
     pub fn new() -> Self {
         Self {
             signature: HigherOrderSignature::variadic_any(Volatility::Immutable),
+            return_metadata: None,
         }
+    }
+
+    pub fn with_metadata(metadata: BTreeMap<String, String>) -> Self {
+        Self {
+            signature: HigherOrderSignature::variadic_any(Volatility::Immutable),
+            return_metadata: (!metadata.is_empty()).then_some(metadata),
+        }
+    }
+
+    pub fn return_metadata(&self) -> Option<&BTreeMap<String, String>> {
+        self.return_metadata.as_ref()
     }
 
     /// Builds `coalesce_lazy(arg1, () -> arg2, () -> arg3, ...)`.
     pub fn call(args: Vec<Expr>) -> Result<Expr> {
+        Self::call_impl(Self::new(), args)
+    }
+
+    /// Builds `coalesce_lazy(arg1, () -> arg2, () -> arg3, ...)` carrying explicit
+    /// logical-type return metadata so logical and physical schemas remain identical
+    /// even when lambda argument top-level metadata is stripped during logical planning.
+    pub fn call_with_metadata(args: Vec<Expr>, metadata: BTreeMap<String, String>) -> Result<Expr> {
+        Self::call_impl(Self::with_metadata(metadata), args)
+    }
+
+    fn call_impl(udf: Self, args: Vec<Expr>) -> Result<Expr> {
         let mut args = args.into_iter();
         let Some(first) = args.next() else {
             return exec_err!("coalesce must have at least one argument");
@@ -57,7 +82,7 @@ impl CoalesceLazy {
             .chain(args.map(lambda_with_fresh_parameter))
             .collect::<Result<Vec<_>>>()?;
         Ok(Expr::HigherOrderFunction(HigherOrderFunction::new(
-            Arc::new(HigherOrderUDF::new_from_impl(Self::new())),
+            Arc::new(HigherOrderUDF::new_from_impl(udf)),
             args,
         )))
     }
@@ -89,20 +114,37 @@ impl HigherOrderUDFImpl for CoalesceLazy {
 
     fn return_field_from_args(&self, args: HigherOrderReturnFieldArgs) -> Result<FieldRef> {
         check_args(args.arg_fields)?;
+        // Strip top-level metadata from lambda arguments before forwarding to `CoalesceFunc`
+        // so logical (`Expr::HigherOrderFunction::to_field`) and physical schemas never diverge.
         let fields = args
             .arg_fields
             .iter()
             .map(|arg| match arg {
-                ValueOrLambda::Value(field) | ValueOrLambda::Lambda(field) => Arc::clone(field),
+                ValueOrLambda::Value(field) => Arc::clone(field),
+                ValueOrLambda::Lambda(field) => Arc::new(Field::new(
+                    field.name(),
+                    field.data_type().clone(),
+                    field.is_nullable(),
+                )),
             })
             .collect::<Vec<_>>();
-        ScalarUDFImpl::return_field_from_args(
+        let field = ScalarUDFImpl::return_field_from_args(
             &CoalesceFunc::new(),
             ReturnFieldArgs {
                 arg_fields: &fields,
                 scalar_arguments: args.scalar_arguments,
             },
-        )
+        )?;
+        match &self.return_metadata {
+            Some(meta) => Ok(Arc::new(
+                field.as_ref().clone().with_metadata(
+                    meta.iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<std::collections::HashMap<_, _>>(),
+                ),
+            )),
+            None => Ok(field),
+        }
     }
 
     fn clear_null_values(&self) -> bool {

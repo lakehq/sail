@@ -119,8 +119,11 @@ impl HigherOrderUDFImpl for ArrayZipWith {
         list_element(self.name(), right, "second")?;
         let large_offsets =
             uses_large_offsets(left.data_type()) || uses_large_offsets(right.data_type());
-        let element_field = Arc::new(Field::new(
-            Field::LIST_FIELD_DEFAULT_NAME,
+        // DataFusion 56's `Expr::HigherOrderFunction::to_field` constructs lambda
+        // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
+        // whereas physical planning keeps `body.return_field()`. Do not copy
+        // `lambda.metadata()` here so logical and physical schemas stay identical.
+        let element_field = Arc::new(Field::new_list_field(
             lambda.data_type().clone(),
             lambda.is_nullable(),
         ));

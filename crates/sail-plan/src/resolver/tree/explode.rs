@@ -11,7 +11,7 @@ use datafusion::logical_expr::builder::unnest_with_options;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Projection, ScalarUDF};
 use datafusion_common::{ExprSchema, plan_err};
 use datafusion_expr::expr::ScalarFunction;
-use datafusion_expr::{ident, lit};
+use datafusion_expr::{ReturnFieldArgs, ident, lit};
 use either::Either;
 use sail_common::spec::{SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -80,11 +80,14 @@ impl TreeNodeRewriter for ExplodeRewriter<'_> {
             ExplodeKind::InlineOuter => (false, NullHandling::PreserveAndExpandEmpty, true),
         };
         let arg = args.one()?;
-        let arg_type = arg.get_type(self.plan.schema())?;
-        let return_type = func.return_type(std::slice::from_ref(&arg_type))?;
+        let (_, arg_field) = arg.to_field(self.plan.schema())?;
+        let return_field = func.return_field_from_args(ReturnFieldArgs {
+            arg_fields: std::slice::from_ref(&arg_field),
+            scalar_arguments: &[None],
+        })?;
         let data_type = ExplodeDataType::try_from_expr(&arg, self.plan.schema())?;
         // The entries keep the field names and nullability of the map.
-        let (key_name, value_name) = match &arg_type {
+        let (key_name, value_name) = match arg_field.data_type() {
             DataType::Map(field, _) => match field.data_type() {
                 DataType::Struct(fields) if fields.len() == 2 => {
                     (fields[0].name().clone(), fields[1].name().clone())
@@ -107,9 +110,10 @@ impl TreeNodeRewriter for ExplodeRewriter<'_> {
 
         let name = self.state.next_field_id();
         // DataFusion allows null padding in every unnested field. A single non-outer
-        // map generator instead drops null/empty maps and emits only valid entries.
-        // Refine the parent struct, not its children, retaining value nullability.
-        let map_entry = if matches!(null_handling, NullHandling::Drop) {
+        // struct generator (`posexplode` on lists, `explode`/`posexplode` on maps)
+        // instead drops null/empty collections and emits only valid entry structs.
+        // Refine the parent struct, not its children, retaining child nullability.
+        let entry = if matches!(null_handling, NullHandling::Drop) {
             ScalarUDF::from(MapExplodeEntry::default()).call(vec![ident(&name)])
         } else {
             ident(&name)
@@ -119,13 +123,13 @@ impl TreeNodeRewriter for ExplodeRewriter<'_> {
             (ExplodeDataType::List, false, false) => vec![ident(&name).alias("col")],
             (ExplodeDataType::List, true, false) => {
                 vec![
-                    ident(&name).field("pos").alias("pos"),
-                    ident(&name).field("col").alias("col"),
+                    entry.clone().field("pos").alias("pos"),
+                    entry.field("col").alias("col"),
                 ]
             }
-            (ExplodeDataType::List, _, true) => match return_type {
+            (ExplodeDataType::List, _, true) => match return_field.data_type() {
                 DataType::Struct(fields) => Ok(fields
-                    .into_iter()
+                    .iter()
                     .map(|field| {
                         let field_name = field.name().to_string();
                         let field_column = self.state.next_field_id();
@@ -145,21 +149,18 @@ impl TreeNodeRewriter for ExplodeRewriter<'_> {
             }?,
             (ExplodeDataType::Map, false, _) => {
                 vec![
-                    map_entry.clone().field(key_name.as_str()).alias("key"),
-                    map_entry.clone().field(value_name.as_str()).alias("value"),
+                    entry.clone().field(key_name.as_str()).alias("key"),
+                    entry.field(value_name.as_str()).alias("value"),
                 ]
             }
             (ExplodeDataType::Map, true, _) => vec![
-                map_entry.clone().field("pos").alias("pos"),
-                map_entry
+                entry.clone().field("pos").alias("pos"),
+                entry
                     .clone()
                     .field("col")
                     .field(key_name.as_str())
                     .alias("key"),
-                map_entry
-                    .field("col")
-                    .field(value_name.as_str())
-                    .alias("value"),
+                entry.field("col").field(value_name.as_str()).alias("value"),
             ],
         };
 

@@ -13,7 +13,7 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::temporal_conversions::MICROSECONDS;
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, ScalarValue, exec_err};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::preimage::PreimageResult;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
@@ -124,12 +124,15 @@ impl ScalarUDFImpl for DatePart {
         self.inner.signature()
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        self.inner.return_type(arg_types)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [field, temporal] = take_function_args(self.name(), args.scalar_arguments)?;
+        let [_, temporal_field] = take_function_args(self.name(), args.arg_fields)?;
 
         field
             .and_then(|sv| sv.try_as_str())
@@ -139,10 +142,37 @@ impl ScalarUDFImpl for DatePart {
                 IntervalUnit::from_str(part).is_ok_and(|unit| matches!(unit, IntervalUnit::Second))
             })
             .map(|_| {
+                let nullable = if matches!(
+                    temporal_field.data_type(),
+                    DataType::Duration(TimeUnit::Microsecond)
+                ) {
+                    temporal_field.is_nullable()
+                } else if let (Some(part), Some(temporal)) = (*field, *temporal)
+                    && let Ok(ColumnarValue::Scalar(value)) =
+                        self.invoke_seconds(ScalarFunctionArgs {
+                            args: vec![
+                                ColumnarValue::Scalar(part.clone()),
+                                ColumnarValue::Scalar(temporal.clone()),
+                            ],
+                            arg_fields: args.arg_fields.to_vec(),
+                            number_rows: 1,
+                            return_field: Arc::new(Field::new(
+                                self.name(),
+                                DataType::Decimal128(8, 6),
+                                true,
+                            )),
+                            config_options: Default::default(),
+                        })
+                    && !value.is_null()
+                {
+                    false
+                } else {
+                    true
+                };
                 Ok(Arc::new(Field::new(
                     self.name(),
                     DataType::Decimal128(8, 6),
-                    true,
+                    nullable,
                 )))
             })
             .unwrap_or_else(|| {
@@ -220,8 +250,10 @@ impl ScalarUDFImpl for IntegerDatePart {
         self.inner.signature()
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        self.inner.return_type(arg_types)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {

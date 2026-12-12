@@ -9,13 +9,38 @@ use datafusion::arrow::array::{
     PrimitiveBuilder, TimestampMicrosecondArray, TimestampMicrosecondBuilder,
 };
 use datafusion::arrow::datatypes::{
-    Date32Type, Float64Type, Int32Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType,
-    IntervalYearMonthType,
+    DataType, Date32Type, Field, FieldRef, Float64Type, Int32Type, Int64Type, IntervalMonthDayNano,
+    IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType,
 };
 use datafusion_common::ScalarValue;
+use datafusion_expr::ReturnFieldArgs;
 use datafusion_expr_common::columnar_value::ColumnarValue;
+use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
+use sail_common_datafusion::metadata::widest_interval_metadata;
 
 const DAY_NANOS_I128: i128 = 86_400_000_000_000;
+
+pub fn try_op_return_field(
+    name: &str,
+    data_type: DataType,
+    args: &ReturnFieldArgs,
+) -> datafusion_common::Result<FieldRef> {
+    let mut field = Field::new(name, data_type, true);
+    if matches!(
+        field.data_type(),
+        DataType::Interval(IntervalUnit::YearMonth)
+    ) && let Some(interval) = widest_interval_metadata(
+        args.arg_fields
+            .iter()
+            .map(AsRef::as_ref)
+            .zip(args.scalar_arguments.iter().copied()),
+    )? {
+        field
+            .metadata_mut()
+            .insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), interval);
+    }
+    Ok(Arc::new(field))
+}
 
 pub fn binary_op_scalar_or_array<T: ArrowPrimitiveType>(
     left: &ColumnarValue,

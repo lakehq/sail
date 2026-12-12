@@ -11,6 +11,7 @@ use datafusion_expr::{
     Accumulator, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
     Volatility,
 };
+use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::min_max::common::{MaxAccumulator, MinAccumulator};
 
 use crate::scalar::utils::make_scalar_function;
@@ -20,11 +21,17 @@ enum ArrayOp {
     Max,
 }
 
-fn element_return_type(name: &str, data_type: Option<&DataType>) -> Result<DataType> {
-    match data_type {
-        Some(DataType::List(field) | DataType::LargeList(field)) => Ok(field.data_type().clone()),
-        Some(DataType::Null) => Ok(DataType::Null),
-        _ => plan_err!("{name} can only accept List or LargeList."),
+fn element_return_field(
+    udf_name: &str,
+    error_name: &str,
+    arg_fields: &[FieldRef],
+) -> Result<FieldRef> {
+    match arg_fields.first().map(|f| f.data_type()) {
+        Some(DataType::List(field) | DataType::LargeList(field)) => {
+            Ok(Arc::new(field_with_type_metadata(udf_name, field, true)))
+        }
+        Some(DataType::Null) => Ok(Arc::new(Field::new(udf_name, DataType::Null, true))),
+        _ => plan_err!("{error_name} can only accept List or LargeList."),
     }
 }
 
@@ -65,14 +72,15 @@ impl ScalarUDFImpl for ArrayMin {
     /// Spark: `ArrayMin.nullable = true`, unconditional (an empty array yields NULL).
     /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/collectionOperations.scala#L2349>
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let data_type =
-            element_return_type("ArrayMin", args.arg_fields.first().map(|f| f.data_type()))?;
-        Ok(Arc::new(Field::new(self.name(), data_type, true)))
+        element_return_field(self.name(), "ArrayMin", args.arg_fields)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs { args, .. } = args;
-        if args[0].data_type() == DataType::Null {
+        if args
+            .first()
+            .is_some_and(|a| a.data_type() == DataType::Null)
+        {
             return Ok(ColumnarValue::Scalar(ScalarValue::Null));
         }
         make_scalar_function(array_min_inner)(&args)
@@ -116,14 +124,15 @@ impl ScalarUDFImpl for ArrayMax {
     /// Spark: `ArrayMax.nullable = true`, unconditional (an empty array yields NULL).
     /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/collectionOperations.scala#L2422>
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let data_type =
-            element_return_type("ArrayMax", args.arg_fields.first().map(|f| f.data_type()))?;
-        Ok(Arc::new(Field::new(self.name(), data_type, true)))
+        element_return_field(self.name(), "ArrayMax", args.arg_fields)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs { args, .. } = args;
-        if args[0].data_type() == DataType::Null {
+        if args
+            .first()
+            .is_some_and(|a| a.data_type() == DataType::Null)
+        {
             return Ok(ColumnarValue::Scalar(ScalarValue::Null));
         }
         make_scalar_function(array_max_inner)(&args)

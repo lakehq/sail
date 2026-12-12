@@ -12,7 +12,7 @@ use datafusion::datasource::sink::DataSinkExec;
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion::logical_expr::{HigherOrderUDF, LambdaParametersProgress, ValueOrLambda};
 use datafusion::physical_expr::expressions::{LambdaExpr, LambdaVariable, Literal};
-use datafusion::physical_expr::{HigherOrderFunctionExpr, PhysicalExpr};
+use datafusion::physical_expr::{HigherOrderFunctionExpr, PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
@@ -34,6 +34,7 @@ use crate::plan::r#gen::extended_physical_plan_node::NodeKind;
 use crate::plan::r#gen::{
     EmptyGroupingSetsExecNode, ExtendedPhysicalExprNode, ExtendedPhysicalPlanNode,
     Float16LiteralExprNode, HigherOrderUdfExprNode, LambdaExprNode, LambdaVariableExprNode,
+    ScalarUdfMetadataExprNode,
 };
 use crate::proto::decode::{try_decode_field_ref, try_decode_higher_order_udf};
 use crate::proto::encode::{try_encode_field_ref, try_encode_higher_order_udf};
@@ -169,6 +170,34 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
                 let body = self.proto_to_physical_expr(body, input_schema, ctx)?;
                 Ok(Arc::new(LambdaExpr::try_new(node.params, body)?) as Arc<dyn PhysicalExpr>)
             }
+            Some((ExprKind::ScalarUdfMetadata(node), inputs)) => {
+                let [inner] = inputs else {
+                    return plan_err!(
+                        "ScalarUdfMetadata expects exactly one input, got {}",
+                        inputs.len()
+                    );
+                };
+                let inner = self.proto_to_physical_expr(inner, input_schema, ctx)?;
+                let scalar_udf = inner.downcast_ref::<ScalarFunctionExpr>().ok_or_else(|| {
+                    plan_datafusion_err!(
+                        "ScalarUdfMetadata expects inner ScalarFunctionExpr, got {inner}"
+                    )
+                })?;
+                let return_field = Arc::new(
+                    scalar_udf
+                        .return_field(&Schema::empty())?
+                        .as_ref()
+                        .clone()
+                        .with_metadata(node.metadata),
+                );
+                Ok(Arc::new(ScalarFunctionExpr::new(
+                    scalar_udf.name(),
+                    Arc::new(scalar_udf.fun().clone()),
+                    scalar_udf.args().to_vec(),
+                    return_field,
+                    Arc::clone(ctx.task_ctx().session_config().options()),
+                )) as Arc<dyn PhysicalExpr>)
+            }
             _ => self.default_proto_to_physical_expr(proto, input_schema, ctx),
         }?;
 
@@ -228,6 +257,21 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
                 }),
                 vec![],
             );
+        }
+        if let Some(scalar_udf) = expr.downcast_ref::<ScalarFunctionExpr>() {
+            let return_field = scalar_udf.return_field(&Schema::empty())?;
+            if !return_field.metadata().is_empty() {
+                let mut inner = serialize_physical_expr_with_converter(expr, codec, self)?;
+                // Only cache the outer metadata-bearing expression under `expr.expression_id()`.
+                inner.expr_id = None;
+                return extension_expr_to_proto(
+                    expr,
+                    ExprKind::ScalarUdfMetadata(ScalarUdfMetadataExprNode {
+                        metadata: return_field.metadata().into(),
+                    }),
+                    vec![inner],
+                );
+            }
         }
         serialize_physical_expr_with_converter(expr, codec, self)
     }
@@ -769,6 +813,134 @@ mod tests {
             );
         }
         assert_eq!(decoded.schema(), plan.schema());
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_udf_round_trip_preserves_top_level_and_nested_metadata() -> Result<()> {
+        use datafusion::common::config::ConfigOptions;
+        use datafusion::logical_expr::ScalarUDF;
+        use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+        use sail_function::scalar::geo::st_geomfromwkb::StGeomFromWKB;
+
+        let schema = Schema::new(vec![Field::new("wkb", DataType::Binary, true)]);
+        let st_geom: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(StGeomFromWKB::new())),
+            vec![Arc::new(Column::new("wkb", 0))],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        let expected_geom_field = st_geom.return_field(&schema)?;
+        assert!(!expected_geom_field.metadata().is_empty());
+
+        let converter = RemotePhysicalProtoConverter::default();
+        let task_ctx = TaskContext::default();
+        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &RemoteExecutionCodec);
+
+        // Top-level metadata-bearing ScalarFunctionExpr wraps in ScalarUdfMetadata
+        // with `inner.expr_id = None` and preserves its full return_field on decode.
+        let proto = converter.physical_expr_to_proto(&st_geom, &RemoteExecutionCodec)?;
+        let Some(physical_expr_node::ExprType::Extension(ext)) = proto.expr_type.as_ref() else {
+            return plan_err!("expected ScalarUdfMetadata extension wrapper");
+        };
+        let [inner_proto] = ext.inputs.as_slice() else {
+            return plan_err!("expected single inner ScalarFunctionExpr proto");
+        };
+        assert_eq!(inner_proto.expr_id, None);
+        let mut proto = PhysicalExprNode::decode(proto.encode_to_vec().as_slice())
+            .map_err(|e| plan_datafusion_err!("{e}"))?;
+        // Verify `decoded_expressions` caches the metadata-bearing outer expression.
+        proto.expr_id = Some(42);
+        let decoded_top = converter.proto_to_physical_expr(&proto, &schema, &ctx)?;
+        let decoded_cached = converter.proto_to_physical_expr(&proto, &schema, &ctx)?;
+        assert_eq!(decoded_top.return_field(&schema)?, expected_geom_field);
+        assert_eq!(decoded_cached.return_field(&schema)?, expected_geom_field);
+
+        // Nested metadata-bearing ScalarFunctionExpr (including duplicate Arc reference
+        // exercising `decoded_expressions` cache) preserves metadata at every level.
+        let nested: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(CoalesceFunc::new())),
+            vec![Arc::clone(&st_geom), Arc::clone(&st_geom)],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        let expected_nested_field = nested.return_field(&schema)?;
+        assert_eq!(
+            expected_nested_field.metadata(),
+            expected_geom_field.metadata()
+        );
+        let decode_converter = RemotePhysicalProtoConverter::default();
+        let nested_proto =
+            decode_converter.physical_expr_to_proto(&nested, &RemoteExecutionCodec)?;
+        let nested_proto = PhysicalExprNode::decode(nested_proto.encode_to_vec().as_slice())
+            .map_err(|e| plan_datafusion_err!("{e}"))?;
+        let decoded_nested =
+            decode_converter.proto_to_physical_expr(&nested_proto, &schema, &ctx)?;
+        assert_eq!(decoded_nested.return_field(&schema)?, expected_nested_field);
+        let outer_udf = decoded_nested
+            .downcast_ref::<ScalarFunctionExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected outer ScalarFunctionExpr"))?;
+        assert_eq!(outer_udf.args().len(), 2);
+        for child in outer_udf.args() {
+            assert_eq!(child.return_field(&schema)?, expected_geom_field);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_udf_without_metadata_keeps_standard_encoding() -> Result<()> {
+        use datafusion::common::config::ConfigOptions;
+        use datafusion::logical_expr::ScalarUDF;
+        use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+
+        let schema = Schema::new(vec![Field::new("n", DataType::Int32, true)]);
+        let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("n", 0));
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(CoalesceFunc::new())),
+            vec![Arc::clone(&col), col],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        assert!(expr.return_field(&schema)?.metadata().is_empty());
+
+        let converter = RemotePhysicalProtoConverter::default();
+        let proto = converter.physical_expr_to_proto(&expr, &RemoteExecutionCodec)?;
+        assert!(matches!(
+            proto.expr_type,
+            Some(physical_expr_node::ExprType::ScalarUdf(_))
+        ));
+        let task_ctx = TaskContext::default();
+        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &RemoteExecutionCodec);
+        let decoded = converter.proto_to_physical_expr(&proto, &schema, &ctx)?;
+        assert_eq!(decoded.return_field(&schema)?, expr.return_field(&schema)?);
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_udf_metadata_rejects_invalid_payloads() -> Result<()> {
+        let converter = RemotePhysicalProtoConverter::default();
+        let codec = DefaultPhysicalExtensionCodec {};
+        let task_ctx = TaskContext::default();
+        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &codec);
+        let literal: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Int32(Some(1))));
+        let literal_proto = converter.physical_expr_to_proto(&literal, &codec)?;
+        for (inputs, message) in [
+            (vec![], "expects exactly one input"),
+            (vec![literal_proto], "expects inner ScalarFunctionExpr"),
+        ] {
+            let proto = extension_expr_to_proto(
+                &literal,
+                ExprKind::ScalarUdfMetadata(ScalarUdfMetadataExprNode {
+                    metadata: HashMap::new(),
+                }),
+                inputs,
+            )?;
+            let error = converter
+                .proto_to_physical_expr(&proto, &Schema::empty(), &ctx)
+                .err()
+                .ok_or_else(|| plan_datafusion_err!("invalid payload was accepted"))?;
+            assert!(error.to_string().contains(message), "{error}");
+        }
         Ok(())
     }
 }

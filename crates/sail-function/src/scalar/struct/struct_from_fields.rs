@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, StructArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
-use datafusion_common::{Result, exec_err};
+use datafusion_common::{Result, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
@@ -77,9 +77,8 @@ impl ScalarUDFImpl for StructFromFields {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        datafusion_common::internal_err!(
-            "{}: `return_type` should not be called; `return_field_from_args` is used instead",
-            self.name()
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
         )
     }
 

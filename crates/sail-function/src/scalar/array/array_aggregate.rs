@@ -23,6 +23,7 @@ use datafusion_expr::{
     HigherOrderUDFImpl, LambdaArgument, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
 use sail_common_datafusion::data_type::equals_structurally_ignore_nullability;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ArrayAggregate {
@@ -107,7 +108,7 @@ impl HigherOrderUDFImpl for ArrayAggregate {
         };
 
         let element = list_element_field(self.name(), list.data_type())?;
-        let acc = Arc::new(Field::new("", zero.data_type().clone(), true));
+        let acc = Arc::new(field_with_type_metadata("", zero, true));
         let merge_params = if self.element_first {
             vec![element, Arc::clone(&acc)]
         } else {
@@ -133,6 +134,10 @@ impl HigherOrderUDFImpl for ArrayAggregate {
             );
         }
 
+        // DataFusion 56's `Expr::HigherOrderFunction::to_field` constructs lambda
+        // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
+        // whereas physical planning keeps `body.return_field()`. Do not copy
+        // `finish.metadata()` here so logical and physical schemas stay identical.
         Ok(Arc::new(Field::new(
             "",
             finish.data_type().clone(),

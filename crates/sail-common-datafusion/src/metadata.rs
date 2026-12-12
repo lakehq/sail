@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
-use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
+use arrow_schema::extension::{
+    EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
+};
 use datafusion_common::error::_plan_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{DataFusionError, ScalarValue};
@@ -85,6 +87,15 @@ pub fn coerced_fields_metadata<'a>(
 }
 // SPDX-SnippetEnd
 
+/// Metadata keys that identify the logical type of a field value rather than
+/// column, catalog, or storage properties.
+pub const TYPE_METADATA_KEYS: [&str; 4] = [
+    EXTENSION_TYPE_NAME_KEY,
+    EXTENSION_TYPE_METADATA_KEY,
+    SAIL_SPARK_UDT_METADATA_KEY,
+    SAIL_SPARK_INTERVAL_METADATA_KEY,
+];
+
 /// Keeps only the field metadata that describes the type of a value, such as an Arrow
 /// extension type, a Spark UDT or a Spark interval type.
 ///
@@ -97,17 +108,95 @@ pub fn type_metadata(metadata: &FieldMetadata) -> FieldMetadata {
         metadata
             .inner()
             .iter()
-            .filter(|(key, _)| {
-                matches!(
-                    key.as_str(),
-                    EXTENSION_TYPE_NAME_KEY
-                        | EXTENSION_TYPE_METADATA_KEY
-                        | SAIL_SPARK_UDT_METADATA_KEY
-                        | SAIL_SPARK_INTERVAL_METADATA_KEY
-                )
-            })
+            .filter(|(key, _)| TYPE_METADATA_KEYS.contains(&key.as_str()))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<BTreeMap<_, _>>(),
+    )
+}
+
+/// Builds a field with `source`'s data type and only its logical-type metadata
+/// (stripping column, catalog, and storage metadata), using the caller's `name`
+/// and `nullable`.
+pub fn field_with_type_metadata(name: impl Into<String>, source: &Field, nullable: bool) -> Field {
+    let field = Field::new(name, source.data_type().clone(), nullable);
+    let source_metadata = source.metadata();
+    if source_metadata.is_empty() {
+        return field;
+    }
+    let mut filtered: HashMap<String, String> = HashMap::new();
+    for (key, value) in source_metadata {
+        if TYPE_METADATA_KEYS.contains(&key.as_str()) {
+            filtered.insert(key.clone(), value.clone());
+        }
+    }
+    if filtered.is_empty() {
+        field
+    } else {
+        field.with_metadata(filtered)
+    }
+}
+
+fn has_aligned_field_names(target_fields: &[FieldRef], source_fields: &[FieldRef]) -> bool {
+    target_fields.len() == source_fields.len()
+        && target_fields
+            .iter()
+            .zip(source_fields)
+            .all(|(t, s)| t.name() == s.name())
+}
+
+fn has_unique_field_names(fields: &[FieldRef]) -> bool {
+    let mut seen = BTreeSet::new();
+    fields
+        .iter()
+        .all(|field| seen.insert(field.name().as_str()))
+}
+
+/// Builds a name-to-field lookup map when `target_fields` and `source_fields` have the same
+/// length and contain the same unique set of field names in a different order. Returns `None`
+/// when names already align positionally or cannot be uniquely matched by name, signaling
+/// positional lookup.
+fn struct_fields_by_name<'a>(
+    target_fields: &[FieldRef],
+    source_fields: &'a [FieldRef],
+    target_unique_names: bool,
+) -> Option<BTreeMap<&'a str, &'a FieldRef>> {
+    if !target_unique_names
+        || source_fields.len() != target_fields.len()
+        || has_aligned_field_names(target_fields, source_fields)
+    {
+        return None;
+    }
+    let by_name: BTreeMap<&'a str, &'a FieldRef> = source_fields
+        .iter()
+        .map(|field| (field.name().as_str(), field))
+        .collect();
+    (by_name.len() == target_fields.len()
+        && target_fields
+            .iter()
+            .all(|field| by_name.contains_key(field.name().as_str())))
+    .then_some(by_name)
+}
+
+fn mark_variant_storage_type(data_type: &DataType) -> DataType {
+    let DataType::Struct(fields) = data_type else {
+        return data_type.clone();
+    };
+    DataType::Struct(
+        fields
+            .iter()
+            .map(|field| {
+                if field.name() == crate::variant::VARIANT_METADATA_FIELD_NAME
+                    && crate::variant::is_binary_variant_field(field)
+                {
+                    Arc::new(crate::variant::variant_metadata_field(
+                        field.data_type().clone(),
+                        field.is_nullable(),
+                    ))
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect(),
     )
 }
 
@@ -145,89 +234,255 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         metadata.remove(EXTENSION_TYPE_NAME_KEY);
         metadata.remove(EXTENSION_TYPE_METADATA_KEY);
     }
-    let child = |field: &Field| {
-        let children = sources
+    let is_opaque = metadata.contains_key(EXTENSION_TYPE_NAME_KEY)
+        || metadata.contains_key(SAIL_SPARK_UDT_METADATA_KEY)
+        || crate::schema::is_opaque_storage_field(target)
+        || sources
             .iter()
-            .filter_map(|source| match source.data_type() {
-                DataType::List(child)
-                | DataType::LargeList(child)
-                | DataType::FixedSizeList(child, _)
-                | DataType::ListView(child)
-                | DataType::LargeListView(child)
-                | DataType::Map(child, _) => Some(child.as_ref()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        coerced_type_field(field, &children).map(Arc::new)
-    };
-    let data_type = match target.data_type() {
-        DataType::List(field) => DataType::List(child(field)?),
-        DataType::LargeList(field) => DataType::LargeList(child(field)?),
-        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(child(field)?, *size),
-        DataType::ListView(field) => DataType::ListView(child(field)?),
-        DataType::LargeListView(field) => DataType::LargeListView(child(field)?),
-        DataType::Map(field, sorted) => DataType::Map(child(field)?, *sorted),
-        DataType::Struct(fields) => {
-            // Decide alignment once per source, not once per child. Repeated full-struct
-            // name scans make metadata propagation cubic for wide structs.
-            let unique_names = fields
+            .any(|source| crate::variant::is_variant_storage_field(source));
+    let data_type = if is_opaque {
+        let is_variant = metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str)
+            == Some(crate::variant::VariantType::NAME)
+            || sources
                 .iter()
-                .map(|field| field.name())
-                .collect::<BTreeSet<_>>()
-                .len()
-                == fields.len();
-            let sources = sources
+                .any(|source| crate::variant::is_marked_variant_storage_type(source.data_type()));
+        if is_variant
+            && crate::variant::is_variant_storage_type(target.data_type())
+            && !crate::variant::is_marked_variant_storage_type(target.data_type())
+        {
+            mark_variant_storage_type(target.data_type())
+        } else {
+            target.data_type().clone()
+        }
+    } else {
+        let child = |field: &Field| {
+            let children = sources
                 .iter()
                 .filter_map(|source| match source.data_type() {
-                    DataType::Struct(fields) => Some(fields),
+                    DataType::List(child)
+                    | DataType::LargeList(child)
+                    | DataType::FixedSizeList(child, _)
+                    | DataType::ListView(child)
+                    | DataType::LargeListView(child)
+                    | DataType::Map(child, _) => Some(child.as_ref()),
                     _ => None,
                 })
-                .map(|source| {
-                    // Duplicate names cannot identify a field uniquely; keep positions.
-                    let by_name = (unique_names && source.len() == fields.len())
-                        .then(|| {
-                            source
-                                .iter()
-                                .map(|field| (field.name(), field))
-                                .collect::<BTreeMap<_, _>>()
-                        })
-                        .filter(|by_name| {
-                            by_name.len() == fields.len()
-                                && fields
-                                    .iter()
-                                    .all(|field| by_name.contains_key(field.name()))
-                        });
-                    (source, by_name)
-                })
                 .collect::<Vec<_>>();
-            DataType::Struct(
-                fields
+            coerced_type_field(field, &children).map(Arc::new)
+        };
+        match target.data_type() {
+            DataType::List(field) => DataType::List(child(field)?),
+            DataType::LargeList(field) => DataType::LargeList(child(field)?),
+            DataType::FixedSizeList(field, size) => DataType::FixedSizeList(child(field)?, *size),
+            DataType::ListView(field) => DataType::ListView(child(field)?),
+            DataType::LargeListView(field) => DataType::LargeListView(child(field)?),
+            DataType::Map(field, sorted) => DataType::Map(child(field)?, *sorted),
+            DataType::Struct(fields) => {
+                // Decide alignment once per source, not once per child. Repeated full-struct
+                // name scans make metadata propagation cubic for wide structs.
+                let struct_sources = sources
                     .iter()
-                    .enumerate()
-                    .map(|(index, field)| {
-                        let children = sources
-                            .iter()
-                            .filter_map(|(source, by_name)| {
-                                by_name.as_ref().map_or_else(
-                                    || source.get(index),
-                                    |by_name| by_name.get(field.name()).copied(),
-                                )
-                            })
-                            .map(AsRef::as_ref)
-                            .collect::<Vec<_>>();
-                        coerced_type_field(field, &children).map(Arc::new)
+                    .filter_map(|source| match source.data_type() {
+                        DataType::Struct(source_fields) => Some(source_fields),
+                        _ => None,
                     })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into(),
-            )
+                    .collect::<Vec<_>>();
+                let unique_names = if struct_sources
+                    .iter()
+                    .all(|source| has_aligned_field_names(fields, source))
+                {
+                    false
+                } else {
+                    has_unique_field_names(fields)
+                };
+                let sources = struct_sources
+                    .into_iter()
+                    .map(|source| {
+                        // Duplicate or already-aligned names use positional lookup.
+                        let by_name = struct_fields_by_name(fields, source, unique_names);
+                        (source, by_name)
+                    })
+                    .collect::<Vec<_>>();
+                DataType::Struct(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, field)| {
+                            let children = sources
+                                .iter()
+                                .filter_map(|(source, by_name)| {
+                                    by_name.as_ref().map_or_else(
+                                        || source.get(index),
+                                        |by_name| by_name.get(field.name().as_str()).copied(),
+                                    )
+                                })
+                                .map(AsRef::as_ref)
+                                .collect::<Vec<_>>();
+                            coerced_type_field(field, &children).map(Arc::new)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                        .into(),
+                )
+            }
+            DataType::Union(fields, mode) => {
+                let source_unions = sources
+                    .iter()
+                    .filter_map(|source| match source.data_type() {
+                        DataType::Union(source_fields, _) => Some(
+                            source_fields
+                                .iter()
+                                .map(|(id, field)| (id, field.as_ref()))
+                                .collect::<BTreeMap<_, _>>(),
+                        ),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let coerced = fields
+                    .iter()
+                    .map(|(id, field)| {
+                        let children = source_unions
+                            .iter()
+                            .filter_map(|source| source.get(&id).copied())
+                            .collect::<Vec<_>>();
+                        Ok((id, Arc::new(coerced_type_field(field, &children)?)))
+                    })
+                    .collect::<Result<Vec<_>, DataFusionError>>()?;
+                DataType::Union(coerced.into_iter().collect(), *mode)
+            }
+            DataType::RunEndEncoded(run_ends, values) => {
+                let value_sources = sources
+                    .iter()
+                    .filter_map(|source| match source.data_type() {
+                        DataType::RunEndEncoded(_, source_values) => Some(source_values.as_ref()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                DataType::RunEndEncoded(
+                    Arc::clone(run_ends),
+                    Arc::new(coerced_type_field(values, &value_sources)?),
+                )
+            }
+            data_type => data_type.clone(),
         }
-        data_type => data_type.clone(),
     };
     Ok(FieldMetadata::from(metadata).add_to_field(Field::new(
         target.name(),
         data_type,
         target.is_nullable(),
     )))
+}
+
+/// Makes nested fields of `data_type` nullable if the corresponding fields of `source` are
+/// nullable.
+fn with_nested_nullability(data_type: DataType, source: &DataType) -> DataType {
+    if crate::variant::is_marked_variant_storage_type(&data_type) {
+        return data_type;
+    }
+    let field = |field: &FieldRef, source: &FieldRef| {
+        let data_type = if crate::schema::is_opaque_storage_field(field) {
+            field.data_type().clone()
+        } else {
+            with_nested_nullability(field.data_type().clone(), source.data_type())
+        };
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(data_type)
+                .with_nullable(field.is_nullable() || source.is_nullable()),
+        )
+    };
+    match (&data_type, source) {
+        (DataType::Struct(fields), DataType::Struct(sources)) => {
+            if has_aligned_field_names(fields, sources) {
+                return DataType::Struct(
+                    fields
+                        .iter()
+                        .zip(sources.iter())
+                        .map(|(f, source)| field(f, source))
+                        .collect(),
+                );
+            }
+            let by_name = struct_fields_by_name(fields, sources, has_unique_field_names(fields));
+            let aligned = if let Some(by_name) = by_name {
+                fields
+                    .iter()
+                    .filter_map(|f| by_name.get(f.name().as_str()).copied())
+                    .collect::<Vec<_>>()
+            } else if fields.len() == sources.len() {
+                sources.iter().collect::<Vec<_>>()
+            } else {
+                return data_type;
+            };
+            DataType::Struct(
+                fields
+                    .iter()
+                    .zip(aligned)
+                    .map(|(f, source)| field(f, source))
+                    .collect(),
+            )
+        }
+        (
+            DataType::List(f)
+            | DataType::LargeList(f)
+            | DataType::FixedSizeList(f, _)
+            | DataType::ListView(f)
+            | DataType::LargeListView(f),
+            DataType::List(source)
+            | DataType::LargeList(source)
+            | DataType::FixedSizeList(source, _)
+            | DataType::ListView(source)
+            | DataType::LargeListView(source),
+        ) => match &data_type {
+            DataType::List(_) => DataType::List(field(f, source)),
+            DataType::LargeList(_) => DataType::LargeList(field(f, source)),
+            DataType::FixedSizeList(_, size) => DataType::FixedSizeList(field(f, source), *size),
+            DataType::ListView(_) => DataType::ListView(field(f, source)),
+            DataType::LargeListView(_) => DataType::LargeListView(field(f, source)),
+            _ => data_type,
+        },
+        (DataType::Map(f, sorted), DataType::Map(source, _)) => {
+            DataType::Map(field(f, source), *sorted)
+        }
+        (DataType::Union(fields, mode), DataType::Union(source_fields, _)) => {
+            let coerced = fields
+                .iter()
+                .map(|(id, f)| {
+                    let merged = source_fields
+                        .iter()
+                        .find(|(source_id, _)| *source_id == id)
+                        .map_or_else(|| Arc::clone(f), |(_, sf)| field(f, sf));
+                    (id, merged)
+                })
+                .collect();
+            DataType::Union(coerced, *mode)
+        }
+        (DataType::RunEndEncoded(run_ends, values), DataType::RunEndEncoded(_, source_values)) => {
+            DataType::RunEndEncoded(Arc::clone(run_ends), field(values, source_values))
+        }
+        _ => data_type,
+    }
+}
+
+/// Resolves nested field nullability and logical-type metadata (interval qualifiers, extension
+/// types, UUID consensus, Variant markers) for a coerced common type across `sources`.
+pub fn coerce_nested_type(
+    target: DataType,
+    sources: &[&DataType],
+) -> Result<DataType, DataFusionError> {
+    if !target.is_nested() {
+        return Ok(target);
+    }
+    let target = sources
+        .iter()
+        .fold(target, |acc, source| with_nested_nullability(acc, source));
+    let source_fields = sources
+        .iter()
+        .map(|data_type| Field::new("", (*data_type).clone(), true))
+        .collect::<Vec<_>>();
+    let source_refs = source_fields.iter().collect::<Vec<_>>();
+    let coerced = coerced_type_field(&Field::new("", target, true), &source_refs)?;
+    Ok(coerced.data_type().clone())
 }
 
 /// The Spark interval metadata of a value that may come from any one of the fields, such as
@@ -741,5 +996,404 @@ mod tests {
             widest_interval_metadata(fields.iter().map(|(f, v)| (f, *v))).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn coerced_type_field_preserves_variant_and_opaque_storage() -> Result<(), DataFusionError> {
+        use sail_common::spec::SPARK_METADATA_JSON_KEY;
+
+        use crate::variant::{VariantType, is_marked_variant_storage_type, variant_metadata_field};
+
+        let marked_variant_type = DataType::Struct(
+            vec![
+                variant_metadata_field(DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+        let unmarked_variant_type = DataType::Struct(
+            vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+        let mut variant_with_ext =
+            Field::new("v", marked_variant_type.clone(), true).with_extension_type(VariantType);
+        variant_with_ext
+            .metadata_mut()
+            .insert("PARQUET:field_id", "1");
+        variant_with_ext
+            .metadata_mut()
+            .insert(SPARK_METADATA_JSON_KEY, r#"{"comment":"c"}"#);
+
+        // 1. Marked Variant target + Variant extension source keeps inner marker and
+        //    top-level extension metadata while dropping column metadata.
+        let target = Field::new("out", marked_variant_type.clone(), true);
+        let result = coerced_type_field(&target, &[&variant_with_ext])?;
+        assert_eq!(result.extension_type_name(), Some(VariantType::NAME));
+        assert!(is_marked_variant_storage_type(result.data_type()));
+        assert!(!result.metadata().contains_key("PARQUET:field_id"));
+        assert!(!result.metadata().contains_key(SPARK_METADATA_JSON_KEY));
+
+        // 2. Marked Variant without top-level extension still keeps inner "variant"="true".
+        let marked_only = Field::new("v", marked_variant_type.clone(), true).with_metadata(
+            std::collections::HashMap::from([("PARQUET:field_id".to_string(), "2".to_string())]),
+        );
+        let result = coerced_type_field(&target, &[&marked_only])?;
+        assert!(is_marked_variant_storage_type(result.data_type()));
+        assert!(result.metadata().is_empty());
+
+        // 3. Unmarked Variant target restores inner "variant"="true" when source indicates Variant.
+        let unmarked_target = Field::new("out", unmarked_variant_type.clone(), true);
+        let null = Field::new("null", DataType::Null, true);
+        for sources in [vec![&variant_with_ext, &null], vec![&null, &marked_only]] {
+            let result = coerced_type_field(&unmarked_target, &sources)?;
+            assert!(is_marked_variant_storage_type(result.data_type()));
+        }
+
+        // 4. Nested Variant inside List preserves both top-level extension and inner marker.
+        let list_source = Field::new("xs", DataType::List(Arc::new(variant_with_ext)), true);
+        let list_target = Field::new(
+            "out",
+            DataType::List(Arc::new(Field::new_list_field(unmarked_variant_type, true))),
+            true,
+        );
+        let list_result = coerced_type_field(&list_target, &[&list_source])?;
+        let DataType::List(item) = list_result.data_type() else {
+            return datafusion_common::internal_err!("expected list");
+        };
+        assert_eq!(item.extension_type_name(), Some(VariantType::NAME));
+        assert!(is_marked_variant_storage_type(item.data_type()));
+        assert!(!item.metadata().contains_key("PARQUET:field_id"));
+
+        // 5. Spark UDT with Struct storage keeps UDT metadata and leaves storage untouched.
+        let udt_storage = DataType::Struct(
+            vec![
+                Field::new("type", DataType::Int8, false).with_metadata(
+                    std::collections::HashMap::from([("internal".to_string(), "keep".to_string())]),
+                ),
+                Field::new("values", DataType::Binary, true),
+            ]
+            .into(),
+        );
+        let udt_source = Field::new("u", udt_storage.clone(), true).with_metadata(
+            std::collections::HashMap::from([
+                (
+                    SAIL_SPARK_UDT_METADATA_KEY.to_string(),
+                    "my.udt".to_string(),
+                ),
+                ("PARQUET:field_id".to_string(), "9".to_string()),
+            ]),
+        );
+        let udt_target = Field::new("out", udt_storage.clone(), true);
+        let udt_result = coerced_type_field(&udt_target, &[&udt_source])?;
+        assert_eq!(
+            udt_result
+                .metadata()
+                .get(SAIL_SPARK_UDT_METADATA_KEY)
+                .map(String::as_str),
+            Some("my.udt")
+        );
+        assert!(!udt_result.metadata().contains_key("PARQUET:field_id"));
+        assert_eq!(udt_result.data_type(), &udt_storage);
+
+        Ok(())
+    }
+
+    #[test]
+    fn field_with_type_metadata_keeps_logical_metadata_and_strips_column_metadata() {
+        use sail_common::spec::SPARK_METADATA_JSON_KEY;
+
+        use crate::variant::{VariantType, is_marked_variant_storage_type, variant_metadata_field};
+
+        let source = Field::new("src", DataType::Binary, true).with_metadata(
+            std::collections::HashMap::from([
+                (
+                    EXTENSION_TYPE_NAME_KEY.to_string(),
+                    "geoarrow.wkb".to_string(),
+                ),
+                (
+                    EXTENSION_TYPE_METADATA_KEY.to_string(),
+                    r#"{"crs":"SRID:0"}"#.to_string(),
+                ),
+                (SAIL_SPARK_UDT_METADATA_KEY.to_string(), "udt".to_string()),
+                (
+                    SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                    "interval".to_string(),
+                ),
+                (
+                    SPARK_METADATA_JSON_KEY.to_string(),
+                    r#"{"comment":"column comment"}"#.to_string(),
+                ),
+                ("PARQUET:field_id".to_string(), "42".to_string()),
+                ("delta.columnMapping.id".to_string(), "7".to_string()),
+            ]),
+        );
+        let field = field_with_type_metadata("out", &source, false);
+        assert_eq!(field.name(), "out");
+        assert!(!field.is_nullable());
+        assert_eq!(field.data_type(), &DataType::Binary);
+        assert_eq!(field.metadata().len(), TYPE_METADATA_KEYS.len());
+        for key in TYPE_METADATA_KEYS {
+            assert_eq!(field.metadata().get(key), source.metadata().get(key));
+        }
+        assert!(!field.metadata().contains_key(SPARK_METADATA_JSON_KEY));
+        assert!(!field.metadata().contains_key("PARQUET:field_id"));
+        assert!(!field.metadata().contains_key("delta.columnMapping.id"));
+
+        // Nested struct child metadata is preserved while top-level column metadata is stripped.
+        let child_meta = std::collections::HashMap::from([(
+            SPARK_METADATA_JSON_KEY.to_string(),
+            r#"{"comment":"nested"}"#.to_string(),
+        )]);
+        let struct_type = DataType::Struct(
+            vec![Field::new("a", DataType::Int32, true).with_metadata(child_meta)].into(),
+        );
+        let struct_source = Field::new("s", struct_type.clone(), true).with_metadata(
+            std::collections::HashMap::from([
+                (
+                    SPARK_METADATA_JSON_KEY.to_string(),
+                    r#"{"comment":"outer"}"#.to_string(),
+                ),
+                ("PARQUET:field_id".to_string(), "1".to_string()),
+            ]),
+        );
+        let struct_field = field_with_type_metadata("res", &struct_source, true);
+        assert!(struct_field.metadata().is_empty());
+        assert_eq!(struct_field.data_type(), &struct_type);
+
+        // Variant keeps both top-level extension and inner "variant"="true".
+        let variant_type = DataType::Struct(
+            vec![
+                variant_metadata_field(DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+        let mut variant_source =
+            Field::new("v", variant_type, true).with_extension_type(VariantType);
+        variant_source
+            .metadata_mut()
+            .insert(SPARK_METADATA_JSON_KEY, r#"{"comment":"v"}"#);
+        let variant_field = field_with_type_metadata("out_v", &variant_source, true);
+        assert_eq!(variant_field.extension_type_name(), Some(VariantType::NAME));
+        assert!(
+            !variant_field
+                .metadata()
+                .contains_key(SPARK_METADATA_JSON_KEY)
+        );
+        assert!(is_marked_variant_storage_type(variant_field.data_type()));
+    }
+
+    #[test]
+    fn coerced_type_field_handles_union_and_run_end_encoded() -> Result<(), DataFusionError> {
+        use arrow::datatypes::UnionMode;
+
+        use crate::variant::{VariantType, is_marked_variant_storage_type, variant_metadata_field};
+
+        let uuid = uuid_field("1").with_name("u");
+        let variant_type = DataType::Struct(
+            vec![
+                variant_metadata_field(DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+        let mut variant =
+            Field::new("v", variant_type.clone(), true).with_extension_type(VariantType);
+        variant.metadata_mut().insert("PARQUET:field_id", "2");
+        let plain = Field::new("i", DataType::Int32, false).with_metadata(
+            std::collections::HashMap::from([("PARQUET:field_id".to_string(), "3".to_string())]),
+        );
+
+        for mode in [UnionMode::Dense, UnionMode::Sparse] {
+            let source_union = Field::new(
+                "src_union",
+                DataType::Union(
+                    [
+                        (7, Arc::new(uuid.clone())),
+                        (3, Arc::new(variant.clone())),
+                        (1, Arc::new(plain.clone())),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    mode,
+                ),
+                false,
+            );
+            let target_union = Field::new(
+                "out_union",
+                DataType::Union(
+                    [
+                        (
+                            7,
+                            Arc::new(Field::new("u", DataType::FixedSizeBinary(16), true)),
+                        ),
+                        (3, Arc::new(Field::new("v", variant_type.clone(), true))),
+                        (1, Arc::new(Field::new("i", DataType::Int32, false))),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    mode,
+                ),
+                false,
+            );
+            let result = coerced_type_field(&target_union, &[&source_union])?;
+            let DataType::Union(fields, actual_mode) = result.data_type() else {
+                return datafusion_common::internal_err!("expected union");
+            };
+            assert_eq!(*actual_mode, mode);
+            let by_id: BTreeMap<i8, &Field> = fields
+                .iter()
+                .map(|(id, field)| (id, field.as_ref()))
+                .collect();
+            let actual_uuid = by_id
+                .get(&7)
+                .ok_or_else(|| datafusion_common::plan_datafusion_err!("missing union id 7"))?;
+            assert!(crate::uuid::is_uuid_field(actual_uuid));
+            assert!(!actual_uuid.metadata().contains_key("PARQUET:field_id"));
+            let actual_variant = by_id
+                .get(&3)
+                .ok_or_else(|| datafusion_common::plan_datafusion_err!("missing union id 3"))?;
+            assert_eq!(
+                actual_variant.extension_type_name(),
+                Some(VariantType::NAME)
+            );
+            assert!(is_marked_variant_storage_type(actual_variant.data_type()));
+            assert!(!actual_variant.metadata().contains_key("PARQUET:field_id"));
+            let actual_plain = by_id
+                .get(&1)
+                .ok_or_else(|| datafusion_common::plan_datafusion_err!("missing union id 1"))?;
+            assert!(actual_plain.metadata().is_empty());
+        }
+
+        // RunEndEncoded preserves run_ends and coerces values metadata (with UUID consensus).
+        let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+        let ree_uuid = Field::new(
+            "ree_uuid",
+            DataType::RunEndEncoded(Arc::clone(&run_ends), Arc::new(uuid)),
+            true,
+        );
+        let ree_fixed = Field::new(
+            "ree_fixed",
+            DataType::RunEndEncoded(
+                Arc::clone(&run_ends),
+                Arc::new(Field::new("u", DataType::FixedSizeBinary(16), true)),
+            ),
+            true,
+        );
+        let ree_target = Field::new(
+            "out_ree",
+            DataType::RunEndEncoded(
+                Arc::clone(&run_ends),
+                Arc::new(Field::new("values", DataType::FixedSizeBinary(16), true)),
+            ),
+            true,
+        );
+        let kept = coerced_type_field(&ree_target, &[&ree_uuid])?;
+        let DataType::RunEndEncoded(actual_ends, actual_vals) = kept.data_type() else {
+            return datafusion_common::internal_err!("expected run end encoded");
+        };
+        assert_eq!(actual_ends, &run_ends);
+        assert!(crate::uuid::is_uuid_field(actual_vals));
+        assert!(!actual_vals.metadata().contains_key("PARQUET:field_id"));
+
+        let dropped = coerced_type_field(&ree_target, &[&ree_uuid, &ree_fixed])?;
+        let DataType::RunEndEncoded(_, dropped_vals) = dropped.data_type() else {
+            return datafusion_common::internal_err!("expected run end encoded");
+        };
+        assert!(!crate::uuid::is_uuid_field(dropped_vals));
+        assert!(dropped_vals.metadata().is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn with_nested_nullability_preserves_variant_inner_nullability() -> Result<(), DataFusionError>
+    {
+        use crate::variant::{VariantType, variant_metadata_field};
+
+        let non_null_marked_variant = DataType::Struct(
+            vec![
+                variant_metadata_field(DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+        let nullable_marked_variant = DataType::Struct(
+            vec![
+                variant_metadata_field(DataType::Binary, true),
+                Field::new("value", DataType::Binary, true),
+            ]
+            .into(),
+        );
+        let non_null_unmarked_variant = DataType::Struct(
+            vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+        let nullable_unmarked_variant = DataType::Struct(
+            vec![
+                Field::new("metadata", DataType::Binary, true),
+                Field::new("value", DataType::Binary, true),
+            ]
+            .into(),
+        );
+
+        // 1. Direct marked Variant storage struct is not mutated by nullable source fields.
+        let direct =
+            with_nested_nullability(non_null_marked_variant.clone(), &nullable_marked_variant);
+        assert_eq!(direct, non_null_marked_variant);
+
+        // 2. Variant fields inside a Struct widen outer nullability while keeping inner
+        //    `metadata` and `value` non-nullable (both marked-only and extension-annotated).
+        let target_struct = DataType::Struct(
+            vec![
+                Field::new("marked", non_null_marked_variant.clone(), false),
+                Field::new("ext", non_null_unmarked_variant.clone(), false)
+                    .with_extension_type(VariantType),
+                Field::new("regular", DataType::Int32, false),
+            ]
+            .into(),
+        );
+        let source_struct = DataType::Struct(
+            vec![
+                Field::new("marked", nullable_marked_variant.clone(), true),
+                Field::new("ext", nullable_unmarked_variant.clone(), true)
+                    .with_extension_type(VariantType),
+                Field::new("regular", DataType::Int32, true),
+            ]
+            .into(),
+        );
+        let merged = with_nested_nullability(target_struct, &source_struct);
+        let DataType::Struct(fields) = merged else {
+            return datafusion_common::internal_err!("expected struct");
+        };
+        assert!(fields[0].is_nullable());
+        assert_eq!(fields[0].data_type(), &non_null_marked_variant);
+        assert!(fields[1].is_nullable());
+        assert_eq!(fields[1].data_type(), &non_null_unmarked_variant);
+        assert!(fields[2].is_nullable());
+
+        // 3. Variant element inside a List widens outer element nullability while keeping inner
+        //    storage fields non-nullable.
+        let target_list = DataType::List(Arc::new(
+            Field::new_list_field(non_null_unmarked_variant.clone(), false)
+                .with_extension_type(VariantType),
+        ));
+        let source_list = DataType::List(Arc::new(
+            Field::new_list_field(nullable_unmarked_variant, true).with_extension_type(VariantType),
+        ));
+        let merged_list = with_nested_nullability(target_list, &source_list);
+        let DataType::List(elem) = merged_list else {
+            return datafusion_common::internal_err!("expected list");
+        };
+        assert!(elem.is_nullable());
+        assert_eq!(elem.data_type(), &non_null_unmarked_variant);
+
+        Ok(())
     }
 }

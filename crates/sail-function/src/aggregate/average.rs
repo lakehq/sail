@@ -85,7 +85,7 @@ impl Default for Avg {
 }
 
 /// Digits reserved above the input precision for `avg`'s intermediate sum: 4 for
-/// the scale-up [`DecimalAverager`] applies before dividing (`Avg::return_type`
+/// the scale-up [`DecimalAverager`] applies before dividing (`Avg::return_field`
 /// adds 4 to the scale), 9 for the row count.
 ///
 /// The 9 is a row budget. A sum of `n` rows of `Decimal(p, _)` is bounded by
@@ -218,15 +218,23 @@ impl AggregateUDFImpl for Avg {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match &arg_types[0] {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let [arg] = arg_fields else {
+            return exec_err!("avg expects 1 argument, got {}", arg_fields.len());
+        };
+        let data_type = match arg.data_type() {
             data_type @ (DataType::Decimal32(..)
             | DataType::Decimal64(..)
             | DataType::Decimal128(..)
-            | DataType::Decimal256(..)) => avg_decimal_return_type(data_type),
-            DataType::Duration(time_unit) => Ok(DataType::Duration(*time_unit)),
-            _ => Ok(DataType::Float64),
-        }
+            | DataType::Decimal256(..)) => avg_decimal_return_type(data_type)?,
+            DataType::Duration(time_unit) => DataType::Duration(*time_unit),
+            _ => DataType::Float64,
+        };
+        Ok(Arc::new(Field::new(self.name(), data_type, true)))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -1622,7 +1630,8 @@ mod tests {
         let avg = Avg::new();
 
         for (input, expected) in cases {
-            assert_eq!(avg.return_type(std::slice::from_ref(&input))?, expected);
+            let input_field = Arc::new(Field::new("x", input.clone(), true));
+            assert_eq!(avg.return_field(&[input_field])?.data_type(), &expected);
 
             let mut acc = avg_accumulator(&input, &expected)?;
             assert_eq!(acc.evaluate()?.data_type(), expected);
@@ -1754,7 +1763,8 @@ mod tests {
     fn avg_widens_output_to_fit_rescaled_average() -> Result<()> {
         let values: ArrayRef =
             Arc::new(Decimal32Array::from(vec![999_999_999]).with_precision_and_scale(9, 0)?);
-        let return_type = Avg::new().return_type(&[values.data_type().clone()])?;
+        let input_field = Arc::new(Field::new("x", values.data_type().clone(), true));
+        let return_type = Avg::new().return_field(&[input_field])?.data_type().clone();
         let mut acc = avg_accumulator(values.data_type(), &return_type)?;
 
         acc.update_batch(&[values])?;
@@ -1792,7 +1802,8 @@ mod tests {
     fn avg_groups_size_uses_sum_native_type() -> Result<()> {
         let input_type = DataType::Decimal128(26, 0);
         let sum_type = avg_sum_data_type(&input_type);
-        let return_type = Avg::new().return_type(std::slice::from_ref(&input_type))?;
+        let input_field = Arc::new(Field::new("x", input_type.clone(), true));
+        let return_type = Avg::new().return_field(&[input_field])?.data_type().clone();
         assert_eq!(sum_type, DataType::Decimal256(76, 0));
         assert_eq!(return_type, DataType::Decimal128(30, 4));
         let mut accumulator = AvgGroupsAccumulator::<
@@ -1877,9 +1888,10 @@ mod tests {
             (DataType::Decimal256(76, 75), DataType::Decimal256(76, 76)),
         ];
         for (input, expected) in cases {
+            let input_field = Arc::new(Field::new("x", input.clone(), true));
             assert_eq!(
-                avg.return_type(std::slice::from_ref(&input))?,
-                expected,
+                avg.return_field(&[input_field])?.data_type(),
+                &expected,
                 "input={input}"
             );
         }
@@ -1889,7 +1901,8 @@ mod tests {
     #[test]
     fn avg_decimal128_bounded_empty_nulls_and_retract() -> Result<()> {
         let input_type = DataType::Decimal128(38, 2);
-        let return_type = Avg::new().return_type(std::slice::from_ref(&input_type))?;
+        let input_field = Arc::new(Field::new("x", input_type.clone(), true));
+        let return_type = Avg::new().return_field(&[input_field])?.data_type().clone();
         assert_eq!(return_type, DataType::Decimal128(38, 6));
 
         let mut acc = avg_accumulator(&input_type, &return_type)?;

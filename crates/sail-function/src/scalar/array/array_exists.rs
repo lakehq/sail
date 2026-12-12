@@ -74,10 +74,14 @@ impl HigherOrderUDFImpl for ArrayExists {
     }
 
     fn return_field_from_args(&self, args: HigherOrderReturnFieldArgs) -> Result<FieldRef> {
-        let (_list, _lambda) = value_lambda_pair(self.name(), args.arg_fields)?;
-        // Boolean per row, nullable: three-valued logic can yield NULL even when
-        // the input array column is not nullable.
-        Ok(Arc::new(Field::new("", DataType::Boolean, true)))
+        let (list, lambda) = value_lambda_pair(self.name(), args.arg_fields)?;
+        // Three-valued logic yields NULL only if the array is NULL or the
+        // predicate can return NULL (an empty array returns false).
+        Ok(Arc::new(Field::new(
+            "",
+            DataType::Boolean,
+            list.is_nullable() || lambda.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: HigherOrderFunctionArgs) -> Result<ColumnarValue> {

@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use arrow_schema::DataType;
-use datafusion::common::{exec_datafusion_err, exec_err};
+use arrow_schema::{DataType, Field, FieldRef};
+use datafusion::common::{exec_datafusion_err, exec_err, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::scalar::ScalarValue;
 use parquet_variant_compute::VariantArray;
@@ -112,7 +112,27 @@ impl ScalarUDFImpl for VariantToJsonUdf {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8View)
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let arg = match args.arg_fields {
+            [arg] | [arg, _] => arg,
+            _ => {
+                return Err(invalid_arg_count_exec_err(
+                    self.name(),
+                    (1, 2),
+                    args.arg_fields.len(),
+                ));
+            }
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Utf8View,
+            arg.is_nullable() || arg.data_type().is_null(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -146,7 +166,6 @@ impl ScalarUDFImpl for VariantToJsonUdf {
 
 #[cfg(test)]
 mod tests {
-    use arrow_schema::Field;
     use parquet_variant_compute::VariantArrayBuilder;
     use serde_json::Value;
 

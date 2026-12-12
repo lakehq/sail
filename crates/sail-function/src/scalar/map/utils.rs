@@ -32,7 +32,11 @@ pub fn map_type_from_key_value_fields(key: &Field, value: &Field) -> Result<Data
         &[key],
     )?;
     let value = coerced_type_field(
-        &Field::new(SAIL_MAP_VALUE_FIELD_NAME, value.data_type().clone(), true),
+        &Field::new(
+            SAIL_MAP_VALUE_FIELD_NAME,
+            value.data_type().clone(),
+            value.is_nullable(),
+        ),
         &[value],
     )?;
     Ok(DataType::Map(

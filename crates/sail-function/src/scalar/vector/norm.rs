@@ -6,10 +6,11 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, Float32Array, GenericListArray, OffsetSizeTrait, as_large_list_array,
     as_list_array,
 };
-use datafusion::arrow::datatypes::{DataType, Float32Type};
-use datafusion_common::{Result, exec_err, plan_err};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type};
+use datafusion_common::{Result, exec_err, internal_err, plan_err};
 use datafusion_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 
 use super::utils::is_float_vector;
@@ -46,18 +47,27 @@ impl ScalarUDFImpl for VectorNorm {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let valid = match arg_types {
-            [vector] => is_float_vector(vector),
-            [vector, degree] => is_float_vector(vector) && degree == &DataType::Float32,
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let valid = match args.arg_fields {
+            [vector] => is_float_vector(vector.data_type()),
+            [vector, degree] => {
+                is_float_vector(vector.data_type()) && degree.data_type() == &DataType::Float32
+            }
             _ => false,
         };
         if !valid {
+            let arg_types: Vec<&DataType> = args.arg_fields.iter().map(|f| f.data_type()).collect();
             return plan_err!(
                 "vector_norm expects an ARRAY<FLOAT> argument and an optional FLOAT degree, got {arg_types:?}"
             );
         }
-        Ok(DataType::Float32)
+        Ok(Arc::new(Field::new(self.name(), DataType::Float32, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

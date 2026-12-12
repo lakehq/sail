@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
-use arrow_schema::DataType;
-use datafusion::common::{exec_datafusion_err, exec_err};
+use arrow_schema::{DataType, Field, FieldRef};
+use datafusion::common::{exec_datafusion_err, exec_err, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::scalar::ScalarValue;
 use parquet_variant::Variant;
@@ -46,7 +46,13 @@ impl ScalarUDFImpl for IsVariantNullUdf {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Boolean)
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(self.name(), DataType::Boolean, false)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -106,7 +112,6 @@ impl ScalarUDFImpl for IsVariantNullUdf {
 #[cfg(test)]
 mod tests {
     use arrow::array::{BooleanArray, StructArray};
-    use arrow_schema::Field;
     use parquet_variant_compute::VariantArrayBuilder;
 
     use super::*;

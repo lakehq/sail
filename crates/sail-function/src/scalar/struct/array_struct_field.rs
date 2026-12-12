@@ -17,6 +17,7 @@ use datafusion_common::{
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ArrayStructField {
@@ -57,13 +58,11 @@ impl ArrayStructField {
     }
 
     fn list_item_field(field: &FieldRef, nullable: bool) -> FieldRef {
-        Arc::new(
-            field
-                .as_ref()
-                .clone()
-                .with_name(Field::LIST_FIELD_DEFAULT_NAME)
-                .with_nullable(nullable),
-        )
+        Arc::new(field_with_type_metadata(
+            Field::LIST_FIELD_DEFAULT_NAME,
+            field,
+            nullable,
+        ))
     }
 
     fn return_type_for_list(&self, data_type: &DataType, field_name: &str) -> Result<DataType> {
@@ -85,7 +84,7 @@ impl ArrayStructField {
             DataType::ListView(_) => Ok(DataType::ListView(field)),
             DataType::LargeListView(_) => Ok(DataType::LargeListView(field)),
             DataType::FixedSizeList(_, size) => Ok(DataType::FixedSizeList(field, *size)),
-            _ => unreachable!("list_field accepted only list data types"),
+            _ => internal_err!("array_struct_field requires a list, got {data_type}"),
         }
     }
 
@@ -176,7 +175,11 @@ impl ScalarUDFImpl for ArrayStructField {
         };
         let field_name = self.field_name(args.scalar_arguments.get(1).copied().flatten())?;
         let data_type = self.return_type_for_list(array_field.data_type(), field_name)?;
-        Ok(Arc::new(Field::new(self.name(), data_type, true)))
+        Ok(Arc::new(Field::new(
+            self.name(),
+            data_type,
+            array_field.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

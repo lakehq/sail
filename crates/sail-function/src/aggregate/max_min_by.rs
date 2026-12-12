@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::ScalarValue;
+use datafusion::common::{ScalarValue, exec_err, internal_err};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::expr::{AggregateFunction, Sort};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -18,6 +18,7 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility, function,
 };
 use datafusion::prelude::Expr;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use crate::aggregate::first_last::LastValue;
 
@@ -133,8 +134,19 @@ impl AggregateUDFImpl for MaxBy {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, DataFusionError> {
-        Ok(arg_types[0].to_owned())
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, DataFusionError> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef, DataFusionError> {
+        let [value, _ordering, ..] = arg_fields else {
+            return exec_err!(
+                "{} expects at least 2 arguments, got {}",
+                self.name(),
+                arg_fields.len()
+            );
+        };
+        Ok(Arc::new(field_with_type_metadata(self.name(), value, true)))
     }
 
     fn accumulator(
@@ -235,8 +247,19 @@ impl AggregateUDFImpl for MinBy {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, DataFusionError> {
-        Ok(arg_types[0].to_owned())
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, DataFusionError> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef, DataFusionError> {
+        let [value, _ordering, ..] = arg_fields else {
+            return exec_err!(
+                "{} expects at least 2 arguments, got {}",
+                self.name(),
+                arg_fields.len()
+            );
+        };
+        Ok(Arc::new(field_with_type_metadata(self.name(), value, true)))
     }
 
     fn accumulator(

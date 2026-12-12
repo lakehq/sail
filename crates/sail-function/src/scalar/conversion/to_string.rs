@@ -7,7 +7,7 @@ use datafusion::arrow::array::{
     OffsetSizeTrait, StringViewBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::{DataFusionError, Result, exec_err};
+use datafusion::common::{DataFusionError, Result, exec_err, internal_err};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
@@ -67,7 +67,9 @@ macro_rules! define_to_string_udf {
             }
 
             fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-                Ok($return_type)
+                internal_err!(
+                    "`return_type` should not be called; `return_field_from_args` is used instead"
+                )
             }
 
             fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
