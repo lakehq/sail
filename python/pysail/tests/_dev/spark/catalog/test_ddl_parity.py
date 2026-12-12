@@ -110,6 +110,32 @@ def test_create_table_like_file_options(spark, managed_db, tmp_path, separator, 
     assert "LOCATION" not in ddl
 
 
+@pytest.mark.parametrize("warehouse", ["shared", "uri", "symlink"])
+def test_create_table_like_avoids_empty_table_in_shared_warehouse(spark, managed_db, tmp_path, warehouse):
+    path = tmp_path / "warehouse"
+    if warehouse == "symlink":
+        alias = tmp_path / "alias"
+        alias.symlink_to(path, target_is_directory=True)
+        path = alias
+    location = path.as_uri() if warehouse == "uri" else _escape(path)
+    other = f"{managed_db}_other"
+    source, target = f"{managed_db}.item", f"{other}.item"
+    spark.sql(f"CREATE DATABASE {other} LOCATION '{location}'")
+    try:
+        spark.sql(f"CREATE TABLE {source} (id INT, p INT) USING parquet PARTITIONED BY (p)")
+        spark.sql(f"CREATE TABLE {target} LIKE {source}")
+        spark.sql(f"INSERT INTO {source} VALUES (11, 1), (12, 2)")
+        assert spark.table(target).collect() == []
+        with pytest.raises(Exception, match="PARTITIONS_NOT_FOUND"):
+            spark.sql(f"TRUNCATE TABLE {target} PARTITION (p=1)").collect()
+        spark.sql(f"INSERT INTO {target} VALUES (22, 1)")
+        spark.sql(f"TRUNCATE TABLE {target} PARTITION (p=1)")
+        spark.sql(f"DROP TABLE {target} PURGE")
+        assert spark.table(source).orderBy("id").collect() == [(11, 1), (12, 2)]
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {other} CASCADE")
+
+
 @pytest.mark.parametrize("fmt", ["delta", "iceberg"])
 def test_table_definition_after_path_schema_evolution(spark, managed_db, tmp_path, fmt):
     source = f"{managed_db}.evolved"

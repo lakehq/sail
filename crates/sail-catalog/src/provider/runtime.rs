@@ -100,6 +100,13 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.inner.is_session_local()
     }
 
+    async fn is_local_table_directory_registered(
+        &self,
+        dir: &std::path::Path,
+    ) -> CatalogResult<bool> {
+        self.inner.is_local_table_directory_registered(dir).await
+    }
+
     fn case_insensitive_identifiers(&self) -> bool {
         self.inner.case_insensitive_identifiers()
     }
