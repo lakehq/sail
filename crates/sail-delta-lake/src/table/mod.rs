@@ -1638,12 +1638,12 @@ fn refresh_catalog_delta_map_entries(catalog_entries: &Field, snapshot_entries: 
     }
 }
 
-/// Loads the latest version of the table that was committed at or before the timestamp.
-pub(crate) async fn load_table_as_of_timestamp(
+/// Resolve a timestamp against the latest snapshot before loading historical data.
+pub(crate) async fn resolve_timestamp_as_of(
     table: &mut DeltaTable,
     timestamp: &str,
-    original_require_files: bool,
-) -> Result<()> {
+    allow_after_latest: bool,
+) -> Result<i64> {
     let datetime = parse_timestamp_as_of(timestamp)?;
     let target_version = find_version_for_timestamp(table, datetime)
         .await
@@ -1656,6 +1656,24 @@ pub(crate) async fn load_table_as_of_timestamp(
                 e
             }
         })?;
+    if !allow_after_latest
+        && table.version() == Some(target_version)
+        && datetime.timestamp_millis() > table.get_version_timestamp(target_version).await?
+    {
+        return datafusion_common::plan_err!(
+            "[DELTA_TIMESTAMP_GREATER_THAN_COMMIT] Timestamp {timestamp} is after the table's latest version ({target_version})"
+        );
+    }
+    Ok(target_version)
+}
+
+/// Loads the latest version of the table that was committed at or before the timestamp.
+async fn load_table_as_of_timestamp(
+    table: &mut DeltaTable,
+    timestamp: &str,
+    original_require_files: bool,
+) -> Result<()> {
+    let target_version = resolve_timestamp_as_of(table, timestamp, true).await?;
     let mut trimmed = false;
     if let Some(commits) = table.config.catalog_managed_commits.as_mut() {
         let prev_len = commits.commits.len();

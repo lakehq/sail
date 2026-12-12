@@ -26,8 +26,8 @@ use crate::spec::{
     update_materialized_row_tracking_column_names,
 };
 use crate::table::{
-    create_logstore_with_object_store, load_table_as_of_timestamp,
-    open_table_with_object_store_and_table_config,
+    create_logstore_with_object_store, open_table_with_object_store_and_table_config,
+    resolve_timestamp_as_of,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
@@ -250,7 +250,8 @@ pub(crate) async fn prepare(
         }
         source_table.load_version(version).await?;
     } else if let Some(timestamp) = options.timestamp_as_of.as_deref() {
-        load_table_as_of_timestamp(&mut source_table, timestamp, true).await?;
+        let version = resolve_timestamp_as_of(&mut source_table, timestamp, false).await?;
+        source_table.load_version(version).await?;
     }
     let source = source_table.snapshot()?;
     if options.version_as_of.is_some() || options.timestamp_as_of.is_some() {

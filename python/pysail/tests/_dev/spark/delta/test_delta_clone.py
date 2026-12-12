@@ -246,6 +246,34 @@ def test_clone_version_as_of_and_timestamp_as_of(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {src_name}")
 
 
+@pytest.mark.parametrize("in_commit_timestamps", [False, True], ids=["mtime", "ict"])
+def test_clone_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
+    source = _identifier(tmp_path / "src")
+    dest_path = tmp_path / "dest"
+    dest = _identifier(dest_path)
+    spark.sql(
+        f"CREATE TABLE {source} (id INT) USING DELTA "
+        f"TBLPROPERTIES ('delta.enableInCommitTimestamps' = '{str(in_commit_timestamps).lower()}')"
+    )
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    if in_commit_timestamps:
+        latest = [a["commitInfo"] for a in _actions(tmp_path / "src") if "commitInfo" in a][-1]["inCommitTimestamp"]
+    else:
+        latest = (tmp_path / "src" / "_delta_log" / f"{1:020d}.json").stat().st_mtime_ns // 1_000_000
+
+    def timestamp(millis):
+        return datetime.datetime.fromtimestamp(millis / 1000, tz=datetime.timezone.utc).isoformat()
+
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '{timestamp(latest)}'")
+    assert [r.id for r in spark.sql(f"SELECT id FROM {dest}").collect()] == [1]
+    spark.sql(f"INSERT INTO {dest} VALUES (2)")
+    before = _actions(dest_path)
+    with pytest.raises(PySparkException, match="DELTA_TIMESTAMP_GREATER_THAN_COMMIT"):
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '{timestamp(latest + 1)}'").collect()
+    assert _actions(dest_path) == before
+    assert [r.id for r in spark.sql(f"SELECT id FROM {dest} ORDER BY id").collect()] == [1, 2]
+
+
 def test_clone_tblproperties_overrides(spark, tmp_path):
     src_name = f"prop_src_{uuid.uuid4().hex}"
     dst_name = f"prop_dst_{uuid.uuid4().hex}"
