@@ -286,7 +286,10 @@ impl PlanResolver<'_> {
         let target = if let Some(path) = manager.delta_table_path(table.parts()).await? {
             CloneTarget::Path(path.into())
         } else {
-            let default_location = self.resolve_default_table_location(&table).await?;
+            let default_location = match &definition.location {
+                Some(location) => location.clone(),
+                None => self.resolve_default_table_location(&table).await?,
+            };
             CloneTarget::Table {
                 name: table.into(),
                 default_location,

@@ -302,9 +302,45 @@ def test_clone_reusing_renamed_table_name_preserves_archived_rows(spark, tmp_pat
             spark.range(value, value + 1).write.format("delta").save(str(tmp_path / name))
         spark.sql(f"CREATE TABLE {original} SHALLOW CLONE {_identifier(tmp_path / 'first')}")
         spark.sql(f"ALTER TABLE {original} RENAME TO {archived}")
+        old_path = tmp_path / "warehouse" / "original"
+        before = _logs(old_path)
+        assert before
+        source = _identifier(tmp_path / "second")
         with pytest.raises(AnalysisException, match="destination already exists"):
-            spark.sql(f"CREATE OR REPLACE TABLE {original} SHALLOW CLONE {_identifier(tmp_path / 'second')}").collect()
+            spark.sql(
+                f"CREATE TABLE {original} SHALLOW CLONE {source} LOCATION '{escape_sql_string_literal(str(old_path))}'"
+            ).collect()
+        assert not spark.catalog.tableExists(original)
+
+        spark.sql(f"CREATE OR REPLACE TABLE {original} SHALLOW CLONE {source}")
+        spark.sql(f"INSERT INTO {original} VALUES (3)")
+        assert [row.id for row in spark.table(original).orderBy("id").collect()] == [2, 3]
         assert [row.id for row in spark.table(archived).collect()] == [1]
+        assert _logs(old_path) == before
+    finally:
+        spark.sql(f"DROP DATABASE {database} CASCADE")
+
+
+def test_clone_occupied_default_location_allows_explicit_destination(spark, tmp_path):
+    database = f"clone_{uuid.uuid4().hex}"
+    warehouse = tmp_path / "warehouse"
+    spark.sql(f"CREATE DATABASE {database} LOCATION '{escape_sql_string_literal(str(warehouse))}'")
+    target = f"{database}.occupied"
+    source = _identifier(tmp_path / "source")
+    try:
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        occupied = warehouse / "occupied"
+        occupied.mkdir(parents=True)
+        sentinel = occupied / "sentinel"
+        sentinel.write_bytes(b"unrelated")
+        with pytest.raises(AnalysisException, match="LOCATION_ALREADY_EXISTS"):
+            spark.sql(f"CREATE OR REPLACE TABLE {target} SHALLOW CLONE {source}").collect()
+        assert not spark.catalog.tableExists(target)
+        location = escape_sql_string_literal(str(tmp_path / "destination"))
+        spark.sql(f"CREATE OR REPLACE TABLE {target} SHALLOW CLONE {source} LOCATION '{location}'")
+        assert [row.id for row in spark.table(target).collect()] == [0]
+        assert list(occupied.iterdir()) == [sentinel]
+        assert sentinel.read_bytes() == b"unrelated"
     finally:
         spark.sql(f"DROP DATABASE {database} CASCADE")
 
