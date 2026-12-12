@@ -139,9 +139,9 @@ impl AggregateUDFImpl for MaxBy {
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef, DataFusionError> {
-        let [value, _ordering] = arg_fields else {
+        let [value, _ordering, ..] = arg_fields else {
             return exec_err!(
-                "{} expects 2 arguments, got {}",
+                "{} expects at least 2 arguments, got {}",
                 self.name(),
                 arg_fields.len()
             );
@@ -252,9 +252,9 @@ impl AggregateUDFImpl for MinBy {
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef, DataFusionError> {
-        let [value, _ordering] = arg_fields else {
+        let [value, _ordering, ..] = arg_fields else {
             return exec_err!(
-                "{} expects 2 arguments, got {}",
+                "{} expects at least 2 arguments, got {}",
                 self.name(),
                 arg_fields.len()
             );
