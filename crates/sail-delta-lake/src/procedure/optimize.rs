@@ -90,7 +90,7 @@ pub(crate) async fn plan(
     let is_full = optional_bool(invocation, "full")?.unwrap_or(false);
     let zorder_clause = optional_string(invocation, "zorder")?;
     let is_clustered = crate::clustering::is_liquid_clustered(&snapshot);
-    let resolved_zorder = if let Some(clause) = zorder_clause {
+    let (resolved_zorder, zorder_column_names) = if let Some(clause) = zorder_clause {
         if is_clustered {
             return plan_err!("ZORDER BY is not supported on liquid-clustered tables");
         }
@@ -143,9 +143,14 @@ pub(crate) async fn plan(
                 );
             }
         }
-        columns
+        // Delta history records the requested spelling, while sort expressions use schema names.
+        let names = parsed
+            .iter()
+            .map(|path| crate::clustering::format_logical_column_path(path))
+            .collect::<Vec<_>>();
+        (columns, names)
     } else {
-        vec![]
+        (vec![], vec![])
     };
     if is_full && !is_clustered {
         return plan_err!("OPTIMIZE FULL is not supported on non-liquid-clustered tables");
@@ -171,10 +176,6 @@ pub(crate) async fn plan(
     } else {
         None
     };
-    let zorder_column_names = resolved_zorder
-        .iter()
-        .map(|col| crate::clustering::format_logical_column_path(&col.logical_path))
-        .collect::<Vec<_>>();
     let zorder_logical_cols = resolved_zorder
         .iter()
         .map(|col| col.logical_path.clone())

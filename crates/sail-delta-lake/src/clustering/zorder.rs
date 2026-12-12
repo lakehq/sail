@@ -13,16 +13,17 @@ use datafusion::arrow::array::{
     UInt16Array, UInt32Array, UInt64Array, make_array,
 };
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
-use datafusion::common::{Result, exec_err, plan_err};
+use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit, i256};
+use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::PhysicalExpr;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 
 use crate::clustering::hilbert::str_to_sortable_u64_with_boundaries;
+use crate::conversion::ScalarConverter;
 use crate::spec::{
     Add, ColumnMappingMode, DataType as DeltaDataType, DeltaError, DeltaResult, StatValue,
-    StructField, StructType, physical_path_eq,
+    StructField, StructType,
 };
 
 /// Returns whether an Arrow `DataType` is supported for `OPTIMIZE ... ZORDER BY`.
@@ -209,7 +210,7 @@ pub struct ResolvedZOrderColumn {
 /// - Must contain at least one column.
 /// - Every column must exist in the table schema (supports nested struct paths).
 /// - Partition columns cannot be used for Z-ordering.
-/// - Duplicate columns are rejected.
+/// - Repeated columns contribute one dimension per occurrence.
 /// - Leaf data types must be supported for order-preserving Z-order encoding.
 pub fn resolve_and_validate_zorder_columns(
     schema: &StructType,
@@ -253,15 +254,6 @@ pub fn resolve_and_validate_zorder_columns(
                 "ZORDER BY column '{}' has unsupported data type '{}'",
                 canonical_logical.join("."),
                 arrow_field.data_type()
-            )));
-        }
-
-        if resolved.iter().any(|seen: &ResolvedZOrderColumn| {
-            physical_path_eq(&seen.physical_path, &physical_path)
-        }) {
-            return Err(DeltaError::generic(format!(
-                "Duplicate ZORDER BY column '{}'",
-                canonical_logical.join(".")
             )));
         }
 
@@ -330,10 +322,9 @@ pub struct ZOrderKeyExpr {
     column_paths: Vec<Vec<String>>,
     /// Optional sorted distinct string boundary values per column (derived from file min/max stats).
     string_boundaries: Vec<Vec<String>>,
-    /// Optional `(min_u64, max_u64)` bounds per column (derived from file min/max stats) used to
-    /// stretch each dimension's active range across `[1, u64::MAX]` so MSB-first bit interleaving
-    /// weights all dimensions equally regardless of type or scale.
-    coord_bounds: Vec<Option<(u64, u64)>>,
+    /// Unscaled bounds for decimals and sortable u64 bounds for other columns.
+    /// Each dimension is stretched across `[1, u64::MAX]` before interleaving.
+    coord_bounds: Vec<Option<(i128, i128)>>,
 }
 
 impl ZOrderKeyExpr {
@@ -345,7 +336,7 @@ impl ZOrderKeyExpr {
     pub fn try_new_with_stats(
         column_paths: Vec<Vec<String>>,
         string_boundaries: Vec<Vec<String>>,
-        coord_bounds: Vec<Option<(u64, u64)>>,
+        coord_bounds: Vec<Option<(i128, i128)>>,
     ) -> Result<Self> {
         if column_paths.is_empty() {
             return plan_err!("ZOrderKeyExpr requires at least 1 column");
@@ -379,7 +370,7 @@ impl ZOrderKeyExpr {
         &self.string_boundaries
     }
 
-    pub fn coord_bounds(&self) -> &[Option<(u64, u64)>] {
+    pub fn coord_bounds(&self) -> &[Option<(i128, i128)>] {
         &self.coord_bounds
     }
 
@@ -434,18 +425,11 @@ impl PhysicalExpr for ZOrderKeyExpr {
             .zip(self.coord_bounds.iter())
         {
             let array = extract_column_by_path(batch, path)?;
-            let mut coords = zorder_array_to_sortable_u64(array.as_ref(), boundaries)?;
-            if let Some((min_v, max_v)) = *bounds
-                && min_v < max_v
-            {
-                let range = (max_v - min_v) as u128;
-                for c in &mut coords {
-                    if *c != 0 {
-                        *c = normalize_coord(*c, min_v, max_v, range);
-                    }
-                }
-            }
-            coord_columns.push(coords);
+            coord_columns.push(zorder_array_to_sortable_u64(
+                array.as_ref(),
+                boundaries,
+                *bounds,
+            )?);
         }
 
         let mut builder = FixedSizeBinaryBuilder::with_capacity(num_rows, byte_width);
@@ -478,14 +462,23 @@ impl PhysicalExpr for ZOrderKeyExpr {
 }
 
 #[inline]
-fn normalize_coord(v: u64, min_v: u64, max_v: u64, range: u128) -> u64 {
+fn normalize_coord(v: i128, min_v: i128, max_v: i128) -> u64 {
     if v <= min_v {
         1
     } else if v >= max_v {
         u64::MAX
     } else {
-        let scaled = ((v - min_v) as u128 * (u64::MAX - 1) as u128) / range;
-        (scaled as u64).saturating_add(1)
+        let offset = v.abs_diff(min_v);
+        let range = max_v.abs_diff(min_v);
+        let span = u128::from(u64::MAX - 1);
+        let scaled = match offset.checked_mul(span) {
+            Some(product) => product / range,
+            // The full range of DECIMAL(38, s) needs up to 192 bits for this product.
+            None => (i256::from_parts(offset, 0) * i256::from_parts(span, 0)
+                / i256::from_parts(range, 0))
+            .as_i128() as u128,
+        };
+        scaled as u64 + 1
     }
 }
 
@@ -537,9 +530,10 @@ fn extract_column_by_path(batch: &RecordBatch, path: &[String]) -> Result<ArrayR
 
 /// Maps each element of an Arrow array to a deterministic, order-preserving `u64` coordinate
 /// for Z-order (Morton) interleaving. Null values map to `0`; non-null values map to `>= 1`.
-pub fn zorder_array_to_sortable_u64(
+fn zorder_array_to_sortable_u64(
     array: &dyn Array,
     string_boundaries: &[String],
+    bounds: Option<(i128, i128)>,
 ) -> Result<Vec<u64>> {
     fn downcast<T: 'static>(array: &dyn Array) -> Result<&T> {
         array.as_any().downcast_ref::<T>().ok_or_else(|| {
@@ -550,6 +544,7 @@ pub fn zorder_array_to_sortable_u64(
         })
     }
 
+    let bounds = bounds.filter(|(lo, hi)| lo < hi);
     let len = array.len();
     let mut out = vec![0u64; len];
 
@@ -646,9 +641,14 @@ pub fn zorder_array_to_sortable_u64(
             let arr = downcast::<Decimal128Array>(array)?;
             for (i, slot) in out.iter_mut().enumerate() {
                 if !arr.is_null(i) {
-                    *slot = f64_to_sortable_u64(arr.value(i) as f64).max(1);
+                    let value = arr.value(i);
+                    *slot = match bounds {
+                        Some((lo, hi)) => normalize_coord(value, lo, hi),
+                        None => f64_to_sortable_u64(value as f64).max(1),
+                    };
                 }
             }
+            return Ok(out);
         }
         DataType::Decimal256(_, _) => {
             let arr = downcast::<Decimal256Array>(array)?;
@@ -766,6 +766,13 @@ pub fn zorder_array_to_sortable_u64(
         }
     }
 
+    if let Some((lo, hi)) = bounds {
+        for coord in &mut out {
+            if *coord != 0 {
+                *coord = normalize_coord(i128::from(*coord), lo, hi);
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -827,21 +834,17 @@ pub fn coords_to_morton_bytes(coords: &[u64], out: &mut [u8]) {
     }
 }
 
-/// Extracts per-column `(min_u64, max_u64)` bounds from Delta file statistics for Z-order
-/// coordinate normalization.
-///
-/// Only produces `Some((min, max))` when every file with stats contributes parseable min/max
-/// values and `min < max`.
+/// Collects the range of available file bounds per Z-order dimension.
 pub fn extract_zorder_coord_bounds(
     files: &[Add],
     columns: &[ResolvedZOrderColumn],
     string_boundaries: &[Vec<String>],
-) -> Vec<Option<(u64, u64)>> {
+) -> Vec<Option<(i128, i128)>> {
     if columns.is_empty() || files.is_empty() {
         return vec![None; columns.len()];
     }
 
-    let mut bounds: Vec<Option<(u64, u64)>> = vec![None; columns.len()];
+    let mut bounds: Vec<Option<(i128, i128)>> = vec![None; columns.len()];
     for file in files {
         let Ok(Some(stats)) = file.get_stats() else {
             continue;
@@ -859,11 +862,9 @@ pub fn extract_zorder_coord_bounds(
                 else {
                     continue;
                 };
-                if let Some(coord) = stat_value_to_sortable_u64(
-                    stat_val,
-                    &col.data_type,
-                    &string_boundaries[col_idx],
-                ) {
+                if let Some(coord) =
+                    stat_value_to_coord(stat_val, &col.data_type, &string_boundaries[col_idx])
+                {
                     bounds[col_idx] = match bounds[col_idx] {
                         None => Some((coord, coord)),
                         Some((lo, hi)) => Some((lo.min(coord), hi.max(coord))),
@@ -883,11 +884,24 @@ pub fn extract_zorder_coord_bounds(
     bounds
 }
 
-fn stat_value_to_sortable_u64(
+fn stat_value_to_coord(
     stat: &StatValue,
     data_type: &DataType,
     string_boundaries: &[String],
-) -> Option<u64> {
+) -> Option<i128> {
+    if matches!(
+        data_type,
+        DataType::Decimal128(_, _) | DataType::Float32 | DataType::Float64
+    ) {
+        return match ScalarConverter::stat_value_to_arrow_scalar_value(stat, data_type).ok()?? {
+            ScalarValue::Decimal128(value, _, _) => value,
+            ScalarValue::Float32(Some(v)) => {
+                Some(i128::from(((f32_to_sortable_u32(v) as u64) << 32).max(1)))
+            }
+            ScalarValue::Float64(Some(v)) => Some(i128::from(f64_to_sortable_u64(v).max(1))),
+            _ => None,
+        };
+    }
     match (stat, data_type) {
         (StatValue::Boolean(b), DataType::Boolean) => Some(if *b { u64::MAX } else { 1 }),
         (StatValue::Number(n), DataType::Int8) => {
@@ -919,11 +933,6 @@ fn stat_value_to_sortable_u64(
             Some(((v as u64) << 32).max(1))
         }
         (StatValue::Number(n), DataType::UInt64) => Some(n.as_u64()?.max(1)),
-        (StatValue::Number(n), DataType::Float32) => {
-            let v = n.as_f64()? as f32;
-            Some(((f32_to_sortable_u32(v) as u64) << 32).max(1))
-        }
-        (StatValue::Number(n), DataType::Float64) => Some(f64_to_sortable_u64(n.as_f64()?).max(1)),
         (StatValue::String(s), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => {
             Some(str_to_sortable_u64_with_boundaries(s, string_boundaries))
         }
@@ -951,6 +960,7 @@ fn stat_value_to_sortable_u64(
         }
         _ => None,
     }
+    .map(i128::from)
 }
 
 #[cfg(test)]
@@ -1058,7 +1068,10 @@ mod tests {
         let expr = ZOrderKeyExpr::try_new_with_stats(
             vec![vec!["a".to_string()], vec!["b".to_string()]],
             vec![vec![], vec![]],
-            vec![Some((a_lo, a_hi)), Some((b_lo, b_hi))],
+            vec![
+                Some((a_lo.into(), a_hi.into())),
+                Some((b_lo.into(), b_hi.into())),
+            ],
         )
         .unwrap();
         let ColumnarValue::Array(arr) = expr.evaluate(&batch).unwrap() else {
@@ -1072,7 +1085,25 @@ mod tests {
     }
 
     #[test]
-    fn zorder_validation_rejects_partition_missing_duplicate_unsupported() {
+    fn decimal_bounds_preserve_scale_and_full_precision() {
+        let stats = crate::spec::Stats::from_json_str(
+            r#"{"numRecords":3,"minValues":{"x":-999999999999999999999999999999999999.99},"maxValues":{"x":999999999999999999999999999999999999.99}}"#,
+        )
+        .unwrap();
+        let data_type = DataType::Decimal128(38, 2);
+        let min = stat_value_to_coord(stats.min_value("x").unwrap(), &data_type, &[]).unwrap();
+        let max = stat_value_to_coord(stats.max_value("x").unwrap(), &data_type, &[]).unwrap();
+        let limit = 10_i128.pow(38) - 1;
+        assert_eq!((min, max), (-limit, limit));
+        let values = Decimal128Array::from(vec![None, Some(min), Some(0), Some(max)])
+            .with_precision_and_scale(38, 2)
+            .unwrap();
+        let coords = zorder_array_to_sortable_u64(&values, &[], Some((min, max))).unwrap();
+        assert_eq!(coords, [0, 1, 1 << 63, u64::MAX]);
+    }
+
+    #[test]
+    fn zorder_validation_preserves_dimensions_and_checks_schema() {
         let schema = StructType::try_new(vec![
             StructField::nullable("id", DeltaDataType::Primitive(PrimitiveType::Long)),
             StructField::nullable("part", DeltaDataType::Primitive(PrimitiveType::String)),
@@ -1098,7 +1129,6 @@ mod tests {
         ])
         .unwrap();
 
-        // Valid: id, flag (boolean), bin (binary), nested.x
         let ok = resolve_and_validate_zorder_columns(
             &schema,
             ColumnMappingMode::None,
@@ -1108,11 +1138,13 @@ mod tests {
                 vec!["flag".to_string()],
                 vec!["bin".to_string()],
                 vec!["nested".to_string(), "X".to_string()],
+                vec!["id".to_string()],
             ],
             false,
         )
         .unwrap();
-        assert_eq!(ok.len(), 4);
+        assert_eq!(ok.len(), 5);
+        assert_eq!(ok[0].physical_path, ok[4].physical_path);
         assert_eq!(ok[0].logical_path, vec!["id"]);
         assert_eq!(ok[3].logical_path, vec!["nested", "x"]);
 
@@ -1135,18 +1167,6 @@ mod tests {
                 ColumnMappingMode::None,
                 &["part".to_string()],
                 &[vec!["missing".to_string()]],
-                false,
-            )
-            .is_err()
-        );
-
-        // Duplicate column rejected
-        assert!(
-            resolve_and_validate_zorder_columns(
-                &schema,
-                ColumnMappingMode::None,
-                &[],
-                &[vec!["id".to_string()], vec!["ID".to_string()]],
                 false,
             )
             .is_err()
@@ -1184,7 +1204,7 @@ mod tests {
         let batch = RecordBatch::try_new(schema, vec![Arc::new(struct_arr)]).unwrap();
         let extracted =
             extract_column_by_path(&batch, &["s".to_string(), "x".to_string()]).unwrap();
-        let coords = zorder_array_to_sortable_u64(extracted.as_ref(), &[]).unwrap();
+        let coords = zorder_array_to_sortable_u64(extracted.as_ref(), &[], None).unwrap();
         assert_eq!(coords[1], 0);
         assert_eq!(coords[2], 0);
         assert_ne!(coords[0], 0);

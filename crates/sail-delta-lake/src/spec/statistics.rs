@@ -15,6 +15,7 @@ use datafusion::arrow::json::ReaderBuilder as JsonReaderBuilder;
 use datafusion::arrow::record_batch::RecordBatch;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::spec::error::DeltaError as DeltaTableError;
 use crate::spec::fields::{
@@ -33,9 +34,9 @@ pub enum StatValue {
     Null,
     Boolean(bool),
     Number(serde_json::Number),
-    /// A JSON number produced from exact typed statistics.
+    /// An exact JSON number that must not be rounded through a floating-point value.
     #[serde(skip_deserializing)]
-    ExactNumber(Box<serde_json::value::RawValue>),
+    ExactNumber(Box<RawValue>),
     String(String),
 }
 
@@ -57,14 +58,44 @@ impl Eq for StatValue {}
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta-rs/blob/5575ad16bf641420404611d65f4ad7626e9acb16/crates/core/src/protocol/mod.rs#L23-L124
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum ColumnValueStat {
     Column(HashMap<String, ColumnValueStat>),
     Value(StatValue),
 }
 
+// Untagged deserialization would round decimal bounds through f64 before we know the
+// column type. Distinct bounds could then be mistaken for a constant column.
+impl<'de> Deserialize<'de> for ColumnValueStat {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Self::from_raw(&raw, 0).map_err(serde::de::Error::custom)
+    }
+}
+
 impl ColumnValueStat {
+    fn from_raw(raw: &RawValue, depth: usize) -> Result<Self, serde_json::Error> {
+        // RawValue skips nested objects without applying serde_json's depth limit.
+        if depth >= 128 {
+            return Err(serde::de::Error::custom(
+                "statistics nesting limit exceeded",
+            ));
+        }
+        if raw.get().starts_with('{') {
+            let children: HashMap<String, &RawValue> = serde_json::from_str(raw.get())?;
+            let mut fields = HashMap::with_capacity(children.len());
+            for (key, child) in children {
+                fields.insert(key, Self::from_raw(child, depth + 1)?);
+            }
+            return Ok(Self::Column(fields));
+        }
+        Ok(Self::Value(match serde_json::from_str(raw.get())? {
+            StatValue::Number(n) if n.is_f64() => StatValue::ExactNumber(raw.to_owned()),
+            other => other,
+        }))
+    }
+
     pub fn as_column(&self) -> Option<&HashMap<String, ColumnValueStat>> {
         match self {
             ColumnValueStat::Column(m) => Some(m),

@@ -184,6 +184,9 @@ message ZOrderColumnPath {
   repeated string string_boundaries = 2;
   optional uint64 min_bound = 3;
   optional uint64 max_bound = 4;
+  // Signed upper halves for unscaled decimal bounds, zero for u64 coordinates.
+  sint64 min_bound_high = 5;
+  sint64 max_bound_high = 6;
 }
 
 message Float16LiteralExprNode {

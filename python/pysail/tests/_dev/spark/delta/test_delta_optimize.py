@@ -5,6 +5,7 @@ import shutil
 from collections import Counter
 from contextlib import nullcontext
 from datetime import date
+from decimal import Decimal
 from urllib.parse import unquote
 
 import pytest
@@ -321,33 +322,61 @@ def test_optimize_zorder_basic_where_and_idempotent(spark, tmp_path, request):
     assert spark.table(name).orderBy("part", "x", "y").collect() == rows_before
 
 
-def test_optimize_zorder_clustering_tightens_minmax_stats(spark, tmp_path, request):
+@pytest.mark.parametrize("columns", [("id", "ID"), ("id", "id"), ("ID",)])
+def test_optimize_zorder_history_preserves_requested_columns(spark, semantic_table, columns):
+    name, _ = semantic_table
+    spark.sql(f"INSERT INTO {name} VALUES (2, 'a'), (1, 'a')").collect()  # noqa: S608
+    metrics = spark.sql(f"OPTIMIZE {name} ZORDER BY ({', '.join(columns)})").first().metrics
+    assert metrics.numFilesRemoved == metrics.numFilesAdded == 1
+    history = spark.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first()
+    assert history.operation == "OPTIMIZE"
+    assert json.loads(history.operationParameters["zOrderBy"]) == list(columns)
+    assert spark.table(name).orderBy("id").collect() == [Row(id=1, part="a"), Row(id=2, part="a")]
+
+
+@pytest.mark.parametrize(
+    ("x_type", "prefix"),
+    [
+        ("INT", ""),
+        ("DECIMAL(10,2)", "100."),
+        ("DECIMAL(38,2)", "123456789012345678901234567890123456."),
+    ],
+)
+def test_optimize_zorder_clustering_tightens_minmax_stats(spark, tmp_path, request, x_type, prefix):
     path = tmp_path / "zorder_cluster"
     name = "optimize_zorder_cluster"
     spark.sql(
-        f"CREATE TABLE {name} (x INT, y INT, pad STRING) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+        f"CREATE TABLE {name} (x {x_type}, y INT, pad STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
     ).collect()
     request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
 
-    # Insert interleaved 2D grid data (64x64 = 4096 rows) across 8 files so each initial file
-    # spans the full x and y range and ZORDER BY produces multiple clustered output files.
+    def x_value(x):
+        return f"{prefix}{x:02d}" if prefix else str(x)
+
+    def mean_spans(files):
+        stats = [json.loads(f.stats, parse_float=Decimal) for f in files]
+        # Measure decimal coordinates in units of 0.01, including differences beyond f64 precision.
+        x_span = sum(s["maxValues"]["x"] - s["minValues"]["x"] for s in stats)
+        y_span = sum(s["maxValues"]["y"] - s["minValues"]["y"] for s in stats)
+        return x_span * (100 if prefix else 1) / len(files), y_span / len(files)
+
+    # Interleave the grid across eight files so each one spans both axes.
     pad = "p" * 200
     for batch in range(8):
-        values = ", ".join(f"({x}, {y}, '{pad}_{x}_{y}')" for x in range(64) for y in range(batch, 64, 8))
+        values = ", ".join(f"({x_value(x)}, {y}, '{pad}_{x}_{y}')" for x in range(64) for y in range(batch, 64, 8))
         spark.sql(f"INSERT INTO {name} VALUES {values}").collect()  # noqa: S608
 
     before_files = _active_files(path)
     assert len(before_files) == 8
-    before_x_spans = [
-        json.loads(f.stats)["maxValues"]["x"] - json.loads(f.stats)["minValues"]["x"] for f in before_files
-    ]
-    before_y_spans = [
-        json.loads(f.stats)["maxValues"]["y"] - json.loads(f.stats)["minValues"]["y"] for f in before_files
-    ]
-    assert sum(before_x_spans) / len(before_x_spans) == 63.0
-    assert sum(before_y_spans) / len(before_y_spans) >= 56.0
+    before_x_span, before_y_span = mean_spans(before_files)
+    assert before_x_span == 63
+    assert before_y_span >= 56
 
     rows_before = spark.table(name).orderBy("x", "y").collect()
+    assert rows_before == [
+        Row(x=Decimal(x_value(x)) if prefix else x, y=y, pad=f"{pad}_{x}_{y}") for x in range(64) for y in range(64)
+    ]
 
     # Force multiple output files so Z-order clustering is observable in per-file min/max stats.
     with _settings(spark, **{"spark.databricks.delta.optimize.maxFileSize": "4096"}):
@@ -358,15 +387,15 @@ def test_optimize_zorder_clustering_tightens_minmax_stats(spark, tmp_path, reque
     assert metrics.numFilesAdded == len(after_files)
     assert len(after_files) >= 4
 
-    after_x_spans = [json.loads(f.stats)["maxValues"]["x"] - json.loads(f.stats)["minValues"]["x"] for f in after_files]
-    after_y_spans = [json.loads(f.stats)["maxValues"]["y"] - json.loads(f.stats)["minValues"]["y"] for f in after_files]
-    # Both x and y min/max spans must tighten significantly compared to the full [0, 63] range.
-    assert sum(after_x_spans) / len(after_x_spans) < 40.0
-    assert sum(after_y_spans) / len(after_y_spans) < 40.0
+    after_x_span, after_y_span = mean_spans(after_files)
+    assert after_x_span < 40
+    assert after_y_span < 40
     assert spark.table(name).orderBy("x", "y").collect() == rows_before
-    assert (
-        spark.sql(f"SELECT count(*) FROM {name} WHERE x BETWEEN 5 AND 10 AND y BETWEEN 12 AND 18").first()[0] == 42  # noqa: S608
+    filtered = spark.sql(
+        f"SELECT count(*) FROM {name} "  # noqa: S608
+        f"WHERE x BETWEEN {x_value(5)} AND {x_value(10)} AND y BETWEEN 12 AND 18"
     )
+    assert filtered.first()[0] == 42
 
 
 def test_optimize_zorder_types_nulls_and_errors(spark, tmp_path, request):
@@ -396,7 +425,6 @@ def test_optimize_zorder_types_nulls_and_errors(spark, tmp_path, request):
     for clause, pattern in [
         ("ZORDER BY (part)", r"(?i)partition"),
         ("ZORDER BY (missing)", r"(?i)not found"),
-        ("ZORDER BY (i, I)", r"(?i)duplicate"),
     ]:
         with pytest.raises(Exception, match=pattern):
             spark.sql(f"OPTIMIZE {name} {clause}").collect()
