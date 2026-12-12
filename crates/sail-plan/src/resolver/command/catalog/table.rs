@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
+
 use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::LogicalPlan;
 use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
@@ -99,6 +101,16 @@ impl PlanResolver<'_> {
             return Err(PlanError::unsupported(
                 "SHALLOW CLONE supports only LOCATION and TBLPROPERTIES; schema and layout are inherited from the source",
             ));
+        }
+        // Delta checks exact property names before resolving the target or normalizing Delta keys.
+        let mut keys = HashSet::new();
+        for (key, _) in &definition.properties {
+            if !keys.insert(key) {
+                let key = key.replace('`', "``").replace('.', "`.`");
+                return Err(PlanError::invalid(format!(
+                    "[DUPLICATE_KEY] Found duplicate keys `{key}`."
+                )));
+            }
         }
         let (version_as_of, timestamp_as_of) = self
             .resolve_delta_time_travel_target(temporal, state)

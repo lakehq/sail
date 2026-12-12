@@ -844,6 +844,36 @@ def test_clone_rejects_unsafe_catalog_properties(spark, tmp_path, key, value, er
         spark.sql(f"DROP TABLE IF EXISTS {dest}")
 
 
+@pytest.mark.parametrize(
+    ("properties", "duplicate"),
+    [
+        ("'tag'='a', 'tag'='b'", "`tag`"),
+        ("tag='a', 'tag'='a'", "`tag`"),
+        ("'delta.appendOnly'='true', 'delta.appendOnly'='false'", "`delta`.`appendOnly`"),
+    ],
+)
+def test_clone_rejects_duplicate_property_keys(spark, tmp_path, properties, duplicate):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    statement = f"{dest} SHALLOW CLONE {source} TBLPROPERTIES ({properties})"
+    with pytest.raises(PySparkException, match="DUPLICATE_KEY") as exc:
+        spark.sql(f"CREATE TABLE {statement}").collect()
+    assert duplicate in str(exc.value)
+    assert not (tmp_path / "dest").exists()
+
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('tag'='a', 'TAG'='b')")
+    configuration = _effective(tmp_path / "dest", "metaData")["configuration"]
+    assert (configuration["tag"], configuration["TAG"]) == ("a", "b")
+    spark.sql(f"INSERT INTO {dest} VALUES (2)")
+    before = _tree(tmp_path / "dest")
+    for verb in ("REPLACE TABLE", "CREATE OR REPLACE TABLE", "CREATE TABLE IF NOT EXISTS"):
+        with pytest.raises(PySparkException, match="DUPLICATE_KEY"):
+            spark.sql(f"{verb} {statement}").collect()
+        assert _tree(tmp_path / "dest") == before
+    assert [row.id for row in spark.table(dest).orderBy("id").collect()] == [1, 2]
+
+
 @pytest.mark.parametrize(("checkpoint", "indexed"), [(1, -1), (10, 0), (2147483647, 2147483647)])
 def test_clone_integer_overrides_allow_valid_bounds(spark, tmp_path, checkpoint, indexed):
     source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
