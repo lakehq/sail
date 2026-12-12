@@ -2866,10 +2866,15 @@ fn format_show_create_table(
                 ddl.push(')');
             }
             ddl.push('\n');
+            let external_location = location.as_deref().filter(|_| *is_external);
             let mut options = std::collections::BTreeMap::new();
             let mut user_props = std::collections::BTreeMap::new();
             for (k, v) in properties {
                 if let Some(opt_key) = k.strip_prefix("option.") {
+                    // Spark rejects duplicate paths when replaying OPTIONS with LOCATION.
+                    if external_location.is_some() && opt_key.eq_ignore_ascii_case("path") {
+                        continue;
+                    }
                     options.insert(opt_key.to_string(), v.clone());
                 } else if !is_internal_show_create_property(k) {
                     if format.eq_ignore_ascii_case("iceberg")
@@ -2923,7 +2928,7 @@ fn format_show_create_table(
             if let Some(comment) = comment {
                 ddl.push_str(&format!("COMMENT '{}'\n", escape_sql_string(comment)));
             }
-            if *is_external && let Some(location) = location {
+            if let Some(location) = external_location {
                 ddl.push_str(&format!("LOCATION '{}'\n", escape_sql_string(location)));
             }
             if !user_props.is_empty() {

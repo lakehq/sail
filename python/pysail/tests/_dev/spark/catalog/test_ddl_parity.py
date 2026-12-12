@@ -810,6 +810,27 @@ def test_show_create_table_preserves_identity(spark, managed_db):
     assert spark.table(f"{managed_db}.identity_copy").collect() == [(10, 1)]
 
 
+@pytest.mark.parametrize(("key", "extra"), [("path", ""), ("PaTh", ", compression 'gzip'")])
+def test_show_create_uses_catalog_location_once(spark, managed_db, tmp_path, key, extra):
+    table = f"{managed_db}.located"
+    replay = f"{managed_db}.replayed"
+    path = tmp_path / "outside"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet OPTIONS ({key} '{_escape(path)}'{extra})")
+    spark.sql(f"INSERT INTO {table} VALUES (7)")
+    metadata = spark.sql(f"DESCRIBE TABLE EXTENDED {table}").collect()
+    location = next(row.data_type for row in metadata if row.col_name == "Location")
+    ddl = spark.sql(f"SHOW CREATE TABLE {table}").first().createtab_stmt
+    assert ddl.count("LOCATION '") == 1
+    assert f"LOCATION '{location}'" in ddl
+    assert "'path'" not in ddl.lower()
+    if extra:
+        assert "'compression' = 'gzip'" in ddl
+    else:
+        assert "OPTIONS" not in ddl
+    spark.sql(re.sub(r"CREATE TABLE [^\n(]+", f"CREATE TABLE {replay}", ddl, count=1))
+    assert spark.table(replay).collect() == [(7,)]
+
+
 def test_show_create_table_redacts_options_and_properties(spark, managed_db):
     table = f"{managed_db}.masked"
     setting = "spark.sql.redaction.options.regex"
