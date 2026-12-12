@@ -140,6 +140,10 @@ impl PlanResolver<'_> {
                 state,
             )
             .await?;
+            let mut paths = HashSet::new();
+            for field in &write_fields {
+                self.validate_merge_field_paths(field.data_type(), field.name(), &mut paths, true)?;
+            }
         }
         let (condition_target, bindings) =
             self.merge_read_target(target_schema, &write_fields, state)?;
@@ -608,7 +612,7 @@ impl PlanResolver<'_> {
                     .resolve_merge_assignments(
                         assignments,
                         read_target,
-                        target_schema.clone(),
+                        Arc::clone(read_target),
                         &empty_source_schema,
                         evolution,
                         target_alias,
@@ -863,9 +867,14 @@ impl PlanResolver<'_> {
                 && self.merge_names_equal(name, part))
             .then_some(child)
         });
+        let root = requested_key.next().map_or(column, |part| part.as_ref());
+        exact_target &= root == column;
         let direct = matches!(source, Some(Expr::Column(source))
-            if source_schema.index_of_column(source).is_ok()
-                && state.get_field_info(&source.name).is_ok_and(|info| info.name() == column));
+        if source_schema.index_of_column(source).is_ok()
+            && state.get_field_info(&source.name).is_ok_and(|info| {
+                self.merge_names_equal(info.name(), column)
+                    && requested.next().map_or(info.name(), |part| part.as_ref()) == root
+            }));
         if !direct {
             if target_type.is_none() {
                 let name = std::iter::once(column)
@@ -884,7 +893,7 @@ impl PlanResolver<'_> {
                 "Cannot change column type for a differently cased field in `{column}`"
             )));
         }
-        self.validate_merge_nested_names(&data_type)?;
+        self.validate_merge_field_paths(&data_type, column, &mut HashSet::new(), false)?;
         for part in path.iter().rev() {
             data_type = DataType::Struct(vec![Field::new(part, data_type, true)].into());
         }
@@ -899,6 +908,10 @@ impl PlanResolver<'_> {
                     field.data_type(),
                     candidate.data_type(),
                 )?;
+            } else if field.name() != column {
+                return Err(PlanError::invalid(format!(
+                    "Ambiguous new MERGE field `{column}`"
+                )));
             }
             *field = evolve_row_level_field(field, &candidate, self.config.case_sensitive, true)?;
         } else {
@@ -1329,12 +1342,7 @@ impl PlanResolver<'_> {
         if widen_types {
             let mut seen = HashSet::with_capacity(source_names.len());
             for (name, field) in source_names.iter().zip(source_schema.fields()) {
-                if !seen.insert(self.merge_name_key(name)) {
-                    return Err(PlanError::invalid(format!(
-                        "Ambiguous source column `{name}` for MERGE * action"
-                    )));
-                }
-                self.validate_merge_nested_names(field.data_type())?;
+                self.validate_merge_field_paths(field.data_type(), name, &mut seen, false)?;
             }
         }
         for (index, target_field) in fields.iter_mut().enumerate() {
@@ -1355,6 +1363,14 @@ impl PlanResolver<'_> {
                 )));
             };
             let source_field = source_schema.field(source_index);
+            if original.is_some_and(|schema| index >= schema.fields().len())
+                && &source_names[source_index] != target_field.name()
+            {
+                return Err(PlanError::invalid(format!(
+                    "Ambiguous new MERGE field `{}`",
+                    target_field.name()
+                )));
+            }
             if with_schema_evolution
                 && (!widen_types || &source_names[source_index] == target_field.name())
             {
@@ -1376,7 +1392,10 @@ impl PlanResolver<'_> {
                 source_field.data_type(),
                 target_field.data_type(),
                 target_field.name(),
-                widen_types && self.config.merge_nested_type_coercion,
+                widen_types.then_some(MergeEvolutionAssignment {
+                    from_star: true,
+                    allow_missing_fields: self.config.merge_nested_type_coercion,
+                }),
             )?;
         }
         if with_schema_evolution {
@@ -1397,23 +1416,56 @@ impl PlanResolver<'_> {
         Ok(())
     }
 
-    fn validate_merge_nested_names(&self, data_type: &DataType) -> PlanResult<()> {
+    // Iceberg's IndexByName joins field components with dots, even for
+    // literal dotted identifiers. A collision can hide a newly written field.
+    fn validate_merge_field_paths(
+        &self,
+        data_type: &DataType,
+        path: &str,
+        seen: &mut HashSet<String>,
+        final_schema: bool,
+    ) -> PlanResult<()> {
+        // Iceberg stores both narrow integer types as INT. Accepting the
+        // addition would make the same direct assignment fail on replay.
+        if final_schema && matches!(data_type, DataType::Int8 | DataType::Int16) {
+            return Err(PlanError::invalid(format!(
+                "Cannot add Iceberg MERGE column `{path}` with type {data_type}. Cast the source field to INT"
+            )));
+        }
+        if !seen.insert(self.merge_name_key(path)) {
+            return Err(PlanError::invalid(format!(
+                "Ambiguous source column `{path}` for MERGE schema evolution"
+            )));
+        }
         if let DataType::Struct(fields) = data_type {
-            let mut seen = HashSet::with_capacity(fields.len());
             for field in fields {
-                if !seen.insert(self.merge_name_key(field.name())) {
-                    return Err(PlanError::invalid(format!(
-                        "Ambiguous source column `{}` for MERGE schema evolution",
-                        field.name()
-                    )));
-                }
-                self.validate_merge_nested_names(field.data_type())?;
+                self.validate_merge_field_paths(
+                    field.data_type(),
+                    &format!("{path}.{}", field.name()),
+                    seen,
+                    final_schema,
+                )?;
             }
         } else if let Some(element) = list_element_field(data_type) {
-            self.validate_merge_nested_names(element.data_type())?;
+            self.validate_merge_field_paths(
+                element.data_type(),
+                &format!("{path}.element"),
+                seen,
+                final_schema,
+            )?;
         } else if let Some((key, value)) = map_fields(data_type) {
-            self.validate_merge_nested_names(key.data_type())?;
-            self.validate_merge_nested_names(value.data_type())?;
+            self.validate_merge_field_paths(
+                key.data_type(),
+                &format!("{path}.key"),
+                seen,
+                final_schema,
+            )?;
+            self.validate_merge_field_paths(
+                value.data_type(),
+                &format!("{path}.value"),
+                seen,
+                final_schema,
+            )?;
         }
         Ok(())
     }
@@ -1607,7 +1659,10 @@ impl PlanResolver<'_> {
                 &write_type,
                 field.data_type(),
                 column,
-                evolved.is_some() && self.config.merge_nested_type_coercion,
+                evolved.map(|_| MergeEvolutionAssignment {
+                    from_star: false,
+                    allow_missing_fields: self.config.merge_nested_type_coercion,
+                }),
             )?;
             *value = align_row_level_value(
                 value.clone(),
@@ -1660,7 +1715,7 @@ impl PlanResolver<'_> {
             write_type,
             target_type,
             target_name,
-            false,
+            None,
         )
     }
 
@@ -1669,14 +1724,14 @@ impl PlanResolver<'_> {
         write_type: &DataType,
         target_type: &DataType,
         target_name: &str,
-        allow_missing_nullable_struct_fields: bool,
+        evolution: Option<MergeEvolutionAssignment>,
     ) -> PlanResult<()> {
         if store_assignment_compatible(
             write_type,
             target_type,
             self.config.store_assignment_policy,
             self.config.case_sensitive,
-            allow_missing_nullable_struct_fields,
+            evolution,
         ) {
             Ok(())
         } else {
@@ -1778,20 +1833,44 @@ fn validate_merge_clause_order(clauses: &[spec::MergeClause]) -> PlanResult<()> 
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct MergeEvolutionAssignment {
+    from_star: bool,
+    allow_missing_fields: bool,
+}
+
 fn store_assignment_compatible(
     write_type: &DataType,
     target_type: &DataType,
     policy: StoreAssignmentPolicy,
     case_sensitive: bool,
-    allow_missing_nullable_struct_fields: bool,
+    evolution: Option<MergeEvolutionAssignment>,
 ) -> bool {
+    if let Some(evolution) = evolution {
+        // A direct NULL replaces a whole value. Only a star expands a
+        // struct into individual field assignments.
+        if write_type.is_null() {
+            return !(evolution.from_star && matches!(target_type, DataType::Struct(_)));
+        }
+        // Iceberg exposes BINARY columns as LargeBinary, while literals
+        // have Binary storage. These are the same Spark type.
+        let variable_binary = |ty: &DataType| {
+            matches!(
+                ty,
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+            )
+        };
+        if variable_binary(write_type) && variable_binary(target_type) {
+            return true;
+        }
+    }
     if let DataType::Dictionary(_, value_type) = write_type {
         return store_assignment_compatible(
             value_type,
             target_type,
             policy,
             case_sensitive,
-            allow_missing_nullable_struct_fields,
+            evolution,
         );
     }
     if let DataType::Dictionary(_, value_type) = target_type {
@@ -1800,7 +1879,7 @@ fn store_assignment_compatible(
             value_type,
             policy,
             case_sensitive,
-            allow_missing_nullable_struct_fields,
+            evolution,
         );
     }
 
@@ -1814,7 +1893,7 @@ fn store_assignment_compatible(
                 target_field.data_type(),
                 policy,
                 case_sensitive,
-                allow_missing_nullable_struct_fields,
+                evolution,
             );
     }
 
@@ -1827,21 +1906,22 @@ fn store_assignment_compatible(
                 target_key.data_type(),
                 policy,
                 case_sensitive,
-                allow_missing_nullable_struct_fields,
+                evolution,
             )
             && store_assignment_compatible(
                 write_value.data_type(),
                 target_value.data_type(),
                 policy,
                 case_sensitive,
-                allow_missing_nullable_struct_fields,
+                evolution,
             );
     }
 
     if let (DataType::Struct(write_fields), DataType::Struct(target_fields)) =
         (write_type, target_type)
     {
-        if !allow_missing_nullable_struct_fields && write_fields.len() != target_fields.len() {
+        let allow_missing_fields = evolution.is_some_and(|e| e.allow_missing_fields);
+        if !allow_missing_fields && write_fields.len() != target_fields.len() {
             return false;
         }
         let field_names_eq = |left: &str, right: &str| {
@@ -1865,7 +1945,7 @@ fn store_assignment_compatible(
                     target_field.data_type(),
                     policy,
                     case_sensitive,
-                    allow_missing_nullable_struct_fields,
+                    evolution,
                 )
         });
         if !all_write_fields_valid {
@@ -1877,7 +1957,7 @@ fn store_assignment_compatible(
                 .filter(|write_field| field_names_eq(write_field.name(), target_field.name()));
             match matching_fields.next() {
                 Some(_) => matching_fields.next().is_none(),
-                None => allow_missing_nullable_struct_fields && target_field.is_nullable(),
+                None => allow_missing_fields && target_field.is_nullable(),
             }
         });
     }

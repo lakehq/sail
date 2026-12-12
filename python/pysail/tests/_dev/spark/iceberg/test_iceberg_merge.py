@@ -680,6 +680,119 @@ def test_iceberg_merge_schema_evolution_assignment_reads_widened_type(spark, tmp
         _drop_table(spark, name)
 
 
+def test_iceberg_merge_schema_evolution_rejects_colliding_dotted_names(spark, tmp_path):
+    name = "iceberg_merge_paths"
+    try:
+        spark.sql(f"""
+            CREATE TABLE {name} (id INT, v STRUCT<a:INT>, items ARRAY<INT>, vals MAP<STRING,INT>)
+            USING iceberg LOCATION '{_uri_sql(tmp_path)}'
+        """)
+        spark.sql("INSERT INTO iceberg_merge_paths VALUES (1, named_struct('a',1), NULL, NULL)")
+        before = _latest_metadata_path(tmp_path)
+        files = _parquet_file_paths(tmp_path)
+        for source, update in [
+            ("88 `v.a`", "*"),
+            ("88 `v.a`", "`v.a`=s.`v.a`"),
+            ("named_struct('a',3,'b',9) v, 88 `v.b`", "*"),
+            ("88 `items.element`", "*"),
+            ("88 `vals.value`", "*"),
+        ]:
+            with pytest.raises(Exception, match="Ambiguous source column"):
+                spark.sql(f"""
+                    MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                    USING (SELECT 1 id, {source}) s ON t.id=s.id WHEN MATCHED THEN UPDATE SET {update}
+                """).collect()
+        assert _latest_metadata_path(tmp_path) == before
+        assert _parquet_file_paths(tmp_path) == files
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_paths t
+            USING (SELECT 1 id, 88 `q.a`) s ON t.id=s.id WHEN MATCHED THEN UPDATE SET *
+        """).collect()
+        assert spark.sql("SELECT `q.a` FROM iceberg_merge_paths").collect() == [(88,)]
+    finally:
+        _drop_table(spark, name)
+
+
+def test_iceberg_merge_schema_evolution_matches_requested_top_level_names(spark, tmp_path):
+    name = "iceberg_merge_spelling"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, a INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_spelling VALUES (1, 3)")
+        merge = """
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_spelling t
+            USING (SELECT 1 id,5000000000L A,4 extra) s ON t.id=s.id WHEN MATCHED THEN UPDATE SET
+        """
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match="Cannot resolve MERGE target column"):
+            spark.sql(merge + "extra=s.Extra").collect()
+        with pytest.raises(Exception, match="Ambiguous new MERGE field"):
+            spark.sql(merge + "Extra=s.Extra WHEN NOT MATCHED THEN INSERT *").collect()
+        assert _latest_metadata_path(tmp_path) == before
+        spark.sql(merge + "a=s.a, Extra=s.Extra").collect()
+        result = spark.table(name)
+        assert result.schema.names == ["id", "a", "Extra"]
+        assert result.collect() == [(1, 5000000000, 4)]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize("integer", ["TINYINT", "SMALLINT"])
+def test_iceberg_merge_schema_evolution_rejects_narrow_field_additions(spark, tmp_path, integer):
+    name = "iceberg_merge_narrow"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_narrow VALUES (1)")
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match="Cannot add Iceberg MERGE column"):
+            spark.sql(f"""
+                MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                USING (SELECT 1 id, CAST(5 AS {integer}) extra) s ON t.id=s.id WHEN MATCHED THEN UPDATE SET *
+            """).collect()
+        assert _latest_metadata_path(tmp_path) == before
+    finally:
+        _drop_table(spark, name)
+
+
+def test_iceberg_merge_schema_evolution_new_struct_target_only_assignments(spark, tmp_path):
+    name = "iceberg_merge_new_struct"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT, a INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
+        spark.sql("INSERT INTO iceberg_merge_new_struct VALUES (1, 3), (2, 8)")
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_new_struct t
+            USING (SELECT 1 id, named_struct('a',42,'b',12) v) s ON t.id=s.id
+            WHEN MATCHED THEN UPDATE SET v=s.v
+            WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v.b=77,v.a=7
+        """).collect()
+        assert spark.table(name).orderBy("id").collect() == [(1, 3, (42, 12)), (2, 8, (7, 77))]
+    finally:
+        _drop_table(spark, name)
+
+
+def test_iceberg_merge_schema_evolution_null_containers_and_binary(spark, tmp_path):
+    name = "iceberg_merge_null_containers"
+    try:
+        spark.sql(f"""
+            CREATE TABLE {name} (id INT, v STRUCT<a:INT>, items ARRAY<INT>, vals MAP<INT,INT>, b BINARY)
+            USING iceberg LOCATION '{_uri_sql(tmp_path)}'
+        """)
+        spark.sql("""
+            INSERT INTO iceberg_merge_null_containers
+            VALUES (1, named_struct('a',3), array(3), map(1,3), X'4142')
+        """)
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_null_containers t
+            USING (SELECT 1 id, 4 extra) s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=NULL,extra=s.extra
+        """).collect()
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_null_containers t
+            USING (SELECT 1 id, NULL items, NULL vals, X'4344' b) s ON t.id=s.id WHEN MATCHED THEN UPDATE SET *
+        """).collect()
+        assert spark.table(name).collect() == [(1, None, None, None, b"CD", 4)]
+    finally:
+        _drop_table(spark, name)
+
+
 def test_iceberg_merge_schema_evolution_untyped_null_retains_existing_types(spark, tmp_path):
     name = "iceberg_merge_existing_null"
     try:
