@@ -332,3 +332,36 @@ def test_clone_modern_features_delta_spark_interoperability(spark, delta_jvm_spa
     assert [
         tuple(r) for r in delta_jvm_spark.sql(f"SELECT id, name FROM {spark_src} ORDER BY id").collect()
     ] == expected_latest
+
+
+@pytest.mark.parametrize("step", [1, -1])
+def test_clone_refresh_keeps_destination_identity_watermark(spark, tmp_path, step):
+    source = _identifier(tmp_path / "src")
+    dest = _identifier(tmp_path / "dest")
+    spark.sql(
+        f"CREATE TABLE {source} (id BIGINT GENERATED ALWAYS AS IDENTITY "
+        f"(START WITH 1 INCREMENT BY {step}), value STRING) USING DELTA"
+    )
+    spark.sql(f"INSERT INTO {source} (value) VALUES ('source')")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+    spark.sql(f"INSERT INTO {dest} (value) VALUES ('removed')")
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
+    spark.sql(f"INSERT INTO {dest} (value) VALUES ('new')")
+    assert spark.sql(f"SELECT id FROM {dest} WHERE value = 'new'").first().id == 1 + 2 * step
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("delta.columnMapping.maxColumnId", "42"),
+        ("delta.inCommitTimestampEnablementVersion", "99"),
+        ("delta.unknownCloneProperty", "true"),
+    ],
+)
+def test_clone_rejects_invalid_overrides_before_publication(spark, tmp_path, key, value):
+    source = _identifier(tmp_path / "src")
+    dest = _identifier(tmp_path / "dest")
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    with pytest.raises(PySparkException, match="(?i)(property|configuration)"):
+        spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('{key}' = '{value}')").collect()
+    assert not (tmp_path / "dest").exists()

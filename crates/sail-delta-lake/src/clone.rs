@@ -23,7 +23,7 @@ use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
 use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
 use crate::spec::{
     CLUSTERING_DOMAIN_NAME, CommitAction, DeletionVectorDescriptor, DeltaOperation, StorageType,
-    canonicalize_and_validate_table_properties, update_materialized_row_tracking_column_names,
+    update_materialized_row_tracking_column_names,
 };
 use crate::table::{
     create_logstore_with_object_store, load_table_as_of_timestamp,
@@ -262,8 +262,25 @@ pub(crate) async fn prepare(
         .for_clone(old.as_deref().map(DeltaSnapshot::metadata));
     let has_property_overrides = !options.properties.is_empty();
     if has_property_overrides {
+        let pairs = options
+            .properties
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect::<Vec<_>>();
+        for (key, _) in &pairs {
+            if [
+                "delta.columnMapping.maxColumnId",
+                "delta.inCommitTimestampEnablementVersion",
+                "delta.inCommitTimestampEnablementTimestamp",
+            ]
+            .iter()
+            .any(|reserved| key.eq_ignore_ascii_case(reserved))
+            {
+                return plan_err!("Cannot modify table property '{key}'");
+            }
+        }
         let overrides =
-            canonicalize_and_validate_table_properties(options.properties).map_err(external)?;
+            crate::lake_source::validate_delta_property_overrides(ctx.session_config(), &pairs)?;
         let mut configuration = metadata.configuration().clone();
         for (key, value) in overrides {
             configuration.insert(key, value);
@@ -285,6 +302,12 @@ pub(crate) async fn prepare(
                 "Changing column mapping mode from '{old_cm:?}' to '{target_cm:?}' during SHALLOW CLONE is not supported"
             );
         }
+        metadata = crate::physical_plan::merge_identity_high_water_marks(
+            &metadata,
+            target_cm,
+            old_snapshot.metadata(),
+            old_cm,
+        )?;
     }
 
     let base_protocol = old
