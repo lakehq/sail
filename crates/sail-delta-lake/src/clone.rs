@@ -395,6 +395,7 @@ pub(crate) async fn prepare(
 
     crate::options::validate_table_options(&result_metadata.properties).map_err(external)?;
 
+    let cdf_enabled = crate::change_data_feed::enabled(&metadata);
     let mut actions = vec![
         CommitAction::Protocol(protocol),
         CommitAction::Metadata(metadata),
@@ -484,6 +485,27 @@ pub(crate) async fn prepare(
                 removed_tracking.get(&absolute).copied().unwrap_or_default();
         }
         actions.push(CommitAction::Add(add));
+    }
+    // A refresh has no CDC files. Readers decode removed files under the new schema,
+    // so incompatible physical mappings would silently corrupt the delete records.
+    if cdf_enabled
+        && !remaining.is_empty()
+        && let Some(previous) = &old
+    {
+        crate::change_data_feed::validate_read_schema(
+            previous.schema(),
+            source.schema(),
+            previous.version(),
+        )?;
+        let previous_partitions = previous.metadata().partition_columns();
+        let partitions = source.metadata().partition_columns();
+        if previous_partitions.len() != partitions.len()
+            || previous_partitions.iter().any(|p| !partitions.contains(p))
+        {
+            return plan_err!(
+                "Change data feed cannot read removed files with different partition columns"
+            );
+        }
     }
     for removed in remaining.into_values() {
         metrics.num_removed_files += 1;

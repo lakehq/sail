@@ -231,6 +231,66 @@ def test_clone_refresh_delta_spark_row_ids_and_changes(spark, delta_jvm_spark, t
     assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [10, 30, 40, 50]
 
 
+@pytest.mark.parametrize(
+    ("mapping", "old_partition", "new_partition"),
+    [
+        ("name", "", ""),
+        ("id", "", ""),
+        ("none", "PARTITIONED BY (id)", "PARTITIONED BY (price)"),
+        ("none", "PARTITIONED BY (id)", ""),
+        ("none", "", "PARTITIONED BY (price)"),
+    ],
+    ids=["physical-names", "reordered-ids", "switch-partition", "remove-partition", "add-partition"],
+)
+def test_clone_refresh_rejects_unreadable_cdf_deletes(spark, tmp_path, mapping, old_partition, new_partition):
+    first, second, dest = [_identifier(tmp_path / name) for name in ("first", "second", "dest")]
+    schema = "id BIGINT, price BIGINT"
+    reordered = mapping == "id"
+    for table, columns, layout, values in [
+        (first, schema, old_partition, "11, 900"),
+        (
+            second,
+            "price BIGINT, id BIGINT" if reordered else schema,
+            new_partition,
+            "800, 12" if reordered else "12, 800",
+        ),
+    ]:
+        spark.sql(
+            f"CREATE TABLE {table} ({columns}) USING DELTA {layout} TBLPROPERTIES ("
+            f"'delta.enableChangeDataFeed'='true', 'delta.columnMapping.mode'='{mapping}')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES ({values})")
+
+    # No deletes are required when the original clone has no rows.
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {second} VERSION AS OF 0")
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {first}")
+    before = _tree(tmp_path / "dest")
+    with pytest.raises(PySparkException, match="Change data feed cannot read"):
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {second}").collect()
+    assert _tree(tmp_path / "dest") == before
+    assert [tuple(r) for r in spark.sql(f"SELECT id, price FROM {dest}").collect()] == [(11, 900)]
+
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {second} TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+    assert [tuple(r) for r in spark.sql(f"SELECT id, price FROM {dest}").collect()] == [(12, 800)]
+
+
+def test_clone_refresh_cdf_deletes_with_compatible_files(spark, tmp_path):
+    first, second, dest = [_identifier(tmp_path / name) for name in ("first", "second", "dest")]
+    for table, values in [(first, "11, 900"), (second, "12, 800")]:
+        spark.sql(
+            f"CREATE TABLE {table} (id BIGINT, price BIGINT) USING DELTA PARTITIONED BY (id) "
+            "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES ({values})")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {first}")
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {second}")
+    changes = spark.sql(
+        f"SELECT _change_type, id, price FROM table_changes('{escape_sql_string_literal(dest)}', 1, 1) "
+        "ORDER BY _change_type"
+    )
+    assert [tuple(row) for row in changes.collect()] == [("delete", 11, 900), ("insert", 12, 800)]
+
+
 def test_clone_with_liquid_clustering_and_modern_features(spark, tmp_path):
     src_name = f"lc_src_{uuid.uuid4().hex}"
     dst_name = f"lc_dst_{uuid.uuid4().hex}"

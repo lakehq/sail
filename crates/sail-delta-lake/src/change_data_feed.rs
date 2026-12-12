@@ -620,7 +620,7 @@ impl ChangeDataFeedSource {
     }
 }
 
-fn validate_read_schema(historical: &Schema, read: &Schema, version: i64) -> Result<()> {
+pub(crate) fn validate_read_schema(historical: &Schema, read: &Schema, version: i64) -> Result<()> {
     for field in historical.fields() {
         let compatible = read
             .field_with_name(field.name())
