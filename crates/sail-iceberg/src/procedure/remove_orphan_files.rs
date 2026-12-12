@@ -18,7 +18,7 @@ use url::Url;
 
 use super::arguments::{optional_bool, optional_i32, optional_string, optional_string_map};
 use super::expire_snapshots::{
-    MAX_DELETE_CONCURRENCY, MAX_PATHS, OrphanPrefixes, checked_metadata_path, checked_path,
+    MAX_DELETE_CONCURRENCY, MAX_PATHS, OrphanPrefixes, checked_metadata_pointer, checked_path,
     gc_enabled, referenced_table_paths,
 };
 use super::table::ProcedureTable;
@@ -195,16 +195,17 @@ async fn view_candidates(
 #[derive(PartialEq)]
 struct MetadataPointer {
     raw: Option<String>,
-    external_location: Option<String>,
     path: Path,
 }
 
 impl MetadataPointer {
     async fn read(&self, ctx: &TaskContext, store: &StoreContext) -> Result<Vec<u8>> {
+        // Prefix aliases govern comparisons only. Read the catalog URI through
+        // the same object-store registration as an ordinary table scan.
         load_registered_metadata(
             &ctx.runtime_env(),
             &store.base,
-            self.external_location.as_deref(),
+            self.raw.as_deref(),
             self.path.as_ref(),
         )
         .await
@@ -213,7 +214,6 @@ impl MetadataPointer {
 
 async fn current_pointer(
     ctx: &TaskContext,
-    prefixes: &Prefixes,
     table: &ProcedureTable,
     url: &Url,
     store: &StoreContext,
@@ -236,7 +236,6 @@ async fn current_pointer(
         let path = crate::table::find_latest_metadata_file(&store.base, url).await?;
         Ok(MetadataPointer {
             raw: None,
-            external_location: None,
             path: Path::parse(path)?,
         })
     } else {
@@ -244,19 +243,9 @@ async fn current_pointer(
             .ok_or_else(|| {
                 DataFusionError::Plan("Missing authoritative Iceberg metadata pointer".into())
             })?;
-        let (external_location, path) = match crate::utils::parse_absolute_url(&pointer) {
-            Some(location) if prefixes.same_store(url, &pointer, &location) => {
-                (None, checked_path(store, &location, &pointer)?)
-            }
-            Some(_) => (
-                Some(pointer.clone()),
-                checked_metadata_path(store, url, &pointer)?,
-            ),
-            None => (None, checked_path(store, url, &pointer)?),
-        };
+        let path = checked_metadata_pointer(store, url, &pointer)?;
         Ok(MetadataPointer {
             raw: Some(pointer),
-            external_location,
             path,
         })
     }
@@ -397,14 +386,14 @@ pub(super) async fn execute(
     if !prefix.prefix_matches(&store.prefix_path) || prefix.as_ref().is_empty() {
         return plan_err!("Orphan file scan location must be within the table directory");
     }
-    let pointer = current_pointer(ctx, &prefixes, table, url, &store).await?;
+    let pointer = current_pointer(ctx, table, url, &store).await?;
     let bytes = pointer.read(ctx, &store).await?;
     let metadata =
         TableMetadata::from_json(&bytes).map_err(|e| DataFusionError::External(Box::new(e)))?;
     if !gc_enabled(&metadata) {
         return plan_err!("Cannot delete orphan files: GC is disabled");
     }
-    if prefixes.store_path(&store, url, &metadata.location)? != store.prefix_path
+    if checked_path(&store, url, &metadata.location)? != store.prefix_path
         || table
             .lakehouse_table()
             .and_then(|t| t.table_identity.table_id.as_ref())
@@ -478,7 +467,7 @@ pub(super) async fn execute(
 
     if !candidates.is_empty() {
         // A filesystem table may be replaced at the same versioned metadata path.
-        if current_pointer(ctx, &prefixes, table, url, &store).await? != pointer
+        if current_pointer(ctx, table, url, &store).await? != pointer
             || pointer.read(ctx, &store).await? != bytes
         {
             return plan_err!(

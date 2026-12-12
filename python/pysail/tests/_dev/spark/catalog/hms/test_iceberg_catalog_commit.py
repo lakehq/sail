@@ -167,6 +167,40 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     assert jvm_spark.sql(f"SELECT id FROM iceberg.{name} ORDER BY id").collect() == [(2,), (3,)]
 
 
+def test_hms_orphan_authority_alias_does_not_redirect_metadata_reads(spark, jvm_spark, hms_s3_database, hms_s3_env):
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata, _s3_client
+
+    database, table = hms_s3_database, "metadata_authority"
+    name = f"{database}.{table}"
+    spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg")
+    spark.sql(f"INSERT INTO {name} VALUES (1)")
+    stale = urllib.parse.urlparse(_metadata_location(jvm_spark, database, table))
+    spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+    _, metadata = _iceberg_metadata(jvm_spark, database, table, hms_s3_env)
+    current = next(s for s in metadata["snapshots"] if s["snapshot-id"] == metadata["current-snapshot-id"])
+    properties = _catalog_properties(jvm_spark, database, table)
+    # The same key in the table bucket still points to the old snapshot.
+    bucket = f"metadata-{metadata['table-uuid']}"
+    client = _s3_client(hms_s3_env)
+    client.create_bucket(Bucket=bucket)
+    client.put_object(Bucket=bucket, Key=stale.path.lstrip("/"), Body=json.dumps(metadata).encode())
+    properties["metadata_location"] = stale._replace(netloc=bucket).geturl()
+    _set_catalog_properties(jvm_spark, database, table, properties)
+    assert spark.table(name).collect() == [(2,)]
+    spark.createDataFrame([(current["manifest-list"],)], ["file_path"]).selectExpr(
+        "file_path", "TIMESTAMP '2000-01-01' AS last_modified"
+    ).createOrReplaceTempView("authority_inventory")
+    try:
+        for options in ("", f", equal_authorities => map('{bucket}', '{stale.netloc}')"):
+            rows = spark.sql(
+                f"CALL system.remove_orphan_files('{name}', file_list_view => 'authority_inventory', dry_run => true"
+                f"{options})"
+            ).collect()
+            assert rows == []
+    finally:
+        spark.catalog.dropTempView("authority_inventory")
+
+
 def test_hms_pointer_gc_requires_catalog_ownership(spark, jvm_spark, hms_s3_database, hms_s3_env):
     from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
 
