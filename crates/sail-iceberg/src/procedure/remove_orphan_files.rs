@@ -1094,6 +1094,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl sail_catalog::provider::CatalogProvider for PointerOrphanCatalog {
+        fn lakehouse_capabilities(&self) -> Vec<sail_catalog::lakehouse::LakehouseCapability> {
+            vec![sail_catalog::lakehouse::LakehouseCapability::IcebergPointerGarbageCollection]
+        }
+
         fn get_name(&self) -> &str {
             "glue_or_hms"
         }

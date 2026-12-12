@@ -48,6 +48,10 @@ fn unsupported<T>() -> CatalogResult<T> {
 
 #[async_trait::async_trait]
 impl CatalogProvider for PointerCatalog {
+    fn lakehouse_capabilities(&self) -> Vec<sail_catalog::lakehouse::LakehouseCapability> {
+        vec![sail_catalog::lakehouse::LakehouseCapability::IcebergPointerGarbageCollection]
+    }
+
     fn get_name(&self) -> &str {
         "test"
     }

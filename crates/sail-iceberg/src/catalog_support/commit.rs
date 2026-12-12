@@ -243,14 +243,20 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             CommitAuthority::Filesystem => {
                 !catalog_managed_iceberg_from_properties(&resolved.status.display_properties)
             }
-            CommitAuthority::IcebergRestCommit | CommitAuthority::IcebergMetadataLocationCas => {
-                true
-            }
+            CommitAuthority::IcebergRestCommit => true,
+            // A table property alone can select CAS even in a session-local catalog. Its
+            // pointer may lag a path writer and cannot authorize deleting that writer's files.
+            CommitAuthority::IcebergMetadataLocationCas => manager
+                .has_lakehouse_capability(
+                    catalog_table,
+                    LakehouseCapability::IcebergPointerGarbageCollection,
+                )
+                .map_err(|error| DataFusionError::External(Box::new(error)))?,
             _ => false,
         };
         if !supported || resolved.execution.format != LakehouseFormat::Iceberg {
             return plan_err!(
-                "Iceberg garbage collection supports only filesystem-authoritative tables, Iceberg REST catalogs, and pointer-authoritative catalogs (such as Glue and HMS)"
+                "Iceberg garbage collection supports only filesystem-authoritative tables, Iceberg REST catalogs, and pointer-authoritative registrations with catalog support for garbage collection"
             );
         }
         Ok(resolved)

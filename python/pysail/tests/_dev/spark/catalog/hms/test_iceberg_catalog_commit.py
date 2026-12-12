@@ -94,15 +94,41 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     assert [row.id for row in spark.table(name).collect()] == [2]
     assert [row.id for row in jvm_spark.table(f"iceberg.{name}").collect()] == [2]
 
-    # Verify remove_orphan_files dry_run on HMS table succeeds without mutating live data.
     location = urllib.parse.urlparse(metadata["location"])
     client = _s3_client(hms_s3_env)
-    orphan_key = location.path.lstrip("/").rstrip("/") + "/data/orphan.parquet"
+    prefix = location.path.lstrip("/").rstrip("/") + "/"
+    orphan_key = prefix + "data/orphan.parquet"
+    orphan_uri = metadata["location"].rstrip("/") + "/data/orphan.parquet"
     client.put_object(Bucket=location.netloc, Key=orphan_key, Body=b"orphan")
-    dry_run_rows = spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => true)").collect()
-    assert dry_run_rows is not None
-    assert [row.id for row in spark.table(name).collect()] == [2]
-    assert [row.id for row in jvm_spark.table(f"iceberg.{name}").collect()] == [2]
+
+    def inventory():
+        return {
+            item["Key"]: client.get_object(Bucket=location.netloc, Key=item["Key"])["Body"].read()
+            for page in client.get_paginator("list_objects_v2").paginate(Bucket=location.netloc, Prefix=prefix)
+            for item in page.get("Contents", [])
+        }
+
+    before = inventory()
+    assert spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => true)").collect() == []
+    # S3 assigns LastModified. Supply an older inventory for both live and orphan files.
+    spark.createDataFrame(
+        [(f"{location.scheme}://{location.netloc}/{key}",) for key in before], ["file_path"]
+    ).selectExpr("file_path", "TIMESTAMP '2000-01-01' AS last_modified").createOrReplaceTempView("hms_inventory")
+    try:
+        for dry_run in ("true", "false"):
+            rows = spark.sql(
+                f"CALL system.remove_orphan_files('{name}', dry_run => {dry_run}, file_list_view => 'hms_inventory')"
+            ).collect()
+            assert [row.orphan_file_location for row in rows] == [orphan_uri]
+            if dry_run == "false":
+                del before[orphan_key]
+            assert inventory() == before
+    finally:
+        spark.catalog.dropTempView("hms_inventory")
+    assert _metadata_location(jvm_spark, hms_s3_database, table) == after_pointer
+    jvm_spark.sql(f"INSERT INTO iceberg.{name} VALUES (3)")
+    assert spark.table(name).orderBy("id").collect() == [(2,), (3,)]
+    assert jvm_spark.table(f"iceberg.{name}").orderBy("id").collect() == [(2,), (3,)]
 
 
 def test_sail_insert_advances_hms_iceberg_metadata_location(

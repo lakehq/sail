@@ -1230,6 +1230,7 @@ impl CatalogProvider for GlueCatalogProvider {
         vec![
             LakehouseCapability::CatalogManagedCreate,
             LakehouseCapability::IcebergTableDisplay,
+            LakehouseCapability::IcebergPointerGarbageCollection,
         ]
     }
 

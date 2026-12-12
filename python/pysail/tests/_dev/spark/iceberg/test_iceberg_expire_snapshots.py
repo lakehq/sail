@@ -151,21 +151,22 @@ def test_expiration_preserves_encoded_partition_uris(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
-def test_pointer_authoritative_memory_registration_supports_expiration(spark, table):
+def test_pointer_authoritative_memory_registration_rejects_gc(spark, table):
     name, path = table
     spark.sql(f"INSERT INTO {name} VALUES (1)")
     spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
     spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('table_type'='ICEBERG')")
-    before_metadata_files = {p.name for p in (path / "metadata").glob("*.metadata.json")}
-    before_parquet_files = {p.name for p in path.rglob("*.parquet")}
-    counts = expire(spark, name, f", older_than => {FUTURE}, retain_last => 1")
-    assert counts[0] == 1
-    assert counts[3] >= 1
-    assert counts[4] >= 1
-    after_metadata_files = {p.name for p in (path / "metadata").glob("*.metadata.json")}
-    after_parquet_files = {p.name for p in path.rglob("*.parquet")}
-    assert len(after_metadata_files - before_metadata_files) == 1
-    assert len(before_parquet_files - after_parquet_files) == 1
+    # A path writer can advance independently of the memory catalog's pointer.
+    spark.range(3, 4).write.format("iceberg").mode("append").save(str(path))
+    before = {p: p.read_bytes() for p in path.rglob("*") if p.is_file()}
+    properties = spark.sql(f"SHOW TBLPROPERTIES {name}").collect()
+    with pytest.raises(PySparkException, match="pointer-authoritative registrations"):
+        expire(spark, name, f", older_than => {FUTURE}")
+    with pytest.raises(PySparkException, match="pointer-authoritative registrations"):
+        spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => true)").collect()
+    assert spark.read.format("iceberg").load(str(path)).orderBy("id").collect() == [(2,), (3,)]
+    assert {p: p.read_bytes() for p in path.rglob("*") if p.is_file()} == before
+    assert spark.sql(f"SHOW TBLPROPERTIES {name}").collect() == properties
     assert [row.id for row in spark.table(name).collect()] == [2]
 
 

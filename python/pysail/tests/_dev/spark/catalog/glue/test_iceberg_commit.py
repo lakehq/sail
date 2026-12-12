@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 import urllib.parse
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -284,9 +286,6 @@ def test_positional_insert_follows_iceberg_schema_order(spark, moto_endpoint, tm
 
 
 def test_expire_snapshots_and_remove_orphan_files_on_glue(spark, moto_endpoint, tmp_path):
-    import os
-    import time
-
     database = "glue_expiration_db"
     name = f"{database}.items"
     spark.sql(f"CREATE DATABASE {database}")
@@ -313,14 +312,16 @@ def test_expire_snapshots_and_remove_orphan_files_on_glue(spark, moto_endpoint, 
         orphan = tmp_path / "data" / "orphan.parquet"
         orphan.write_bytes(b"orphan")
         old_time = time.time() - 4 * 24 * 60 * 60
-        os.utime(orphan, (old_time, old_time))
+        for path in tmp_path.rglob("*"):
+            if path.is_file():
+                os.utime(path, (old_time, old_time))
 
         dry_run_rows = spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => true)").collect()
-        assert any(row["orphan_file_location"].endswith("orphan.parquet") for row in dry_run_rows)
+        assert [Path(urllib.parse.urlparse(row.orphan_file_location).path) for row in dry_run_rows] == [orphan]
         assert orphan.exists()
 
         deleted_rows = spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => false)").collect()
-        assert any(row["orphan_file_location"].endswith("orphan.parquet") for row in deleted_rows)
+        assert deleted_rows == dry_run_rows
         assert not orphan.exists()
         assert [row.id for row in spark.table(name).collect()] == [2]
     finally:

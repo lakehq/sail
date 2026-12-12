@@ -940,7 +940,11 @@ fn validate_create_table_options(
 #[async_trait::async_trait]
 impl CatalogProvider for HmsCatalogProvider {
     fn lakehouse_capabilities(&self) -> Vec<sail_catalog::lakehouse::LakehouseCapability> {
-        vec![sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration]
+        use sail_catalog::lakehouse::LakehouseCapability;
+        vec![
+            LakehouseCapability::IcebergImportRegistration,
+            LakehouseCapability::IcebergPointerGarbageCollection,
+        ]
     }
 
     fn get_name(&self) -> &str {

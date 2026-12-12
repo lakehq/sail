@@ -39,6 +39,8 @@ pub enum LakehouseCapability {
     IcebergRestScanPlanning,
     IcebergImportRegistration,
     IcebergTableDisplay,
+    /// The catalog owns the durable metadata pointer used to determine file reachability.
+    IcebergPointerGarbageCollection,
     VersionedCatalogReferences,
     CrossFormatMetadata,
     GovernancePolicies,
