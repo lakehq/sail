@@ -333,6 +333,14 @@ def test_clone_occupied_default_location_allows_explicit_destination(spark, tmp_
         location = escape_sql_string_literal(str(tmp_path / "destination"))
         spark.sql(f"CREATE OR REPLACE TABLE {target} SHALLOW CLONE {source} LOCATION '{location}'")
         assert [row.id for row in spark.table(target).collect()] == [0]
+        before = _logs(tmp_path / "destination")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {target} SHALLOW CLONE {source}")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {target} (id BIGINT) USING DELTA")
+        assert _logs(tmp_path / "destination") == before
+        spark.sql(f"INSERT INTO {source} VALUES (1)")
+        spark.sql(f"REPLACE TABLE {target} SHALLOW CLONE {source}")
+        assert [row.id for row in spark.table(target).orderBy("id").collect()] == [0, 1]
+        assert [row.id for row in spark.table(_identifier(tmp_path / "destination")).orderBy("id").collect()] == [0, 1]
         assert list(occupied.iterdir()) == [sentinel]
         assert sentinel.read_bytes() == b"unrelated"
     finally:

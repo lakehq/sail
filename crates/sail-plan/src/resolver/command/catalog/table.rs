@@ -649,10 +649,11 @@ impl PlanResolver<'_> {
         {
             return Ok(current.clone());
         }
-        if tables
-            .iter()
-            .any(|other| other.kind.location() == Some(location.as_str()))
-        {
+        // An existing external table keeps its own location during a clone refresh.
+        // An unused managed default must never claim that path or block IF NOT EXISTS.
+        if tables.iter().any(|other| {
+            other.name == last.as_ref() || other.kind.location() == Some(location.as_str())
+        }) {
             return Ok(unique_location());
         }
         // An implicit managed location can later be truncated or purged. Do
