@@ -3,12 +3,13 @@
 import json
 
 import pytest
+from pyiceberg.manifest import ManifestContent
 from pyiceberg.table import StaticTable
 from pyspark.errors import AnalysisException, PySparkException
 
 from pysail.testing.spark.utils.common import pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
-from pysail.tests._dev.spark.iceberg.utils import pyiceberg_file_io_properties
+from pysail.tests._dev.spark.iceberg.utils import _current_manifest_entries, pyiceberg_file_io_properties
 
 
 def _quoted(name):
@@ -166,18 +167,34 @@ def test_iceberg_load_invalid_identifier_does_not_fall_back_to_path(spark):
         spark.read.format("iceberg").load("invalid..identifier").collect()
 
 
-@pytest.mark.parametrize(
-    ("relation", "message"),
-    [
-        ("entries", "Iceberg metadata table 'entries' is recognized but not implemented"),
-        ("all_files", "Iceberg metadata table 'all_files' is recognized but not implemented"),
-        ("unknown_relation", r"(?i)(not found|table_or_view_not_found)"),
-    ],
-)
-def test_iceberg_load_rejects_unsupported_metadata_relations(spark, read_table, relation, message):
+def test_iceberg_load_entries_and_historical_files(spark, read_table):
+    name, path, _ = read_table
+    identifier = f"sail.default.{name}"
+    entries = _current_manifest_entries(path, ManifestContent.DATA)
+    assert len(entries) == 2
+
+    rows = (
+        spark.read.format("iceberg")
+        .load(f"{identifier}.entries")
+        .select("status", "snapshot_id", "sequence_number", "file_sequence_number", "data_file.file_path")
+    )
+    assert sorted(map(tuple, rows.collect())) == sorted(
+        (e.status.value, e.snapshot_id, e.sequence_number, e.file_sequence_number, e.data_file.file_path)
+        for e in entries
+    )
+
+    spark.sql(f"DELETE FROM {identifier}")  # noqa: S608
+    assert spark.read.format("iceberg").load(f"{identifier}.files").count() == 0
+    files = spark.read.format("iceberg").load(f"{identifier}.all_files").select("file_path", "record_count")
+    assert sorted(map(tuple, files.collect())) == sorted(
+        (e.data_file.file_path, e.data_file.record_count) for e in entries
+    )
+
+
+def test_iceberg_load_rejects_unknown_metadata_relation(spark, read_table):
     name, _, _ = read_table
-    with pytest.raises(PySparkException, match=message):
-        spark.read.format("iceberg").load(f"sail.default.{name}.{relation}").collect()
+    with pytest.raises(PySparkException, match=r"(?i)(not found|table_or_view_not_found)"):
+        spark.read.format("iceberg").load(f"sail.default.{name}.unknown_relation").collect()
 
 
 @pytest.mark.parametrize("kind", ["parquet", "view", "temporary_view", "global_temporary_view"])
