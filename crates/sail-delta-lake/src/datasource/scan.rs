@@ -47,11 +47,6 @@ use crate::spec::utils::decode_path;
 use crate::spec::{Add, ColumnMappingMode};
 use crate::table::DeltaSnapshot;
 
-pub(crate) const ROW_TRACKING_BASE_ROW_ID_COLUMN: &str = "__sail_delta_rt_base_row_id";
-pub(crate) const ROW_TRACKING_DEFAULT_COMMIT_VERSION_COLUMN: &str =
-    "__sail_delta_rt_default_commit_version";
-pub(crate) const ROW_TRACKING_ROW_INDEX_COLUMN: &str = "__sail_delta_rt_row_index";
-
 /// Parameters for building file scan configuration
 pub struct FileScanParams<'a> {
     pub projection: Option<&'a Vec<usize>>,
@@ -112,14 +107,12 @@ pub(crate) fn file_scan_logical_names(
     if let Some(commit_timestamp_column_name) = &scan_config.commit_timestamp_column_name {
         names.push(commit_timestamp_column_name.clone());
     }
-    if scan_config.row_tracking_columns.is_some() {
-        names.push(ROW_TRACKING_BASE_ROW_ID_COLUMN.to_string());
-        names.push(ROW_TRACKING_DEFAULT_COMMIT_VERSION_COLUMN.to_string());
-    }
-    if let Some(row_index_column_name) = &scan_config.row_index_column_name {
+    if let Some(tracking) = &scan_config.row_tracking_columns {
+        names.push(tracking.base_row_id.clone());
+        names.push(tracking.default_commit_version.clone());
+        names.push(tracking.row_index.clone());
+    } else if let Some(row_index_column_name) = &scan_config.row_index_column_name {
         names.push(row_index_column_name.clone());
-    } else if scan_config.row_tracking_columns.is_some() {
-        names.push(ROW_TRACKING_ROW_INDEX_COLUMN.to_string());
     }
     names
 }
@@ -398,14 +391,14 @@ pub async fn build_file_scan_config(
             true,
         )));
     }
-    if config.row_tracking_columns.is_some() {
+    if let Some(tracking) = &config.row_tracking_columns {
         table_partition_cols_schema.push(Arc::new(Field::new(
-            ROW_TRACKING_BASE_ROW_ID_COLUMN,
+            &tracking.base_row_id,
             ArrowDataType::Int64,
             true,
         )));
         table_partition_cols_schema.push(Arc::new(Field::new(
-            ROW_TRACKING_DEFAULT_COMMIT_VERSION_COLUMN,
+            &tracking.default_commit_version,
             ArrowDataType::Int64,
             true,
         )));
@@ -421,10 +414,11 @@ pub async fn build_file_scan_config(
     let mut table_schema = TableSchema::builder(logical_file_schema)
         .with_table_partition_cols(table_partition_cols_schema)
         .build();
-    let mut row_index_name = config.row_index_column_name.clone();
-    if row_index_name.is_none() && config.row_tracking_columns.is_some() {
-        row_index_name = Some(ROW_TRACKING_ROW_INDEX_COLUMN.to_string());
-    }
+    let mut row_index_name = config
+        .row_tracking_columns
+        .as_ref()
+        .map(|tracking| tracking.row_index.clone())
+        .or_else(|| config.row_index_column_name.clone());
     if row_index_name.is_none() && has_deletion_vectors {
         let mut name = "__sail_delta_physical_row_index".to_string();
         while table_schema.table_schema().field_with_name(&name).is_ok() {

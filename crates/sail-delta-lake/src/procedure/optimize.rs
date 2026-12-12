@@ -458,7 +458,8 @@ pub(crate) async fn plan(
         schema.clone()
     };
     let mut scan_config = scan_config;
-    scan_config.row_tracking_columns = row_tracking_cols;
+    scan_config.row_tracking_columns = row_tracking_cols
+        .map(|columns| crate::datasource::RowTrackingScanColumns::new(&snapshot, columns));
     let operation = DeltaOperation::Optimize {
         predicate: optional_string(invocation, "predicate")?.map(str::to_string),
         z_order_by: zorder_column_names.clone(),

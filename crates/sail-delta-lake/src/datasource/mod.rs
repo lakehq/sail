@@ -264,9 +264,46 @@ pub struct DeltaScanConfig {
     pub delta_log_replay_strategy: DeltaLogReplayStrategy,
     /// Emit file-level group values and row-count weights for metadata aggregation.
     pub metadata_aggregate: Option<DeltaMetadataAggregateConfig>,
-    /// Materialize stable row tracking columns `(row_id_col, row_commit_version_col)` during scan.
+    /// Materialize stable row tracking columns during scan.
     #[serde(default)]
-    pub row_tracking_columns: Option<(String, String)>,
+    pub(crate) row_tracking_columns: Option<RowTrackingScanColumns>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RowTrackingScanColumns {
+    pub row_id: String,
+    pub commit_version: String,
+    pub base_row_id: String,
+    pub default_commit_version: String,
+    pub row_index: String,
+}
+
+impl RowTrackingScanColumns {
+    pub fn new(snapshot: &DeltaSnapshot, (row_id, commit_version): (String, String)) -> Self {
+        // Scan projection matches physical and logical names. Both namespaces must
+        // keep user data distinct from the file metadata used to compute row IDs.
+        let mode = snapshot.effective_column_mapping_mode();
+        let unique = |base: &str| {
+            let mut name = base.to_string();
+            while name == row_id
+                || name == commit_version
+                || snapshot.schema().fields().iter().any(|field| {
+                    field.name() == &name
+                        || crate::schema::arrow_field_physical_name(field, mode) == name
+                })
+            {
+                name.push('_');
+            }
+            name
+        };
+        Self {
+            base_row_id: unique("__sail_delta_rt_base_row_id"),
+            default_commit_version: unique("__sail_delta_rt_default_commit_version"),
+            row_index: unique("__sail_delta_rt_row_index"),
+            row_id,
+            commit_version,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

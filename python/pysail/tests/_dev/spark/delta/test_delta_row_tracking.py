@@ -1598,3 +1598,22 @@ def test_row_tracking_optimize_delta_spark_interop(spark, delta_jvm_spark: Spark
         assert after_insert[-1].row_id == state["high_water_mark"] + 1
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+@pytest.mark.parametrize("mapping", ["none", "name", "id"])
+def test_optimize_row_tracking_keeps_colliding_data_columns(spark, tmp_path, mapping):
+    path = tmp_path / "colliding"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, __sail_delta_rt_base_row_id BIGINT, "
+        "__sail_delta_rt_base_row_id_ BIGINT, __sail_delta_rt_default_commit_version BIGINT, "
+        "__sail_delta_rt_row_index BIGINT) USING delta "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.columnMapping.mode' = '{mapping}')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (2, 11, 12, 13, 14), (1, 21, 22, 23, 24)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (3, 31, 32, 33, 34)").collect()
+    expected = [(1, 21, 22, 23, 24), (2, 11, 12, 13, 14), (3, 31, 32, 33, 34)]
+    original_ids = _effective_row_tracking_from_parquet(path)
+    assert spark.sql(f"OPTIMIZE {table} ZORDER BY (id)").first().metrics.numFilesRemoved == 2
+    assert spark.table(table).orderBy("id").collect() == expected
+    assert _effective_row_tracking_from_parquet(path) == original_ids
