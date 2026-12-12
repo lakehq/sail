@@ -26,7 +26,7 @@ use crate::datasource::{
     COMMIT_TIMESTAMP_COLUMN, COMMIT_VERSION_COLUMN, DeltaScanConfig, df_logical_schema,
 };
 use crate::delta_log::{
-    LogStoreRef, get_actions, list_delta_log_entries_from, parse_commit_version_from_location,
+    LogStoreRef, get_actions, list_delta_log_entries_from, non_ict_timestamps,
     resolve_commit_timestamp_from_actions, resolve_effective_protocol_and_metadata,
     version_uses_in_commit_timestamps,
 };
@@ -34,7 +34,6 @@ use crate::options::r#gen::DeltaReadOptions;
 use crate::physical::scan_planner::{align_delta_scan_output, build_eager_adds_input};
 use crate::physical_plan::DeltaScanByAddsExec;
 use crate::schema::get_physical_schema;
-use crate::snapshot::catalog_managed_commit_path;
 use crate::spec::{Action, Add, Metadata, Remove, StructType, commit_path};
 use crate::table::{DeltaSnapshot, DeltaTable, parse_timestamp_as_of};
 
@@ -164,8 +163,15 @@ impl ChangeDataFeedSource {
                     options.ending_version.unwrap_or(latest).min(latest),
                 )
             };
-        let timestamps =
-            non_ict_timestamps(&snapshot, &log_store, timestamp_start, timestamp_end).await?;
+        let entries =
+            list_delta_log_entries_from(log_store.object_store(None), timestamp_start).await?;
+        let timestamps = non_ict_timestamps(
+            &snapshot,
+            &log_store,
+            entries,
+            timestamp_start..=timestamp_end,
+        )
+        .await?;
         let mut table = DeltaTable::new(log_store.clone(), snapshot.load_config().clone());
         table.load_version(latest).await?;
         let start = match (options.starting_version, starting_timestamp) {
@@ -687,52 +693,6 @@ async fn removed_file(table: &mut DeltaTable, version: i64, remove: Remove) -> R
                 remove.path
             ))
         })
-}
-
-async fn non_ict_timestamps(
-    snapshot: &DeltaSnapshot,
-    log_store: &LogStoreRef,
-    start: i64,
-    end: i64,
-) -> Result<BTreeMap<i64, i64>> {
-    let store = log_store.object_store(None);
-    let mut timestamps = list_delta_log_entries_from(store.clone(), start)
-        .await?
-        .into_iter()
-        .filter_map(|meta| {
-            let version = parse_commit_version_from_location(&meta.location)?;
-            (version <= end).then_some((version, meta.last_modified.timestamp_millis()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    if let Some(commits) = &snapshot.load_config().catalog_managed_commits {
-        for commit in &commits.commits {
-            if (start..=end).contains(&commit.version) {
-                let timestamp = match commit.object_meta() {
-                    Some(meta) => meta.last_modified.timestamp_millis(),
-                    None => store
-                        .head(&catalog_managed_commit_path(&commit.file_name))
-                        .await?
-                        .last_modified
-                        .timestamp_millis(),
-                };
-                timestamps.insert(commit.version, timestamp);
-            }
-        }
-    }
-    let mut previous: Option<i64> = None;
-    for timestamp in timestamps.values_mut() {
-        if let Some(previous) = previous
-            && *timestamp <= previous
-        {
-            *timestamp = previous.checked_add(1).ok_or_else(|| {
-                datafusion::common::DataFusionError::Plan(
-                    "Delta commit timestamp exceeds millisecond range".into(),
-                )
-            })?;
-        }
-        previous = Some(*timestamp);
-    }
-    Ok(timestamps)
 }
 
 async fn cdf_version_timestamp(
