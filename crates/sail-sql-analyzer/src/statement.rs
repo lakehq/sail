@@ -195,6 +195,12 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             target, temporal, ..
         } => {
             let (key, value) = match temporal {
+                TemporalClause::Version { as_of: None, .. }
+                | TemporalClause::Timestamp { as_of: None, .. } => {
+                    return Err(SqlError::invalid(
+                        "RESTORE requires AS OF after VERSION or TIMESTAMP",
+                    ));
+                }
                 TemporalClause::Version { value, .. } => {
                     // The procedure binder casts its arguments, which could truncate a fractional version.
                     match &value {

@@ -29,20 +29,28 @@ const REPLACE_WHERE_CHECK_CONFIG: &str =
 pub(crate) fn session_replace_where_constraint_check(
     config: &SessionConfig,
 ) -> datafusion_common::Result<bool> {
+    session_bool(config, REPLACE_WHERE_CHECK_CONFIG, true)
+}
+
+pub(crate) fn session_bool(
+    config: &SessionConfig,
+    key: &str,
+    default: bool,
+) -> datafusion_common::Result<bool> {
     let value = match config.get_extension::<SessionConfigService>() {
-        Some(service) => service.get_option(REPLACE_WHERE_CHECK_CONFIG)?,
+        Some(service) => service.get_option(key)?,
         None => None,
     };
     value
         .map(|value| {
             value.to_ascii_lowercase().parse::<bool>().map_err(|_| {
                 datafusion_common::DataFusionError::Plan(format!(
-                    "{REPLACE_WHERE_CHECK_CONFIG} must be a boolean, got: {value}"
+                    "{key} must be a boolean, got: {value}"
                 ))
             })
         })
         .transpose()
-        .map(|value| value.unwrap_or(true))
+        .map(|value| value.unwrap_or(default))
 }
 
 pub(crate) fn session_user_metadata(

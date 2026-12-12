@@ -36,6 +36,11 @@ pub(super) async fn execute(
     let version = optional_i64(invocation, "version")?;
     let timestamp_micros = optional_timestamp_micros(invocation, "timestamp")?;
 
+    let mut table = DeltaTable {
+        state: Some(current_snapshot.clone()),
+        config: current_snapshot.load_config().clone(),
+        log_store: log_store.clone(),
+    };
     let (target_version, operation) = match (version, timestamp_micros) {
         (Some(_), Some(_)) => {
             return plan_err!("RESTORE cannot specify both VERSION and TIMESTAMP");
@@ -66,11 +71,6 @@ pub(super) async fn execute(
                 DeltaError::generic("RESTORE timestamp is out of range".to_string())
             })?;
             let timestamp_str = datetime.to_rfc3339_opts(SecondsFormat::AutoSi, true);
-            let mut table = DeltaTable {
-                state: Some(current_snapshot.clone()),
-                config: current_snapshot.load_config().clone(),
-                log_store: log_store.clone(),
-            };
             let (resolved_version, commit_millis) = find_commit_for_timestamp(&mut table, datetime)
                 .await
                 .map_err(|err| {
@@ -104,6 +104,9 @@ pub(super) async fn execute(
         return Ok(RecordBatch::new_empty(invocation.procedure.schema()));
     }
 
+    table
+        .check_time_travel_retention(session.config(), target_version)
+        .await?;
     let target_snapshot = Arc::new(
         DeltaSnapshot::try_new(
             log_store.as_ref(),
@@ -201,6 +204,16 @@ pub(super) async fn execute(
     )?;
     let mut restored_metadata =
         retain_column_mapping_max_id(restored_metadata, current_snapshot.metadata());
+    if current_snapshot.in_commit_timestamps_enabled()
+        && target_snapshot.in_commit_timestamps_enabled()
+        && current_snapshot.in_commit_timestamp_enablement()
+            != target_snapshot.in_commit_timestamp_enablement()
+    {
+        // CommitBuilder preserves the current enablement boundary across an earlier disabled period.
+        restored_metadata = restored_metadata
+            .remove_config_key("delta.inCommitTimestampEnablementVersion")
+            .remove_config_key("delta.inCommitTimestampEnablementTimestamp");
+    }
     if merged_protocol.supports_writer_feature(&crate::spec::TableFeature::RowTracking) {
         let mut configuration = restored_metadata.configuration().clone();
         crate::spec::update_materialized_row_tracking_column_names(

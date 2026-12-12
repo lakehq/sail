@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -141,16 +142,23 @@ def test_restore_sql_syntax_variants(spark, restore_table):
     ]
 
 
-def test_restore_requires_integer_version(spark, restore_table):
+def test_restore_rejects_invalid_temporal_clauses(spark, restore_table):
     name, path = restore_table
     spark.sql(f"INSERT INTO {name} VALUES (1, 'first')").collect()
     spark.sql(f"INSERT INTO {name} VALUES (2, 'second')").collect()
     before = _tree(path)
     schema = spark.table(name).schema
 
-    for value in ["FALSE", "1.9", "'1'", "1L", "1 + 0", "NULL", "9223372036854775808"]:
-        with pytest.raises(PySparkException, match="VERSION AS OF requires an integer literal"):
-            spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF {value}").collect()
+    versions = ["FALSE", "1.9", "'1'", "1L", "1 + 0", "NULL", "9223372036854775808"]
+    for clause, error in [
+        *((f"VERSION AS OF {value}", "requires an integer literal") for value in versions),
+        ("VERSION 1", "requires AS OF"),
+        ("TIMESTAMP '2023-11-14 22:13:20'", "requires AS OF"),
+        ("TIMESTAMP AS OF 1700000000L", "requires a string or timestamp expression"),
+        ("TIMESTAMP AS OF 1700000000 + 1", "requires a string or timestamp expression"),
+    ]:
+        with pytest.raises(PySparkException, match=error):
+            spark.sql(f"RESTORE TABLE {name} TO {clause}").collect()
         _assert_unchanged(spark, name, path, before, [Row(id=1, val="first"), Row(id=2, val="second")], schema)
 
 
@@ -159,7 +167,7 @@ def test_restore_to_timestamp(spark, restore_table, offset):
     name, path = restore_table
     spark.sql(f"INSERT INTO {name} VALUES (1, 'first')").collect()
     spark.sql(f"INSERT INTO {name} VALUES (2, 'second')").collect()
-    base = 1_700_000_000
+    base = int(time.time()) - 60
     for version, timestamp in enumerate([base - 1, base, base + offset]):
         os.utime(path / "_delta_log" / f"{version:020d}.json", (timestamp, timestamp))
     v1_ts_str = datetime.fromtimestamp(base, tz=timezone.utc).isoformat()
@@ -222,18 +230,20 @@ def test_restore_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
     if in_commit_timestamps:
         millis = _effective(path, "commitInfo")["inCommitTimestamp"]
     else:
+        base = int(time.time()) - 60
         for version in [0, 1]:
-            os.utime(path / "_delta_log" / f"{version:020d}.json", (1_700_000_000, 1_700_000_000))
-        millis = 1_700_000_000_001
+            os.utime(path / "_delta_log" / f"{version:020d}.json", (base, base))
+        millis = base * 1000 + 1
     latest = datetime.fromtimestamp(millis / 1000, tz=timezone.utc)
     future = latest + timedelta(milliseconds=1)
     before = _tree(path)
 
     with pytest.raises(PySparkException, match="DELTA_CANNOT_RESTORE_TIMESTAMP_GREATER"):
         spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF '{future.isoformat()}'").collect()
-    result = spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF '{latest.isoformat()}'")
-    assert result.schema == StructType([])
-    assert result.collect() == []
+    for expression in (f"'{latest.isoformat()}'", f"CAST('{latest.isoformat()}' AS TIMESTAMP)"):
+        result = spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF {expression}")
+        assert result.schema == StructType([])
+        assert result.collect() == []
     assert _tree(path) == before
     assert spark.table(table).collect() == [Row(id=1)]
 
@@ -265,6 +275,59 @@ def test_restore_timestamp_after_log_cleanup(spark, tmp_path, in_commit_timestam
     assert result.num_removed_files == 1
     assert spark.table(table).orderBy("id").collect() == [Row(id=1), Row(id=2), Row(id=3)]
     assert _effective(path, "commitInfo")["operation"] == "RESTORE"
+
+
+def test_restore_respects_latest_deleted_file_retention(spark, tmp_path):
+    path = tmp_path / "restore"
+    table = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    spark.sql(f"INSERT INTO {table} VALUES (2)")
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.deletedFileRetentionDuration' = 'interval 1 day')")
+    base = int(time.time()) - 2 * 86400
+    for version in range(4):
+        os.utime(path / "_delta_log" / f"{version:020d}.json", (base + version, base + version))
+    before = _tree(path)
+    schema = spark.table(table).schema
+    old = datetime.fromtimestamp(base + 1, tz=timezone.utc).isoformat()
+    latest = datetime.fromtimestamp(base + 3, tz=timezone.utc).isoformat()
+
+    for clause in ("VERSION AS OF 1", f"TIMESTAMP AS OF '{old}'"):
+        with pytest.raises(
+            PySparkException, match="DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION"
+        ):
+            spark.sql(f"RESTORE TABLE {table} TO {clause}").collect()
+        _assert_unchanged(spark, table, path, before, [Row(id=1), Row(id=2)], schema)
+
+    for clause in ("VERSION AS OF 3", f"TIMESTAMP AS OF '{latest}'"):
+        assert spark.sql(f"RESTORE TABLE {table} TO {clause}").collect() == []
+        assert _tree(path) == before
+
+    with _settings(
+        spark, **{"spark.databricks.delta.vacuum.enforceTimeTravelWithinDeletedFileRetentionDuration": "false"}
+    ):
+        spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF 1").collect()
+    assert spark.table(table).collect() == [Row(id=1)]
+
+
+def test_restore_preserves_current_in_commit_timestamp_enablement(spark, tmp_path):
+    path = tmp_path / "restore"
+    table = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    for value, enabled in enumerate(["true", "false", "true"], start=1):
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = '{enabled}')")
+        spark.sql(f"INSERT INTO {table} VALUES ({value})")
+    metadata = _effective(path, "metaData")["configuration"]
+    assert metadata["delta.inCommitTimestampEnablementVersion"] == "5"
+
+    spark.sql(f"RESTORE TABLE {table} TO VERSION AS OF 2").collect()
+    assert spark.table(table).collect() == [Row(id=1)]
+    restored = _effective(path, "metaData")["configuration"]
+    for key in ["delta.inCommitTimestampEnablementVersion", "delta.inCommitTimestampEnablementTimestamp"]:
+        assert restored[key] == metadata[key]
+    history = spark.sql(f"DESCRIBE HISTORY {table}").collect()
+    assert [r.version for r in history] == list(range(7, -1, -1))
+    assert history[0].operation == "RESTORE"
 
 
 def test_restore_partitioned_and_append_only_table(spark, tmp_path):
