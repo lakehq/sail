@@ -1168,6 +1168,36 @@ def test_clone_stats_columns_use_logical_schema(spark, tmp_path):
     assert [tuple(r) for r in spark.sql(f"SELECT id, s.x, s.b, b, p FROM {dest}").collect()] == [(1, 2, True, False, 4)]
 
 
+def test_clone_stats_columns_with_mixed_case(spark, tmp_path):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    key = "delta.dataSkippingStatsColumns"
+    inherited = "id,FLAG,ARR,M,PAYLOAD,s.PAYLOAD"
+    spark.sql(
+        f"CREATE TABLE {source} (id INT, flag BOOLEAN, arr ARRAY<INT>, m MAP<STRING,INT>, "
+        f"payload BINARY, s STRUCT<payload:BINARY>) USING DELTA TBLPROPERTIES ('{key}'='{inherited}')"
+    )
+    spark.sql(f"INSERT INTO {source} VALUES (1, true, array(2), map('a', 3), X'04', named_struct('payload', X'05'))")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+    assert _effective(tmp_path / "dest", "metaData")["configuration"][key] == inherited
+    copied = json.loads(_effective(tmp_path / "dest", "add")["stats"])
+    assert copied["nullCount"] == {"id": 0, "flag": 0, "arr": 0, "m": 0, "payload": 0, "s": {"payload": 0}}
+
+    before = _tree(tmp_path / "dest")
+    for column in ("flag", "arr", "m", "payload"):
+        with pytest.raises(PySparkException, match="DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE"):
+            spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('{key}'='id,{column}')").collect()
+        assert _tree(tmp_path / "dest") == before
+
+    override = "id,FlAg,ArR,M,PaYlOaD,S.payload"
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('{key}'='{override}')")
+    assert _effective(tmp_path / "dest", "metaData")["configuration"][key] == override
+    spark.sql(f"INSERT INTO {dest} VALUES (2, NULL, NULL, NULL, NULL, named_struct('payload', CAST(NULL AS BINARY)))")
+    stats = json.loads(_effective(tmp_path / "dest", "add")["stats"])
+    assert stats["minValues"] == stats["maxValues"] == {"id": 2}
+    assert stats["nullCount"] == {"id": 0, "flag": 1, "arr": 1, "m": 1, "payload": 1, "s": {"payload": 1}}
+    assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 2]
+
+
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L840-L910
 @pytest.mark.parametrize(
     ("override", "select_id"),

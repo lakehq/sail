@@ -645,11 +645,13 @@ pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
                 }
             };
         }
-        // Delta checks duplicates by visiting exact struct field paths. A
-        // collection accessor itself does not select a field for statistics.
-        if exact && after_collection < column.len() {
-            visited.push((after_collection, column));
+        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L1273-L1311
+        // After case-insensitive resolution, Delta's transformSchema visits
+        // only exact struct field paths for both type and duplicate checks.
+        if !exact || after_collection == column.len() {
+            continue;
         }
+        visited.push((after_collection, column));
         // Struct children can contribute null counts even when they have no min/max.
         if column.len() == 1
             && !matches!(ty, DataType::Struct(_))
