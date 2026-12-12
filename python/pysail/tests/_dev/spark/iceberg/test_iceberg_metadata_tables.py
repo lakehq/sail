@@ -619,6 +619,48 @@ def test_manifest_floating_point_bounds(spark, tmp_path, value_type):
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+def test_manifest_timestamp_bounds(spark, tmp_path):
+    name = "metadata_timestamp_bounds"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, ts TIMESTAMP, ntz TIMESTAMP_NTZ) USING iceberg "
+            f"PARTITIONED BY (ts, ntz) LOCATION '{escape_sql_string_literal(tmp_path.as_uri())}'"
+        )
+        spark.sql(
+            f"INSERT INTO {name} VALUES (1, TIMESTAMP '2021-07-01 00:00:00+00:00', "  # noqa: S608
+            "TIMESTAMP_NTZ '2021-06-09 01:02:03.100000')"
+        )
+        for relation in ("all_manifests", "manifests"):
+            summaries = spark.table(f"{name}.{relation}").first().partition_summaries
+            assert [summary.lower_bound for summary in summaries] == [
+                "2021-07-01T00:00:00+00:00",
+                "2021-06-09T01:02:03.1",
+            ]
+            assert all(summary.upper_bound == summary.lower_bound for summary in summaries)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("with_id", [True, False])
+def test_readable_metrics_exclude_variant(spark, tmp_path, with_id):
+    name = "metadata_variant_metrics"
+    fields = "id INT, v VARIANT" if with_id else "v VARIANT"
+    values = "1, parse_json('42')" if with_id else "parse_json('42')"
+    expected = ["id"] if with_id else []
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} ({fields}) USING iceberg LOCATION '{escape_sql_string_literal(tmp_path.as_uri())}' "
+            "TBLPROPERTIES ('format-version'='3')"
+        )
+        spark.sql(f"INSERT INTO {name} SELECT {values}")
+        for relation in ("files", "data_files", "all_data_files", "all_files", "entries", "all_entries"):
+            metrics = spark.table(f"{name}.{relation}").select("readable_metrics")
+            assert metrics.schema["readable_metrics"].dataType.names == expected
+            assert list(metrics.first().readable_metrics.asDict()) == expected
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
 @pytest.mark.parametrize("format_version", [1, 2])
 @pytest.mark.parametrize("source_type", [StringType(), LongType()], ids=["string", "long"])
 def test_files_retains_dropped_bucket_partition_type(spark, sql_catalog, format_version, source_type):

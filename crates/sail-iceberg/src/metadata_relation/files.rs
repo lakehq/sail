@@ -439,6 +439,11 @@ pub(super) fn readable_metrics_scalar(
     file: &DataFile,
     fields: &[ReadableField],
 ) -> Result<ScalarValue> {
+    if fields.is_empty() {
+        return Ok(ScalarValue::Struct(Arc::new(
+            StructArray::new_empty_fields(1, None),
+        )));
+    }
     let mut metric_fields = Vec::with_capacity(fields.len());
     let mut metric_values = Vec::with_capacity(fields.len());
     for field in fields {
@@ -542,7 +547,10 @@ pub(super) fn readable_fields(metadata: &TableMetadata) -> Result<Vec<ReadableFi
     })?;
     let mut fields = Vec::new();
     visit_fields_bfs(schema, |id, field| {
+        // Iceberg treats variant as a separate type, outside the primitive
+        // columns that contribute to readable_metrics.
         if let Type::Primitive(primitive) = field.field_type.as_ref()
+            && !matches!(primitive, PrimitiveType::Variant)
             && let Some(name) = schema.name_by_field_id(id)
         {
             fields.push(ReadableField {
