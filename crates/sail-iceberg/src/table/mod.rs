@@ -466,12 +466,7 @@ fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Option<&Snapshot> {
         return meta
             .snapshot_log
             .iter()
-            .filter(|e| e.timestamp_ms <= ts_ms)
-            .max_by(|a, b| {
-                a.timestamp_ms
-                    .cmp(&b.timestamp_ms)
-                    .then_with(|| a.snapshot_id.cmp(&b.snapshot_id))
-            })
+            .rfind(|e| e.timestamp_ms <= ts_ms)
             .and_then(|log_entry| {
                 meta.snapshots
                     .iter()

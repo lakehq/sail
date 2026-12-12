@@ -28,7 +28,7 @@ pub struct ManifestEntry {
     pub file_sequence_number: Option<i64>,
     pub data_file: DataFile,
     #[serde(skip)]
-    pub(crate) empty_metric_maps: EmptyMetricMaps,
+    pub(crate) metric_encoding: ManifestMetricEncoding,
 }
 
 impl ManifestEntry {
@@ -45,19 +45,20 @@ impl ManifestEntry {
             sequence_number,
             file_sequence_number,
             data_file,
-            empty_metric_maps: EmptyMetricMaps::default(),
+            metric_encoding: ManifestMetricEncoding::default(),
         }
     }
 }
 
-/// Explicitly empty Avro metric maps are distinct from absent fields in metadata tables.
-/// DataFile uses empty maps for both when scanning data.
-#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
-pub(crate) struct EmptyMetricMaps {
-    pub column_sizes: bool,
-    pub value_counts: bool,
-    pub null_value_counts: bool,
-    pub nan_value_counts: bool,
-    pub lower_bounds: bool,
-    pub upper_bounds: bool,
+/// Metric encodings that cannot be reconstructed from the typed scan statistics.
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
+pub(crate) struct ManifestMetricEncoding {
+    pub empty_column_sizes: bool,
+    pub empty_value_counts: bool,
+    pub empty_null_value_counts: bool,
+    pub empty_nan_value_counts: bool,
+    pub lower_bounds: Option<EncodedBounds>,
+    pub upper_bounds: Option<EncodedBounds>,
 }
+
+pub(crate) type EncodedBounds = Box<[(i32, Vec<u8>)]>;

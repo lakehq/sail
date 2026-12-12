@@ -8,10 +8,12 @@ use datafusion::arrow::array::builder::{
 use datafusion::arrow::array::{ArrayRef, BinaryArray, Int32Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion::common::{DataFusionError, Result};
+use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 
-use crate::spec::types::values::Literal;
+use crate::spec::types::values::{Literal, PrimitiveLiteral};
 use crate::spec::{
-    FieldSummary, ManifestContentType, ManifestFile, PartitionSpec, StructType, TableMetadata, Type,
+    FieldSummary, ManifestContentType, ManifestFile, PartitionSpec, PrimitiveType, StructType,
+    TableMetadata, Type,
 };
 use crate::table::Table;
 use crate::table::files::{
@@ -184,7 +186,7 @@ fn manifest_columns(
         if all_snapshots && manifest.partitions.is_none() {
             summaries.append(false);
         } else {
-            append_partition_summaries(&mut summaries, metadata, manifest)?;
+            append_partition_summaries(&mut summaries, metadata, manifest, all_snapshots)?;
         }
     }
 
@@ -218,8 +220,10 @@ fn append_partition_summaries(
     builder: &mut ListBuilder<StructBuilder>,
     metadata: &TableMetadata,
     manifest: &ManifestFile,
+    all_snapshots: bool,
 ) -> Result<()> {
-    let (spec, partition_type) = manifest_partition_type(metadata, manifest.partition_spec_id)?;
+    let (spec, partition_type) =
+        manifest_partition_type(metadata, manifest.partition_spec_id, all_snapshots)?;
     let Some(summaries) = manifest.partitions.as_deref() else {
         if spec.fields().is_empty() {
             builder.append(true);
@@ -265,6 +269,7 @@ fn append_partition_summaries(
 fn manifest_partition_type(
     metadata: &TableMetadata,
     spec_id: i32,
+    all_snapshots: bool,
 ) -> Result<(&PartitionSpec, StructType)> {
     let spec = metadata
         .partition_specs
@@ -278,12 +283,14 @@ fn manifest_partition_type(
         .into_iter()
         .chain(metadata.schemas.iter())
         .find(|schema| {
-            spec.fields().iter().all(|field| {
-                field.transform == crate::spec::Transform::Void
-                    || field
-                        .source_id()
-                        .is_ok_and(|id| schema.field_by_id(id).is_some())
-            })
+            // all_manifests binds each historical spec against the current schema.
+            all_snapshots
+                || spec.fields().iter().all(|field| {
+                    field.transform == crate::spec::Transform::Void
+                        || field
+                            .source_id()
+                            .is_ok_and(|id| schema.field_by_id(id).is_some())
+                })
         })
         .or_else(|| metadata.current_schema())
         .and_then(|schema| spec.partition_type(schema).ok())
@@ -305,11 +312,18 @@ fn human_bound(
             "Iceberg manifest partition bound has a non-primitive type".to_string(),
         ));
     };
+    if *primitive == PrimitiveType::Unknown {
+        return Ok("null".to_owned());
+    }
     let literal = bytes
         .map(|bytes| primitive.literal_from_bytes(bytes).map(Literal::Primitive))
         .transpose()
         .map_err(DataFusionError::Plan)?;
-    Ok(transform.to_human_string(field_type, literal.as_ref()))
+    Ok(match literal.as_ref() {
+        Some(Literal::Primitive(PrimitiveLiteral::Float(value))) => spark_f32_to_string(value.0),
+        Some(Literal::Primitive(PrimitiveLiteral::Double(value))) => spark_f64_to_string(value.0),
+        other => transform.to_human_string(field_type, other),
+    })
 }
 
 fn append_partition_summary(

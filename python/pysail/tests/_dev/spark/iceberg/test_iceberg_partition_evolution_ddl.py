@@ -82,6 +82,8 @@ def test_drop_partition_source_keeps_table_writable(spark, tmp_path, version):
         assert [tuple(row) for row in spark.table(table).collect()] == [(1,)]
         manifests = spark.table(f"{table}.manifests").collect()
         assert manifests[0].partition_summaries[0].lower_bound == "10"
+        summary = spark.table(f"{table}.all_manifests").first().partition_summaries[0]
+        assert (summary.lower_bound, summary.upper_bound) == ("null", "null")
         spark.sql(f"INSERT INTO {table} VALUES (2)")
         spark.sql(f"UPDATE {table} SET id=3 WHERE id=1")
         assert [tuple(row) for row in spark.table(table).orderBy("id").collect()] == [(2,), (3,)]

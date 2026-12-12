@@ -212,7 +212,7 @@ fn file_value(
     name: &str,
 ) -> Result<ScalarValue> {
     let file = &entry.data_file;
-    let empty = entry.empty_metric_maps;
+    let encoding = &entry.metric_encoding;
     Ok(match name {
         "content" => ScalarValue::Int32(Some(match file.content {
             DataContentType::Data => 0,
@@ -227,12 +227,16 @@ fn file_value(
         "file_size_in_bytes" => {
             ScalarValue::Int64(Some(u64_to_i64(file.file_size_in_bytes, name)?))
         }
-        "column_sizes" => count_map_scalar(&file.column_sizes, empty.column_sizes)?,
-        "value_counts" => count_map_scalar(&file.value_counts, empty.value_counts)?,
-        "null_value_counts" => count_map_scalar(&file.null_value_counts, empty.null_value_counts)?,
-        "nan_value_counts" => count_map_scalar(&file.nan_value_counts, empty.nan_value_counts)?,
-        "lower_bounds" => bound_map_scalar(&file.lower_bounds, empty.lower_bounds)?,
-        "upper_bounds" => bound_map_scalar(&file.upper_bounds, empty.upper_bounds)?,
+        "column_sizes" => count_map_scalar(&file.column_sizes, encoding.empty_column_sizes)?,
+        "value_counts" => count_map_scalar(&file.value_counts, encoding.empty_value_counts)?,
+        "null_value_counts" => {
+            count_map_scalar(&file.null_value_counts, encoding.empty_null_value_counts)?
+        }
+        "nan_value_counts" => {
+            count_map_scalar(&file.nan_value_counts, encoding.empty_nan_value_counts)?
+        }
+        "lower_bounds" => bound_map_scalar(&file.lower_bounds, encoding.lower_bounds.as_deref())?,
+        "upper_bounds" => bound_map_scalar(&file.upper_bounds, encoding.upper_bounds.as_deref())?,
         "key_metadata" => ScalarValue::Binary(file.key_metadata.clone()),
         "split_offsets" => i64_list_scalar(&file.split_offsets)?,
         "equality_ids" => i32_list_scalar(&file.equality_ids)?,
@@ -307,25 +311,28 @@ fn count_map_scalar(
 
 fn bound_map_scalar(
     values: &std::collections::HashMap<i32, crate::spec::Datum>,
-    explicitly_empty: bool,
+    encoded: Option<&[(i32, Vec<u8>)]>,
 ) -> Result<ScalarValue> {
     let map_type = bound_map_type();
-    if values.is_empty() && !explicitly_empty {
-        return null_scalar(&iceberg_type_to_arrow(&map_type)?);
-    }
-    let mut entries = values.iter().collect::<Vec<_>>();
-    entries.sort_by_key(|(key, _)| **key);
+    let mut entries = match encoded {
+        Some(entries) => entries.to_vec(),
+        None if values.is_empty() => return null_scalar(&iceberg_type_to_arrow(&map_type)?),
+        None => values
+            .iter()
+            .map(|(key, datum)| Ok((*key, datum.to_bytes().map_err(DataFusionError::Plan)?)))
+            .collect::<Result<Vec<_>>>()?,
+    };
+    entries.sort_by_key(|(key, _)| *key);
     let literal = Literal::Map(
         entries
             .into_iter()
-            .map(|(key, datum)| {
-                let bytes = datum.to_bytes().map_err(DataFusionError::Plan)?;
-                Ok((
-                    Literal::Primitive(PrimitiveLiteral::Int(*key)),
+            .map(|(key, bytes)| {
+                (
+                    Literal::Primitive(PrimitiveLiteral::Int(key)),
                     Some(Literal::Primitive(PrimitiveLiteral::Binary(bytes))),
-                ))
+                )
             })
-            .collect::<Result<Vec<_>>>()?,
+            .collect(),
     );
     to_scalar(&literal, &map_type)
 }

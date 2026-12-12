@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import struct
 import time
 
 import pyarrow as pa
@@ -11,7 +12,7 @@ from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import BucketTransform
 from pyiceberg.typedef import Record
-from pyiceberg.types import LongType, NestedField, StringType
+from pyiceberg.types import DoubleType, FloatType, IntegerType, LongType, NestedField, StringType
 
 from pysail.testing._dev.spark.steps.iceberg import _find_latest_metadata
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
@@ -539,9 +540,83 @@ def test_metadata_tables_preserve_empty_and_absent_metric_maps(spark, tmp_path, 
                 .select(*(f"{prefix}{field}" for field in metrics))
             )
             assert list(map(tuple, rows.collect())) == [(None,) * len(metrics), ({},) * len(metrics)]
+
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('commit.manifest.target-size-bytes'='1')")
+        assert spark.sql(f"CALL system.rewrite_manifests(table => '{name}')").collect() == [(1, 2)]
+        rewritten = spark.table(f"{name}.files").orderBy("record_count").select(*metrics)
+        assert list(map(tuple, rewritten.collect())) == [(None,) * len(metrics), ({},) * len(metrics)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
         sql_catalog.drop_table(identifier)
+
+
+def test_metadata_tables_preserve_bounds_after_schema_evolution(spark, tmp_path, sql_catalog):
+    name = "metadata_evolved_bounds"
+    identifier = f"default.{name}"
+    schema = Schema(
+        NestedField(1, "id", IntegerType()),
+        NestedField(2, "price", FloatType()),
+        NestedField(3, "tag", StringType()),
+        NestedField(4, "payload", StringType()),
+    )
+    table = sql_catalog.create_table(identifier, schema, properties={"format-version": "2"})
+    try:
+        path = tmp_path / "original.parquet"
+        data = pa.table({"id": [1, 2], "price": [1.25, 2.75], "tag": ["alpha", "beta"], "payload": ["a", "b"]})
+        pq.write_table(data.cast(schema.as_arrow()), path)
+        lower = {1: struct.pack("<i", 1), 2: struct.pack("<f", 1.25), 3: b"alpha", 4: b"a"}
+        upper = {1: struct.pack("<i", 2), 2: struct.pack("<f", 2.75), 3: b"beta", 4: b"b"}
+
+        # A manifest rewritten with the current schema still contains the original file's bounds.
+        with table.update_schema() as update:
+            update.update_column("id", field_type=LongType())
+            update.update_column("price", field_type=DoubleType())
+            update.delete_column("payload")
+        with table.transaction() as tx, tx.update_snapshot().fast_append() as append:
+            append.append_data_file(
+                DataFile.from_args(
+                    content=DataFileContent.DATA,
+                    file_path=path.as_uri(),
+                    file_format=FileFormat.PARQUET,
+                    partition=Record(),
+                    record_count=2,
+                    file_size_in_bytes=path.stat().st_size,
+                    spec_id=table.spec().spec_id,
+                    lower_bounds=lower,
+                    upper_bounds=upper,
+                )
+            )
+
+        spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{escape_sql_string_literal(table.location())}'")
+        for relation in ("files", "data_files", "all_data_files", "all_files", "entries", "all_entries"):
+            prefix = "data_file." if relation.endswith("entries") else ""
+            rows = spark.table(f"{name}.{relation}").select(
+                f"{prefix}lower_bounds",
+                f"{prefix}upper_bounds",
+                "readable_metrics.id.lower_bound",
+                "readable_metrics.price.upper_bound",
+            )
+            assert rows.collect() == [(lower, upper, 1, 2.75)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+        sql_catalog.drop_table(identifier)
+
+
+@pytest.mark.parametrize("value_type", ["FLOAT", "DOUBLE"])
+def test_manifest_floating_point_bounds(spark, tmp_path, value_type):
+    name = "metadata_float_bounds"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, value {value_type}) USING iceberg PARTITIONED BY (value) "
+            f"LOCATION '{escape_sql_string_literal(tmp_path.as_uri())}'"
+        )
+        spark.sql(f"INSERT INTO {name} VALUES (1, -1.0), (2, 1.0)")  # noqa: S608
+        for relation in ("all_manifests", "manifests"):
+            summaries = [row.partition_summaries[0] for row in spark.table(f"{name}.{relation}").collect()]
+            assert min(summary.lower_bound for summary in summaries) == "-1.0"
+            assert max(summary.upper_bound for summary in summaries) == "1.0"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
 @pytest.mark.parametrize("format_version", [1, 2])
