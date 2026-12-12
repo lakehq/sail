@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit,
+};
 use datafusion::catalog::Session;
 use datafusion::common::{JoinType, NullEquality, Result, ScalarValue, plan_err};
 use datafusion::datasource::source::DataSourceExec;
@@ -298,6 +300,16 @@ impl ChangeDataFeedSource {
             }
             current.verify_change_data_feed()?;
             current.ensure_data_read_supported()?;
+            // A metadata-only version has no rows to project into the read schema.
+            // In particular, an empty clone can acquire required fields on refresh.
+            if !actions.iter().any(|action| match action {
+                Action::Cdc(_) => true,
+                Action::Add(add) => add.data_change,
+                Action::Remove(remove) => remove.data_change,
+                _ => false,
+            }) {
+                continue;
+            }
             validate_read_schema(current.schema(), snapshot.schema(), version)?;
             let cdc = actions
                 .iter()
@@ -621,18 +633,27 @@ impl ChangeDataFeedSource {
 }
 
 pub(crate) fn validate_read_schema(historical: &Schema, read: &Schema, version: i64) -> Result<()> {
-    for field in historical.fields() {
-        let compatible = read
-            .field_with_name(field.name())
-            .is_ok_and(|target| read_compatible_field(field, target));
-        if !compatible {
-            return plan_err!(
-                "Change data feed cannot read incompatible schema at version {version}: column {}",
-                field.name()
-            );
-        }
+    if let Some(field) = incompatible_read_field(historical.fields(), read.fields()) {
+        return plan_err!(
+            "Change data feed cannot read incompatible schema at version {version}: column {}",
+            field.name()
+        );
     }
     Ok(())
+}
+
+fn incompatible_read_field<'a>(historical: &'a Fields, read: &'a Fields) -> Option<&'a FieldRef> {
+    // Older files can supply a null for a newly added field only if it is nullable.
+    historical
+        .iter()
+        .find(|field| {
+            read.find(field.name())
+                .is_none_or(|(_, target)| !read_compatible_field(field, target))
+        })
+        .or_else(|| {
+            read.iter()
+                .find(|field| !field.is_nullable() && historical.find(field.name()).is_none())
+        })
 }
 
 fn read_compatible_field(historical: &Field, read: &Field) -> bool {
@@ -644,11 +665,9 @@ fn read_compatible_field(historical: &Field, read: &Field) -> bool {
         return false;
     }
     match (historical.data_type(), read.data_type()) {
-        (DataType::Struct(historical), DataType::Struct(read)) => historical.iter().all(|field| {
-            read.iter()
-                .find(|target| target.name() == field.name())
-                .is_some_and(|target| read_compatible_field(field, target))
-        }),
+        (DataType::Struct(historical), DataType::Struct(read)) => {
+            incompatible_read_field(historical, read).is_none()
+        }
         (DataType::List(historical), DataType::List(read))
         | (DataType::LargeList(historical), DataType::LargeList(read)) => {
             read_compatible_field(historical, read)

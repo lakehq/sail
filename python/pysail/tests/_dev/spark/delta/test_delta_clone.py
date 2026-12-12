@@ -274,6 +274,58 @@ def test_clone_refresh_rejects_unreadable_cdf_deletes(spark, tmp_path, mapping, 
     assert [tuple(r) for r in spark.sql(f"SELECT id, price FROM {dest}").collect()] == [(12, 800)]
 
 
+@pytest.mark.parametrize(
+    ("columns", "values"),
+    [
+        ("x STRUCT<old:INT>, val STRING NOT NULL", "named_struct('old', 17), 'two'"),
+        ("x STRUCT<new:INT NOT NULL, old:INT>", "named_struct('new', 5, 'old', 17)"),
+        ("x STRUCT<old:INT NOT NULL>", "named_struct('old', 17)"),
+        ("x STRUCT<old:STRING>", "named_struct('old', 'two')"),
+    ],
+    ids=["required-column", "required-child", "tighten-nullability", "change-type"],
+)
+def test_clone_refresh_rejects_incompatible_cdf_fields(spark, tmp_path, columns, values):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    properties = "USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    spark.sql(f"CREATE TABLE {dest} (id BIGINT, x STRUCT<old:INT>) {properties}")
+    spark.sql(f"INSERT INTO {dest} VALUES (1, named_struct('old', 21))")
+    spark.sql(f"CREATE TABLE {source} (id BIGINT, {columns}) {properties}")
+    spark.sql(f"INSERT INTO {source} VALUES (2, {values})")
+    before = _tree(tmp_path / "dest")
+    with pytest.raises(PySparkException, match="Change data feed cannot read incompatible schema"):
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}").collect()
+    assert _tree(tmp_path / "dest") == before
+    assert [tuple(row) for row in spark.sql(f"SELECT id, x.old FROM {dest}").collect()] == [(1, 21)]
+
+
+def test_clone_refresh_cdf_fills_new_nullable_fields(spark, tmp_path):
+    first, second, dest = [_identifier(tmp_path / name) for name in ("first", "second", "dest")]
+    properties = "USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    spark.sql(f"CREATE TABLE {first} (id BIGINT, x STRUCT<old:INT>) {properties}")
+    spark.sql(f"INSERT INTO {first} VALUES (1, named_struct('old', 21))")
+    spark.sql(f"CREATE TABLE {second} (id BIGINT, x STRUCT<new:INT, old:INT>, val STRING) {properties}")
+    spark.sql(f"INSERT INTO {second} VALUES (2, named_struct('new', 5, 'old', 17), 'two')")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {first}")
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {second}")
+    changes = spark.sql(
+        f"SELECT _change_type, id, x.old, x.new, val FROM table_changes('{escape_sql_string_literal(dest)}', 1, 1) "
+        "ORDER BY id"
+    )
+    assert [tuple(row) for row in changes.collect()] == [("delete", 1, 21, None, None), ("insert", 2, 17, 5, "two")]
+
+
+def test_clone_refresh_with_new_required_field_and_no_deletes(spark, tmp_path):
+    first, second, dest = [_identifier(tmp_path / name) for name in ("first", "second", "dest")]
+    properties = "USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    spark.sql(f"CREATE TABLE {first} (id BIGINT) {properties}")
+    spark.sql(f"CREATE TABLE {second} (id BIGINT, val STRING NOT NULL) {properties}")
+    spark.sql(f"INSERT INTO {second} VALUES (2, 'two')")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {first}")
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {second}")
+    changes = spark.sql(f"SELECT _change_type, id, val FROM table_changes('{escape_sql_string_literal(dest)}', 0, 1)")
+    assert [tuple(row) for row in changes.collect()] == [("insert", 2, "two")]
+
+
 def test_clone_refresh_cdf_deletes_with_compatible_files(spark, tmp_path):
     first, second, dest = [_identifier(tmp_path / name) for name in ("first", "second", "dest")]
     for table, values in [(first, "11, 900"), (second, "12, 800")]:
