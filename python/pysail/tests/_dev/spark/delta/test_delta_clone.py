@@ -281,7 +281,7 @@ def test_clone_refresh_rejects_unreadable_cdf_deletes(spark, tmp_path, mapping, 
         assert [tuple(r) for r in spark.sql(f"SELECT id, price FROM {dest}").collect()] == [(12, 800)]
 
 
-@pytest.mark.parametrize("prior_feed", ["empty", "disabled", "recorded"])
+@pytest.mark.parametrize("prior_feed", ["empty", "disabled", "recorded", "later-disabled"])
 def test_clone_refresh_partition_change_after_deletion_vectors(spark, tmp_path, prior_feed):
     first, second, dest = [_identifier(tmp_path / name) for name in ("first", "second", "dest")]
     for table, column in [(first, "id"), (second, "price")]:
@@ -298,7 +298,12 @@ def test_clone_refresh_partition_change_after_deletion_vectors(spark, tmp_path, 
     spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {first}")
     spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {first} VERSION AS OF 0")
     refresh = f"REPLACE TABLE {dest} SHALLOW CLONE {second}"
-    if prior_feed == "recorded":
+    if prior_feed == "later-disabled":
+        spark.sql(
+            f"REPLACE TABLE {dest} SHALLOW CLONE {first} VERSION AS OF 0 "
+            "TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+        )
+    if prior_feed in ("recorded", "later-disabled"):
         before = _tree(tmp_path / "dest")
         for suffix in ["", " VERSION AS OF 0", " TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"]:
             with pytest.raises(PySparkException, match="Change data feed cannot read"):

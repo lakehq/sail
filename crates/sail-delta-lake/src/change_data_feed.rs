@@ -29,8 +29,8 @@ use crate::datasource::{
 };
 use crate::delta_log::{
     LogStoreRef, get_actions, list_delta_log_entries_from, non_ict_timestamps,
-    parse_commit_version_from_location, resolve_commit_timestamp_from_actions,
-    resolve_effective_protocol_and_metadata, version_uses_in_commit_timestamps,
+    resolve_commit_timestamp_from_actions, resolve_effective_protocol_and_metadata,
+    version_uses_in_commit_timestamps,
 };
 use crate::options::r#gen::DeltaReadOptions;
 use crate::physical::scan_planner::{align_delta_scan_output, build_eager_adds_input};
@@ -68,17 +68,22 @@ pub(crate) async fn has_retained_changes(table: &DeltaTable) -> Result<bool> {
     let mut versions = list_delta_log_entries_from(log_store.object_store(None), 0)
         .await?
         .iter()
-        .filter_map(|entry| parse_commit_version_from_location(&entry.location))
+        .filter_map(|entry| crate::delta_log::parse_commit_version_from_location(&entry.location))
         .filter(|version| *version <= snapshot.version())
         .collect::<Vec<_>>();
     versions.sort_unstable();
     // If cleanup removed the metadata that governed the earliest retained
     // files, conservatively protect those changes as well.
     let mut active = true;
+    let mut previous = None;
     for version in versions {
         let Some(bytes) = log_store.read_commit_entry(version).await? else {
             continue;
         };
+        if previous != Some(version - 1) {
+            active = true;
+        }
+        previous = Some(version);
         let actions = get_actions(version, &bytes)?;
         for action in &actions {
             if let Action::Metadata(metadata) = action {
