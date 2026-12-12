@@ -517,13 +517,29 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
                 "invalid boolean value for {key}: {value}"
             ))),
         },
-        "delta.checkpointInterval" | "delta.logCompactionInterval" => {
-            parse_positive_int(value).map(|_| ()).ok_or_else(|| {
-                DeltaTableError::generic(format!(
-                    "invalid value for {key}: expected positive integer"
-                ))
-            })
+        // Delta Spark parses these settings as signed 32-bit integers, including
+        // during post-commit checkpointing. Keep snapshot parsing permissive for
+        // existing tables, but do not publish values that Spark cannot consume.
+        "delta.checkpointInterval" | "delta.dataSkippingNumIndexedCols" => {
+            let minimum = if key == "delta.checkpointInterval" {
+                1
+            } else {
+                -1
+            };
+            if value.parse::<i32>().is_ok_and(|n| n >= minimum) {
+                Ok(())
+            } else {
+                Err(DeltaTableError::generic(format!(
+                    "invalid value for {key}: expected integer from {minimum} to {}",
+                    i32::MAX
+                )))
+            }
         }
+        "delta.logCompactionInterval" => parse_positive_int(value).map(|_| ()).ok_or_else(|| {
+            DeltaTableError::generic(format!(
+                "invalid value for {key}: expected positive integer"
+            ))
+        }),
         "delta.minReaderVersion" | "delta.minWriterVersion" => {
             let maximum = if key == "delta.minReaderVersion" {
                 3
@@ -563,9 +579,6 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
             })
         }
         "delta.columnMapping.mode" => ColumnMappingMode::try_from(value).map(|_| ()),
-        "delta.dataSkippingNumIndexedCols" => {
-            DataSkippingNumIndexedCols::try_from(value).map(|_| ())
-        }
         "delta.dataSkippingStatsColumns" => ColumnName::parse_column_name_list(value).map(|_| ()),
         "delta.deletedFileRetentionDuration"
         | "delta.logRetentionDuration"
@@ -800,6 +813,32 @@ mod tests {
             Some(&"true".to_string())
         );
         assert_eq!(props.get("custom.key"), Some(&"value".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn delta_integer_bounds_apply_to_new_properties_only() -> DeltaResult<()> {
+        let checkpoint = "delta.checkpointInterval";
+        let indexed = "delta.dataSkippingNumIndexedCols";
+        for (key, lower) in [(checkpoint, "1"), (indexed, "-1")] {
+            for valid in [lower, "2147483647"] {
+                canonicalize_and_validate_table_properties([(key, valid)])?;
+                canonicalize_and_validate_alter_table_properties(&[(key, valid)], false)?;
+            }
+            for invalid in ["-2", "2147483648"] {
+                assert!(canonicalize_and_validate_table_properties([(key, invalid)]).is_err());
+                assert!(
+                    canonicalize_and_validate_alter_table_properties(&[(key, invalid)], true)
+                        .is_err()
+                );
+            }
+        }
+        let existing = TableProperties::from([(checkpoint, "2147483648"), (indexed, "2147483648")]);
+        assert_eq!(existing.checkpoint_interval().get(), 2_147_483_648);
+        assert_eq!(
+            existing.data_skipping_num_indexed_cols(),
+            DataSkippingNumIndexedCols::NumColumns(2_147_483_648)
+        );
         Ok(())
     }
 

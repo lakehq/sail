@@ -810,6 +810,8 @@ def test_clone_rejects_invalid_overrides_before_publication(spark, tmp_path, key
         ("option.metadataAsDataRead", "bogus", "invalid option"),
         ("option.writeBatchSize", "0", "invalid option"),
         ("option.targetFileSize", "bad", "invalid option"),
+        ("delta.checkpointInterval", "2147483648", "invalid value for delta.checkpointInterval"),
+        ("delta.dataSkippingNumIndexedCols", "2147483648", "invalid value for delta.dataSkippingNumIndexedCols"),
         ("delta.constraints.positive", "id > 0", "DELTA_ADD_CONSTRAINTS"),
         ("delta.dataSkippingStatsColumns", "absent", "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA"),
     ],
@@ -839,6 +841,21 @@ def test_clone_rejects_unsafe_catalog_properties(spark, tmp_path, key, value, er
         assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [2, 3]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {dest}")
+
+
+@pytest.mark.parametrize(("checkpoint", "indexed"), [(1, -1), (10, 0), (2147483647, 2147483647)])
+def test_clone_integer_overrides_allow_valid_bounds(spark, tmp_path, checkpoint, indexed):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    spark.sql(
+        f"CREATE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ("
+        f"'delta.checkpointInterval'='{checkpoint}', 'delta.dataSkippingNumIndexedCols'='{indexed}')"
+    )
+    properties = _effective(tmp_path / "dest", "metaData")["configuration"]
+    assert properties["delta.checkpointInterval"] == str(checkpoint)
+    assert properties["delta.dataSkippingNumIndexedCols"] == str(indexed)
+    spark.sql(f"INSERT INTO {dest} VALUES (42)")
+    assert [row.id for row in spark.table(dest).collect()] == [42]
 
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/stats/StatsCollectionSuite.scala#L505-L635
