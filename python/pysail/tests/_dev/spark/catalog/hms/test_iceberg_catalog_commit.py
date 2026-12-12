@@ -49,6 +49,9 @@ def _set_catalog_properties(
         parameters.clear()
         for key, value in properties.items():
             parameters.put(key, value)
+        if properties.get("spark.sql.sources.provider") == "iceberg":
+            storage = hms_table.getSd()
+            storage.getSerdeInfo().putToParameters("path", storage.getLocation())
         client.alter_table(database, table, hms_table)
     finally:
         client.close()
@@ -162,6 +165,45 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     jvm_spark.sql(f"INSERT INTO iceberg.{name} VALUES (3)")
     assert spark.table(name).orderBy("id").collect() == [(2,), (3,)]
     assert jvm_spark.sql(f"SELECT id FROM iceberg.{name} ORDER BY id").collect() == [(2,), (3,)]
+
+
+def test_hms_pointer_gc_requires_catalog_ownership(spark, jvm_spark, hms_s3_database, hms_s3_env):
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
+
+    database, table = hms_s3_database, "spark_provider"
+    name = f"{database}.{table}"
+    spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg")
+    spark.sql(f"INSERT INTO {name} VALUES (1)")
+    stale = _metadata_location(jvm_spark, database, table)
+    spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+    current, metadata = _iceberg_metadata(jvm_spark, database, table, hms_s3_env)
+    properties = _catalog_properties(jvm_spark, database, table)
+    properties.pop("table_type")
+    properties.pop("classification", None)
+    # A Spark provider and a metadata.* property can select CAS without HiveCatalog ownership.
+    properties["spark.sql.sources.provider"] = "iceberg"
+    properties["metadata.table-uuid"] = metadata["table-uuid"]
+    properties["metadata-location"] = stale
+    _set_catalog_properties(jvm_spark, database, table, properties)
+    spark.createDataFrame([(current,)], ["file_path"]).selectExpr(
+        "file_path", "TIMESTAMP '2000-01-01' AS last_modified"
+    ).createOrReplaceTempView("provider_inventory")
+    clean = f"CALL system.remove_orphan_files('{name}', file_list_view => 'provider_inventory', dry_run => false)"
+    expire = f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
+    try:
+        for statement in (clean, expire):
+            with pytest.raises(PySparkException, match="requires table_type=ICEBERG"):
+                spark.sql(statement).collect()
+            assert _iceberg_metadata(jvm_spark, database, table, hms_s3_env) == (current, metadata)
+
+        properties["table_type"] = "ICEBERG"
+        _set_catalog_properties(jvm_spark, database, table, properties)
+        assert spark.sql(clean).collect() == []
+        assert spark.sql(expire).first()["deleted_data_files_count"] == 1
+        assert _catalog_properties(jvm_spark, database, table)["previous_metadata_location"] == current
+        assert jvm_spark.table(f"iceberg.{name}").collect() == [(2,)]
+    finally:
+        spark.catalog.dropTempView("provider_inventory")
 
 
 def test_hms_gc_requires_unambiguous_legacy_metadata_locations(spark, jvm_spark, hms_s3_database, hms_s3_env):

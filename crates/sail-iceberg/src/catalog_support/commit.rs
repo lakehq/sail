@@ -8,9 +8,10 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
+use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
 use sail_common_datafusion::catalog::managed::{
     METADATA_LOCATION_UNDERSCORE_KEY, PREVIOUS_METADATA_LOCATION_KEY,
-    existing_metadata_location_key,
+    existing_metadata_location_key, is_metadata_location_key,
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, LakehouseExecutionContext, TableKind, TableStatus,
@@ -227,7 +228,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         use sail_catalog::lakehouse::ResolveLakehouseTableRequest;
         use sail_common_datafusion::catalog::{LakehouseFormat, LakehouseOperation};
         let manager = context.extension::<CatalogManager>()?;
-        let resolved = manager
+        let mut resolved = manager
             .resolve_lakehouse_table(
                 catalog_table,
                 ResolveLakehouseTableRequest {
@@ -239,19 +240,27 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             )
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let supports_pointer_gc = manager
+            .has_lakehouse_capability(
+                catalog_table,
+                LakehouseCapability::IcebergPointerGarbageCollection,
+            )
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let properties = &mut resolved.status.display_properties;
         let supported = match resolved.execution.commit {
             CommitAuthority::Filesystem => {
-                !catalog_managed_iceberg_from_properties(&resolved.status.display_properties)
+                // An incomplete catalog registration can still have a pointer. Directory
+                // discovery could select a newer, unpublished metadata file instead.
+                let has_catalog_pointer = supports_pointer_gc
+                    && properties
+                        .iter()
+                        .any(|(key, _)| is_metadata_location_key(key.trim()));
+                !has_catalog_pointer && !catalog_managed_iceberg_from_properties(properties)
             }
             CommitAuthority::IcebergRestCommit => true,
             // A table property alone can select CAS even in a session-local catalog. Its
             // pointer may lag a path writer and cannot authorize deleting that writer's files.
-            CommitAuthority::IcebergMetadataLocationCas => manager
-                .has_lakehouse_capability(
-                    catalog_table,
-                    LakehouseCapability::IcebergPointerGarbageCollection,
-                )
-                .map_err(|error| DataFusionError::External(Box::new(error)))?,
+            CommitAuthority::IcebergMetadataLocationCas => supports_pointer_gc,
             _ => false,
         };
         if !supported || resolved.execution.format != LakehouseFormat::Iceberg {
@@ -259,19 +268,8 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 "Iceberg garbage collection supports only filesystem-authoritative tables, Iceberg REST catalogs, and pointer-authoritative registrations with catalog support for garbage collection"
             );
         }
-        if resolved.execution.commit == CommitAuthority::IcebergMetadataLocationCas
-            && sail_catalog::lakehouse::iceberg_catalog_metadata_location(
-                resolved
-                    .status
-                    .display_properties
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str())),
-            )
-            .is_none()
-        {
-            return plan_err!(
-                "Missing or ambiguous Iceberg metadata location for garbage collection"
-            );
+        if resolved.execution.commit == CommitAuthority::IcebergMetadataLocationCas {
+            normalize_catalog_gc_pointer(properties)?;
         }
         Ok(resolved)
     }
@@ -439,6 +437,31 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
     }
 }
 
+fn normalize_catalog_gc_pointer(properties: &mut Vec<(String, String)>) -> Result<()> {
+    // A Spark data-source registration can select CAS through metadata.* properties.
+    // HiveCatalog and GlueCatalog require table_type before trusting the pointer.
+    let mut table_types = properties
+        .iter()
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case(ICEBERG_TABLE_TYPE_KEY))
+        .peekable();
+    if table_types.peek().is_none()
+        || table_types.any(|(_, value)| !value.eq_ignore_ascii_case(ICEBERG_TABLE_TYPE_VALUE))
+    {
+        return plan_err!("Iceberg catalog garbage collection requires table_type=ICEBERG");
+    }
+    let Some(pointer) = sail_catalog::lakehouse::iceberg_catalog_metadata_location(
+        properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    ) else {
+        return plan_err!("Missing or ambiguous Iceberg metadata location for garbage collection");
+    };
+    // Reads, publication, and the post-commit refresh must all use this exact pointer.
+    // Generic property lookup can otherwise prefer a stale metadata-location alias.
+    let pointer = pointer.to_owned();
+    properties.retain(|(key, _)| !is_metadata_location_key(key.trim()));
+    properties.push((METADATA_LOCATION_UNDERSCORE_KEY.into(), pointer));
+    Ok(())
+}
+
 fn metadata_location_update_options(
     existing_properties: &[(String, String)],
     previous_metadata_location: Option<&str>,
@@ -557,6 +580,26 @@ mod tests {
         );
         context.commit = commit;
         context
+    }
+
+    #[test]
+    fn catalog_gc_uses_the_validated_pointer_for_reads_and_updates() -> Result<()> {
+        let mut properties = vec![
+            ("TABLE_TYPE".into(), "Iceberg".into()),
+            (" metadata-location ".into(), "stale".into()),
+            ("METADATA_LOCATION".into(), "old".into()),
+            ("metadata_location".into(), "current".into()),
+        ];
+        normalize_catalog_gc_pointer(&mut properties)?;
+        assert_eq!(
+            metadata_location_from_properties(&properties).as_deref(),
+            Some("current")
+        );
+        assert_eq!(
+            existing_metadata_location_key(&properties),
+            Some(METADATA_LOCATION_UNDERSCORE_KEY)
+        );
+        Ok(())
     }
 
     #[test]
