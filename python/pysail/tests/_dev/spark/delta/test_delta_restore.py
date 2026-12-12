@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from pyspark.errors import PySparkException
 from pyspark.sql import Row
 
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
@@ -187,15 +188,33 @@ def test_restore_to_current_version_noop(spark, restore_table):
     spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # v1
     before_commits = _commits(path)
 
-    metrics = spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").first()
-    assert metrics.num_removed_files == 0
-    assert metrics.num_restored_files == 0
-    assert metrics.removed_files_size == 0
-    assert metrics.restored_files_size == 0
-    assert metrics.num_of_files_after_restore >= 1
-    assert metrics.table_size_after_restore > 0
+    assert spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect() == []
     assert _commits(path) == before_commits
     assert spark.table(name).orderBy("id").collect() == [Row(id=1, val="a")]
+
+
+@pytest.mark.parametrize("in_commit_timestamps", [False, True], ids=["mtime", "ict"])
+def test_restore_timestamp_upper_bound(spark, tmp_path, in_commit_timestamps):
+    path = tmp_path / "restore"
+    table = f"delta.`{path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT) USING delta "
+        f"TBLPROPERTIES ('delta.enableInCommitTimestamps' = '{str(in_commit_timestamps).lower()}')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1)").collect()
+    if in_commit_timestamps:
+        millis = _effective(path, "commitInfo")["inCommitTimestamp"]
+    else:
+        millis = (path / "_delta_log" / f"{1:020d}.json").stat().st_mtime_ns // 1_000_000
+    latest = datetime.fromtimestamp(millis / 1000, tz=timezone.utc)
+    future = latest + timedelta(milliseconds=1)
+    before = _tree(path)
+
+    with pytest.raises(PySparkException, match="DELTA_CANNOT_RESTORE_TIMESTAMP_GREATER"):
+        spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF '{future.isoformat()}'").collect()
+    assert spark.sql(f"RESTORE TABLE {table} TO TIMESTAMP AS OF '{latest.isoformat()}'").collect() == []
+    assert _tree(path) == before
+    assert spark.table(table).collect() == [Row(id=1)]
 
 
 def test_restore_partitioned_and_append_only_table(spark, tmp_path):

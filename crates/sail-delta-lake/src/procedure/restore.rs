@@ -83,6 +83,14 @@ pub(super) async fn execute(
                         err
                     }
                 })?;
+            if table.version() == Some(resolved_version)
+                && datetime.timestamp_millis()
+                    > table.get_version_timestamp(resolved_version).await?
+            {
+                return plan_err!(
+                    "[DELTA_CANNOT_RESTORE_TIMESTAMP_GREATER] Cannot restore table to timestamp {timestamp_str} because it is after the latest version ({resolved_version})"
+                );
+            }
             (
                 resolved_version,
                 DeltaOperation::Restore {
@@ -93,20 +101,9 @@ pub(super) async fn execute(
         }
     };
 
-    // Restoring to the current version is a no-op; return current table metrics without committing.
+    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaAnalysis.scala#L503-L533
     if target_version == current_snapshot.version() {
-        let table_size_after_restore = sum_sizes(current_snapshot.adds().iter())?;
-        let num_of_files_after_restore = i64::try_from(current_snapshot.adds().len())
-            .map_err(|_| DeltaError::generic("RESTORE file count overflow"))?;
-        return build_metrics_batch(
-            invocation,
-            table_size_after_restore,
-            num_of_files_after_restore,
-            0,
-            0,
-            0,
-            0,
-        );
+        return Ok(RecordBatch::new_empty(invocation.procedure.schema()));
     }
 
     let target_snapshot = Arc::new(
@@ -609,7 +606,7 @@ mod tests {
             &BTreeMap::new(),
         )
         .await?;
-        assert_eq!(extract_metrics(&batch), (400, 2, 0, 0, 0, 0));
+        assert_eq!(batch.num_rows(), 0);
 
         let s5 = load_latest(&log_store).await?;
         assert_eq!(s5.version(), 4);
