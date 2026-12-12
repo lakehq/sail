@@ -4701,7 +4701,7 @@ mod tests {
         let struct_type = DataType::Struct(Fields::from(vec![
             Field::new("x", DataType::Int32, false),
             Field::new("y`z", DataType::Utf8, true)
-                .with_metadata([("doc".to_string(), "owner's note".to_string())].into()),
+                .with_metadata([("doc".to_string(), "owner's note".to_string())]),
         ]));
         let managed_table = TableStatus {
             catalog: Some("sail".to_string()),
