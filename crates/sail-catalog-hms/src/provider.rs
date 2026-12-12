@@ -943,6 +943,7 @@ impl CatalogProvider for HmsCatalogProvider {
         use sail_catalog::lakehouse::LakehouseCapability;
         vec![
             LakehouseCapability::IcebergImportRegistration,
+            LakehouseCapability::IcebergSnapshotCount,
             LakehouseCapability::IcebergPointerGarbageCollection,
         ]
     }
@@ -1947,6 +1948,7 @@ mod tests {
         let mut table = Table {
             parameters: Some(HashMap::from([
                 ("table_type".into(), "ICEBERG".into()),
+                ("snapshot-count".into(), "2".into()),
                 (
                     "metadata_location".into(),
                     "s3://warehouse/items/metadata/00001-current.metadata.json".into(),
@@ -1973,12 +1975,14 @@ mod tests {
                         "previous_metadata_location".to_string(),
                         "s3://warehouse/items/metadata/00000-stale.metadata.json".to_string(),
                     ),
+                    ("snapshot-count".to_string(), "1".to_string()),
                 ],
             },
         )
         .unwrap_err();
 
         assert!(matches!(error, CatalogError::Conflict(_)));
+        assert_eq!(table.parameters.as_ref().unwrap()["snapshot-count"], "2");
         assert_eq!(
             table
                 .parameters

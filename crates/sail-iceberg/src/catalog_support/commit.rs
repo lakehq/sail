@@ -296,18 +296,13 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         metadata: Option<&TableMetadata>,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
-        let options = metadata_location_update_options(
-            existing_properties,
-            previous_metadata_location,
-            new_metadata_location,
-        );
+        let has_capability = |capability| {
+            manager
+                .has_lakehouse_capability(self.catalog_table, capability)
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
         if let Some(metadata) = metadata
-            && manager
-                .has_lakehouse_capability(
-                    self.catalog_table,
-                    LakehouseCapability::IcebergTableDisplay,
-                )
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
+            && has_capability(LakehouseCapability::IcebergTableDisplay)?
         {
             return manager
                 .publish_iceberg_table(
@@ -324,6 +319,18 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 .await
                 .map_err(|e| DataFusionError::External(Box::new(e)));
         }
+        let snapshot_count = match metadata {
+            Some(metadata) if has_capability(LakehouseCapability::IcebergSnapshotCount)? => {
+                Some(metadata.snapshots.len())
+            }
+            _ => None,
+        };
+        let options = metadata_location_update_options(
+            existing_properties,
+            previous_metadata_location,
+            new_metadata_location,
+            snapshot_count,
+        );
         manager
             .alter_table(self.catalog_table, options)
             .await
@@ -407,6 +414,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             existing_properties,
             Some(previous_metadata_location),
             new_metadata_location,
+            None,
         )];
         options.extend(changes);
         manager
@@ -420,6 +428,7 @@ fn metadata_location_update_options(
     existing_properties: &[(String, String)],
     previous_metadata_location: Option<&str>,
     new_metadata_location: &str,
+    snapshot_count: Option<usize>,
 ) -> AlterTableOptions {
     let metadata_location_key = existing_metadata_location_key(existing_properties)
         .map(ToString::to_string)
@@ -430,6 +439,9 @@ fn metadata_location_update_options(
             PREVIOUS_METADATA_LOCATION_KEY.to_string(),
             previous_metadata_location.to_string(),
         ));
+    }
+    if let Some(count) = snapshot_count {
+        properties.push(("snapshot-count".to_string(), count.to_string()));
     }
     AlterTableOptions::SetTableProperties { properties }
 }

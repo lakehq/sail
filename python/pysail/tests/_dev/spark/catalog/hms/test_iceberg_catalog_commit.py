@@ -84,6 +84,8 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     # The Hive Iceberg catalog uses metadata_location even when other spellings are present.
     properties = _catalog_properties(jvm_spark, hms_s3_database, table)
     assert properties["metadata_location"] == before_pointer != stale_pointer
+    assert len(metadata["snapshots"]) == 2
+    assert properties["snapshot-count"] == "2"
     _set_catalog_properties(jvm_spark, hms_s3_database, table, {**properties, "metadata-location": stale_pointer})
     spark.createDataFrame([(before_pointer,)], ["file_path"]).selectExpr(
         "file_path", "TIMESTAMP '2000-01-01' AS last_modified"
@@ -101,11 +103,13 @@ def test_expire_snapshots_and_remove_orphan_files_on_hms(spark, jvm_spark, hms_s
     assert result["deleted_data_files_count"] == 1
     assert result["deleted_manifest_files_count"] >= 1
     assert result["deleted_manifest_lists_count"] >= 1
-    after_pointer = _metadata_location(jvm_spark, hms_s3_database, table)
+    after_pointer, updated = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
     assert after_pointer != before_pointer
     _assert_uuid_metadata_location(after_pointer)
     properties = _catalog_properties(jvm_spark, hms_s3_database, table)
     assert properties.get("previous_metadata_location") == before_pointer
+    assert len(updated["snapshots"]) == 1
+    assert properties["snapshot-count"] == "1"
     assert [row.id for row in spark.table(name).collect()] == [2]
     assert [row.id for row in jvm_spark.table(f"iceberg.{name}").collect()] == [2]
 
