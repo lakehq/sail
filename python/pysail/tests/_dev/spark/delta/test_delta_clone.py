@@ -362,6 +362,6 @@ def test_clone_rejects_invalid_overrides_before_publication(spark, tmp_path, key
     source = _identifier(tmp_path / "src")
     dest = _identifier(tmp_path / "dest")
     spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
-    with pytest.raises(PySparkException, match="(?i)(property|configuration)"):
+    with pytest.raises(PySparkException, match=r"(?i)(property|configuration)"):
         spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('{key}' = '{value}')").collect()
     assert not (tmp_path / "dest").exists()
