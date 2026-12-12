@@ -423,11 +423,15 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.is_session_local()
     }
 
-    async fn is_local_table_directory_registered(
+    async fn is_table_location_registered(
         &self,
-        dir: &std::path::Path,
+        database: &Namespace,
+        location: &str,
+        empty_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {
-        self.inner.is_local_table_directory_registered(dir).await
+        self.inner
+            .is_table_location_registered(database, location, empty_dir)
+            .await
     }
 
     fn case_insensitive_identifiers(&self) -> bool {

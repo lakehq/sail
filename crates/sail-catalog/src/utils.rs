@@ -163,3 +163,22 @@ pub fn resolve_local_table_dir(
     })?;
     Ok(Some(cwd.join(path)))
 }
+
+/// Collapse parent segments of an absolute local path before resolving symlinks,
+/// matching the URL parsing used by file source reads and writes.
+pub fn normalize_local_table_dir(path: std::path::PathBuf) -> std::path::PathBuf {
+    use std::path::Component;
+
+    if !path.components().any(|part| part == Component::ParentDir) {
+        return path;
+    }
+    let mut normalized = std::path::PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            normalized.pop();
+        } else {
+            normalized.push(part);
+        }
+    }
+    normalized
+}

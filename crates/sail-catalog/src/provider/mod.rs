@@ -72,11 +72,13 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
-    /// An empty managed directory can already belong to a table in another
-    /// namespace, even before the first write creates its files.
-    async fn is_local_table_directory_registered(
+    /// Check whether the namespace already has a table at this location. An
+    /// empty local directory may also have an alias in another namespace.
+    async fn is_table_location_registered(
         &self,
-        _dir: &std::path::Path,
+        _database: &Namespace,
+        _location: &str,
+        _empty_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {
         Ok(false)
     }

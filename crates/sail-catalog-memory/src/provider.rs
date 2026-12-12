@@ -131,11 +131,19 @@ fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> Ca
         let overlaps = |target: &std::path::Path, other: &std::path::Path| {
             other.starts_with(target) || (table && target.starts_with(other))
         };
-        if let Some(other) = sail_catalog::utils::resolve_purge_reference(&location)?
-            && (overlaps(dir, &other)
-                || resolve(&other)?.is_some_and(|path| overlaps(&actual, &path)))
-        {
-            return Ok(());
+        let Some(other) = sail_catalog::utils::resolve_purge_reference(&location)? else {
+            continue;
+        };
+        // File listings collapse parent segments before following symlinks.
+        // Protect both that path and the physical directory of the registration.
+        let normalized = other
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+            .then(|| sail_catalog::utils::normalize_local_table_dir(other.clone()));
+        for path in normalized.iter().chain(std::iter::once(&other)) {
+            if overlaps(dir, path) || resolve(path)?.is_some_and(|path| overlaps(&actual, &path)) {
+                return Ok(());
+            }
         }
     }
     std::fs::remove_dir_all(dir).map_err(|e| {
@@ -509,14 +517,22 @@ impl CatalogProvider for MemoryCatalogProvider {
         true
     }
 
-    async fn is_local_table_directory_registered(
+    async fn is_table_location_registered(
         &self,
-        dir: &std::path::Path,
+        database: &Namespace,
+        candidate: &str,
+        empty_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {
         let mut locations = HashSet::new();
         for db in self.databases.iter() {
             for status in db.tables.values() {
                 let Some(location) = status.kind.location() else {
+                    continue;
+                };
+                if db.key() == database && location == candidate {
+                    return Ok(true);
+                }
+                let Some(dir) = empty_dir else {
                     continue;
                 };
                 // An empty file source scans the working directory.
@@ -526,15 +542,16 @@ impl CatalogProvider for MemoryCatalogProvider {
                 let Ok(Some(path)) = resolve_local_table_dir(location, "CREATE TABLE") else {
                     continue;
                 };
+                let path = sail_catalog::utils::normalize_local_table_dir(path);
                 if path == dir {
                     return Ok(true);
                 }
                 locations.insert(path);
             }
         }
-        if locations.is_empty() {
+        let Some(dir) = empty_dir.filter(|_| !locations.is_empty()) else {
             return Ok(false);
-        }
+        };
         // A symlink can alias the table itself under a different name, not
         // just the warehouse. Do filesystem work outside the catalog locks.
         let dir = dir.to_path_buf();

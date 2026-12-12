@@ -3,6 +3,7 @@
 use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::LogicalPlan;
 use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
+use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
@@ -873,40 +874,46 @@ impl PlanResolver<'_> {
         else {
             return Ok(location);
         };
-        // Session-local renames keep the original storage location. A new
-        // table with the old name must not share that directory.
-        let tables = provider.list_tables(&database.database.try_into()?).await?;
-        if let Some(existing) = tables.iter().find(|table| table.name == last.as_ref())
-            && let TableKind::Table {
-                location: Some(current),
-                is_external: false,
-                ..
-            } = &existing.kind
-        {
-            return Ok(current.clone());
+        // Uncertain commits must block access to their own table only.
+        let namespace = database.database.try_into()?;
+        match provider.get_table(&namespace, last.as_ref()).await {
+            Ok(existing) => {
+                return Ok(match existing.kind {
+                    TableKind::Table {
+                        location: Some(current),
+                        is_external: false,
+                        ..
+                    } => current,
+                    // A refresh keeps the external table's own location.
+                    // Its unused default must not block IF NOT EXISTS.
+                    _ => unique_location(),
+                });
+            }
+            Err(CatalogError::NotFound(CatalogObject::Table, _)) => {}
+            Err(error) => return Err(error.into()),
         }
-        // An existing external table keeps its own location during a clone refresh.
-        // An unused managed default must never claim that path or block IF NOT EXISTS.
-        if tables.iter().any(|other| {
-            other.name == last.as_ref() || other.kind.location() == Some(location.as_str())
-        }) {
+        let dir = sail_catalog::utils::resolve_local_table_dir(&location, "CREATE TABLE")?
+            .map(sail_catalog::utils::normalize_local_table_dir);
+        let occupied = match dir.as_deref() {
+            Some(dir) => occupied_table_directory(dir)
+                .await
+                .map_err(datafusion_common::DataFusionError::IoError)?,
+            None => false,
+        };
+        // Session-local renames retain their original location. A new table
+        // with the old name must not share that directory.
+        let empty_dir = dir.as_deref().filter(|_| !occupied);
+        if provider
+            .is_table_location_registered(&namespace, &location, empty_dir)
+            .await?
+        {
             return Ok(unique_location());
         }
-        // An implicit managed location can later be truncated or purged. Do
-        // not claim unrelated files already present in the warehouse.
-        if let Some(dir) = sail_catalog::utils::resolve_local_table_dir(&location, "CREATE TABLE")?
-        {
-            if occupied_table_directory(&dir)
-                .await
-                .map_err(datafusion_common::DataFusionError::IoError)?
-            {
-                return Err(PlanError::analysis(format!(
-                    "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
-                )));
-            }
-            if provider.is_local_table_directory_registered(&dir).await? {
-                return Ok(unique_location());
-            }
+        // An implicit managed location can later be truncated or purged.
+        if occupied {
+            return Err(PlanError::analysis(format!(
+                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
+            )));
         }
         Ok(location)
     }
