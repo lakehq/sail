@@ -162,6 +162,8 @@ pub struct MergeExpansion {
 pub struct MergePlanRequirements {
     /// Whether the write branch must retain unchanged target rows for file rewrites.
     pub preserve_unmodified_target_rows: bool,
+    /// Names reserved by the writer even when the corresponding metadata is not projected.
+    pub reserved_write_columns: &'static [&'static str],
     pub source_metrics: bool,
     pub effects: RowLevelEffectRequirements,
 }
@@ -319,7 +321,7 @@ pub fn expand_merge(
 
     let widen_types = options.target.format.eq_ignore_ascii_case("iceberg");
     let evolves_star_columns = options.with_schema_evolution && merge_has_star_action(&options);
-    let explicit_assignment_types = if options.with_schema_evolution {
+    let explicit_assignment_types = if options.with_schema_evolution && widen_types {
         collect_explicit_merge_assignment_types(&options, &merge_schema)?
     } else {
         Vec::new()
@@ -414,17 +416,6 @@ pub fn expand_merge(
                 }) {
                     continue;
                 }
-                if is_reserved_merge_column(
-                    source_name,
-                    path_column,
-                    row_index_column,
-                    row_delete_metadata_columns,
-                    options.case_sensitive,
-                ) {
-                    return plan_err!(
-                        "MERGE schema evolution cannot add reserved internal column '{source_name}'"
-                    );
-                }
                 evolved_new_columns.push((source_name.clone(), source_field.data_type().clone()));
             }
         }
@@ -440,21 +431,14 @@ pub fn expand_merge(
             if matches_existing {
                 continue;
             }
-            if is_reserved_merge_column(
-                assigned_col,
-                path_column,
-                row_index_column,
-                row_delete_metadata_columns,
-                options.case_sensitive,
-            ) {
-                return plan_err!(
-                    "MERGE schema evolution cannot add reserved internal column '{assigned_col}'"
-                );
-            }
-            if let Some((_, existing_type)) = evolved_new_columns.iter_mut().find(|(name, _)| {
-                merge_names_equal(name, assigned_col, options.case_sensitive)
-            }) {
-                if matches!(existing_type, datafusion_common::arrow::datatypes::DataType::Null) {
+            if let Some((_, existing_type)) = evolved_new_columns
+                .iter_mut()
+                .find(|(name, _)| merge_names_equal(name, assigned_col, options.case_sensitive))
+            {
+                if matches!(
+                    existing_type,
+                    datafusion_common::arrow::datatypes::DataType::Null
+                ) {
                     *existing_type = assigned_type.clone();
                 } else if !matches!(
                     assigned_type,
@@ -484,6 +468,18 @@ pub fn expand_merge(
             }
         }
         for (col_name, col_type) in evolved_new_columns {
+            if is_reserved_merge_column(
+                &col_name,
+                path_column,
+                row_index_column,
+                row_delete_metadata_columns,
+                requirements.reserved_write_columns,
+                options.case_sensitive,
+            ) {
+                return plan_err!(
+                    "MERGE schema evolution cannot add reserved internal column '{col_name}'"
+                );
+            }
             let null_value = ScalarValue::try_new_null(&col_type)?;
             target_proj_exprs.push(lit(null_value).alias(col_name));
         }
@@ -1423,9 +1419,7 @@ fn collect_explicit_merge_assignment_types(
             for assignment in assignments {
                 out.push((
                     assignment.column.clone(),
-                    assignment
-                        .value
-                        .get_type(&options.resolved_target_schema)?,
+                    assignment.value.get_type(&options.resolved_target_schema)?,
                 ));
             }
         }
@@ -1725,6 +1719,7 @@ fn is_reserved_merge_column(
     path_column: &str,
     row_index_column: Option<&str>,
     row_delete_metadata_columns: &[&str],
+    reserved_write_columns: &[&str],
     case_sensitive: bool,
 ) -> bool {
     [
@@ -1738,6 +1733,7 @@ fn is_reserved_merge_column(
     .into_iter()
     .chain(row_index_column)
     .chain(row_delete_metadata_columns.iter().copied())
+    .chain(reserved_write_columns.iter().copied())
     .any(|reserved| merge_names_equal(name, reserved, case_sensitive))
 }
 
@@ -2272,7 +2268,11 @@ fn build_merge_projection(
                     let target_expr = target_exprs_by_name.get(field.name()).cloned();
                     let (value, alignment) = match merge_source_expr(options, field.name()) {
                         Some(source_expr) => {
-                            let alignment = match (options.with_schema_evolution, target_expr) {
+                            let alignment = match (
+                                options.with_schema_evolution
+                                    && options.target.format.eq_ignore_ascii_case("iceberg"),
+                                target_expr,
+                            ) {
                                 (true, Some(target_expr)) => {
                                     StructFieldAlignment::PreserveTarget(target_expr)
                                 }

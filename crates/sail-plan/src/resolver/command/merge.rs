@@ -82,7 +82,7 @@ impl PlanResolver<'_> {
         } else {
             with_schema_evolution
         };
-        let widen_types =
+        let iceberg_evolution =
             with_schema_evolution && target_metadata.format.eq_ignore_ascii_case("iceberg");
 
         let target_alias_string = target_alias
@@ -142,7 +142,7 @@ impl PlanResolver<'_> {
                 &merge_schema,
                 target_schema.clone(),
                 source_schema.clone(),
-                with_schema_evolution,
+                iceberg_evolution,
                 target_alias_string.as_deref(),
                 &target_metadata.table_name,
                 state,
@@ -184,7 +184,7 @@ impl PlanResolver<'_> {
             &resolved_target_field_names,
             &resolved_source_field_names,
             with_schema_evolution,
-            widen_types,
+            iceberg_evolution,
         )?;
         self.validate_and_align_explicit_merge_assignment_types(
             &mut matched_clauses,
@@ -195,8 +195,7 @@ impl PlanResolver<'_> {
             source_schema,
             &resolved_target_field_names,
             &resolved_source_field_names,
-            with_schema_evolution,
-            widen_types,
+            iceberg_evolution,
         )?;
         let check_constraint_exprs = self
             .resolve_delta_row_level_check_constraints(
@@ -934,7 +933,7 @@ impl PlanResolver<'_> {
                 source_field.data_type(),
                 target_type,
                 target_name,
-                with_schema_evolution,
+                widen_types,
             )?;
         }
         Ok(())
@@ -1104,10 +1103,9 @@ impl PlanResolver<'_> {
         source_schema: &datafusion_common::DFSchemaRef,
         target_names: &[String],
         source_names: &[String],
-        with_schema_evolution: bool,
         widen_types: bool,
     ) -> PlanResult<()> {
-        if !with_schema_evolution {
+        if !widen_types {
             for clause in matched_clauses {
                 if let MergeMatchedAction::UpdateSet(assignments) = &mut clause.action {
                     self.validate_and_align_merge_assignments(
@@ -1191,45 +1189,47 @@ impl PlanResolver<'_> {
         }
 
         // Pass 1: collect evolved types from all explicit assignments.
-        let mut record_assignment =
-            |column: &str, value: &Expr, value_schema: &datafusion_common::DFSchemaRef| -> PlanResult<()> {
-                let write_type = value.get_type(value_schema)?;
-                if let Some(target_index) = target_schema.index_of_column_by_name(None, column) {
-                    let target_name = target_names.get(target_index).ok_or_else(|| {
-                        PlanError::invalid(
-                            "MERGE target field name is missing during assignment validation",
-                        )
-                    })?;
-                    let candidate = Field::new(target_name, write_type, true);
-                    evolved_target_fields[target_index] = evolve_row_level_field(
-                        &evolved_target_fields[target_index],
+        let mut record_assignment = |column: &str,
+                                     value: &Expr,
+                                     value_schema: &datafusion_common::DFSchemaRef|
+         -> PlanResult<()> {
+            let write_type = value.get_type(value_schema)?;
+            if let Some(target_index) = target_schema.index_of_column_by_name(None, column) {
+                let target_name = target_names.get(target_index).ok_or_else(|| {
+                    PlanError::invalid(
+                        "MERGE target field name is missing during assignment validation",
+                    )
+                })?;
+                let candidate = Field::new(target_name, write_type, true);
+                evolved_target_fields[target_index] = evolve_row_level_field(
+                    &evolved_target_fields[target_index],
+                    &candidate,
+                    self.config.case_sensitive,
+                    widen_types,
+                );
+            } else if let Some((_, existing_type)) = evolved_new_columns
+                .iter_mut()
+                .find(|(name, _)| self.merge_names_equal(name, column))
+            {
+                if matches!(existing_type, DataType::Null) {
+                    *existing_type = write_type;
+                } else if !matches!(write_type, DataType::Null) {
+                    let base = Field::new(column, existing_type.clone(), true);
+                    let candidate = Field::new(column, write_type, true);
+                    *existing_type = evolve_row_level_field(
+                        &base,
                         &candidate,
                         self.config.case_sensitive,
                         widen_types,
-                    );
-                } else if let Some((_, existing_type)) = evolved_new_columns
-                    .iter_mut()
-                    .find(|(name, _)| self.merge_names_equal(name, column))
-                {
-                    if matches!(existing_type, DataType::Null) {
-                        *existing_type = write_type;
-                    } else if !matches!(write_type, DataType::Null) {
-                        let base = Field::new(column, existing_type.clone(), true);
-                        let candidate = Field::new(column, write_type, true);
-                        *existing_type = evolve_row_level_field(
-                            &base,
-                            &candidate,
-                            self.config.case_sensitive,
-                            widen_types,
-                        )
-                        .data_type()
-                        .clone();
-                    }
-                } else {
-                    evolved_new_columns.push((column.to_string(), write_type));
+                    )
+                    .data_type()
+                    .clone();
                 }
-                Ok(())
-            };
+            } else {
+                evolved_new_columns.push((column.to_string(), write_type));
+            }
+            Ok(())
+        };
 
         for clause in matched_clauses.iter() {
             if let MergeMatchedAction::UpdateSet(assignments) = &clause.action {
@@ -1255,48 +1255,48 @@ impl PlanResolver<'_> {
         }
 
         // Pass 2: validate and align all explicit assignments against final evolved types.
-        let align_assignment =
-            |column: &str, value: &mut Expr, value_schema: &datafusion_common::DFSchemaRef| -> PlanResult<()> {
-                let write_type = value.get_type(value_schema)?;
-                let (target_type, display_name) = if let Some(target_index) =
-                    target_schema.index_of_column_by_name(None, column)
-                {
-                    let target_name = target_names.get(target_index).ok_or_else(|| {
-                        PlanError::invalid(
-                            "MERGE target field name is missing during assignment validation",
-                        )
-                    })?;
-                    (
-                        evolved_target_fields[target_index].data_type().clone(),
-                        target_name.as_str(),
+        let align_assignment = |column: &str,
+                                value: &mut Expr,
+                                value_schema: &datafusion_common::DFSchemaRef|
+         -> PlanResult<()> {
+            let write_type = value.get_type(value_schema)?;
+            let (target_type, display_name) = if let Some(target_index) =
+                target_schema.index_of_column_by_name(None, column)
+            {
+                let target_name = target_names.get(target_index).ok_or_else(|| {
+                    PlanError::invalid(
+                        "MERGE target field name is missing during assignment validation",
                     )
-                } else {
-                    let (name, col_type) = evolved_new_columns
-                        .iter()
-                        .find(|(name, _)| self.merge_names_equal(name, column))
-                        .ok_or_else(|| {
-                            PlanError::invalid(format!(
-                                "Cannot resolve MERGE target column `{column}`"
-                            ))
-                        })?;
-                    (col_type.clone(), name.as_str())
-                };
-                self.validate_store_assignment_type_with_evolution(
-                    &write_type,
-                    &target_type,
-                    display_name,
-                    true,
-                )?;
-                *value = align_row_level_value(
-                    value.clone(),
-                    &write_type,
-                    &target_type,
-                    self.config.case_sensitive,
-                    StructFieldAlignment::FillMissingWithNull,
-                    &self.config.session_timezone_label(),
-                )?;
-                Ok(())
+                })?;
+                (
+                    evolved_target_fields[target_index].data_type().clone(),
+                    target_name.as_str(),
+                )
+            } else {
+                let (name, col_type) = evolved_new_columns
+                    .iter()
+                    .find(|(name, _)| self.merge_names_equal(name, column))
+                    .ok_or_else(|| {
+                        PlanError::invalid(format!("Cannot resolve MERGE target column `{column}`"))
+                    })?;
+                (col_type.clone(), name.as_str())
             };
+            self.validate_store_assignment_type_with_evolution(
+                &write_type,
+                &target_type,
+                display_name,
+                true,
+            )?;
+            *value = align_row_level_value(
+                value.clone(),
+                &write_type,
+                &target_type,
+                self.config.case_sensitive,
+                StructFieldAlignment::FillMissingWithNull,
+                &self.config.session_timezone_label(),
+            )?;
+            Ok(())
+        };
 
         for clause in matched_clauses {
             if let MergeMatchedAction::UpdateSet(assignments) = &mut clause.action {
@@ -1377,7 +1377,12 @@ impl PlanResolver<'_> {
         target_type: &DataType,
         target_name: &str,
     ) -> PlanResult<()> {
-        self.validate_store_assignment_type_with_evolution(write_type, target_type, target_name, false)
+        self.validate_store_assignment_type_with_evolution(
+            write_type,
+            target_type,
+            target_name,
+            false,
+        )
     }
 
     fn validate_store_assignment_type_with_evolution(

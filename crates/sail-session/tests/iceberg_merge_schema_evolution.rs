@@ -161,8 +161,7 @@ async fn test_iceberg_merge_with_schema_evolution_star_actions_cow_and_mor() -> 
         )
         .await?;
 
-        let batches =
-            execute_sql(&ctx, "SELECT id, value, extra FROM t ORDER BY id").await?;
+        let batches = execute_sql(&ctx, "SELECT id, value, extra FROM t ORDER BY id").await?;
         let batch = concat_batches_or_empty(&batches)?;
         assert_eq!(batch.num_rows(), 3);
         let ids = batch
@@ -186,7 +185,10 @@ async fn test_iceberg_merge_with_schema_evolution_star_actions_cow_and_mor() -> 
         assert_eq!(values.value(1), "keep");
         assert_eq!(values.value(2), "inserted");
         assert_eq!(extras.value(0), 100);
-        assert!(extras.is_null(1), "untouched row must read NULL for new column");
+        assert!(
+            extras.is_null(1),
+            "untouched row must read NULL for new column"
+        );
         assert_eq!(extras.value(2), 300);
 
         let after_meta = latest_metadata(&table_dir)?;
@@ -232,8 +234,7 @@ async fn test_iceberg_merge_with_schema_evolution_explicit_assignments_and_inser
         )
         .await?;
 
-        let batches =
-            execute_sql(&ctx, "SELECT id, value, new_col FROM t ORDER BY id").await?;
+        let batches = execute_sql(&ctx, "SELECT id, value, new_col FROM t ORDER BY id").await?;
         let batch = concat_batches_or_empty(&batches)?;
         assert_eq!(batch.num_rows(), 3);
         let ids = batch
@@ -311,8 +312,7 @@ async fn test_iceberg_merge_with_schema_evolution_nested_struct_evolution() -> T
         )
         .await?;
 
-        let batches =
-            execute_sql(&ctx, "SELECT id, payload FROM t ORDER BY id").await?;
+        let batches = execute_sql(&ctx, "SELECT id, payload FROM t ORDER BY id").await?;
         let batch = concat_batches_or_empty(&batches)?;
         assert_eq!(batch.num_rows(), 3);
         let ids = batch
@@ -341,7 +341,10 @@ async fn test_iceberg_merge_with_schema_evolution_nested_struct_evolution() -> T
         assert_eq!(ids.values(), &[1, 2, 3]);
         assert_eq!(a.values(), &[11, 20, 30]);
         assert_eq!(b.value(0), "updated");
-        assert!(b.is_null(1), "untouched row must read NULL for new nested struct field");
+        assert!(
+            b.is_null(1),
+            "untouched row must read NULL for new nested struct field"
+        );
         assert_eq!(b.value(2), "inserted");
 
         let after_meta = latest_metadata(&table_dir)?;
@@ -406,8 +409,7 @@ async fn test_iceberg_merge_with_schema_evolution_type_widening() -> TestResult 
         )
         .await?;
 
-        let batches =
-            execute_sql(&ctx, "SELECT id, cnt, score, price FROM t ORDER BY id").await?;
+        let batches = execute_sql(&ctx, "SELECT id, cnt, score, price FROM t ORDER BY id").await?;
         let batch = concat_batches_or_empty(&batches)?;
         assert_eq!(batch.num_rows(), 3);
         assert_eq!(batch.schema().field(1).data_type(), &DataType::Int64);
@@ -590,7 +592,8 @@ async fn test_iceberg_merge_without_schema_evolution_rejects_unknown_columns() -
 }
 
 #[tokio::test]
-async fn test_iceberg_merge_with_schema_evolution_explicit_struct_and_type_widening() -> TestResult {
+async fn test_iceberg_merge_with_schema_evolution_explicit_struct_and_type_widening() -> TestResult
+{
     let ctx = create_test_session()?;
     let tmp = TempDir::new()?;
     let table_dir = tmp.path().join("tbl_explicit_struct_widen");
@@ -625,12 +628,19 @@ async fn test_iceberg_merge_with_schema_evolution_explicit_struct_and_type_widen
     )
     .await?;
 
-    let batches =
-        execute_sql(&ctx, "SELECT id, cnt, payload, tag FROM t ORDER BY id").await?;
+    let batches = execute_sql(&ctx, "SELECT id, cnt, payload, tag FROM t ORDER BY id").await?;
     let batch = concat_batches_or_empty(&batches)?;
     assert_eq!(batch.num_rows(), 3);
-    let ids = batch.column(0).as_any().downcast_ref::<Int32Array>().expect("id");
-    let cnts = batch.column(1).as_any().downcast_ref::<Int64Array>().expect("cnt");
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("id");
+    let cnts = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("cnt");
     let payload = batch
         .column(2)
         .as_any()
@@ -648,7 +658,11 @@ async fn test_iceberg_merge_with_schema_evolution_explicit_struct_and_type_widen
         .as_any()
         .downcast_ref::<StringArray>()
         .expect("b");
-    let tags = batch.column(3).as_any().downcast_ref::<StringArray>().expect("tag");
+    let tags = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("tag");
 
     assert_eq!(ids.values(), &[1, 2, 3]);
     assert_eq!(cnts.values(), &[5_000_000_000, 20, 9_000_000_000]);
@@ -690,13 +704,24 @@ async fn test_iceberg_merge_with_schema_evolution_insert_only_fast_append() -> T
         )
         .await?;
 
-        let batches =
-            execute_sql(&ctx, "SELECT id, value, extra FROM t ORDER BY id").await?;
+        let batches = execute_sql(&ctx, "SELECT id, value, extra FROM t ORDER BY id").await?;
         let batch = concat_batches_or_empty(&batches)?;
         assert_eq!(batch.num_rows(), 2);
-        let ids = batch.column(0).as_any().downcast_ref::<Int32Array>().expect("id");
-        let values = batch.column(1).as_any().downcast_ref::<StringArray>().expect("value");
-        let extras = batch.column(2).as_any().downcast_ref::<Int32Array>().expect("extra");
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("id");
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("value");
+        let extras = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("extra");
         assert_eq!(ids.values(), &[1, 2]);
         assert_eq!(values.value(0), "old");
         assert_eq!(values.value(1), "inserted");
@@ -783,13 +808,24 @@ async fn test_iceberg_merge_with_schema_evolution_source_has_fewer_columns() -> 
     )
     .await?;
 
-    let batches =
-        execute_sql(&ctx, "SELECT id, dep, salary FROM t ORDER BY id").await?;
+    let batches = execute_sql(&ctx, "SELECT id, dep, salary FROM t ORDER BY id").await?;
     let batch = concat_batches_or_empty(&batches)?;
     assert_eq!(batch.num_rows(), 3);
-    let ids = batch.column(0).as_any().downcast_ref::<Int32Array>().expect("id");
-    let deps = batch.column(1).as_any().downcast_ref::<StringArray>().expect("dep");
-    let salaries = batch.column(2).as_any().downcast_ref::<Int32Array>().expect("salary");
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("id");
+    let deps = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("dep");
+    let salaries = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("salary");
     assert_eq!(ids.values(), &[1, 2, 3]);
     assert_eq!(deps.value(0), "hr-updated");
     assert_eq!(deps.value(1), "software");
@@ -801,7 +837,8 @@ async fn test_iceberg_merge_with_schema_evolution_source_has_fewer_columns() -> 
 }
 
 #[tokio::test]
-async fn test_iceberg_merge_with_schema_evolution_nested_struct_source_has_fewer_fields() -> TestResult {
+async fn test_iceberg_merge_with_schema_evolution_nested_struct_source_has_fewer_fields()
+-> TestResult {
     let ctx = create_test_session()?;
     let tmp = TempDir::new()?;
     let table_dir = tmp.path().join("tbl_struct_fewer");
@@ -840,20 +877,50 @@ async fn test_iceberg_merge_with_schema_evolution_nested_struct_source_has_fewer
     let batches = execute_sql(&ctx, "SELECT id, s FROM t ORDER BY id").await?;
     let batch = concat_batches_or_empty(&batches)?;
     assert_eq!(batch.num_rows(), 3);
-    let ids = batch.column(0).as_any().downcast_ref::<Int32Array>().expect("id");
-    let s = batch.column(1).as_any().downcast_ref::<StructArray>().expect("s");
-    let c1 = s.column_by_name("c1").expect("c1").as_any().downcast_ref::<Int32Array>().expect("c1");
-    let c2 = s.column_by_name("c2").expect("c2").as_any().downcast_ref::<StringArray>().expect("c2");
-    let c3 = s.column_by_name("c3").expect("c3").as_any().downcast_ref::<Int32Array>().expect("c3");
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("id");
+    let s = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("s");
+    let c1 = s
+        .column_by_name("c1")
+        .expect("c1")
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("c1");
+    let c2 = s
+        .column_by_name("c2")
+        .expect("c2")
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("c2");
+    let c3 = s
+        .column_by_name("c3")
+        .expect("c3")
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("c3");
 
     assert_eq!(ids.values(), &[1, 2, 3]);
     assert_eq!(c1.values(), &[10, 200, 30]);
     assert_eq!(c2.value(0), "a");
     assert_eq!(c2.value(1), "bb");
     assert_eq!(c2.value(2), "c");
-    assert_eq!(c3.value(0), 1000, "UPDATE SET * must retain existing target nested struct field c3");
+    assert_eq!(
+        c3.value(0),
+        1000,
+        "UPDATE SET * must retain existing target nested struct field c3"
+    );
     assert_eq!(c3.value(1), 2000);
-    assert!(c3.is_null(2), "INSERT * must fill missing nested struct field c3 with NULL");
+    assert!(
+        c3.is_null(2),
+        "INSERT * must fill missing nested struct field c3 with NULL"
+    );
     Ok(())
 }
 
@@ -873,11 +940,7 @@ async fn test_iceberg_merge_with_schema_evolution_disabled_by_table_property() -
         ),
     )
     .await?;
-    execute_sql(
-        &ctx,
-        "INSERT INTO t VALUES (1, 'hr'), (2, 'software')",
-    )
-    .await?;
+    execute_sql(&ctx, "INSERT INTO t VALUES (1, 'hr'), (2, 'software')").await?;
 
     execute_sql(
         &ctx,
@@ -891,9 +954,21 @@ async fn test_iceberg_merge_with_schema_evolution_disabled_by_table_property() -
 
     let batches = execute_sql(&ctx, "SELECT * FROM t ORDER BY id").await?;
     let batch = concat_batches_or_empty(&batches)?;
-    assert_eq!(batch.num_columns(), 2, "salary column must not be added when auto-schema-evolution is disabled");
-    let ids = batch.column(0).as_any().downcast_ref::<Int32Array>().expect("id");
-    let deps = batch.column(1).as_any().downcast_ref::<StringArray>().expect("dep");
+    assert_eq!(
+        batch.num_columns(),
+        2,
+        "salary column must not be added when auto-schema-evolution is disabled"
+    );
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("id");
+    let deps = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("dep");
     assert_eq!(ids.values(), &[1, 2, 3]);
     assert_eq!(deps.value(0), "hr-new");
     assert_eq!(deps.value(1), "software");

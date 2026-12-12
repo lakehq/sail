@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -95,8 +96,7 @@ async fn plan_iceberg_merge_on_read(
     let (writer_options, commit_target) =
         resolve_row_level_writer_options(session, node, table.metadata())?;
 
-    let merge_projection = IcebergMergeRowProjection::try_new(write_plan.schema())?;
-    let data_rows_schema = merge_projection.data_schema();
+    let data_rows_schema = row_level_write_schema(write_plan.schema(), &table, &writer_options)?;
     let mut write_context = prepare_iceberg_write_context(
         &table_url,
         Some(table.metadata()),
@@ -194,7 +194,7 @@ async fn plan_iceberg_copy_on_write(
         }
         _ => return plan_err!("Unknown Iceberg write distribution mode: {mode}"),
     };
-    let data_schema = IcebergMergeRowProjection::try_new(input.schema())?.data_schema();
+    let data_schema = row_level_write_schema(input.schema(), &table, &writer_options)?;
     let mut write_context = prepare_iceberg_write_context(
         &table_url,
         Some(table.metadata()),
@@ -412,6 +412,36 @@ fn ensure_current_row_level_mode(table: &Table, node: &RowLevelWriteNode) -> Res
     Ok(())
 }
 
+fn row_level_write_schema(
+    input: SchemaRef,
+    table: &Table,
+    options: &IcebergWriterExecOptions,
+) -> Result<SchemaRef> {
+    let data = IcebergMergeRowProjection::try_new(input)?.data_schema();
+    if !options.merge_schema {
+        return Ok(data);
+    }
+    // Outer joins and CASE expressions make MERGE output nullable even for required columns.
+    // Preserve the table constraint so the writer still checks the actual values.
+    let current = table.metadata().current_schema().ok_or_else(|| {
+        datafusion_common::plan_datafusion_err!("Iceberg table metadata is missing current schema")
+    })?;
+    let fields = data
+        .fields()
+        .iter()
+        .map(|field| {
+            let required = current
+                .field_by_name(field.name())
+                .is_some_and(|f| f.required);
+            field.as_ref().clone().with_nullable(!required)
+        })
+        .collect::<Vec<_>>();
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        data.metadata().clone(),
+    )))
+}
+
 fn resolve_row_level_writer_options(
     session: &dyn Session,
     node: &RowLevelWriteNode,
@@ -437,7 +467,7 @@ fn resolve_row_level_writer_options(
         .properties
         .get("write.spark.accept-any-schema")
         .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-    if (node.with_schema_evolution() && auto_evolution_enabled) || accept_any_schema {
+    if node.with_schema_evolution() && (auto_evolution_enabled || accept_any_schema) {
         writer_options.merge_schema = true;
     }
     writer_options.apply_variant_shredding_option_presence(variant_presence);

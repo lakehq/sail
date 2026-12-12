@@ -380,6 +380,63 @@ def test_iceberg_merge_rejects_position_deletes_on_v1_table(spark, tmp_path):
         _drop_table(spark, table_name)
 
 
+@pytest.mark.parametrize("column", ["_row_id", "_LAST_UPDATED_SEQUENCE_NUMBER", "__sail_file_row_index"])
+def test_iceberg_merge_rejects_reserved_evolved_columns(spark, tmp_path, column):
+    name = "iceberg_merge_reserved"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}' "
+            "TBLPROPERTIES ('format-version'='2')"
+        )
+        spark.sql(f"INSERT INTO {name} VALUES (1)")  # noqa: S608
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match="MERGE schema evolution cannot add reserved internal column"):
+            spark.sql(f"""
+                MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                USING (SELECT 2 AS id, 7 AS {column}) s ON t.id = s.id
+                WHEN NOT MATCHED THEN INSERT *
+            """).collect()
+        assert _latest_metadata_path(tmp_path) == before
+        assert spark.table(name).collect() == [(1,)]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize("mode", ["merge-on-read", "copy-on-write"])
+def test_iceberg_merge_schema_evolution_preserves_required_fields(spark, tmp_path, mode):
+    name = "iceberg_merge_required"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT NOT NULL, value INT) USING iceberg LOCATION '{_uri_sql(tmp_path)}' "
+            f"TBLPROPERTIES ('format-version'='2', 'write.merge.mode'='{mode}')"
+        )
+        spark.sql(f"INSERT INTO {name} VALUES (1, 10), (2, 20)")  # noqa: S608
+        spark.sql("""
+            MERGE WITH SCHEMA EVOLUTION INTO iceberg_merge_required t
+            USING (SELECT * FROM VALUES (1,11,'a'),(3,33,'b') AS src(id,value,extra)) s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT *
+        """).collect()
+        assert spark.table(name).orderBy("id").collect() == [(1, 11, "a"), (2, 20, None), (3, 33, "b")]
+        metadata = _find_latest_metadata(tmp_path)
+        schema = next(s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"])
+        assert [(f["id"], f["name"], f["required"]) for f in schema["fields"]] == [
+            (1, "id", True),
+            (2, "value", False),
+            (3, "extra", False),
+        ]
+
+        with pytest.raises(Exception, match=r"non-nullable|null values|not nullable"):
+            spark.sql(f"""
+                MERGE WITH SCHEMA EVOLUTION INTO {name} t
+                USING (SELECT CAST(NULL AS INT) AS id, 44 AS value) s ON t.id = s.id
+                WHEN NOT MATCHED THEN INSERT *
+            """).collect()
+        assert _find_latest_metadata(tmp_path) == metadata
+    finally:
+        _drop_table(spark, name)
+
+
 def test_iceberg_merge_with_schema_evolution_adds_columns_and_updates_metadata(spark, tmp_path):
     table_name = "iceberg_merge_schema_evolution"
     table_path = tmp_path / table_name

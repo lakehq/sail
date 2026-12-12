@@ -170,15 +170,13 @@ pub fn evolve_row_level_field(
         case_sensitive,
         widen_types,
     );
-    let field = target_field.clone().with_data_type(evolved_type);
-    if widen_types && source_field.is_nullable() {
-        field.with_nullable(true)
-    } else {
-        field
-    }
+    target_field.clone().with_data_type(evolved_type)
 }
 
-fn widen_row_level_primitive_type(target_type: &DataType, source_type: &DataType) -> Option<DataType> {
+fn widen_row_level_primitive_type(
+    target_type: &DataType,
+    source_type: &DataType,
+) -> Option<DataType> {
     match (target_type, source_type) {
         (DataType::Int32, DataType::Int64) => Some(DataType::Int64),
         (DataType::Float32, DataType::Float64) => Some(DataType::Float64),
@@ -241,7 +239,9 @@ fn evolve_row_level_data_type(
             if let Some(widened) =
                 widen_row_level_primitive_type(target_elem.data_type(), source_elem.data_type())
             {
-                DataType::List(Arc::new(target_elem.as_ref().clone().with_data_type(widened)))
+                DataType::List(Arc::new(
+                    target_elem.as_ref().clone().with_data_type(widened),
+                ))
             } else {
                 target_type.clone()
             }
@@ -270,9 +270,15 @@ fn evolve_row_level_data_type(
                 )
             {
                 let value_field = Arc::new(target_kv[1].as_ref().clone().with_data_type(widened));
-                let entries_struct = DataType::Struct(vec![Arc::clone(&target_kv[0]), value_field].into());
+                let entries_struct =
+                    DataType::Struct(vec![Arc::clone(&target_kv[0]), value_field].into());
                 DataType::Map(
-                    Arc::new(target_entries.as_ref().clone().with_data_type(entries_struct)),
+                    Arc::new(
+                        target_entries
+                            .as_ref()
+                            .clone()
+                            .with_data_type(entries_struct),
+                    ),
                     *sorted,
                 )
             } else {

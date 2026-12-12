@@ -127,6 +127,11 @@ pub fn expand_merge_node(info: MergeInfo) -> Result<LogicalPlan> {
         MergePlanRequirements {
             preserve_unmodified_target_rows: mode == RowLevelWriteMode::CopyOnWrite
                 || target_presence_only,
+            reserved_write_columns: &[
+                MERGE_ROW_INDEX_COLUMN,
+                crate::row_lineage::ROW_ID_COLUMN,
+                crate::row_lineage::LAST_UPDATED_SEQUENCE_COLUMN,
+            ],
             source_metrics: false,
             effects: RowLevelEffectRequirements::default(),
         },
