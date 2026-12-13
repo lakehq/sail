@@ -50,6 +50,9 @@ impl PlanResolver<'_> {
         let input = self
             .resolve_query_project(Some(input), arguments, state)
             .await?;
+        // The UDF receives every input column, so the hidden `_metadata` column must not
+        // be passed to it. Spark does not propagate it through `mapInPandas` either.
+        let input = self.remove_metadata_fields(input, state)?;
         let input_names = Self::get_field_names(input.schema(), state)?;
         let function = self.resolve_python_udf(function, state)?;
         let output_schema = match function.output_type {

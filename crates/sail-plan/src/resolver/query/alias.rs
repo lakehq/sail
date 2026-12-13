@@ -29,10 +29,9 @@ impl PlanResolver<'_> {
             .schema()
             .iter()
             .map(|(qualifier, field)| {
-                Ok((
-                    state.get_field_info(field.name())?.is_hidden(),
-                    qualifier.cloned(),
-                ))
+                let info = state.get_field_info(field.name())?;
+                // Hidden metadata fields (e.g. `_metadata`) belong to the alias.
+                Ok((info.is_hidden() && !info.is_metadata(), qualifier.cloned()))
             })
             .collect::<PlanResult<Vec<_>>>()?;
         let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
@@ -70,7 +69,10 @@ impl PlanResolver<'_> {
         columns: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
+        // Like Spark, the hidden metadata fields (e.g. `_metadata`) are visible through the alias.
+        let input = self
+            .resolve_query_plan_with_metadata_fields(input, state)
+            .await?;
         let input = if columns.is_empty() {
             input
         } else {
@@ -106,15 +108,33 @@ impl PlanResolver<'_> {
             // requalifies the output and, like Spark, stops missing-reference resolution.
             // Give the projection fresh field IDs so optimizer rewrites cannot combine
             // its qualified output with unqualified input columns of the same name.
+            let metadata_columns = Self::metadata_field_columns(input.schema(), state);
             let names = Self::get_field_names(input.schema(), state)?;
-            let expr = input
+            let data_expr = input
                 .schema()
                 .columns()
                 .into_iter()
                 .zip(names)
+                .filter(|(col, _)| !metadata_columns.contains(&Expr::Column(col.clone())))
                 .map(|(col, name)| NamedExpr::new(vec![name], Expr::Column(col)))
                 .collect();
-            let mut expr = self.rewrite_named_expressions(expr, state)?;
+            let mut data_expr = self
+                .rewrite_named_expressions(data_expr, state)?
+                .into_iter();
+            // The metadata fields keep their field IDs, and move to the alias.
+            let mut expr = Vec::with_capacity(input.schema().fields().len());
+            for column in input.schema().columns() {
+                let column = Expr::Column(column);
+                if metadata_columns.contains(&column) {
+                    let Expr::Column(inner) = &column else {
+                        unreachable!("metadata fields are columns")
+                    };
+                    let name = inner.name.clone();
+                    expr.push(column.alias(name));
+                } else if let Some(data) = data_expr.next() {
+                    expr.push(data);
+                }
+            }
             let mut fields = Vec::with_capacity(expr.len());
             for (expr, field) in expr.iter_mut().zip(input.schema().fields()) {
                 if let Expr::Alias(expr) = expr {
@@ -173,18 +193,25 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let schema = input.schema();
-        if columns.len() != schema.fields().len() {
+        let metadata_columns = Self::metadata_field_columns(schema, state);
+        let data_columns = schema
+            .columns()
+            .into_iter()
+            .filter(|col| !metadata_columns.contains(&Expr::Column(col.clone())))
+            .collect::<Vec<_>>();
+        if columns.len() != data_columns.len() {
             return Err(PlanError::invalid(format!(
                 "number of column names ({}) does not match number of columns ({})",
                 columns.len(),
-                schema.fields().len()
+                data_columns.len()
             )));
         }
-        let expr = schema
-            .columns()
+        // Hidden metadata fields (e.g. `_metadata`) are not renamed.
+        let expr = data_columns
             .into_iter()
             .zip(columns)
             .map(|(col, name)| Expr::Column(col).alias(state.register_field_name(name)))
+            .chain(metadata_columns)
             .collect();
         Self::projection_reusing_input_fields(expr, input)
     }

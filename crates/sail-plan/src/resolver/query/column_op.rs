@@ -28,7 +28,9 @@ impl PlanResolver<'_> {
         columns: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_metadata_fields(input, state)
+            .await?;
         Self::rename_query_output(input, columns, state)
     }
 
@@ -88,12 +90,16 @@ impl PlanResolver<'_> {
         rename_columns_map: Vec<(spec::Identifier, spec::Identifier)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_metadata_fields(input, state)
+            .await?;
 
         let schema = input.schema();
+        let metadata_columns = Self::metadata_field_columns(schema, state);
         let expr = schema
             .columns()
             .into_iter()
+            .filter(|column| !metadata_columns.contains(&Expr::Column(column.clone())))
             .map(|column| {
                 let name = state.get_field_info(column.name())?.name().to_string();
                 // Spark aliases each renamed column, even to its own name, so only
@@ -113,6 +119,7 @@ impl PlanResolver<'_> {
                 };
                 Ok(Expr::Column(column).alias(field_id))
             })
+            .chain(metadata_columns.iter().cloned().map(Ok))
             .collect::<PlanResult<Vec<_>>>()?;
         Self::projection_reusing_input_fields(expr, input)
     }
@@ -124,7 +131,9 @@ impl PlanResolver<'_> {
         column_names: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_metadata_fields(input, state)
+            .await?;
         let schema = input.schema();
         let excluded = columns
             .into_iter()
@@ -181,8 +190,11 @@ impl PlanResolver<'_> {
         // and `None` when no metadata was specified on the alias.
         type AliasEntry = (Expr, bool, Option<Vec<(String, String)>>);
 
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_metadata_fields(input, state)
+            .await?;
         let schema = Arc::clone(input.schema());
+        let metadata_columns = Self::metadata_field_columns(&schema, state);
         if aliases
             .iter()
             .any(|alias| !matches!(alias, spec::Expr::Alias { .. }))
@@ -215,6 +227,7 @@ impl PlanResolver<'_> {
         let mut expr = schema
             .columns()
             .into_iter()
+            .filter(|column| !metadata_columns.contains(&Expr::Column(column.clone())))
             .map(|column| {
                 let name = state.get_field_info(column.name())?.name();
                 // Spark replaces a column whose name matches a new column (case-insensitively
@@ -267,6 +280,8 @@ impl PlanResolver<'_> {
         let (input, expr) = self.rewrite_projection::<SeededRandomRewriter>(input, expr, state)?;
         let expr = self.rewrite_multi_expr(expr)?;
         let mut expr = self.rewrite_named_expressions(expr, state)?;
+        // Hidden metadata fields (e.g. `_metadata`) pass through the projection.
+        expr.extend(metadata_columns);
         // Spark preserves qualifiers only on untouched columns. Keep them on the
         // projection expressions so missing-input recovery can cross this project.
         // DataFusion's placeholder for unnamed sources is not a Spark qualifier.

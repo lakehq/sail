@@ -98,7 +98,9 @@ mod tests {
     use datafusion_common::internal_err;
     use datafusion_common::tree_node::TreeNodeRecursion;
     use datafusion_expr::{LogicalPlanBuilder, ScalarUDF, col};
-    use sail_common_datafusion::input_file::{InputFileBlockLengthFunc, InputFileBlockStartFunc};
+    use sail_common_datafusion::input_file::{
+        FileMetadataFunc, InputFileBlockLengthFunc, InputFileBlockStartFunc,
+    };
     use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 
     use super::*;
@@ -119,6 +121,7 @@ mod tests {
             ScalarUDF::from(CoalesceFunc::new()).call(vec![input_file_name(), lit("")]),
             ScalarUDF::from(InputFileBlockStartFunc::new()).call(vec![]),
             ScalarUDF::from(InputFileBlockLengthFunc::new()).call(vec![]),
+            ScalarUDF::from(FileMetadataFunc::new()).call(vec![lit("UTC")]),
         ]
     }
 

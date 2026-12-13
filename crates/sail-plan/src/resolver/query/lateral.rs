@@ -47,7 +47,10 @@ impl PlanResolver<'_> {
             state.config_mut().arrow_allow_large_var_types = true;
         }
         let input = match input {
-            Some(x) => self.resolve_query_plan(x, state).await?,
+            Some(x) => {
+                self.resolve_query_plan_with_metadata_fields(x, state)
+                    .await?
+            }
             None => self.resolve_query_empty(true)?,
         };
         let schema = input.schema().clone();
@@ -79,6 +82,8 @@ impl PlanResolver<'_> {
                     }))
                     .collect();
             let (positional_args, kwarg_names) = Self::extract_kwargs(all_arguments);
+            // The Python UDTF does not keep the hidden metadata fields (e.g. `_metadata`).
+            let input = self.remove_metadata_fields(input, state)?;
             let arguments = self
                 .resolve_named_expressions(positional_args, input.schema(), state)
                 .await?;

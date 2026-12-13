@@ -20,6 +20,7 @@ mod catalog_partition;
 mod column_op;
 mod cte;
 mod dedup;
+mod file_metadata;
 mod filter;
 mod join;
 mod lateral;
@@ -61,7 +62,13 @@ impl PlanResolver<'_> {
         let plan = self
             .resolve_query_plan_with_hidden_fields(plan, state)
             .await?;
-        self.remove_hidden_fields(plan, state)
+        let plan = self.remove_hidden_fields(plan, state)?;
+        // The hidden metadata fields cannot be referenced beyond this point.
+        if state.has_metadata_fields() {
+            file_metadata::prune_unused_file_metadata(plan)
+        } else {
+            Ok(plan)
+        }
     }
 
     /// Resolve query plan.

@@ -43,18 +43,36 @@ impl PlanResolver<'_> {
                 Arc::new(input),
             )?)))
         } else if column_names.is_empty() && all_columns_as_keys {
-            if dataframe && !schema.fields().is_empty() {
+            // The hidden metadata fields (e.g. `_metadata`) do not identify duplicates,
+            // but Spark keeps them for any deduplication, including `SELECT DISTINCT`.
+            let metadata_columns = Self::metadata_field_columns(schema, state);
+            if (dataframe || !metadata_columns.is_empty()) && !schema.fields().is_empty() {
                 let columns = schema
                     .columns()
                     .into_iter()
                     .map(Expr::Column)
                     .collect::<Vec<_>>();
-                Ok(LogicalPlan::Distinct(Distinct::On(DistinctOn::try_new(
-                    columns.clone(),
+                let keys = columns
+                    .iter()
+                    .filter(|column| !metadata_columns.contains(column))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if keys.is_empty() {
+                    return Ok(LogicalPlan::Distinct(Distinct::All(Arc::new(input))));
+                }
+                let plan = LogicalPlan::Distinct(Distinct::On(DistinctOn::try_new(
+                    keys,
                     columns,
                     None,
                     Arc::new(input),
-                )?)))
+                )?));
+                if !dataframe {
+                    // SQL `SELECT DISTINCT` is a `Distinct::All` in Spark, so a sort above it
+                    // must not recover columns outside the select list through it, which the
+                    // missing-input resolution would otherwise do for `Distinct::On`.
+                    state.register_missing_input_boundary(&plan);
+                }
+                Ok(plan)
             } else {
                 Ok(LogicalPlan::Distinct(Distinct::All(Arc::new(input))))
             }

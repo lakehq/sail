@@ -160,8 +160,19 @@ impl PlanResolver<'_> {
                 Ok(plan)
             }
             (Some(join_type), Some(spec::JoinCriteria::Natural)) => {
-                let left_names = Self::get_field_names(left.schema(), state)?;
-                let right_names = Self::get_field_names(right.schema(), state)?;
+                // The hidden metadata fields (e.g. `_metadata`) are not join keys.
+                let field_names = |plan: &LogicalPlan| -> PlanResult<Vec<String>> {
+                    let mut names = vec![];
+                    for field in plan.schema().fields() {
+                        let info = state.get_field_info(field.name())?;
+                        if !info.is_metadata() {
+                            names.push(info.name().to_string());
+                        }
+                    }
+                    Ok(names)
+                };
+                let left_names = field_names(&left)?;
+                let right_names = field_names(&right)?;
                 let mut seen = std::collections::HashSet::new();
                 let using = left_names
                     .iter()
@@ -261,10 +272,13 @@ impl PlanResolver<'_> {
         // TODO: Spark keeps the left key (the right key for right joins) as the visible
         //   key attribute, which DataFrame columns prefer over hidden keys, and it keeps
         //   hidden keys available to later joins.
+        // USING and NATURAL joins do not keep the hidden metadata fields (e.g. `_metadata`).
+        let metadata_columns = Self::metadata_field_columns(builder.schema(), state);
         let hidden_columns = builder
             .schema()
             .columns()
             .into_iter()
+            .filter(|col| !metadata_columns.contains(&Expr::Column(col.clone())))
             .map(|col| {
                 if left_columns.iter().chain(&right_columns).any(|x| {
                     state
