@@ -516,6 +516,33 @@ def test_select_expression(df):
     assert_frame_equal(df.selectExpr("b.*").toPandas(), pd.DataFrame({"foo": ["hello", "world"]}))
 
 
+@pytest.mark.spark(version=">=4", reason="Uses Sail's hmac function")
+def test_hmac_sha256(spark):
+    """Test HMAC-SHA256 function through SQL.
+
+    Verifies that the HMAC function produces the correct hex output
+    when executed through Spark Connect.
+    """
+    import hashlib
+    import hmac
+
+    # Compute the expected SHA-256 HMAC of "message" with key "key".
+    expected = hmac.new(b"key", b"message", hashlib.sha256).hexdigest().upper()
+
+    # Execute the HMAC query through Spark Connect.
+    result = spark.sql("SELECT hex(hmac('key', 'message'))").collect()
+
+    # The result should be a single row with a single column.
+    assert len(result) == 1, f"Expected 1 row, got {len(result)}"
+    actual = result[0][0]
+
+    # Compare the hex strings (case-insensitive).
+    assert actual is not None, "HMAC result should not be None"
+    assert str(actual).upper() == expected, (
+        f"HMAC result mismatch: expected {expected}, got {str(actual)}"
+    )
+
+
 @pytest.mark.skip(reason="not implemented")
 def test_stream(spark):
     spark.readStream.format("rate").load().writeStream.format("console").start()
