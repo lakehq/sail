@@ -77,17 +77,17 @@ impl ScalarUDFImpl for ToNumber {
         )
     }
 
-    /// Spark: `TryToNumber.nullable = true`, unconditional. `ToNumber` declares none and
-    /// inherits `BinaryExpression`'s `left.nullable || right.nullable`, so the strict spelling
-    /// is `nullable = false` over non-null arguments; the `@sail-bug` scenarios in
-    /// `to_number.feature` track that gap.
+    /// Spark: `TryToNumber.nullable = true`, unconditional. `ToNumber` inherits
+    /// `BinaryExpression`'s `left.nullable || right.nullable`.
     /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/numberFormatExpressions.scala#L183>
     /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/numberFormatExpressions.scala#L145>
     /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala#L720>
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let ReturnFieldArgs {
-            scalar_arguments, ..
+            arg_fields,
+            scalar_arguments,
         } = args;
+        let nullable = self.safe || arg_fields.iter().any(|f| f.is_nullable());
         let format: &str = match scalar_arguments.get(1) {
             Some(Some(format)) => match format {
                 ScalarValue::Utf8(Some(format))
@@ -120,7 +120,7 @@ impl ScalarUDFImpl for ToNumber {
             precision, scale, ..
         } = NumberComponents::try_from(&format_spec)?;
         let return_type = DataType::Decimal256(precision, scale);
-        Ok(Arc::new(Field::new(self.name(), return_type, true)))
+        Ok(Arc::new(Field::new(self.name(), return_type, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

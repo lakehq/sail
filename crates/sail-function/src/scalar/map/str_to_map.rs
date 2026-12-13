@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, internal_err};
 use datafusion_expr::function::Hint;
@@ -57,18 +57,30 @@ impl ScalarUDFImpl for StrToMap {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(map_type_from_key_value_types(
-            &DataType::Utf8,
-            &DataType::Utf8,
-        ))
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|f| f.is_nullable() || f.data_type().is_null());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            map_type_from_key_value_types(&DataType::Utf8, &DataType::Utf8),
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: datafusion_expr::ScalarFunctionArgs) -> Result<ColumnarValue> {
         let [strs, pair_delims, key_value_delims] = take_function_args("str_to_map", args.args)?;
+        let [strs_field, pair_delims_field, _] = take_function_args("str_to_map", args.arg_fields)?;
         let split_func = Split::new();
 
         let args_for_split = vec![strs, pair_delims];
-        let fields_for_split = vec![args.arg_fields[0].clone(), args.arg_fields[1].clone()];
+        let fields_for_split = vec![strs_field, pair_delims_field];
         let scalars_for_split = args_for_split
             .iter()
             .map(|arg| match arg {

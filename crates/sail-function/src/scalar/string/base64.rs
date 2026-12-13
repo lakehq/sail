@@ -10,9 +10,13 @@ use datafusion::arrow::array::{
     GenericBinaryBuilder, GenericStringArray, GenericStringBuilder, LargeBinaryArray,
     LargeStringArray, OffsetSizeTrait, StringArray, StringViewArray,
 };
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, plan_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::{
+    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
+};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 
 const SPARK_BASE64_DECODE: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
@@ -49,27 +53,37 @@ impl ScalarUDFImpl for Base64 {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if arg_types.len() != 1 {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
             return plan_err!(
                 "{} expects 1 argument, but got {}",
                 self.name(),
-                arg_types.len()
+                args.arg_fields.len()
             );
-        }
-        match arg_types[0] {
+        };
+        let data_type = match arg.data_type() {
             DataType::Utf8
             | DataType::Utf8View
             | DataType::Binary
             | DataType::FixedSizeBinary(_)
-            | DataType::BinaryView => Ok(DataType::Utf8),
-            DataType::LargeUtf8 | DataType::LargeBinary => Ok(DataType::LargeUtf8),
-            DataType::Null => Ok(DataType::Utf8),
-            _ => plan_err!(
-                "1st argument should be String or Binary, got {}",
-                arg_types[0]
-            ),
-        }
+            | DataType::BinaryView
+            | DataType::Null => DataType::Utf8,
+            DataType::LargeUtf8 | DataType::LargeBinary => DataType::LargeUtf8,
+            other => {
+                return plan_err!("1st argument should be String or Binary, got {other}");
+            }
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            data_type,
+            arg.is_nullable() || arg.data_type().is_null(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -350,20 +364,30 @@ impl ScalarUDFImpl for Unbase64 {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [arg_type] = arg_types else {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
             return plan_err!(
                 "{} expects 1 argument, but got {}",
                 self.name(),
-                arg_types.len()
+                args.arg_fields.len()
             );
         };
-        match arg_type {
-            DataType::Utf8 | DataType::Utf8View => Ok(DataType::Binary),
-            DataType::LargeUtf8 => Ok(DataType::LargeBinary),
-            DataType::Null => Ok(DataType::Binary),
-            _ => plan_err!("1st argument should be String, got {}", arg_types[0]),
-        }
+        let data_type = match arg.data_type() {
+            DataType::Utf8 | DataType::Utf8View | DataType::Null => DataType::Binary,
+            DataType::LargeUtf8 => DataType::LargeBinary,
+            other => return plan_err!("1st argument should be String, got {other}"),
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            data_type,
+            arg.is_nullable() || arg.data_type().is_null(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -459,7 +483,6 @@ impl ScalarUDFImpl for Unbase64 {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{BinaryArray, LargeBinaryArray, LargeStringArray, StringArray};
-    use datafusion::arrow::datatypes::Field;
     use datafusion_common::config::ConfigOptions;
 
     use super::*;
@@ -467,12 +490,15 @@ mod tests {
     fn invoke(udf: &dyn ScalarUDFImpl, array: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
         let field = Arc::new(Field::new("v", array.data_type().clone(), true));
         let number_rows = array.len();
-        let return_type = udf.return_type(&[array.data_type().clone()])?;
+        let return_field = udf.return_field_from_args(ReturnFieldArgs {
+            arg_fields: std::slice::from_ref(&field),
+            scalar_arguments: &[None],
+        })?;
         let result = udf.invoke_with_args(ScalarFunctionArgs {
             args: vec![ColumnarValue::Array(array)],
-            arg_fields: vec![Arc::clone(&field)],
+            arg_fields: vec![field],
             number_rows,
-            return_field: Arc::new(Field::new("r", return_type, true)),
+            return_field,
             config_options: Arc::new(ConfigOptions::default()),
         })?;
         result.into_array(number_rows)

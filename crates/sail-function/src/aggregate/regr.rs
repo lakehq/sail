@@ -25,7 +25,7 @@ use std::sync::Arc;
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::{as_float64_array, as_uint64_array};
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, internal_err};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
@@ -102,17 +102,17 @@ impl AggregateUDFImpl for Regr {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        if self.regr_type == RegrType::Count {
-            // Spark `RegrCount` is a `Count`, which returns BIGINT.
-            Ok(DataType::Int64)
-        } else {
-            Ok(DataType::Float64)
-        }
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
     }
 
-    fn is_nullable(&self) -> bool {
-        // `regr_count` returns 0 when there are no pairs, like `count`.
-        self.regr_type != RegrType::Count
+    fn return_field(&self, _arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let (data_type, nullable) = if self.regr_type == RegrType::Count {
+            // Spark `RegrCount` is a `Count`, which returns non-nullable BIGINT (0 when empty).
+            (DataType::Int64, false)
+        } else {
+            (DataType::Float64, true)
+        };
+        Ok(Arc::new(Field::new(self.name(), data_type, nullable)))
     }
 
     fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
