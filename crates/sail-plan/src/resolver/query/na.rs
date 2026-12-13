@@ -105,7 +105,10 @@ impl PlanResolver<'_> {
             return true;
         }
         match (from_type, to_type) {
-            (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8 | DataType::LargeUtf8) => true,
+            (
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            ) => true,
             (DataType::Null, _) => true,
             (_, DataType::Null) => true,
             // Only care about checking numeric types because we do TryCast.

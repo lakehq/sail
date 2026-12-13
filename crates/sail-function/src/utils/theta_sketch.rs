@@ -106,6 +106,13 @@ pub(crate) fn update_sketch_from_array(sketch: &mut ThetaSketch, values: &ArrayR
                 }
             }
         }
+        DataType::BinaryView => {
+            for v in values.as_binary_view().iter().flatten() {
+                if !v.is_empty() {
+                    sketch.update(raw_bytes::from_slice(v));
+                }
+            }
+        }
         DataType::Utf8 => {
             for v in values.as_string::<i32>().iter().flatten() {
                 if !v.is_empty() {

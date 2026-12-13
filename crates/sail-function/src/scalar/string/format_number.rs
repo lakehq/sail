@@ -74,7 +74,9 @@ impl ScalarUDFImpl for FormatNumber {
                 ScalarValue::Int64(Some(d)) => {
                     format_with_scalar_spec(&args[0], |v| format_number_fixed(v, *d as i32))
                 }
-                ScalarValue::Utf8(Some(pattern)) => {
+                ScalarValue::Utf8(Some(pattern))
+                | ScalarValue::LargeUtf8(Some(pattern))
+                | ScalarValue::Utf8View(Some(pattern)) => {
                     let parsed = parse_pattern(pattern)?;
                     format_with_scalar_spec(&args[0], |v| {
                         Some(format_with_parsed_pattern(v, &parsed))
@@ -84,7 +86,9 @@ impl ScalarUDFImpl for FormatNumber {
                 | ScalarValue::Int16(None)
                 | ScalarValue::Int32(None)
                 | ScalarValue::Int64(None)
-                | ScalarValue::Utf8(None) => Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None))),
+                | ScalarValue::Utf8(None)
+                | ScalarValue::LargeUtf8(None)
+                | ScalarValue::Utf8View(None) => Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None))),
                 other => exec_err!(
                     "`format_number` second argument must be INT or STRING, got {}",
                     other.data_type()

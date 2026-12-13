@@ -2,7 +2,7 @@
 
 use std::fmt::Debug;
 
-use arrow::array::{Array, ArrayRef, BinaryArray};
+use arrow::array::{Array, ArrayRef, BinaryArray, BinaryViewArray};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::format_state_name;
@@ -339,6 +339,7 @@ fn validate_hll_sketch_agg_types(function_name: &str, arg_types: &[DataType]) ->
         DataType::Int32
         | DataType::Int64
         | DataType::Binary
+        | DataType::BinaryView
         | DataType::Utf8
         | DataType::LargeUtf8
         | DataType::Utf8View
@@ -363,7 +364,10 @@ fn validate_hll_binary_agg_types(function_name: &str, arg_types: &[DataType]) ->
             arg_types.len()
         );
     }
-    if !matches!(arg_types[0], DataType::Binary | DataType::Null) {
+    if !matches!(
+        arg_types[0],
+        DataType::Binary | DataType::BinaryView | DataType::Null
+    ) {
         return exec_err!(
             "{function_name} requires a binary sketch argument, got {}",
             arg_types[0]
@@ -378,18 +382,46 @@ fn validate_hll_binary_agg_types(function_name: &str, arg_types: &[DataType]) ->
     Ok(())
 }
 
-fn as_binary_array<'a>(array: &'a ArrayRef, context: &str) -> Result<Option<&'a BinaryArray>> {
+enum BinarySliceArray<'a> {
+    Binary(&'a BinaryArray),
+    View(&'a BinaryViewArray),
+}
+
+impl<'a> BinarySliceArray<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Binary(a) => a.len(),
+            Self::View(a) => a.len(),
+        }
+    }
+
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::Binary(a) => a.is_null(row),
+            Self::View(a) => a.is_null(row),
+        }
+    }
+
+    fn value(&self, row: usize) -> &'a [u8] {
+        match self {
+            Self::Binary(a) => a.value(row),
+            Self::View(a) => a.value(row),
+        }
+    }
+}
+
+fn as_binary_array<'a>(array: &'a ArrayRef, context: &str) -> Result<Option<BinarySliceArray<'a>>> {
     if matches!(array.data_type(), DataType::Null) {
         return Ok(None);
     }
-    array
-        .as_any()
-        .downcast_ref::<BinaryArray>()
-        .map(Some)
-        .ok_or_else(|| {
-            DataFusionError::Internal(format!(
-                "{context} expected BinaryArray, got {}",
-                array.data_type()
-            ))
-        })
+    if let Some(a) = array.as_any().downcast_ref::<BinaryArray>() {
+        return Ok(Some(BinarySliceArray::Binary(a)));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<BinaryViewArray>() {
+        return Ok(Some(BinarySliceArray::View(a)));
+    }
+    Err(DataFusionError::Internal(format!(
+        "{context} expected BinaryArray or BinaryViewArray, got {}",
+        array.data_type()
+    )))
 }

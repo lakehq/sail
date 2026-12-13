@@ -127,6 +127,7 @@ fn validate_count_min_sketch_types(arg_types: &[DataType]) -> Result<()> {
         | DataType::Int32
         | DataType::Int64
         | DataType::Binary
+        | DataType::BinaryView
         | DataType::Utf8
         | DataType::LargeUtf8
         | DataType::Utf8View

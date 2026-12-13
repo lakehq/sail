@@ -75,24 +75,40 @@ impl<W: Write> TextWriter<W> {
         }
 
         let column = batch.column(0);
-        let string_array = column
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| {
-                ArrowError::CastError("Failed to cast column to StringArray".to_string())
-            })?;
-
         // BufWriter uses a buffer size of 8KB, so double this and flush once we have more than 8KB
         let mut buffer = Vec::with_capacity(16 * 1024);
-        for row_idx in 0..batch.num_rows() {
-            if !string_array.is_null(row_idx) {
-                buffer.extend_from_slice(string_array.value(row_idx).as_bytes());
+        let mut write_rows = |iter: &mut dyn Iterator<Item = Option<&str>>| -> Result<()> {
+            for val in iter {
+                if let Some(s) = val {
+                    buffer.extend_from_slice(s.as_bytes());
+                }
+                if buffer.len() > 8 * 1024 {
+                    self.writer.write_all(&buffer)?;
+                    buffer.clear();
+                }
+                buffer.write_all(&[self.line_sep])?;
             }
-            if buffer.len() > 8 * 1024 {
-                self.writer.write_all(&buffer)?;
-                buffer.clear();
-            }
-            buffer.write_all(&[self.line_sep])?;
+            Ok(())
+        };
+
+        if let Some(arr) = column.as_any().downcast_ref::<StringArray>() {
+            write_rows(&mut arr.iter())?;
+        } else if let Some(arr) = column
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::LargeStringArray>()
+        {
+            write_rows(&mut arr.iter())?;
+        } else if let Some(arr) = column
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringViewArray>()
+        {
+            write_rows(&mut arr.iter())?;
+        } else {
+            return Err(ArrowError::CastError(format!(
+                "Failed to cast column of type {} to string array",
+                column.data_type()
+            ))
+            .into());
         }
 
         if !buffer.is_empty() {

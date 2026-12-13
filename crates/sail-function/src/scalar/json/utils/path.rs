@@ -244,6 +244,26 @@ fn invoke_array_array<R: InvokeResult>(
                 Ok(output)
             }
         }
+        DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Utf8View => {
+            let json_array = cast_to_large_dictionary(json_array.as_any_dictionary())?;
+            let output = zip_apply::<R>(
+                json_array
+                    .downcast_dict::<StringViewArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "dictionary value type should be StringViewArray".to_string(),
+                        )
+                    })?,
+                path_array,
+                jiter_find,
+            )?;
+            if R::ACCEPT_DICT_RETURN {
+                // ensure return is a dictionary to satisfy the declaration above in return_type_check
+                Ok(Arc::new(wrap_as_large_dictionary(&json_array, output)?))
+            } else {
+                Ok(output)
+            }
+        }
         other_dict_type @ DataType::Dictionary(_, _) => {
             // Horrible case: dict containing union as input with array for paths, figure
             // out from the path type which union members we should access, repack the

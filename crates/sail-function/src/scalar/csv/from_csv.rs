@@ -201,18 +201,15 @@ impl ScalarUDFImpl for FromCSV {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         match arg_types {
-            [DataType::Utf8, DataType::Utf8] | [DataType::LargeUtf8, DataType::Utf8] => {
-                Ok(vec![arg_types[0].clone(), arg_types[1].clone()])
-            }
             [
+                DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
                 DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
+            ] => Ok(vec![DataType::Utf8, DataType::Utf8]),
+            [
+                DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
                 DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
                 DataType::Map(_, _),
-            ] => Ok(vec![
-                arg_types[0].clone(),
-                arg_types[1].clone(),
-                arg_types[2].clone(),
-            ]),
+            ] => Ok(vec![DataType::Utf8, DataType::Utf8, arg_types[2].clone()]),
             _ => plan_err!(
                 "`{}` function requires 2 or 3 arguments, got {}",
                 Self::FROM_CSV_NAME,

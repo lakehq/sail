@@ -481,3 +481,20 @@ def test_pivot_grouped_by_column_and_its_cast(spark):
         "bigint",
     ]
     assert [tuple(r) for r in df.collect()] == [(1, 1, 1, 1), (2, 2, 1, None)]
+
+
+def test_unpivot_mixed_parquet_and_literal_string_columns(spark, tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import pyspark.sql.functions as F  # noqa: N812
+
+    path = tmp_path / "strings.parquet"
+    pq.write_table(pa.table({"s": ["a", "b"]}), path)
+    df = spark.read.parquet(str(path)).withColumn("p", F.lit("x"))
+    result = df.unpivot([], ["s", "p"], "variable", "value").orderBy("variable", "value")
+    assert [tuple(r) for r in result.collect()] == [
+        ("p", "x"),
+        ("p", "x"),
+        ("s", "a"),
+        ("s", "b"),
+    ]

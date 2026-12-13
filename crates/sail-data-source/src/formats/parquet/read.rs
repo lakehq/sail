@@ -451,6 +451,10 @@ impl ReadFormat for ParquetReadFormat {
         Ok(SchemaSampling::MergeParquet { summaries_only })
     }
 
+    fn preserve_view_types(&self) -> bool {
+        self.options.schema_force_view_types
+    }
+
     fn statistics_field_matching(&self) -> StructFieldMatching {
         self.matching
     }

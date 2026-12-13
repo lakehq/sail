@@ -39,6 +39,7 @@ futures = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 regex = { workspace = true }
+regex-syntax = { workspace = true }
 reqwest = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }

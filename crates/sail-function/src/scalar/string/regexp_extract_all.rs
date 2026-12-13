@@ -124,19 +124,12 @@ impl ScalarUDFImpl for RegexpExtractAll {
 }
 
 fn regexp_extract_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
-    match args[0].data_type() {
-        DataType::LargeUtf8 => regexp_extract_downcast::<i64>(args),
-        _ => regexp_extract_downcast::<i32>(args),
-    }
-}
-
-fn regexp_extract_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<ArrayRef> {
     let [values_arr, pattern_arr, idx_arr] = take_function_args(RegexpExtract::NAME, args)?;
-    let values = values_arr.as_any().downcast_ref::<GenericStringArray<O>>();
+    let values = string_array_like(values_arr);
     let pattern = string_array_like(pattern_arr);
     let idx = opt_downcast_arg!(idx_arr, Int64Array);
 
-    match (values, pattern.as_deref(), idx.as_ref()) {
+    match (values.as_deref(), pattern.as_deref(), idx.as_ref()) {
         (Some(values), Some(pattern), Some(idx)) => {
             let pattern_len = pattern.len_();
             let idx_len = idx.len();
@@ -163,7 +156,7 @@ fn regexp_extract_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<Arra
                     idx.is_null(i)
                 };
 
-                if pattern_is_null || idx_is_null || values.is_null(i) {
+                if pattern_is_null || idx_is_null || values.is_null_(i) {
                     builder.append_null();
                 } else {
                     let re = regex_memo.resolve(
@@ -174,7 +167,7 @@ fn regexp_extract_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<Arra
                     let group_idx = idx_scalar_opt.unwrap_or_else(|| idx.value(i));
                     builder.append_value(extract_first_match(
                         RegexpExtract::NAME,
-                        values.value(i),
+                        values.value_(i),
                         re,
                         group_idx,
                     )?);
@@ -190,19 +183,12 @@ fn regexp_extract_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<Arra
 }
 
 fn regexp_extract_all_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
-    match args[0].data_type() {
-        DataType::LargeUtf8 => regexp_extract_all_downcast::<i64>(args),
-        _ => regexp_extract_all_downcast::<i32>(args),
-    }
-}
-
-fn regexp_extract_all_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<ArrayRef> {
     let [values_arr, pattern_arr, idx_arr] = take_function_args(RegexpExtractAll::NAME, args)?;
-    let values = values_arr.as_any().downcast_ref::<GenericStringArray<O>>();
+    let values = string_array_like(values_arr);
     let pattern = string_array_like(pattern_arr);
     let idx = opt_downcast_arg!(idx_arr, Int64Array);
 
-    match (values, pattern.as_deref(), idx.as_ref()) {
+    match (values.as_deref(), pattern.as_deref(), idx.as_ref()) {
         (Some(values), Some(pattern), Some(idx)) => {
             let pattern_len = pattern.len_();
             let idx_len = idx.len();
@@ -229,7 +215,7 @@ fn regexp_extract_all_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<
                     idx.is_null(i)
                 };
 
-                if pattern_is_null || idx_is_null || values.is_null(i) {
+                if pattern_is_null || idx_is_null || values.is_null_(i) {
                     builder.append_null();
                 } else {
                     let re = regex_memo.resolve(
@@ -240,7 +226,7 @@ fn regexp_extract_all_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<
                     let group_idx = idx_scalar_opt.unwrap_or_else(|| idx.value(i));
                     let matches = extract_all_matches(
                         RegexpExtractAll::NAME,
-                        values.value(i),
+                        values.value_(i),
                         re,
                         group_idx,
                     )?;
@@ -319,13 +305,30 @@ impl<O: OffsetSizeTrait> StringArrayLike for GenericStringArray<O> {
     }
 }
 
+impl StringArrayLike for datafusion::arrow::array::StringViewArray {
+    fn len_(&self) -> usize {
+        self.len()
+    }
+    fn is_valid_(&self, i: usize) -> bool {
+        self.is_valid(i)
+    }
+    fn is_null_(&self, i: usize) -> bool {
+        self.is_null(i)
+    }
+    fn value_(&self, i: usize) -> &str {
+        self.value(i)
+    }
+}
+
 fn string_array_like(array: &ArrayRef) -> Option<Box<dyn StringArrayLike + '_>> {
     if let Some(array) = array.as_any().downcast_ref::<GenericStringArray<i32>>() {
+        Some(Box::new(array))
+    } else if let Some(array) = array.as_any().downcast_ref::<GenericStringArray<i64>>() {
         Some(Box::new(array))
     } else {
         array
             .as_any()
-            .downcast_ref::<GenericStringArray<i64>>()
+            .downcast_ref::<datafusion::arrow::array::StringViewArray>()
             .map(|array| Box::new(array) as Box<dyn StringArrayLike>)
     }
 }
