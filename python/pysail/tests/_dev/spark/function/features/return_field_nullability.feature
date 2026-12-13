@@ -15,14 +15,11 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
           version() AS ver,
           current_timestamp() AS cur_ts,
           now() AS now_ts,
-          is_variant_null(CAST(NULL AS VARIANT)) AS ivn_null,
-          is_variant_null(parse_json('null')) AS ivn_json_null,
           schema_of_csv('1,abc') AS csv_schema,
           schema_of_json('{"a": 1}') AS json_schema,
           uuid() AS u,
           rand() AS r,
-          randn() AS rn,
-          randstr(4) AS rs
+          randn() AS rn
         FROM VALUES (1), (CAST(NULL AS INT)) AS t(c)
         """
       Then query schema
@@ -34,13 +31,28 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
          |-- ver: string (nullable = false)
          |-- cur_ts: timestamp (nullable = false)
          |-- now_ts: timestamp (nullable = false)
-         |-- ivn_null: boolean (nullable = false)
-         |-- ivn_json_null: boolean (nullable = false)
          |-- csv_schema: string (nullable = false)
          |-- json_schema: string (nullable = false)
          |-- u: string (nullable = false)
          |-- r: double (nullable = false)
          |-- rn: double (nullable = false)
+        """
+
+    @spark-4
+    Scenario: Spark 4 non-nullable scalar UDFs declare nullable = false
+      When query
+        """
+        SELECT
+          is_variant_null(CAST(NULL AS VARIANT)) AS ivn_null,
+          is_variant_null(parse_json('null')) AS ivn_json_null,
+          randstr(4) AS rs
+        FROM VALUES (1), (CAST(NULL AS INT)) AS t(c)
+        """
+      Then query schema
+        """
+        root
+         |-- ivn_null: boolean (nullable = false)
+         |-- ivn_json_null: boolean (nullable = false)
          |-- rs: string (nullable = false)
         """
 
@@ -94,7 +106,6 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
         """
 
     @spark-4
-    @spark-4
     Scenario: Variant scalar UDFs follow Spark nullability rules
       When query
         """
@@ -127,7 +138,6 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
         """
 
     @spark-4.1
-    @spark-4.1
     Scenario: Geo scalar UDFs follow input nullability
       When query
         """
@@ -157,7 +167,33 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
          |-- bin_nl: binary (nullable = true)
         """
 
-    Scenario: base32 and base64 codecs follow input nullability
+    Scenario: base64 codecs follow input nullability
+      When query
+        """
+        WITH s AS (
+          SELECT
+            CAST(id AS STRING) AS nn,
+            CASE WHEN id = 0 THEN NULL ELSE CAST(id AS STRING) END AS nl
+          FROM range(2)
+        )
+        SELECT
+          base64(nn) AS b64_nn,
+          base64(nl) AS b64_nl,
+          unbase64(base64(nn)) AS ub64_nn,
+          unbase64(base64(nl)) AS ub64_nl
+        FROM s
+        """
+      Then query schema
+        """
+        root
+         |-- b64_nn: string (nullable = false)
+         |-- b64_nl: string (nullable = true)
+         |-- ub64_nn: binary (nullable = false)
+         |-- ub64_nl: binary (nullable = true)
+        """
+
+    @spark-4.3
+    Scenario: base32 codecs follow input nullability
       When query
         """
         WITH s AS (
@@ -170,11 +206,7 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
           to_base32(nn) AS b32_nn,
           to_base32(nl) AS b32_nl,
           from_base32(to_base32(nn)) AS ub32_nn,
-          from_base32(to_base32(nl)) AS ub32_nl,
-          base64(nn) AS b64_nn,
-          base64(nl) AS b64_nl,
-          unbase64(base64(nn)) AS ub64_nn,
-          unbase64(base64(nl)) AS ub64_nl
+          from_base32(to_base32(nl)) AS ub32_nl
         FROM s
         """
       Then query schema
@@ -184,10 +216,6 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
          |-- b32_nl: string (nullable = true)
          |-- ub32_nn: binary (nullable = false)
          |-- ub32_nl: binary (nullable = true)
-         |-- b64_nn: string (nullable = false)
-         |-- b64_nl: string (nullable = true)
-         |-- ub64_nn: binary (nullable = false)
-         |-- ub64_nl: binary (nullable = true)
         """
 
     Scenario: datetime, formatting, binary, and numeric unary UDFs follow Spark nullability
@@ -434,7 +462,6 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
         )
         SELECT
           regr_count(CAST(id AS DOUBLE), CAST(id AS DOUBLE)) AS rc,
-          schema_of_variant_agg(parse_json(CAST(id AS STRING))) AS sova,
           bitmap_construct_agg(bitmap_bit_position(id)) AS bmc,
           bitmap_or_agg(bm) AS bmo,
           bitmap_and_agg(bm) AS bma,
@@ -450,7 +477,6 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
         """
         root
          |-- rc: long (nullable = false)
-         |-- sova: string (nullable = false)
          |-- bmc: binary (nullable = false)
          |-- bmo: binary (nullable = false)
          |-- bma: binary (nullable = false)
@@ -460,6 +486,19 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
          |-- tua: binary (nullable = false)
          |-- tia: binary (nullable = false)
          |-- cms: binary (nullable = false)
+        """
+
+    @spark-4
+    Scenario: schema_of_variant_agg declares nullable = false
+      When query
+        """
+        SELECT schema_of_variant_agg(parse_json(CAST(id AS STRING))) AS sova
+        FROM range(3)
+        """
+      Then query schema
+        """
+        root
+         |-- sova: string (nullable = false)
         """
 
     Scenario: grouping_id declares nullable = false
@@ -491,13 +530,10 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
           regr_slope(CAST(id AS DOUBLE), CAST(id AS DOUBLE)) AS rs,
           percentile(id, 0.5) AS pct,
           approx_percentile(id, 0.5) AS apct,
-          vector_avg(array(CAST(id AS FLOAT))) AS vavg,
-          vector_sum(array(CAST(id AS FLOAT))) AS vsum,
           bool_and(id >= 0) AS ba,
           bool_or(id >= 0) AS bo,
           kurtosis(id) AS kurt,
-          skewness(id) AS skew,
-          product(id + 1) AS prod
+          skewness(id) AS skew
         FROM range(3)
         """
       Then query schema
@@ -515,13 +551,39 @@ Feature: Output schema nullability and nested containsNull parity across UDFs, U
          |-- rs: double (nullable = true)
          |-- pct: double (nullable = true)
          |-- apct: long (nullable = true)
-         |-- vavg: array (nullable = true)
-         |    |-- element: float (containsNull = false)
-         |-- vsum: array (nullable = true)
-         |    |-- element: float (containsNull = false)
          |-- ba: boolean (nullable = true)
          |-- bo: boolean (nullable = true)
          |-- kurt: double (nullable = true)
          |-- skew: double (nullable = true)
+        """
+
+    @spark-4.2
+    Scenario: vector aggregates stay nullable with non-null elements
+      When query
+        """
+        SELECT
+          vector_avg(array(CAST(id AS FLOAT))) AS vavg,
+          vector_sum(array(CAST(id AS FLOAT))) AS vsum
+        FROM range(3)
+        """
+      Then query schema
+        """
+        root
+         |-- vavg: array (nullable = true)
+         |    |-- element: float (containsNull = false)
+         |-- vsum: array (nullable = true)
+         |    |-- element: float (containsNull = false)
+        """
+
+    @sail-only
+    Scenario: product stays nullable over non-nullable inputs
+      When query
+        """
+        SELECT product(id + 1) AS prod
+        FROM range(3)
+        """
+      Then query schema
+        """
+        root
          |-- prod: double (nullable = true)
         """

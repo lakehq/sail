@@ -15,18 +15,28 @@ Feature: Non-nullable UDAFs return non-null defaults on empty inputs and empty w
         | gid |
         | 0   |
 
-    Scenario: regr_count and schema_of_variant_agg over empty table return non-null defaults
+    Scenario: regr_count over empty table returns 0
       When query
         """
-        SELECT
-          regr_count(CAST(id AS DOUBLE), CAST(id AS DOUBLE)) AS rc,
-          schema_of_variant_agg(parse_json(CAST(id AS STRING))) AS sova
+        SELECT regr_count(CAST(id AS DOUBLE), CAST(id AS DOUBLE)) AS rc
         FROM range(3)
         WHERE 1 = 0
         """
       Then query result
-        | rc | sova |
-        | 0  | VOID |
+        | rc |
+        | 0  |
+
+    @spark-4
+    Scenario: schema_of_variant_agg over empty table returns VOID
+      When query
+        """
+        SELECT schema_of_variant_agg(parse_json(CAST(id AS STRING))) AS sova
+        FROM range(3)
+        WHERE 1 = 0
+        """
+      Then query result
+        | sova |
+        | VOID |
 
     Scenario: bitmap aggregates over empty table return full 4KB default bitmaps
       When query
