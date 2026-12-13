@@ -516,7 +516,7 @@ def test_select_expression(df):
     assert_frame_equal(df.selectExpr("b.*").toPandas(), pd.DataFrame({"foo": ["hello", "world"]}))
 
 
-@pytest.mark.spark(version=">=4", reason="Uses Sail's hmac function")
+@pytest.mark.spark(version=">=4.3", reason="Requires the hmac function added in Spark 4.3")
 def test_hmac_sha256(spark):
     """Test HMAC-SHA256 function through SQL.
 
@@ -538,9 +538,7 @@ def test_hmac_sha256(spark):
 
     # Compare the hex strings (case-insensitive).
     assert actual is not None, "HMAC result should not be None"
-    assert str(actual).upper() == expected, (
-        f"HMAC result mismatch: expected {expected}, got {str(actual)}"
-    )
+    assert str(actual).upper() == expected, f"HMAC result mismatch: expected {expected}, got {actual!s}"
 
 
 @pytest.mark.skip(reason="not implemented")

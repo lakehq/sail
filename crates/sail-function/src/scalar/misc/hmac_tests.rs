@@ -12,7 +12,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::{Result, ScalarValue};
+use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 
 use crate::scalar::misc::hmac::Hmac;
@@ -31,10 +31,15 @@ const SHA256_OTHER: &str = "A11107395894AFE963B4342C4E53551F93B6CA203C3DA12796E5
 fn decode_hex(value: &str) -> Vec<u8> {
     value
         .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            let pair = std::str::from_utf8(pair).expect("hex is ASCII");
-            u8::from_str_radix(pair, 16).expect("valid hex")
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| match std::str::from_utf8(pair.as_slice()) {
+            Ok(s) => match u8::from_str_radix(s, 16) {
+                Ok(b) => b,
+                Err(_) => unreachable!("valid hex"),
+            },
+            Err(_) => unreachable!("hex is ASCII"),
         })
         .collect()
 }
@@ -78,17 +83,17 @@ fn invoke_scalar(
 fn scalar_bytes(value: ColumnarValue) -> Option<Vec<u8>> {
     match value {
         ColumnarValue::Scalar(ScalarValue::Binary(bytes)) => bytes,
-        _ => panic!("expected a binary scalar result"),
+        _ => unreachable!("expected a binary scalar result"),
     }
 }
 
-fn binary_array(value: ColumnarValue, number_rows: usize) -> BinaryArray {
-    let array = value.to_array(number_rows).expect("to_array");
-    array
+fn binary_array(value: ColumnarValue, number_rows: usize) -> Result<BinaryArray> {
+    let array = value.to_array(number_rows)?;
+    Ok(array
         .as_any()
         .downcast_ref::<BinaryArray>()
-        .expect("binary array")
-        .clone()
+        .ok_or_else(|| DataFusionError::Plan("expected binary array".to_string()))?
+        .clone())
 }
 
 #[test]
@@ -229,41 +234,50 @@ fn hmac_null_propagates_before_algorithm_validation() -> Result<()> {
 
 #[test]
 fn hmac_empty_key_error() {
-    let err = invoke_scalar(
+    match invoke_scalar(
         ScalarValue::Utf8(Some(String::new())),
         ScalarValue::Utf8(Some("message".to_string())),
         Some("SHA-256"),
-    )
-    .expect_err("empty key must be rejected");
-    assert!(
-        err.to_string().contains("empty key"),
-        "expected an error about the empty key, got: {err}"
-    );
+    ) {
+        Err(err) => {
+            assert!(
+                err.to_string().contains("empty key"),
+                "expected an error about the empty key, got: {err}"
+            );
+        }
+        Ok(_) => unreachable!("expected an error for empty key"),
+    }
 
-    let err = invoke_scalar(
+    match invoke_scalar(
         ScalarValue::Utf8(Some(String::new())),
         ScalarValue::Utf8(Some("message".to_string())),
         None,
-    )
-    .expect_err("empty key must be rejected for the default algorithm too");
-    assert!(
-        err.to_string().contains("empty key"),
-        "expected an error about the empty key, got: {err}"
-    );
+    ) {
+        Err(err) => {
+            assert!(
+                err.to_string().contains("empty key"),
+                "expected an error about the empty key, got: {err}"
+            );
+        }
+        Ok(_) => unreachable!("expected an error for empty key"),
+    }
 }
 
 #[test]
 fn hmac_unsupported_algorithm_error() {
-    let err = invoke_scalar(
+    match invoke_scalar(
         ScalarValue::Utf8(Some("key".to_string())),
         ScalarValue::Utf8(Some("message".to_string())),
         Some("UNSUPPORTED"),
-    )
-    .expect_err("unsupported algorithm must be rejected");
-    assert!(
-        err.to_string().contains("UNSUPPORTED"),
-        "expected an error containing the unsupported algorithm name, got: {err}"
-    );
+    ) {
+        Err(err) => {
+            assert!(
+                err.to_string().contains("UNSUPPORTED"),
+                "expected an error containing the unsupported algorithm name, got: {err}"
+            );
+        }
+        Ok(_) => unreachable!("expected an error for unsupported algorithm"),
+    }
 }
 
 #[test]
@@ -280,7 +294,7 @@ fn hmac_array_execution_with_nulls() -> Result<()> {
         ColumnarValue::Scalar(ScalarValue::Utf8(Some("SHA-256".to_string()))),
     ])?;
     assert!(matches!(result, ColumnarValue::Array(_)));
-    let result = binary_array(result, 3);
+    let result = binary_array(result, 3)?;
     assert_eq!(result.len(), 3);
     assert_eq!(result.value(0).to_vec(), decode_hex(SHA256));
     assert_eq!(result.value(1).to_vec(), decode_hex(SHA256));
@@ -295,7 +309,7 @@ fn hmac_broadcasts_scalars_for_array_execution() -> Result<()> {
         ColumnarValue::Scalar(ScalarValue::Utf8(Some("key".to_string()))),
         ColumnarValue::Array(messages),
     ])?;
-    let result = binary_array(result, 2);
+    let result = binary_array(result, 2)?;
     assert_eq!(result.value(0).to_vec(), decode_hex(SHA256));
     assert_eq!(result.value(1).to_vec(), decode_hex(SHA256_OTHER));
     Ok(())
@@ -311,7 +325,7 @@ fn hmac_accepts_string_view_arrays() -> Result<()> {
         ColumnarValue::Array(messages),
         ColumnarValue::Array(algorithms),
     ])?;
-    let result = binary_array(result, 1);
+    let result = binary_array(result, 1)?;
     assert_eq!(result.value(0).to_vec(), decode_hex(SHA256));
     Ok(())
 }
@@ -324,7 +338,7 @@ fn hmac_accepts_binary_view_arrays() -> Result<()> {
         ColumnarValue::Array(keys),
         ColumnarValue::Array(messages),
     ])?;
-    let result = binary_array(result, 1);
+    let result = binary_array(result, 1)?;
     assert_eq!(result.value(0).to_vec(), decode_hex(SHA256));
     Ok(())
 }
@@ -337,7 +351,7 @@ fn hmac_accepts_large_string_and_binary_arrays() -> Result<()> {
         ColumnarValue::Array(keys),
         ColumnarValue::Array(messages),
     ])?;
-    let result = binary_array(result, 1);
+    let result = binary_array(result, 1)?;
     assert_eq!(result.value(0).to_vec(), decode_hex(SHA256));
     Ok(())
 }

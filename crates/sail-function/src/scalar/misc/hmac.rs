@@ -148,7 +148,10 @@ fn compute_hmac(arrays: &[ArrayRef]) -> Result<ArrayRef> {
         }
 
         // 2. Normalize the algorithm name (case-insensitive, accept aliases).
-        let raw_algorithm = algorithm_values[i].as_ref().unwrap();
+        let raw_algorithm = match algorithm_values[i].as_deref() {
+            Some(s) => s,
+            None => unreachable!("algorithm value must be non-None at this point"),
+        };
         let algorithm = match normalize_algorithm_name(raw_algorithm) {
             Some(canonical) => canonical,
             None => {
@@ -161,13 +164,19 @@ fn compute_hmac(arrays: &[ArrayRef]) -> Result<ArrayRef> {
         // 3. The canonical algorithm is guaranteed supported by normalize_algorithm_name.
 
         // 4. Reject empty non-NULL keys.
-        let key = key_values[i].as_deref().unwrap();
+        let key = match key_values[i].as_deref() {
+            Some(s) => s,
+            None => unreachable!("key value must be non-None at this point"),
+        };
         if key.is_empty() {
             return Err(DataFusionError::Plan("hmac: empty key".to_string()));
         }
 
         // 5. Compute HMAC for valid (non-NULL) inputs.
-        let message = message_values[i].as_deref().unwrap();
+        let message = match message_values[i].as_deref() {
+            Some(s) => s,
+            None => unreachable!("message value must be non-None at this point"),
+        };
         let result_bytes = hmac_compute(key, message, algorithm)?;
         result_values.push(Some(result_bytes));
     }
@@ -193,7 +202,7 @@ fn binary_row_values(arr: &ArrayRef) -> Result<Vec<Option<Vec<u8>>>> {
         return Ok(string_array_to_binary_values(a));
     }
     if let Ok(a) = as_string_view_array(arr) {
-        return Ok(string_view_array_to_binary_values(&a));
+        return Ok(string_view_array_to_binary_values(a));
     }
     if let Ok(a) = as_binary_array(arr) {
         return Ok(binary_array_to_binary_values(a));
@@ -205,7 +214,7 @@ fn binary_row_values(arr: &ArrayRef) -> Result<Vec<Option<Vec<u8>>>> {
         return Ok(large_binary_array_to_binary_values(a));
     }
     if let Ok(a) = as_binary_view_array(arr) {
-        return Ok(binary_view_array_to_binary_values(&a));
+        return Ok(binary_view_array_to_binary_values(a));
     }
     // Null arrays (e.g., produced by broadcasting a NULL scalar) are all null.
     if as_null_array(arr).is_ok() {
@@ -307,7 +316,7 @@ fn algorithm_row_values(arr: &ArrayRef) -> Result<Vec<Option<String>>> {
         return Ok(string_array_to_algorithm_names(a));
     }
     if let Ok(a) = as_string_view_array(arr) {
-        return Ok(string_view_array_to_algorithm_names(&a));
+        return Ok(string_view_array_to_algorithm_names(a));
     }
     if let Ok(a) = as_large_string_array(arr) {
         return Ok(large_string_array_to_algorithm_names(a));
