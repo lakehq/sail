@@ -185,7 +185,7 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
                 })?;
                 let return_field = Arc::new(
                     scalar_udf
-                        .return_field(&Schema::empty())?
+                        .return_field(input_schema)?
                         .as_ref()
                         .clone()
                         .with_metadata(node.metadata),
