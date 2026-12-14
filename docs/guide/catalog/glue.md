@@ -22,6 +22,9 @@ See [Common Options](./index.md#common-options) for caching and other common opt
 
 You can use any AWS credential provider supported by the AWS SDK to authenticate with AWS Glue.
 
+The catalog option `endpoint_url` overrides the endpoint for both Glue and Lake Formation.
+If the services use separate endpoints, omit `endpoint_url` and set the [AWS SDK service-specific endpoints](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html) with `AWS_ENDPOINT_URL_GLUE` and `AWS_ENDPOINT_URL_LAKEFORMATION`.
+
 ## Lake Formation credentials
 
 Register the S3 location with Lake Formation using a [custom IAM role](https://docs.aws.amazon.com/lake-formation/latest/dg/initial-lf-config.html) that can access the table data.
