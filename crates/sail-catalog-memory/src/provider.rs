@@ -14,7 +14,9 @@ use sail_catalog::provider::{
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
     StageTableOptions, plain_lakehouse_create_table_metadata_requirement,
 };
-use sail_catalog::utils::{quote_namespace_if_needed, resolve_local_table_dir};
+use sail_catalog::utils::{
+    normalize_remote_table_location, quote_namespace_if_needed, resolve_local_table_dir,
+};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement,
     TableStatus, alter_column_default, alter_column_type,
@@ -31,6 +33,21 @@ const GATE_CLEANUP_INTERVAL: u64 = 64;
 
 fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn same_remote_location(left: &str, right: &str) -> bool {
+    if left == right
+        || (!left.is_empty() && left.trim_end_matches('/') == right.trim_end_matches('/'))
+    {
+        return true;
+    }
+    match (
+        normalize_remote_table_location(left),
+        normalize_remote_table_location(right),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// Empty tables can be registered before their directories exist. Resolve
@@ -452,7 +469,6 @@ impl CatalogProvider for MemoryCatalogProvider {
         candidate: &str,
         local_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {
-        let candidate_trimmed = candidate.trim_end_matches('/');
         let current_db_location = self
             .databases
             .get(database)
@@ -471,10 +487,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 && let Some(current_loc) = current_db_location.as_deref()
                 && let Some(other_loc) = db.status.location.as_deref()
             {
-                if other_loc == current_loc
-                    || (!other_loc.is_empty()
-                        && other_loc.trim_end_matches('/') == current_loc.trim_end_matches('/'))
-                {
+                if same_remote_location(other_loc, current_loc) {
                     return Ok(true);
                 }
                 if let Some(cur_dir) = current_db_dir.as_deref() {
@@ -492,9 +505,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 let Some(location) = status.kind.location() else {
                     continue;
                 };
-                if location == candidate
-                    || (!location.is_empty() && location.trim_end_matches('/') == candidate_trimmed)
-                {
+                if same_remote_location(location, candidate) {
                     return Ok(true);
                 }
                 let Some(dir) = local_dir else {
@@ -1171,7 +1182,30 @@ mod tests {
                 .is_table_location_registered(&second, "s3://bucket/warehouse/fresh", None)
                 .await?
         );
-        // Unshared warehouse (db3) still matches exact registered table locations across namespaces.
+        let aliased = Namespace::try_from(vec!["db4".to_string()])?;
+        provider
+            .create_database(
+                &aliased,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: Some("s3://bucket/unused/../warehouse".to_string()),
+                    properties: vec![],
+                },
+            )
+            .await?;
+
+        // Shared warehouse via remote alias (`unused/..`) isolates new managed tables.
+        assert!(
+            provider
+                .is_table_location_registered(
+                    &aliased,
+                    "s3://bucket/unused/../warehouse/fresh",
+                    None
+                )
+                .await?
+        );
+        // Unshared warehouse (db3) still matches normalized remote table locations across namespaces.
         assert!(
             provider
                 .is_table_location_registered(&third, "s3://bucket/warehouse/item", None)
@@ -1180,6 +1214,16 @@ mod tests {
         assert!(
             provider
                 .is_table_location_registered(&third, "s3://bucket/warehouse/item/", None)
+                .await?
+        );
+        assert!(
+            provider
+                .is_table_location_registered(&third, "s3://bucket/unused/../warehouse/item", None)
+                .await?
+        );
+        assert!(
+            provider
+                .is_table_location_registered(&third, "s3a://bucket/./warehouse/item", None)
                 .await?
         );
         assert!(
