@@ -1499,6 +1499,22 @@ impl CatalogProvider for GlueCatalogProvider {
         }
     }
 
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        let is_write_precondition = options.is_write_precondition;
+        let status = self.create_table(database, table, options).await?;
+        let update = if is_write_precondition {
+            self.credential_update(&status)
+        } else {
+            TableStorageCredentialsUpdate::NotLoaded
+        };
+        Ok((status, update))
+    }
+
     fn create_table_metadata_requirement(
         &self,
         options: &CreateTableOptions,
@@ -2131,11 +2147,25 @@ impl CatalogProvider for GlueCatalogProvider {
 
     async fn resolve_lakehouse_table(
         &self,
-        _database: &Namespace,
-        _table: &str,
+        database: &Namespace,
+        table: &str,
         status: &TableStatus,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<LakehouseResolvedTable> {
+        // GetTables does not reliably report IsRegisteredWithLakeFormation.
+        // Defer the authoritative lookup until a listing needs storage access.
+        // https://docs.aws.amazon.com/lake-formation/latest/dg/limitations.html
+        let refreshed;
+        let status = if self.config.vended_credentials
+            && status
+                .catalog_metadata_value(lake_formation::REGISTRATION_UNKNOWN)
+                .is_some()
+        {
+            refreshed = self.get_table(database, table).await?;
+            &refreshed
+        } else {
+            status
+        };
         let mut resolved = resolve_lakehouse_table_status(
             self.get_name(),
             request.catalog_table,
@@ -2170,7 +2200,20 @@ impl CatalogProvider for GlueCatalogProvider {
                 if tbl.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
                     continue;
                 }
-                tables.push(self.table_to_status(database, tbl)?);
+                let mut status = self.table_to_status(database, tbl)?;
+                if self.config.vended_credentials
+                    && status
+                        .kind
+                        .location()
+                        .and_then(lake_formation::s3_location)
+                        .is_some()
+                {
+                    status.catalog_metadata.push((
+                        lake_formation::REGISTRATION_UNKNOWN.to_string(),
+                        "true".to_string(),
+                    ));
+                }
+                tables.push(status);
             }
         }
 

@@ -12,6 +12,11 @@ import boto3
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyiceberg.partitioning import PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.table.metadata import new_table_metadata
+from pyiceberg.table.sorting import SortOrder
+from pyiceberg.types import LongType, NestedField
 
 from pysail.testing._dev.containers.cloud_storage import forward_http_request, read_request_body, serve_local_http
 from pysail.testing._dev.isolated_server import isolated_spark_connect_server
@@ -31,6 +36,16 @@ def storage(moto_endpoint):
     for mode in ("local", "local-cluster"):
         for name in ("items", "ordinary", "disabled", "denied", "filtered", "mismatch", "expired", "refresh"):
             s3.put_object(Bucket=BUCKET, Key=f"{mode}/{name}/data.parquet", Body=data.getvalue())
+        metadata = new_table_metadata(
+            Schema(NestedField(1, "id", LongType())),
+            PartitionSpec(),
+            SortOrder(),
+            f"s3://{BUCKET}/{mode}/listed",
+            {"comment": "from Iceberg metadata"},
+        )
+        s3.put_object(
+            Bucket=BUCKET, Key=f"{mode}/listed/metadata/v1.metadata.json", Body=metadata.model_dump_json().encode()
+        )
     return urlsplit(moto_endpoint)
 
 
@@ -43,15 +58,41 @@ def test_lake_formation_vending(storage, mode, capfd):
     refresh_keys = []
     alias_target = "refresh"
 
+    listed = {
+        "Name": "listed",
+        "DatabaseName": "test_db",
+        "CatalogId": ACCOUNT,
+        "Parameters": {
+            "table_type": "ICEBERG",
+            "metadata_location": f"s3://{BUCKET}/{mode}/listed/metadata/v1.metadata.json",
+        },
+        "StorageDescriptor": {"Location": f"s3://{BUCKET}/{mode}/listed"},
+    }
+    created = []
+
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             if self.path.startswith(f"/{BUCKET}/"):
                 self.forward()
                 return
             body = json.loads(read_request_body(self))
-            if self.headers.get("X-Amz-Target") == "AWSGlue.GetTable":
+            target = self.headers.get("X-Amz-Target")
+            if target == "AWSGlue.GetDatabase":
+                self.respond({"Database": {"Name": "test_db"}})
+            elif target == "AWSGlue.GetTables":
+                self.respond({"TableList": [{**listed, "IsRegisteredWithLakeFormation": False}]})
+            elif target == "AWSGlue.CreateTable":
+                created.append(body["TableInput"]["Name"])
+                self.respond({})
+            elif target == "AWSGlue.GetTable":
                 name = body["Name"]
                 lookups.append(name)
+                if name == "listed":
+                    self.respond({"Table": {**listed, "IsRegisteredWithLakeFormation": True}})
+                    return
+                if name == "created" and name not in created:
+                    self.respond({"__type": "EntityNotFoundException"}, 400)
+                    return
                 table = {
                     "Name": name,
                     "DatabaseName": "test_db",
@@ -188,3 +229,20 @@ def test_lake_formation_vending(storage, mode, capfd):
             assert spark.table("sail.test_db.alias").first().id == 1
             assert requests[-1]["TableArn"].endswith("/producer/resumed")
             assert ("GET", "resumed", "token-resumed") in signatures
+
+            lookups.clear()
+            signatures.clear()
+            assert spark.sql("SHOW TABLES IN sail.test_db").first().tableName == "listed"
+            assert not lookups
+            assert spark.catalog.listTables("sail.test_db")[0].description == "from Iceberg metadata"
+            assert lookups == ["listed"]
+            assert requests[-1]["TableArn"].endswith("/listed")
+            assert ("GET", "SELECT", "token-SELECT") in signatures
+
+            signatures.clear()
+            spark.sql(
+                f"CREATE TABLE sail.test_db.created USING parquet LOCATION 's3://{BUCKET}/{mode}/created' AS SELECT 1L AS id"
+            )
+            assert created == ["created"]
+            assert requests[-1]["TableArn"].endswith("/created")
+            assert ("PUT", "ALL", "token-ALL") in signatures

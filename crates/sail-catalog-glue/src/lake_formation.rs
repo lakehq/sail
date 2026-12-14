@@ -20,6 +20,7 @@ use tracing::level_filters::LevelFilter;
 
 /// Only set on registered tables. Keep this separate from user-defined table properties.
 pub(super) const TABLE_ARN: &str = "lake_formation_table_arn";
+pub(super) const REGISTRATION_UNKNOWN: &str = "lake_formation_registration_unknown";
 
 pub(super) fn s3_location(location: &str) -> Option<StorageLocationPrefix> {
     StorageLocationPrefix::parse_credential_prefix(location)
