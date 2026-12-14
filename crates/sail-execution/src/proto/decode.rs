@@ -257,8 +257,13 @@ pub(super) fn try_decode_higher_order_udf(
         }) => Arc::new(HigherOrderUDF::new_from_impl(SequenceLazy::new(
             Sequence::new(Arc::from(session_timezone), ansi_mode),
         ))),
-        HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf {}) => {
-            Arc::new(HigherOrderUDF::new_from_impl(CoalesceLazy::new()))
+        HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf { return_metadata }) => {
+            let udf = if return_metadata.is_empty() {
+                CoalesceLazy::new()
+            } else {
+                CoalesceLazy::with_metadata(return_metadata.into_iter().collect())
+            };
+            Arc::new(HigherOrderUDF::new_from_impl(udf))
         }
         HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
             classic,

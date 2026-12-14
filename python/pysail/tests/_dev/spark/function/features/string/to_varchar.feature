@@ -64,7 +64,6 @@ Feature: to_varchar with an argument coming from a column
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null numeric literal yields a non-nullable string
       When query
         """
@@ -87,6 +86,8 @@ Feature: to_varchar with an argument coming from a column
          |-- result: string (nullable = true)
         """
 
+    # Sail CAST(BIGINT AS DECIMAL(3,0)) is currently non-nullable in legacy mode
+    @sail-bug
     Scenario: a non-null numeric column yields a non-nullable string
       When query
         """

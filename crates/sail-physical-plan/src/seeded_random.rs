@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 
 use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::compute::is_not_null;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -97,6 +97,7 @@ fn partition_expr(
     expr: &Arc<dyn PhysicalExpr>,
     seed: PartitionSeed,
     partition: usize,
+    input_schema: &Schema,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     Ok(Arc::clone(expr)
         .transform_up(|expr| {
@@ -104,10 +105,11 @@ fn partition_expr(
                 && seed_argument_position(call.fun(), call.args().len()).is_some()
                 && let Some(args) = constant_arguments(call)
             {
+                let return_field = call.return_field(input_schema)?;
                 let generator = create_partition_random_generator(
                     call.fun(),
                     &args,
-                    call.return_type(),
+                    return_field.data_type(),
                     seed,
                     partition,
                 )?;
@@ -121,8 +123,7 @@ fn partition_expr(
                 return Ok(Transformed::yes(Arc::new(PartitionRandomExpr {
                     generator: Arc::new(Mutex::new(generator)),
                     row_args,
-                    data_type: call.return_type().clone(),
-                    nullable: call.nullable(),
+                    return_field,
                     name: call.to_string(),
                 })
                     as Arc<dyn PhysicalExpr>));
@@ -173,8 +174,7 @@ struct PartitionRandomExpr {
     generator: Arc<Mutex<Box<dyn PartitionRandomGenerator>>>,
     /// The arguments evaluated for each row.
     row_args: Vec<Arc<dyn PhysicalExpr>>,
-    data_type: DataType,
-    nullable: bool,
+    return_field: FieldRef,
     name: String,
 }
 
@@ -210,11 +210,15 @@ impl Hash for PartitionRandomExpr {
 
 impl PhysicalExpr for PartitionRandomExpr {
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
-        Ok(self.data_type.clone())
+        Ok(self.return_field.data_type().clone())
     }
 
     fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
-        Ok(self.nullable)
+        Ok(self.return_field.is_nullable())
+    }
+
+    fn return_field(&self, _input_schema: &Schema) -> Result<FieldRef> {
+        Ok(Arc::clone(&self.return_field))
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
@@ -250,8 +254,7 @@ impl PhysicalExpr for PartitionRandomExpr {
         Ok(Arc::new(Self {
             generator: Arc::clone(&self.generator),
             row_args: children,
-            data_type: self.data_type.clone(),
-            nullable: self.nullable,
+            return_field: Arc::clone(&self.return_field),
             name: self.name.clone(),
         }))
     }
@@ -518,10 +521,13 @@ impl ExecutionPlan for SeededRandomExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let input_schema = self.input.schema();
         let exprs = self
             .columns
             .iter()
-            .map(|column| partition_expr(&column.expr, column.seed, partition))
+            .map(|column| {
+                partition_expr(&column.expr, column.seed, partition, input_schema.as_ref())
+            })
             .collect::<Result<Vec<_>>>()?;
         let input = self.input.execute(partition, context)?;
         Ok(Box::pin(SeededRandomStream {

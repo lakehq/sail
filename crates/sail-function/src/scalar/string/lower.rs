@@ -2,8 +2,8 @@
 // SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/90b55e38b5de8e74a17e24bf7ea7259cbcdab022/datafusion/functions/src/string/lower.rs
 
 use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion_common::Result;
 use datafusion_common::types::logical_string;
+use datafusion_common::{Result, exec_err, internal_err};
 use datafusion_expr::{
     Coercion, ColumnarValue, EncodingPreservation, ReturnFieldArgs, ScalarFunctionArgs,
     ScalarUDFImpl, Signature, TypeSignatureClass, Volatility,
@@ -46,12 +46,16 @@ impl ScalarUDFImpl for LowerFunc {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        Ok(arg_types[0].clone())
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let input = &args.arg_fields[0];
+        let [input] = args.arg_fields else {
+            return exec_err!("lower requires 1 argument, got {}", args.arg_fields.len());
+        };
         Ok(Field::new(self.name(), input.data_type().clone(), input.is_nullable()).into())
     }
 

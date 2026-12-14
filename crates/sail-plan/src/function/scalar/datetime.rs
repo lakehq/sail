@@ -1010,7 +1010,7 @@ fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
         expr,
         DataType::Timestamp(TimeUnit::Second, Some(timezone.clone())),
     );
-    date_format(expr, format, &input.function_context)
+    Ok(ScalarUDF::from(DateFormat::new_nullable(timezone)).call(vec![expr, format]))
 }
 
 fn unix_time_unit(input: ScalarFunctionInput, time_unit: TimeUnit) -> PlanResult<Expr> {

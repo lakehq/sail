@@ -9,6 +9,7 @@ use datafusion_common::{Result, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -56,10 +57,13 @@ impl ScalarUDFImpl for ScalarSubqueryResult {
         let DataType::Struct(fields) = input.data_type() else {
             return internal_err!("scalar_subquery_result requires a value/count struct");
         };
-        if fields.len() != 2 || fields[1].data_type() != &DataType::Int64 {
+        let [value, count] = fields.as_ref() else {
+            return internal_err!("scalar_subquery_result requires a value/count struct");
+        };
+        if count.data_type() != &DataType::Int64 {
             return internal_err!("scalar_subquery_result requires a value/count struct");
         }
-        Ok(Arc::new(fields[0].as_ref().clone().with_nullable(true)))
+        Ok(Arc::new(field_with_type_metadata(self.name(), value, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

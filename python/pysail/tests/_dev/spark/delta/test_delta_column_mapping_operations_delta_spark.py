@@ -15,7 +15,6 @@ import os
 from typing import TYPE_CHECKING
 
 import pytest
-from packaging.version import Version
 
 from pysail.tests._dev.spark.delta.test_delta_column_mapping_operations import (
     _QUERIES,
@@ -182,19 +181,11 @@ def test_sail_reads_delta_spark_renamed_and_dropped_columns(
 
 @pytest.mark.parametrize("partitioned", [False, True], ids=["unpartitioned", "partitioned"])
 def test_sail_coalesces_struct_from_delta_spark_table(
-    request,
     spark: SparkSession,
     delta_jvm_spark: SparkSession,
     tmp_path: Path,
     partitioned: bool,  # noqa: FBT001
 ) -> None:
-    if partitioned and Version(delta_jvm_spark.version) >= Version("4.1"):
-        request.applymarker(
-            pytest.mark.xfail(
-                reason="a struct built by an expression lacks the column mapping metadata of the planned struct type",
-                strict=True,
-            )
-        )
     path = tmp_path / "coalesce"
     table = f"delta.`{path}`"
     partition_clause = "PARTITIONED BY (name)" if partitioned else ""
