@@ -803,3 +803,36 @@ def test_iceberg_merge_with_schema_evolution_strips_source_nested_defaults(spark
         ]
     finally:
         _drop_tables(spark, target_name, src_name)
+
+
+def test_iceberg_merge_case_sensitive_qualifier_stripping(spark, tmp_path):
+    name = "t"
+    table_dir = tmp_path / "tbl_case_sensitive_qual"
+    location = escape_sql_string_literal(str(table_dir))
+    setting = "spark.sql.caseSensitive"
+    original = spark.conf.get(setting, "false")
+    try:
+        spark.conf.set(setting, "true")
+        spark.sql(
+            f"""
+            CREATE TABLE {name} (id INT, a INT, T STRUCT<a: INT>) USING iceberg
+            LOCATION '{location}'
+            TBLPROPERTIES ('format-version' = '2', 'write.merge.mode' = 'copy-on-write')
+            """
+        )
+        spark.sql(f"INSERT INTO {name} VALUES (1, 10, named_struct('a', 100))")
+
+        spark.sql(
+            f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name}
+            USING (SELECT 1 AS id, named_struct('a', 200) AS T, 999 AS a) AS s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET T.a = s.T.a
+            """
+        ).collect()
+
+        rows = spark.sql(f"SELECT id, a, T FROM {name} ORDER BY id").collect()
+        assert [(r.id, r.a, (r.T.a,)) for r in rows] == [(1, 10, (200,))]
+    finally:
+        spark.conf.set(setting, original)
+        _drop_tables(spark, name)

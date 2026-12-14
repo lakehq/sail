@@ -1294,7 +1294,7 @@ impl PlanResolver<'_> {
                 if parts[..len]
                     .iter()
                     .zip(suffix)
-                    .all(|(a, b)| a.as_ref().eq_ignore_ascii_case(b))
+                    .all(|(a, b)| self.merge_names_equal(a.as_ref(), b))
                 {
                     return &parts[len..];
                 }
