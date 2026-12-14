@@ -157,7 +157,7 @@ impl StreamingQueryManager {
         self.queries.insert(id, query);
     }
 
-    pub fn stop_query(&mut self, id: &StreamingQueryId) -> SparkResult<()> {
+    pub fn stop_query(&mut self, id: &StreamingQueryId) -> SparkResult<StreamingQueryAwaitHandle> {
         let Some(query) = self.queries.get_mut(id) else {
             return Err(SparkError::invalid(format!(
                 "streaming query not found: {id:?}"
@@ -166,7 +166,9 @@ impl StreamingQueryManager {
         if let Some(signal) = query.signal.take() {
             let _ = signal.send(());
         };
-        Ok(())
+        Ok(StreamingQueryAwaitHandle {
+            stopped: query.stopped.clone(),
+        })
     }
 
     pub fn explain_query(&self, id: &StreamingQueryId, extended: bool) -> SparkResult<String> {
@@ -617,6 +619,75 @@ mod tests {
                 .ok_or("expected streaming query panic error")?;
             assert!(error.message().contains("streaming in-flight panic"));
             assert!(dropped.load(Ordering::SeqCst));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stop_handle_waits_for_inactive_and_supports_repeated_stop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary = Builder::new_current_thread().enable_all().build()?;
+        let compute = Builder::new_multi_thread().worker_threads(1).build()?;
+        let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
+
+        let (poll_started_tx, poll_started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let polled = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = probe_stream(
+            Arc::clone(&polled),
+            Arc::clone(&dropped),
+            Some(Box::new(move || {
+                let _ = poll_started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            })),
+        );
+        let id = StreamingQueryId {
+            query_id: "q5".to_string(),
+            run_id: "r5".to_string(),
+        };
+        let mut manager = StreamingQueryManager::new();
+        manager.add_query(
+            id.clone(),
+            StreamingQuery::new("test".to_string(), vec![], stream, &runtime),
+        );
+
+        primary.block_on(async {
+            poll_started_rx.await?;
+            let first_handle = manager.stop_query(&id)?;
+            let second_handle = manager.stop_query(&id)?;
+            tokio::task::yield_now().await;
+            assert!(
+                manager
+                    .list_active_queries()
+                    .iter()
+                    .any(|(active_id, _)| active_id == &id)
+            );
+
+            release_tx.send(())?;
+
+            let terminated =
+                tokio::time::timeout(Duration::from_secs(5), first_handle.terminated(None))
+                    .await??;
+            assert!(terminated);
+            let terminated =
+                tokio::time::timeout(Duration::from_secs(5), second_handle.terminated(None))
+                    .await??;
+            assert!(terminated);
+            assert!(
+                manager
+                    .list_active_queries()
+                    .iter()
+                    .all(|(active_id, _)| active_id != &id)
+            );
+            assert!(!manager.get_query_status(&id)?.is_active);
+
+            manager.reset_stopped_queries();
+            let third_handle = manager.stop_query(&id)?;
+            let terminated =
+                tokio::time::timeout(Duration::from_secs(5), third_handle.terminated(None))
+                    .await??;
+            assert!(terminated);
             Ok(())
         })
     }
