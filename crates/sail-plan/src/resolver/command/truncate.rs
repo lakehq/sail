@@ -273,7 +273,10 @@ impl PlanResolver<'_> {
         let partition_time_zone = properties
             .iter()
             .rev()
-            .find_map(|(k, v)| k.eq_ignore_ascii_case("option.timeZone").then_some(v.as_str()))
+            .find_map(|(k, v)| {
+                k.eq_ignore_ascii_case("option.timeZone")
+                    .then_some(v.as_str())
+            })
             .unwrap_or(&self.config.session_timezone);
         let mut seen = HashSet::new();
         let mut resolved = Vec::with_capacity(partition.len());

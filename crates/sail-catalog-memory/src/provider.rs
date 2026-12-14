@@ -596,10 +596,8 @@ impl CatalogProvider for MemoryCatalogProvider {
             }
         }
         if reserve {
-            self.reserved_locations.insert(
-                (database.clone(), table.to_string()),
-                candidate.to_string(),
-            );
+            self.reserved_locations
+                .insert((database.clone(), table.to_string()), candidate.to_string());
         }
         Ok(false)
     }
