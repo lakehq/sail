@@ -166,6 +166,28 @@ impl AddFiles {
             .transpose()?;
         let metadata_dir =
             resolve_same_store_metadata_location_from_properties(&metadata.properties, table_url)?;
+        // Ordinary catalog readers can see nested files that add_files skips.
+        // Backups and path imports scan only root files and Hive directories.
+        let recursive_source = catalog_source
+            && !backup_source
+            && !matches!(output_schema, ImportOutput::Migrate { .. });
+        let check_directory = |source: &url::Url| -> Result<()> {
+            if let Some(target) = &metadata_dir {
+                super::migration::check_metadata_location(
+                    &output_schema,
+                    source,
+                    target,
+                    recursive_source,
+                )?;
+            }
+            Ok(())
+        };
+        let check_local_tree = |source: &url::Url| {
+            source.scheme() == "file"
+                && metadata_dir
+                    .as_ref()
+                    .is_some_and(|target| target.scheme() == "file")
+        };
         let catalog_partitions = if let Some(names) = &declared_parts {
             // An unselected partition may own the requested manifest directory.
             // Only push the filter down when no custom path needs validation.
@@ -190,14 +212,9 @@ impl AddFiles {
         };
         let sources = match catalog_partitions {
             Some(partitions) => {
-                // Registered partitions can live outside the table root. Protect both
-                // the root and each directory that will actually be scanned.
-                if let Some(directory) = &metadata_dir {
-                    super::migration::check_metadata_location(
-                        &output_schema,
-                        &catalog_directory_url(location)?,
-                        directory,
-                    )?;
+                // Registered partitions can live outside the table root.
+                if metadata_dir.is_some() {
+                    check_directory(&catalog_directory_url(location)?)?;
                 }
                 let names = declared_parts.as_deref().unwrap_or_default();
                 let mut sources = Vec::new();
@@ -226,18 +243,13 @@ impl AddFiles {
                         )
                     })?;
                     let source_url = catalog_directory_url(location)?;
-                    if let Some(directory) = &metadata_dir {
-                        super::migration::check_metadata_location(
-                            &output_schema,
-                            &source_url,
-                            directory,
-                        )?;
-                    }
-                    if selected {
+                    check_directory(&source_url)?;
+                    if selected || (recursive_source && check_local_tree(&source_url)) {
                         sources.push((
                             source_url,
                             partition.format.resolve(&format),
                             (!names.is_empty()).then_some(values),
+                            selected,
                         ));
                     }
                 }
@@ -249,14 +261,8 @@ impl AddFiles {
                 } else {
                     crate::lake_source::IcebergLakeSource::parse_table_url(vec![location]).await?
                 };
-                if let Some(directory) = &metadata_dir {
-                    super::migration::check_metadata_location(
-                        &output_schema,
-                        &source_url,
-                        directory,
-                    )?;
-                }
-                vec![(source_url, format, None)]
+                check_directory(&source_url)?;
+                vec![(source_url, format, None, true)]
             }
         };
         // A path source has no declared columns. Preserve spec/filter validation when no
@@ -270,8 +276,8 @@ impl AddFiles {
         let mut pruned_directory = false;
         let mut candidates = vec![];
         let mut inferred_names = declared_parts;
-        for (source_url, format, registered_partition) in sources {
-            if !supports_import_format(&format) {
+        for (source_url, format, registered_partition, selected) in sources {
+            if selected && !supports_import_format(&format) {
                 return plan_err!("Unsupported add_files partition format: {format}");
             }
             validate_source_store(&source_url, table_url)?;
@@ -292,9 +298,8 @@ impl AddFiles {
             let objects = if let Some(file) = single_file {
                 vec![file]
             } else {
-                let check_local_partitions =
-                    source_url.scheme() == "file" && metadata_dir.is_some();
-                let mut directories = vec![(prefix.clone(), true)];
+                let check_local = check_local_tree(&source_url);
+                let mut directories = vec![(prefix.clone(), selected)];
                 let mut files = Vec::new();
                 while let Some((directory, selected)) = directories.pop() {
                     let listing = source_store.list_with_delimiter(Some(&directory)).await?;
@@ -312,23 +317,11 @@ impl AddFiles {
                         else {
                             continue;
                         };
-                        if registered_partition.is_none()
-                            && let Some((name, value)) = segment.split_once('=')
-                        {
-                            // Local listings follow directory symlinks. The partition
-                            // may resolve outside the canonical source root.
-                            if source_url.scheme() == "file"
-                                && let Some(target) = &metadata_dir
-                            {
-                                let mut partition = source_url.clone();
-                                partition
-                                    .set_path(&format!("/{}/", child.as_ref().replace('%', "%25")));
-                                super::migration::check_metadata_location(
-                                    &output_schema,
-                                    &partition,
-                                    target,
-                                )?;
-                            }
+                        let partition = segment
+                            .split_once('=')
+                            .filter(|_| registered_partition.is_none());
+                        let mut import_child = selected;
+                        if let Some((name, value)) = partition {
                             if selected
                                 && prune_directories
                                 && let Some(expected) =
@@ -336,23 +329,27 @@ impl AddFiles {
                                 && **expected != decode_partition(value)?
                             {
                                 pruned_directory = true;
-                                // A deeper partition can still be a symlink to the
-                                // manifest directory. Inspect its children without
-                                // importing files from the filtered subtree.
-                                if check_local_partitions {
-                                    directories.push((child, false));
-                                }
-                                continue;
+                                import_child = false;
                             }
                         } else if !migration || backup_source {
+                            import_child = false;
+                        }
+                        // A visible symlink can alias the manifest directory anywhere
+                        // below the source. Inspect excluded subtrees without importing them.
+                        if check_local && (recursive_source || partition.is_some()) {
+                            let mut child_url = source_url.clone();
+                            child_url
+                                .set_path(&format!("/{}/", child.as_ref().replace('%', "%25")));
+                            check_directory(&child_url)?;
+                        } else if !import_child {
                             continue;
                         }
-                        directories.push((child, selected));
+                        directories.push((child, import_child));
                     }
                 }
                 files
             };
-            if objects.is_empty() && source_url.scheme() == "file" {
+            if selected && objects.is_empty() && source_url.scheme() == "file" {
                 let path = source_url.to_file_path().map_err(|_| {
                     DataFusionError::Plan(format!("Invalid local source: {source_url}"))
                 })?;

@@ -84,6 +84,40 @@ def test_add_files_protects_source_directory(spark, tmp_path):
         spark.sql("DROP TABLE IF EXISTS add_files_guard")
 
 
+@pytest.mark.parametrize("procedure", ["snapshot", "add_files"])
+@pytest.mark.parametrize("symlink", [False, True])
+def test_import_protects_nested_catalog_directories(spark, tmp_path, procedure, symlink):
+    source = tmp_path / "source"
+    source.mkdir()
+    pq.write_table(pa.table({"id": [1]}), source / "part.parquet")
+    nested = source / "archive"
+    metadata = tmp_path / "external" if symlink else nested
+    metadata.mkdir()
+    if symlink:
+        nested.symlink_to(metadata, target_is_directory=True)
+    dest = (tmp_path / "dest").as_uri()
+    spark.sql(f"CREATE TABLE src (id BIGINT) USING parquet LOCATION '{source.as_uri()}'")
+    try:
+        if procedure == "snapshot":
+            call = (
+                f"CALL system.snapshot('src', 'dst', '{dest}', "
+                f"properties => map('write.metadata.path', '{metadata.as_uri()}'))"
+            )
+        else:
+            spark.sql(
+                f"CREATE TABLE dst (id BIGINT) USING iceberg LOCATION '{dest}' "
+                f"TBLPROPERTIES ('write.metadata.path'='{metadata.as_uri()}')"
+            )
+            call = "CALL system.add_files('dst', 'src')"
+        with pytest.raises(Exception, match="overlap"):
+            spark.sql(call).collect()
+        assert not list(metadata.iterdir())
+        assert spark.table("src").collect() == [(1,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS dst")
+        spark.sql("DROP TABLE IF EXISTS src")
+
+
 def test_add_files_protects_filtered_nested_symlink(spark, tmp_path):
     source = tmp_path / "source"
     partition = tmp_path / "external"

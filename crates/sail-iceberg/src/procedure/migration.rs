@@ -472,6 +472,7 @@ pub(super) fn check_metadata_location(
     output: &ImportOutput,
     source_url: &url::Url,
     directory: &url::Url,
+    recursive_source: bool,
 ) -> Result<()> {
     if !same_store(source_url, directory) {
         return Ok(());
@@ -494,15 +495,15 @@ pub(super) fn check_metadata_location(
         ImportOutput::Snapshot(_) if target.starts_with(&source) || source.starts_with(&target) => {
             plan_err!("Snapshot metadata location overlaps the source table location")
         }
-        // Both add_files and retained backups scan root files and Hive partition directories.
-        // A regular metadata subdirectory is outside that scan.
         ImportOutput::AddFiles(_)
         | ImportOutput::Migrate {
             drop_backup: false, ..
         } if target.strip_prefix(&source).is_ok_and(|relative| {
-            relative
-                .iter()
-                .all(|part| part.to_string_lossy().contains('='))
+            relative.iter().all(|part| {
+                let name = part.to_string_lossy();
+                !sail_data_source::listing::utils::is_hidden_path_name(&name)
+                    && (recursive_source || name.contains('='))
+            })
         }) =>
         {
             plan_err!("Iceberg metadata directory overlaps files read from the source table")
