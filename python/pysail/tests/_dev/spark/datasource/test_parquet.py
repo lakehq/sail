@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -2289,3 +2290,21 @@ def test_hive_dictionary_string_partition(spark, tmp_path):
     spark.read.format("arrow").load(str(source)).write.partitionBy("p").parquet(str(output))
     assert {part.name for part in output.glob("p=*")} == {"p=__HIVE_DEFAULT_PARTITION__", "p=x"}
     assert spark.read.parquet(str(output)).orderBy("id").collect() == [(0, None), (1, None), (2, "x")]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail-specific physical plan")
+def test_parquet_struct_field_is_read_below_filter(spark, tmp_path):
+    path = tmp_path / "struct_fields"
+    spark.createDataFrame(
+        [(1, None), (2, (None, "b2")), (3, (3, "b3"))],
+        "id INT, s STRUCT<a: INT, b: STRING>",
+    ).coalesce(1).write.parquet(path.as_uri())
+    spark.read.parquet(path.as_uri()).createOrReplaceTempView("struct_fields")
+    query = "SELECT id, s.a FROM struct_fields WHERE id > 1"
+    assert sorted(tuple(row) for row in spark.sql(query).collect()) == [(2, None), (3, 3)]
+    plan = spark.sql(f"EXPLAIN {query}").collect()[0][0]
+    scan = next(line for line in plan.splitlines() if "DataSourceExec" in line)
+    projection = scan.split("projection=[", 1)[1].split("]", 1)[0]
+    # The filter must not keep the scan from decoding only the accessed leaf.
+    assert "get_field(s@" in projection, plan
+    assert not re.search(r"(^|, )s(@\d+)?( as [^,]+)?(, |$)", projection), plan
