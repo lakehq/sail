@@ -390,6 +390,14 @@ _DATAFRAME_OPERATIONS = {
     "union_by_name": lambda df: (
         df.select("id", "s", "m").unionByName(df.select("m", "s", "id")).orderBy("id").select("id", "s", "m")
     ),
+    "union_drop_group_by": lambda df: (
+        df.withColumn("flag", F.lit(1))
+        .unionByName(df.filter("id <= 2").withColumn("flag", F.lit(1)))
+        .drop("flag")
+        .groupBy("grp", "s")
+        .agg(F.count("*").alias("n"))
+        .orderBy("grp", "s.a", "s.inner.d")
+    ),
     "fill_na": lambda df: df.select("id", "name", "dbl").na.fill({"name": "none", "dbl": 0.0}).orderBy("id"),
     "drop_na": lambda df: df.select("id", "s", "arr").na.drop().orderBy("id"),
     "explode": lambda df: df.select("id", F.explode("arr_s").alias("e")).select("id", "e.x", "e.y").orderBy("id", "x"),
@@ -412,6 +420,24 @@ def test_column_mapped_dataframe_operation_matches_reference(
     actual = operation(spark.table(column_mapped_views[access])).collect()
     expected = operation(spark.table(column_mapped_views["reference"])).collect()
     assert actual == expected
+
+
+@pytest.mark.parametrize("access", ["path", "table"])
+def test_column_mapped_union_with_in_memory_drop_and_aggregate(
+    spark: SparkSession, column_mapped_views: dict, access: str
+) -> None:
+    other = spark.createDataFrame([(99, "g1", None), (100, "g3", "extra")], "id int, grp string, name string")
+    for source_key in (access, "reference"):
+        df = spark.table(column_mapped_views[source_key]).select("id", "grp", "name")
+        unioned = df.withColumn("flag", F.lit(1)).unionByName(other.withColumn("flag", F.lit(1)))
+        distinct_rows = unioned.drop("flag").distinct().orderBy("id").collect()
+        grouped_rows = unioned.drop("flag").groupBy("grp").count().orderBy("grp").collect()
+        if source_key == access:
+            actual_distinct, actual_grouped = distinct_rows, grouped_rows
+        else:
+            expected_distinct, expected_grouped = distinct_rows, grouped_rows
+    assert actual_distinct == expected_distinct
+    assert actual_grouped == expected_grouped
 
 
 class _TablePair:

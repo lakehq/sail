@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
+use datafusion::optimizer::optimize_unions::OptimizeUnions;
+use datafusion::optimizer::propagate_empty_relation::PropagateEmptyRelation;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
@@ -27,6 +29,7 @@ mod session_timestamp;
 mod simplify_expressions;
 mod subquery_aliases;
 pub mod type_coercion;
+mod union_schema;
 
 pub use correlated_limit::exists_by_count;
 use eliminate_sorts::EliminateSorts;
@@ -114,8 +117,16 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(rule);
             continue;
         }
+        if rule.name() == OptimizeUnions::new().name() {
+            custom.push(Arc::new(union_schema::OptimizeUnions::default()));
+            continue;
+        }
+        if rule.name() == PropagateEmptyRelation::new().name() {
+            custom.push(Arc::new(union_schema::PropagateEmptyRelation::default()));
+            continue;
+        }
         if rule.name() == OptimizeProjections::new().name() {
-            custom.push(rule);
+            custom.push(Arc::new(union_schema::OptimizeProjections::default()));
             custom.push(Arc::new(PruneSeededRandomColumns));
             continue;
         }
