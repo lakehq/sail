@@ -1230,6 +1230,7 @@ impl CatalogProvider for GlueCatalogProvider {
         vec![
             LakehouseCapability::CatalogManagedCreate,
             LakehouseCapability::IcebergTableDisplay,
+            LakehouseCapability::IcebergPointerGarbageCollection,
         ]
     }
 
@@ -3038,5 +3039,56 @@ mod tests {
             let rejected = super::registered_file_partition(partition, None);
             assert_eq!(rejected.format.resolve("json"), "sequencefile");
         }
+    }
+
+    #[test]
+    fn iceberg_table_resolves_metadata_location_cas_for_maintenance() {
+        use sail_catalog::provider::CatalogProvider;
+
+        let provider = GlueCatalogProvider::new("glue".to_string(), GlueCatalogConfig::default());
+        let metadata_location = "s3://bucket/db/items/metadata/00001-uuid.metadata.json";
+        let table = Table::builder()
+            .name("items")
+            .table_type("EXTERNAL_TABLE")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .location("s3://bucket/db/items")
+                    .build(),
+            )
+            .parameters("table_type", "ICEBERG")
+            .parameters("metadata_location", metadata_location)
+            .build()
+            .unwrap();
+        let database = super::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let status = provider.table_to_status(&database, &table).unwrap();
+        let resolved = super::resolve_lakehouse_table_status(
+            provider.get_name(),
+            vec!["glue".into(), "db".into(), "items".into()],
+            &status,
+            sail_common_datafusion::catalog::LakehouseOperation::Maintenance,
+            &provider.lakehouse_capabilities(),
+        );
+        assert_eq!(
+            resolved.execution.format,
+            sail_common_datafusion::catalog::LakehouseFormat::Iceberg
+        );
+        assert_eq!(
+            resolved.execution.commit,
+            sail_common_datafusion::catalog::CommitAuthority::IcebergMetadataLocationCas
+        );
+        assert_eq!(
+            resolved.execution.pointer,
+            sail_common_datafusion::catalog::MetadataPointerAuthority::CatalogPropertyCas
+        );
+        assert_eq!(
+            sail_common_datafusion::catalog::managed::metadata_location_value(
+                resolved
+                    .status
+                    .display_properties
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+            ),
+            Some(metadata_location)
+        );
     }
 }
