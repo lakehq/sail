@@ -9,8 +9,8 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
   # Only the session time zone is covered. Every other configuration key is outside these statements for now.
   #
   # Known limits, none of them tested here:
-  # - A zone that Spark accepts is stored as written, but Sail cannot use all of them in timestamp functions yet
-  #   (`PST`, `+5:30`, `GMT+8`, offsets with seconds). The scenarios check `current_timezone()`, not those functions.
+  # - A zone that Spark accepts is stored as written. Timestamp functions use the zone it resolves to
+  #   (`session_time_zone_id.feature`), except offsets with seconds. The scenarios check `current_timezone()`.
   # - `spark.conf.set` does not validate the zone yet: only these statements reject a zone Spark cannot resolve.
   # - `SET TIME ZONE LOCAL`, and the zone that `RESET` restores, are the zone of the host. Their scenarios check
   #   that the zone set before is gone, not which zone replaces it.
