@@ -15,7 +15,6 @@ use datafusion_spark::function::string::elt::SparkElt;
 use datafusion_spark::function::string::expr_fn as string_fn;
 use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
-use regex_syntax::hir::Look;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::to_string::ToUtf8;
@@ -36,6 +35,7 @@ use sail_function::scalar::string::quote::Quote;
 use sail_function::scalar::string::randstr::Randstr;
 use sail_function::scalar::string::regexp_extract_all::{RegexpExtract, RegexpExtractAll};
 use sail_function::scalar::string::regexp_instr::RegexpInstr;
+use sail_function::scalar::string::regexp_replace::RegexpReplace;
 use sail_function::scalar::string::replace::ReplaceFunc;
 use sail_function::scalar::string::rtrim::RtrimFunc;
 use sail_function::scalar::string::sentences::Sentences;
@@ -51,39 +51,19 @@ use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFuncti
 use crate::function::scalar::datetime::date_format;
 use crate::function::scalar::lambda::lambda_with_fresh_parameter;
 
-fn is_single_capture_extract(pattern: &expr::Expr, replacement: &expr::Expr) -> bool {
-    let (expr::Expr::Literal(pattern, _), expr::Expr::Literal(replacement, _)) =
-        (pattern, replacement)
-    else {
-        return false;
-    };
-    let (Some(pattern), Some("$1")) = (
-        pattern.try_as_str().flatten(),
-        replacement.try_as_str().flatten(),
-    ) else {
-        return false;
-    };
-    if !pattern.starts_with('^') {
-        return false;
-    }
-    let Some(short_pattern) = pattern.strip_suffix(".*$") else {
-        return false;
-    };
-
-    // Absolute start anchoring makes global and single replacement equivalent.
-    regex_syntax::parse(short_pattern).is_ok_and(|pattern| {
-        let properties = pattern.properties();
-        properties.look_set_prefix().contains(Look::Start)
-            && properties.explicit_captures_len() == 1
-    })
-}
-
-fn regexp_replace(string: expr::Expr, pattern: expr::Expr, replacement: expr::Expr) -> expr::Expr {
-    if is_single_capture_extract(&pattern, &replacement) {
-        regex_fn::regexp_replace(string, pattern, lit("${1}"), None)
-    } else {
-        regex_fn::regexp_replace(string, pattern, replacement, Some(lit("g")))
-    }
+fn regexp_replace(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let (string, pattern, replacement) = arguments
+        .three()
+        .map_err(|_| PlanError::invalid("regexp_replace requires 3 arguments"))?;
+    let arguments = [string, pattern, replacement]
+        .into_iter()
+        .map(|arg| implicit_string_argument(arg, &function_context))
+        .collect::<PlanResult<Vec<_>>>()?;
+    Ok(ScalarUDF::from(RegexpReplace::new()).call(arguments))
 }
 
 fn regexp_substr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -582,7 +562,7 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("regexp_extract", F::udf(RegexpExtract::new())),
         ("regexp_extract_all", F::udf(RegexpExtractAll::new())),
         ("regexp_instr", F::custom(regexp_instr)),
-        ("regexp_replace", F::ternary(regexp_replace)),
+        ("regexp_replace", F::custom(regexp_replace)),
         ("regexp_substr", F::custom(regexp_substr)),
         ("repeat", F::binary(expr_fn::repeat)),
         ("replace", F::custom(replace)),
