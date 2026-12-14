@@ -69,6 +69,7 @@ def test_lake_formation_vending(storage, mode, capfd):
         },
         "StorageDescriptor": {"Location": f"s3://{BUCKET}/{mode}/listed%2F"},
     }
+    listing = listed
     created = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -89,7 +90,7 @@ def test_lake_formation_vending(storage, mode, capfd):
                     }
                 self.respond({"Database": database})
             elif target == "AWSGlue.GetTables":
-                self.respond({"TableList": [{**listed, "IsRegisteredWithLakeFormation": False}]})
+                self.respond({"TableList": [{**listing, "IsRegisteredWithLakeFormation": False}]})
             elif target == "AWSGlue.CreateTable":
                 created.append(body["TableInput"]["Name"])
                 self.respond({})
@@ -251,6 +252,14 @@ def test_lake_formation_vending(storage, mode, capfd):
             assert lookups == ["listed"]
             assert requests[-1]["TableArn"].endswith("/listed")
             assert ("GET", "SELECT", "token-SELECT") in signatures
+
+            # A cached listing must not combine its old path with the current Iceberg schema.
+            listing = {**listed, "StorageDescriptor": {"Location": f"s3://{BUCKET}/{mode}/previous"}}
+            signatures.clear()
+            with pytest.raises(Exception, match="changed location or format"):
+                spark.sql("SHOW TABLE EXTENDED IN sail.test_db LIKE 'listed'").collect()
+            assert not signatures
+            listing = listed
 
             # The URL parser would strip the fragment and hit the cached route for the old key.
             listed["StorageDescriptor"]["Location"] += "#v1"

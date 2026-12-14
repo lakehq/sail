@@ -2214,6 +2214,15 @@ impl CatalogProvider for GlueCatalogProvider {
                 .is_some()
         {
             refreshed = self.get_table(database, table).await?;
+            // The caller chose a reader and will display the location from GetTables.
+            // Do not hydrate that listing with metadata from a different table.
+            if status.kind.location() != refreshed.kind.location()
+                || status.kind.format() != refreshed.kind.format()
+            {
+                return Err(CatalogError::StaleMetadata(format!(
+                    "Glue table {table} changed location or format since it was listed"
+                )));
+            }
             &refreshed
         } else {
             status
