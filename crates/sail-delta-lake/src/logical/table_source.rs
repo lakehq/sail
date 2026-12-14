@@ -115,6 +115,20 @@ impl DeltaTableSource {
         })
     }
 
+    pub(crate) fn with_file_metadata(
+        &self,
+        metadata: Vec<crate::datasource::file_metadata::FileMetadataField>,
+    ) -> Self {
+        let mut table = self.clone();
+        let mut schema = table.schema.as_ref().clone();
+        let mut fields = schema.fields.to_vec();
+        fields.push(crate::datasource::file_metadata::metadata_field(&metadata));
+        schema.fields = fields.into();
+        table.schema = Arc::new(schema);
+        table.config.file_metadata = metadata;
+        table
+    }
+
     pub fn snapshot(&self) -> &Arc<DeltaSnapshot> {
         &self.snapshot
     }
@@ -167,7 +181,19 @@ impl TableSource for DeltaTableSource {
         filter: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         let partition_cols = self.snapshot.metadata().partition_columns().as_slice();
-        Ok(get_pushdown_filters(filter, partition_cols))
+        let mut pushdown = get_pushdown_filters(filter, partition_cols);
+        if !self.config.file_metadata.is_empty() {
+            for (expr, mode) in filter.iter().zip(&mut pushdown) {
+                if expr
+                    .column_refs()
+                    .iter()
+                    .any(|col| col.name == crate::datasource::file_metadata::METADATA)
+                {
+                    *mode = TableProviderFilterPushDown::Unsupported;
+                }
+            }
+        }
+        Ok(pushdown)
     }
 }
 

@@ -38,7 +38,12 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         if is_metadata_column {
-            return Err(PlanError::todo("resolve metadata column"));
+            return match self.resolve_field_or_nested_field(&name, plan_id, schema, state, true)? {
+                FieldResolution::Resolved(name, expr) => Ok(NamedExpr::new(vec![name], expr)),
+                _ => Err(PlanError::analysis(format!(
+                    "cannot resolve metadata column {name:?}"
+                ))),
+            };
         }
         // Lambda parameters shadow columns inside a lambda function body. SQL lambda
         // bodies reference parameters as plain attributes, so the lambda scope stack
@@ -93,7 +98,7 @@ impl PlanResolver<'_> {
             },
         );
         let local = self
-            .resolve_field_or_nested_field(&name, plan_id, local_schema, state)
+            .resolve_field_or_nested_field(&name, plan_id, local_schema, state, false)
             .map_err(|error| Self::discard_failed_output(&name, schema, 0, error, state))?;
         if let FieldResolution::Resolved(name, expr) = local {
             return Ok(NamedExpr::new(vec![name], expr));
@@ -173,7 +178,7 @@ impl PlanResolver<'_> {
         // a discarded output can still bind there once the failing name resolves deeper.
         // DataFrame column references (plan IDs) are never discarded in Spark either.
         for (index, input_schema) in missing_input_schemas.iter().enumerate().skip(1) {
-            match self.resolve_field_or_nested_field(&name, plan_id, input_schema, state) {
+            match self.resolve_field_or_nested_field(&name, plan_id, input_schema, state, false) {
                 Ok(FieldResolution::Resolved(name, expr)) => {
                     return Ok(NamedExpr::new(vec![name], expr));
                 }
@@ -357,7 +362,7 @@ impl PlanResolver<'_> {
                 return None;
             }
             let info = state.get_field_info(field.name()).ok()?;
-            ((!info.is_hidden() || qualifier.is_some())
+            ((!info.is_hidden() || info.is_metadata() || qualifier.is_some())
                 && info.matches(root, plan_id)
                 && (!self.config.case_sensitive || info.name() == root))
                 .then_some((field_qualifier, field, info))
@@ -370,6 +375,7 @@ impl PlanResolver<'_> {
         plan_id: Option<i64>,
         schema: &DFSchemaRef,
         state: &PlanResolverState,
+        metadata_only: bool,
     ) -> PlanResult<FieldResolution> {
         let candidates = Self::generate_qualified_nested_field_candidates(name.parts());
         // Spark chooses the most-qualified matching root before extracting nested
@@ -379,17 +385,26 @@ impl PlanResolver<'_> {
             // Reuse the matching fields for extraction rather than scanning the
             // schema again after choosing a qualifier. Stop even if extraction is
             // unsupported: a matching root still shadows less-qualified roots.
-            let mut fields =
-                self.matching_root_fields(schema, q.as_ref(), root.as_ref(), plan_id, state);
-            let Some((qualifier, field, info)) = fields.next() else {
+            let mut fields = self
+                .matching_root_fields(schema, q.as_ref(), root.as_ref(), plan_id, state)
+                .filter(|(_, _, info)| !metadata_only || info.is_metadata());
+            let Some((mut qualifier, mut field, mut info)) = fields.next() else {
                 continue;
             };
-            // Spark checks root ambiguity before extracting fields. An unsupported
-            // extraction must not hide a second root and bind the first one instead.
-            // Spark deduplicates matches of the same attribute (e.g. `SELECT a, a`).
-            if fields.any(|(other_qualifier, _, other)| {
-                other_qualifier != qualifier || other.origin() != info.origin()
-            }) {
+            // A user column shadows even an ambiguous metadata reference. Attributes
+            // repeated by identity projections still count as a single candidate.
+            let mut ambiguous = false;
+            for (other_q, other_field, other) in fields {
+                if info.is_metadata() && !other.is_metadata() {
+                    (qualifier, field, info) = (other_q, other_field, other);
+                    ambiguous = false;
+                } else if info.is_metadata() == other.is_metadata()
+                    && (other_q != qualifier || other.origin() != info.origin())
+                {
+                    ambiguous = true;
+                }
+            }
+            if ambiguous {
                 return Err(PlanError::AnalysisError(format!(
                     "ambiguous attribute: {name:?}"
                 )));
@@ -485,7 +500,7 @@ impl PlanResolver<'_> {
                 let Ok(info) = state.get_field_info(field.name()) else {
                     return None;
                 };
-                if !info.is_hidden() {
+                if !info.is_hidden() || info.is_metadata() {
                     return None;
                 }
                 if info.matches(name.as_ref(), plan_id)
@@ -634,7 +649,7 @@ impl PlanResolver<'_> {
         }
     }
 
-    fn generate_qualified_nested_field_candidates<T: AsRef<str>>(
+    pub(in crate::resolver) fn generate_qualified_nested_field_candidates<T: AsRef<str>>(
         name: &[T],
     ) -> impl DoubleEndedIterator<Item = (Option<Vec<String>>, &T, &[T])> {
         (0..name.len()).map(|index| {

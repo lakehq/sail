@@ -35,6 +35,7 @@ use sail_common_datafusion::input_file::{
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use url::Url;
 
+use crate::datasource::file_metadata::metadata_value;
 use crate::datasource::scan::{
     FileScanParams, TableStatsMode, file_scan_projection_for_schema, map_statistics_to_schema,
     sanitize_statistics_for_schema,
@@ -492,6 +493,27 @@ impl ScanByAddsStreamState {
                 file_scan_config.file_groups.push(
                     datafusion::datasource::physical_plan::FileGroup::new(vec![]),
                 );
+            }
+        }
+        // Byte-range splitting clones partition constants from the original
+        // file. Refresh only the splits that need a block start or length.
+        if scan_config
+            .file_metadata
+            .iter()
+            .any(|field| field.is_block())
+        {
+            let index = snapshot.metadata().partition_columns().len();
+            for group in &mut file_scan_config.file_groups {
+                for i in 0..group.len() {
+                    let file = &mut group[i];
+                    if file.range.is_some() {
+                        file.partition_values[index] = metadata_value(
+                            &scan_config.file_metadata,
+                            &file_scan_config.object_store_url,
+                            file,
+                        )?;
+                    }
+                }
             }
         }
         let (scan_schema, projector) = match input_file_projection {
@@ -1253,6 +1275,15 @@ impl DisplayAs for DeltaScanByAddsExec {
                 )
             }
         }?;
+        if !self.scan_config.file_metadata.is_empty() {
+            let fields = self
+                .scan_config
+                .file_metadata
+                .iter()
+                .map(|field| field.name())
+                .collect::<Vec<_>>();
+            write!(f, ", file_metadata={fields:?}")?;
+        }
         if let Some(aggregate) = &self.scan_config.metadata_aggregate {
             write!(f, ", metadata_groups={:?}", aggregate.group_columns)?;
         }

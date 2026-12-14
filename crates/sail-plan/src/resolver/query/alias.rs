@@ -29,10 +29,8 @@ impl PlanResolver<'_> {
             .schema()
             .iter()
             .map(|(qualifier, field)| {
-                Ok((
-                    state.get_field_info(field.name())?.is_hidden(),
-                    qualifier.cloned(),
-                ))
+                let info = state.get_field_info(field.name())?;
+                Ok((info.is_hidden() && !info.is_metadata(), qualifier.cloned()))
             })
             .collect::<PlanResult<Vec<_>>>()?;
         let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
@@ -70,7 +68,10 @@ impl PlanResolver<'_> {
         columns: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_hidden_fields(input, state)
+            .await?;
+        let input = self.remove_hidden_fields(input, state, true)?;
         let input = if columns.is_empty() {
             input
         } else {
@@ -86,7 +87,13 @@ impl PlanResolver<'_> {
         // tables would keep every layer through optimization. A derived table over a
         // projection is therefore requalified in place, which adds no operator either.
         let mut requalify = false;
-        if alias.table() == AUTO_GENERATED_SUBQUERY_NAME {
+        if alias.table() == AUTO_GENERATED_SUBQUERY_NAME
+            && !input.schema().fields().iter().any(|field| {
+                state
+                    .get_field_info(field.name())
+                    .is_ok_and(|info| info.is_metadata())
+            })
+        {
             requalify = matches!(input, LogicalPlan::Projection(_));
             // Include nested subqueries: their outer references can reach past this table.
             if !requalify {
@@ -172,19 +179,28 @@ impl PlanResolver<'_> {
         columns: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let schema = input.schema();
-        if columns.len() != schema.fields().len() {
+        let mut visible = Vec::new();
+        let mut metadata = Vec::new();
+        for column in input.schema().columns() {
+            let info = state.get_field_info(column.name())?;
+            if !info.is_metadata() {
+                visible.push(column);
+            } else if info.projects_metadata() {
+                metadata.push(Expr::Column(column));
+            }
+        }
+        if columns.len() != visible.len() {
             return Err(PlanError::invalid(format!(
                 "number of column names ({}) does not match number of columns ({})",
                 columns.len(),
-                schema.fields().len()
+                visible.len()
             )));
         }
-        let expr = schema
-            .columns()
+        let expr = visible
             .into_iter()
             .zip(columns)
             .map(|(col, name)| Expr::Column(col).alias(state.register_field_name(name)))
+            .chain(metadata)
             .collect();
         Self::projection_reusing_input_fields(expr, input)
     }

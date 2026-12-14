@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from datetime import datetime
+from urllib.parse import urlparse
+from urllib.request import url2pathname
+
+import pyarrow.parquet as pq
+import pytest
+from pyspark.sql import Row
+
+from pysail.testing.spark.utils.plan import normalize_plan_text
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
+
+pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Requires Sail's lakehouse readers")
+
+
+@pytest.fixture(params=["delta", "iceberg"])
+def lake_table(spark, tmp_path, request):
+    path = tmp_path / request.param
+    location = escape_sql_string_literal(str(path))
+    spark.sql(f"CREATE TABLE hidden_columns (id INT) USING {request.param} LOCATION '{location}'").collect()
+    try:
+        spark.sql("INSERT INTO hidden_columns VALUES (10), (20)").collect()
+        yield request.param, path
+    finally:
+        spark.sql("DROP TABLE IF EXISTS hidden_columns").collect()
+
+
+def test_metadata_visibility(spark, lake_table):
+    # Spark 4.1.4 + Iceberg 1.11.0 and Spark 4.2.0 + Delta 4.4.1.
+    fmt, path = lake_table
+    table = f"{fmt}.`{escape_sql_identifier(str(path))}`"
+    field = "_metadata.file_name" if fmt == "delta" else "_file"
+    projection = spark.sql(
+        f"SELECT t.*, t.{field.upper()} AS location FROM {table} t WHERE {field} IS NOT NULL ORDER BY id"  # noqa: S608
+    )
+    assert projection.columns == ["id", "location"]
+    assert not projection.schema["location"].nullable
+    rows = projection.collect()
+    assert [row.id for row in rows] == [10, 20]
+    assert all(row.location.endswith(".parquet") for row in rows)
+    assert spark.sql(f"SELECT * FROM hidden_columns ORDER BY {field}").columns == ["id"]  # noqa: S608
+    assert spark.table("hidden_columns").columns == ["id"]
+    assert spark.sql(
+        f"SELECT * FROM (SELECT {field} AS f FROM hidden_columns) q"  # noqa: S608
+    ).columns == ["f"]
+    assert spark.sql(
+        f"SELECT a.{field} = b.{field} FROM hidden_columns a JOIN hidden_columns b ON a.id = b.id"  # noqa: S608
+    ).collect() == [(True,), (True,)]
+    with pytest.raises(Exception, match="ambiguous attribute"):
+        spark.sql(f"SELECT {field} FROM hidden_columns a JOIN hidden_columns b ON a.id = b.id").collect()  # noqa: S608
+    with pytest.raises(Exception, match="cannot resolve attribute"):
+        spark.sql(f"WITH c AS (SELECT * FROM hidden_columns) SELECT {field} FROM c").collect()  # noqa: S608
+    counts = spark.sql(
+        f"SELECT id, count(*) OVER w AS n FROM hidden_columns WINDOW w AS (PARTITION BY {field}) ORDER BY id"  # noqa: S608
+    ).collect()
+    assert counts == [(row.id, sum(r.location == row.location for r in rows)) for row in rows]
+    root = field.split(".")[0]
+    assert spark.sql(
+        f"SELECT {root} FROM hidden_columns a CROSS JOIN (SELECT 'user' AS {root}) b"  # noqa: S608
+    ).collect() == [("user",), ("user",)]
+    if fmt == "iceberg":
+        with pytest.raises(Exception, match="cannot resolve attribute"):
+            spark.sql("SELECT _pos FROM hidden_columns a(x)").collect()
+        with pytest.raises(Exception, match="cannot resolve attribute"):
+            spark.sql("SELECT _pos FROM (SELECT * FROM hidden_columns) q").collect()
+    else:
+        with pytest.raises(Exception, match="cannot resolve wildcard"):
+            spark.sql("SELECT _metadata.* FROM hidden_columns").collect()
+        with pytest.raises(Exception, match="cannot resolve attribute"):
+            spark.sql("SELECT _metadata.row_index FROM hidden_columns").collect()
+        assert spark.sql("SELECT x, a._metadata.file_name FROM hidden_columns a(x) ORDER BY x").collect() == rows
+        assert spark.sql(
+            "SELECT q._metadata.file_name FROM (SELECT id FROM hidden_columns) q ORDER BY id"
+        ).collect() == [(r.location,) for r in rows]
+
+
+def test_metadata_values(spark, lake_table):
+    fmt, path = lake_table
+    data = {}
+    for file in path.rglob("*.parquet"):
+        for pos, row_id in enumerate(pq.ParquetFile(file).read(columns=["id"]).column(0).to_pylist()):
+            data[row_id] = file, pos
+    assert sorted(data) == [10, 20]
+    if fmt == "iceberg":
+        rows = spark.sql("SELECT id, _file, _pos, _spec_id FROM hidden_columns ORDER BY id").collect()
+        assert [(r.id, url2pathname(urlparse(r["_file"]).path), r["_pos"], r["_spec_id"]) for r in rows] == [
+            (row_id, str(file), pos, 0) for row_id, (file, pos) in sorted(data.items())
+        ]
+        assert spark.sql("SELECT * FROM hidden_columns WHERE _pos = 0 ORDER BY id").collect() == [
+            Row(id=row_id) for row_id, (_, pos) in sorted(data.items()) if pos == 0
+        ]
+    else:
+        result = spark.sql("SELECT id, _metadata FROM hidden_columns ORDER BY id")
+        assert result.schema["_metadata"].dataType.fieldNames() == [
+            "file_path",
+            "file_name",
+            "file_size",
+            "file_block_start",
+            "file_block_length",
+            "file_modification_time",
+        ]
+        rows = result.collect()
+        assert [row.id for row in rows] == [10, 20]
+        for row in rows:
+            file, _ = data[row.id]
+            metadata = row["_metadata"]
+            assert url2pathname(urlparse(metadata.file_path).path) == str(file)
+            assert metadata.file_name == file.name
+            assert metadata.file_size == metadata.file_block_length == file.stat().st_size
+            assert metadata.file_block_start == 0
+            assert isinstance(metadata.file_modification_time, datetime)
+
+
+def test_metadata_collision(spark, tmp_path):
+    path = escape_sql_string_literal(str(tmp_path / "data"))
+    spark.sql(f"CREATE TABLE hidden_collision USING delta LOCATION '{path}' AS SELECT 'user' AS _metadata").collect()
+    try:
+        assert spark.sql("SELECT *, _metadata FROM hidden_collision").collect() == [("user", "user")]
+        with pytest.raises(Exception, match="cannot resolve attribute"):
+            spark.sql("SELECT _metadata.file_name FROM hidden_collision").collect()
+    finally:
+        spark.sql("DROP TABLE IF EXISTS hidden_collision").collect()
+
+
+def test_metadata_projection(spark, lake_table, snapshot):
+    fmt, _ = lake_table
+    field = "_metadata.file_size" if fmt == "delta" else "_pos"
+    plan = spark.sql(f"EXPLAIN EXTENDED SELECT {field} FROM hidden_columns").first()[0]  # noqa: S608
+    assert snapshot == normalize_plan_text(plan)
+
+
+def test_metadata_in_refreshed_view(spark, lake_table):
+    fmt, _ = lake_table
+    field = "_metadata.file_path" if fmt == "delta" else "_file"
+    spark.sql(
+        f"CREATE TEMP VIEW metadata_view AS SELECT id, {field} AS path FROM hidden_columns"  # noqa: S608
+    ).collect()
+    try:
+        spark.sql("INSERT INTO hidden_columns VALUES (30)").collect()
+        rows = spark.sql("SELECT * FROM metadata_view ORDER BY id").collect()
+        assert [row.id for row in rows] == [10, 20, 30]
+        assert all(row.path.endswith(".parquet") for row in rows)
+        assert rows[0].path != rows[2].path
+    finally:
+        spark.sql("DROP VIEW IF EXISTS metadata_view").collect()
+
+
+# [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/source/TestSparkMetadataColumns.java#L277-L294
+def test_iceberg_reserved_metadata_name(spark, tmp_path):
+    path = escape_sql_string_literal(str(tmp_path / "data"))
+    spark.sql(
+        f"CREATE TABLE iceberg_collision USING iceberg LOCATION '{path}' AS SELECT 1 AS id, 'user' AS _file"
+    ).collect()
+    try:
+        assert spark.sql("SELECT id, _pos FROM iceberg_collision").collect() == [(1, 0)]
+        with pytest.raises(Exception, match="names reserved for Iceberg metadata columns"):
+            spark.sql("SELECT * FROM iceberg_collision").collect()
+    finally:
+        spark.sql("DROP TABLE IF EXISTS iceberg_collision").collect()

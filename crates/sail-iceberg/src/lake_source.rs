@@ -352,6 +352,23 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    fn with_metadata_columns(
+        &self,
+        source: &dyn TableSource,
+        requested: &dyn Fn(&str, Option<&str>) -> bool,
+    ) -> Result<Option<sail_common_datafusion::lakesource::MetadataScan>> {
+        let Some(table) = source.downcast_ref::<IcebergTableSource>() else {
+            return Ok(None);
+        };
+        let Some(scan) = table.scan().with_read_metadata(requested)? else {
+            return Ok(None);
+        };
+        Ok(Some(sail_common_datafusion::lakesource::MetadataScan {
+            source: Arc::new(IcebergTableSource::new(Arc::new(scan))),
+            through_projection: false,
+        }))
+    }
+
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         Some(self)
     }

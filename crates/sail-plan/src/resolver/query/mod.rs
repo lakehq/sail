@@ -25,6 +25,7 @@ mod join;
 mod lateral;
 mod lateral_join;
 mod limit;
+mod metadata;
 mod misc;
 mod missing_input;
 mod na;
@@ -61,7 +62,7 @@ impl PlanResolver<'_> {
         let plan = self
             .resolve_query_plan_with_hidden_fields(plan, state)
             .await?;
-        self.remove_hidden_fields(plan, state)
+        self.remove_hidden_fields(plan, state, false)
     }
 
     /// Resolve query plan.
@@ -76,6 +77,10 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LogicalPlan> {
         use spec::QueryNode;
 
+        let project_metadata = !state.metadata_references.is_empty();
+        let references = self.metadata_references(&plan.node, &state.metadata_references);
+        let mut scope = metadata::MetadataScope::new(state, references);
+        let state = scope.state();
         let plan_id = plan.plan_id;
         let plan = match plan.node {
             QueryNode::Read {
@@ -83,7 +88,7 @@ impl PlanResolver<'_> {
                 is_streaming: _,
             } => self.resolve_query_read(read_type, state).await?,
             QueryNode::Project { input, expressions } => {
-                self.resolve_query_project(input.map(|x| *x), expressions, state)
+                self.resolve_query_project(input.map(|x| *x), expressions, project_metadata, state)
                     .await?
             }
             QueryNode::Filter { input, condition } => {
@@ -395,12 +400,13 @@ impl PlanResolver<'_> {
         &self,
         plan: LogicalPlan,
         state: &PlanResolverState,
+        preserve_metadata: bool,
     ) -> PlanResult<LogicalPlan> {
         let mut columns = vec![];
         let mut has_hidden_columns = false;
         for column in plan.schema().columns() {
             let info = state.get_field_info(column.name())?;
-            if info.is_hidden() {
+            if info.is_hidden() && !(preserve_metadata && info.is_metadata()) {
                 has_hidden_columns = true;
             } else {
                 columns.push(column);
