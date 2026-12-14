@@ -372,7 +372,8 @@ pub(crate) async fn handle_execute_streaming_query_command(
             }))
         }
         Command::Stop(true) => {
-            spark.stop_streaming_query(&query_id.clone().into())?;
+            let handle = spark.stop_streaming_query(&query_id.clone().into())?;
+            handle.terminated(None).await?;
             None
         }
         Command::ProcessAllAvailable(true) => None,
