@@ -250,40 +250,31 @@ fn decode_iceberg_metadata_file(
 /// `version-hint.text` or stale catalog pointers.
 pub fn read_local_iceberg_metadata_properties(
     table_dir: &std::path::Path,
-    metadata_location: Option<&str>,
 ) -> CatalogResult<Option<LocalIcebergMetadata>> {
     let mut best: Option<(i32, String, std::path::PathBuf, IcebergMetadataCodec)> = None;
-    let mut consider = |path: std::path::PathBuf| {
-        if !path.is_file() {
-            return;
-        }
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            return;
-        };
-        let Some((version, codec)) = parse_iceberg_metadata_file_name(file_name) else {
-            return;
-        };
-        let replace = match &best {
-            None => true,
-            Some((best_ver, best_name, _, _)) => {
-                version > *best_ver || (version == *best_ver && file_name > best_name.as_str())
-            }
-        };
-        if replace {
-            best = Some((version, file_name.to_owned(), path, codec));
-        }
-    };
-
     let meta_dir = table_dir.join("metadata");
     if let Ok(entries) = std::fs::read_dir(&meta_dir) {
         for entry in entries.flatten() {
-            consider(entry.path());
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some((version, codec)) = parse_iceberg_metadata_file_name(file_name) else {
+                continue;
+            };
+            let replace = match &best {
+                None => true,
+                Some((best_ver, best_name, _, _)) => {
+                    version > *best_ver || (version == *best_ver && file_name > best_name.as_str())
+                }
+            };
+            if replace {
+                best = Some((version, file_name.to_owned(), path, codec));
+            }
         }
-    }
-    if let Some(meta_loc) = metadata_location
-        && let Ok(Some(path)) = resolve_local_table_dir(meta_loc, "DROP TABLE PURGE")
-    {
-        consider(normalize_local_table_dir(path));
     }
 
     let Some((_, _, path, codec)) = best else {

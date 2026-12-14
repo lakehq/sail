@@ -957,10 +957,6 @@ impl CatalogProvider for MemoryCatalogProvider {
                             "Cannot purge Iceberg table: GC is disabled".into(),
                         ));
                     }
-                    let metadata_location = properties.iter().rev().find_map(|(k, v)| {
-                        k.eq_ignore_ascii_case("metadata_location")
-                            .then_some(v.clone())
-                    });
                     let dir = resolve_local_table_dir(location, "DROP TABLE PURGE")?
                         .map(sail_catalog::utils::normalize_local_table_dir)
                         .ok_or_else(|| {
@@ -968,7 +964,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                                 "DROP TABLE PURGE for non-local table location: {location}"
                             ))
                         })?;
-                    Some((dir, is_iceberg, metadata_location))
+                    Some((dir, is_iceberg))
                 }
                 _ => None,
             };
@@ -987,7 +983,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             };
             purge_target
         };
-        let (dir, is_iceberg, metadata_location) = purge_target;
+        let (dir, is_iceberg) = purge_target;
         let databases = self.databases.clone();
         let reserved_locations = self.reserved_locations.clone();
         let database = database.clone();
@@ -997,10 +993,9 @@ impl CatalogProvider for MemoryCatalogProvider {
             // Revalidate Iceberg GC policy under the exclusive location and namespace
             // locks so concurrent ALTER/RENAME/REPLACE cannot race with directory removal.
             if is_iceberg && dir.exists() {
-                if let Some(meta) = sail_catalog::utils::read_local_iceberg_metadata_properties(
-                    &dir,
-                    metadata_location.as_deref(),
-                )? {
+                if let Some(meta) =
+                    sail_catalog::utils::read_local_iceberg_metadata_properties(&dir)?
+                {
                     if meta
                         .properties
                         .get("gc.enabled")
@@ -1053,16 +1048,11 @@ impl CatalogProvider for MemoryCatalogProvider {
                         }
                         if format.eq_ignore_ascii_case("iceberg")
                             && let Some(other_dir) = other_dir.as_deref()
-                        {
-                            let other_meta = properties.iter().rev().find_map(|(k, v)| {
-                                k.eq_ignore_ascii_case("metadata_location")
-                                    .then_some(v.as_str())
-                            });
-                            if let Ok(Some(meta)) =
+                            && let Ok(Some(meta)) =
                                 sail_catalog::utils::read_local_iceberg_metadata_properties(
-                                    other_dir, other_meta,
+                                    other_dir,
                                 )
-                            {
+                        {
                                 let meta_base = meta
                                     .location
                                     .as_deref()
@@ -1087,7 +1077,6 @@ impl CatalogProvider for MemoryCatalogProvider {
                                     locations.push(CatalogLocation::Table(path));
                                 }
                             }
-                        }
                     } else if let Some(location) = status.kind.location() {
                         locations.push(CatalogLocation::Table(location.to_owned()));
                     }
