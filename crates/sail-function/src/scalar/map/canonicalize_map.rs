@@ -8,7 +8,7 @@ use arrow::array::{
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::compute::take;
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, FieldRef};
 use arrow::row::{RowConverter, SortField};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
@@ -16,6 +16,7 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 /// Recursively sorts entries of any `Map` arrays (including maps nested inside structs,
 /// lists, or other maps) so logically equal maps produce identical comparison keys.
@@ -69,9 +70,9 @@ impl ScalarUDFImpl for CanonicalizeMap {
         let [field] = args.arg_fields else {
             return exec_err!("canonicalize_map: expected one argument");
         };
-        Ok(Arc::new(Field::new(
+        Ok(Arc::new(field_with_type_metadata(
             self.name(),
-            field.data_type().clone(),
+            field,
             field.is_nullable(),
         )))
     }
@@ -219,7 +220,7 @@ fn canonicalize_array(array: &ArrayRef) -> Result<ArrayRef> {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use arrow::array::{Int32Array, StringArray};
-    use arrow::datatypes::Fields;
+    use arrow::datatypes::{Field, Fields};
 
     use super::*;
 

@@ -132,8 +132,8 @@ def test_truncate_rejects_views_missing_tables_and_partition_clause(spark, tmp_p
         )
         spark.sql(f"INSERT INTO {name} VALUES (1, 1), (2, 2)")
         before = _commits(path)
-        with pytest.raises(Exception, match=r"(?i)syntax|parse|partition"):
-            spark.sql(f"TRUNCATE TABLE {name} PARTITION (p=1)").collect()
+        with pytest.raises(Exception, match=r"(?i)not a valid partition column"):
+            spark.sql(f"TRUNCATE TABLE {name} PARTITION (id=1)").collect()
         spark.sql(f"CREATE TEMP VIEW {name} AS SELECT 9 AS id")
         try:
             with pytest.raises(Exception, match=r"expects a table.*view"):

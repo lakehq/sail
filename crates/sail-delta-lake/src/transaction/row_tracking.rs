@@ -312,6 +312,9 @@ pub(crate) fn validate_row_tracking(
         || matches!(operation, DeltaOperation::Clone { .. });
     if let Some(snapshot) = read_snapshot
         && !replaces_or_overwrites_table
+        // RESTORE can re-enable tracking. validate_untracked_files_removed still
+        // verifies every file that survives the restore has tracking metadata.
+        && !matches!(operation, DeltaOperation::Restore { .. })
         && supported
         && (!supports_row_tracking(snapshot.protocol())
             || (enabled && !row_tracking_enabled(snapshot.metadata().configuration())))

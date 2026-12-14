@@ -423,14 +423,16 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.is_session_local()
     }
 
-    async fn is_table_location_registered(
+    async fn reserve_managed_table_location(
         &self,
         database: &Namespace,
+        table: &str,
         location: &str,
         local_dir: Option<&std::path::Path>,
-    ) -> CatalogResult<bool> {
+        reserve: bool,
+    ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
         self.inner
-            .is_table_location_registered(database, location, local_dir)
+            .reserve_managed_table_location(database, table, location, local_dir, reserve)
             .await
     }
 

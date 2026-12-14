@@ -4815,8 +4815,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = FloatToDecimal::new(precision, scale, null_on_overflow);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf { session_timezone }) => {
-                let udf = DateFormat::new(Arc::from(session_timezone));
+            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
+                session_timezone,
+                nullable,
+            }) => {
+                let udf = if nullable {
+                    DateFormat::new_nullable(Arc::from(session_timezone))
+                } else {
+                    DateFormat::new(Arc::from(session_timezone))
+                };
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkMapFromArrays(r#gen::SparkMapFromArraysUdf { last_value_wins }) => {
@@ -5506,7 +5513,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })
         } else if let Some(func) = node.inner().downcast_ref::<DateFormat>() {
             let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf { session_timezone })
+            let nullable = func.nullable();
+            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
+                session_timezone,
+                nullable,
+            })
         } else if let Some(func) = node.inner().downcast_ref::<StructFromFields>() {
             let field_names = func.field_names().to_vec();
             UdfKind::StructFunction(r#gen::StructFunctionUdf { field_names })
@@ -5840,6 +5851,34 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })) => Ok(Arc::new(AggregateUDF::from(
                 LastValue::with_input_pre_ordered(is_input_pre_ordered),
             ))),
+            Some(UdafKind::CountMinSketch(r#gen::CountMinSketchUdaf {
+                eps,
+                confidence,
+                seed,
+            })) => match (eps, confidence, seed) {
+                (Some(eps), Some(confidence), Some(seed)) => {
+                    CountMinSketch::validate_config(eps, confidence)?;
+                    Ok(Arc::new(AggregateUDF::from(CountMinSketch::with_config(
+                        eps, confidence, seed,
+                    ))))
+                }
+                (None, None, None) => Ok(Arc::new(AggregateUDF::from(CountMinSketch::new()))),
+                _ => plan_err!("CountMinSketchUdaf must specify either all config fields or none"),
+            },
+            Some(UdafKind::HllSketchAgg(r#gen::HllSketchAggUdaf { lg_config_k })) => {
+                let udaf = match lg_config_k {
+                    Some(value) => {
+                        let value = i32::try_from(value).map_err(|_| {
+                            plan_datafusion_err!(
+                                "invalid lg_config_k for HllSketchAggUdaf: {value}"
+                            )
+                        })?;
+                        HllSketchAgg::with_lg_config_k(HllSketchAgg::validate_lg_config_k(value)?)
+                    }
+                    None => HllSketchAgg::new(),
+                };
+                Ok(Arc::new(AggregateUDF::from(udaf)))
+            }
             None => plan_err!("ExtendedAggregateUdf: no UDF found for {name}"),
         }
     }
@@ -5854,10 +5893,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node.inner().is::<BitmapOrAgg>()
             || node.inner().is::<BoolAnd>()
             || node.inner().is::<BoolOr>()
-            || node.inner().is::<CountMinSketch>()
             || node.inner().is::<GroupingId>()
             || node.inner().is::<HistogramNumeric>()
-            || node.inner().is::<HllSketchAgg>()
             || node.inner().is::<HllUnionAgg>()
             || node.inner().is::<Kurtosis>()
             || node.inner().is::<MaxBy>()
@@ -5947,6 +5984,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<LastValue>() {
             UdafKind::LastValue(r#gen::LastValueUdaf {
                 is_input_pre_ordered: func.is_input_pre_ordered(),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<CountMinSketch>() {
+            let (eps, confidence, seed) = match func.config() {
+                Some(config) => (
+                    Some(config.eps()),
+                    Some(config.confidence()),
+                    Some(config.seed()),
+                ),
+                None => (None, None, None),
+            };
+            UdafKind::CountMinSketch(r#gen::CountMinSketchUdaf {
+                eps,
+                confidence,
+                seed,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<HllSketchAgg>() {
+            UdafKind::HllSketchAgg(r#gen::HllSketchAggUdaf {
+                lg_config_k: func.lg_config_k().map(u32::from),
             })
         } else {
             return Ok(());
@@ -8086,6 +8141,46 @@ mod tests {
 
         assert!(decoded.inner().downcast_ref::<VectorSum>().is_some());
         assert_eq!(decoded.name(), "vector_sum");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_sketch_udafs() -> Result<()> {
+        let decoded = round_trip_udaf(AggregateUDF::from(CountMinSketch::new()))?;
+        let cms = decoded
+            .inner()
+            .downcast_ref::<CountMinSketch>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not CountMinSketch"))?;
+        assert_eq!(cms.config(), None);
+
+        let decoded = round_trip_udaf(AggregateUDF::from(CountMinSketch::with_config(
+            0.1, 0.95, 42,
+        )))?;
+        let cms = decoded
+            .inner()
+            .downcast_ref::<CountMinSketch>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not CountMinSketch"))?;
+        let cfg = cms
+            .config()
+            .ok_or_else(|| plan_datafusion_err!("expected bound CountMinSketch config"))?;
+        assert_eq!(cfg.eps(), 0.1);
+        assert_eq!(cfg.confidence(), 0.95);
+        assert_eq!(cfg.seed(), 42);
+
+        let decoded = round_trip_udaf(AggregateUDF::from(HllSketchAgg::new()))?;
+        let hll = decoded
+            .inner()
+            .downcast_ref::<HllSketchAgg>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not HllSketchAgg"))?;
+        assert_eq!(hll.lg_config_k(), None);
+
+        let decoded = round_trip_udaf(AggregateUDF::from(HllSketchAgg::with_lg_config_k(14)))?;
+        let hll = decoded
+            .inner()
+            .downcast_ref::<HllSketchAgg>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not HllSketchAgg"))?;
+        assert_eq!(hll.lg_config_k(), Some(14));
 
         Ok(())
     }
@@ -12369,6 +12464,78 @@ mod tests {
         )
     }
 
+    #[test]
+    fn test_round_trip_distributed_coalesce_lazy_with_metadata() -> Result<()> {
+        use std::collections::{BTreeMap, HashMap};
+
+        use datafusion::arrow::array::{ArrayRef, FixedSizeBinaryArray};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::common::DFSchema;
+        use datafusion::logical_expr::ExprSchemable;
+        use datafusion::logical_expr::execution_props::ExecutionProps;
+        use datafusion::physical_expr::create_physical_expr;
+        use sail_common_datafusion::uuid::{UUID_EXTENSION_NAME, UUID_METADATA_KEY};
+        use sail_function::scalar::conditional::coalesce_lazy::CoalesceLazy;
+
+        let uuid_meta = BTreeMap::from([(
+            UUID_METADATA_KEY.to_string(),
+            UUID_EXTENSION_NAME.to_string(),
+        )]);
+        let field_meta = HashMap::from([(
+            UUID_METADATA_KEY.to_string(),
+            UUID_EXTENSION_NAME.to_string(),
+        )]);
+        let fields = vec![
+            Field::new("a", DataType::FixedSizeBinary(16), true).with_metadata(field_meta.clone()),
+            Field::new("b", DataType::FixedSizeBinary(16), true).with_metadata(field_meta.clone()),
+        ];
+        let schema = Arc::new(Schema::new(fields.clone()));
+        let dfschema = DFSchema::from_unqualified_fields(fields.into(), HashMap::new())?;
+        let logical = CoalesceLazy::call_with_metadata(
+            vec![
+                datafusion::logical_expr::col("a"),
+                datafusion::logical_expr::col("b"),
+            ],
+            uuid_meta.clone(),
+        )?;
+        let (_, logical_field) = logical.to_field(&dfschema)?;
+        assert_eq!(logical_field.metadata(), &field_meta);
+
+        let physical = create_physical_expr(
+            &logical,
+            &dfschema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )?;
+        let physical_field = physical.return_field(schema.as_ref())?;
+        assert_eq!(physical_field.metadata(), &field_meta);
+
+        let decoded = round_trip_expr(&physical, schema.as_ref())?;
+        let hof = as_hof(&decoded)?;
+        let udf_any = hof.fun().inner().as_ref() as &dyn std::any::Any;
+        let decoded_udf = udf_any
+            .downcast_ref::<CoalesceLazy>()
+            .ok_or_else(|| plan_datafusion_err!("decoded HOF should be CoalesceLazy"))?;
+        assert_eq!(decoded_udf.return_metadata(), Some(&uuid_meta));
+        assert_eq!(decoded_udf, &CoalesceLazy::with_metadata(uuid_meta));
+        assert_eq!(decoded.return_field(schema.as_ref())?, physical_field);
+
+        let a_array: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some([1_u8; 16].as_slice()), None, None].into_iter(),
+            16,
+        )?);
+        let b_array: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [
+                Some([2_u8; 16].as_slice()),
+                Some([3_u8; 16].as_slice()),
+                None,
+            ]
+            .into_iter(),
+            16,
+        )?);
+        assert_same_result(&physical, &decoded, schema, vec![a_array, b_array])
+    }
+
     /// A right-only comparator routed to `ArraySort::new_swapped()`. Proves
     /// the `swapped` flag survives encode/decode.
     #[test]
@@ -12855,8 +13022,14 @@ mod tests {
     #[test]
     fn test_round_trip_spark_date_format_round_trip() -> Result<()> {
         let decoded = round_trip_udf(ScalarUDF::from(DateFormat::new(Arc::from("UTC"))))?;
+        let udf = downcast_udf::<DateFormat>(&decoded, "SparkDateFormat")?;
+        assert_eq!(udf.session_timezone(), "UTC");
+        assert!(!udf.nullable());
 
-        assert!(decoded.inner().downcast_ref::<DateFormat>().is_some());
+        let decoded = round_trip_udf(ScalarUDF::from(DateFormat::new_nullable(Arc::from("UTC"))))?;
+        let udf = downcast_udf::<DateFormat>(&decoded, "SparkDateFormat")?;
+        assert_eq!(udf.session_timezone(), "UTC");
+        assert!(udf.nullable());
         Ok(())
     }
 

@@ -474,7 +474,7 @@ def test_rejects_v2_position_deletes_with_row_data_and_upgrades_v2_to_v3_dvs(spa
     row_name = "pos_del_with_row_data"
     row_path = tmp_path / row_name
     spark.sql(f"""
-        CREATE TABLE {row_name} (id BIGINT, extra STRING) USING iceberg
+        CREATE TABLE {row_name} (id BIGINT NOT NULL, extra STRING) USING iceberg
         LOCATION '{escape_sql_string_literal(str(row_path))}'
         TBLPROPERTIES (
             'format-version' = '2',
@@ -489,7 +489,7 @@ def test_rejects_v2_position_deletes_with_row_data_and_upgrades_v2_to_v3_dvs(spa
         data_entry = _current_manifest_entries(row_path, ManifestContent.DATA)[0]
 
         row_struct_fields = [
-            pa.field("id", pa.int64(), metadata={b"PARQUET:field_id": b"1"}),
+            pa.field("id", pa.int64(), nullable=False, metadata={b"PARQUET:field_id": b"1"}),
             pa.field("extra", pa.string(), metadata={b"PARQUET:field_id": b"2"}),
         ]
         row_schema = pa.schema(
@@ -539,8 +539,16 @@ def test_rejects_v2_position_deletes_with_row_data_and_upgrades_v2_to_v3_dvs(spa
         with pytest.raises(Exception, match="Cannot rewrite position deletes with row data for data file"):
             _call_rewrite_pos_deletes(spark, row_name, "options => map('rewrite-all', 'true')")
 
-        # Upgrading to v3 ignores legacy `row` struct and converts (file_path, pos) into a Puffin DV!
+        # Read the original delete payload using the evolved table schema, before rewriting it.
+        spark.sql(f"ALTER TABLE {row_name} ADD COLUMNS (added INT)")
+        deleted = spark.table(f"{row_name}.position_deletes").select("row").collect()
+        assert [tuple(r.row) for r in deleted] == [(0, "x" * extra_len, None)]
+
         spark.sql(f"ALTER TABLE {row_name} SET TBLPROPERTIES ('format-version' = '3')")
+        legacy = spark.table(f"{row_name}.position_deletes").collect()
+        assert len(legacy) == 1
+        assert legacy[0].delete_file_path == pos_entry.data_file.file_path
+        assert (legacy[0].pos, legacy[0].content_offset, legacy[0].content_size_in_bytes) == (0, None, None)
         rewritten_cnt, added_cnt, _, _ = _call_rewrite_pos_deletes(
             spark, row_name, "options => map('rewrite-all', 'true')"
         )

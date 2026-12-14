@@ -72,15 +72,23 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
-    /// Check whether a default table location needs isolation because another
-    /// table already uses it or another namespace shares the database warehouse.
-    async fn is_table_location_registered(
+    /// Check whether any table or active reservation already uses this location.
+    /// A local directory may also match via a normalized or symlinked path.
+    /// Returns `Ok(None)` when the location is already taken (so the caller
+    /// should allocate a distinct location), or `Ok(Some(reservation))` when
+    /// available; when `reserve` is true, the returned handle owns the
+    /// reservation until publication or drop.
+    async fn reserve_managed_table_location(
         &self,
         _database: &Namespace,
+        _table: &str,
         _location: &str,
         _local_dir: Option<&std::path::Path>,
-    ) -> CatalogResult<bool> {
-        Ok(false)
+        _reserve: bool,
+    ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
+        Ok(Some(
+            sail_common_datafusion::catalog::ManagedLocationReservation::noop(),
+        ))
     }
 
     /// Whether database and table identifiers in this catalog are matched ASCII

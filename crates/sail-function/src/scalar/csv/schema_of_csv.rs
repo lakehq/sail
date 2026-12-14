@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use datafusion::arrow::array::{Array, ArrayRef, MapArray, StringArray};
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::{DataFusionError, Result, internal_err, plan_err};
 use datafusion_expr::function::Hint;
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
+};
 use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::downcast_arg;
 use datafusion_functions::utils::make_scalar_function;
@@ -49,7 +51,16 @@ impl ScalarUDFImpl for SchemaOfCsv {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        // `schema_of_csv` only accepts a foldable, non-null input and always
+        // produces a DDL string, so the result is never null. Spark marks the
+        // output of a successful foldable call as non-nullable.
+        Ok(Arc::new(Field::new(self.name(), DataType::Utf8, false)))
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -125,7 +136,12 @@ fn schema_of_csv_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
         ));
     }
     if rows.is_null(0) {
-        return Ok(Arc::new(StringArray::from(vec![Option::<String>::None])));
+        // Spark rejects a null `csv` argument with a DATATYPE_MISMATCH at
+        // analysis time, since the input must be a foldable, non-null value.
+        return plan_err!(
+            "For function `{}`, the csv must not be null",
+            SchemaOfCsv::SCHEMA_OF_CSV_NAME
+        );
     }
     let ddl = infer_csv_schema(rows.value(0), &options);
     Ok(Arc::new(StringArray::from(vec![ddl])))

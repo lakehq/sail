@@ -257,19 +257,22 @@ impl Table {
         Ok((schema, snapshot, self.metadata.partition_specs.clone()))
     }
 
+    /// Resolve an explicit snapshot ID for metadata table time travel, or `None` for the current
+    /// table snapshot.
+    pub(crate) fn resolve_metadata_snapshot_id(
+        &self,
+        options: &IcebergReadOptions,
+    ) -> Result<Option<i64>> {
+        if !options.has_snapshot_selector() {
+            return Ok(None);
+        }
+        let (_, snapshot) = self.select_snapshot(options)?;
+        Ok(Some(snapshot.snapshot_id()))
+    }
+
     /// Build an Iceberg table scan that reflects the requested snapshot options.
     pub fn new_scan(&self, options: &IcebergReadOptions) -> Result<IcebergScan> {
-        if self.metadata.current_snapshot().is_none()
-            && options.snapshot_id.is_none()
-            && options.version_as_of.is_none()
-            && options.use_ref.is_none()
-            && options.tag.is_none()
-            && options
-                .branch
-                .as_deref()
-                .is_none_or(|name| name == MAIN_BRANCH)
-            && options.timestamp_as_of.is_none()
-        {
+        if self.metadata.current_snapshot().is_none() && !options.has_snapshot_selector() {
             let schema = self.metadata.current_schema().cloned().ok_or_else(|| {
                 DataFusionError::Plan("No current schema found in table metadata".to_string())
             })?;
@@ -463,12 +466,7 @@ fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Option<&Snapshot> {
         return meta
             .snapshot_log
             .iter()
-            .filter(|e| e.timestamp_ms <= ts_ms)
-            .max_by(|a, b| {
-                a.timestamp_ms
-                    .cmp(&b.timestamp_ms)
-                    .then_with(|| a.snapshot_id.cmp(&b.snapshot_id))
-            })
+            .rfind(|e| e.timestamp_ms <= ts_ms)
             .and_then(|log_entry| {
                 meta.snapshots
                     .iter()

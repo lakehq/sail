@@ -624,6 +624,27 @@ pub trait DataSource: Send + Sync {
         ))
     }
 
+    /// Discover a file table's columns and directory partitions in one listing.
+    /// Other data sources can leave schema discovery to their own metadata APIs.
+    async fn infer_file_table_schema(
+        &self,
+        _ctx: &dyn Session,
+        _info: SourceInfo,
+    ) -> Result<Option<(SchemaRef, Vec<String>)>> {
+        Ok(None)
+    }
+
+    /// Parse a raw Hive partition directory token into a typed scalar value
+    /// using the listing reader's partition-value parsing and timezone rules.
+    fn parse_partition_value(
+        &self,
+        _value: &str,
+        _field: &datafusion::arrow::datatypes::Field,
+        _time_zone: Option<&str>,
+    ) -> Result<Option<datafusion_common::ScalarValue>> {
+        Ok(None)
+    }
+
     /// Infers the logical schema for planning without requiring callers to construct a read source.
     async fn infer_schema(&self, ctx: &dyn Session, info: SourceInfo) -> Result<SchemaRef> {
         Ok(self.create_source(ctx, info).await?.schema())

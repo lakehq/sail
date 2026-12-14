@@ -15,22 +15,22 @@ use futures::{StreamExt, TryStreamExt};
 /// This node has `n` children (`n >= 1`), where the first `n - 1` children (possibly none)
 /// are preconditions and the last child is the actual plan.
 ///
-/// When `execute(partition, context)` is called, it exhausts partition `p` of each precondition
-/// child sequentially before executing and returning partition `p` of the actual plan. This
-/// guarantees that the side effects of the preconditions (e.g. catalog commands) are complete
-/// before the actual plan starts producing output.
+/// When `execute(partition, context)` is called, it lazily starts and exhausts each precondition
+/// child sequentially before executing and returning partition `partition` of the actual plan
+/// (reading partition `0` whenever a precondition has a single broadcast partition). In local
+/// execution, `resolve_range_partitions` also drains preconditions before running downstream
+/// `RangeRepartitionExec` samples. This guarantees that the side effects of the preconditions
+/// (e.g. catalog commands or file deletions) are complete before any part of the actual plan runs.
 ///
-/// **Partition matching**: The `EnforceBarrierPartitioning` physical optimizer rule (which
-/// runs at the end of the optimizer pipeline) ensures that all preconditions are wrapped with
-/// `RepartitionExec` (round-robin) or `CoalescePartitionsExec` to match the partition count
-/// of the actual plan. By wrapping the preconditions this way, the actual plan will not start
-/// until all partitions of the preconditions are completed, even if we only call `execute()` for
-/// one partition of the precondition.
+/// **Partition matching**: The `EnforceBarrierPartitioning` physical optimizer rule pushes
+/// `ScalarSubqueryExec` below `BarrierExec` and wraps preconditions with `RepartitionExec`
+/// (round-robin) or `CoalescePartitionsExec` to match the partition count of the actual plan in
+/// local execution.
 ///
-/// **Distributed execution note**: In distributed processing, `BarrierExec` does not prevent
-/// tasks in dependent stages from being _scheduled_. The barrier is only meaningful within a
-/// single stage: the write node and `BarrierExec` belong to the same stage, so the actual write
-/// only starts after preconditions for the corresponding partition have been exhausted.
+/// **Distributed execution**: In distributed processing, `JobGraph` materializes each precondition
+/// as a stage barrier so dependent stages in `BarrierExec::plan()` (and subsequent preconditions)
+/// are not scheduled until the precondition stage succeeds, and multi-partition barrier stages
+/// drain 1-partition broadcast preconditions on every partition.
 #[derive(Debug, Clone)]
 pub struct BarrierExec {
     preconditions: Vec<Arc<dyn ExecutionPlan>>,
@@ -128,18 +128,28 @@ impl ExecutionPlan for BarrierExec {
                 num_partitions
             );
         }
-        // Collect precondition streams to exhaust before running the actual plan.
-        let streams: Vec<SendableRecordBatchStream> = self
-            .preconditions
-            .iter()
-            .map(|precondition| precondition.execute(partition, context.clone()))
-            .collect::<Result<_>>()?;
+        let preconditions = self.preconditions.clone();
         let plan = self.plan.clone();
         let schema = self.schema();
-        // Exhaust each precondition stream sequentially, then run the actual plan.
-        // We use a once-stream that resolves to the actual plan stream, then flatten.
         let outer = futures::stream::once(async move {
-            for mut stream in streams {
+            for precondition in preconditions {
+                let precondition_partitions = precondition
+                    .properties()
+                    .output_partitioning()
+                    .partition_count();
+                let precondition_partition = if precondition_partitions == 1 {
+                    0
+                } else if partition < precondition_partitions {
+                    partition
+                } else {
+                    return exec_err!(
+                        "{}: precondition partition index {} out of range ({})",
+                        Self::static_name(),
+                        partition,
+                        precondition_partitions
+                    );
+                };
+                let mut stream = precondition.execute(precondition_partition, context.clone())?;
                 while let Some(batch) = stream.next().await {
                     // Discard the batch; we only care about side effects.
                     batch?;

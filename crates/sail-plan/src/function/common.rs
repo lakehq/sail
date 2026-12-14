@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::{ListArray, new_empty_array};
+use datafusion::arrow::buffer::OffsetBuffer;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::TreeNode;
@@ -12,7 +14,9 @@ use datafusion_expr::{
     AggregateUDF, BinaryExpr, ExprSchemable, Operator, ScalarUDF, ScalarUDFImpl, WindowFrame,
     WindowFunctionDefinition, WindowUDF, cast, expr, lit,
 };
+use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIES};
@@ -365,6 +369,29 @@ impl WinFunctionBuilder {
         let name = name.to_string();
         Arc::new(move |_| Err(PlanError::todo(format!("window function: {name}"))))
     }
+}
+
+/// Spark's `collect_list`/`collect_set` return an empty array for a group or window frame
+/// with no (non-NULL) values to collect, but DataFusion's `array_agg` returns NULL over zero
+/// rows. Coalesce the aggregate to a typed empty array carrying only `element_field`'s
+/// logical-type metadata so the empty case matches Spark instead of yielding NULL or dropping
+/// element logical-type metadata.
+pub(crate) fn coalesce_to_empty_array(
+    agg: expr::Expr,
+    element_field: &Field,
+) -> PlanResult<expr::Expr> {
+    let item_field = Arc::new(field_with_type_metadata(
+        Field::LIST_FIELD_DEFAULT_NAME,
+        element_field,
+        true,
+    ));
+    let empty = ScalarValue::List(Arc::new(ListArray::try_new(
+        item_field,
+        OffsetBuffer::from_lengths([0]),
+        new_empty_array(element_field.data_type()),
+        None,
+    )?));
+    Ok(ScalarUDF::from(CoalesceFunc::new()).call(vec![agg, lit(empty)]))
 }
 
 /// Normalizes `-0.0` to `0.0` in the floating-point values of an argument that is deduplicated,

@@ -11,6 +11,7 @@ pub(crate) use sail_data_source::options::{
 };
 
 use crate::error::{DataSourceError, DataSourceResult};
+use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::snapshots::summary::validate_snapshot_properties;
 
 const SNAPSHOT_PROPERTY_PREFIX: &str = "snapshot-property.";
@@ -74,6 +75,18 @@ pub mod r#gen {
 }
 
 impl r#gen::IcebergReadOptions {
+    pub(crate) fn has_snapshot_selector(&self) -> bool {
+        self.snapshot_id.is_some()
+            || self.version_as_of.is_some()
+            || self.timestamp_as_of.is_some()
+            || self.tag.is_some()
+            || self.use_ref.is_some()
+            || self
+                .branch
+                .as_deref()
+                .is_some_and(|name| name != MAIN_BRANCH)
+    }
+
     pub(crate) fn resolve_option_layers(options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         validate_snapshot_selectors(&options)?;
         let mut partial = r#gen::IcebergReadPartialOptions::initialize();

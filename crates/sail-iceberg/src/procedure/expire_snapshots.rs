@@ -469,6 +469,21 @@ pub(super) fn checked_metadata_path(store: &StoreContext, table: &Url, raw: &str
     }
 }
 
+pub(super) fn checked_metadata_pointer(
+    store: &StoreContext,
+    table: &Url,
+    raw: &str,
+) -> Result<Path> {
+    let path = checked_metadata_path(store, table, raw)?;
+    // Registered metadata uses bucket-relative keys and URL-encoded paths. The
+    // reachability inventory treats relative paths as table-relative and URIs as
+    // literal keys. Both must identify the same object before cleanup can proceed.
+    if path != crate::table::metadata_loader::metadata_location_to_object_path(raw)? {
+        return plan_err!("Ambiguous Iceberg metadata pointer for garbage collection: {raw}");
+    }
+    Ok(path)
+}
+
 impl Inventory {
     fn insert(
         &mut self,

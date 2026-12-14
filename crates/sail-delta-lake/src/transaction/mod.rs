@@ -454,10 +454,6 @@ impl OperationMetrics {
                 self.num_output_bytes = None;
                 self.num_output_files = None;
             }
-            // TODO: Restore should report numRestoredFiles / numRemovedFiles /
-            // restoredFilesSize / removedFilesSize / numOfFilesAfterRestore /
-            // tableSizeAfterRestore. Requires the restore exec to aggregate these
-            // counts from the snapshot diff it produces.
             DeltaOperation::Clone { .. }
             | DeltaOperation::Convert { .. }
             | DeltaOperation::Restore { .. }
@@ -1281,7 +1277,8 @@ fn validate_final_actions(
     {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DeletionVectors).into());
     }
-    if !table_property_enabled(metadata.configuration(), "delta.enableDeletionVectors")
+    if !matches!(operation, DeltaOperation::Restore { .. })
+        && !table_property_enabled(metadata.configuration(), "delta.enableDeletionVectors")
         && has_add_deletion_vector
         && !matches!(
             operation,
@@ -1550,11 +1547,10 @@ impl CommitBuilder {
     //     self
     // }
 
-    // /// Maximum number of times to retry the transaction before failing to commit
-    // pub fn with_max_retries(mut self, max_retries: usize) -> Self {
-    //     self.max_retries = max_retries;
-    //     self
-    // }
+    pub(crate) fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
 
     // /// Specify all the post commit hook properties
     // pub fn with_post_commit_hook(mut self, post_commit_hook: PostCommitHookProperties) -> Self {

@@ -42,6 +42,7 @@ use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::lakesource::{
     DeltaCreateOptions, LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
     LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
+    TableMetadataRequest,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::schema::nullable_query_field;
@@ -447,7 +448,7 @@ impl LakeSource for DeltaLakeSource {
         path: &str,
         lakehouse_table: Option<LakehouseExecutionContext>,
         _metadata_location: Option<String>,
-        _request: sail_common_datafusion::lakesource::TableMetadataRequest,
+        request: TableMetadataRequest,
     ) -> Result<Option<LakeSourceMetadata>> {
         let table_url = resolve_table_url(path.to_string())?;
         let object_store = ctx
@@ -473,8 +474,36 @@ impl LakeSource for DeltaLakeSource {
         let snapshot = table.snapshot()?;
         let schema =
             crate::datasource::df_logical_schema(snapshot, &None, &None, &None, &None, None)?;
-        let properties = table.get_properties()?;
+        let mut properties = table.get_properties()?;
+        if request.is_definition() {
+            // Copy the logical configuration. The new table assigns its own
+            // column and row identities and has a separate commit history.
+            properties.retain(|(key, _)| {
+                !is_spark_v2_reserved_table_property(key)
+                    && !is_delta_coordinated_property(key)
+                    && !crate::spec::properties::is_materialized_row_tracking_property(key)
+                    && !key.eq_ignore_ascii_case("delta.lastUpdateVersion")
+                    && !key.eq_ignore_ascii_case("delta.lastCommitTimestamp")
+                    && !key.eq_ignore_ascii_case("delta.rowTracking.rowIdHighWaterMark")
+                    && !key.eq_ignore_ascii_case("delta.columnMapping.maxColumnId")
+                    && !key.eq_ignore_ascii_case("delta.inCommitTimestampEnablementVersion")
+                    && !key.eq_ignore_ascii_case("delta.inCommitTimestampEnablementTimestamp")
+            });
+            if let Some(description) = snapshot.metadata().description() {
+                properties.push(("comment".to_string(), description.to_string()));
+            }
+        }
+        let cluster_by = if request == TableMetadataRequest::ShowCreate
+            && crate::clustering::is_liquid_clustered(snapshot)
+        {
+            Some(crate::clustering::extract_logical_clustering_columns(
+                snapshot,
+            )?)
+        } else {
+            None
+        };
         Ok(Some(LakeSourceMetadata {
+            cluster_by,
             schema,
             properties,
             partition_by: Some(sail_common_datafusion::catalog::identity_partition_fields(

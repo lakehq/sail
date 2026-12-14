@@ -18,8 +18,8 @@ use sail_catalog::utils::{
     normalize_remote_table_location, quote_namespace_if_needed, resolve_local_table_dir,
 };
 use sail_common_datafusion::catalog::{
-    CatalogPartitionField, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement,
-    TableStatus, alter_column_default, alter_column_type,
+    CatalogPartitionField, DatabaseStatus, ManagedLocationReservation, TableColumnStatus,
+    TableKind, TableReplacement, TableStatus, alter_column_default, alter_column_type,
 };
 use sail_common_datafusion::column_features::ColumnFeatures;
 use tokio::sync::RwLock;
@@ -49,7 +49,6 @@ fn same_remote_location(left: &str, right: &str) -> bool {
         _ => false,
     }
 }
-
 /// Empty tables can be registered before their directories exist. Resolve
 /// symlinks in the existing prefix and preserve the missing path components.
 fn physical_table_directory(mut path: std::path::PathBuf) -> Option<std::path::PathBuf> {
@@ -103,6 +102,81 @@ impl MemoryDatabase {
     }
 }
 
+enum CatalogLocation {
+    Database(String),
+    Table(String),
+}
+
+/// Renames preserve storage and distinct databases can share a warehouse. Resolve aliases
+/// before deletion, keeping filesystem calls outside DashMap guards.
+fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> CatalogResult<()> {
+    let resolve = |path: &std::path::Path| -> CatalogResult<Option<std::path::PathBuf>> {
+        match path.canonicalize() {
+            Ok(path) => Ok(Some(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(CatalogError::External(format!(
+                "Cannot resolve table directory {}: {e}",
+                path.display()
+            ))),
+        }
+    };
+    let Some(actual) = resolve(dir)? else {
+        return Ok(());
+    };
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| CatalogError::External(format!("Cannot resolve working directory: {e}")))?;
+    if dir
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+        || actual.parent().is_none()
+        || cwd.starts_with(&actual)
+    {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Unsafe DROP TABLE PURGE location: {}",
+            dir.display()
+        )));
+    }
+    for location in locations {
+        // Database warehouses normally contain the target. A table containing the
+        // target can own files inside it, such as Delta logs or Iceberg data.
+        let (location, table) = match location {
+            CatalogLocation::Database(path) => (path, false),
+            CatalogLocation::Table(path) => (path, true),
+        };
+        let overlaps = |target: &std::path::Path, other: &std::path::Path| {
+            other.starts_with(target) || (table && target.starts_with(other))
+        };
+        let Some(other) = sail_catalog::utils::resolve_purge_reference(&location)? else {
+            continue;
+        };
+        // File listings collapse parent segments before following symlinks.
+        // Protect both that path and the physical directory of the registration.
+        let normalized = other
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+            .then(|| sail_catalog::utils::normalize_local_table_dir(other.clone()));
+        for path in normalized.iter().chain(std::iter::once(&other)) {
+            if overlaps(dir, path) || resolve(path)?.is_some_and(|path| overlaps(&actual, &path)) {
+                return Ok(());
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).map_err(|e| {
+        CatalogError::External(format!(
+            "failed to purge table directory at {}: {e}",
+            dir.display()
+        ))
+    })
+}
+
+struct ReservedLocation {
+    database: Namespace,
+    table: String,
+    location: String,
+    catalog_owned: bool,
+}
+
 /// An in-memory catalog provider.
 pub struct MemoryCatalogProvider {
     name: String,
@@ -110,6 +184,9 @@ pub struct MemoryCatalogProvider {
     databases: Arc<DashMap<Namespace, MemoryDatabase>>,
     generation: u64,
     gate_acquisitions: AtomicU64,
+    // Take before namespace and table locks when installing a location or checking aliases.
+    location_gate: Arc<RwLock<()>>,
+    reserved_locations: Arc<DashMap<u64, ReservedLocation>>,
     namespace_gates: DashMap<Namespace, Arc<RwLock<()>>>,
     table_gates: DashMap<(Namespace, String), Arc<RwLock<()>>>,
 }
@@ -143,6 +220,8 @@ impl MemoryCatalogProvider {
             databases: Arc::new(databases),
             generation: next_generation(),
             gate_acquisitions: AtomicU64::new(0),
+            location_gate: Arc::default(),
+            reserved_locations: Arc::new(DashMap::new()),
             namespace_gates: DashMap::new(),
             table_gates: DashMap::new(),
             default_namespace: initial_database,
@@ -463,50 +542,23 @@ impl CatalogProvider for MemoryCatalogProvider {
         true
     }
 
-    async fn is_table_location_registered(
+    async fn reserve_managed_table_location(
         &self,
         database: &Namespace,
+        table: &str,
         candidate: &str,
         local_dir: Option<&std::path::Path>,
-    ) -> CatalogResult<bool> {
-        let current_db_location = self
-            .databases
-            .get(database)
-            .and_then(|db| db.status.location.clone());
-        let current_db_dir = current_db_location.as_deref().and_then(|loc| {
-            let loc = if loc.is_empty() { "." } else { loc };
-            resolve_local_table_dir(loc, "CREATE TABLE")
-                .ok()
-                .flatten()
-                .map(sail_catalog::utils::normalize_local_table_dir)
-        });
+        reserve: bool,
+    ) -> CatalogResult<Option<ManagedLocationReservation>> {
+        let _location = self.location_gate.write().await;
         let mut locations = HashSet::new();
-        let mut db_locations = HashSet::new();
         for db in self.databases.iter() {
-            if db.key() != database
-                && let Some(current_loc) = current_db_location.as_deref()
-                && let Some(other_loc) = db.status.location.as_deref()
-            {
-                if same_remote_location(other_loc, current_loc) {
-                    return Ok(true);
-                }
-                if let Some(cur_dir) = current_db_dir.as_deref() {
-                    let other_loc = if other_loc.is_empty() { "." } else { other_loc };
-                    if let Ok(Some(path)) = resolve_local_table_dir(other_loc, "CREATE TABLE") {
-                        let path = sail_catalog::utils::normalize_local_table_dir(path);
-                        if path == cur_dir {
-                            return Ok(true);
-                        }
-                        db_locations.insert(path);
-                    }
-                }
-            }
             for status in db.tables.values() {
                 let Some(location) = status.kind.location() else {
                     continue;
                 };
                 if same_remote_location(location, candidate) {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 let Some(dir) = local_dir else {
                     continue;
@@ -520,43 +572,69 @@ impl CatalogProvider for MemoryCatalogProvider {
                 };
                 let path = sail_catalog::utils::normalize_local_table_dir(path);
                 if path == dir {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 locations.insert(path);
             }
         }
-        let table_check = local_dir
-            .filter(|_| !locations.is_empty())
-            .map(std::path::Path::to_path_buf);
-        let db_check = current_db_dir.filter(|_| !db_locations.is_empty());
-        if table_check.is_none() && db_check.is_none() {
-            return Ok(false);
+        for entry in self.reserved_locations.iter() {
+            let reserved = entry.value();
+            if same_remote_location(&reserved.location, candidate) {
+                return Ok(None);
+            }
+            let Some(dir) = local_dir else {
+                continue;
+            };
+            let location = if reserved.location.is_empty() {
+                "."
+            } else {
+                reserved.location.as_str()
+            };
+            let Ok(Some(path)) = resolve_local_table_dir(location, "CREATE TABLE") else {
+                continue;
+            };
+            let path = sail_catalog::utils::normalize_local_table_dir(path);
+            if path == dir {
+                return Ok(None);
+            }
+            locations.insert(path);
         }
-        // A symlink can alias the warehouse or table itself under a different
-        // name. Do filesystem work outside the catalog locks.
-        tokio::task::spawn_blocking(move || {
-            if let Some(dir) = table_check
-                && let Some(dir) = physical_table_directory(dir)
-                && locations
+        if let Some(dir) = local_dir.filter(|_| !locations.is_empty()) {
+            // A symlink can alias the table itself under a different name, not
+            // just the warehouse. Do filesystem work outside the catalog locks.
+            let dir = dir.to_path_buf();
+            let aliased = tokio::task::spawn_blocking(move || {
+                let Some(dir) = physical_table_directory(dir) else {
+                    return false;
+                };
+                locations
                     .into_iter()
                     .filter_map(physical_table_directory)
                     .any(|path| path == dir)
-            {
-                return true;
+            })
+            .await
+            .map_err(|e| CatalogError::External(format!("cannot check table directory: {e}")))?;
+            if aliased {
+                return Ok(None);
             }
-            if let Some(dir) = db_check
-                && let Some(dir) = physical_table_directory(dir)
-                && db_locations
-                    .into_iter()
-                    .filter_map(physical_table_directory)
-                    .any(|path| path == dir)
-            {
-                return true;
-            }
-            false
-        })
-        .await
-        .map_err(|e| CatalogError::External(format!("cannot check table directory: {e}")))
+        }
+        if reserve {
+            let id = next_generation();
+            self.reserved_locations.insert(
+                id,
+                ReservedLocation {
+                    database: database.clone(),
+                    table: table.to_string(),
+                    location: candidate.to_string(),
+                    catalog_owned: false,
+                },
+            );
+            let reserved_locations = self.reserved_locations.clone();
+            return Ok(Some(ManagedLocationReservation::new(move || {
+                reserved_locations.remove_if(&id, |_, reserved| !reserved.catalog_owned);
+            })));
+        }
+        Ok(Some(ManagedLocationReservation::noop()))
     }
 
     async fn create_database(
@@ -564,6 +642,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         database: &Namespace,
         options: CreateDatabaseOptions,
     ) -> CatalogResult<DatabaseStatus> {
+        let _location = self.location_gate.read().await;
         let _access = self.namespace_gate(database).write_owned().await;
         let CreateDatabaseOptions {
             if_not_exists,
@@ -652,6 +731,9 @@ impl CatalogProvider for MemoryCatalogProvider {
                     )));
                 }
                 let _ = entry.remove_entry();
+                self.reserved_locations.retain(|_, reserved| {
+                    !(&reserved.database == database && reserved.catalog_owned)
+                });
                 Ok(())
             }
             Entry::Vacant(_) => {
@@ -673,6 +755,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
+        let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
         let CreateTableOptions {
             columns,
@@ -775,8 +858,16 @@ impl CatalogProvider for MemoryCatalogProvider {
             },
             catalog_metadata: vec![],
         };
+        let published_location = status.kind.location().map(str::to_owned);
         db.tables.insert(table.to_string(), status.clone());
         db.changed(table);
+        if let Some(published_location) = published_location {
+            self.reserved_locations.retain(|_, reserved| {
+                !(&reserved.database == database
+                    && reserved.table == table
+                    && reserved.location == published_location)
+            });
+        }
         Ok(status)
     }
 
@@ -844,38 +935,189 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: DropTableOptions,
     ) -> CatalogResult<()> {
-        let _access = self.table_access(database, table).await;
-        // In Spark, the `DROP TABLE ... PURGE` SQL statement deletes data if the table
-        // is managed by the Hive metastore. `PURGE` is ignored if the table is external.
-        // In Sail, all tables are external, so we ignore the `purge` option.
-        let DropTableOptions {
-            if_exists,
-            purge: _,
-        } = options;
-        match self.databases.get_mut(database) {
-            Some(mut db) => {
-                db.check_known(table)?;
-                db.changed(table);
-                if db.tables.remove(table).is_some() || if_exists {
-                    Ok(())
-                } else {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
-                }
-            }
-            _ => {
+        let DropTableOptions { if_exists, purge } = options;
+        // Keep the alias check and deletion serialized with renames and re-creation.
+        let (purge_guards, _access) = if purge {
+            let locations = self.location_gate.clone().write_owned().await;
+            let namespace = self.namespace_gate(database).write_owned().await;
+            (Some((locations, namespace)), None)
+        } else {
+            (None, Some(self.table_access(database, table).await))
+        };
+        let purge_target = {
+            let Some(mut db) = self.databases.get_mut(database) else {
                 if if_exists {
-                    Ok(())
-                } else {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Database,
-                        quote_namespace_if_needed(database),
-                    ))
+                    return Ok(());
+                }
+                return Err(CatalogError::NotFound(
+                    CatalogObject::Database,
+                    quote_namespace_if_needed(database),
+                ));
+            };
+            db.check_known(table)?;
+            let purge_target = match db.tables.get(table).map(|status| &status.kind) {
+                Some(TableKind::Table {
+                    format,
+                    properties,
+                    is_external: false,
+                    location: Some(location),
+                    ..
+                }) if purge => {
+                    let is_iceberg = format.eq_ignore_ascii_case("iceberg");
+                    if is_iceberg
+                        && properties.iter().any(|(key, value)| {
+                            key == "gc.enabled" && !value.eq_ignore_ascii_case("true")
+                        })
+                    {
+                        return Err(CatalogError::InvalidArgument(
+                            "Cannot purge Iceberg table: GC is disabled".into(),
+                        ));
+                    }
+                    let dir = resolve_local_table_dir(location, "DROP TABLE PURGE")?
+                        .map(sail_catalog::utils::normalize_local_table_dir)
+                        .ok_or_else(|| {
+                            CatalogError::NotSupported(format!(
+                                "DROP TABLE PURGE for non-local table location: {location}"
+                            ))
+                        })?;
+                    Some((dir, is_iceberg))
+                }
+                _ => None,
+            };
+            let Some(purge_target) = purge_target else {
+                db.changed(table);
+                let removed = db.tables.remove(table).is_some();
+                self.reserved_locations.retain(|_, reserved| {
+                    !(&reserved.database == database
+                        && reserved.table == table
+                        && reserved.catalog_owned)
+                });
+                if removed || if_exists {
+                    return Ok(());
+                }
+                return Err(CatalogError::NotFound(CatalogObject::Table, table.into()));
+            };
+            purge_target
+        };
+        let (dir, is_iceberg) = purge_target;
+        let databases = self.databases.clone();
+        let reserved_locations = self.reserved_locations.clone();
+        let database = database.clone();
+        let table = table.to_owned();
+        tokio::task::spawn_blocking(move || -> CatalogResult<()> {
+            let _guards = purge_guards;
+            // Revalidate Iceberg GC policy under the exclusive location and namespace
+            // locks so concurrent ALTER/RENAME/REPLACE cannot race with directory removal.
+            if is_iceberg && dir.exists() {
+                if let Some(meta) =
+                    sail_catalog::utils::read_local_iceberg_metadata_properties(&dir)?
+                {
+                    if meta
+                        .properties
+                        .get("gc.enabled")
+                        .is_some_and(|value| !value.eq_ignore_ascii_case("true"))
+                    {
+                        return Err(CatalogError::InvalidArgument(
+                            "Cannot purge Iceberg table: GC is disabled".into(),
+                        ));
+                    }
+                } else if dir.join("metadata").exists() {
+                    return Err(CatalogError::InvalidArgument(
+                        "Cannot verify Iceberg GC policy".into(),
+                    ));
                 }
             }
-        }
+            let mut locations = Vec::new();
+            for db in databases.iter() {
+                locations.extend(
+                    db.status
+                        .location
+                        .iter()
+                        .cloned()
+                        .map(CatalogLocation::Database),
+                );
+                for (name, status) in &db.tables {
+                    if db.key() == &database && name == &table {
+                        continue;
+                    }
+                    if let TableKind::Table {
+                        format,
+                        location,
+                        properties,
+                        ..
+                    } = &status.kind
+                    {
+                        if let Some(location) = location {
+                            locations.push(CatalogLocation::Table(location.to_owned()));
+                        }
+                        let other_dir = location.as_deref().and_then(|loc| {
+                            resolve_local_table_dir(loc, "DROP TABLE PURGE")
+                                .ok()
+                                .flatten()
+                                .map(sail_catalog::utils::normalize_local_table_dir)
+                        });
+                        for path in sail_catalog::utils::iceberg_protected_paths_from_properties(
+                            properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                            other_dir.as_deref(),
+                        ) {
+                            locations.push(CatalogLocation::Table(path));
+                        }
+                        if format.eq_ignore_ascii_case("iceberg")
+                            && let Some(other_dir) = other_dir.as_deref()
+                            && let Ok(Some(meta)) =
+                                sail_catalog::utils::read_local_iceberg_metadata_properties(
+                                    other_dir,
+                                )
+                        {
+                                let meta_base = meta
+                                    .location
+                                    .as_deref()
+                                    .and_then(|loc| {
+                                        resolve_local_table_dir(loc, "DROP TABLE PURGE")
+                                            .ok()
+                                            .flatten()
+                                            .map(sail_catalog::utils::normalize_local_table_dir)
+                                    })
+                                    .unwrap_or_else(|| other_dir.to_path_buf());
+                                if let Some(meta_loc) = meta.location {
+                                    locations.push(CatalogLocation::Table(meta_loc));
+                                }
+                                for path in
+                                    sail_catalog::utils::iceberg_protected_paths_from_properties(
+                                        meta.properties
+                                            .iter()
+                                            .map(|(k, v)| (k.as_str(), v.as_str())),
+                                        Some(&meta_base),
+                                    )
+                                {
+                                    locations.push(CatalogLocation::Table(path));
+                                }
+                            }
+                    } else if let Some(location) = status.kind.location() {
+                        locations.push(CatalogLocation::Table(location.to_owned()));
+                    }
+                }
+            }
+            for entry in reserved_locations.iter() {
+                let reserved = entry.value();
+                if reserved.database != database || reserved.table != table {
+                    locations.push(CatalogLocation::Table(reserved.location.clone()));
+                }
+            }
+            purge_directory(&dir, locations)?;
+            if let Some(mut db) = databases.get_mut(&database) {
+                db.changed(&table);
+                db.tables.remove(&table);
+            }
+            reserved_locations.retain(|_, reserved| {
+                !(reserved.database == database
+                    && reserved.table == table
+                    && reserved.catalog_owned)
+            });
+            Ok(())
+        })
+        .await
+        .map_err(|e| CatalogError::External(format!("DROP TABLE PURGE task failed: {e}")))?
     }
 
     async fn rename_table(
@@ -941,6 +1183,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         options: AlterTableOptions,
         schema: SchemaRef,
     ) -> CatalogResult<()> {
+        let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
         self.apply_table_alterations(database, table, vec![options], Some(schema.as_ref()))
     }
@@ -951,6 +1194,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
+        let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
         self.apply_table_alterations(database, table, options, None)
     }
@@ -1086,156 +1330,254 @@ impl CatalogProvider for MemoryCatalogProvider {
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::DataType;
-    use sail_catalog::error::CatalogResult;
+    use std::sync::Arc;
+
     use sail_catalog::provider::{
         CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
-        CreateTableOptions, Namespace,
+        CreateTableOptions, DropTableOptions, Namespace,
     };
 
     use super::MemoryCatalogProvider;
 
+    fn make_table_options(location: String, is_external: bool) -> CreateTableOptions {
+        CreateTableOptions {
+            columns: vec![CreateTableColumnOptions {
+                name: "id".to_string(),
+                data_type: arrow::datatypes::DataType::Int32,
+                nullable: true,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+                metadata: Default::default(),
+            }],
+            comment: None,
+            constraints: vec![],
+            location: Some(location),
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::Create,
+            properties: vec![],
+            is_external,
+            is_write_precondition: false,
+        }
+    }
+
     #[tokio::test]
-    async fn test_is_table_location_registered_matches_remote_across_namespaces()
-    -> CatalogResult<()> {
+    async fn drop_table_purge_removes_managed_dir_and_preserves_external_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
         let provider = MemoryCatalogProvider::new(
-            "sail".to_string(),
+            "mem".to_string(),
             Namespace::try_from(vec!["default".to_string()])?,
             None,
         );
-        let first = Namespace::try_from(vec!["db1".to_string()])?;
-        let second = Namespace::try_from(vec!["db2".to_string()])?;
+        let db = Namespace::try_from(vec!["default".to_string()])?;
+
+        let base = std::env::temp_dir().join(format!(
+            "sail-drop-purge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let managed_purge_dir = base.join("managed_purge");
+        let managed_keep_dir = base.join("managed_keep");
+        let external_purge_dir = base.join("external_purge");
+        for dir in [&managed_purge_dir, &managed_keep_dir, &external_purge_dir] {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join("data.parquet"), b"rows")?;
+        }
+
         provider
-            .create_database(
-                &first,
-                CreateDatabaseOptions {
-                    if_not_exists: false,
-                    comment: None,
-                    location: Some("s3://bucket/warehouse".to_string()),
-                    properties: vec![],
-                },
-            )
-            .await?;
-        provider
-            .create_database(
-                &second,
-                CreateDatabaseOptions {
-                    if_not_exists: false,
-                    comment: None,
-                    location: Some("s3://bucket/warehouse".to_string()),
-                    properties: vec![],
-                },
+            .create_table(
+                &db,
+                "managed_purge",
+                make_table_options(managed_purge_dir.to_string_lossy().into_owned(), false),
             )
             .await?;
         provider
             .create_table(
-                &first,
-                "item",
-                CreateTableOptions {
-                    columns: vec![CreateTableColumnOptions {
-                        name: "id".to_string(),
-                        data_type: DataType::Int64,
-                        nullable: true,
+                &db,
+                "managed_keep",
+                make_table_options(managed_keep_dir.to_string_lossy().into_owned(), false),
+            )
+            .await?;
+        provider
+            .create_table(
+                &db,
+                "external_purge",
+                make_table_options(external_purge_dir.to_string_lossy().into_owned(), true),
+            )
+            .await?;
+
+        // PURGE on managed table removes directory.
+        provider
+            .drop_table(
+                &db,
+                "managed_purge",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: true,
+                },
+            )
+            .await?;
+        assert!(!managed_purge_dir.exists());
+
+        // DROP without PURGE keeps directory.
+        provider
+            .drop_table(
+                &db,
+                "managed_keep",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+            )
+            .await?;
+        assert!(managed_keep_dir.exists());
+
+        // PURGE on external table preserves external directory.
+        provider
+            .drop_table(
+                &db,
+                "external_purge",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: true,
+                },
+            )
+            .await?;
+        assert!(external_purge_dir.exists());
+
+        // IF EXISTS + PURGE on missing table succeeds.
+        provider
+            .drop_table(
+                &db,
+                "does_not_exist",
+                DropTableOptions {
+                    if_exists: true,
+                    purge: true,
+                },
+            )
+            .await?;
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reserve_managed_table_location_prevents_concurrent_collision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = Arc::new(MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        ));
+        let db1 = Namespace::try_from(vec!["db1".to_string()])?;
+        let db2 = Namespace::try_from(vec!["db2".to_string()])?;
+        let base = std::env::temp_dir().join(format!(
+            "sail-reserve-loc-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let shared = base.to_string_lossy().into_owned();
+        for db in [&db1, &db2] {
+            provider
+                .create_database(
+                    db,
+                    CreateDatabaseOptions {
+                        if_not_exists: false,
                         comment: None,
-                        default: None,
-                        generated_always_as: None,
-                        identity: None,
-                        metadata: Default::default(),
-                    }],
-                    comment: None,
-                    constraints: vec![],
-                    location: Some("s3://bucket/warehouse/item".to_string()),
-                    format: "parquet".to_string(),
-                    partition_by: vec![],
-                    sort_by: vec![],
-                    bucket_by: None,
-                    cluster_by: None,
-                    mode: CreateTableMode::Create,
-                    properties: vec![],
-                    is_external: false,
-                    is_write_precondition: false,
-                },
-            )
-            .await?;
+                        location: Some(shared.clone()),
+                        properties: vec![],
+                    },
+                )
+                .await?;
+        }
+        let target_dir = base.join("t");
+        let target_loc = target_dir.to_string_lossy().into_owned();
 
-        let third = Namespace::try_from(vec!["db3".to_string()])?;
-        provider
-            .create_database(
-                &third,
-                CreateDatabaseOptions {
-                    if_not_exists: false,
-                    comment: None,
-                    location: Some("s3://bucket/other_warehouse".to_string()),
-                    properties: vec![],
-                },
-            )
-            .await?;
-
-        // Shared warehouse (db1 and db2) always isolates new managed tables.
-        assert!(
-            provider
-                .is_table_location_registered(&second, "s3://bucket/warehouse/item", None)
-                .await?
+        let (r1, r2) = tokio::join!(
+            provider.reserve_managed_table_location(
+                &db1,
+                "t",
+                &target_loc,
+                Some(target_dir.as_path()),
+                true,
+            ),
+            provider.reserve_managed_table_location(
+                &db2,
+                "t",
+                &target_loc,
+                Some(target_dir.as_path()),
+                true,
+            ),
         );
-        assert!(
-            provider
-                .is_table_location_registered(&second, "s3://bucket/warehouse/fresh", None)
-                .await?
-        );
-        let aliased = Namespace::try_from(vec!["db4".to_string()])?;
-        provider
-            .create_database(
-                &aliased,
-                CreateDatabaseOptions {
-                    if_not_exists: false,
-                    comment: None,
-                    location: Some("s3://bucket/unused/../warehouse".to_string()),
-                    properties: vec![],
-                },
+        let (r1, r2) = (r1?, r2?);
+        // Exactly one caller wins the reservation; the other sees a collision.
+        assert_ne!(r1.is_some(), r2.is_some());
+
+        // Dropping the winner's reservation (abandoned/failed op) releases the location.
+        drop((r1, r2));
+        let re_reserved = provider
+            .reserve_managed_table_location(
+                &db1,
+                "t",
+                &target_loc,
+                Some(target_dir.as_path()),
+                true,
             )
             .await?;
+        assert!(re_reserved.is_some());
 
-        // Shared warehouse via remote alias (`unused/..`) isolates new managed tables.
+        // Once the winner publishes, the reservation is cleared and the table entry blocks reuse.
+        provider
+            .create_table(&db1, "t", make_table_options(target_loc.clone(), false))
+            .await?;
+        drop(re_reserved);
         assert!(
             provider
-                .is_table_location_registered(
-                    &aliased,
-                    "s3://bucket/unused/../warehouse/fresh",
-                    None
+                .reserve_managed_table_location(
+                    &db2,
+                    "t",
+                    &target_loc,
+                    Some(target_dir.as_path()),
+                    true,
                 )
                 .await?
+                .is_none()
         );
-        // Unshared warehouse (db3) still matches normalized remote table locations across namespaces.
-        assert!(
-            provider
-                .is_table_location_registered(&third, "s3://bucket/warehouse/item", None)
-                .await?
-        );
-        assert!(
-            provider
-                .is_table_location_registered(&third, "s3://bucket/warehouse/item/", None)
-                .await?
-        );
-        assert!(
-            provider
-                .is_table_location_registered(&third, "s3://bucket/unused/../warehouse/item", None)
-                .await?
-        );
-        assert!(
-            provider
-                .is_table_location_registered(&third, "s3a://bucket/./warehouse/item", None)
-                .await?
-        );
-        assert!(
-            provider
-                .is_table_location_registered(&third, "s3://bucket/warehouse/%69tem", None)
-                .await?
-        );
-        assert!(
-            !provider
-                .is_table_location_registered(&third, "s3://bucket/other_warehouse/fresh", None)
-                .await?
-        );
+
+        // Remote warehouses (local_dir = None) also prevent cross-namespace collisions,
+        // including normalized URL aliases (trailing slashes, dot segments, scheme aliases,
+        // and percent-encoded paths).
+        let remote_loc = "s3://bucket/shared/t";
+        let remote_res = provider
+            .reserve_managed_table_location(&db1, "t_remote", remote_loc, None, true)
+            .await?;
+        assert!(remote_res.is_some());
+        for alias in [
+            "s3://bucket/shared/t",
+            "s3://bucket/shared/t/",
+            "s3://bucket/unused/../shared/t",
+            "s3a://bucket/./shared/t",
+            "s3://bucket/shared/%74",
+        ] {
+            assert!(
+                provider
+                    .reserve_managed_table_location(&db2, "t_remote", alias, None, true)
+                    .await?
+                    .is_none(),
+                "expected remote alias {alias} to conflict with reservation"
+            );
+        }
+        drop(remote_res);
+
+        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
 }
