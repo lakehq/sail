@@ -179,6 +179,32 @@ impl MemoryCatalogProvider {
         let location_gate = self.location_gate.clone();
         let namespace_gate = self.namespace_gate(&database);
         let table_gate = self.table_gate(&database, &table);
+        // Promote any matching reservation to catalog-owned before spawning the
+        // detached publication task so caller cancellation cannot release the
+        // location while publication is in flight or ends with CommitStateUnknown.
+        let mut promoted_ids = Vec::new();
+        for mut entry in reserved_locations.iter_mut() {
+            if entry.database == database
+                && entry.table == table
+                && entry.location == replacement.location
+            {
+                entry.catalog_owned = true;
+                promoted_ids.push(*entry.key());
+            }
+        }
+        if promoted_ids.is_empty() {
+            let id = super::next_generation();
+            reserved_locations.insert(
+                id,
+                super::ReservedLocation {
+                    database: database.clone(),
+                    table: table.clone(),
+                    location: replacement.location.clone(),
+                    catalog_owned: true,
+                },
+            );
+            promoted_ids.push(id);
+        }
         // Only this short final publication is reserved, not worker execution. Dropping the
         // caller's JoinHandle detaches this task; publication and status installation continue.
         tokio::spawn(async move {
@@ -190,88 +216,71 @@ impl MemoryCatalogProvider {
                 (Some(namespace_gate.read_owned().await), None)
             };
             let _reservation = table_gate.write_owned().await;
-            let status = {
-                let db = databases.get(&database).ok_or_else(|| {
-                    CatalogError::Conflict("replacement database was dropped".into())
-                })?;
-                db.check_known(&table)?;
-                if db.generation != database_generation
-                    || db.table_generations.get(&table).copied().unwrap_or(0) != table_generation
-                    || db.views.contains_key(&table)
-                    || (replacement.require_existing && !db.tables.contains_key(&table))
-                {
-                    return Err(CatalogError::Conflict(
-                        "replacement catalog identity changed".into(),
-                    ));
-                }
-                if let Some(backup) = &replacement.migration_backup {
-                    let backup = &backup.name;
-                    db.check_known(backup)?;
-                    if db.tables.contains_key(backup) || db.views.contains_key(backup) {
-                        return Err(CatalogError::AlreadyExists(
-                            CatalogObject::Table,
-                            backup.clone(),
+            let result: CatalogResult<()> = async {
+                let status = {
+                    let db = databases.get(&database).ok_or_else(|| {
+                        CatalogError::Conflict("replacement database was dropped".into())
+                    })?;
+                    db.check_known(&table)?;
+                    if db.generation != database_generation
+                        || db.table_generations.get(&table).copied().unwrap_or(0)
+                            != table_generation
+                        || db.views.contains_key(&table)
+                        || (replacement.require_existing && !db.tables.contains_key(&table))
+                    {
+                        return Err(CatalogError::Conflict(
+                            "replacement catalog identity changed".into(),
                         ));
                     }
-                }
-                prepared_status(&replacement, &database, &table)
-            };
-            // A publication panic is also an unknown outcome, never evidence that files are unused.
-            let result = tokio::spawn(publication).await.unwrap_or_else(|error| {
-                Err(CatalogError::CommitStateUnknown(error.to_string().into()))
-            });
-            // The namespace reservation prevents removal/recreation of this database. No DashMap
-            // guard survives the I/O above and there is no await or fallible step after it.
-            databases.entry(database.clone()).and_modify(|db| {
-                if result.is_ok() {
-                    if let Some(backup) = &replacement.migration_backup
-                        && backup.retain
-                        && let Some(mut original) = db.tables.remove(&table)
-                    {
+                    if let Some(backup) = &replacement.migration_backup {
                         let backup = &backup.name;
-                        original.name.clone_from(backup);
-                        if let TableKind::Table { properties, .. } = &mut original.kind {
-                            properties.push((
-                                sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY
-                                    .into(),
-                                "true".into(),
+                        db.check_known(backup)?;
+                        if db.tables.contains_key(backup) || db.views.contains_key(backup) {
+                            return Err(CatalogError::AlreadyExists(
+                                CatalogObject::Table,
+                                backup.clone(),
                             ));
                         }
-                        db.tables.insert(backup.clone(), original);
-                        db.changed(backup);
                     }
-                    db.tables.insert(table.clone(), status);
-                    db.changed(&table);
-                } else if matches!(result, Err(CatalogError::CommitStateUnknown(_))) {
-                    db.uncertain_tables.insert(table.clone());
-                }
-            });
-            let loc = replacement.location.as_str();
-            if matches!(result, Err(CatalogError::CommitStateUnknown(_))) {
-                let mut promoted = false;
-                for mut entry in reserved_locations.iter_mut() {
-                    if entry.database == database && entry.table == table && entry.location == loc {
-                        entry.catalog_owned = true;
-                        promoted = true;
-                    }
-                }
-                if !promoted {
-                    reserved_locations.insert(
-                        super::next_generation(),
-                        super::ReservedLocation {
-                            database: database.clone(),
-                            table: table.clone(),
-                            location: loc.to_string(),
-                            catalog_owned: true,
-                        },
-                    );
-                }
-            } else {
-                reserved_locations.retain(|_, reserved| {
-                    !(reserved.database == database
-                        && reserved.table == table
-                        && reserved.location == loc)
+                    prepared_status(&replacement, &database, &table)
+                };
+                // A publication panic is also an unknown outcome, never evidence that files are unused.
+                let result = tokio::spawn(publication).await.unwrap_or_else(|error| {
+                    Err(CatalogError::CommitStateUnknown(error.to_string().into()))
                 });
+                // The namespace reservation prevents removal/recreation of this database. No DashMap
+                // guard survives the I/O above and there is no await or fallible step after it.
+                databases.entry(database.clone()).and_modify(|db| {
+                    if result.is_ok() {
+                        if let Some(backup) = &replacement.migration_backup
+                            && backup.retain
+                            && let Some(mut original) = db.tables.remove(&table)
+                        {
+                            let backup = &backup.name;
+                            original.name.clone_from(backup);
+                            if let TableKind::Table { properties, .. } = &mut original.kind {
+                                properties.push((
+                                    sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY
+                                        .into(),
+                                    "true".into(),
+                                ));
+                            }
+                            db.tables.insert(backup.clone(), original);
+                            db.changed(backup);
+                        }
+                        db.tables.insert(table.clone(), status);
+                        db.changed(&table);
+                    } else if matches!(result, Err(CatalogError::CommitStateUnknown(_))) {
+                        db.uncertain_tables.insert(table.clone());
+                    }
+                });
+                result
+            }
+            .await;
+            if !matches!(result, Err(CatalogError::CommitStateUnknown(_))) {
+                for id in promoted_ids {
+                    reserved_locations.remove(&id);
+                }
             }
             result
         })

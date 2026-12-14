@@ -188,88 +188,108 @@ pub struct LocalIcebergMetadata {
     pub properties: std::collections::HashMap<String, String>,
 }
 
-/// Read the current Iceberg table metadata JSON's `properties` and `location`
-/// from a local table directory (or explicit `metadata_location`).
-pub fn read_local_iceberg_metadata_properties(
-    table_dir: &std::path::Path,
-    metadata_location: Option<&str>,
-) -> CatalogResult<Option<LocalIcebergMetadata>> {
-    let mut candidate = None;
-    if let Some(meta_loc) = metadata_location
-        && let Ok(Some(path)) = resolve_local_table_dir(meta_loc, "DROP TABLE PURGE")
-    {
-        let path = normalize_local_table_dir(path);
-        if path.is_file() {
-            candidate = Some(path);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IcebergMetadataCodec {
+    None,
+    Gzip,
+}
+
+fn parse_iceberg_metadata_file_name(file_name: &str) -> Option<(i32, IcebergMetadataCodec)> {
+    let (stem, codec) = if let Some(stem) = file_name.strip_suffix(".metadata.json.gz") {
+        (stem, IcebergMetadataCodec::Gzip)
+    } else {
+        let stem = file_name.strip_suffix(".metadata.json")?;
+        if let Some(stem) = stem.strip_suffix(".gz") {
+            (stem, IcebergMetadataCodec::Gzip)
+        } else {
+            (stem, IcebergMetadataCodec::None)
         }
-    }
-    if candidate.is_none() {
-        let meta_dir = table_dir.join("metadata");
-        let hint_path = meta_dir.join("version-hint.text");
-        if let Ok(hint) = std::fs::read_to_string(&hint_path) {
-            let hint = hint.trim();
-            let direct = meta_dir.join(format!("v{hint}.metadata.json"));
-            if direct.is_file() {
-                candidate = Some(direct);
-            } else {
-                let as_name = meta_dir.join(hint);
-                if as_name.is_file() {
-                    candidate = Some(as_name);
-                } else if let Ok(version) = hint.parse::<u64>() {
-                    let prefix = format!("{version:05}-");
-                    if let Ok(entries) = std::fs::read_dir(&meta_dir) {
-                        for entry in entries.flatten() {
-                            let name = entry.file_name();
-                            let Some(name_str) = name.to_str() else {
-                                continue;
-                            };
-                            if name_str.starts_with(&prefix) && name_str.ends_with(".metadata.json")
-                            {
-                                candidate = Some(entry.path());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if candidate.is_none()
-            && let Ok(entries) = std::fs::read_dir(&meta_dir)
-        {
-            let mut best: Option<(u64, std::path::PathBuf)> = None;
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !name.ends_with(".metadata.json") {
-                    continue;
-                }
-                let ver = name
-                    .strip_prefix('v')
-                    .and_then(|s| s.strip_suffix(".metadata.json"))
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .or_else(|| {
-                        name.split_once('-')
-                            .and_then(|(prefix, _)| prefix.parse::<u64>().ok())
-                    })
-                    .unwrap_or(0);
-                if best.as_ref().is_none_or(|(best_ver, _)| ver >= *best_ver) {
-                    best = Some((ver, path));
-                }
-            }
-            candidate = best.map(|(_, path)| path);
-        }
-    }
-    let Some(path) = candidate else {
-        return Ok(None);
     };
-    let bytes = std::fs::read(&path).map_err(|e| {
+    let version = if let Some(version) = stem.strip_prefix('v') {
+        version.parse::<i32>().ok()?
+    } else {
+        stem.split_once('-')?.0.parse::<i32>().ok()?
+    };
+    Some((version, codec))
+}
+
+fn decode_iceberg_metadata_file(
+    path: &std::path::Path,
+    codec: IcebergMetadataCodec,
+) -> CatalogResult<Vec<u8>> {
+    let raw = std::fs::read(path).map_err(|e| {
         CatalogError::External(format!(
             "failed to read Iceberg metadata {}: {e}",
             path.display()
         ))
     })?;
+    match codec {
+        IcebergMetadataCodec::None => Ok(raw),
+        IcebergMetadataCodec::Gzip => {
+            use std::io::Read;
+
+            let mut decoder = flate2::read::GzDecoder::new(raw.as_slice());
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out).map_err(|e| {
+                CatalogError::External(format!(
+                    "failed to decompress Iceberg metadata {}: {e}",
+                    path.display()
+                ))
+            })?;
+            Ok(out)
+        }
+    }
+}
+
+/// Discover and read the current Iceberg table metadata JSON's `properties` and
+/// `location` from a storage-discovered local table directory.
+///
+/// Mirrors `sail-iceberg/src/table/metadata_loader.rs`: scans `metadata/` for
+/// the highest-version metadata file (supporting `.metadata.json`,
+/// `.gz.metadata.json`, and `.metadata.json.gz`) without trusting stale
+/// `version-hint.text` or stale catalog pointers.
+pub fn read_local_iceberg_metadata_properties(
+    table_dir: &std::path::Path,
+    metadata_location: Option<&str>,
+) -> CatalogResult<Option<LocalIcebergMetadata>> {
+    let mut best: Option<(i32, String, std::path::PathBuf, IcebergMetadataCodec)> = None;
+    let mut consider = |path: std::path::PathBuf| {
+        if !path.is_file() {
+            return;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let Some((version, codec)) = parse_iceberg_metadata_file_name(file_name) else {
+            return;
+        };
+        let replace = match &best {
+            None => true,
+            Some((best_ver, best_name, _, _)) => {
+                version > *best_ver || (version == *best_ver && file_name > best_name.as_str())
+            }
+        };
+        if replace {
+            best = Some((version, file_name.to_owned(), path, codec));
+        }
+    };
+
+    let meta_dir = table_dir.join("metadata");
+    if let Ok(entries) = std::fs::read_dir(&meta_dir) {
+        for entry in entries.flatten() {
+            consider(entry.path());
+        }
+    }
+    if let Some(meta_loc) = metadata_location
+        && let Ok(Some(path)) = resolve_local_table_dir(meta_loc, "DROP TABLE PURGE")
+    {
+        consider(normalize_local_table_dir(path));
+    }
+
+    let Some((_, _, path, codec)) = best else {
+        return Ok(None);
+    };
+    let bytes = decode_iceberg_metadata_file(&path, codec)?;
     let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
         CatalogError::External(format!(
             "failed to parse Iceberg metadata {}: {e}",
@@ -294,8 +314,22 @@ pub fn read_local_iceberg_metadata_properties(
     }))
 }
 
-/// Extract out-of-root Iceberg data/metadata paths referenced by table properties.
-pub fn iceberg_protected_paths_from_properties<'a, I>(properties: I) -> Vec<String>
+fn has_url_scheme(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
+/// Extract out-of-root Iceberg data/metadata paths referenced by table properties,
+/// resolving relative paths against `table_dir` using the writer's rules.
+pub fn iceberg_protected_paths_from_properties<'a, I>(
+    properties: I,
+    table_dir: Option<&std::path::Path>,
+) -> Vec<String>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
@@ -311,7 +345,14 @@ where
             || key.eq_ignore_ascii_case("metadata_location")
             || key.eq_ignore_ascii_case("previous_metadata_location")
         {
-            paths.push(trimmed.to_owned());
+            if has_url_scheme(trimmed) || std::path::Path::new(trimmed).is_absolute() {
+                paths.push(trimmed.to_owned());
+            } else if let Some(base) = table_dir {
+                let normalized = normalize_local_table_dir(base.join(trimmed.replace('\\', "/")));
+                paths.push(normalized.to_string_lossy().into_owned());
+            } else {
+                paths.push(trimmed.to_owned());
+            }
         }
     }
     paths

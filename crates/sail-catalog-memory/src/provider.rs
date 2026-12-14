@@ -715,8 +715,9 @@ impl CatalogProvider for MemoryCatalogProvider {
                     )));
                 }
                 let _ = entry.remove_entry();
-                self.reserved_locations
-                    .retain(|_, reserved| &reserved.database != database);
+                self.reserved_locations.retain(|_, reserved| {
+                    !(&reserved.database == database && reserved.catalog_owned)
+                });
                 Ok(())
             }
             Entry::Vacant(_) => {
@@ -975,7 +976,9 @@ impl CatalogProvider for MemoryCatalogProvider {
                 db.changed(table);
                 let removed = db.tables.remove(table).is_some();
                 self.reserved_locations.retain(|_, reserved| {
-                    !(&reserved.database == database && reserved.table == table)
+                    !(&reserved.database == database
+                        && reserved.table == table
+                        && reserved.catalog_owned)
                 });
                 if removed || if_exists {
                     return Ok(());
@@ -1036,27 +1039,40 @@ impl CatalogProvider for MemoryCatalogProvider {
                         if let Some(location) = location {
                             locations.push(CatalogLocation::Table(location.to_owned()));
                         }
+                        let other_dir = location.as_deref().and_then(|loc| {
+                            resolve_local_table_dir(loc, "DROP TABLE PURGE")
+                                .ok()
+                                .flatten()
+                                .map(sail_catalog::utils::normalize_local_table_dir)
+                        });
                         for path in sail_catalog::utils::iceberg_protected_paths_from_properties(
                             properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                            other_dir.as_deref(),
                         ) {
                             locations.push(CatalogLocation::Table(path));
                         }
                         if format.eq_ignore_ascii_case("iceberg")
-                            && let Some(loc) = location.as_deref()
-                            && let Ok(Some(other_dir)) =
-                                resolve_local_table_dir(loc, "DROP TABLE PURGE")
+                            && let Some(other_dir) = other_dir.as_deref()
                         {
-                            let other_dir =
-                                sail_catalog::utils::normalize_local_table_dir(other_dir);
                             let other_meta = properties.iter().rev().find_map(|(k, v)| {
                                 k.eq_ignore_ascii_case("metadata_location")
                                     .then_some(v.as_str())
                             });
                             if let Ok(Some(meta)) =
                                 sail_catalog::utils::read_local_iceberg_metadata_properties(
-                                    &other_dir, other_meta,
+                                    other_dir, other_meta,
                                 )
                             {
+                                let meta_base = meta
+                                    .location
+                                    .as_deref()
+                                    .and_then(|loc| {
+                                        resolve_local_table_dir(loc, "DROP TABLE PURGE")
+                                            .ok()
+                                            .flatten()
+                                            .map(sail_catalog::utils::normalize_local_table_dir)
+                                    })
+                                    .unwrap_or_else(|| other_dir.to_path_buf());
                                 if let Some(meta_loc) = meta.location {
                                     locations.push(CatalogLocation::Table(meta_loc));
                                 }
@@ -1065,6 +1081,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                                         meta.properties
                                             .iter()
                                             .map(|(k, v)| (k.as_str(), v.as_str())),
+                                        Some(&meta_base),
                                     )
                                 {
                                     locations.push(CatalogLocation::Table(path));
@@ -1087,8 +1104,11 @@ impl CatalogProvider for MemoryCatalogProvider {
                 db.changed(&table);
                 db.tables.remove(&table);
             }
-            reserved_locations
-                .retain(|_, reserved| !(reserved.database == database && reserved.table == table));
+            reserved_locations.retain(|_, reserved| {
+                !(reserved.database == database
+                    && reserved.table == table
+                    && reserved.catalog_owned)
+            });
             Ok(())
         })
         .await
