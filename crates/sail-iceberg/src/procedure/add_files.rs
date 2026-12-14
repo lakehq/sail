@@ -18,7 +18,7 @@ use super::arguments::{optional_bool, optional_i32, optional_string_map, require
 use super::import_schema::ImportSchema;
 use super::snapshot::operation::PreparedSnapshotOperation;
 use crate::io::StoreContext;
-use crate::physical_plan::write_location::resolve_metadata_directory;
+use crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::*;
 use crate::table::files::{ManifestScope, SnapshotScope, collect_live_files, scan_manifests};
@@ -164,15 +164,23 @@ impl AddFiles {
             .as_deref()
             .map(|names| self.source_spec(metadata, names))
             .transpose()?;
+        let metadata_dir =
+            resolve_same_store_metadata_location_from_properties(&metadata.properties, table_url)?;
         let catalog_partitions = if let Some(names) = &declared_parts {
-            let values = names
-                .iter()
-                .map(|name| {
-                    filter
-                        .get(&name.to_lowercase())
-                        .map(|value| (*value).clone())
-                })
-                .collect::<Vec<_>>();
+            // An unselected partition may own the requested manifest directory.
+            // Only push the filter down when no custom path needs validation.
+            let values = if metadata_dir.is_some() {
+                vec![None; names.len()]
+            } else {
+                names
+                    .iter()
+                    .map(|name| {
+                        filter
+                            .get(&name.to_lowercase())
+                            .map(|value| (*value).clone())
+                    })
+                    .collect::<Vec<_>>()
+            };
             ctx.extension::<CatalogManager>()?
                 .list_file_partitions(parts, &values)
                 .await
@@ -180,12 +188,11 @@ impl AddFiles {
         } else {
             None
         };
-        let metadata_dir = resolve_metadata_directory(&metadata.properties, table_url)?;
         let sources = match catalog_partitions {
             Some(partitions) => {
                 // Registered partitions can live outside the table root. Protect both
                 // the root and each directory that will actually be scanned.
-                if migration && let Some(directory) = &metadata_dir {
+                if let Some(directory) = &metadata_dir {
                     super::migration::check_metadata_location(
                         &output_schema,
                         &catalog_directory_url(location)?,
@@ -205,11 +212,12 @@ impl AddFiles {
                         .cloned()
                         .zip(partition.values)
                         .collect::<Vec<_>>();
-                    if values.iter().any(|(key, value)| {
+                    let selected = !values.iter().any(|(key, value)| {
                         filter
                             .get(&key.to_lowercase())
                             .is_some_and(|wanted| *wanted != value)
-                    }) {
+                    });
+                    if !selected && metadata_dir.is_none() {
                         continue;
                     }
                     let location = partition.location.ok_or_else(|| {
@@ -217,15 +225,39 @@ impl AddFiles {
                             "Catalog partition is missing its storage location".into(),
                         )
                     })?;
-                    sources.push((
-                        location,
-                        partition.format.resolve(&format),
-                        (!names.is_empty()).then_some(values),
-                    ));
+                    let source_url = catalog_directory_url(location)?;
+                    if let Some(directory) = &metadata_dir {
+                        super::migration::check_metadata_location(
+                            &output_schema,
+                            &source_url,
+                            directory,
+                        )?;
+                    }
+                    if selected {
+                        sources.push((
+                            source_url,
+                            partition.format.resolve(&format),
+                            (!names.is_empty()).then_some(values),
+                        ));
+                    }
                 }
                 sources
             }
-            None => vec![(location, format, None)],
+            None => {
+                let source_url = if catalog_source {
+                    catalog_directory_url(location)?
+                } else {
+                    crate::lake_source::IcebergLakeSource::parse_table_url(vec![location]).await?
+                };
+                if let Some(directory) = &metadata_dir {
+                    super::migration::check_metadata_location(
+                        &output_schema,
+                        &source_url,
+                        directory,
+                    )?;
+                }
+                vec![(source_url, format, None)]
+            }
         };
         // A path source has no declared columns. Preserve spec/filter validation when no
         // historical spec accepts the supplied keys.
@@ -238,19 +270,11 @@ impl AddFiles {
         let mut pruned_directory = false;
         let mut candidates = vec![];
         let mut inferred_names = declared_parts;
-        for (location, format, registered_partition) in sources {
+        for (source_url, format, registered_partition) in sources {
             if !supports_import_format(&format) {
                 return plan_err!("Unsupported add_files partition format: {format}");
             }
-            let source_url = if catalog_source {
-                catalog_directory_url(location)?
-            } else {
-                crate::lake_source::IcebergLakeSource::parse_table_url(vec![location]).await?
-            };
             validate_source_store(&source_url, table_url)?;
-            if let Some(directory) = &metadata_dir {
-                super::migration::check_metadata_location(&output_schema, &source_url, directory)?;
-            }
             let source_store = ctx
                 .runtime_env()
                 .object_store_registry
@@ -287,6 +311,20 @@ impl AddFiles {
                         if registered_partition.is_none()
                             && let Some((name, value)) = segment.split_once('=')
                         {
+                            // Local listings follow directory symlinks. The partition
+                            // may resolve outside the canonical source root.
+                            if source_url.scheme() == "file"
+                                && let Some(target) = &metadata_dir
+                            {
+                                let mut partition = source_url.clone();
+                                partition
+                                    .set_path(&format!("/{}/", child.as_ref().replace('%', "%25")));
+                                super::migration::check_metadata_location(
+                                    &output_schema,
+                                    &partition,
+                                    target,
+                                )?;
+                            }
                             if prune_directories
                                 && let Some(expected) =
                                     filter.get(&decode_partition(name)?.to_lowercase())

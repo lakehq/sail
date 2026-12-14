@@ -427,6 +427,27 @@ def test_avro_import_field_ids(spark, tmp_path, procedure, swapped):
             spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+def test_snapshot_protects_symlinked_partition(spark, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    partition = tmp_path / "external"
+    partition.mkdir()
+    data = partition / "part.parquet"
+    pq.write_table(pa.table({"a": [13]}), data)
+    (source / "p=one").symlink_to(partition, target_is_directory=True)
+    spark.sql(f"CREATE TABLE src (a BIGINT, p STRING) USING parquet PARTITIONED BY (p) LOCATION '{source.as_uri()}'")
+    try:
+        with pytest.raises(PySparkException, match="overlap"):
+            spark.sql(
+                f"CALL system.snapshot('src', 'dst', '{(tmp_path / 'dest').as_uri()}', "
+                f"properties => map('write.metadata.path', '{partition.as_uri()}'))"
+            ).collect()
+        assert list(partition.iterdir()) == [data]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS dst")
+        spark.sql("DROP TABLE IF EXISTS src")
+
+
 def test_snapshot_symlink_overlap(spark, tmp_path):
     source = tmp_path / "source"
     source.mkdir()

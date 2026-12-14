@@ -676,7 +676,8 @@ def test_copy_on_write_advances_glue_metadata_pointer(spark, moto_endpoint, tmp_
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
 
 
-def test_snapshot_protects_external_glue_partition(spark, moto_endpoint, tmp_path):
+@pytest.mark.parametrize("procedure", ["snapshot", "add_files"])
+def test_import_protects_external_glue_partition(spark, moto_endpoint, tmp_path, procedure):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -695,12 +696,31 @@ def test_snapshot_protects_external_glue_partition(spark, moto_endpoint, tmp_pat
             TableName=source,
             PartitionInput={"Values": ["a"], "StorageDescriptor": {"Location": external.as_uri()}},
         )
-        with pytest.raises(Exception, match="overlap"):
-            spark.sql(
+        if procedure == "snapshot":
+            call = (
                 f"CALL system.snapshot('test_db.{source}', 'test_db.snapshot_dest', '{(tmp_path / 'dest').as_uri()}', "
                 f"properties => map('write.metadata.path', '{external.as_uri()}'))"
-            ).collect()
-        assert list(external.iterdir()) == [data]
+            )
+        else:
+            selected = tmp_path / "selected"
+            selected.mkdir()
+            pq.write_table(pa.table({"id": [2]}), selected / "part.parquet")
+            _glue_client(moto_endpoint).create_partition(
+                DatabaseName="test_db",
+                TableName=source,
+                PartitionInput={"Values": ["b"], "StorageDescriptor": {"Location": selected.as_uri()}},
+            )
+            spark.sql(
+                "CREATE TABLE test_db.snapshot_dest (id BIGINT, p STRING) USING iceberg PARTITIONED BY (p) "
+                f"LOCATION '{(tmp_path / 'dest').as_uri()}' TBLPROPERTIES ('write.metadata.path'='{external.as_uri()}')"
+            )
+            call = (
+                f"CALL system.add_files('test_db.snapshot_dest', 'test_db.{source}', partition_filter => map('p', 'b'))"
+            )
+        before = set(external.iterdir())
+        with pytest.raises(Exception, match="overlap"):
+            spark.sql(call).collect()
+        assert set(external.iterdir()) == before
     finally:
         spark.sql("DROP TABLE IF EXISTS test_db.snapshot_dest")
         spark.sql(f"DROP TABLE IF EXISTS test_db.{source}")
