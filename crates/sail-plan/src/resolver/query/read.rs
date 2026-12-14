@@ -294,7 +294,7 @@ impl PlanResolver<'_> {
             Ok(lookup) => (lookup, reference.clone(), None),
             Err(error @ CatalogError::NotFound(_, _))
             | Err(error @ CatalogError::NotSupported(_))
-            | Err(error @ CatalogError::InvalidArgument(_)) => {
+            | Err(error @ CatalogError::InvalidNamespace(_)) => {
                 let Some((candidate_name, base_reference)) = reference.split_last() else {
                     return Err(error.into());
                 };
@@ -312,6 +312,7 @@ impl PlanResolver<'_> {
                     Err(
                         CatalogError::NotFound(_, _)
                         | CatalogError::NotSupported(_)
+                        | CatalogError::InvalidNamespace(_)
                         | CatalogError::InvalidArgument(_),
                     ) => {
                         return Err(error.into());

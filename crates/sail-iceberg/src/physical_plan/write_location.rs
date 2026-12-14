@@ -128,7 +128,7 @@ pub(crate) fn resolve_same_store_metadata_artifact(
         Ok((uri.clone(), uri))
     } else {
         let rel = format!("metadata/{filename}");
-        let uri = crate::table::metadata_loader::table_metadata_location(table_url, &rel)?;
+        let uri = crate::table::metadata_loader::relative_metadata_location(table_url, &rel)?;
         Ok((rel, uri))
     }
 }

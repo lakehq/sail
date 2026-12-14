@@ -710,8 +710,11 @@ impl<'a> SnapshotProducer<'a> {
             let file_url = metadata_dir.join(filename).map_err(|error| {
                 format!("Invalid Iceberg metadata file URL under {metadata_dir}: {error}")
             })?;
-            let object_path =
-                crate::utils::url_to_object_path(&file_url).map_err(|error| error.to_string())?;
+            let object_path = crate::table::metadata_loader::metadata_url_to_object_path(
+                &file_url,
+                &store_ctx.prefix_path,
+            )
+            .map_err(|error| error.to_string())?;
             store_ctx
                 .base
                 .put(

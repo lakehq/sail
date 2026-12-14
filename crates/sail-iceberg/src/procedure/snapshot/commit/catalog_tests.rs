@@ -240,6 +240,32 @@ fn pointer_fixture(
 }
 
 #[tokio::test]
+async fn procedure_refresh_tolerates_only_trailing_slashes_in_table_identity() {
+    use crate::procedure::table::matches_procedure_binding;
+
+    let (_, _, _, _, context) = fixture(CasFault::None, None).await;
+    let binding = LakehouseTableBinding::from_execution(&context);
+    let mut refreshed = context.clone();
+    refreshed.table_identity.table_uri = context
+        .table_identity
+        .table_uri
+        .as_deref()
+        .map(|uri| format!("{uri}/"));
+    assert_ne!(refreshed.table_identity, context.table_identity);
+    assert!(validate_expiration_context(&context, &refreshed).is_ok());
+    assert!(matches_procedure_binding(&binding, &refreshed));
+
+    refreshed.table_identity.table_id = Some("other".into());
+    assert!(validate_expiration_context(&context, &refreshed).is_err());
+    assert!(!matches_procedure_binding(&binding, &refreshed));
+
+    refreshed.table_identity.table_id = context.table_identity.table_id.clone();
+    refreshed.table_identity.table_uri = Some("memory://bucket/other".into());
+    assert!(validate_expiration_context(&context, &refreshed).is_err());
+    assert!(!matches_procedure_binding(&binding, &refreshed));
+}
+
+#[tokio::test]
 async fn expiration_rejects_pointer_authority_without_mutating_catalog_or_files() {
     use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 

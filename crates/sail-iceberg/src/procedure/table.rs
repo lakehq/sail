@@ -2,7 +2,9 @@
 
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::{
+    CatalogTableIdentity, LakehouseExecutionContext, LakehouseTableBinding,
+};
 use sail_common_datafusion::datasource::{OptionLayer, SourceInfo};
 use sail_common_datafusion::lakeprocedure::{LakeProcedureCall, LakeProcedureExecutionTarget};
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,40 @@ pub(crate) struct ProcedureTable {
     pub(super) table_location: String,
     pub(super) table_properties: Vec<(String, String)>,
     pub(super) lakehouse_table: Option<LakehouseExecutionContext>,
+}
+
+pub(super) fn same_table_identity(
+    left: &CatalogTableIdentity,
+    right: &CatalogTableIdentity,
+) -> bool {
+    left.table_id == right.table_id
+        && left
+            .table_uri
+            .as_deref()
+            .map(super::expire_snapshots::strip_trailing_slashes)
+            == right
+                .table_uri
+                .as_deref()
+                .map(super::expire_snapshots::strip_trailing_slashes)
+}
+
+/// Ignore only trailing directory separators while preserving all access checks.
+pub(super) fn matches_procedure_binding(
+    binding: &LakehouseTableBinding,
+    context: &LakehouseExecutionContext,
+) -> bool {
+    if binding.table_identity == context.table_identity {
+        return binding.matches_access_context(context);
+    }
+    if !same_table_identity(&binding.table_identity, &context.table_identity) {
+        return false;
+    }
+    let mut normalized = binding.clone();
+    normalized
+        .table_identity
+        .table_uri
+        .clone_from(&context.table_identity.table_uri);
+    normalized.matches_access_context(context)
 }
 
 impl ProcedureTable {
@@ -74,7 +110,7 @@ impl ProcedureTable {
         let Some(context) = self.lakehouse_table.as_ref() else {
             return plan_err!("Iceberg procedure table is missing its lakehouse context");
         };
-        if !binding.matches_access_context(context) {
+        if !matches_procedure_binding(binding, context) {
             return plan_err!("Iceberg procedure table does not match its bound call target");
         }
         if let Some(identity_location) = context.table_identity.table_uri.as_deref()
@@ -125,7 +161,7 @@ pub(super) async fn load_current_metadata(
             || catalog_managed_iceberg_from_properties(table_properties),
     )?;
     let metadata_file = match metadata_location {
-        Some(location) => metadata_location_to_object_path_string(&location)?,
+        Some(location) => metadata_location_to_object_path_string(table_url, &location)?,
         None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
     };
     let bytes = load_metadata_file_bytes(&object_store, &metadata_file).await?;

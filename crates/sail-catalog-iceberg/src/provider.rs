@@ -798,8 +798,17 @@ impl IcebergRestCatalogProvider {
                     quote_name_if_needed(table),
                     self.sanitized_api_error(&error)
                 );
-                if error.status() == Some(reqwest::StatusCode::BAD_REQUEST) {
-                    return CatalogError::InvalidArgument(message);
+                // A Glue REST namespace rejection can identify a relation suffix.
+                // Other bad requests must not redirect a lookup to a different table.
+                if error.status() == Some(reqwest::StatusCode::BAD_REQUEST)
+                    && !database.tail.is_empty()
+                    && error.message().is_some_and(|message| {
+                        let message = message.trim().to_ascii_lowercase();
+                        message.starts_with("invalid namespace")
+                            || message.starts_with("invalid database name")
+                    })
+                {
+                    return CatalogError::InvalidNamespace(message);
                 }
                 Self::map_http_status_error(error.status(), message)
             })?;
@@ -4997,7 +5006,25 @@ mod tests {
             .get_table(&nested, "snapshots")
             .await
             .unwrap_err();
-        assert!(matches!(invalid_err, CatalogError::InvalidArgument(_)));
+        assert!(matches!(invalid_err, CatalogError::InvalidNamespace(_)));
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1%1Ftbl1/tables/branch_dev")))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "type": "IllegalArgumentException",
+                    "message": "Invalid table metadata."
+                }
+            })))
+            .mount(&ctx.server)
+            .await;
+        let invalid_table = ctx
+            .catalog
+            .get_table(&nested, "branch_dev")
+            .await
+            .unwrap_err();
+        assert!(matches!(invalid_table, CatalogError::External(_)));
     }
 
     #[tokio::test]

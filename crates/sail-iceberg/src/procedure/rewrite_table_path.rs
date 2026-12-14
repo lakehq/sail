@@ -653,6 +653,7 @@ async fn resolve_io(
     ctx: &TaskContext,
     table_store: &StoreContext,
     location: &str,
+    metadata: bool,
 ) -> Result<(Arc<dyn ObjectStore>, ObjectPath)> {
     if let Some(url) = crate::utils::parse_absolute_url(location) {
         let store = ctx
@@ -660,7 +661,11 @@ async fn resolve_io(
             .object_store_registry
             .get_store(&url)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let path = table_store.resolve_to_absolute_path(location)?;
+        let path = if metadata {
+            table_store.metadata_uri_path(&url, location)?
+        } else {
+            table_store.resolve_to_absolute_path(location)?
+        };
         Ok((store, path))
     } else {
         let (store, path) = table_store.resolve(location)?;
@@ -757,7 +762,8 @@ async fn same_staging_and_source(
         return Ok(false);
     };
     let stg_path = append_literal_object_relative(&stg_base, relative)?;
-    let Ok((src_store, src_path)) = resolve_io(ctx, table_store, source_location).await else {
+    let Ok((src_store, src_path)) = resolve_io(ctx, table_store, source_location, false).await
+    else {
         return Ok(false);
     };
     if !Arc::ptr_eq(&stg_store, &src_store) {
@@ -768,13 +774,17 @@ async fn same_staging_and_source(
     }
     if let Some(stg_root_fs) = stg_local {
         let stg_fs = append_literal_fs_relative(&stg_root_fs, relative);
-        let src_fs = std::path::PathBuf::from(FILE_SEPARATOR).join(src_path.as_ref());
-        if let (Ok(stg_canon), Ok(src_canon)) = (
-            canonicalize_existing_prefix(&stg_fs),
-            canonicalize_existing_prefix(&src_fs),
-        ) && stg_canon == src_canon
-        {
-            return Ok(true);
+        // Protect both Hadoop data keys and decoded local metadata URIs.
+        let metadata_path = table_store.resolve_metadata(source_location)?.1;
+        for path in [src_path, metadata_path] {
+            let src_fs = std::path::PathBuf::from(FILE_SEPARATOR).join(path.as_ref());
+            if let (Ok(stg_canon), Ok(src_canon)) = (
+                canonicalize_existing_prefix(&stg_fs),
+                canonicalize_existing_prefix(&src_fs),
+            ) && stg_canon == src_canon
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -788,7 +798,7 @@ async fn object_exists(
     if location.trim().is_empty() {
         return Ok(false);
     }
-    let (store, path) = resolve_io(ctx, table_store, location).await?;
+    let (store, path) = resolve_io(ctx, table_store, location, true).await?;
     match store.head(&path).await {
         Ok(_) => Ok(true),
         Err(object_store::Error::NotFound { .. }) => Ok(false),
@@ -801,7 +811,7 @@ async fn read_object_bytes(
     table_store: &StoreContext,
     location: &str,
 ) -> Result<Bytes> {
-    let (store, path) = resolve_io(ctx, table_store, location).await?;
+    let (store, path) = resolve_io(ctx, table_store, location, true).await?;
     store
         .get(&path)
         .await
@@ -817,7 +827,7 @@ async fn read_object_bytes_bounded(
     location: &str,
     budget: &mut PayloadBudget,
 ) -> Result<Bytes> {
-    let (store, path) = resolve_io(ctx, table_store, location).await?;
+    let (store, path) = resolve_io(ctx, table_store, location, false).await?;
     let result = store
         .get(&path)
         .await

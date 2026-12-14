@@ -307,7 +307,7 @@ pub(super) async fn compute(
         pending = vec![snapshot];
     }
     for s in pending.into_iter().rev() {
-        let (source, path) = store.resolve(s.manifest_list())?;
+        let (source, path) = store.resolve_metadata(s.manifest_list())?;
         let data = read_input(source.get(&path).await?, &mut input_remaining).await?;
         let list =
             ManifestList::read_entries(&data, usize::MAX).map_err(DataFusionError::Execution)?;
@@ -316,7 +316,7 @@ pub(super) async fn compute(
             if incremental && manifest.added_snapshot_id != s.snapshot_id() {
                 continue;
             }
-            let (source, path) = store.resolve(&manifest.manifest_path)?;
+            let (source, path) = store.resolve_metadata(&manifest.manifest_path)?;
             let data = read_input(source.get(&path).await?, &mut input_remaining).await?;
             for entry in partition_entries(&data, &manifest, metadata, &part)? {
                 let counters = groups.counters(entry.key, manifest.partition_spec_id)?;

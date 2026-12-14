@@ -14,7 +14,8 @@ use crate::io::StoreContext;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{MetadataLog, SnapshotLog, TableMetadata, TableUpdate};
 use crate::table::metadata_loader::{
-    MetadataFileCodec, encode_metadata_file, table_metadata_location, write_version_hint,
+    MetadataFileCodec, encode_metadata_file, relative_metadata_location, table_metadata_location,
+    write_version_hint,
 };
 use crate::utils::metadata::metadata_files_for_version;
 
@@ -90,7 +91,7 @@ impl MetadataFileCommit {
         let (path, location, use_base, file_for_codec, version_hint) = match style {
             MetadataFileStyle::Versioned(base) => {
                 let file = format!("metadata/v{version}{}", base.0.file_extension());
-                let location = table_metadata_location(table_url, &file)?;
+                let location = relative_metadata_location(table_url, &file)?;
                 (
                     Path::from(file.clone()),
                     location,
@@ -113,11 +114,14 @@ impl MetadataFileCommit {
                             "Invalid Iceberg metadata file URL under {metadata_dir_url}: {error}"
                         ))
                     })?;
-                    let object_path = crate::utils::url_to_object_path(&file_url)?;
+                    let object_path = crate::table::metadata_loader::metadata_url_to_object_path(
+                        &file_url,
+                        &crate::utils::url_to_object_path(table_url)?,
+                    )?;
                     (object_path, file_url.to_string(), true, name.clone(), name)
                 } else {
                     let file = format!("metadata/{name}");
-                    let location = table_metadata_location(table_url, &file)?;
+                    let location = relative_metadata_location(table_url, &file)?;
                     (Path::from(file.clone()), location, false, file, name)
                 }
             }
@@ -764,6 +768,18 @@ mod tests {
             "current-schema-id": 0,
             "partition-specs": [PartitionSpec::unpartitioned_spec()]
         }))?;
+        let named_metadata = Url::parse("s3://bucket/metadata/")?;
+        for style in [
+            MetadataFileStyle::Unique,
+            MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?),
+        ] {
+            let commit = MetadataFileCommit::prepare(&named_metadata, &metadata, 0, style)?;
+            assert_eq!(
+                commit.location(),
+                named_metadata.join(commit.path().as_ref())?.as_str()
+            );
+        }
+
         metadata
             .properties
             .insert("write.metadata.path".to_string(), custom_meta.to_string());

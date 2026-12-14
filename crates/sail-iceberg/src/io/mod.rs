@@ -95,6 +95,35 @@ impl StoreContext {
         ))
     }
 
+    pub(crate) fn resolve_metadata<'a>(
+        &'a self,
+        raw: &str,
+    ) -> Result<(&'a Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
+        if let Some(url) = crate::utils::parse_absolute_url(raw) {
+            return Ok((&self.base, self.metadata_uri_path(&url, raw)?));
+        }
+        self.resolve(raw)
+    }
+
+    pub(crate) fn metadata_uri_path(
+        &self,
+        url: &Url,
+        raw: &str,
+    ) -> Result<ObjectPath, DataFusionError> {
+        if url.scheme() == "file" {
+            crate::table::metadata_loader::metadata_url_to_object_path(url, &self.prefix_path)
+        } else {
+            self.resolve_to_absolute_path(raw)
+        }
+    }
+
+    fn absolute_metadata_path(&self, raw: &str) -> Result<ObjectPath, DataFusionError> {
+        if let Some(url) = crate::utils::parse_absolute_url(raw) {
+            return self.metadata_uri_path(&url, raw);
+        }
+        self.resolve_to_absolute_path(raw)
+    }
+
     /// Resolve a statistics file as a URI, including a metadata directory on another store.
     pub(crate) fn statistics_object(
         &self,
@@ -117,10 +146,7 @@ impl StoreContext {
         location: &str,
     ) -> Result<ObjectPath, DataFusionError> {
         if url.scheme() == "file" {
-            let file = url.to_file_path().map_err(|()| {
-                DataFusionError::Plan(format!("Invalid statistics file URI {url}"))
-            })?;
-            Ok(ObjectPath::from_absolute_path(file)?)
+            crate::table::metadata_loader::local_metadata_path(url)
         } else {
             self.resolve_to_absolute_path(location)
         }
@@ -194,7 +220,7 @@ impl ManifestReadBudget {
         store: &StoreContext,
         path: &str,
     ) -> Result<bytes::Bytes, DataFusionError> {
-        let (storage, object) = store.resolve(path)?;
+        let (storage, object) = store.resolve_metadata(path)?;
         let result = storage.get(&object).await?;
         // Check the size from this GET before buffering its payload. Manifest descriptors
         // in the table may contain stale or incorrect lengths.
@@ -241,7 +267,7 @@ pub(crate) async fn load_snapshot_manifest_list(
     if let Some(cache) = &store.cache
         && !snapshot.manifest_list().is_empty()
     {
-        let abs_path = store.resolve_to_absolute_path(snapshot.manifest_list())?;
+        let abs_path = store.absolute_metadata_path(snapshot.manifest_list())?;
         return match cache.lookup_manifest_list(&abs_path, snapshot.snapshot_id()) {
             CacheLookup::Hit(list) => Ok(Arc::unwrap_or_clone(list)),
             CacheLookup::Miss(guard) => {
@@ -321,7 +347,7 @@ pub async fn load_manifest_list_with_version(
     manifest_list_str: &str,
     format_version: FormatVersion,
 ) -> Result<ManifestList, DataFusionError> {
-    let (store_ref, path) = store_ctx.resolve(manifest_list_str)?;
+    let (store_ref, path) = store_ctx.resolve_metadata(manifest_list_str)?;
     let bytes = store_ref
         .get(&path)
         .await
@@ -346,7 +372,7 @@ pub(crate) async fn load_manifest_cached(
     manifest_path_str: &str,
 ) -> Result<Arc<Manifest>, DataFusionError> {
     if let Some(cache) = &store_ctx.cache {
-        let abs_path = store_ctx.resolve_to_absolute_path(manifest_path_str)?;
+        let abs_path = store_ctx.absolute_metadata_path(manifest_path_str)?;
         return match cache.lookup_manifest(&abs_path) {
             CacheLookup::Hit(manifest) => Ok(manifest),
             CacheLookup::Miss(guard) => {
@@ -366,7 +392,7 @@ async fn load_manifest_uncached(
     store_ctx: &StoreContext,
     manifest_path_str: &str,
 ) -> Result<Manifest, DataFusionError> {
-    let (store_ref, path) = store_ctx.resolve(manifest_path_str)?;
+    let (store_ref, path) = store_ctx.resolve_metadata(manifest_path_str)?;
     let bytes = store_ref
         .get(&path)
         .await

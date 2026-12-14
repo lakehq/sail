@@ -159,7 +159,7 @@ impl GlueCatalogProvider {
         if database.tail.is_empty() {
             Ok(database.head.to_string())
         } else {
-            Err(CatalogError::InvalidArgument(format!(
+            Err(CatalogError::InvalidNamespace(format!(
                 "Glue catalog does not support multi-level database names: {}",
                 quote_namespace_if_needed(database)
             )))

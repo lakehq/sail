@@ -97,8 +97,9 @@ impl Table {
         let (metadata_file, metadata_location, fingerprint, listing_cache_valid) =
             match metadata_location {
                 Some(location) => {
-                    let metadata_file =
-                        metadata_loader::metadata_location_to_object_path_string(&location)?;
+                    let metadata_file = metadata_loader::metadata_location_to_object_path_string(
+                        &table_url, &location,
+                    )?;
                     let metadata_location = if crate::utils::parse_absolute_url(&location).is_some()
                     {
                         location

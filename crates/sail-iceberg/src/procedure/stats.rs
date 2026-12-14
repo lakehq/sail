@@ -146,7 +146,10 @@ impl ComputeStats {
                     }
                     table_metadata_location(table_url, &path)
                 }
-                None => table_metadata_location(table_url, &format!("metadata/{filename}")),
+                None => crate::table::metadata_loader::relative_metadata_location(
+                    table_url,
+                    &format!("metadata/{filename}"),
+                ),
             }
         };
         let (update, bytes, path) = match self {

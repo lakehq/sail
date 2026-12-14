@@ -1504,7 +1504,66 @@ def test_glue_iceberg_metadata_tables_and_write_metadata_path(spark, moto_endpoi
         spark.sql(f"INSERT INTO {table}.branch_dev VALUES (3, 'c')")
         assert [r.id for r in spark.sql(f"SELECT id FROM {table} ORDER BY id").collect()] == [1, 2]
         assert [r.id for r in spark.sql(f"SELECT id FROM {table}.branch_dev ORDER BY id").collect()] == [1, 2, 3]
-        with pytest.raises(Exception):  # noqa: B017, PT011
+        with pytest.raises(Exception, match="Cannot write to lake relation 'snapshots'"):
             spark.sql(f"INSERT INTO {table}.snapshots VALUES (4, 'd')").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_glue_invalid_table_does_not_redirect_to_branch(spark, moto_endpoint, tmp_path, remote):
+    from pysail.testing.spark.session import spark_session_factory
+
+    name = "ambiguous_sales"
+    table = f"test_db.{name}"
+    client = _glue_client(moto_endpoint)
+    spark.sql(f"CREATE DATABASE {name}")
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        spark.sql(f"ALTER TABLE {table} CREATE BRANCH dev")
+        client.create_table(
+            DatabaseName=name,
+            TableInput={
+                "Name": "branch_dev",
+                "TableType": "EXTERNAL_TABLE",
+                "PartitionKeys": [{"Name": "p", "Type": "invalid_type"}],
+            },
+        )
+        with spark_session_factory(remote) as sessions:
+            session = sessions.create()
+            session.sql("USE test_db")
+            for statement in [
+                f"SELECT * FROM {name}.branch_dev",
+                f"INSERT INTO {name}.branch_dev VALUES (2)",
+                f"DELETE FROM {name}.branch_dev WHERE id = 1",
+                f"TRUNCATE TABLE {name}.branch_dev",
+            ]:
+                with pytest.raises(Exception, match="Invalid Hive type"):
+                    session.sql(statement).collect()
+        assert spark.table(f"{table}.branch_dev").collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        spark.sql(f"DROP DATABASE IF EXISTS {name} CASCADE")
+
+
+@pytest.mark.parametrize("directory", ["meta files", "meta%20files"])
+def test_glue_local_metadata_uri(spark, moto_endpoint, tmp_path, directory):
+    name = "local_metadata_uri"
+    table = f"test_db.{name}"
+    location = (tmp_path / "table").as_uri()
+    metadata = tmp_path / directory
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{location}' "
+            f"TBLPROPERTIES ('write.metadata.path' = '{metadata.as_uri()}')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('custom.flag' = 'true')")
+        pointer = _metadata_location(moto_endpoint, "test_db", name)
+        current = _load_metadata_json(pointer)
+        assert pointer.startswith(f"{metadata.as_uri()}/")
+        assert current["snapshots"][0]["manifest-list"].startswith(f"{metadata.as_uri()}/")
+        assert len(list(metadata.glob("*.avro"))) == 2
+        assert spark.table(table).collect() == [(1,)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

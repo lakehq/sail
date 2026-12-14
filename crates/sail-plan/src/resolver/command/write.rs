@@ -2124,8 +2124,7 @@ impl PlanResolver<'_> {
         let (lookup, write_options) = match lookup {
             Ok(x) => (x, Vec::new()),
             Err(error @ CatalogError::NotFound(_, _))
-            | Err(error @ CatalogError::NotSupported(_))
-            | Err(error @ CatalogError::InvalidArgument(_)) => {
+            | Err(error @ CatalogError::InvalidNamespace(_)) => {
                 let fallback_miss = |error: CatalogError| -> PlanResult<Option<ResolvedTableInfo>> {
                     if matches!(error, CatalogError::NotFound(_, _)) {
                         Ok(None)
@@ -2148,6 +2147,7 @@ impl PlanResolver<'_> {
                         Err(
                             CatalogError::NotFound(_, _)
                             | CatalogError::NotSupported(_)
+                            | CatalogError::InvalidNamespace(_)
                             | CatalogError::InvalidArgument(_),
                         ) => return fallback_miss(error),
                         Err(e) => return Err(e.into()),

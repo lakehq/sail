@@ -62,7 +62,12 @@ pub(super) async fn execute(
             DataFusionError::Plan("metadata_file must be an absolute path or URL".into())
         })?;
     let store = get_object_store_from_context(ctx, &url)?;
-    let bytes = load_metadata_file_bytes(&store, url.as_str()).await?;
+    let bytes = if url.scheme() == "file" {
+        let path = crate::table::metadata_loader::local_metadata_path(&url)?;
+        load_metadata_file_bytes(&store, path.as_ref()).await?
+    } else {
+        load_metadata_file_bytes(&store, url.as_str()).await?
+    };
     let metadata = TableMetadata::from_json(&bytes)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let current_snapshot_id = metadata

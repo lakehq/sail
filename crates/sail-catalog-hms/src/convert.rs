@@ -48,7 +48,7 @@ pub(crate) struct GenericDataSourceFormat<'a> {
 
 pub(crate) fn validate_namespace(namespace: &Namespace) -> CatalogResult<String> {
     if !namespace.tail.is_empty() {
-        return Err(CatalogError::InvalidArgument(format!(
+        return Err(CatalogError::InvalidNamespace(format!(
             "Hive Metastore only supports flat databases, got namespace '{}'",
             quote_namespace_if_needed(namespace)
         )));

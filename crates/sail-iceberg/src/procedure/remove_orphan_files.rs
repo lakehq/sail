@@ -223,15 +223,15 @@ async fn current_pointer(
     })?;
     let fresh =
         IcebergCatalogCommitCoordinator::load_gc_table(ctx, context.catalog_table()).await?;
-    if !LakehouseTableBinding::from_execution(&fresh.execution).matches_access_context(context)
-        || !fresh.status.location.as_deref().is_some_and(|location| {
-            super::expire_snapshots::same_table_location(location, &table.table_location)
-        })
-        || !Arc::ptr_eq(
-            &ctx.runtime_env().object_store_registry.get_store(url)?,
-            &store.base,
-        )
-    {
+    if !super::table::matches_procedure_binding(
+        &LakehouseTableBinding::from_execution(&fresh.execution),
+        context,
+    ) || !fresh.status.location.as_deref().is_some_and(|location| {
+        super::expire_snapshots::same_table_location(location, &table.table_location)
+    }) || !Arc::ptr_eq(
+        &ctx.runtime_env().object_store_registry.get_store(url)?,
+        &store.base,
+    ) {
         return plan_err!("Iceberg table binding changed during orphan file cleanup");
     }
     if fresh.execution.commit == CommitAuthority::Filesystem {
@@ -248,7 +248,7 @@ async fn current_pointer(
             })?;
         let (external_location, path) = match crate::utils::parse_absolute_url(&pointer) {
             Some(location) if prefixes.same_store(url, &pointer, &location) => {
-                (None, checked_path(store, &location, &pointer)?)
+                (None, checked_metadata_path(store, &location, &pointer)?)
             }
             Some(_) => (
                 Some(pointer.clone()),
@@ -444,7 +444,7 @@ pub(super) async fn execute(
             .map(|entry| &entry.metadata_file),
     ) {
         let location = crate::utils::parse_absolute_url(raw);
-        let path = checked_path(&store, location.as_ref().unwrap_or(url), raw)?;
+        let path = checked_metadata_path(&store, location.as_ref().unwrap_or(url), raw)?;
         if location
             .as_ref()
             .is_none_or(|location| prefixes.matches(url, raw, location))

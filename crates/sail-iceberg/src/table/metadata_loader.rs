@@ -98,7 +98,34 @@ pub(crate) fn metadata_location_to_object_path(metadata_location: &str) -> Resul
     }
 }
 
-pub(crate) fn metadata_location_to_object_path_string(metadata_location: &str) -> Result<String> {
+/// Custom local metadata directories are file URIs, like statistics locations.
+/// The default directory inherits the literal Hadoop object key of the table root.
+pub(crate) fn metadata_url_to_object_path(
+    url: &Url,
+    table_prefix: &ObjectPath,
+) -> Result<ObjectPath> {
+    let literal = crate::utils::url_to_object_path(url)?;
+    if url.scheme() != "file" || literal.parent() == Some(table_prefix.clone().join("metadata")) {
+        return Ok(literal);
+    }
+    local_metadata_path(url)
+}
+
+pub(crate) fn local_metadata_path(url: &Url) -> Result<ObjectPath> {
+    let file = url
+        .to_file_path()
+        .map_err(|()| DataFusionError::Plan(format!("Invalid metadata file URI {url}")))?;
+    Ok(ObjectPath::from_absolute_path(file)?)
+}
+
+pub(crate) fn metadata_location_to_object_path_string(
+    table_url: &Url,
+    metadata_location: &str,
+) -> Result<String> {
+    if let Some(url) = crate::utils::parse_absolute_url(metadata_location) {
+        let prefix = crate::utils::url_to_object_path(table_url)?;
+        return Ok(metadata_url_to_object_path(&url, &prefix)?.to_string());
+    }
     Ok(metadata_location_to_object_path(metadata_location)?.to_string())
 }
 
@@ -108,8 +135,13 @@ pub(crate) fn table_metadata_location(table_url: &Url, metadata_file: &str) -> R
     }
 
     let relative_metadata_file = relative_metadata_file(table_url, metadata_file)?;
+    relative_metadata_location(table_url, &relative_metadata_file)
+}
+
+/// Generated filenames are always table-relative, even if the table is named `metadata`.
+pub(crate) fn relative_metadata_location(table_url: &Url, relative: &str) -> Result<String> {
     Ok(table_url
-        .join(&relative_metadata_file)
+        .join(relative)
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .to_string())
 }
@@ -290,6 +322,9 @@ pub(crate) async fn latest_metadata_file(
     )
 }
 
+// TODO: Account for tables with a custom write.metadata.path during location checks.
+// Listing only the default directory can miss an occupied location or allow path-based
+// adoption of stale metadata after the catalog pointer moves to a different directory.
 pub(crate) async fn ensure_new_table_location(
     store: &Arc<dyn object_store::ObjectStore>,
     table_url: &Url,

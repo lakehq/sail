@@ -300,13 +300,14 @@ impl TrackedCleanup {
 }
 
 async fn stage_object_now(
-    store: &StoreContext,
+    (base, object_path): (
+        &Arc<dyn object_store::ObjectStore>,
+        object_store::path::Path,
+    ),
     cleanup: &Mutex<TrackedCleanup>,
-    path: &str,
     payload: impl Into<object_store::PutPayload>,
     guard: StagedBytesGuard,
 ) -> Result<()> {
-    let (base, object_path) = store.resolve(path)?;
     // Reserve cleanup registry metadata bytes before uploading so the registration cannot fail
     // after the object has already been created.
     let reg_bytes = object_path.as_ref().len().saturating_add(64);
@@ -1655,9 +1656,8 @@ impl RewritePositionDeleteFiles {
                     if let Some(puffin_file) = rolled {
                         let guard = staged_budget.try_reserve(puffin_file.bytes.len())?;
                         stage_object_now(
-                            store,
+                            store.resolve(&puffin_file.file_path)?,
                             cleanup,
-                            &puffin_file.file_path,
                             puffin_file.bytes,
                             guard,
                         )
@@ -1683,9 +1683,8 @@ impl RewritePositionDeleteFiles {
                 if let Some(puffin_file) = final_puffin {
                     let guard = staged_budget.try_reserve(puffin_file.bytes.len())?;
                     stage_object_now(
-                        store,
+                        store.resolve(&puffin_file.file_path)?,
                         cleanup,
-                        &puffin_file.file_path,
                         puffin_file.bytes,
                         guard,
                     )
@@ -1871,7 +1870,7 @@ impl RewritePositionDeleteFiles {
                 .map_err(DataFusionError::Execution)?;
             manifests_guard.shrink_by(manifest_entries_bytes);
             new_descriptor.manifest_length = bytes.len() as i64;
-            stage_object_now(store, cleanup, &path, bytes, guard).await?;
+            stage_object_now(store.resolve_metadata(&path)?, cleanup, bytes, guard).await?;
             final_delete_manifests.push(new_descriptor);
         }
         drop(manifests_guard);
@@ -1942,7 +1941,7 @@ impl RewritePositionDeleteFiles {
                 .map_err(DataFusionError::Execution)?;
             added_entries_guard.shrink_by(spec_entries_bytes);
             new_descriptor.manifest_length = bytes.len() as i64;
-            stage_object_now(store, cleanup, &path, bytes, guard).await?;
+            stage_object_now(store.resolve_metadata(&path)?, cleanup, bytes, guard).await?;
             final_delete_manifests.push(new_descriptor);
         }
         drop(added_entries_guard);
@@ -2006,7 +2005,13 @@ impl RewritePositionDeleteFiles {
             )
             .map_err(DataFusionError::Execution)?;
         let list_guard = staged_budget.try_reserve(list_bytes.len())?;
-        stage_object_now(store, cleanup, &list_path, list_bytes, list_guard).await?;
+        stage_object_now(
+            store.resolve_metadata(&list_path)?,
+            cleanup,
+            list_bytes,
+            list_guard,
+        )
+        .await?;
 
         let mut snapshot = SnapshotBuilder::new()
             .with_snapshot_id(snapshot_id)
@@ -3029,7 +3034,7 @@ async fn encode_v2_position_delete_files(
                         )),
                     )
                     .await?;
-                    stage_object_now(store, cleanup, &file_path, bytes, guard).await?;
+                    stage_object_now(store.resolve(&file_path)?, cleanup, bytes, guard).await?;
                     out_guard.try_grow(
                         estimate_data_file_bytes(&df)
                             .saturating_add(std::mem::size_of::<AddedDeleteEntry>()),
@@ -3156,7 +3161,7 @@ async fn encode_v2_position_delete_files(
                 let (file_path, bytes, df, guard) =
                     finish_v2_delete_parquet(data_url, spec_id, partition, writer, single_ref)
                         .await?;
-                stage_object_now(store, cleanup, &file_path, bytes, guard).await?;
+                stage_object_now(store.resolve(&file_path)?, cleanup, bytes, guard).await?;
                 out_guard.try_grow(
                     estimate_data_file_bytes(&df)
                         .saturating_add(std::mem::size_of::<AddedDeleteEntry>()),
