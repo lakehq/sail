@@ -82,6 +82,9 @@ pub(super) async fn execute(
                         err
                     }
                 })?;
+            if table.version() != Some(current_snapshot.version()) {
+                return exec_err!("Cannot RESTORE because the table changed concurrently");
+            }
             if table.version() == Some(resolved_version)
                 && datetime.timestamp_millis() > commit_millis
             {
@@ -1246,6 +1249,141 @@ mod tests {
         assert_eq!(restored.adds()[0].path, "f1.parquet");
         assert_eq!(restored.adds()[0].deletion_vector, Some(dv));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_by_timestamp_rejects_concurrent_append_instead_of_noop() -> Result<()> {
+        use object_store::local::LocalFileSystem;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sail-delta-restore-concurrent-ts-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let store = Arc::new(LocalFileSystem::new_with_prefix(&dir)?);
+        let url = Url::from_directory_path(&dir).map_err(|()| {
+            datafusion_common::DataFusionError::Internal(
+                "failed to build directory url".to_string(),
+            )
+        })?;
+        let log_store = default_logstore(store.clone(), store.clone(), &url, &StorageConfig);
+        let session = SessionContext::new().state();
+
+        let protocol = Protocol::new(1, 2, None, None);
+        let metadata = Metadata::try_new(
+            Some("concurrent_ts".to_string()),
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)])?,
+            vec![],
+            0,
+            HashMap::new(),
+        )?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await?;
+
+        let write_add = |name: &str| Add {
+            path: name.to_string(),
+            partition_values: HashMap::new(),
+            size: 100,
+            modification_time: 1_700_000_000_000,
+            data_change: true,
+            stats: Some(r#"{"numRecords":1}"#.to_string()),
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+            commit_version: None,
+            commit_timestamp: None,
+        };
+
+        // v1
+        let s0 = load_latest(&log_store).await?;
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(write_add("f1.parquet"))])
+            .build(
+                Some(s0),
+                log_store.clone(),
+                DeltaOperation::Write {
+                    mode: SaveMode::Append,
+                    partition_by: None,
+                    predicate: None,
+                    overwrite_scope: None,
+                },
+            )
+            .await?;
+        let stale_s1 = load_latest(&log_store).await?;
+
+        // Concurrent v2 appended after stale_s1 was loaded.
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(write_add("f2.parquet"))])
+            .build(
+                Some(stale_s1.clone()),
+                log_store.clone(),
+                DeltaOperation::Write {
+                    mode: SaveMode::Append,
+                    partition_by: None,
+                    predicate: None,
+                    overwrite_scope: None,
+                },
+            )
+            .await?;
+
+        let set_mtime = |version: i64, secs: u64| -> std::io::Result<()> {
+            let file_path = dir.join(format!("_delta_log/{version:020}.json"));
+            let file = std::fs::File::options().write(true).open(file_path)?;
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        };
+        set_mtime(0, 1_700_000_000)?;
+        set_mtime(1, 1_700_000_100)?;
+        set_mtime(2, 1_700_000_200)?;
+
+        // Timestamp falls between v1 and v2 -> resolves to v1 (matching stale_s1),
+        // but must fail with concurrent-change error rather than returning a no-op.
+        let result = execute(
+            &session,
+            stale_s1,
+            log_store.clone(),
+            &make_invocation(None, Some(1_700_000_150_000_000)),
+            &BTreeMap::new(),
+        )
+        .await;
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => {
+                return datafusion_common::internal_err!(
+                    "expected concurrent change error for timestamp restore"
+                );
+            }
+        };
+        assert!(
+            err.to_string()
+                .contains("Cannot RESTORE because the table changed concurrently"),
+            "{err}"
+        );
         Ok(())
     }
 }
