@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion_common::TableReference;
-use datafusion_expr::TableSource;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use sail_common::spec;
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -43,7 +45,7 @@ impl PlanResolver<'_> {
     /// by the normal attribute resolver after the data columns are available.
     pub(super) fn metadata_references(
         &self,
-        node: &spec::QueryNode,
+        plan: &spec::QueryPlan,
         inherited: &[spec::ObjectName],
         identifiers: &mut Vec<spec::Expr>,
     ) -> Vec<spec::ObjectName> {
@@ -68,7 +70,7 @@ impl PlanResolver<'_> {
                 _ => {}
             })
         };
-        match node {
+        match &plan.node {
             QueryNode::Project { expressions, .. }
             | QueryNode::WithColumns {
                 aliases: expressions,
@@ -97,6 +99,23 @@ impl PlanResolver<'_> {
                     collect(condition);
                 }
                 self.collect_outer_metadata(right, &mut paths, identifiers);
+            }
+            QueryNode::Deduplicate(dedup)
+                if plan.plan_id.is_none()
+                    && dedup.all_columns_as_keys
+                    && dedup.column_names.is_empty() =>
+            {
+                // An outer reference makes the entire metadata struct a SQL
+                // DISTINCT key, including fields not extracted by the parent.
+                for path in inherited {
+                    for (index, part) in path.parts().iter().enumerate() {
+                        if part.as_ref().starts_with('_') && index + 1 < path.parts().len() {
+                            paths.push(spec::ObjectName::from(
+                                path.parts()[..=index].iter().cloned(),
+                            ));
+                        }
+                    }
+                }
             }
             QueryNode::Filter { condition, .. } => collect(condition),
             QueryNode::Sort { order, .. } => order.iter().for_each(|s| collect(&s.child)),
@@ -151,7 +170,7 @@ impl PlanResolver<'_> {
         let mut pending = vec![query];
         while let Some(plan) = pending.pop() {
             let node = &plan.node;
-            paths.extend(self.metadata_references(node, &[], identifiers));
+            paths.extend(self.metadata_references(plan, &[], identifiers));
             match node {
                 QueryNode::Project {
                     input: Some(input), ..
@@ -175,6 +194,58 @@ impl PlanResolver<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// Metadata hints only reserve scan fields. References in a completed
+    /// operator, including correlated expressions, determine which of those
+    /// fields Spark has already bound. A passthrough projection does not count.
+    pub(super) fn bound_metadata_fields(
+        plan: &LogicalPlan,
+        state: &PlanResolverState,
+    ) -> datafusion_common::Result<HashSet<String>> {
+        let mut used = HashSet::new();
+        if matches!(plan, LogicalPlan::Distinct(_)) {
+            return Ok(used);
+        }
+        let metadata = |name: &str| {
+            state
+                .get_field_info(name)
+                .is_ok_and(|info| info.is_metadata())
+        };
+        let mut collect = |expr: &Expr| {
+            expr.apply(|expr| {
+                if let Expr::Column(column) | Expr::OuterReferenceColumn(_, column) = expr
+                    && metadata(column.name())
+                {
+                    used.insert(column.name.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        };
+        if let LogicalPlan::Projection(projection) = plan {
+            for (expr, field) in projection.expr.iter().zip(projection.schema.fields()) {
+                if !metadata(field.name()) {
+                    collect(expr)?;
+                }
+            }
+        } else {
+            for expr in plan.expressions() {
+                collect(&expr)?;
+            }
+        }
+        let mut outer = |query: &LogicalPlan| {
+            if let LogicalPlan::Subquery(query) = query {
+                for reference in &query.outer_ref_columns {
+                    collect(reference)?;
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        };
+        plan.apply_subqueries(&mut outer)?;
+        for input in plan.inputs() {
+            outer(input)?;
+        }
+        Ok(used)
     }
 
     pub(super) fn metadata_scan(

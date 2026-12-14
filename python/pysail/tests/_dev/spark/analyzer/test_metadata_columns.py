@@ -263,6 +263,28 @@ def test_computed_metadata_and_outer_references(spark, lake_table):
         )
 
 
+def test_outer_user_column_shadows_metadata(spark, lake_table):
+    fmt, _ = lake_table
+    if fmt == "iceberg":
+        column, field = "99 AS _pos", "_pos"
+    else:
+        column, field = "named_struct('file_size', 99) AS _metadata", "_metadata.file_size"
+
+    # The unqualified outer reference binds to the visible column from b.
+    source = f"hidden_columns a CROSS JOIN (SELECT {column}) b"
+    predicate = f"EXISTS (SELECT 1 FROM (SELECT 1 AS k) r WHERE {field} = 99)"  # noqa: S608
+    assert spark.sql(f"SELECT id FROM {source} WHERE {predicate} ORDER BY id").collect() == [(10,), (20,)]  # noqa: S608
+    # Spark resolves a visible outer attribute before local file-source
+    # metadata. A local Iceberg connector column takes precedence instead.
+    shadow = f"(SELECT {column}) q"
+    for ref, present in [(field, fmt == "delta"), (f"q.{field}", True), (f"b.{field}", False)]:
+        query = f"SELECT * FROM {shadow} WHERE EXISTS (SELECT 1 FROM hidden_columns b WHERE {ref} = 99)"  # noqa: S608
+        assert bool(spark.sql(query).collect()) is present
+    # Two visible columns with different origins remain ambiguous.
+    with pytest.raises(Exception, match="ambiguous outer attribute"):
+        spark.sql(f"SELECT id FROM {source} CROSS JOIN (SELECT {column}) c WHERE {predicate}").collect()  # noqa: S608
+
+
 def test_metadata_across_dataframe_projections(spark, lake_table):
     fmt, _ = lake_table
     field = "_pos" if fmt == "iceberg" else "_metadata.file_size"
@@ -280,3 +302,66 @@ def test_metadata_across_dataframe_projections(spark, lake_table):
             projected.select("q._pos").collect()
     else:
         assert projected.select("q.id", "q._metadata.file_size").orderBy("id").collect() == expected
+
+
+def test_metadata_distinct(spark, lake_table):
+    fmt, _ = lake_table
+    # Write the same id into a second file, which has a different file name
+    # but the same file_block_start. DISTINCT must use the correct keys.
+    spark.sql("INSERT INTO hidden_columns VALUES (10)").collect()
+    field = "_file" if fmt == "iceberg" else "_metadata.file_name"
+    source = f"hidden_columns WHERE {field} IS NOT NULL"
+    assert spark.sql(f"SELECT DISTINCT id FROM {source} ORDER BY id").collect() == [(10,), (20,)]  # noqa: S608
+    assert spark.sql(f"SELECT count(DISTINCT id) FROM {source}").collect() == [(2,)]  # noqa: S608
+    assert spark.sql(
+        f"SELECT id FROM {source} UNION SELECT id FROM {source} ORDER BY id"  # noqa: S608
+    ).collect() == [(10,), (20,)]
+    frame = spark.table("hidden_columns")
+    filtered = frame.filter(f"{field} IS NOT NULL")
+    assert filtered.distinct().orderBy("id").collect() == [(10,), (20,)]
+    assert filtered.dropDuplicates(["id"]).orderBy("id").collect() == [(10,), (20,)]
+    if fmt == "delta":
+        assert spark.sql(
+            "SELECT q._metadata FROM (SELECT DISTINCT id AS _metadata FROM hidden_columns) q ORDER BY 1"
+        ).collect() == [(10,), (20,)]
+        assert spark.sql("""
+            SELECT _metadata.file_name FROM (SELECT DISTINCT id FROM hidden_columns) q
+            CROSS JOIN (SELECT named_struct('file_name','user') AS _metadata) b
+        """).collect() == [("user",), ("user",)]
+        assert spark.sql("""
+            SELECT id FROM (SELECT DISTINCT id FROM hidden_columns) q
+            WHERE EXISTS (SELECT 1 FROM hidden_columns b WHERE _metadata.file_name IS NOT NULL)
+            ORDER BY id
+        """).collect() == [(10,), (20,)]
+        # Spark SQL includes the full referenced metadata struct in the keys.
+        assert spark.sql("""
+            SELECT id, q._metadata.file_block_start FROM (SELECT DISTINCT id FROM hidden_columns) q
+            ORDER BY id
+        """).collect() == [(10, 0), (10, 0), (20, 0)]
+        # DataFrame.distinct() uses only the visible columns.
+        assert frame.distinct().select("id", "_metadata.file_name").count() == 2
+        assert frame.selectExpr("id AS _metadata").distinct().select("_metadata").count() == 2
+
+
+@pytest.mark.parametrize("lake_table", ["delta"], indirect=True)
+def test_delta_outer_metadata_after_child_binding(spark, lake_table):
+    spark.sql("INSERT INTO hidden_columns VALUES (30)").collect()
+    _, path = lake_table
+    assert len(list(path.glob("*.parquet"))) >= 2
+    # Binding a file field in a completed child makes its metadata available
+    # to correlated subqueries. Expressions in the same WHERE are peers.
+    child = "(SELECT id FROM hidden_columns WHERE _metadata.file_size > 0) q"
+    exists = "EXISTS (SELECT 1 FROM hidden_columns b WHERE _metadata.file_name <> b._metadata.file_name)"
+    assert (
+        spark.sql(
+            f"SELECT id FROM hidden_columns WHERE _metadata.file_size > 0 AND {exists}"  # noqa: S608
+        ).collect()
+        == []
+    )
+    assert spark.sql(f"SELECT id FROM {child} WHERE {exists} ORDER BY id").collect() == [(10,), (20,), (30,)]  # noqa: S608
+    assert (
+        spark.sql(
+            f"SELECT id, (SELECT q._metadata.file_size) FROM {child} ORDER BY id"  # noqa: S608
+        ).collect()
+        == spark.sql("SELECT id, _metadata.file_size FROM hidden_columns ORDER BY id").collect()
+    )

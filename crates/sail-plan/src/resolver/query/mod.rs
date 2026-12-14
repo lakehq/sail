@@ -62,7 +62,12 @@ impl PlanResolver<'_> {
         let plan = self
             .resolve_query_plan_with_hidden_fields(plan, state)
             .await?;
-        self.remove_hidden_fields(plan, state, false)
+        let plan = self.remove_hidden_fields(plan, state, false)?;
+        if state.has_metadata_distinct {
+            self.resolve_distinct_metadata(plan, state)
+        } else {
+            Ok(plan)
+        }
     }
 
     /// Resolve query plan.
@@ -80,7 +85,7 @@ impl PlanResolver<'_> {
         let project_metadata = !state.metadata_references.is_empty();
         let mut identifiers = vec![];
         let mut references =
-            self.metadata_references(&plan.node, &state.metadata_references, &mut identifiers);
+            self.metadata_references(&plan, &state.metadata_references, &mut identifiers);
         // Use the same parameter binding and folding as attribute resolution.
         // Invalid expressions are diagnosed in their normal resolution scope.
         for identifier in identifiers {
@@ -411,6 +416,20 @@ impl PlanResolver<'_> {
             }
         };
         self.verify_query_plan(&plan, state)?;
+        if !state.metadata_references.is_empty()
+            && plan.schema().fields().iter().any(|field| {
+                state
+                    .get_field_info(field.name())
+                    .is_ok_and(|info| info.projects_metadata())
+            })
+        {
+            let fields = Self::bound_metadata_fields(&plan, state)?;
+            state.bound_metadata.extend(
+                fields
+                    .into_iter()
+                    .filter(|id| plan.schema().has_column_with_unqualified_name(id)),
+            );
+        }
         self.register_schema_with_plan_id(&plan, plan_id, state)?;
         Ok(plan)
     }

@@ -28,6 +28,36 @@ enum FieldResolution {
     Unsupported,
 }
 
+type RootField<'a> = (Option<&'a TableReference>, &'a FieldRef, &'a FieldInfo);
+
+/// User columns shadow all matching metadata, even when the metadata alone
+/// would be ambiguous. Repeated identity projections count as one candidate.
+fn unique_root_field<'a>(
+    mut fields: impl Iterator<Item = RootField<'a>>,
+    ambiguity: impl FnOnce() -> PlanError,
+) -> PlanResult<Option<RootField<'a>>> {
+    let Some(mut selected) = fields.next() else {
+        return Ok(None);
+    };
+    let mut ambiguous = false;
+    for candidate in fields {
+        let (qualifier, _, info) = selected;
+        let (other_qualifier, _, other) = candidate;
+        if info.is_metadata() && !other.is_metadata() {
+            selected = candidate;
+            ambiguous = false;
+        } else if info.is_metadata() == other.is_metadata()
+            && (other_qualifier != qualifier || other.origin() != info.origin())
+        {
+            ambiguous = true;
+        }
+    }
+    if ambiguous {
+        return Err(ambiguity());
+    }
+    Ok(Some(selected))
+}
+
 impl PlanResolver<'_> {
     pub(super) fn resolve_expression_attribute(
         &self,
@@ -331,18 +361,17 @@ impl PlanResolver<'_> {
         for (qualifier, root, _) in
             Self::generate_qualified_nested_field_candidates(name.parts()).rev()
         {
-            let mut origins = self
+            // Bound references compare original field identities across aliases.
+            let fields = self
                 .matching_root_fields(schema, qualifier.as_ref(), root.as_ref(), None, state)
-                .map(|(_, _, info)| info.origin());
-            let Some(first) = origins.next() else {
-                continue;
-            };
-            if origins.any(|origin| origin != first) {
-                return Err(PlanError::analysis(format!(
-                    "ambiguous attribute: {name:?}"
-                )));
+                .map(|(_, field, info)| (None, field, info));
+            if unique_root_field(fields, || {
+                PlanError::analysis(format!("ambiguous attribute: {name:?}"))
+            })?
+            .is_some()
+            {
+                break;
             }
-            break;
         }
         Ok(())
     }
@@ -356,7 +385,7 @@ impl PlanResolver<'_> {
         root: &'a str,
         plan_id: Option<i64>,
         state: &'a PlanResolverState,
-    ) -> impl Iterator<Item = (Option<&'a TableReference>, &'a FieldRef, &'a FieldInfo)> {
+    ) -> impl Iterator<Item = RootField<'a>> {
         schema.iter().filter_map(move |(field_qualifier, field)| {
             if !qualifier_matches(
                 qualifier,
@@ -392,41 +421,33 @@ impl PlanResolver<'_> {
             // unsupported: a matching root still shadows less-qualified roots.
             // Spark resolves lateral aliases before file-source metadata, but
             // after ordinary input fields and connector metadata (e.g. _pos).
-            let mut fields = self
+            let fields = self
                 .matching_root_fields(schema, q.as_ref(), root.as_ref(), plan_id, state)
                 .filter(|(_, _, info)| {
                     if metadata_only {
                         return info.is_metadata();
                     }
-                    !info.projects_metadata()
-                        || q.is_some()
-                        || plan_id.is_some()
-                        || !state.get_lateral_projections().iter().any(|expr| {
-                            matches!(expr.name.as_slice(), [alias]
-                                if self.merge_name_key(alias) == self.merge_name_key(root.as_ref()))
-                        })
+                    if !info.projects_metadata() || q.is_some() || plan_id.is_some() {
+                        return true;
+                    }
+                    // Spark recovers unqualified file-source metadata only
+                    // after lateral aliases and visible outer attributes.
+                    !state.get_lateral_projections().iter().any(|expr| {
+                        matches!(expr.name.as_slice(), [alias]
+                            if self.merge_name_key(alias) == self.merge_name_key(root.as_ref()))
+                    }) && !state.get_outer_query_schema().is_some_and(|outer| {
+                        self.matching_root_fields(outer, None, root.as_ref(), None, state)
+                            .any(|(_, field, info)| {
+                                !info.is_hidden() || state.bound_metadata.contains(field.name())
+                            })
+                    })
                 });
-            let Some((mut qualifier, mut field, mut info)) = fields.next() else {
+            let Some((qualifier, field, _)) = unique_root_field(fields, || {
+                PlanError::analysis(format!("ambiguous attribute: {name:?}"))
+            })?
+            else {
                 continue;
             };
-            // A user column shadows even an ambiguous metadata reference. Attributes
-            // repeated by identity projections still count as a single candidate.
-            let mut ambiguous = false;
-            for (other_q, other_field, other) in fields {
-                if info.is_metadata() && !other.is_metadata() {
-                    (qualifier, field, info) = (other_q, other_field, other);
-                    ambiguous = false;
-                } else if info.is_metadata() == other.is_metadata()
-                    && (other_q != qualifier || other.origin() != info.origin())
-                {
-                    ambiguous = true;
-                }
-            }
-            if ambiguous {
-                return Err(PlanError::AnalysisError(format!(
-                    "ambiguous attribute: {name:?}"
-                )));
-            }
             return match self.resolve_potentially_nested_field(
                 col((qualifier, field)),
                 field.data_type(),
@@ -550,21 +571,22 @@ impl PlanResolver<'_> {
     ) -> PlanResult<Option<(String, expr::Expr)>> {
         for (q, root, inner) in Self::generate_qualified_nested_field_candidates(name.parts()).rev()
         {
-            // File-source metadata cannot be recovered by a FROM-less
-            // subquery. Connector columns are ordinary outer attributes.
-            let mut fields = self
+            // A FROM-less subquery can see file-source metadata only if a
+            // child has already bound it. Connector columns are ordinary
+            // outer attributes.
+            let fields = self
                 .matching_root_fields(schema, q.as_ref(), root.as_ref(), None, state)
-                .filter(|(_, _, info)| has_local_input || !info.projects_metadata());
-            let Some((qualifier, field, info)) = fields.next() else {
+                .filter(|(_, field, info)| {
+                    has_local_input
+                        || !info.projects_metadata()
+                        || state.bound_metadata.contains(field.name())
+                });
+            let Some((qualifier, field, _)) = unique_root_field(fields, || {
+                PlanError::analysis(format!("ambiguous outer attribute: {name:?}"))
+            })?
+            else {
                 continue;
             };
-            if fields.any(|(other_qualifier, _, other)| {
-                other_qualifier != qualifier || other.origin() != info.origin()
-            }) {
-                return Err(PlanError::analysis(format!(
-                    "ambiguous outer attribute: {name:?}"
-                )));
-            }
             let outer = expr::Expr::OuterReferenceColumn(
                 field.clone(),
                 Column::new(qualifier.cloned(), field.name()),

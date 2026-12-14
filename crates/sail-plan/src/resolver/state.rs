@@ -319,6 +319,9 @@ pub(super) struct PlanResolverState {
     next_id: usize,
     next_lateral_id: usize,
     pub metadata_references: Vec<spec::ObjectName>,
+    pub has_metadata_distinct: bool,
+    /// Metadata fields already referenced by a resolved child operator.
+    pub bound_metadata: HashSet<String>,
     next_origin: usize,
     /// Multipart relation names represented by opaque DataFusion qualifiers.
     relation_names: HashMap<TableReference, Vec<String>>,
@@ -393,6 +396,8 @@ impl PlanResolverState {
             next_id: 0,
             next_lateral_id: 0,
             metadata_references: vec![],
+            has_metadata_distinct: false,
+            bound_metadata: HashSet::new(),
             next_origin: 0,
             relation_names: HashMap::new(),
             fields: HashMap::new(),
