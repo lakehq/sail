@@ -50,7 +50,13 @@ fn resolve_storage_directory(
         return Ok(None);
     }
 
-    let normalized_path = raw.replace('\\', "/");
+    // A backslash can be part of a Unix metadata directory name. Preserve it
+    // when converting filesystem paths to URLs, including relative paths.
+    let normalized_path = if kind == "metadata" && cfg!(unix) {
+        raw.to_owned()
+    } else {
+        raw.replace('\\', "/")
+    };
     let mut resolved_url = match (
         crate::utils::parse_absolute_url(raw),
         crate::utils::file_url_from_absolute_path(&normalized_path),
@@ -61,7 +67,7 @@ fn resolve_storage_directory(
             // Relative paths refer to literal names under the Hadoop table root.
             let mut root = table_url.clone();
             root.set_path(&table_url.path().replace('%', "%25"));
-            root.join(&normalized_path.replace('%', "%25"))
+            root.join(&normalized_path.replace('%', "%25").replace('\\', "%5C"))
                 .map_err(|error| {
                     DataFusionError::Plan(format!("Invalid Iceberg metadata path: {error}"))
                 })?

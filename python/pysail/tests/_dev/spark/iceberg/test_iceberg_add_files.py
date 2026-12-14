@@ -1,6 +1,7 @@
 # [CREDIT]: https://github.com/apache/iceberg/blob/6976e020b894f6a6777704df2b8c4458cb291ae9/spark/v4.0/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestAddFilesProcedure.java#L84
 # ruff: noqa: S608
 import hashlib
+import os
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -85,16 +86,18 @@ def test_add_files_protects_source_directory(spark, tmp_path):
 
 
 @pytest.mark.parametrize("procedure", ["snapshot", "add_files"])
-@pytest.mark.parametrize("symlink", [False, True])
+@pytest.mark.parametrize(
+    "symlink",
+    [None, "archive", pytest.param(r"archive\link", marks=pytest.mark.skipif(os.name == "nt", reason="Unix filename"))],
+)
 def test_import_protects_nested_catalog_directories(spark, tmp_path, procedure, symlink):
     source = tmp_path / "source"
     source.mkdir()
     pq.write_table(pa.table({"id": [1]}), source / "part.parquet")
-    nested = source / "archive"
-    metadata = tmp_path / "external" if symlink else nested
+    metadata = tmp_path / "external" if symlink else source / "archive"
     metadata.mkdir()
     if symlink:
-        nested.symlink_to(metadata, target_is_directory=True)
+        (source / symlink).symlink_to(metadata, target_is_directory=True)
     dest = (tmp_path / "dest").as_uri()
     spark.sql(f"CREATE TABLE src (id BIGINT) USING parquet LOCATION '{source.as_uri()}'")
     try:

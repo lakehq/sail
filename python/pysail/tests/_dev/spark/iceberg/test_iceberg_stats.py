@@ -2,6 +2,7 @@
 # ruff: noqa: S608
 
 import json
+import os
 import struct
 
 import pyarrow as pa
@@ -330,7 +331,14 @@ def test_invalid_metadata_directory_is_rejected_before_publication(spark, tmp_pa
         spark.sql("DROP TABLE IF EXISTS invalid_directory")
 
 
-@pytest.mark.parametrize("directory", ["stats files", "stats%20files"])
+@pytest.mark.parametrize(
+    "directory",
+    [
+        "stats files",
+        "stats%20files",
+        pytest.param(r"stats\files", marks=pytest.mark.skipif(os.name == "nt", reason="Unix filename")),
+    ],
+)
 @pytest.mark.parametrize("relative", [True, False])
 def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory, relative):
     name = "avro_partition_stats"

@@ -359,7 +359,12 @@ impl AddFiles {
                         {
                             let mut child_url = source_url.clone();
                             child_url
-                                .set_path(&format!("/{}/", child.as_ref().replace('%', "%25")));
+                                .path_segments_mut()
+                                .map_err(|()| {
+                                    DataFusionError::Plan(format!("Invalid file URL: {source_url}"))
+                                })?
+                                .clear()
+                                .extend(child.parts());
                             check_directory(&child_url)?;
                         } else if !import_child {
                             continue;
