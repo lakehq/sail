@@ -22,20 +22,18 @@ impl PlanResolver<'_> {
         qualifier: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        // Connector metadata survives a chain of DataFrame projections,
-        // but an alias on such a projection starts a new relation (SPARK-34923).
-        let projected = matches!(
+        // Connector metadata only crosses an alias of a leaf relation or another
+        // alias; aliasing any other operator starts a new relation (SPARK-34923).
+        let strips_connector_metadata = !matches!(
             input.node,
-            spec::QueryNode::Project { .. }
-                | spec::QueryNode::WithColumns { .. }
-                | spec::QueryNode::WithColumnsRenamed { .. }
-                | spec::QueryNode::ToDf { .. }
-                | spec::QueryNode::Drop { .. }
+            spec::QueryNode::Read { .. }
+                | spec::QueryNode::SubqueryAlias { .. }
+                | spec::QueryNode::TableAlias { .. }
         );
         let input = self
             .resolve_query_plan_with_hidden_fields(input, state)
             .await?;
-        let input = if projected {
+        let input = if strips_connector_metadata {
             let columns = input.schema().columns();
             let fields: Vec<_> = columns
                 .into_iter()

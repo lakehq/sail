@@ -302,12 +302,18 @@ def test_metadata_across_dataframe_projections(spark, lake_table):
     assert frame.drop("missing").select("id", field).orderBy("id").collect() == expected
     assert frame.alias("q").select("q.id", f"q.{field}").orderBy("id").collect() == expected
     projected = frame.select("id").alias("q")
+    filtered_projected = frame.select("id").filter("id > 0").alias("q")
+    filtered = frame.filter("id > 0").alias("q")
+    ordered = frame.orderBy("id").alias("q")
+    limited = frame.limit(2).alias("q")
     if fmt == "iceberg":
-        # SPARK-34923. Connector metadata does not cross an alias of a projection.
-        with pytest.raises(Exception, match="cannot resolve attribute"):
-            projected.select("q._pos").collect()
+        # SPARK-34923. Connector metadata does not cross an alias of a non-relation operator.
+        for candidate in (projected, filtered_projected, filtered, ordered, limited):
+            with pytest.raises(Exception, match="cannot resolve attribute"):
+                candidate.select("q._pos").collect()
     else:
-        assert projected.select("q.id", "q._metadata.file_size").orderBy("id").collect() == expected
+        for candidate in (projected, filtered_projected, filtered, ordered, limited):
+            assert candidate.select("q.id", "q._metadata.file_size").orderBy("id").collect() == expected
 
 
 def test_metadata_distinct(spark, lake_table):
@@ -511,3 +517,39 @@ def test_iceberg_avro_ignores_unused_metadata_hint(spark, tmp_path):
             spark.sql("SELECT id, _pos FROM iceberg_avro_meta").collect()
     finally:
         spark.sql("DROP TABLE IF EXISTS iceberg_avro_meta").collect()
+
+
+def test_metadata_column_api(spark, lake_table):
+    fmt, _ = lake_table
+    frame = spark.table("hidden_columns")
+    if not hasattr(frame, "metadataColumn"):
+        pytest.skip("PySpark client does not support DataFrame.metadataColumn")
+
+    if fmt == "iceberg":
+        expected = spark.sql("SELECT id, _pos FROM hidden_columns ORDER BY id").collect()
+        assert frame.select("id", frame.metadataColumn("_pos")).orderBy("id").collect() == expected
+        aliased = frame.alias("a")
+        assert aliased.select("a.id", aliased.metadataColumn("_pos")).orderBy("id").collect() == expected
+        shadowed = frame.withColumn("_pos", f.lit(99))
+        assert shadowed.select(
+            "id",
+            f.col("_pos").alias("user_pos"),
+            shadowed.metadataColumn("_pos").alias("meta_pos"),
+        ).orderBy("id").collect() == [(row[0], 99, row[1]) for row in expected]
+    else:
+        expected = spark.sql("SELECT id, _metadata.file_name FROM hidden_columns ORDER BY id").collect()
+        assert (
+            frame.select("id", frame.metadataColumn("_metadata").getField("file_name")).orderBy("id").collect()
+            == expected
+        )
+        aliased = frame.alias("a")
+        assert (
+            aliased.select("a.id", aliased.metadataColumn("_metadata").getField("file_name")).orderBy("id").collect()
+            == expected
+        )
+        shadowed = frame.withColumn("_metadata", f.lit("user"))
+        assert shadowed.select(
+            "id",
+            f.col("_metadata").alias("user_meta"),
+            shadowed.metadataColumn("_metadata").getField("file_name").alias("meta_file"),
+        ).orderBy("id").collect() == [(row[0], "user", row[1]) for row in expected]
