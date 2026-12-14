@@ -490,7 +490,7 @@ def test_iceberg_merge_schema_evolution_nested_assignment(spark, tmp_path, mode)
 def test_iceberg_merge_schema_evolution_collection_structs(spark, tmp_path, mode):
     name = "iceberg_merge_collection_structs"
     setting = "spark.sql.mergeNestedTypeCoercion.enabled"
-    original = spark.conf.get(setting)
+    original = spark.conf.get(setting, "false")
     try:
         spark.conf.set(setting, "true")
         spark.sql(f"""
@@ -612,7 +612,7 @@ def test_iceberg_merge_schema_evolution_cannot_omit_required_replacement_fields(
 ):
     name = "iceberg_merge_required_replacement"
     setting = "spark.sql.mergeNestedTypeCoercion.enabled"
-    original = spark.conf.get(setting)
+    original = spark.conf.get(setting, "false")
     try:
         spark.conf.set(setting, "true")
         spark.sql(f"CREATE TABLE {name} (id INT, v {target}) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
@@ -716,7 +716,7 @@ def test_iceberg_merge_schema_evolution_nested_conditions_and_sibling_updates(sp
 def test_iceberg_merge_schema_evolution_requires_nested_coercion(spark, tmp_path, action, source_id, expected):
     name = "iceberg_merge_nested_coercion"
     setting = "spark.sql.mergeNestedTypeCoercion.enabled"
-    original = spark.conf.get(setting)
+    original = spark.conf.get(setting, "false")
     try:
         spark.sql(f"CREATE TABLE {name} (id INT, v STRUCT<a:INT,b:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
         spark.sql("INSERT INTO iceberg_merge_nested_coercion VALUES (1, named_struct('a',1,'b',8))")
@@ -929,7 +929,7 @@ def test_iceberg_merge_schema_evolution_checks_supplied_required_children_at_run
 def test_iceberg_merge_schema_evolution_expands_required_struct_only_for_update_star(spark, tmp_path):
     name = "iceberg_merge_required_struct"
     setting = "spark.sql.mergeNestedTypeCoercion.enabled"
-    original = spark.conf.get(setting)
+    original = spark.conf.get(setting, "false")
     try:
         spark.sql(
             f"CREATE TABLE {name} (id INT, v STRUCT<x:INT> NOT NULL) USING iceberg LOCATION '{_uri_sql(tmp_path)}'"
@@ -956,7 +956,7 @@ def test_iceberg_merge_schema_evolution_expands_required_struct_only_for_update_
 def test_iceberg_merge_schema_evolution_aligns_map_keys_while_evolving_values(spark, tmp_path):
     name = "iceberg_merge_map_key"
     setting = "spark.sql.mergeNestedTypeCoercion.enabled"
-    original = spark.conf.get(setting)
+    original = spark.conf.get(setting, "false")
     try:
         spark.conf.set(setting, "true")
         spark.sql(f"""
@@ -984,7 +984,7 @@ def test_iceberg_merge_schema_evolution_aligns_map_keys_while_evolving_values(sp
 def test_iceberg_merge_schema_evolution_preserves_required_siblings(spark, tmp_path, assignment):
     name = "iceberg_merge_required_sibling"
     setting = "spark.sql.mergeNestedTypeCoercion.enabled"
-    original = spark.conf.get(setting)
+    original = spark.conf.get(setting, "false")
     try:
         spark.conf.set(setting, "true")
         spark.sql(
@@ -1085,7 +1085,7 @@ def test_iceberg_merge_schema_evolution_new_struct_target_only_assignments(spark
 def test_iceberg_merge_schema_evolution_untyped_null_struct_stars(spark, tmp_path, coercion, row_id, actions):
     name = "iceberg_merge_null_struct_stars"
     setting = "spark.sql.mergeNestedTypeCoercion.enabled"
-    original = spark.conf.get(setting)
+    original = spark.conf.get(setting, "false")
     try:
         spark.conf.set(setting, coercion)
         spark.sql(f"CREATE TABLE {name} (id INT, v STRUCT<a:INT>) USING iceberg LOCATION '{_uri_sql(tmp_path)}'")
@@ -1439,7 +1439,7 @@ def test_iceberg_merge_schema_evolution_checks_ambiguous_star_columns(spark, tmp
 def test_iceberg_merge_schema_evolution_preserves_target_fields_for_null_struct(spark, tmp_path, mode):
     name = "iceberg_merge_null_struct"
     setting = "spark.sql.mergeNestedTypeCoercion.enabled"
-    original = spark.conf.get(setting)
+    original = spark.conf.get(setting, "false")
     try:
         spark.conf.set(setting, "true")
         spark.sql(f"""
@@ -1574,7 +1574,7 @@ def test_iceberg_merge_with_schema_evolution_nested_struct_and_type_widening(spa
 
     _drop_table(spark, table_name)
     setting = "spark.sql.mergeNestedTypeCoercion.enabled"
-    original = spark.conf.get(setting)
+    original = spark.conf.get(setting, "false")
     try:
         spark.conf.set(setting, "true")
         spark.sql(

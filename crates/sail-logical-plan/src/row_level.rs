@@ -6,7 +6,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use datafusion::functions::core::expr_ext::FieldAccessor;
-use datafusion_common::arrow::datatypes::{DataType, Field, Metadata};
+use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef, Metadata};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, plan_err,
@@ -18,6 +18,7 @@ use datafusion_expr::{
 };
 use educe::Educe;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::column_features::ColumnFeatureKey;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     DeltaCheckConstraintExpr, MergeIntoOptions, OPERATION_COLUMN, OptionLayer, RowLevelCommand,
@@ -25,6 +26,7 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::schema::nullable_query_field;
+use sail_common_datafusion::schema_evolution::FIELD_DEFAULT_METADATA_KEY;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
@@ -381,6 +383,56 @@ fn widen_row_level_primitive_type(
     }
 }
 
+/// Prepares a newly added evolved field from a source field: recursively
+/// widens nullability and strips source-owned field IDs and defaults while
+/// preserving logical-type annotations.
+pub fn evolved_new_field(field: &Field) -> Field {
+    strip_source_owned_metadata(&nullable_query_field(field))
+}
+
+fn strip_source_owned_metadata(field: &Field) -> Field {
+    let data_type = strip_source_owned_data_type_metadata(field.data_type());
+    let mut metadata = field.metadata().clone();
+    metadata.remove("PARQUET:field_id");
+    metadata.remove("iceberg.field.initial-default");
+    metadata.remove("iceberg.field.write-default");
+    metadata.remove(FIELD_DEFAULT_METADATA_KEY);
+    metadata.remove(ColumnFeatureKey::CurrentDefault.as_str());
+    metadata.remove(ColumnFeatureKey::CurrentDefaultValue.as_str());
+    field
+        .clone()
+        .with_data_type(data_type)
+        .with_metadata(metadata)
+}
+
+fn strip_source_owned_data_type_metadata(data_type: &DataType) -> DataType {
+    let child = |field: &FieldRef| Arc::new(strip_source_owned_metadata(field));
+    match data_type {
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(child).collect()),
+        DataType::List(value) => DataType::List(child(value)),
+        DataType::LargeList(value) => DataType::LargeList(child(value)),
+        DataType::FixedSizeList(value, size) => DataType::FixedSizeList(child(value), *size),
+        DataType::ListView(value) => DataType::ListView(child(value)),
+        DataType::LargeListView(value) => DataType::LargeListView(child(value)),
+        DataType::Map(entries, sorted) => DataType::Map(child(entries), *sorted),
+        DataType::Dictionary(key, value) => DataType::Dictionary(
+            key.clone(),
+            Box::new(strip_source_owned_data_type_metadata(value)),
+        ),
+        DataType::RunEndEncoded(run_ends, values) => {
+            DataType::RunEndEncoded(Arc::clone(run_ends), child(values))
+        }
+        DataType::Union(fields, mode) => DataType::Union(
+            fields
+                .iter()
+                .map(|(id, field)| (id, child(field)))
+                .collect(),
+            *mode,
+        ),
+        other => other.clone(),
+    }
+}
+
 fn evolve_row_level_data_type(
     target_type: &DataType,
     source_type: &DataType,
@@ -415,7 +467,7 @@ fn evolve_row_level_data_type(
                     // Spark makes newly added Iceberg fields nullable recursively.
                     // Existing fields retain their declared nullability.
                     evolved_fields.push(if widen_types {
-                        nullable_query_field(source_child)
+                        evolved_new_field(source_child)
                     } else {
                         source_child.as_ref().clone().with_nullable(true)
                     });

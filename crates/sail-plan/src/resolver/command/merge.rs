@@ -17,7 +17,6 @@ use sail_common_datafusion::datasource::{DataSourceRegistry, MergeInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::RowLevelOperation;
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_common_datafusion::schema::nullable_query_field;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_plan::merge::{
     MergeAssignment, MergeIntoOptions, MergeMatchedAction, MergeMatchedClause,
@@ -25,7 +24,7 @@ use sail_logical_plan::merge::{
     MergeNotMatchedByTargetClause,
 };
 use sail_logical_plan::row_level::{
-    StructFieldAlignment, align_row_level_value, evolve_row_level_field,
+    StructFieldAlignment, align_row_level_value, evolve_row_level_field, evolved_new_field,
 };
 use sail_sql_analyzer::expression::expr_with_default_column_values;
 
@@ -1116,7 +1115,7 @@ impl PlanResolver<'_> {
             }
             *field = evolve_row_level_field(field, &candidate, self.config.case_sensitive, true)?;
         } else {
-            fields.push(nullable_query_field(&candidate));
+            fields.push(evolved_new_field(&candidate));
         }
         Ok(())
     }
@@ -1617,7 +1616,7 @@ impl PlanResolver<'_> {
                     .any(|target| self.merge_names_equal(target.name(), name))
                 {
                     let added = if widen_types {
-                        nullable_query_field(field)
+                        evolved_new_field(field)
                     } else {
                         field.as_ref().clone().with_nullable(true)
                     };

@@ -1266,3 +1266,117 @@ async fn test_iceberg_merge_with_schema_evolution_rhs_references_added_column() 
     assert!(extras.is_null(1));
     Ok(())
 }
+
+#[tokio::test]
+async fn test_iceberg_merge_with_schema_evolution_strips_source_nested_defaults() -> TestResult {
+    let ctx = create_test_session()?;
+    let tmp = TempDir::new()?;
+    let table_dir = tmp.path().join("tbl_strip_nested_defaults");
+    let location = format!("file://{}", table_dir.display());
+
+    execute_sql(
+        &ctx,
+        &format!(
+            "CREATE TABLE t (id INT, v STRUCT<a: INT>) USING iceberg \
+             LOCATION '{location}' \
+             TBLPROPERTIES ('format-version' = '3', 'write.merge.mode' = 'merge-on-read')"
+        ),
+    )
+    .await?;
+    execute_sql(
+        &ctx,
+        "INSERT INTO t VALUES (1, named_struct('a', 10)), (2, named_struct('a', 20))",
+    )
+    .await?;
+
+    let b_field = Field::new("b", DataType::Int32, true).with_metadata(HashMap::from([
+        ("iceberg.field.initial-default".to_string(), "7".to_string()),
+        ("iceberg.field.write-default".to_string(), "7".to_string()),
+        ("PARQUET:field_id".to_string(), "888".to_string()),
+    ]));
+    let a_field = Field::new("a", DataType::Int32, true);
+    let struct_fields: Fields = vec![a_field, b_field].into();
+    let src_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("v", DataType::Struct(struct_fields.clone()), true),
+    ]));
+    let src_batch = RecordBatch::try_new(
+        Arc::clone(&src_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StructArray::try_new(
+                struct_fields,
+                vec![
+                    Arc::new(Int32Array::from(vec![11])),
+                    Arc::new(Int32Array::from(vec![99])),
+                ],
+                None,
+            )?),
+        ],
+    )?;
+    let mem_table = Arc::new(MemTable::try_new(src_schema, vec![vec![src_batch]])?);
+    let src_plan = LogicalPlanBuilder::scan("src", provider_as_source(mem_table), None)?.build()?;
+    ctx.extension::<CatalogManager>()?
+        .create_temporary_view(
+            "src",
+            CreateTemporaryViewOptions {
+                input: Arc::new(src_plan),
+                columns: vec![],
+                if_not_exists: false,
+                replace: true,
+                comment: None,
+                properties: vec![],
+                source: None,
+            },
+        )
+        .await?;
+
+    execute_sql(
+        &ctx,
+        "MERGE WITH SCHEMA EVOLUTION INTO t \
+         USING src AS s ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET *",
+    )
+    .await?;
+
+    let meta = latest_metadata(&table_dir)?;
+    let schema = meta.current_schema().expect("current schema");
+    let v_field = schema.field_by_name("v").expect("v field");
+    let Type::Struct(v_struct) = v_field.field_type.as_ref() else {
+        return Err(format!("expected struct type for v, got {:?}", v_field.field_type).into());
+    };
+    let b_iceberg = v_struct
+        .fields()
+        .iter()
+        .find(|f| f.name == "b")
+        .expect("b field added to v");
+    assert!(
+        b_iceberg.initial_default.is_none(),
+        "source initial-default must not be inherited by newly added nested field"
+    );
+    assert!(
+        b_iceberg.write_default.is_none(),
+        "source write-default must not be inherited by newly added nested field"
+    );
+    assert_ne!(b_iceberg.id, 888);
+
+    let batches = execute_sql(&ctx, "SELECT id, v FROM t ORDER BY id").await?;
+    let batch = concat_batches_or_empty(&batches)?;
+    let v_arr = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("v");
+    let b_arr = v_arr
+        .column_by_name("b")
+        .expect("b")
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("b");
+    assert_eq!(b_arr.value(0), 99);
+    assert!(
+        b_arr.is_null(1),
+        "untouched row must read NULL rather than source default 7"
+    );
+    Ok(())
+}
