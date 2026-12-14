@@ -86,25 +86,22 @@ fn prefetch_byte_stream(
             let _ = tx.send(Ok(buf.freeze())).await;
         }
     });
-    stream::unfold(
-        (rx, Some(producer)),
-        |(mut rx, mut producer)| async move {
-            match rx.recv().await {
-                Some(item) => Some((item, (rx, producer))),
-                None => {
-                    if let Some(handle) = producer.take()
-                        && let Err(err) = handle.join().await
-                    {
-                        return Some((
-                            Err(DataFusionError::ExecutionJoin(Box::new(err))),
-                            (rx, None),
-                        ));
-                    }
-                    None
+    stream::unfold((rx, Some(producer)), |(mut rx, mut producer)| async move {
+        match rx.recv().await {
+            Some(item) => Some((item, (rx, producer))),
+            None => {
+                if let Some(handle) = producer.take()
+                    && let Err(err) = handle.join().await
+                {
+                    return Some((
+                        Err(DataFusionError::ExecutionJoin(Box::new(err))),
+                        (rx, None),
+                    ));
                 }
+                None
             }
-        },
-    )
+        }
+    })
     .boxed()
 }
 
@@ -216,6 +213,15 @@ impl CsvSource {
 
     pub fn with_csv_options(mut self, options: CsvOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    pub fn eq_filters(&self) -> &[(usize, Vec<u8>)] {
+        &self.eq_filters
+    }
+
+    pub fn with_eq_filters(mut self, eq_filters: Vec<(usize, Vec<u8>)>) -> Self {
+        self.eq_filters = eq_filters;
         self
     }
 

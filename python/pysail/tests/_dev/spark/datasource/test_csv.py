@@ -907,6 +907,10 @@ def test_csv_write_preserves_input_sort(spark, tmp_path, mode):
     assert count == size
 
 
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="JVM Spark caches InMemoryFileIndex metadata on temp views until an explicit REFRESH",
+)
 def test_single_file_temp_view_observes_updated_content(spark, tmp_path):
     csv_file = tmp_path / "single.csv"
     csv_file.write_text("", encoding="utf-8")

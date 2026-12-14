@@ -551,13 +551,13 @@ impl ScalarUDFImpl for Timestamp {
                                             safe,
                                         )
                                     }
-                                    ScalarFormat::Omitted => self
-                                        .parser
-                                        .string_to_microseconds_with_zone(
+                                    ScalarFormat::Omitted => {
+                                        self.parser.string_to_microseconds_with_zone(
                                             value,
                                             default_zone.as_ref(),
                                             safe,
-                                        ),
+                                        )
+                                    }
                                     ScalarFormat::Null => Ok(None),
                                 })
                                 .transpose()

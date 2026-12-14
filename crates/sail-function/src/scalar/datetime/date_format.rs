@@ -225,10 +225,7 @@ fn null_string_array(len: usize) -> ColumnarValue {
 }
 
 /// Parse a timestamp string to microseconds since epoch.
-fn parse_timestamp_string(
-    value: &str,
-    default_zone: Option<&SparkZone>,
-) -> Result<Option<i64>> {
+fn parse_timestamp_string(value: &str, default_zone: Option<&SparkZone>) -> Result<Option<i64>> {
     let parsed = parse_timestamp(value).and_then(|x| x.into_naive());
     let (datetime, parsed_timezone) = match parsed {
         Ok(v) => v,
@@ -490,14 +487,8 @@ fn format_timestamp_values<'v, 'f>(
         .map(|(value, format)| match (value, format) {
             (Some(value), Some(format)) => {
                 let format = get_or_parse_format(cache, format)?;
-                format_timestamp_value_with_zone(
-                    value,
-                    time_unit,
-                    tz,
-                    parsed_zone.as_ref(),
-                    format,
-                )
-                .map(Some)
+                format_timestamp_value_with_zone(value, time_unit, tz, parsed_zone.as_ref(), format)
+                    .map(Some)
             }
             _ => Ok(None),
         })

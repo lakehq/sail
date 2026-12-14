@@ -971,7 +971,10 @@ async fn resolve_read_urls_with_syntax(
                         && !url.is_collection()
                     {
                         metas.push((
-                            (url.object_store().as_str().to_string(), url.prefix().clone()),
+                            (
+                                url.object_store().as_str().to_string(),
+                                url.prefix().clone(),
+                            ),
                             meta,
                         ));
                     }

@@ -33,8 +33,11 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
     // List each path with the same options once, even when a scan is repeated.
     let mut listed = HashSet::new();
 
-    let meta_fetch_concurrency: usize =
-        state.config_options().execution.meta_fetch_concurrency.into();
+    let meta_fetch_concurrency: usize = state
+        .config_options()
+        .execution
+        .meta_fetch_concurrency
+        .into();
     let mut tasks = Vec::new();
 
     for (source, filters) in scans {
@@ -162,8 +165,5 @@ async fn list_input_tasks(
             },
         )
         .collect();
-    stream::iter(futs)
-        .buffered(concurrency)
-        .try_collect()
-        .await
+    stream::iter(futs).buffered(concurrency).try_collect().await
 }

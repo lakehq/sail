@@ -380,7 +380,7 @@ pub(super) async fn sample_listing_files<'a>(
 
     let meta_fetch_concurrency: usize =
         ctx.config_options().execution.meta_fetch_concurrency.into();
-    let listed_inputs: Vec<_> = futures::stream::iter(0..inputs.len())
+    let sampled_inputs: Vec<_> = futures::stream::iter(0..inputs.len())
         .map(|idx| async move {
             let roots = &inputs[idx];
             let Some(first) = roots.first() else {
@@ -389,31 +389,37 @@ pub(super) async fn sample_listing_files<'a>(
             // Glob alternatives from one input use the same object store.
             let first = &first.url;
             let store = ctx.runtime_env().object_store(first)?;
-            let mut per_root = Vec::with_capacity(roots.len());
-            let mut counted = 0usize;
+            let mut local_discovery = PartitionDiscovery::default();
+            let mut objects = Vec::new();
+            let mut direct = Vec::new();
+            let mut has_listed_file = false;
+            let mut has_direct_file = false;
+            let mut local_footer = None;
+            let mut local_direct_footer = None;
             'roots: for root in roots {
                 let url = &root.url;
-                let mut collected = Vec::new();
-                if !registered
+                let start = objects.len();
+                let mut alt_counts =
+                    (base_path.is_none() && !all_files && root.alternative_count() > 1)
+                        .then(|| vec![0usize; root.alternative_count()]);
+                let mut files: BoxStream<'_, Result<ObjectMeta>> = if !registered
                     && !root.has_alternatives()
                     && !url.is_collection()
-                    && let Some(meta) = resolved_metas
-                        .get(&(url.object_store().as_str().to_string(), url.prefix().clone()))
-                {
+                    && let Some(meta) = resolved_metas.get(&(
+                        url.object_store().as_str().to_string(),
+                        url.prefix().clone(),
+                    )) {
                     if root.selects(&meta.location, ignore_subdirectory)
                         && (!partition_directories_only
                             || in_partition_directories(url, &meta.location))
                         && !has_hidden_path_component(url, &meta.location)
                     {
-                        collected.push(meta.clone());
+                        let meta = meta.clone();
+                        futures::stream::once(async move { Ok(meta) }).boxed()
+                    } else {
+                        futures::stream::empty().boxed()
                     }
-                    per_root.push((root, collected));
-                    continue;
-                }
-                let mut alt_counts =
-                    (base_path.is_none() && !all_files && root.alternative_count() > 1)
-                        .then(|| vec![0usize; root.alternative_count()]);
-                let mut files = if registered {
+                } else if registered {
                     list_partition_files(url, store.as_ref(), None).await?
                 } else {
                     list_all_files(root, ctx, store.as_ref(), None, partition_directories_only)
@@ -423,168 +429,127 @@ pub(super) async fn sample_listing_files<'a>(
                     let selected = matches_path_glob_filter(path_glob_filter, &file.location);
                     let name = file.location.filename().unwrap_or_default();
                     let metadata_file = is_metadata_file(name);
-                    let parquet_summary = matches!(name, "_common_metadata" | "_metadata");
-                    let counts_toward_sample = selected
-                        && !((metadata_file
-                            && matches!(
-                                sampling,
-                                SchemaSampling::Sample | SchemaSampling::MultilineCsv
-                            ))
-                            || (!parquet_summary && file.size == 0))
-                        && !(sampling == SchemaSampling::SingleParquet
-                            || (sampling == SchemaSampling::SampleParquet && parquet_summary))
-                        && !(!parquet_summary
-                            && matches!(
-                                sampling,
-                                SchemaSampling::MergeParquet {
-                                    summaries_only: true
-                                }
-                            ));
-                    let done = if counts_toward_sample && base_path.is_none() && !all_files {
-                        if let Some(counts) = alt_counts.as_mut() {
-                            for (index, count) in counts.iter_mut().enumerate() {
-                                if *count < SAMPLE_SIZE
-                                    && root.alternative_matches(
-                                        index,
-                                        &file.location,
-                                        ignore_subdirectory,
-                                    )
-                                {
-                                    *count += 1;
-                                }
-                            }
-                            counts.iter().all(|&count| count >= SAMPLE_SIZE)
-                        } else {
-                            counted += 1;
-                            counted == SAMPLE_SIZE
-                        }
+                    let partitioned = if metadata_file {
+                        true
+                    } else if let Some(base) = base_path {
+                        // Even empty and filtered files participate in partition discovery.
+                        local_discovery.observe(url, &file.location, Some(base))?
                     } else {
-                        false
+                        if !recursive && !registered && selected && file.size > 0 {
+                            local_discovery.observe(url, &file.location, None)?;
+                        }
+                        true
                     };
-                    collected.push(file);
-                    if done {
-                        per_root.push((root, collected));
+                    if !selected {
+                        continue;
+                    }
+                    let direct_input = base_path.is_some() && is_direct_input(url, &file.location);
+                    has_listed_file |= partitioned;
+                    has_direct_file |= direct_input;
+                    // Spark excludes metadata prefixes from row scans and partition discovery.
+                    // Only the two exact filenames receive special treatment when choosing footers.
+                    let parquet_summary = matches!(name, "_common_metadata" | "_metadata");
+                    if (metadata_file
+                        && matches!(
+                            sampling,
+                            SchemaSampling::Sample | SchemaSampling::MultilineCsv
+                        ))
+                        || (!parquet_summary && file.size == 0)
+                    {
+                        continue;
+                    }
+                    if sampling == SchemaSampling::SingleParquet
+                        || (sampling == SchemaSampling::SampleParquet && parquet_summary)
+                    {
+                        if direct_input {
+                            keep_parquet_footer(&mut local_direct_footer, url, &store, &file);
+                        }
+                        keep_parquet_footer(&mut local_footer, url, &store, &file);
+                        continue;
+                    }
+                    if !parquet_summary
+                        && matches!(
+                            sampling,
+                            SchemaSampling::MergeParquet {
+                                summaries_only: true
+                            }
+                        )
+                    {
+                        continue;
+                    }
+                    if direct_input && (all_files || direct.len() < SAMPLE_SIZE) {
+                        direct.push(file.clone());
+                    }
+                    let sample_file = if all_files {
+                        true
+                    } else if let Some(counts) = alt_counts.as_mut() {
+                        let mut needed = false;
+                        for (index, count) in counts.iter_mut().enumerate() {
+                            if *count < SAMPLE_SIZE
+                                && root.alternative_matches(
+                                    index,
+                                    &file.location,
+                                    ignore_subdirectory,
+                                )
+                            {
+                                *count += 1;
+                                needed = true;
+                            }
+                        }
+                        needed
+                    } else {
+                        objects.len() < SAMPLE_SIZE
+                    };
+                    if (partitioned || all_files) && sample_file {
+                        objects.push(file);
+                    }
+                    if base_path.is_none()
+                        && !all_files
+                        && alt_counts
+                            .as_ref()
+                            .map_or(objects.len() == SAMPLE_SIZE, |counts| {
+                                counts.iter().all(|&count| count >= SAMPLE_SIZE)
+                            })
+                    {
                         break 'roots;
                     }
                 }
-                per_root.push((root, collected));
+                if directory_order && url.is_collection() {
+                    order_csv_directory_files(&mut objects, start, url.prefix());
+                }
             }
-            Ok(Some((first, store, per_root)))
+            Ok(Some((
+                ListingFileSample {
+                    url: first,
+                    store,
+                    objects,
+                    has_listed_file,
+                },
+                (direct, has_direct_file),
+                local_footer,
+                local_direct_footer,
+                local_discovery,
+            )))
         })
         .buffered(meta_fetch_concurrency)
         .try_collect()
         .await?;
 
-    for item in listed_inputs {
-        let Some((first, store, per_root)) = item else {
+    for item in sampled_inputs {
+        let Some((sample, direct_sample, local_footer, local_direct_footer, local_discovery)) =
+            item
+        else {
             continue;
         };
-        let mut objects = Vec::new();
-        let mut direct = Vec::new();
-        let mut has_listed_file = false;
-        let mut has_direct_file = false;
-        'roots: for (root, files) in per_root {
-            let url = &root.url;
-            let start = objects.len();
-            let mut alt_counts =
-                (base_path.is_none() && !all_files && root.alternative_count() > 1)
-                    .then(|| vec![0usize; root.alternative_count()]);
-            for file in files {
-                let selected = matches_path_glob_filter(path_glob_filter, &file.location);
-                let name = file.location.filename().unwrap_or_default();
-                let metadata_file = is_metadata_file(name);
-                let partitioned = if metadata_file {
-                    true
-                } else if let Some(base) = base_path {
-                    // Even empty and filtered files participate in partition discovery.
-                    discovery.observe(url, &file.location, Some(base))?
-                } else {
-                    if !recursive && !registered && selected && file.size > 0 {
-                        discovery.observe(url, &file.location, None)?;
-                    }
-                    true
-                };
-                if !selected {
-                    continue;
-                }
-                let direct_input = base_path.is_some() && is_direct_input(url, &file.location);
-                has_listed_file |= partitioned;
-                has_direct_file |= direct_input;
-                // Spark excludes metadata prefixes from row scans and partition discovery.
-                // Only the two exact filenames receive special treatment when choosing footers.
-                let parquet_summary = matches!(name, "_common_metadata" | "_metadata");
-                if (metadata_file
-                    && matches!(
-                        sampling,
-                        SchemaSampling::Sample | SchemaSampling::MultilineCsv
-                    ))
-                    || (!parquet_summary && file.size == 0)
-                {
-                    continue;
-                }
-                if sampling == SchemaSampling::SingleParquet
-                    || (sampling == SchemaSampling::SampleParquet && parquet_summary)
-                {
-                    if direct_input {
-                        keep_parquet_footer(&mut direct_footer, url, &store, &file);
-                    }
-                    keep_parquet_footer(&mut footer, url, &store, &file);
-                    continue;
-                }
-                if !parquet_summary
-                    && matches!(
-                        sampling,
-                        SchemaSampling::MergeParquet {
-                            summaries_only: true
-                        }
-                    )
-                {
-                    continue;
-                }
-                if direct_input && (all_files || direct.len() < SAMPLE_SIZE) {
-                    direct.push(file.clone());
-                }
-                let sample_file = if all_files {
-                    true
-                } else if let Some(counts) = alt_counts.as_mut() {
-                    let mut needed = false;
-                    for (index, count) in counts.iter_mut().enumerate() {
-                        if *count < SAMPLE_SIZE
-                            && root.alternative_matches(index, &file.location, ignore_subdirectory)
-                        {
-                            *count += 1;
-                            needed = true;
-                        }
-                    }
-                    needed
-                } else {
-                    objects.len() < SAMPLE_SIZE
-                };
-                if (partitioned || all_files) && sample_file {
-                    objects.push(file);
-                }
-                if base_path.is_none()
-                    && !all_files
-                    && alt_counts
-                        .as_ref()
-                        .map_or(objects.len() == SAMPLE_SIZE, |counts| {
-                            counts.iter().all(|&count| count >= SAMPLE_SIZE)
-                        })
-                {
-                    break 'roots;
-                }
-            }
-            if directory_order && url.is_collection() {
-                order_csv_directory_files(&mut objects, start, url.prefix());
-            }
+        discovery.merge(local_discovery, base_path)?;
+        if let Some((url, store, file)) = local_footer {
+            keep_parquet_footer(&mut footer, url, &store, &file);
         }
-        samples.push(ListingFileSample {
-            url: first,
-            store,
-            objects,
-            has_listed_file,
-        });
-        direct_samples.push((direct, has_direct_file));
+        if let Some((url, store, file)) = local_direct_footer {
+            keep_parquet_footer(&mut direct_footer, url, &store, &file);
+        }
+        samples.push(sample);
+        direct_samples.push(direct_sample);
     }
     if base_path.is_some() && !discovery.has_partitions() {
         for (sample, (direct, listed)) in samples.iter_mut().zip(direct_samples) {

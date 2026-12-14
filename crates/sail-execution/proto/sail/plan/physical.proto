@@ -881,9 +881,15 @@ message NdJsonExecNode {
   CompressionTypeVariant file_compression_type = 2;
 }
 
+message CsvEqFilter {
+  uint64 column_index = 1;
+  bytes value = 2;
+}
+
 message CsvExecNode {
   bytes base_config = 1;
   bytes options = 2;
+  repeated CsvEqFilter eq_filters = 3;
 }
 
 message PartitionedFileValidator {
