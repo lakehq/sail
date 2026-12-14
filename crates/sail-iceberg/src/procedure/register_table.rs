@@ -56,16 +56,7 @@ pub(super) async fn execute(
         return registration_output(schema, snapshot.as_ref().map(|s| (s.id, &s.summary)));
     }
 
-    // Preserve the catalog pointer verbatim. URL serialization would turn
-    // literal spaces in Hadoop paths into different object keys.
-    let (url, location) = if let Some(url) = parse_absolute_url(&metadata_file) {
-        (url, metadata_file)
-    } else if let Some(url) = file_url_from_absolute_path(&metadata_file) {
-        let location = crate::physical_plan::write_location::local_metadata_location(&url)?;
-        (url, location)
-    } else {
-        return plan_err!("metadata_file must be an absolute path or URL");
-    };
+    let (url, location) = registration_location(metadata_file)?;
     let store = get_object_store_from_context(ctx, &url)?;
     let bytes = load_metadata_file_bytes(&store, &location).await?;
     let metadata = TableMetadata::from_json(&bytes)
@@ -118,6 +109,31 @@ pub(super) async fn execute(
             .map_err(catalog_error)?;
     }
     Ok(output)
+}
+
+fn registration_location(metadata_file: String) -> Result<(url::Url, String)> {
+    // Preserve literal local Hadoop keys. For remote stores the metadata
+    // reader uses the URL-encoded key, so publish that same URL.
+    let (url, location) = if let Some(url) = parse_absolute_url(&metadata_file) {
+        let location = if url.scheme() == "file" {
+            metadata_file
+        } else {
+            url.to_string()
+        };
+        (url, location)
+    } else if let Some(url) = file_url_from_absolute_path(&metadata_file) {
+        let location = crate::physical_plan::write_location::local_metadata_location(&url)?;
+        (url, location)
+    } else {
+        return plan_err!("metadata_file must be an absolute path or URL");
+    };
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || (url.scheme() == "file" && location.contains(['?', '#']))
+    {
+        return plan_err!("Iceberg metadata_file cannot contain a query or fragment");
+    }
+    Ok((url, location))
 }
 
 fn registration_output(
@@ -186,4 +202,36 @@ fn registration_options(
         is_external: true,
         is_write_precondition: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::metadata_loader::metadata_location_to_object_path;
+
+    #[test]
+    fn registration_publishes_the_key_used_to_load_metadata() -> Result<()> {
+        for (input, expected) in [
+            (
+                "s3://bucket/old data/v1.metadata.json",
+                "s3://bucket/old%20data/v1.metadata.json",
+            ),
+            (
+                "file:///C:/old data/v1.metadata.json",
+                "file:///C:/old data/v1.metadata.json",
+            ),
+            (
+                "file:///C:/old%20data/v1.metadata.json",
+                "file:///C:/old%20data/v1.metadata.json",
+            ),
+        ] {
+            let (url, location) = registration_location(input.into())?;
+            assert_eq!(location, expected);
+            assert_eq!(
+                metadata_location_to_object_path(&location)?,
+                crate::io::literal_uri_path(&url, &location)?
+            );
+        }
+        Ok(())
+    }
 }

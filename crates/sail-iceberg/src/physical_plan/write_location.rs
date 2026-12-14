@@ -24,15 +24,24 @@ pub(crate) fn resolve_data_location_from_property_value(
     value: Option<&str>,
     table_url: &Url,
 ) -> Result<Option<Url>> {
-    resolve_storage_location_from_property_value("data", value, table_url, true, false)
+    let Some(url) = resolve_storage_directory("data", value, table_url)? else {
+        return Ok(None);
+    };
+    if sail_common_datafusion::catalog::canonical_storage_scheme(url.scheme())
+        != sail_common_datafusion::catalog::canonical_storage_scheme(table_url.scheme())
+        || url.authority() != table_url.authority()
+    {
+        return Err(DataFusionError::Plan(format!(
+            "Iceberg data path {url} must use the same object store as table location {table_url}"
+        )));
+    }
+    Ok(Some(url))
 }
 
-fn resolve_storage_location_from_property_value(
+fn resolve_storage_directory(
     kind: &str,
     value: Option<&str>,
     table_url: &Url,
-    allow_scheme_aliases: bool,
-    ignore_different_store: bool,
 ) -> Result<Option<Url>> {
     let Some(raw) = value.map(str::trim) else {
         return Ok(None);
@@ -62,39 +71,57 @@ fn resolve_storage_location_from_property_value(
         })?,
     };
 
-    let schemes_are_compatible = if allow_scheme_aliases {
-        sail_common_datafusion::catalog::canonical_storage_scheme(resolved_url.scheme())
-            == sail_common_datafusion::catalog::canonical_storage_scheme(table_url.scheme())
-    } else {
-        resolved_url.scheme() == table_url.scheme()
-    };
-    if !schemes_are_compatible || resolved_url.authority() != table_url.authority() {
-        if ignore_different_store {
-            return Ok(None);
-        }
-        return Err(DataFusionError::Plan(format!(
-            "Iceberg {kind} path {resolved_url} must use the same object store as table location \
-             {table_url}"
-        )));
-    }
-
     if !resolved_url.path().ends_with('/') {
         resolved_url.set_path(&format!("{}/", resolved_url.path()));
     }
     Ok(Some(resolved_url))
 }
 
+/// Statistics can use a different store. Resolve the directory before applying
+/// the store restrictions for metadata JSON and manifest files.
+pub(crate) fn resolve_metadata_directory(
+    properties: &HashMap<String, String>,
+    table_url: &Url,
+) -> Result<Option<Url>> {
+    let Some(directory) = resolve_storage_directory(
+        "metadata",
+        properties.get("write.metadata.path").map(String::as_str),
+        table_url,
+    )?
+    else {
+        return Ok(None);
+    };
+    // Joining a filename would discard a query or fragment. Local paths must
+    // also remain unambiguous after conversion to literal Iceberg paths.
+    if directory.query().is_some()
+        || directory.fragment().is_some()
+        || (directory.scheme() == "file"
+            && local_metadata_location(&directory)?.contains(['?', '#']))
+    {
+        return Err(DataFusionError::Plan(
+            "Iceberg write.metadata.path cannot contain a query or fragment".into(),
+        ));
+    }
+    Ok(Some(directory))
+}
+
+fn same_store(directory: &Url, table_url: &Url) -> bool {
+    directory.scheme() == table_url.scheme() && directory.authority() == table_url.authority()
+}
+
 pub(crate) fn resolve_metadata_location_from_properties(
     properties: &HashMap<String, String>,
     table_url: &Url,
 ) -> Result<Option<Url>> {
-    resolve_storage_location_from_property_value(
-        "metadata",
-        properties.get("write.metadata.path").map(String::as_str),
-        table_url,
-        false,
-        false,
-    )
+    let directory = resolve_metadata_directory(properties, table_url)?;
+    if let Some(url) = &directory
+        && !same_store(url, table_url)
+    {
+        return Err(DataFusionError::Plan(format!(
+            "Iceberg metadata path {url} must use the same object store as table location {table_url}"
+        )));
+    }
+    Ok(directory)
 }
 
 /// Resolves `write.metadata.path` when it resides in the same object store as `table_url`.
@@ -105,13 +132,7 @@ pub(crate) fn resolve_same_store_metadata_location_from_properties(
     properties: &HashMap<String, String>,
     table_url: &Url,
 ) -> Result<Option<Url>> {
-    resolve_storage_location_from_property_value(
-        "metadata",
-        properties.get("write.metadata.path").map(String::as_str),
-        table_url,
-        false,
-        true,
-    )
+    Ok(resolve_metadata_directory(properties, table_url)?.filter(|url| same_store(url, table_url)))
 }
 
 /// Convert a configured local URI to a Hadoop path once, when generating a new
@@ -334,6 +355,30 @@ mod tests {
             resolve_same_store_metadata_artifact(&external_prefix, &s3_table, "manifest-1.avro")?;
         assert_eq!(staging, "s3://bucket/shared-meta/manifest-1.avro");
         assert_eq!(uri, "s3://bucket/shared-meta/manifest-1.avro");
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_location_rejects_ambiguous_delimiters()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let table = Url::parse("file:///warehouse/items/")?;
+        for value in [
+            "archive#2026/meta",
+            "archive?2026/meta",
+            "file:///archive%232026/meta",
+            "file:///archive%3F2026/meta",
+            "/archive#2026/meta",
+            "file:///archive/meta?version=2",
+        ] {
+            let properties = HashMap::from([("write.metadata.path".into(), value.to_string())]);
+            assert!(
+                matches!(
+                    resolve_metadata_directory(&properties, &table),
+                    Err(DataFusionError::Plan(message)) if message.contains("query or fragment")
+                ),
+                "{value}"
+            );
+        }
         Ok(())
     }
 

@@ -316,16 +316,19 @@ def test_table_stats_variant_and_no_primitive_columns(spark, tmp_path):
 
 
 @pytest.mark.parametrize("directory", ["stats files", "stats%20files"])
-def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory):
+@pytest.mark.parametrize("relative", [True, False])
+def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory, relative):
     name = "avro_partition_stats"
-    path, metadata = tmp_path / "table", tmp_path / directory
+    path = tmp_path / "table"
+    metadata = (path if relative else tmp_path) / directory
+    configured = directory if relative else str(metadata)
     spark.sql(
         f"CREATE TABLE {name} (id INT, p INT) USING iceberg PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(path))}'"
     )
     try:
         spark.sql(f"INSERT INTO {name} VALUES (1,10),(2,10)")
         spark.sql(
-            f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='avro', 'write.metadata.path'='{escape_sql_string_literal(str(metadata))}')"
+            f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='avro', 'write.metadata.path'='{escape_sql_string_literal(configured)}')"
         )
         ndv = _local_file_path(spark.sql(f"CALL system.compute_table_stats('{name}')").first()[0])
         file = _local_file_path(spark.sql(f"CALL system.compute_partition_stats('{name}')").first()[0])
@@ -337,6 +340,8 @@ def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory
         assert first.data_record_count == 2
         spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='parquet')")
         spark.sql(f"INSERT INTO {name} VALUES (3,20)")
+        assert list(metadata.glob("manifest-*.avro"))
+        assert list(metadata.glob("snap-*.avro"))
         current_file = _local_file_path(spark.sql(f"CALL system.compute_partition_stats('{name}')").first()[0])
         second = pq.read_table(current_file).to_pylist()
         assert [(row["partition"]["p"], row["data_record_count"]) for row in second] == [(10, 2), (20, 1)]

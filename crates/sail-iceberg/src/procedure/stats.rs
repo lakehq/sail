@@ -13,10 +13,10 @@ use super::arguments::optional_i64;
 use super::descriptor::IcebergProcedureType;
 use super::snapshot::operation::PreparedSnapshotOperation;
 use crate::io::StoreContext;
+use crate::physical_plan::write_location::resolve_metadata_directory;
 use crate::spec::{
     SnapshotReference, SnapshotRetention, TableMetadata, TableRequirement, TableUpdate,
 };
-use crate::table::metadata_loader::table_metadata_location;
 
 mod alpha;
 mod avro;
@@ -135,17 +135,14 @@ impl ComputeStats {
             .iter()
             .find(|s| s.snapshot_id() == id)
             .ok_or_else(|| plan_datafusion_err!("Snapshot not found: {id}"))?;
+        let directory = resolve_metadata_directory(&metadata.properties, table_url)?;
         let metadata_path = |filename: &str| -> Result<String> {
-            match metadata.properties.get("write.metadata.path") {
-                Some(location) => {
-                    let path = format!("{}/{}", location.trim_end_matches('/'), filename);
-                    if path.starts_with('/') {
-                        return Ok(Url::from_file_path(&path)
-                            .map_err(|()| plan_datafusion_err!("Invalid metadata path {path}"))?
-                            .to_string());
-                    }
-                    table_metadata_location(table_url, &path)
-                }
+            match &directory {
+                // Statistics are stored as URIs. Keep their local path escapes.
+                Some(url) => url
+                    .join(filename)
+                    .map(|url| url.to_string())
+                    .map_err(|error| plan_datafusion_err!("Invalid metadata path: {error}")),
                 None => crate::table::metadata_loader::relative_metadata_location(
                     table_url,
                     &format!("metadata/{filename}"),
