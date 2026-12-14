@@ -58,10 +58,40 @@ def test_incremental_append_branch_ancestry(spark, iceberg_snapshot_history):
     audit = _find_latest_metadata(path)["refs"]["audit"]["snapshot-id"]
 
     assert _appends(spark, table, first, audit).collect() == [(4,)]
-    assert _appends(spark, path, first, branch="audit").orderBy("id").collect() == [(2,), (3,)]
+    assert _appends(spark, path, first, audit, versionAsOf="audit").collect() == [(4,)]
+    assert _appends(spark, table, first, third, branch="audit").orderBy("id").collect() == [(2,), (3,)]
+    with pytest.raises(PySparkException, match=f"{audit} is not a parent ancestor of end snapshot {third}"):
+        _appends(spark, path, audit, versionAsOf="audit").collect()
     for start, end in [(audit, third), (third, audit)]:
         with pytest.raises(PySparkException, match=f"{start} is not a parent ancestor of end snapshot {end}"):
             _appends(spark, table, start, end).collect()
+
+
+def test_incremental_append_reference_validation(spark, iceberg_snapshot_history):
+    table, path, snapshots = iceberg_snapshot_history
+    first, second, _ = (s["snapshot-id"] for s in snapshots)
+    spark.sql(f"ALTER TABLE {table} CREATE BRANCH audit AS OF VERSION {first}")
+    spark.sql(f"ALTER TABLE {table} CREATE TAG stable AS OF VERSION {first}")
+
+    # Spark accepts any existing ref through branch, but versionAsOf treats a tag as time travel.
+    for location, options in [
+        (path, {"branch": "audit"}),
+        (path, {"versionAsOf": "main"}),
+        (table, {"versionAsOf": "audit"}),
+        (table, {"branch": "stable"}),
+        (f"{table}.branch_stable", {}),
+    ]:
+        assert _appends(spark, location, first, **options).orderBy("id").collect() == [(2,), (3,)]
+    for location, end, options, error in [
+        (path, None, {"branch": "missing"}, "Cannot use branch .*missing"),
+        (table, second, {"branch": "missing"}, "Cannot use branch .*missing"),
+        (f"{table}.branch_missing", None, {}, "Cannot use branch .*missing"),
+        (path, None, {"versionAsOf": "missing"}, "Cannot find matching snapshot ID or reference name"),
+        (table, None, {"versionAsOf": "stable"}, "Cannot use time travel"),
+        (table, None, {"versionAsOf": "-10"}, "Cannot find snapshot with ID -10"),
+    ]:
+        with pytest.raises(PySparkException, match=error):
+            _appends(spark, location, first, end, **options).collect()
 
 
 def test_incremental_append_expired_parent(spark, iceberg_snapshot_history):

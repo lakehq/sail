@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub use cache::IcebergMetadataCache;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 use datafusion::execution::TaskContext;
 pub use metadata_loader::find_latest_metadata_file;
 use url::Url;
@@ -315,6 +315,60 @@ impl Table {
         })
     }
 
+    fn incremental_end_snapshot(
+        &self,
+        options: &IcebergReadOptions,
+        snapshot_id: Option<i64>,
+    ) -> Result<&Snapshot> {
+        let by_id = |id| {
+            self.metadata
+                .snapshots
+                .iter()
+                .find(|s| s.snapshot_id() == id)
+        };
+        // Spark resolves a branch selector before planning the scan. It only checks that
+        // the named snapshot exists here, even if the reference is a tag.
+        if let Some(branch) = options.branch.as_deref()
+            && branch != MAIN_BRANCH
+            && self
+                .metadata
+                .refs
+                .get(branch)
+                .and_then(|r| by_id(r.snapshot_id))
+                .is_none()
+        {
+            return plan_err!("Cannot use branch (does not exist): {branch}");
+        }
+        if let Some(version) = &options.version_as_of {
+            let time_travel = if let Some(id) = snapshot_id {
+                if by_id(id).is_none() {
+                    return plan_err!("Cannot find snapshot with ID {id}");
+                }
+                true
+            } else {
+                let reference = self.metadata.refs.get(version).ok_or_else(|| {
+                    plan_datafusion_err!(
+                        "Cannot find matching snapshot ID or reference name for version {version}"
+                    )
+                })?;
+                !reference.is_branch()
+            };
+            if time_travel {
+                return plan_err!("Cannot use time travel in incremental scan");
+            }
+        }
+
+        // Only the explicit end ID changes the default endpoint, even for a branch read.
+        match options.end_snapshot_id {
+            Some(id) => {
+                by_id(id).ok_or_else(|| plan_datafusion_err!("Cannot find the end snapshot: {id}"))
+            }
+            None => self.metadata.current_snapshot().ok_or_else(|| {
+                plan_datafusion_err!("End snapshot is not set and table has no current snapshot")
+            }),
+        }
+    }
+
     fn select_snapshot(&self, options: &IcebergReadOptions) -> Result<(Schema, Snapshot)> {
         let snapshot_id = options.snapshot_id.or_else(|| {
             options
@@ -323,22 +377,10 @@ impl Table {
                 .and_then(|version| version.parse::<i64>().ok())
         });
         let (chosen_snapshot, use_snapshot_schema) = if options.start_snapshot_id.is_some() {
-            let end = match options.end_snapshot_id {
-                Some(id) => self
-                    .metadata
-                    .snapshots
-                    .iter()
-                    .find(|s| s.snapshot_id() == id)
-                    .ok_or_else(|| {
-                        DataFusionError::Plan(format!("Cannot find the end snapshot: {id}"))
-                    })?,
-                None => self.metadata.current_snapshot().ok_or_else(|| {
-                    DataFusionError::Plan(
-                        "End snapshot is not set and table has no current snapshot".to_string(),
-                    )
-                })?,
-            };
-            (end.clone(), false)
+            (
+                self.incremental_end_snapshot(options, snapshot_id)?.clone(),
+                false,
+            )
         } else if let Some(id) = snapshot_id {
             (
                 self.metadata

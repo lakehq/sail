@@ -237,7 +237,7 @@ The insert advances only `audit`. The fast-forward succeeds if the head of `main
 
 ## Incremental Append Scans
 
-Use `start-snapshot-id` to read rows appended after a snapshot. Set `end-snapshot-id` to include appends through a particular snapshot, or omit it to read through the current snapshot. Both options take snapshot IDs.
+Use `start-snapshot-id` to read rows appended after a snapshot. Set `end-snapshot-id` to include appends through a particular snapshot, or omit it to read through the current snapshot. Both options take snapshot IDs. To read through a branch head, pass its snapshot ID as the end. A branch name alone leaves the endpoint on `main`.
 
 The following example records the head of `main` on the populated SQL `users` table, appends a row, and reads the new data.
 
