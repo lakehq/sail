@@ -225,25 +225,27 @@ pub(crate) async fn load_registered_metadata_with_meta(
         Some(url) => runtime.object_store_registry.get_store(&url)?,
         None => table_store.clone(),
     };
-    load_metadata_file_bytes_with_meta(&store, object_path).await
+    // This is already an object key. A colon in its first segment does not
+    // introduce another URL scheme.
+    load_metadata_file_bytes_with_meta(&store, &ObjectPath::parse(object_path)?).await
 }
 
 pub(crate) async fn load_metadata_file_bytes(
     object_store: &Arc<dyn object_store::ObjectStore>,
     metadata_location: &str,
 ) -> Result<Vec<u8>> {
-    load_metadata_file_bytes_with_meta(object_store, metadata_location)
+    let path = metadata_location_to_object_path(metadata_location)?;
+    load_metadata_file_bytes_with_meta(object_store, &path)
         .await
         .map(|(bytes, _)| bytes)
 }
 
 async fn load_metadata_file_bytes_with_meta(
     object_store: &Arc<dyn object_store::ObjectStore>,
-    metadata_location: &str,
+    metadata_path: &ObjectPath,
 ) -> Result<(Vec<u8>, object_store::ObjectMeta)> {
-    let metadata_path = metadata_location_to_object_path(metadata_location)?;
     let result = object_store
-        .get(&metadata_path)
+        .get(metadata_path)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let meta = result.meta.clone();
@@ -251,7 +253,7 @@ async fn load_metadata_file_bytes_with_meta(
         .bytes()
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let decoded = decode_metadata_file(metadata_location, &metadata_data)
+    let decoded = decode_metadata_file(metadata_path.as_ref(), &metadata_data)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     Ok((decoded, meta))
 }

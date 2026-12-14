@@ -24,10 +24,7 @@ use crate::operations::metadata_commit::{
 use crate::spec::{
     FormatVersion, Literal, NestedField, PrimitiveType, Schema, TableMetadata, Type,
 };
-use crate::table::metadata_loader::{
-    load_metadata_file_bytes, metadata_file_version_from_path,
-    metadata_location_to_object_path_string,
-};
+use crate::table::metadata_loader::{load_metadata_file_bytes, metadata_file_version_from_path};
 
 pub(crate) async fn alter_catalog_table(
     ctx: &TaskContext,
@@ -57,8 +54,7 @@ pub(crate) async fn alter_catalog_table(
     let runtime = ctx.runtime_env();
     let store = runtime.object_store_registry.get_store(&table_url)?;
     // Read exactly the committed pointer; directory listings may contain failed commits.
-    let metadata_path = metadata_location_to_object_path_string(&previous)?;
-    let bytes = load_metadata_file_bytes(&store, &metadata_path).await?;
+    let bytes = load_metadata_file_bytes(&store, &previous).await?;
     let mut metadata = TableMetadata::from_json(&bytes)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let previous_entry = previous_metadata_log_entry(

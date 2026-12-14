@@ -368,8 +368,9 @@ async fn procedure_retry_rejects_a_moved_metadata_root() {
             .await
             .expect("metadata");
     }
-    let (store, catalog, ctx, url, context) =
+    let (store, catalog, ctx, url, mut context) =
         pointer_fixture(CasFault::Move(MOVED), store, url, original.to_string());
+    context.pointer = MetadataPointerAuthority::CatalogPropertyCas;
     let before = store
         .inner
         .list(None)

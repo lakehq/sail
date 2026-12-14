@@ -16,7 +16,7 @@ use crate::lake_source::{
 };
 use crate::spec::TableMetadata;
 use crate::table::metadata_loader::{
-    load_metadata_file_bytes, metadata_location_to_object_path_string,
+    load_registered_metadata, metadata_location_to_object_path_string,
 };
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -160,10 +160,16 @@ pub(super) async fn load_current_metadata(
         catalog_info.is_catalog_managed_iceberg_table
             || catalog_managed_iceberg_from_properties(table_properties),
     )?;
-    let metadata_file = match metadata_location {
-        Some(location) => metadata_location_to_object_path_string(&location)?,
+    let metadata_file = match metadata_location.as_deref() {
+        Some(location) => metadata_location_to_object_path_string(location)?,
         None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
     };
-    let bytes = load_metadata_file_bytes(&object_store, &metadata_file).await?;
+    let bytes = load_registered_metadata(
+        &ctx.runtime_env(),
+        &object_store,
+        metadata_location.as_deref(),
+        &metadata_file,
+    )
+    .await?;
     TableMetadata::from_json(&bytes).map_err(|error| DataFusionError::External(Box::new(error)))
 }

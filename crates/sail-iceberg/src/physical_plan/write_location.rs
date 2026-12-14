@@ -93,6 +93,11 @@ pub(crate) fn resolve_metadata_directory(
     else {
         return Ok(None);
     };
+    if directory.scheme() != "file" && directory.as_str().contains('\\') {
+        return Err(DataFusionError::Plan(
+            "Iceberg write.metadata.path cannot contain backslashes in remote URLs".into(),
+        ));
+    }
     // Joining a filename would discard a query or fragment. Local paths must
     // also remain unambiguous after conversion to literal Iceberg paths.
     if directory.query().is_some()
@@ -377,6 +382,20 @@ mod tests {
                 Some(Url::parse(expected)?)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_directory_rejects_remote_backslashes() -> std::result::Result<(), url::ParseError> {
+        let properties = HashMap::from([(
+            "write.metadata.path".into(),
+            r"s3://bucket/meta\archive".into(),
+        )]);
+        let table = Url::parse("s3://bucket/table/")?;
+        assert!(matches!(
+            resolve_same_store_metadata_artifact(&properties, &table, "snap-1.avro"),
+            Err(DataFusionError::Plan(message)) if message.contains("backslashes")
+        ));
         Ok(())
     }
 
