@@ -112,6 +112,8 @@ pub(crate) fn resolve_metadata_directory(
 
 pub(crate) fn same_store(directory: &Url, table_url: &Url) -> bool {
     // Path-style HTTPS endpoints include the bucket or container in the path.
+    // TODO: Resolve Iceberg object keys relative to this store root for path-style
+    // HTTPS URLs. Including the bucket again can publish a pointer to the wrong key.
     sail_object_store::store_base_url(directory) == sail_object_store::store_base_url(table_url)
 }
 

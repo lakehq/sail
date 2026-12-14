@@ -248,8 +248,6 @@ fn pointer_fixture(
 
 #[tokio::test]
 async fn procedure_refresh_tolerates_only_trailing_slashes_in_table_identity() {
-    use crate::procedure::table::matches_procedure_binding;
-
     let (_, _, _, _, context) = fixture(CasFault::None, None).await;
     let binding = LakehouseTableBinding::from_execution(&context);
     let mut refreshed = context.clone();
@@ -260,16 +258,17 @@ async fn procedure_refresh_tolerates_only_trailing_slashes_in_table_identity() {
         .map(|uri| format!("{uri}/"));
     assert_ne!(refreshed.table_identity, context.table_identity);
     assert!(validate_expiration_context(&context, &refreshed).is_ok());
-    assert!(matches_procedure_binding(&binding, &refreshed));
+    assert!(binding.matches_execution(&refreshed));
+    assert!(binding.matches_access_context(&refreshed));
 
     refreshed.table_identity.table_id = Some("other".into());
     assert!(validate_expiration_context(&context, &refreshed).is_err());
-    assert!(!matches_procedure_binding(&binding, &refreshed));
+    assert!(!binding.matches_access_context(&refreshed));
 
     refreshed.table_identity.table_id = context.table_identity.table_id.clone();
     refreshed.table_identity.table_uri = Some("memory://bucket/other".into());
     assert!(validate_expiration_context(&context, &refreshed).is_err());
-    assert!(!matches_procedure_binding(&binding, &refreshed));
+    assert!(!binding.matches_access_context(&refreshed));
 }
 
 #[tokio::test]
@@ -346,6 +345,30 @@ async fn assert_pointer_is_readable(store: &TestStore, catalog: &PointerCatalog,
     .await
     .expect("read files");
     assert_eq!(files.len(), 2);
+}
+
+#[tokio::test]
+async fn partial_progress_planning_reads_manifests_from_the_metadata_store() -> Result<()> {
+    let (store, _, ctx, url, mut context) = fixture(CasFault::None, None).await;
+    let friendly = url::Url::parse("memory://friendly/table/").expect("friendly URL");
+    ctx.runtime_env()
+        .register_object_store(&friendly, Arc::new(object_store::memory::InMemory::new()));
+    context.pointer = MetadataPointerAuthority::IcebergRest;
+    context.commit = CommitAuthority::IcebergRestCommit;
+    context.table_identity.table_uri = Some(friendly.to_string());
+    let (resolved, metadata) = load_commit_metadata(&ctx, &friendly, &[], Some(&context)).await?;
+    let expected: Arc<dyn object_store::ObjectStore> = store;
+    assert!(Arc::ptr_eq(&resolved.base, &expected));
+    assert_eq!(
+        resolved.prefix_path,
+        crate::utils::url_to_object_path(&url)?
+    );
+    let files = crate::table::files::collect_live_files(&resolved, &metadata, 1, |file| {
+        Ok(Some(file.file_path))
+    })
+    .await?;
+    assert_eq!(files.len(), 2);
+    Ok(())
 }
 
 #[tokio::test]

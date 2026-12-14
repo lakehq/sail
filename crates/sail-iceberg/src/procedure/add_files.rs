@@ -180,16 +180,12 @@ impl AddFiles {
         } else {
             None
         };
-        let metadata_dir = if migration {
-            resolve_metadata_directory(&metadata.properties, table_url)?
-        } else {
-            None
-        };
+        let metadata_dir = resolve_metadata_directory(&metadata.properties, table_url)?;
         let sources = match catalog_partitions {
             Some(partitions) => {
                 // Registered partitions can live outside the table root. Protect both
                 // the root and each directory that will actually be scanned.
-                if let Some(directory) = &metadata_dir {
+                if migration && let Some(directory) = &metadata_dir {
                     super::migration::check_metadata_location(
                         &output_schema,
                         &catalog_directory_url(location)?,

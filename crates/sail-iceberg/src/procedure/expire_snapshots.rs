@@ -12,6 +12,7 @@ use datafusion::execution::TaskContext;
 use futures::{StreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
+pub(super) use sail_common_datafusion::catalog::iceberg::strip_trailing_slashes;
 use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 use url::Url;
 
@@ -772,16 +773,6 @@ pub(crate) fn output(schema: SchemaRef, counts: [i64; 6]) -> Result<RecordBatch>
             .map(|count| Arc::new(Int64Array::from(vec![count])) as _)
             .collect(),
     )?)
-}
-
-pub(super) fn strip_trailing_slashes(mut location: &str) -> &str {
-    while location.len() > 1
-        && let Some(prefix) = location.strip_suffix('/')
-        && !prefix.ends_with("://")
-    {
-        location = prefix;
-    }
-    location
 }
 
 pub(super) fn same_table_location(left: &str, right: &str) -> bool {

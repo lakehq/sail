@@ -133,6 +133,11 @@ pub(crate) async fn load_commit_metadata(
     .await?;
     let metadata = TableMetadata::from_json(&bytes)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    if commit_mode == IcebergCatalogCommitMode::CatalogCommit
+        && let Some((_, store)) = procedure_metadata_root(ctx, table_url, &metadata)?
+    {
+        return Ok((store, metadata));
+    }
     Ok((store_context, metadata))
 }
 
@@ -276,10 +281,7 @@ pub(crate) async fn commit_snapshot_operation(
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         // REST catalogs such as OneLake may display a friendly name while
         // metadata uses a GUID. Pin that root once so retries still detect moves.
-        if attempt == 1
-            && !is_expiration
-            && commit_mode == IcebergCatalogCommitMode::CatalogCommit
-            && metadata.properties.contains_key("write.metadata.path")
+        if attempt == 1 && !is_expiration && commit_mode == IcebergCatalogCommitMode::CatalogCommit
         {
             rebound_root = procedure_metadata_root(ctx, table_url, &metadata)?;
         }

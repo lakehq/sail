@@ -2,9 +2,7 @@
 
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
-use sail_common_datafusion::catalog::{
-    CatalogTableIdentity, LakehouseExecutionContext, LakehouseTableBinding,
-};
+use sail_common_datafusion::catalog::{CatalogTableIdentity, LakehouseExecutionContext};
 use sail_common_datafusion::datasource::{OptionLayer, SourceInfo};
 use sail_common_datafusion::lakeprocedure::{LakeProcedureCall, LakeProcedureExecutionTarget};
 use serde::{Deserialize, Serialize};
@@ -39,25 +37,6 @@ pub(super) fn same_table_identity(
                 .table_uri
                 .as_deref()
                 .map(super::expire_snapshots::strip_trailing_slashes)
-}
-
-/// Ignore only trailing directory separators while preserving all access checks.
-pub(super) fn matches_procedure_binding(
-    binding: &LakehouseTableBinding,
-    context: &LakehouseExecutionContext,
-) -> bool {
-    if binding.table_identity == context.table_identity {
-        return binding.matches_access_context(context);
-    }
-    if !same_table_identity(&binding.table_identity, &context.table_identity) {
-        return false;
-    }
-    let mut normalized = binding.clone();
-    normalized
-        .table_identity
-        .table_uri
-        .clone_from(&context.table_identity.table_uri);
-    normalized.matches_access_context(context)
 }
 
 impl ProcedureTable {
@@ -110,7 +89,7 @@ impl ProcedureTable {
         let Some(context) = self.lakehouse_table.as_ref() else {
             return plan_err!("Iceberg procedure table is missing its lakehouse context");
         };
-        if !matches_procedure_binding(binding, context) {
+        if !binding.matches_access_context(context) {
             return plan_err!("Iceberg procedure table does not match its bound call target");
         }
         if let Some(identity_location) = context.table_identity.table_uri.as_deref()

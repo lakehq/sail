@@ -64,6 +64,26 @@ def test_add_files_import_duplicates_and_reopen(spark, tmp_path, version, partit
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+def test_add_files_protects_source_directory(spark, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    data = source / "part.parquet"
+    pq.write_table(pa.table({"id": [1]}), data)
+    spark.sql(
+        f"CREATE TABLE add_files_guard (id BIGINT) USING iceberg LOCATION '{(tmp_path / 'target').as_uri()}' "
+        f"TBLPROPERTIES ('write.metadata.path'='{source.as_uri()}')"
+    )
+    try:
+        with pytest.raises(Exception, match="overlap"):
+            _add(spark, "add_files_guard", f"parquet.`{source}`")
+        assert list(source.iterdir()) == [data]
+        spark.sql(f"ALTER TABLE add_files_guard SET TBLPROPERTIES ('write.metadata.path'='{source.as_uri()}/metadata')")
+        assert _add(spark, "add_files_guard", f"parquet.`{source}`")[0] == 1
+        assert spark.table("add_files_guard").collect() == [(1,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS add_files_guard")
+
+
 def test_add_files_empty_and_invalid_parallelism(spark, tmp_path):
     source = tmp_path / "source"
     source.mkdir()

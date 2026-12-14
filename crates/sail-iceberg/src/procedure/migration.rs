@@ -494,17 +494,18 @@ pub(super) fn check_metadata_location(
         ImportOutput::Snapshot(_) if target.starts_with(&source) || source.starts_with(&target) => {
             plan_err!("Snapshot metadata location overlaps the source table location")
         }
-        // A retained backup scans root files and Hive partition directories.
+        // Both add_files and retained backups scan root files and Hive partition directories.
         // A regular metadata subdirectory is outside that scan.
-        ImportOutput::Migrate {
+        ImportOutput::AddFiles(_)
+        | ImportOutput::Migrate {
             drop_backup: false, ..
-        } if target.strip_prefix(source).is_ok_and(|relative| {
+        } if target.strip_prefix(&source).is_ok_and(|relative| {
             relative
                 .iter()
                 .all(|part| part.to_string_lossy().contains('='))
         }) =>
         {
-            plan_err!("Iceberg metadata directory overlaps files read by the migration backup")
+            plan_err!("Iceberg metadata directory overlaps files read from the source table")
         }
         _ => Ok(()),
     }
