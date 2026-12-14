@@ -24,7 +24,8 @@ You can use any AWS credential provider supported by the AWS SDK to authenticate
 
 ## Lake Formation credentials
 
-Enable [full table access](https://docs.aws.amazon.com/lake-formation/latest/dg/full-table-credential-vending.html) in Lake Formation and grant the calling role `lakeformation:GetDataAccess`.
+Register the S3 location with Lake Formation using a [custom IAM role](https://docs.aws.amazon.com/lake-formation/latest/dg/initial-lf-config.html) that can access the table data.
+Enable [full table access](https://docs.aws.amazon.com/lake-formation/latest/dg/full-table-credential-vending.html) and grant the role running Sail `lakeformation:GetDataAccess` and the required Lake Formation table permissions.
 Set `vended_credentials=true` on the Glue catalog.
 
 ```bash
@@ -39,8 +40,10 @@ For a table resource link, Sail uses the target region when Glue returns it in `
 For a database resource link, `GetTable` can omit the target region. Sail then uses the configured Glue region.
 For a cross-region database link, configure a catalog in the target region and query the target database directly.
 
-Sail uses the configured or ambient storage credentials for unregistered tables and locations outside the table prefix.
-It can also fall back to those credentials if Lake Formation denies or fails to issue credentials.
+Sail chooses credentials by S3 path across the session. The longest matching prefix takes precedence, and vended credentials take priority for equal prefixes.
+An unregistered table or a table in another catalog can therefore use vended credentials if its location overlaps a registered prefix.
+When no prefix matches, Sail uses the configured or ambient storage credentials.
+Sail can also fall back to those credentials if Lake Formation denies or fails to issue credentials.
 To enforce Lake Formation permissions, restrict direct S3 access for the role running Sail.
 
 ## Examples
