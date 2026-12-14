@@ -146,6 +146,10 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
             Some(prepared) => (prepared, &[][..]),
             None => (source, partition_filters.as_slice()),
         };
+        source.config().read_format.validate_scan_projection(
+            source.config().schema.file_schema(),
+            projection.as_deref(),
+        )?;
         let ListFilesResult {
             mut file_groups,
             statistics,

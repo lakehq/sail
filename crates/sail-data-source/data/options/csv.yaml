@@ -641,9 +641,6 @@
       - `DROPMALFORMED`: Ignores the whole corrupted records. This mode is unsupported in the CSV built-in functions.
       - `FAILFAST`: Throws an exception when it meets corrupted records.
     An unknown mode is treated as `PERMISSIVE`.
-    Sail only uses the mode for rows that have fewer columns than the schema requires. Such rows are
-    read with nulls in the `PERMISSIVE` mode and fail the read in the other modes, so `DROPMALFORMED`
-    behaves as `FAILFAST`.
   default:
     value: "PERMISSIVE"
     parser: crate::options::parsers::parse_parse_mode
@@ -664,11 +661,11 @@
 - key: column_name_of_corrupt_record
   description: |
     Allows renaming the new field having malformed string created by `PERMISSIVE` mode.
-    Defaults to the Sail configuration option `sql.column_name_of_corrupt_record` (to be implemented).
+    Defaults to `spark.sql.columnNameOfCorruptRecord` (`_corrupt_record`).
   default:
-    value: ""
+    value: "_corrupt_record"
     parser: crate::options::parsers::parse_string
-  supported: false
+  supported: true
   rust_type: String
   scopes:
     - read

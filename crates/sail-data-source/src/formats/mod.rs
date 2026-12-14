@@ -4,6 +4,7 @@ pub mod arrow;
 pub mod avro;
 pub mod binary;
 pub mod console;
+pub(crate) mod corrupt;
 pub mod csv;
 pub mod json;
 pub mod noop;

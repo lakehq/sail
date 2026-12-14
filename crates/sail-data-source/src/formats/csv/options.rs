@@ -11,7 +11,9 @@ use crate::error::{DataSourceError, DataSourceResult};
 use crate::options::r#gen::{
     CsvReadOptions, CsvReadPartialOptions, CsvWriteOptions, CsvWritePartialOptions,
 };
-use crate::options::{BuildPartialOptions, ParseMode, PartialOptions, ResolveOptions};
+use crate::options::{
+    BuildPartialOptions, ParseMode, PartialOptions, ResolveOptions, session_corrupt_record_column,
+};
 use crate::utils::char_to_u8;
 
 impl BuildPartialOptions<CsvReadPartialOptions> for CsvOptions {
@@ -31,6 +33,7 @@ impl BuildPartialOptions<CsvReadPartialOptions> for CsvOptions {
             compression: Some(self.compression.to_string()),
             allow_truncated_rows: self.truncated_rows,
             mode: None,
+            column_name_of_corrupt_record: None,
             path_glob_filter: None,
         })
     }
@@ -67,6 +70,7 @@ impl CsvReadOptions {
             compression,
             allow_truncated_rows,
             mode,
+            column_name_of_corrupt_record: _,
             path_glob_filter: _,
         } = self;
         let null_regex = match (null_value.as_str(), null_regex.as_str()) {
@@ -218,6 +222,9 @@ impl ResolveOptions for CsvReadOptions {
     fn resolve(ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         let mut partial = CsvReadPartialOptions::initialize();
         partial.merge(ctx.default_table_options().csv.build_partial_options()?);
+        if let Some(column) = session_corrupt_record_column(ctx)? {
+            partial.column_name_of_corrupt_record = Some(column);
+        }
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
@@ -380,6 +387,86 @@ mod tests {
         assert_eq!(options.null_value, Some("MEOW".to_string()));
         assert_eq!(options.compression, CompressionTypeVariant::BZIP2);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_csv_corrupt_record_option_precedence() -> datafusion_common::Result<()> {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        use datafusion::prelude::SessionConfig;
+        use sail_common_datafusion::session::config::{
+            SessionConfigProvider, SessionConfigService,
+        };
+
+        #[derive(Default)]
+        struct MapProvider(Mutex<BTreeMap<String, String>>);
+
+        impl SessionConfigProvider for MapProvider {
+            fn get_options(&self, keys: &[&str]) -> datafusion_common::Result<Vec<Option<String>>> {
+                let map = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Ok(keys.iter().map(|k| map.get(*k).cloned()).collect())
+            }
+
+            fn get_options_with_prefix(
+                &self,
+                prefix: &str,
+            ) -> datafusion_common::Result<BTreeMap<String, String>> {
+                let map = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Ok(map
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(prefix))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect())
+            }
+        }
+
+        let provider = Arc::new(MapProvider::default());
+        let config =
+            SessionConfig::new()
+                .with_extension(Arc::new(SessionConfigService::new(
+                    Arc::clone(&provider) as Arc<dyn SessionConfigProvider>
+                )));
+        let state = SessionContext::new_with_config(config).state();
+
+        let options = CsvReadOptions::resolve(&state, vec![])?;
+        assert_eq!(options.column_name_of_corrupt_record, "_corrupt_record");
+
+        provider
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                "spark.sql.columnNameOfCorruptRecord".to_string(),
+                "bad_csv".to_string(),
+            );
+        assert_eq!(
+            CsvReadOptions::resolve(&state, vec![])?.column_name_of_corrupt_record,
+            "bad_csv"
+        );
+        assert_eq!(
+            CsvReadOptions::resolve(
+                &state,
+                vec![option_list(&[("columnNameOfCorruptRecord", "custom")])]
+            )?
+            .column_name_of_corrupt_record,
+            "custom"
+        );
+        assert_eq!(
+            CsvReadOptions::resolve(
+                &state,
+                vec![option_list(&[("columnNameOfCorruptRecord", "")])]
+            )?
+            .column_name_of_corrupt_record,
+            ""
+        );
         Ok(())
     }
 }

@@ -183,6 +183,7 @@ pub(super) async fn prepare_registered_scan(
             config.schema.file_schema().as_ref().clone(),
             &physical,
             &[],
+            config.read_format.corrupt_record_column(),
         )?;
         config.schema = TableSchema::builder(Arc::new(file_schema))
             .with_table_partition_cols(config.schema.table_partition_cols().clone())

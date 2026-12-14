@@ -313,31 +313,32 @@
         `column_name_of_corrupt_record`, and sets malformed fields to null.
       - `DROPMALFORMED`: Ignores the whole corrupted records. This mode is unsupported in the JSON built-in functions.
       - `FAILFAST`: Throws an exception when it meets corrupted records.
+    An unknown mode is treated as `PERMISSIVE`.
   default:
     value: "PERMISSIVE"
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    parser: crate::options::parsers::parse_parse_mode
+  supported: true
+  rust_type: crate::options::ParseMode
   scopes:
     - read
   origins:
     - type: option
       keys:
         - mode
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_parse_mode
     - type: table_property
       keys:
         - option.mode
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_parse_mode
 
 - key: column_name_of_corrupt_record
   description: |
     Allows renaming the new field having malformed string created by `PERMISSIVE` mode.
-    Defaults to the Sail configuration option `sql.column_name_of_corrupt_record` (to be implemented).
+    Defaults to `spark.sql.columnNameOfCorruptRecord` (`_corrupt_record`).
   default:
-    value: ""
+    value: "_corrupt_record"
     parser: crate::options::parsers::parse_string
-  supported: false
+  supported: true
   rust_type: String
   scopes:
     - read

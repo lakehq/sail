@@ -100,6 +100,7 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteCommitExecNode staged_file_write_commit = 83;
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
+    SailJsonExecNode sail_json = 86;
   }
 }
 
@@ -891,14 +892,29 @@ message ValuesExecNode {
   bytes schema = 2;
 }
 
+enum ParseMode {
+  PARSE_MODE_PERMISSIVE = 0;
+  PARSE_MODE_DROP_MALFORMED = 1;
+  PARSE_MODE_FAIL_FAST = 2;
+}
+
 message NdJsonExecNode {
   bytes base_config = 1;
   CompressionTypeVariant file_compression_type = 2;
 }
 
+message SailJsonExecNode {
+  bytes base_config = 1;
+  CompressionTypeVariant file_compression_type = 2;
+  ParseMode mode = 3;
+  string column_name_of_corrupt_record = 4;
+}
+
 message CsvExecNode {
   bytes base_config = 1;
   bytes options = 2;
+  ParseMode mode = 3;
+  string column_name_of_corrupt_record = 4;
 }
 
 message PartitionedFileValidator {
