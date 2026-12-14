@@ -18,6 +18,7 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use sail_common_datafusion::schema_evolution::FIELD_ALIASES_METADATA_KEY;
 
@@ -90,8 +91,18 @@ pub(crate) async fn files_with_dropped_columns<'a>(
     // files, conservatively protect those changes as well.
     let mut active = true;
     let mut previous = None;
-    for version in versions {
-        let Some(bytes) = log_store.read_commit_entry(version).await? else {
+    let buffer_size = snapshot.load_config().log_buffer_size.max(1);
+    let mut commits = futures::stream::iter(versions)
+        .map(|version| {
+            let log_store = log_store.clone();
+            async move {
+                let bytes = log_store.read_commit_entry(version).await?;
+                Ok::<_, datafusion_common::DataFusionError>((version, bytes))
+            }
+        })
+        .buffered(buffer_size);
+    while let Some((version, bytes)) = commits.try_next().await? {
+        let Some(bytes) = bytes else {
             continue;
         };
         if version != 0 && previous != Some(version - 1) {

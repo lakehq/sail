@@ -553,7 +553,7 @@ def test_unrelated_uncertain_clone_does_not_block_managed_tables(remote, tmp_pat
 
 
 @pytest.mark.parametrize("alias", ["uri", "symlink"])
-def test_clone_avoids_occupied_table_in_shared_warehouse_alias(spark, tmp_path, alias):
+def test_clone_rejects_occupied_table_in_shared_warehouse_alias(spark, tmp_path, alias):
     first, second = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
     source = _identifier(tmp_path / "source")
     warehouse = tmp_path / "warehouse"
@@ -569,10 +569,9 @@ def test_clone_avoids_occupied_table_in_shared_warehouse_alias(spark, tmp_path, 
         spark.range(1).write.format("delta").save(str(tmp_path / "source"))
         spark.sql(f"CREATE TABLE {first}.item (id BIGINT) USING PARQUET")
         spark.sql(f"INSERT INTO {first}.item VALUES (10)")
-        spark.sql(f"CREATE TABLE {second}.item SHALLOW CLONE {source}")
-        spark.sql(f"INSERT INTO {second}.item VALUES (20)")
+        with pytest.raises(AnalysisException, match="LOCATION_ALREADY_EXISTS"):
+            spark.sql(f"CREATE TABLE {second}.item SHALLOW CLONE {source}").collect()
         assert [row.id for row in spark.table(f"{first}.item").collect()] == [10]
-        assert [row.id for row in spark.table(f"{second}.item").orderBy("id").collect()] == [0, 20]
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {second} CASCADE")
         spark.sql(f"DROP DATABASE IF EXISTS {first} CASCADE")

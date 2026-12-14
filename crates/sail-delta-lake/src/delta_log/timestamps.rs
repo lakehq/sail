@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
+use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStoreExt};
 
@@ -102,8 +103,17 @@ pub(crate) async fn resolve_historical_timestamps(
     };
 
     let mut resolved = Vec::with_capacity(commit_files.len());
-    for (version, (mtime, path)) in commit_files {
-        let bytes = store.get(&path).await?.bytes().await?;
+    let buffer_size = snapshot.load_config().log_buffer_size.max(1);
+    let mut commits = futures::stream::iter(commit_files)
+        .map(|(version, (mtime, path))| {
+            let store = store.clone();
+            async move {
+                let bytes = store.get(&path).await?.bytes().await?;
+                Ok::<_, DeltaError>((version, mtime, bytes))
+            }
+        })
+        .buffered(buffer_size);
+    while let Some((version, mtime, bytes)) = commits.try_next().await? {
         let actions = get_actions(version, &bytes)?;
         if (version == 0 || version > start)
             && let Some((protocol, metadata)) = resolve_effective_protocol_and_metadata(

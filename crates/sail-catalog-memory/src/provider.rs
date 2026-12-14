@@ -547,7 +547,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         database: &Namespace,
         table: &str,
         candidate: &str,
-        local_dir: Option<&std::path::Path>,
+        empty_dir: Option<&std::path::Path>,
         reserve: bool,
     ) -> CatalogResult<Option<ManagedLocationReservation>> {
         let _location = self.location_gate.write().await;
@@ -557,10 +557,10 @@ impl CatalogProvider for MemoryCatalogProvider {
                 let Some(location) = status.kind.location() else {
                     continue;
                 };
-                if same_remote_location(location, candidate) {
+                if (reserve || db.key() == database) && same_remote_location(location, candidate) {
                     return Ok(None);
                 }
-                let Some(dir) = local_dir else {
+                let Some(dir) = empty_dir else {
                     continue;
                 };
                 // An empty file source scans the working directory.
@@ -579,10 +579,12 @@ impl CatalogProvider for MemoryCatalogProvider {
         }
         for entry in self.reserved_locations.iter() {
             let reserved = entry.value();
-            if same_remote_location(&reserved.location, candidate) {
+            if (reserve || &reserved.database == database)
+                && same_remote_location(&reserved.location, candidate)
+            {
                 return Ok(None);
             }
-            let Some(dir) = local_dir else {
+            let Some(dir) = empty_dir else {
                 continue;
             };
             let location = if reserved.location.is_empty() {
@@ -599,7 +601,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             }
             locations.insert(path);
         }
-        if let Some(dir) = local_dir.filter(|_| !locations.is_empty()) {
+        if let Some(dir) = empty_dir.filter(|_| !locations.is_empty()) {
             // A symlink can alias the table itself under a different name, not
             // just the warehouse. Do filesystem work outside the catalog locks.
             let dir = dir.to_path_buf();
