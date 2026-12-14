@@ -48,7 +48,7 @@ impl PlanResolver<'_> {
         }
         let function_name: String = function_name.into();
         let input = self
-            .resolve_query_project(Some(input), arguments, false, state)
+            .resolve_query_project(Some(input), arguments, false, false, state)
             .await?;
         let input_names = Self::get_field_names(input.schema(), state)?;
         let function = self.resolve_python_udf(function, state)?;

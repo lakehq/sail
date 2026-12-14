@@ -789,7 +789,7 @@ impl PlanResolver<'_> {
                 filter: None,
                 order_by: None,
             });
-            self.resolve_query_project(None, vec![expr], false, state)
+            self.resolve_query_project(None, vec![expr], false, false, state)
                 .await
         } else {
             let catalog_manager = self.ctx.extension::<CatalogManager>()?;

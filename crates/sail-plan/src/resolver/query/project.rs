@@ -47,6 +47,7 @@ impl PlanResolver<'_> {
         input: Option<spec::QueryPlan>,
         expr: Vec<spec::Expr>,
         project_metadata: bool,
+        dataframe: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let input = match input {
@@ -116,10 +117,9 @@ impl PlanResolver<'_> {
                 for (qualifier, field) in input.schema().iter() {
                     // A rewritten window or generator may add expressions that
                     // have no registered field ID. Only carry scan bindings.
-                    if state
-                        .get_field_info(field.name())
-                        .is_ok_and(|info| info.projects_metadata())
-                    {
+                    if state.get_field_info(field.name()).is_ok_and(|info| {
+                        info.projects_metadata() || (dataframe && info.is_metadata())
+                    }) {
                         expr.push(Expr::Column(Column::new(qualifier.cloned(), field.name())));
                     }
                 }

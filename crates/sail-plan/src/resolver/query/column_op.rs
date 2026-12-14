@@ -181,7 +181,9 @@ impl PlanResolver<'_> {
         // and `None` when no metadata was specified on the alias.
         type AliasEntry = (Expr, bool, Option<Vec<(String, String)>>);
 
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_hidden_fields(input, state)
+            .await?;
         let schema = Arc::clone(input.schema());
         if aliases
             .iter()
@@ -212,8 +214,19 @@ impl PlanResolver<'_> {
                 .entry(self.merge_name_key(name))
                 .or_insert(index);
         }
-        let mut expr = schema
-            .columns()
+        // A metadata column is a valid input to a new expression, but is
+        // neither an existing output to replace nor an implicit star member.
+        let mut metadata = Vec::new();
+        let mut visible = Vec::new();
+        for column in schema.columns() {
+            let info = state.get_field_info(column.name())?;
+            if info.is_metadata() {
+                metadata.push(Expr::Column(column));
+            } else if !info.is_hidden() {
+                visible.push(column);
+            }
+        }
+        let mut expr = visible
             .into_iter()
             .map(|column| {
                 let name = state.get_field_info(column.name())?.name();
@@ -282,6 +295,7 @@ impl PlanResolver<'_> {
                 alias.relation = column.relation.clone();
             }
         }
+        expr.extend(metadata);
         Self::projection_reusing_input_fields(expr, input)
     }
 

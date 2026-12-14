@@ -61,13 +61,21 @@ pub(crate) async fn plan_delta_scan(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let snapshot = source.snapshot();
     let log_store = source.log_store();
-    let config = source.config().clone();
+    let mut config = source.config().clone();
     snapshot
         .ensure_data_read_supported()
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
 
     let kmode = snapshot.effective_column_mapping_mode();
     let full_logical_schema = source.schema();
+    // Binding may have selected a user column or a lateral alias over a
+    // potential metadata reference. Avoid materializing unprojected metadata.
+    if !config.file_metadata.is_empty()
+        && projection
+            .is_some_and(|columns| !columns.contains(&(full_logical_schema.fields().len() - 1)))
+    {
+        config.file_metadata.clear();
+    }
     let table_partition_cols = snapshot.metadata().partition_columns().clone();
     let logical_schema = if let Some(used_columns) = projection {
         let mut fields = vec![];

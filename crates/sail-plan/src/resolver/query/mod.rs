@@ -78,8 +78,12 @@ impl PlanResolver<'_> {
         use spec::QueryNode;
 
         let project_metadata = !state.metadata_references.is_empty();
-        let references = self.metadata_references(&plan.node, &state.metadata_references);
-        let mut scope = metadata::MetadataScope::new(state, references);
+        let (references, projection) = self.metadata_references(
+            &plan.node,
+            &state.metadata_references,
+            &state.metadata_projection,
+        );
+        let mut scope = metadata::MetadataScope::new(state, references, projection);
         let state = scope.state();
         let plan_id = plan.plan_id;
         let plan = match plan.node {
@@ -88,8 +92,14 @@ impl PlanResolver<'_> {
                 is_streaming: _,
             } => self.resolve_query_read(read_type, state).await?,
             QueryNode::Project { input, expressions } => {
-                self.resolve_query_project(input.map(|x| *x), expressions, project_metadata, state)
-                    .await?
+                self.resolve_query_project(
+                    input.map(|x| *x),
+                    expressions,
+                    project_metadata,
+                    plan_id.is_some(),
+                    state,
+                )
+                .await?
             }
             QueryNode::Filter { input, condition } => {
                 self.resolve_query_filter(*input, condition, state).await?

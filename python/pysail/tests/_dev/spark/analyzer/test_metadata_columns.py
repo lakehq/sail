@@ -7,6 +7,7 @@ from urllib.request import url2pathname
 import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import Row
+from pyspark.sql import functions as f
 
 from pysail.testing.spark.utils.plan import normalize_plan_text
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
@@ -128,6 +129,18 @@ def test_metadata_projection(spark, lake_table, snapshot):
     field = "_metadata.file_size" if fmt == "delta" else "_pos"
     plan = spark.sql(f"EXPLAIN EXTENDED SELECT {field} FROM hidden_columns").first()[0]  # noqa: S608
     assert snapshot == normalize_plan_text(plan)
+    if fmt == "delta":
+        nested = spark.sql(
+            "EXPLAIN EXTENDED SELECT q.m.file_size FROM (SELECT _metadata AS m FROM hidden_columns) q"
+        ).first()[0]
+        assert "file_size" in nested
+        assert "file_block_start" not in nested
+        shadowed = spark.sql(
+            "EXPLAIN EXTENDED SELECT _metadata FROM hidden_columns a CROSS JOIN (SELECT 1 AS _metadata) b"
+        ).first()[0]
+        assert "file_metadata=" not in shadowed
+        whole = spark.sql("SELECT *, m.file_size FROM (SELECT _metadata AS m FROM hidden_columns) q").collect()
+        assert all(row.m.file_name.endswith(".parquet") and row.file_size == row.m.file_size for row in whole)
 
 
 def test_metadata_in_refreshed_view(spark, lake_table):
@@ -158,3 +171,55 @@ def test_iceberg_reserved_metadata_name(spark, tmp_path):
             spark.sql("SELECT * FROM iceberg_collision").collect()
     finally:
         spark.sql("DROP TABLE IF EXISTS iceberg_collision").collect()
+
+
+def test_metadata_and_lateral_aliases(spark, lake_table):
+    fmt, _ = lake_table
+    if fmt == "iceberg":
+        positions = spark.sql("SELECT id, _pos FROM hidden_columns ORDER BY id").collect()
+        assert spark.sql("SELECT id AS _pos, _pos FROM hidden_columns ORDER BY id").collect() == positions
+        assert spark.sql("SELECT a.id, (SELECT a._pos) AS p FROM hidden_columns a ORDER BY id").collect() == positions
+    else:
+        assert spark.sql("SELECT id AS _metadata, _metadata FROM hidden_columns ORDER BY id").collect() == [
+            (10, 10),
+            (20, 20),
+        ]
+        assert (
+            spark.sql(
+                "SELECT named_struct('file_size', 123) AS _metadata, _metadata.file_size FROM hidden_columns"
+            ).collect()
+            == [(Row(file_size=123), 123)] * 2
+        )
+        files = spark.sql("SELECT _metadata.file_name FROM hidden_columns ORDER BY id").collect()
+        assert spark.sql("SELECT _metadata.file_name FROM hidden_columns _metadata ORDER BY id").collect() == files
+        assert spark.sql(
+            "SELECT id AS _metadata, t._metadata.file_name FROM hidden_columns t ORDER BY id"
+        ).collect() == [(10, files[0][0]), (20, files[1][0])]
+        with pytest.raises(Exception, match="cannot resolve attribute"):
+            spark.sql(
+                "SELECT id FROM hidden_columns a WHERE EXISTS (SELECT 1 WHERE a._metadata.file_size > 0)"
+            ).collect()
+
+
+def test_metadata_expression_inputs(spark, lake_table):
+    fmt, _ = lake_table
+    field = "_pos" if fmt == "iceberg" else "_metadata.file_size"
+    expected = spark.sql(f"SELECT id, {field} FROM hidden_columns ORDER BY id").collect()  # noqa: S608
+    assert spark.sql(
+        f"SELECT id FROM hidden_columns a WHERE EXISTS (SELECT 1 FROM hidden_columns b WHERE a.{field} = b.{field}) ORDER BY id"  # noqa: S608
+    ).collect() == [(10,), (20,)]
+    assert (
+        spark.sql(
+            f"SELECT * FROM hidden_columns LATERAL VIEW explode(array({field})) AS p ORDER BY id"  # noqa: S608
+        ).collect()
+        == expected
+    )
+    assert spark.sql(f"SELECT id, IDENTIFIER('{field}') FROM hidden_columns ORDER BY id").collect() == expected  # noqa: S608
+    with pytest.raises(Exception, match="cannot resolve attribute"):
+        spark.sql(f"SELECT a.{field} FROM hidden_columns a JOIN hidden_columns b USING (id)").collect()  # noqa: S608
+    with pytest.raises(Exception, match="cannot resolve attribute"):
+        spark.sql(f"SELECT a.{field} FROM hidden_columns a NATURAL JOIN hidden_columns b").collect()  # noqa: S608
+    frame = spark.table("hidden_columns")
+    assert frame.withColumn("my", f.col(field)).orderBy("id").collect() == expected
+    assert frame.select("id").select("id", field).orderBy("id").collect() == expected
+    assert frame.repartition(2, field).orderBy("id").collect() == [(10,), (20,)]

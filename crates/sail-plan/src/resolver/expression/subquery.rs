@@ -136,6 +136,16 @@ impl PlanResolver<'_> {
         if query.all_out_ref_exprs().is_empty() || query.schema().fields().len() != 1 {
             return Ok(expr_fn::scalar_subquery(Arc::new(query)));
         }
+        // A FROM-less scalar reference returns exactly one value per
+        // outer row. No scalar join or cardinality check is necessary.
+        if let LogicalPlan::Projection(projection) = &query
+            && let LogicalPlan::EmptyRelation(empty) = projection.input.as_ref()
+            && empty.produce_one_row
+            && let [expr] = projection.expr.as_slice()
+            && let Expr::OuterReferenceColumn(_, column) = expr.clone().unalias()
+        {
+            return Ok(Expr::Column(column));
+        }
         if exists_in_plan_or_cte_definitions(&query, &mut |plan| {
             Ok(matches!(plan, LogicalPlan::Aggregate(_)))
         })? {

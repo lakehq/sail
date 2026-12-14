@@ -212,7 +212,12 @@ impl PlanResolver<'_> {
                 "attribute {name:?} is missing from the schema: cannot resolve attribute"
             )));
         };
-        match self.resolve_outer_field(&name, &outer_schema, state)? {
+        match self.resolve_outer_field(
+            &name,
+            &outer_schema,
+            state,
+            !local_schema.fields().is_empty(),
+        )? {
             Some((name, expr)) => Ok(NamedExpr::new(vec![name], expr)),
             None => Err(PlanError::AnalysisError(format!(
                 // Spark tests expect the error message to start with: "attribute {name:?} is missing"
@@ -385,9 +390,22 @@ impl PlanResolver<'_> {
             // Reuse the matching fields for extraction rather than scanning the
             // schema again after choosing a qualifier. Stop even if extraction is
             // unsupported: a matching root still shadows less-qualified roots.
+            // Spark resolves lateral aliases before file-source metadata, but
+            // after ordinary input fields and connector metadata (e.g. _pos).
             let mut fields = self
                 .matching_root_fields(schema, q.as_ref(), root.as_ref(), plan_id, state)
-                .filter(|(_, _, info)| !metadata_only || info.is_metadata());
+                .filter(|(_, _, info)| {
+                    if metadata_only {
+                        return info.is_metadata();
+                    }
+                    !info.projects_metadata()
+                        || q.is_some()
+                        || plan_id.is_some()
+                        || !state.get_lateral_projections().iter().any(|expr| {
+                            matches!(expr.name.as_slice(), [alias]
+                                if self.merge_name_key(alias) == self.merge_name_key(root.as_ref()))
+                        })
+                });
             let Some((mut qualifier, mut field, mut info)) = fields.next() else {
                 continue;
             };
@@ -528,11 +546,15 @@ impl PlanResolver<'_> {
         name: &spec::ObjectName,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
+        has_local_input: bool,
     ) -> PlanResult<Option<(String, expr::Expr)>> {
         for (q, root, inner) in Self::generate_qualified_nested_field_candidates(name.parts()).rev()
         {
-            let mut fields =
-                self.matching_root_fields(schema, q.as_ref(), root.as_ref(), None, state);
+            // File-source metadata cannot be recovered by a FROM-less
+            // subquery. Connector columns are ordinary outer attributes.
+            let mut fields = self
+                .matching_root_fields(schema, q.as_ref(), root.as_ref(), None, state)
+                .filter(|(_, _, info)| has_local_input || !info.projects_metadata());
             let Some((qualifier, field, info)) = fields.next() else {
                 continue;
             };
