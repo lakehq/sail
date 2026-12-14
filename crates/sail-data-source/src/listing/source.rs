@@ -479,6 +479,17 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         Ok(Some((source.schema(), partitions)))
     }
 
+    fn parse_partition_value(
+        &self,
+        value: &str,
+        field: &Field,
+        time_zone: Option<&str>,
+    ) -> Result<Option<datafusion_common::ScalarValue>> {
+        Ok(Some(crate::listing::partition::parse_partition_value(
+            value, field, time_zone,
+        )?))
+    }
+
     fn supports_registered_partitions(&self) -> bool {
         true
     }

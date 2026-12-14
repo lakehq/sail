@@ -175,6 +175,7 @@ impl MemoryCatalogProvider {
         let database = Namespace::try_from(namespace)?;
         let table = table.clone();
         let databases = self.databases.clone();
+        let reserved_locations = self.reserved_locations.clone();
         let location_gate = self.location_gate.clone();
         let namespace_gate = self.namespace_gate(&database);
         let table_gate = self.table_gate(&database, &table);
@@ -221,7 +222,7 @@ impl MemoryCatalogProvider {
             });
             // The namespace reservation prevents removal/recreation of this database. No DashMap
             // guard survives the I/O above and there is no await or fallible step after it.
-            databases.entry(database).and_modify(|db| {
+            databases.entry(database.clone()).and_modify(|db| {
                 if result.is_ok() {
                     if let Some(backup) = &replacement.migration_backup
                         && backup.retain
@@ -245,6 +246,11 @@ impl MemoryCatalogProvider {
                     db.uncertain_tables.insert(table.clone());
                 }
             });
+            if result.is_ok() || !matches!(result, Err(CatalogError::CommitStateUnknown(_))) {
+                reserved_locations.retain(|_, reserved| {
+                    !(reserved.database == database && reserved.table == table)
+                });
+            }
             result
         })
         .await

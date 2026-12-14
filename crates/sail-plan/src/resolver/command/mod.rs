@@ -443,8 +443,18 @@ impl PlanResolver<'_> {
     }
 
     fn resolve_catalog_command(&self, command: CatalogCommand) -> PlanResult<LogicalPlan> {
+        self.resolve_catalog_command_with_reservation(command, None)
+    }
+
+    fn resolve_catalog_command_with_reservation(
+        &self,
+        command: CatalogCommand,
+        reservation: Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
+    ) -> PlanResult<LogicalPlan> {
         Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(CatalogCommandNode::try_new(self.ctx, command)?),
+            node: Arc::new(
+                CatalogCommandNode::try_new(self.ctx, command)?.with_reservation(reservation),
+            ),
         }))
     }
 }

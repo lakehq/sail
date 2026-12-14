@@ -430,7 +430,7 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         location: &str,
         empty_dir: Option<&std::path::Path>,
         reserve: bool,
-    ) -> CatalogResult<bool> {
+    ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
         self.inner
             .reserve_managed_table_location(database, table, location, empty_dir, reserve)
             .await

@@ -274,8 +274,8 @@ impl PlanResolver<'_> {
                 .await;
         }
         let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
-        let location = if let Some(location) = location {
-            location
+        let (location, location_reservation) = if let Some(location) = location {
+            (location, None)
         } else {
             self.resolve_default_table_location(&table).await?
         };
@@ -308,7 +308,7 @@ impl PlanResolver<'_> {
                 is_write_precondition: false,
             },
         };
-        self.resolve_catalog_command(command)
+        self.resolve_catalog_command_with_reservation(command, location_reservation)
     }
 
     pub(in super::super) async fn resolve_catalog_clone_table(
@@ -334,25 +334,32 @@ impl PlanResolver<'_> {
             ));
         }
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let target = if let Some(path) = manager.delta_table_path(table.parts()).await? {
-            CloneTarget::Path(path.into())
-        } else {
-            let default_location = match &definition.location {
-                Some(location) => location.clone(),
-                None => self.resolve_default_table_location(&table).await?,
+        let (target, location_reservation) =
+            if let Some(path) = manager.delta_table_path(table.parts()).await? {
+                (CloneTarget::Path(path.into()), None)
+            } else {
+                let (default_location, reservation) = match &definition.location {
+                    Some(location) => (location.clone(), None),
+                    None => self.resolve_default_table_location(&table).await?,
+                };
+                (
+                    CloneTarget::Table {
+                        name: table.into(),
+                        default_location,
+                    },
+                    reservation,
+                )
             };
-            CloneTarget::Table {
-                name: table.into(),
-                default_location,
-            }
-        };
-        self.resolve_catalog_command(CatalogCommand::CloneTable {
-            target,
-            source: source.into(),
-            location: definition.location,
-            mode: definition.mode,
-            is_external: definition.external,
-        })
+        self.resolve_catalog_command_with_reservation(
+            CatalogCommand::CloneTable {
+                target,
+                source: source.into(),
+                location: definition.location,
+                mode: definition.mode,
+                is_external: definition.external,
+            },
+            location_reservation,
+        )
     }
 
     pub(in super::super) async fn resolve_catalog_convert_to_delta(
@@ -620,8 +627,8 @@ impl PlanResolver<'_> {
                 .resolve_create_delta_path(path, &columns, mode, builder, state)
                 .await;
         }
-        let location = if let Some(location) = location {
-            location
+        let (location, location_reservation) = if let Some(location) = location {
+            (location, None)
         } else {
             self.resolve_default_table_location(&table).await?
         };
@@ -685,7 +692,7 @@ impl PlanResolver<'_> {
                 is_write_precondition: false,
             },
         };
-        self.resolve_catalog_command(command)
+        self.resolve_catalog_command_with_reservation(command, location_reservation)
     }
 
     pub(in super::super) async fn resolve_catalog_create_table_as_select(
@@ -834,7 +841,10 @@ impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_default_table_location(
         &self,
         table: &spec::ObjectName,
-    ) -> PlanResult<String> {
+    ) -> PlanResult<(
+        String,
+        Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
+    )> {
         let [qualifier @ .., last] = table.parts() else {
             return Err(PlanError::invalid("missing table name"));
         };
@@ -871,26 +881,29 @@ impl PlanResolver<'_> {
         let location = format!("{}{delimiter}{name}", base.trim_end_matches(delimiter));
         let unique_location = || format!("{location}-{}", uuid::Uuid::new_v4());
         if database.location.is_none() {
-            return Ok(unique_location());
+            return Ok((unique_location(), None));
         }
         let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)?
         else {
-            return Ok(location);
+            return Ok((location, None));
         };
         // Uncertain commits must block access to their own table only.
         let namespace = database.database.try_into()?;
         match provider.get_table(&namespace, last.as_ref()).await {
             Ok(existing) => {
-                return Ok(match existing.kind {
-                    TableKind::Table {
-                        location: Some(current),
-                        is_external: false,
-                        ..
-                    } => current,
-                    // A refresh keeps the external table's own location.
-                    // Its unused default must not block IF NOT EXISTS.
-                    _ => unique_location(),
-                });
+                return Ok((
+                    match existing.kind {
+                        TableKind::Table {
+                            location: Some(current),
+                            is_external: false,
+                            ..
+                        } => current,
+                        // A refresh keeps the external table's own location.
+                        // Its unused default must not block IF NOT EXISTS.
+                        _ => unique_location(),
+                    },
+                    None,
+                ));
             }
             Err(CatalogError::NotFound(CatalogObject::Table, _)) => {}
             Err(error) => return Err(error.into()),
@@ -907,7 +920,7 @@ impl PlanResolver<'_> {
         // with the old name must not share that directory, and concurrent
         // creates in databases sharing a location must reserve atomically.
         let empty_dir = dir.as_deref().filter(|_| !occupied);
-        if provider
+        let Some(reservation) = provider
             .reserve_managed_table_location(
                 &namespace,
                 last.as_ref(),
@@ -916,16 +929,16 @@ impl PlanResolver<'_> {
                 !occupied,
             )
             .await?
-        {
-            return Ok(unique_location());
-        }
+        else {
+            return Ok((unique_location(), None));
+        };
         // An implicit managed location can later be truncated or purged.
         if occupied {
             return Err(PlanError::analysis(format!(
                 "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
             )));
         }
-        Ok(location)
+        Ok((location, Some(reservation)))
     }
 
     fn resolve_catalog_table_partition_by(

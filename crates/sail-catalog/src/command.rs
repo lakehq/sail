@@ -1573,9 +1573,11 @@ impl CatalogCommand {
                 // redirect the command to a table of the same name.
                 let status = manager.get_table_or_view(&table).await?;
                 let TableKind::Table {
+                    columns,
                     location,
                     format,
                     partition_by,
+                    properties,
                     is_external,
                     ..
                 } = status.kind
@@ -1636,8 +1638,91 @@ impl CatalogCommand {
                         )));
                     }
                     let cache_invalidation = ListingCacheInvalidation::from_local_path(ctx, &dir);
+                    let partition_time_zone = properties
+                        .iter()
+                        .rev()
+                        .find_map(|(k, v)| {
+                            k.eq_ignore_ascii_case("option.timeZone")
+                                .then_some(v.clone())
+                        })
+                        .or_else(|| {
+                            sail_common_datafusion::session::time_zone::session_time_zone(
+                                ctx.session_config().options(),
+                            )
+                            .map(str::to_owned)
+                        });
+                    let data_source = ctx
+                        .extension::<DataSourceRegistry>()
+                        .ok()
+                        .and_then(|registry| registry.get_data_source(&format).ok());
+                    let partition_specs = partition_columns
+                        .iter()
+                        .map(|col_name| {
+                            let field = columns
+                                .iter()
+                                .find(|c| {
+                                    if case_sensitive {
+                                        c.name == *col_name
+                                    } else {
+                                        c.name.eq_ignore_ascii_case(col_name)
+                                    }
+                                })
+                                .map(|c| c.field());
+                            let filter = partition
+                                .iter()
+                                .find(|(filter_col, _)| filter_col == col_name)
+                                .map(|(_, val)| match val {
+                                    None => TruncatePartitionFilter::Null,
+                                    Some(expected) => {
+                                        let typed_expected =
+                                            field.as_ref().zip(data_source.as_deref()).and_then(
+                                                |(field, source)| {
+                                                    let parse_input = if field
+                                                        .data_type()
+                                                        .is_numeric()
+                                                        || matches!(
+                                                            field.data_type(),
+                                                            datafusion::arrow::datatypes::DataType::Boolean
+                                                                | datafusion::arrow::datatypes::DataType::Date32
+                                                                | datafusion::arrow::datatypes::DataType::Date64
+                                                                | datafusion::arrow::datatypes::DataType::Binary
+                                                                | datafusion::arrow::datatypes::DataType::LargeBinary
+                                                                | datafusion::arrow::datatypes::DataType::BinaryView
+                                                        )
+                                                    {
+                                                        std::borrow::Cow::Borrowed(expected.as_str())
+                                                    } else {
+                                                        sail_common::utils::hive_partition::escape_path_name(
+                                                            expected,
+                                                        )
+                                                    };
+                                                    source
+                                                        .parse_partition_value(
+                                                            parse_input.as_ref(),
+                                                            field,
+                                                            partition_time_zone.as_deref(),
+                                                        )
+                                                        .ok()
+                                                        .flatten()
+                                                },
+                                            );
+                                        TruncatePartitionFilter::Value {
+                                            raw_expected: expected.clone(),
+                                            typed_expected,
+                                        }
+                                    }
+                                });
+                            TruncatePartitionColumn {
+                                name: col_name.clone(),
+                                field,
+                                filter,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let has_partition_filter = !partition.is_empty();
                     tokio::task::spawn_blocking(move || -> CatalogResult<()> {
-                        let full_spec = !partition.is_empty() && partition.len() == partition_columns.len();
+                        let full_spec =
+                            has_partition_filter && partition.len() == partition_specs.len();
                         let missing_partition = || CatalogError::InvalidArgument(format!(
                             "[PARTITIONS_NOT_FOUND] The specified partition cannot be found in table `{}`.",
                             status.name
@@ -1681,10 +1766,17 @@ impl CatalogCommand {
                         // loses its partition directories; otherwise the table
                         // directory is replaced by an empty one with the same
                         // permissions.
-                        let matched = if partition_columns.is_empty() {
+                        let matched = if partition_specs.is_empty() {
                             replace_with_empty_dir(&dir).map(|()| true)
                         } else {
-                            clear_partition_dirs(&dir, &partition_columns, &partition, case_sensitive)
+                            clear_partition_dirs(
+                                &dir,
+                                &partition_specs,
+                                has_partition_filter,
+                                data_source.as_deref(),
+                                partition_time_zone.as_deref(),
+                                case_sensitive,
+                            )
                         }
                         .map_err(|e| {
                             CatalogError::External(format!(
@@ -2227,6 +2319,32 @@ async fn hydrate_table_metadata(
                     }) {
                         col.is_partition = true;
                         discovered.push(col.name.clone());
+                    } else if let Some(field) = schema.fields().iter().find(|field| {
+                        if case_sensitive {
+                            field.name() == part_name
+                        } else {
+                            field.name().eq_ignore_ascii_case(part_name)
+                        }
+                    }) {
+                        let col_name = field.name().clone();
+                        columns.push(sail_common_datafusion::catalog::TableColumnStatus {
+                            name: col_name.clone(),
+                            data_type: field.data_type().clone(),
+                            nullable: field.is_nullable(),
+                            comment: None,
+                            default: None,
+                            generated_always_as: None,
+                            identity: None,
+                            is_partition: true,
+                            is_bucket: false,
+                            is_cluster: false,
+                            metadata: field
+                                .metadata()
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                        });
+                        discovered.push(col_name);
                     }
                 }
                 if !discovered.is_empty() {
@@ -2425,21 +2543,44 @@ fn local_table_dir(location: &str) -> CatalogResult<Option<std::path::PathBuf>> 
     Ok(dir.map(crate::utils::normalize_local_table_dir))
 }
 
+struct TruncatePartitionColumn {
+    name: String,
+    field: Option<datafusion::arrow::datatypes::Field>,
+    filter: Option<TruncatePartitionFilter>,
+}
+
+enum TruncatePartitionFilter {
+    Null,
+    Value {
+        raw_expected: String,
+        typed_expected: Option<datafusion_common::ScalarValue>,
+    },
+}
+
 /// Empties the partition directories of a Hive-partitioned table (`col=value/...`, one level per
 /// partition column) and leaves everything else under `dir` in place, as Spark's
 /// `TruncateTableCommand` does with the partition locations it gets from the catalog. Each
 /// leaf directory is replaced by an empty one, leaving any leaf symlink target alone.
 fn clear_partition_dirs(
     dir: &std::path::Path,
-    columns: &[String],
-    partition_filter: &[(String, Option<String>)],
+    columns: &[TruncatePartitionColumn],
+    has_partition_filter: bool,
+    data_source: Option<&dyn sail_common_datafusion::datasource::DataSource>,
+    partition_time_zone: Option<&str>,
     case_sensitive: bool,
 ) -> std::io::Result<bool> {
     // Validate all matching branches before modifying any filtered partition.
     // Keep whole-table truncation streaming, including its existing symlink behavior.
     let mut pending = Vec::new();
-    let matched =
-        visit_partition_dirs(dir, columns, partition_filter, case_sensitive, &mut pending)?;
+    let matched = visit_partition_dirs(
+        dir,
+        columns,
+        has_partition_filter,
+        data_source,
+        partition_time_zone,
+        case_sensitive,
+        &mut pending,
+    )?;
     for leaf in pending {
         replace_with_empty_dir(&leaf)?;
     }
@@ -2448,30 +2589,28 @@ fn clear_partition_dirs(
 
 fn visit_partition_dirs(
     dir: &std::path::Path,
-    columns: &[String],
-    partition_filter: &[(String, Option<String>)],
+    columns: &[TruncatePartitionColumn],
+    has_partition_filter: bool,
+    data_source: Option<&dyn sail_common_datafusion::datasource::DataSource>,
+    partition_time_zone: Option<&str>,
     case_sensitive: bool,
     pending: &mut Vec<std::path::PathBuf>,
 ) -> std::io::Result<bool> {
     let Some((column, rest)) = columns.split_first() else {
-        if partition_filter.is_empty() {
+        if !has_partition_filter {
             replace_with_empty_dir(dir)?;
         } else {
             pending.push(dir.to_owned());
         }
         return Ok(true);
     };
-    if !partition_filter.is_empty() && std::fs::symlink_metadata(dir)?.is_symlink() {
+    if has_partition_filter && std::fs::symlink_metadata(dir)?.is_symlink() {
         return Err(std::io::Error::other(format!(
             "TRUNCATE TABLE PARTITION cannot follow a symlink at {}",
             dir.display()
         )));
     }
     let mut matched = false;
-    let expected_filter = partition_filter
-        .iter()
-        .find(|(col, _)| col == column)
-        .map(|(_, val)| val.as_deref());
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -2480,7 +2619,7 @@ fn visit_partition_dirs(
         let Some(raw_value) = name.to_str().and_then(|name| {
             sail_common::utils::hive_partition::partition_value_for_column(
                 name,
-                column,
+                &column.name,
                 case_sensitive,
             )
         }) else {
@@ -2491,17 +2630,39 @@ fn visit_partition_dirs(
         }
         // As in listing scans, recognize the NULL marker before unescaping literals.
         let is_null = raw_value == sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
-        let matches = match expected_filter {
+        let matches = match &column.filter {
             None => true,
-            Some(None) => is_null,
-            Some(Some(expected)) => {
-                !is_null
-                    && sail_common::utils::hive_partition::unescape_path_name(raw_value) == expected
+            Some(TruncatePartitionFilter::Null) => is_null,
+            Some(TruncatePartitionFilter::Value {
+                raw_expected,
+                typed_expected,
+            }) => {
+                if is_null {
+                    false
+                } else if let (Some(expected_scalar), Some(field), Some(source)) =
+                    (typed_expected.as_ref(), column.field.as_ref(), data_source)
+                {
+                    source
+                        .parse_partition_value(raw_value, field, partition_time_zone)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|actual| actual == *expected_scalar)
+                } else {
+                    sail_common::utils::hive_partition::unescape_path_name(raw_value)
+                        == raw_expected.as_str()
+                }
             }
         };
         if matches {
-            matched |=
-                visit_partition_dirs(&path, rest, partition_filter, case_sensitive, pending)?;
+            matched |= visit_partition_dirs(
+                &path,
+                rest,
+                has_partition_filter,
+                data_source,
+                partition_time_zone,
+                case_sensitive,
+                pending,
+            )?;
         }
     }
     Ok(matched)
@@ -3546,12 +3707,19 @@ mod tests {
         std::fs::create_dir_all(&unrelated)?;
         std::fs::write(unrelated.join("keep.parquet"), b"keep")?;
 
-        clear_partition_dirs(
-            tmp.path(),
-            &["a=b".to_string(), "k'2".to_string()],
-            &[],
-            false,
-        )?;
+        let cols = [
+            TruncatePartitionColumn {
+                name: "a=b".to_string(),
+                field: None,
+                filter: None,
+            },
+            TruncatePartitionColumn {
+                name: "k'2".to_string(),
+                field: None,
+                filter: None,
+            },
+        ];
+        clear_partition_dirs(tmp.path(), &cols, false, None, None, false)?;
 
         assert!(part_dir.is_dir());
         assert_eq!(std::fs::read_dir(&part_dir)?.count(), 0);
@@ -5133,13 +5301,36 @@ mod tests {
             std::fs::create_dir_all(d)?;
             std::fs::write(d.join("part-0.parquet"), b"data")?;
         }
-        let cols = vec!["year".to_string(), "month".to_string()];
+        let make_cols = |filters: &[(&str, Option<&str>)]| {
+            ["year", "month"]
+                .into_iter()
+                .map(|name| {
+                    let filter = filters
+                        .iter()
+                        .find(|(col, _)| *col == name)
+                        .map(|(_, val)| match val {
+                            None => TruncatePartitionFilter::Null,
+                            Some(raw) => TruncatePartitionFilter::Value {
+                                raw_expected: (*raw).to_string(),
+                                typed_expected: None,
+                            },
+                        });
+                    TruncatePartitionColumn {
+                        name: name.to_string(),
+                        field: None,
+                        filter,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
 
         // Partial partition spec: only year=2024 is cleared.
         clear_partition_dirs(
             tmp.path(),
-            &cols,
-            &[("year".to_string(), Some("2024".to_string()))],
+            &make_cols(&[("year", Some("2024"))]),
+            true,
+            None,
+            None,
             false,
         )?;
         assert!(!y24_m1.join("part-0.parquet").exists());
@@ -5148,18 +5339,24 @@ mod tests {
         assert!(y_null_m1.join("part-0.parquet").exists());
 
         // Null partition spec: only __HIVE_DEFAULT_PARTITION__ is cleared.
-        clear_partition_dirs(tmp.path(), &cols, &[("year".to_string(), None)], false)?;
+        clear_partition_dirs(
+            tmp.path(),
+            &make_cols(&[("year", None)]),
+            true,
+            None,
+            None,
+            false,
+        )?;
         assert!(!y_null_m1.join("part-0.parquet").exists());
         assert!(y25_m1.join("part-0.parquet").exists());
 
         // Full partition spec on remaining partition.
         clear_partition_dirs(
             tmp.path(),
-            &cols,
-            &[
-                ("year".to_string(), Some("2025".to_string())),
-                ("month".to_string(), Some("1".to_string())),
-            ],
+            &make_cols(&[("year", Some("2025")), ("month", Some("1"))]),
+            true,
+            None,
+            None,
             false,
         )?;
         assert!(!y25_m1.join("part-0.parquet").exists());

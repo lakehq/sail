@@ -6,6 +6,7 @@ use std::sync::Arc;
 use datafusion_common::{DFSchema, DFSchemaRef, Result, plan_err};
 use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use educe::Educe;
+use sail_common_datafusion::catalog::ManagedLocationReservation;
 use sail_common_datafusion::lakeprocedure::{LakeProcedureCall, LakeProcedureRootPlacement};
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -19,6 +20,7 @@ pub struct LakeProcedureNode {
     call: LakeProcedureCall,
     root_placement: LakeProcedureRootPlacement,
     input: Arc<LogicalPlan>,
+    reservation: Option<ManagedLocationReservation>,
 }
 
 impl LakeProcedureNode {
@@ -41,7 +43,13 @@ impl LakeProcedureNode {
             call,
             root_placement,
             input: Arc::new(input),
+            reservation: None,
         })
+    }
+
+    pub fn with_reservation(mut self, reservation: Option<ManagedLocationReservation>) -> Self {
+        self.reservation = reservation;
+        self
     }
 
     pub fn call(&self) -> &LakeProcedureCall {
@@ -50,6 +58,10 @@ impl LakeProcedureNode {
 
     pub fn root_placement(&self) -> LakeProcedureRootPlacement {
         self.root_placement
+    }
+
+    pub fn reservation(&self) -> Option<&ManagedLocationReservation> {
+        self.reservation.as_ref()
     }
 }
 

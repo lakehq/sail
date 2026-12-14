@@ -371,33 +371,20 @@ impl PlanResolver<'_> {
                     part_field.column
                 )));
             };
-            let mut matches = resolved_field_names
-                .iter()
-                .enumerate()
-                .filter(|(_, name)| self.truncate_column_matches(name, &part_field.column));
-            let Some((idx, _)) = matches.next() else {
-                return Err(PlanError::internal(format!(
-                    "partition column `{}` missing from table schema",
-                    part_field.column
-                )));
-            };
-            if matches.next().is_some() {
-                return Err(PlanError::analysis(format!(
-                    "ambiguous partition column `{}`",
-                    part_field.column
-                )));
-            }
-            let (qualifier, field) = input_schema.qualified_field(idx);
+            let (col_expr, leaf_field) = self.resolve_lakehouse_truncate_partition_column(
+                input_schema,
+                resolved_field_names,
+                &part_field.column,
+            )?;
             let scalar = self
                 .resolve_static_partition_value(
                     value_expr,
-                    field.as_ref(),
+                    leaf_field.as_ref(),
                     false,
                     StaticPartitionOperation::Truncate,
                     state,
                 )
                 .await?;
-            let col_expr = col(Column::new(qualifier.cloned(), field.name().clone()));
             let condition = if scalar.is_null() {
                 col_expr.is_null()
             } else {
@@ -408,5 +395,85 @@ impl PlanResolver<'_> {
         predicates.into_iter().reduce(Expr::and).ok_or_else(|| {
             PlanError::invalid("TRUNCATE TABLE PARTITION requires at least one partition column")
         })
+    }
+
+    fn resolve_lakehouse_truncate_partition_column(
+        &self,
+        input_schema: &DFSchema,
+        resolved_field_names: &[String],
+        column_name: &str,
+    ) -> PlanResult<(Expr, Arc<datafusion::arrow::datatypes::Field>)> {
+        let mut top_matches = resolved_field_names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| self.truncate_column_matches(name, column_name));
+        if let Some((idx, _)) = top_matches.next() {
+            if top_matches.next().is_some() {
+                return Err(PlanError::analysis(format!(
+                    "ambiguous partition column `{column_name}`"
+                )));
+            }
+            let (qualifier, field) = input_schema.qualified_field(idx);
+            let expr = col(Column::new(qualifier.cloned(), field.name().clone()));
+            return Ok((expr, Arc::clone(field)));
+        }
+
+        // Iceberg identity partitions can reference nested struct fields using
+        // dot-separated paths (e.g. `s.part`).
+        let mut segments = column_name.split('.');
+        let Some(root_name) = segments.next() else {
+            return Err(PlanError::internal(format!(
+                "partition column `{column_name}` missing from table schema"
+            )));
+        };
+        let rest: Vec<&str> = segments.collect();
+        if rest.is_empty() {
+            return Err(PlanError::internal(format!(
+                "partition column `{column_name}` missing from table schema"
+            )));
+        }
+        let mut root_matches = resolved_field_names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| self.truncate_column_matches(name, root_name));
+        let Some((idx, _)) = root_matches.next() else {
+            return Err(PlanError::internal(format!(
+                "partition column `{column_name}` missing from table schema"
+            )));
+        };
+        if root_matches.next().is_some() {
+            return Err(PlanError::analysis(format!(
+                "ambiguous partition column `{column_name}`"
+            )));
+        }
+        let (qualifier, root_field) = input_schema.qualified_field(idx);
+        let mut expr = col(Column::new(qualifier.cloned(), root_field.name().clone()));
+        let mut current_field = Arc::clone(root_field);
+        for segment in rest {
+            let datafusion::arrow::datatypes::DataType::Struct(children) =
+                current_field.data_type()
+            else {
+                return Err(PlanError::internal(format!(
+                    "partition column `{column_name}` missing from table schema"
+                )));
+            };
+            let mut child_matches = children
+                .iter()
+                .filter(|child| self.truncate_column_matches(child.name(), segment));
+            let Some(child) = child_matches.next() else {
+                return Err(PlanError::internal(format!(
+                    "partition column `{column_name}` missing from table schema"
+                )));
+            };
+            if child_matches.next().is_some() {
+                return Err(PlanError::analysis(format!(
+                    "ambiguous partition column `{column_name}`"
+                )));
+            }
+            expr =
+                datafusion_functions::core::get_field().call(vec![expr, lit(child.name().clone())]);
+            current_field = Arc::clone(child);
+        }
+        Ok((expr, current_field))
     }
 }

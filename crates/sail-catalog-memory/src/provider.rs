@@ -16,8 +16,8 @@ use sail_catalog::provider::{
 };
 use sail_catalog::utils::{quote_namespace_if_needed, resolve_local_table_dir};
 use sail_common_datafusion::catalog::{
-    CatalogPartitionField, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement,
-    TableStatus, alter_column_default, alter_column_type,
+    CatalogPartitionField, DatabaseStatus, ManagedLocationReservation, TableColumnStatus,
+    TableKind, TableReplacement, TableStatus, alter_column_default, alter_column_type,
 };
 use sail_common_datafusion::column_features::ColumnFeatures;
 use tokio::sync::RwLock;
@@ -154,6 +154,12 @@ fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> Ca
     })
 }
 
+struct ReservedLocation {
+    database: Namespace,
+    table: String,
+    location: String,
+}
+
 /// An in-memory catalog provider.
 pub struct MemoryCatalogProvider {
     name: String,
@@ -163,7 +169,7 @@ pub struct MemoryCatalogProvider {
     gate_acquisitions: AtomicU64,
     // Take before namespace and table locks when installing a location or checking aliases.
     location_gate: Arc<RwLock<()>>,
-    reserved_locations: Arc<DashMap<(Namespace, String), String>>,
+    reserved_locations: Arc<DashMap<u64, ReservedLocation>>,
     namespace_gates: DashMap<Namespace, Arc<RwLock<()>>>,
     table_gates: DashMap<(Namespace, String), Arc<RwLock<()>>>,
 }
@@ -526,7 +532,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         candidate: &str,
         empty_dir: Option<&std::path::Path>,
         reserve: bool,
-    ) -> CatalogResult<bool> {
+    ) -> CatalogResult<Option<ManagedLocationReservation>> {
         let _location = self.location_gate.write().await;
         let mut locations = HashSet::new();
         for db in self.databases.iter() {
@@ -535,7 +541,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                     continue;
                 };
                 if db.key() == database && location == candidate {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 let Some(dir) = empty_dir else {
                     continue;
@@ -549,30 +555,30 @@ impl CatalogProvider for MemoryCatalogProvider {
                 };
                 let path = sail_catalog::utils::normalize_local_table_dir(path);
                 if path == dir {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 locations.insert(path);
             }
         }
         for entry in self.reserved_locations.iter() {
-            let (reserved_db, reserved_table) = entry.key();
-            if reserved_db == database && reserved_table == table {
-                continue;
-            }
-            let location = entry.value();
-            if reserved_db == database && location == candidate {
-                return Ok(true);
+            let reserved = entry.value();
+            if &reserved.database == database && reserved.location == candidate {
+                return Ok(None);
             }
             let Some(dir) = empty_dir else {
                 continue;
             };
-            let location = if location.is_empty() { "." } else { location };
+            let location = if reserved.location.is_empty() {
+                "."
+            } else {
+                reserved.location.as_str()
+            };
             let Ok(Some(path)) = resolve_local_table_dir(location, "CREATE TABLE") else {
                 continue;
             };
             let path = sail_catalog::utils::normalize_local_table_dir(path);
             if path == dir {
-                return Ok(true);
+                return Ok(None);
             }
             locations.insert(path);
         }
@@ -592,14 +598,25 @@ impl CatalogProvider for MemoryCatalogProvider {
             .await
             .map_err(|e| CatalogError::External(format!("cannot check table directory: {e}")))?;
             if aliased {
-                return Ok(true);
+                return Ok(None);
             }
         }
         if reserve {
-            self.reserved_locations
-                .insert((database.clone(), table.to_string()), candidate.to_string());
+            let id = next_generation();
+            self.reserved_locations.insert(
+                id,
+                ReservedLocation {
+                    database: database.clone(),
+                    table: table.to_string(),
+                    location: candidate.to_string(),
+                },
+            );
+            let reserved_locations = self.reserved_locations.clone();
+            return Ok(Some(ManagedLocationReservation::new(move || {
+                reserved_locations.remove(&id);
+            })));
         }
-        Ok(false)
+        Ok(Some(ManagedLocationReservation::noop()))
     }
 
     async fn create_database(
@@ -696,7 +713,8 @@ impl CatalogProvider for MemoryCatalogProvider {
                     )));
                 }
                 let _ = entry.remove_entry();
-                self.reserved_locations.retain(|(db, _), _| db != database);
+                self.reserved_locations
+                    .retain(|_, reserved| &reserved.database != database);
                 Ok(())
             }
             Entry::Vacant(_) => {
@@ -824,7 +842,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         db.tables.insert(table.to_string(), status.clone());
         db.changed(table);
         self.reserved_locations
-            .remove(&(database.clone(), table.to_string()));
+            .retain(|_, reserved| !(&reserved.database == database && reserved.table == table));
         Ok(status)
     }
 
@@ -918,19 +936,22 @@ impl CatalogProvider for MemoryCatalogProvider {
                     location: Some(location),
                     ..
                 }) if purge => Some(
-                    resolve_local_table_dir(location, "DROP TABLE PURGE")?.ok_or_else(|| {
-                        CatalogError::NotSupported(format!(
-                            "DROP TABLE PURGE for non-local table location: {location}"
-                        ))
-                    })?,
+                    resolve_local_table_dir(location, "DROP TABLE PURGE")?
+                        .map(sail_catalog::utils::normalize_local_table_dir)
+                        .ok_or_else(|| {
+                            CatalogError::NotSupported(format!(
+                                "DROP TABLE PURGE for non-local table location: {location}"
+                            ))
+                        })?,
                 ),
                 _ => None,
             };
             let Some(dir) = dir else {
                 db.changed(table);
                 let removed = db.tables.remove(table).is_some();
-                self.reserved_locations
-                    .remove(&(database.clone(), table.to_string()));
+                self.reserved_locations.retain(|_, reserved| {
+                    !(&reserved.database == database && reserved.table == table)
+                });
                 if removed || if_exists {
                     return Ok(());
                 }
@@ -962,9 +983,9 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
             }
             for entry in reserved_locations.iter() {
-                let (reserved_db, reserved_table) = entry.key();
-                if reserved_db != &database || reserved_table != &table {
-                    locations.push(CatalogLocation::Table(entry.value().clone()));
+                let reserved = entry.value();
+                if reserved.database != database || reserved.table != table {
+                    locations.push(CatalogLocation::Table(reserved.location.clone()));
                 }
             }
             purge_directory(&dir, locations)?;
@@ -972,7 +993,8 @@ impl CatalogProvider for MemoryCatalogProvider {
                 db.changed(&table);
                 db.tables.remove(&table);
             }
-            reserved_locations.remove(&(database, table));
+            reserved_locations
+                .retain(|_, reserved| !(reserved.database == database && reserved.table == table));
             Ok(())
         })
         .await
@@ -1376,13 +1398,28 @@ mod tests {
                 true,
             ),
         );
+        let (r1, r2) = (r1?, r2?);
         // Exactly one caller wins the reservation; the other sees a collision.
-        assert_ne!(r1?, r2?);
+        assert_ne!(r1.is_some(), r2.is_some());
+
+        // Dropping the winner's reservation (abandoned/failed op) releases the location.
+        drop((r1, r2));
+        let re_reserved = provider
+            .reserve_managed_table_location(
+                &db1,
+                "t",
+                &target_loc,
+                Some(target_dir.as_path()),
+                true,
+            )
+            .await?;
+        assert!(re_reserved.is_some());
 
         // Once the winner publishes, the reservation is cleared and the table entry blocks reuse.
         provider
             .create_table(&db1, "t", make_table_options(target_loc.clone(), false))
             .await?;
+        drop(re_reserved);
         assert!(
             provider
                 .reserve_managed_table_location(
@@ -1393,6 +1430,7 @@ mod tests {
                     true,
                 )
                 .await?
+                .is_none()
         );
 
         let _ = std::fs::remove_dir_all(&base);

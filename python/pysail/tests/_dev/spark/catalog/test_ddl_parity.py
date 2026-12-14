@@ -1793,3 +1793,70 @@ def test_truncate_file_partition_uses_table_timezone(spark, managed_db):
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
         spark.conf.set(setting, previous)
+
+
+def test_show_create_and_like_merge_undeclared_discovered_partitions(spark, managed_db, tmp_path):
+    root = tmp_path / "undeclared_part_parquet"
+    for p_val, id_val in [(1, 10), (2, 20)]:
+        part_dir = root / f"p={p_val}"
+        part_dir.mkdir(parents=True)
+        pq.write_table(pa.table({"id": pa.array([id_val], type=pa.int32())}), part_dir / "part-0.parquet")
+
+    src = f"{managed_db}.undeclared_part_src"
+    copy = f"{managed_db}.undeclared_part_copy"
+    spark.sql(
+        f"CREATE TABLE {src} (id INT COMMENT 'row id') USING parquet "
+        f"OPTIONS (mergeSchema 'true') LOCATION '{_escape(root)}'"
+    )
+
+    ddl = spark.sql(f"SHOW CREATE TABLE {src}").first().createtab_stmt
+    assert "PARTITIONED BY (`p`)" in ddl
+    assert "COMMENT 'row id'" in ddl
+
+    spark.sql(f"CREATE TABLE {copy} LIKE {src}")
+    copy_ddl = spark.sql(f"SHOW CREATE TABLE {copy}").first().createtab_stmt
+    assert "PARTITIONED BY (`p`)" in copy_ddl
+    spark.sql(f"INSERT INTO {copy} VALUES (100, 7)")
+    assert sorted(spark.table(copy).collect()) == [(100, 7)]
+
+
+def test_truncate_file_partition_matches_typed_directory_values(spark, managed_db, tmp_path):
+    table = f"{managed_db}.typed_part_tbl"
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING parquet PARTITIONED BY (p)")
+    table_dir = tmp_path / "warehouse" / "typed_part_tbl"
+    for part_spelling, id_val in [("001", 10), ("002", 20)]:
+        part_dir = table_dir / f"p={part_spelling}"
+        part_dir.mkdir(parents=True)
+        pq.write_table(pa.table({"id": pa.array([id_val], type=pa.int32())}), part_dir / "part-0.parquet")
+
+    assert sorted(spark.table(table).collect()) == [(10, 1), (20, 2)]
+    spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = 1)")
+    assert sorted(spark.table(table).collect()) == [(20, 2)]
+
+
+def test_purge_normalizes_database_location_with_parent_segments(spark, tmp_path):
+    db = f"ddl_norm_db_{abs(hash(str(tmp_path))) % 1_000_000}"
+    warehouse = tmp_path / "norm_warehouse"
+    warehouse.mkdir(parents=True)
+    db_loc = warehouse / "missing" / ".."
+    spark.sql(f"CREATE DATABASE {db} LOCATION '{_escape(db_loc)}'")
+    try:
+        table = f"{db}.item"
+        spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        table_dir = warehouse / "item"
+        assert table_dir.exists()
+        spark.sql(f"DROP TABLE {table} PURGE")
+        assert not spark.catalog.tableExists(table)
+        assert not table_dir.exists()
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+def test_truncate_iceberg_nested_identity_partition(spark, managed_db):
+    table = f"{managed_db}.iceberg_nested_part"
+    spark.sql(f"CREATE TABLE {table} (id INT, s STRUCT<part: INT>) USING iceberg PARTITIONED BY (s.part)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, named_struct('part', 11)), (2, named_struct('part', 22))")
+    spark.sql(f"TRUNCATE TABLE {table} PARTITION (`s.part` = 11)")
+    rows = [(r.id, r.s.part) for r in spark.table(table).collect()]
+    assert rows == [(2, 22)]
