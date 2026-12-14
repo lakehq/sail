@@ -423,6 +423,19 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.is_session_local()
     }
 
+    async fn reserve_managed_table_location(
+        &self,
+        database: &Namespace,
+        table: &str,
+        location: &str,
+        empty_dir: Option<&std::path::Path>,
+        reserve: bool,
+    ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
+        self.inner
+            .reserve_managed_table_location(database, table, location, empty_dir, reserve)
+            .await
+    }
+
     fn case_insensitive_identifiers(&self) -> bool {
         self.inner.case_insensitive_identifiers()
     }

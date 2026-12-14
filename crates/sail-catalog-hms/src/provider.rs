@@ -136,9 +136,9 @@ fn build_drop_table_request(purge: bool) -> DropTableRequest {
     });
 
     DropTableRequest {
-        // Sail treats HMS DROP TABLE as metadata-only and never requests
-        // physical data deletion via the HMS delete_data flag.
-        delete_data: false,
+        // Without PURGE, Sail keeps HMS DROP TABLE metadata-only.
+        // With PURGE, HMS requires delete_data=true alongside ifPurge=TRUE to purge managed data.
+        delete_data: purge,
         environment_context,
     }
 }
@@ -1876,7 +1876,7 @@ mod tests {
     fn test_build_drop_table_request_with_purge_sets_if_purge_context() {
         let request = super::build_drop_table_request(true);
 
-        assert!(!request.delete_data);
+        assert!(request.delete_data);
         let properties = request
             .environment_context
             .and_then(|context| context.properties)

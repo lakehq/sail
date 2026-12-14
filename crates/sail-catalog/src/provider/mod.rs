@@ -72,6 +72,25 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
+    /// Check whether the namespace already has a table or active reservation at
+    /// this location. An empty local directory may also have an alias in another
+    /// namespace. Returns `Ok(None)` when the location is already taken (so the
+    /// caller should allocate a distinct location), or `Ok(Some(reservation))`
+    /// when available; when `reserve` is true, the returned handle owns the
+    /// reservation until publication or drop.
+    async fn reserve_managed_table_location(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _location: &str,
+        _empty_dir: Option<&std::path::Path>,
+        _reserve: bool,
+    ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
+        Ok(Some(
+            sail_common_datafusion::catalog::ManagedLocationReservation::noop(),
+        ))
+    }
+
     /// Whether database and table identifiers in this catalog are matched ASCII
     /// case-insensitively (for example, Unity Catalog folds object names to lowercase).
     /// Case-sensitive catalogs (such as Iceberg REST) return `false`.

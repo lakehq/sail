@@ -198,6 +198,8 @@ pub enum Statement {
         truncate: Truncate,
         table: Table,
         name: ObjectName,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        partition: Option<PartitionClause>,
     },
     ShowTableProperties {
         show: Show,

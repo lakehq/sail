@@ -1029,7 +1029,7 @@ impl PlanResolver<'_> {
                             &catalog_table,
                             LakehouseCapability::DeltaRatifiedCommits,
                         )?;
-                    let table_location =
+                    let (table_location, mut location_reservation) =
                         if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
                             if !uses_delta_in_place_replace
                                 && is_replace
@@ -1040,9 +1040,9 @@ impl PlanResolver<'_> {
                                     "relocating an existing table during replacement",
                                 ));
                             }
-                            location.clone()
+                            (location.clone(), None)
                         } else if let Some(requested) = requested_location.clone() {
-                            requested
+                            (requested, None)
                         } else {
                             let default_target = spec::ObjectName::from(catalog_table.clone());
                             self.resolve_default_table_location(&default_target).await?
@@ -1291,12 +1291,12 @@ impl PlanResolver<'_> {
                             if let Some(staged) = &create_plan.staged {
                                 create_options.properties = staged.properties.clone();
                             }
-                            sink_info.lakehouse_table = Some(
-                                create_plan
-                                    .table
-                                    .execution
-                                    .for_operation(LakehouseOperation::Write),
-                            );
+                            let mut execution = create_plan
+                                .table
+                                .execution
+                                .for_operation(LakehouseOperation::Write);
+                            execution.location_reservation = location_reservation.clone();
+                            sink_info.lakehouse_table = Some(execution);
                             let is_iceberg_rest =
                                 sink_info.lakehouse_table.as_ref().is_some_and(|binding| {
                                     matches!(
@@ -1545,8 +1545,12 @@ impl PlanResolver<'_> {
                                         table: catalog_table,
                                         options: create_options,
                                     };
-                                    preconditions
-                                        .push(Arc::new(self.resolve_catalog_command(command)?));
+                                    preconditions.push(Arc::new(
+                                        self.resolve_catalog_command_with_reservation(
+                                            command,
+                                            location_reservation.take(),
+                                        )?,
+                                    ));
                                 }
                             }
                         }

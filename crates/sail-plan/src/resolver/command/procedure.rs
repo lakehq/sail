@@ -244,19 +244,20 @@ impl PlanResolver<'_> {
             arguments: values,
             procedure,
         };
-        if lake_source_name == "iceberg"
+        let location_reservation = if lake_source_name == "iceberg"
             && matches!(
                 invocation.procedure.name.as_str(),
                 "migrate" | "snapshot" | "register_table"
-            )
-        {
+            ) {
             self.bind_iceberg_catalog_procedure_tables(
                 &manager,
                 &procedure_catalog,
                 &mut invocation,
             )
-            .await?;
-        }
+            .await?
+        } else {
+            None
+        };
         let (target, mut planning_target) = match &invocation.procedure.target {
             LakeProcedureTarget::Catalog => (
                 None,
@@ -485,11 +486,10 @@ impl PlanResolver<'_> {
             .plan_procedure(&session, planning_target, &call)
             .await?;
         Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(LakeProcedureNode::try_new(
-                call,
-                plan.implementation,
-                plan.root_placement,
-            )?),
+            node: Arc::new(
+                LakeProcedureNode::try_new(call, plan.implementation, plan.root_placement)?
+                    .with_reservation(location_reservation),
+            ),
         }))
     }
 
@@ -498,7 +498,7 @@ impl PlanResolver<'_> {
         manager: &CatalogManager,
         procedure_catalog: &str,
         invocation: &mut LakeProcedureInvocation,
-    ) -> PlanResult<()> {
+    ) -> PlanResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
         let register = invocation.procedure.name == "register_table";
         let mut destination = None;
         for (parameter, value) in invocation
@@ -547,10 +547,10 @@ impl PlanResolver<'_> {
             invocation.argument("location"),
             Some(LakeProcedureValue::Null)
         ) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(parts) = destination else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(catalog) = parts.first() else {
             return Err(PlanError::invalid("Missing destination catalog"));
@@ -559,13 +559,13 @@ impl PlanResolver<'_> {
             Some(LakeProcedureValue::StringMap(properties)) => properties.get("location").cloned(),
             _ => None,
         };
-        let location = if let Some(location) = location {
-            location
+        let (location, reservation) = if let Some(location) = location {
+            (location, None)
         } else if manager
             .catalog_capabilities(catalog)?
             .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergRestCommit)
         {
-            return Ok(());
+            return Ok(None);
         } else {
             self.resolve_default_table_location(&spec::ObjectName::from(parts))
                 .await?
@@ -579,7 +579,7 @@ impl PlanResolver<'_> {
         {
             *value = LakeProcedureValue::Utf8(location);
         }
-        Ok(())
+        Ok(reservation)
     }
 
     async fn evaluate_procedure_argument(
