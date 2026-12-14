@@ -1107,4 +1107,145 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn restore_historical_deletion_vectors_when_dv_creation_disabled() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let url = Url::parse("memory://restore_dv_disabled/")
+            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+        let log_store = default_logstore(store.clone(), store.clone(), &url, &StorageConfig);
+        let session = SessionContext::new().state();
+
+        let protocol = Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::DeletionVectors]),
+            Some(vec![TableFeature::DeletionVectors]),
+        );
+        let metadata_dv_enabled = Metadata::try_new(
+            Some("restore_dv_disabled".to_string()),
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)])?,
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.enableDeletionVectors".to_string(),
+                "true".to_string(),
+            )]),
+        )?;
+
+        // v0: Create table with deletion vectors enabled.
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata_dv_enabled.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata_dv_enabled.clone()),
+                },
+            )
+            .await?;
+
+        // v1: Add file with a deletion vector.
+        let mut f1 = put_file(&store, "f1.parquet", 150).await?;
+        let dv = DeletionVectorDescriptor {
+            storage_type: StorageType::Inline,
+            path_or_inline_dv: "wi5b=000010000si`. Gra".to_string(),
+            offset: None,
+            size_in_bytes: 16,
+            cardinality: 1,
+        };
+        f1.deletion_vector = Some(dv.clone());
+        f1.stats = Some(r#"{"numRecords":2,"tightBounds":false}"#.to_string());
+        let s0 = load_latest(&log_store).await?;
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(f1.clone())])
+            .build(
+                Some(s0),
+                log_store.clone(),
+                DeltaOperation::Write {
+                    mode: SaveMode::Append,
+                    partition_by: None,
+                    predicate: None,
+                    overwrite_scope: None,
+                },
+            )
+            .await?;
+
+        // v2: Disable deletion vector creation while f1 (with DV) remains active.
+        let s1 = load_latest(&log_store).await?;
+        let metadata_dv_disabled = metadata_dv_enabled.clone().with_configuration(HashMap::from([
+            (
+                "delta.enableDeletionVectors".to_string(),
+                "false".to_string(),
+            ),
+        ]));
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Metadata(metadata_dv_disabled)])
+            .build(
+                Some(s1),
+                log_store.clone(),
+                DeltaOperation::SetTableProperties {
+                    properties: HashMap::from([(
+                        "delta.enableDeletionVectors".to_string(),
+                        "false".to_string(),
+                    )]),
+                },
+            )
+            .await?;
+
+        // v3: Overwrite the table with a file without DVs.
+        let s2 = load_latest(&log_store).await?;
+        let f2 = put_file(&store, "f2.parquet", 200).await?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Remove(f1.clone().into_remove(1_700_000_003_000)),
+                CommitAction::Add(f2.clone()),
+            ])
+            .build(
+                Some(s2),
+                log_store.clone(),
+                DeltaOperation::Write {
+                    mode: SaveMode::Overwrite,
+                    partition_by: None,
+                    predicate: None,
+                    overwrite_scope: None,
+                },
+            )
+            .await?;
+
+        // Restore to v2 (delta.enableDeletionVectors=false, active file has a historical DV).
+        let s3 = load_latest(&log_store).await?;
+        let batch = execute(
+            &session,
+            s3,
+            log_store.clone(),
+            &make_invocation(Some(2), None),
+            &BTreeMap::new(),
+        )
+        .await?;
+        assert_eq!(extract_metrics(&batch), (150, 1, 1, 1, 200, 150));
+
+        let restored = load_latest(&log_store).await?;
+        assert_eq!(restored.version(), 4);
+        assert_eq!(
+            restored
+                .metadata()
+                .configuration()
+                .get("delta.enableDeletionVectors")
+                .map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(restored.adds().len(), 1);
+        assert_eq!(restored.adds()[0].path, "f1.parquet");
+        assert_eq!(restored.adds()[0].deletion_vector, Some(dv));
+
+        Ok(())
+    }
 }
