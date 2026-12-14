@@ -504,10 +504,8 @@ impl<'a> PreparedConflictChecker<'a> {
     }
 
     fn check_added_files(&self, winning: &WinningCommitSummary) -> Result<(), CommitConflictError> {
-        // Changing clustering columns (whether via ALTER TABLE CLUSTER BY or an overwrite/replace
-        // emitting explicit nonempty `delta.clustering` domain metadata) requires all table files
-        // to have statistics for the new clustering columns, so any concurrent file addition
-        // (including blind appends under WriteSerializable or SnapshotIsolation) must conflict.
+        // A concurrent add invalidates whole-table validation of a new CHECK constraint
+        // or the statistics required for new clustering columns, even under SnapshotIsolation.
         let sets_nonempty_clustering_columns = matches!(
             self.operation,
             Some(DeltaOperation::ClusterBy {
@@ -520,7 +518,10 @@ impl<'a> PreparedConflictChecker<'a> {
                     source: Box::new(source),
                 })?
                 .is_some_and(|cols| !cols.is_empty());
-        if sets_nonempty_clustering_columns && !winning.added_files().is_empty() {
+        if (matches!(self.operation, Some(DeltaOperation::AddConstraint { .. }))
+            || sets_nonempty_clustering_columns)
+            && !winning.added_files().is_empty()
+        {
             return Err(CommitConflictError::ConcurrentAppend);
         }
 

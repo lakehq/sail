@@ -17,6 +17,7 @@ import requests
 from pyspark.sql.functions import col
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
+from pysail.testing.spark.session import spark_session_factory
 from pysail.tests._dev.spark.catalog.unity.conftest import (
     _actions,
     _columns,
@@ -26,6 +27,7 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _location_to_path,
     _table_location,
     _unity_column,
+    _unity_delta_commit_info,
     _unity_table_info,
     _unity_table_parts,
 )
@@ -1289,7 +1291,9 @@ def test_empty_replace_preserves_metadata_id_column_metadata_and_strips_protocol
 
 def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
     spark: SparkSession,
+    remote: str,
     unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
     """Non-CM managed UC table ALTER, ADD CONSTRAINT, and schema-preserving REPLACE."""
@@ -1374,11 +1378,46 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
         ):
             spark.sql(stmt)
 
-    spark.sql(f"ALTER TABLE {cm} ADD CONSTRAINT id_pos CHECK (id > 0)")
     spark.sql(f"INSERT INTO {cm} VALUES (1, 'ok')")
-    with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
-        spark.sql(f"INSERT INTO {cm} VALUES (0, 'bad')")
-    assert _rows(spark, cm, "id") == [(1, "ok")]
+    location = _location_to_path(_table_location(spark, cm))
+    constraint = "delta.constraints.id_pos"
+    spark.sql(f"ALTER TABLE {cm} ADD CONSTRAINT id_pos CHECK (id > 0)")
+    version, actions = _latest_commit(location)
+    assert version == 2
+    assert _unity_delta_commit_info(unity_rest_url, cm, version)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["configuration"][constraint] == "id > 0"
+    assert _unity_table_info(unity_rest_url, cm)["properties"][constraint] == "id > 0"
+
+    with spark_session_factory(remote) as sessions:
+        reopened = sessions.create()
+        with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+            reopened.sql(f"INSERT INTO {cm} VALUES (0, 'bad')")
+        reopened.sql(f"INSERT INTO {cm} VALUES (2, 'valid')")
+
+        for version, columns in enumerate([["id"], ["name", "id"], []], start=4):
+            keys = f"({', '.join(columns)})" if columns else "NONE"
+            spark.sql(f"ALTER TABLE {cm} CLUSTER BY {keys}")
+            latest, actions = _latest_commit(location)
+            assert latest == version
+            assert _unity_delta_commit_info(unity_rest_url, cm, version)
+            (domain,) = _actions(actions, "domainMetadata")
+            assert domain["domain"] == "delta.clustering"
+            assert not domain["removed"]
+            paths = [[column] for column in columns]
+            assert json.loads(domain["configuration"])["clusteringColumns"] == paths
+            if unity_uses_delta_api:
+                published = _delta_api_table(unity_rest_url, cm)
+                assert published["latest-table-version"] == version
+                assert json.loads(published["metadata"]["properties"]["clusteringColumns"]) == paths
+                assert published["metadata"]["properties"][constraint] == "id > 0"
+
+            reader = sessions.create()
+            detail = reader.sql(f"DESCRIBE DETAIL {cm}").first()
+            assert {"catalogManaged", "checkConstraints", "clustering", "domainMetadata"} <= set(detail.tableFeatures)
+            assert detail.properties[constraint] == "id > 0"
+            assert detail.clusteringColumns == columns
+            assert _rows(reader, cm, "id") == [(1, "ok"), (2, "valid")]
 
 
 def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejection(

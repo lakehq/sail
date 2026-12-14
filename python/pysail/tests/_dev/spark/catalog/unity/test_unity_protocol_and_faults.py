@@ -45,6 +45,7 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _actions,
     _create_table_with_table_api,
     _create_unity_managed_delta_table,
+    _delta_api_table,
     _delta_commit_actions,
     _delta_commit_file,
     _location_to_path,
@@ -53,6 +54,7 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _staged_delta_commit_files,
     _table_location,
     _unity_column,
+    _unity_delta_commit_info,
     _unity_table_info,
 )
 from pysail.tests._dev.spark.delta.utils import _commits, _tree
@@ -409,6 +411,96 @@ def test_delta_commit_fault_recovery_unknown_outcome_and_rate_limit(
         )
         spark.sql(f"CREATE TABLE {recovered} USING delta AS SELECT 42 AS id")
         assert _rows(spark, f"SELECT id FROM {recovered}") == [(42,)]
+    finally:
+        unity_fault_proxy.reset()
+
+
+@pytest.mark.parametrize(
+    ("alter", "competing_keys"),
+    [
+        pytest.param("ADD CONSTRAINT id_pos CHECK (id > 0)", None, id="check"),
+        pytest.param("CLUSTER BY (name)", ["name", "id"], id="change"),
+        pytest.param("CLUSTER BY NONE", ["name"], id="disable"),
+    ],
+)
+def test_managed_delta_ddl_rejection_and_conflict(
+    spark: SparkSession,
+    remote: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+    alter: str,
+    competing_keys: list[str] | None,
+) -> None:
+    table = f"{database}.ddl_race"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, name STRING) USING delta CLUSTER BY (id) "
+        "TBLPROPERTIES ('delta.isolationLevel'='SnapshotIsolation')"
+    )
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'ok')")
+    location = _location_to_path(_table_location(spark, table))
+    before = _tree(location)
+    features = spark.sql(f"DESCRIBE DETAIL {table}").first().tableFeatures
+    properties = _unity_table_info(unity_rest_url, table)["properties"]
+
+    def is_commit(path: str) -> bool:
+        if unity_uses_delta_api:
+            return "/delta/v1/" in path and path.endswith("/tables/ddl_race")
+        return path == "/delta/preview/commits"
+
+    def check_table(version: int, columns: list[str], rows: list[tuple[int, str]]) -> None:
+        with spark_session_factory(remote) as sessions:
+            reader = sessions.create()
+            detail = reader.sql(f"DESCRIBE DETAIL {table}").first()
+            assert set(detail.tableFeatures) == set(features)
+            assert detail.clusteringColumns == columns
+            assert "delta.constraints.id_pos" not in detail.properties
+            assert _rows(reader, f"SELECT * FROM {table} ORDER BY id") == rows
+        assert _published_versions(location) == list(range(version + 1))
+        assert _unity_delta_commit_info(unity_rest_url, table, version)
+        if unity_uses_delta_api:
+            published = _delta_api_table(unity_rest_url, table)
+            assert published["latest-table-version"] == version
+            props = published["metadata"]["properties"]
+            assert "delta.constraints.id_pos" not in props
+            assert json.loads(props["clusteringColumns"]) == [[column] for column in columns]
+
+    unity_fault_proxy.reset()
+    try:
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "POST",
+                is_commit,
+                "respond",
+                status=403,
+                body=delta_error_bytes("ForbiddenException", 403, "DDL denied"),
+            )
+        )
+        with pytest.raises(Exception, match=r"403|DDL denied"):
+            spark.sql(f"ALTER TABLE {table} {alter}").collect()
+        assert _tree(location) == before
+        assert _unity_table_info(unity_rest_url, table)["properties"] == properties
+        check_table(1, ["id"], [(1, "ok")])
+
+        # Insert an unchecked row or change the same domain after validation and before ratification.
+        if competing_keys is None:
+            winner = f"INSERT INTO {table} VALUES (0, 'bad')"
+            expected_rows = [(0, "bad"), (1, "ok")]
+        else:
+            winner = f"ALTER TABLE {table} CLUSTER BY ({', '.join(competing_keys)})"
+            expected_rows = [(1, "ok")]
+        with spark_session_factory(remote) as sessions:
+            other = sessions.create()
+            unity_fault_proxy.add_rule(
+                FaultRule("main", "POST", is_commit, "before_forward", callback=lambda: other.sql(winner).collect())
+            )
+            with pytest.raises(Exception, match=r"(?i)conflict"):
+                spark.sql(f"ALTER TABLE {table} {alter}").collect()
+        (staged,) = _staged_delta_commit_files(location, 2)
+        assert staged.read_bytes() == _delta_commit_file(location, 2).read_bytes()
+        check_table(2, competing_keys or ["id"], expected_rows)
     finally:
         unity_fault_proxy.reset()
 
