@@ -439,9 +439,10 @@ mod tests {
                 ("tag".into(), "frozen".into()),
             ],
         ] {
-            let result = r#gen::IcebergReadOptions::resolve_option_layers(vec![
-                OptionLayer::OptionList { items },
-            ]);
+            let result =
+                r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+                    items,
+                }]);
             assert!(
                 matches!(
                     &result,
@@ -452,22 +453,20 @@ mod tests {
             );
         }
 
-        let named = r#gen::IcebergReadOptions::resolve_option_layers(vec![
-            OptionLayer::OptionList {
+        let named =
+            r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
                 items: vec![
                     ("start-snapshot-id".into(), "1".into()),
                     ("versionAsOf".into(), "audit".into()),
                 ],
-            },
-        ])?;
+            }])?;
         assert!(named.has_incremental_bounds);
         assert_eq!(named.version_as_of.as_deref(), Some("audit"));
 
-        let plain = r#gen::IcebergReadOptions::resolve_option_layers(vec![
-            OptionLayer::OptionList {
+        let plain =
+            r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
                 items: vec![("versionAsOf".into(), "audit".into())],
-            },
-        ])?;
+            }])?;
         assert!(!plain.has_incremental_bounds);
         Ok(())
     }
