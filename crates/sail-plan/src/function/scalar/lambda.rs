@@ -14,7 +14,7 @@ use datafusion_expr::{
 use datafusion_functions_nested::expr_fn;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_function::scalar::array::array_aggregate::ArrayAggregate;
+use sail_function::scalar::array::array_aggregate::{ArrayAggregate, accumulator_field};
 use sail_function::scalar::array::array_exists::ArrayExists;
 use sail_function::scalar::array::array_filter::ArrayFilter;
 use sail_function::scalar::array::array_forall::ArrayForall;
@@ -484,11 +484,8 @@ fn aggregate(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                     .unwrap_or_else(|| "acc".to_string()),
                 _ => "acc".to_string(),
             };
-            let finish_field = Arc::new(Field::new(
-                acc.clone(),
-                zero.get_type(input.function_context.schema)?,
-                true,
-            ));
+            let (_, zero_field) = zero.to_field(input.function_context.schema)?;
+            let finish_field = accumulator_field(acc.clone(), &zero_field);
             let finish = expr::Expr::Lambda(Lambda::new(
                 vec![acc.clone()],
                 expr::Expr::LambdaVariable(LambdaVariable::new(acc, Some(finish_field))),
