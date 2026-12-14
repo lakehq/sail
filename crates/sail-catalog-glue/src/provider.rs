@@ -2227,9 +2227,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 }
                 let mut status = self.table_to_status(database, tbl)?;
                 if self.config.vended_credentials
-                    && raw_table_location(tbl)
-                        .and_then(lake_formation::raw_s3_location)
-                        .is_some()
+                    && raw_table_location(tbl).is_some_and(lake_formation::is_s3_location)
                 {
                     status.catalog_metadata.push((
                         lake_formation::REGISTRATION_UNKNOWN.to_string(),

@@ -257,6 +257,16 @@ def test_lake_formation_vending(storage, mode, capfd):
             with pytest.raises(Exception, match="does not match the storage route"):
                 spark.table("sail.test_db.listed").collect()
 
+            listed["StorageDescriptor"]["Location"] = f"s3://{BUCKET}/{mode}/tenant/../listed%2F"
+            lookups.clear()
+            signatures.clear()
+            # listTables returns partial metadata on resolution errors, without accessing S3.
+            assert spark.catalog.listTables("sail.test_db")[0].name == "listed"
+            assert lookups == ["listed"]
+            assert not signatures
+            with pytest.raises(Exception, match="Invalid registered Glue S3 location"):
+                spark.table("sail.test_db.listed").collect()
+
             signatures.clear()
             spark.sql(
                 f"CREATE TABLE sail.test_db.created USING parquet LOCATION 's3://{BUCKET}/{mode}/created' AS SELECT 1L AS id"

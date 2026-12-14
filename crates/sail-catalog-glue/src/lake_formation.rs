@@ -15,7 +15,7 @@ use sail_catalog::storage_credentials::storage_route_matches_prefix;
 use sail_common::telemetry::SENSITIVE_CREDENTIAL_REQUEST;
 use sail_common_datafusion::catalog::{
     LakehouseFormat, StorageAccess, StorageCredential, StorageLocationPrefix,
-    TableStorageCredentials,
+    TableStorageCredentials, canonical_storage_scheme,
 };
 use tracing::dispatcher::Dispatch;
 use tracing::instrument::WithSubscriber;
@@ -25,9 +25,17 @@ use tracing::level_filters::LevelFilter;
 pub(super) const TABLE_ARN: &str = "lake_formation_table_arn";
 pub(super) const REGISTRATION_UNKNOWN: &str = "lake_formation_registration_unknown";
 
+// Identify the scheme independently of path validation. An invalid S3 path must
+// still trigger an authoritative registration lookup when hydrating a listing.
+pub(super) fn is_s3_location(location: &str) -> bool {
+    location.split_once(':').is_some_and(|(scheme, _)| {
+        canonical_storage_scheme(&scheme.trim().replace(['\t', '\r', '\n'], "")) == "s3"
+    })
+}
+
 // Glue and Lake Formation return S3 keys with literal percent signs. Iceberg
 // preserves these in its URLs. Hive URLs are already escaped by table_to_status.
-pub(super) fn raw_s3_location(location: &str) -> Option<StorageLocationPrefix> {
+fn raw_s3_location(location: &str) -> Option<StorageLocationPrefix> {
     s3_location(&file_source_location(location.to_string()))
 }
 
@@ -102,18 +110,20 @@ pub(super) fn validated_location(
     location: &str,
     format: &LakehouseFormat,
 ) -> CatalogResult<Option<StorageLocationPrefix>> {
+    if !is_s3_location(location) {
+        return Ok(None);
+    }
     let prefix = match format {
         LakehouseFormat::Iceberg => raw_s3_location(location),
         _ => s3_location(location),
-    };
-    if let Some(prefix) = &prefix
-        && !storage_route_matches_prefix(location, format, prefix)
-    {
+    }
+    .ok_or_else(|| CatalogError::RemoteProtocol("Invalid registered Glue S3 location".into()))?;
+    if !storage_route_matches_prefix(location, format, &prefix) {
         return Err(CatalogError::RemoteProtocol(
             "Glue table location does not match the storage route".into(),
         ));
     }
-    Ok(prefix)
+    Ok(Some(prefix))
 }
 
 pub(super) async fn fetch(
@@ -222,6 +232,30 @@ fn credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_registered_keys_are_distinct_from_non_s3_locations() {
+        for format in [LakehouseFormat::Iceberg, LakehouseFormat::Delta] {
+            for location in [
+                "s3://bucket/tenant/../items",
+                "s3a://bucket/items ",
+                "s3n://bucket/a\\b",
+                "S3://bucket/a//b",
+            ] {
+                assert!(
+                    matches!(
+                        validated_location(location, &format),
+                        Err(CatalogError::RemoteProtocol(_))
+                    ),
+                    "{location}"
+                );
+            }
+            assert!(matches!(
+                validated_location("file:///tmp/items", &format),
+                Ok(None)
+            ));
+        }
+    }
 
     #[test]
     fn iceberg_routes_must_preserve_literal_s3_keys() {
