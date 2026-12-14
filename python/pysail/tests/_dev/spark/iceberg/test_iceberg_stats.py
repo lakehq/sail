@@ -315,6 +315,21 @@ def test_table_stats_variant_and_no_primitive_columns(spark, tmp_path):
             spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+def test_invalid_metadata_directory_is_rejected_before_publication(spark, tmp_path):
+    spark.sql(f"CREATE TABLE invalid_directory (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+    try:
+        before = _find_latest_metadata(tmp_path)
+        with pytest.raises(Exception, match="query or fragment"):
+            spark.sql(
+                "ALTER TABLE invalid_directory SET TBLPROPERTIES ('write.metadata.path'='archive#2026')"
+            ).collect()
+        assert _find_latest_metadata(tmp_path) == before
+        spark.sql("INSERT INTO invalid_directory VALUES (1)")
+        assert spark.table("invalid_directory").collect() == [(1,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS invalid_directory")
+
+
 @pytest.mark.parametrize("directory", ["stats files", "stats%20files"])
 @pytest.mark.parametrize("relative", [True, False])
 def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory, relative):

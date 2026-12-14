@@ -406,7 +406,8 @@ pub(super) async fn execute(
     if !gc_enabled(&metadata) {
         return plan_err!("Cannot delete orphan files: GC is disabled");
     }
-    if prefixes.store_path(&store, url, &metadata.location)? != store.prefix_path
+    let root = super::expire_snapshots::strip_trailing_slashes(&metadata.location);
+    if prefixes.store_path(&store, url, root)? != store.prefix_path
         || table
             .lakehouse_table()
             .and_then(|t| t.table_identity.table_id.as_ref())

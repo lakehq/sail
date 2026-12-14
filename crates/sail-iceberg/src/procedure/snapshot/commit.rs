@@ -305,7 +305,7 @@ pub(crate) async fn commit_snapshot_operation(
             let location = crate::procedure::expire_snapshots::checked_path(
                 &store_context,
                 table_url,
-                &metadata.location,
+                crate::procedure::expire_snapshots::strip_trailing_slashes(&metadata.location),
             )?;
             if location.as_ref().trim_end_matches('/')
                 != store_context.prefix_path.as_ref().trim_end_matches('/')

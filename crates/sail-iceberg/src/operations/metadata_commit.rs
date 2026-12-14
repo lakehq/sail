@@ -113,6 +113,12 @@ impl MetadataFileCommit {
         let requested_codec = MetadataFileCodec::from_properties(&metadata.properties)?;
         let (path, location, use_base, file_for_codec, version_hint) = match style {
             MetadataFileStyle::Versioned(base) => {
+                // Filesystem tables still use this directory for manifests and
+                // statistics. Reject invalid properties before publishing them.
+                crate::physical_plan::write_location::resolve_metadata_directory(
+                    &metadata.properties,
+                    table_url,
+                )?;
                 let file = format!("metadata/v{version}{}", base.0.file_extension());
                 let location = relative_metadata_location(table_url, &file)?;
                 (

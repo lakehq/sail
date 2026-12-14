@@ -1795,11 +1795,15 @@ impl IcebergLakeSource {
         }
 
         let path = &paths[0];
-        sail_data_source::parse_absolute_directory_url(path).ok_or_else(|| {
+        let mut url = sail_data_source::parse_absolute_directory_url(path).ok_or_else(|| {
             DataFusionError::Plan(format!(
                 "Iceberg table location must be an absolute path or URL: {path}"
             ))
-        })
+        })?;
+        if url.path().ends_with("//") {
+            url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
+        }
+        Ok(url)
     }
 
     pub(crate) fn partition_columns_from_metadata(
@@ -2367,6 +2371,16 @@ mod tests {
             )?,
             Some("s3://bucket/table/metadata/v1.metadata.json".to_string())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_table_url_normalizes_repeated_trailing_separators() -> Result<()> {
+        let url = futures::executor::block_on(IcebergLakeSource::parse_table_url(vec![
+            "s3://bucket/table///".to_string(),
+        ]))?;
+        assert_eq!(url.as_str(), "s3://bucket/table/");
+        assert_eq!(crate::utils::url_to_object_path(&url)?.as_ref(), "table");
         Ok(())
     }
 

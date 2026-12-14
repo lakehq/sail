@@ -46,6 +46,25 @@ pub(crate) enum ImportOutput {
 }
 
 impl ImportOutput {
+    fn source_scan(
+        &self,
+        columns: Option<&[String]>,
+        registered: bool,
+        backup: bool,
+    ) -> SourceScan {
+        match self {
+            Self::Snapshot(_) => SourceScan::Snapshot,
+            Self::Migrate {
+                drop_backup: true, ..
+            } => SourceScan::None,
+            // HMS also returns a synthetic partition for unpartitioned tables.
+            // Only tables with partition columns use the direct-file reader.
+            _ if registered && columns.is_some_and(|names| !names.is_empty()) => SourceScan::Direct,
+            Self::AddFiles(_) if columns.is_some() && !backup => SourceScan::Recursive,
+            _ => SourceScan::HivePartitions,
+        }
+    }
+
     fn batch(self, count: i64, partitions: Option<i64>) -> Result<RecordBatch> {
         let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![count]))];
         let schema = match self {
@@ -189,17 +208,11 @@ impl AddFiles {
         } else {
             None
         };
-        // Registered readers only list direct children of each partition.
-        // Ordinary catalog readers may also see nested files skipped by add_files.
-        let scan = match output_schema {
-            ImportOutput::Snapshot(_) => SourceScan::Snapshot,
-            ImportOutput::Migrate {
-                drop_backup: true, ..
-            } => SourceScan::None,
-            _ if catalog_partitions.is_some() => SourceScan::Direct,
-            ImportOutput::AddFiles(_) if catalog_source && !backup_source => SourceScan::Recursive,
-            _ => SourceScan::HivePartitions,
-        };
+        let scan = output_schema.source_scan(
+            declared_parts.as_deref(),
+            catalog_partitions.is_some(),
+            backup_source,
+        );
         let check_directory = |source: &url::Url| -> Result<()> {
             if let Some(target) = &metadata_dir {
                 super::migration::check_metadata_location(scan, source, target)?;
@@ -905,8 +918,30 @@ mod tests {
     use object_store::buffered::DEFAULT_BUFFER_SIZE;
     use object_store::memory::InMemory;
 
-    use super::{import_record_count, validate_source_store};
+    use super::{ImportOutput, SourceScan, import_record_count, validate_source_store};
     use crate::io::test_store::TestStore;
+
+    #[test]
+    fn synthetic_unpartitioned_hms_entry_uses_the_table_reader() {
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let add = ImportOutput::AddFiles(schema.clone());
+        let migrate = ImportOutput::Migrate {
+            schema,
+            drop_backup: false,
+        };
+        assert!(matches!(
+            add.source_scan(Some(&[]), true, false),
+            SourceScan::Recursive
+        ));
+        assert!(matches!(
+            migrate.source_scan(Some(&[]), true, false),
+            SourceScan::HivePartitions
+        ));
+        assert!(matches!(
+            add.source_scan(Some(&["p".into()]), true, false),
+            SourceScan::Direct
+        ));
+    }
 
     #[test]
     fn source_store_includes_azure_container() -> Result<(), Box<dyn std::error::Error>> {
