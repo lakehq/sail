@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -461,25 +461,191 @@ fn row_level_write_schema(
         .fields()
         .iter()
         .map(|field| {
-            if let Some(existing) = current.field_by_name(field.name()) {
-                field.as_ref().clone().with_nullable(!existing.required)
-            } else if let Some(evolved) = write_fields.iter().find(|f| f.name() == field.name()) {
-                let mut metadata = evolved.metadata().clone();
-                for (key, value) in field.metadata() {
-                    if !metadata.contains_key(key) {
-                        metadata.insert(key.clone(), value.clone());
-                    }
-                }
-                evolved_new_field(&field.as_ref().clone().with_metadata(metadata))
-            } else {
-                evolved_new_field(field)
-            }
+            let existing = current.field_by_name(field.name()).map(|f| f.as_ref());
+            let evolved = write_fields
+                .iter()
+                .find(|f| f.name() == field.name())
+                .map(|f| f.as_ref());
+            row_level_write_field(field, existing, evolved, true)
         })
         .collect::<Vec<_>>();
     Ok(Arc::new(Schema::new_with_metadata(
         fields,
         data.metadata().clone(),
     )))
+}
+
+fn row_level_write_field(
+    field: &Field,
+    existing: Option<&crate::spec::NestedField>,
+    evolved: Option<&Field>,
+    preserve_existing_nullability: bool,
+) -> Field {
+    match existing {
+        None => {
+            let merged = merge_evolved_field_metadata(field, evolved);
+            evolved_new_field(&merged)
+        }
+        Some(existing) => {
+            let data_type = match (existing.field_type.as_ref(), field.data_type()) {
+                (crate::spec::Type::Struct(existing_struct), DataType::Struct(input_fields)) => {
+                    let evolved_fields = evolved.and_then(|f| match f.data_type() {
+                        DataType::Struct(fields) => Some(fields.as_ref()),
+                        _ => None,
+                    });
+                    let sanitized = input_fields
+                        .iter()
+                        .map(|child| {
+                            let existing_child = existing_struct
+                                .field_by_name(child.name())
+                                .map(|f| f.as_ref());
+                            let evolved_child = evolved_fields
+                                .and_then(|fields| fields.iter().find(|f| f.name() == child.name()))
+                                .map(|f| f.as_ref());
+                            Arc::new(row_level_write_field(
+                                child,
+                                existing_child,
+                                evolved_child,
+                                false,
+                            ))
+                        })
+                        .collect();
+                    DataType::Struct(sanitized)
+                }
+                (
+                    crate::spec::Type::List(existing_list),
+                    DataType::List(child)
+                    | DataType::LargeList(child)
+                    | DataType::ListView(child)
+                    | DataType::LargeListView(child),
+                ) => {
+                    let evolved_elem = evolved.and_then(|f| match f.data_type() {
+                        DataType::List(elem)
+                        | DataType::LargeList(elem)
+                        | DataType::ListView(elem)
+                        | DataType::LargeListView(elem) => Some(elem.as_ref()),
+                        _ => None,
+                    });
+                    let sanitized = Arc::new(row_level_write_field(
+                        child,
+                        Some(existing_list.element_field.as_ref()),
+                        evolved_elem,
+                        false,
+                    ));
+                    match field.data_type() {
+                        DataType::List(_) => DataType::List(sanitized),
+                        DataType::LargeList(_) => DataType::LargeList(sanitized),
+                        DataType::ListView(_) => DataType::ListView(sanitized),
+                        DataType::LargeListView(_) => DataType::LargeListView(sanitized),
+                        _ => unreachable!(),
+                    }
+                }
+                (crate::spec::Type::Map(existing_map), DataType::Map(entries, sorted)) => {
+                    if let DataType::Struct(entry_fields) = entries.data_type()
+                        && entry_fields.len() == 2
+                    {
+                        let evolved_value = evolved.and_then(|f| match f.data_type() {
+                            DataType::Map(ev_entries, _) => match ev_entries.data_type() {
+                                DataType::Struct(ev_kv) if ev_kv.len() == 2 => {
+                                    Some(ev_kv[1].as_ref())
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        });
+                        let sanitized_value = Arc::new(row_level_write_field(
+                            &entry_fields[1],
+                            Some(existing_map.value_field.as_ref()),
+                            evolved_value,
+                            false,
+                        ));
+                        let sanitized_entries =
+                            Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(
+                                vec![Arc::clone(&entry_fields[0]), sanitized_value].into(),
+                            )));
+                        DataType::Map(sanitized_entries, *sorted)
+                    } else {
+                        field.data_type().clone()
+                    }
+                }
+                _ => field.data_type().clone(),
+            };
+            let mut updated = field.clone().with_data_type(data_type);
+            if preserve_existing_nullability {
+                updated = updated.with_nullable(!existing.required);
+            }
+            updated
+        }
+    }
+}
+
+fn merge_evolved_field_metadata(field: &Field, evolved: Option<&Field>) -> Field {
+    let Some(evolved) = evolved else {
+        return field.clone();
+    };
+    let mut metadata = evolved.metadata().clone();
+    for (key, value) in field.metadata() {
+        if !metadata.contains_key(key) {
+            metadata.insert(key.clone(), value.clone());
+        }
+    }
+    let data_type = match (field.data_type(), evolved.data_type()) {
+        (DataType::Struct(input_fields), DataType::Struct(evolved_fields)) => DataType::Struct(
+            input_fields
+                .iter()
+                .map(|child| {
+                    let evolved_child = evolved_fields
+                        .iter()
+                        .find(|f| f.name() == child.name())
+                        .map(|f| f.as_ref());
+                    Arc::new(merge_evolved_field_metadata(child, evolved_child))
+                })
+                .collect(),
+        ),
+        (
+            DataType::List(child)
+            | DataType::LargeList(child)
+            | DataType::ListView(child)
+            | DataType::LargeListView(child),
+            DataType::List(evolved_elem)
+            | DataType::LargeList(evolved_elem)
+            | DataType::ListView(evolved_elem)
+            | DataType::LargeListView(evolved_elem),
+        ) => {
+            let merged_elem = Arc::new(merge_evolved_field_metadata(child, Some(evolved_elem)));
+            match field.data_type() {
+                DataType::List(_) => DataType::List(merged_elem),
+                DataType::LargeList(_) => DataType::LargeList(merged_elem),
+                DataType::ListView(_) => DataType::ListView(merged_elem),
+                DataType::LargeListView(_) => DataType::LargeListView(merged_elem),
+                _ => unreachable!(),
+            }
+        }
+        (DataType::Map(entries, sorted), DataType::Map(evolved_entries, _)) => {
+            if let (DataType::Struct(kv), DataType::Struct(ev_kv)) =
+                (entries.data_type(), evolved_entries.data_type())
+                && kv.len() == 2
+                && ev_kv.len() == 2
+            {
+                let merged_key = Arc::new(merge_evolved_field_metadata(&kv[0], Some(&ev_kv[0])));
+                let merged_val = Arc::new(merge_evolved_field_metadata(&kv[1], Some(&ev_kv[1])));
+                let merged_entries = Arc::new(
+                    entries
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::Struct(vec![merged_key, merged_val].into())),
+                );
+                DataType::Map(merged_entries, *sorted)
+            } else {
+                field.data_type().clone()
+            }
+        }
+        _ => field.data_type().clone(),
+    };
+    field
+        .clone()
+        .with_data_type(data_type)
+        .with_metadata(metadata)
 }
 
 fn resolve_row_level_writer_options(
@@ -546,4 +712,188 @@ fn apply_row_level_expected_snapshot_requirements(
         return node_expected_snapshot_id;
     }
     node_expected_snapshot_id
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::common::{Result, plan_err};
+
+    use super::row_level_write_field;
+    use crate::spec::{ListType, MapType, NestedField, PrimitiveType, StructType, Type};
+
+    fn source_default_metadata() -> HashMap<String, String> {
+        HashMap::from([
+            ("iceberg.field.initial-default".to_string(), "7".to_string()),
+            ("iceberg.field.write-default".to_string(), "7".to_string()),
+            ("PARQUET:field_id".to_string(), "99".to_string()),
+            ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+        ])
+    }
+
+    #[test]
+    fn row_level_write_field_strips_defaults_from_new_nested_struct_fields() -> Result<()> {
+        let existing = NestedField::required(
+            1,
+            "v",
+            Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                2,
+                "a",
+                Type::Primitive(PrimitiveType::Int),
+            ))])),
+        );
+        let existing_a_meta = HashMap::from([
+            ("iceberg.field.initial-default".to_string(), "1".to_string()),
+            ("PARQUET:field_id".to_string(), "2".to_string()),
+        ]);
+        let input = Field::new(
+            "v",
+            DataType::Struct(
+                vec![
+                    Arc::new(Field::new("a", DataType::Int32, true).with_metadata(existing_a_meta)),
+                    Arc::new(
+                        Field::new("b", DataType::FixedSizeBinary(16), false)
+                            .with_metadata(source_default_metadata()),
+                    ),
+                ]
+                .into(),
+            ),
+            true,
+        );
+
+        let sanitized = row_level_write_field(&input, Some(&existing), None, true);
+        assert!(!sanitized.is_nullable());
+        let DataType::Struct(children) = sanitized.data_type() else {
+            return plan_err!("expected struct");
+        };
+        assert_eq!(
+            children[0].metadata().get("iceberg.field.initial-default"),
+            Some(&"1".to_string())
+        );
+        assert!(children[1].is_nullable());
+        assert!(
+            !children[1]
+                .metadata()
+                .contains_key("iceberg.field.initial-default")
+        );
+        assert!(
+            !children[1]
+                .metadata()
+                .contains_key("iceberg.field.write-default")
+        );
+        assert!(!children[1].metadata().contains_key("PARQUET:field_id"));
+        assert_eq!(
+            children[1].metadata().get("ARROW:extension:name"),
+            Some(&"arrow.uuid".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn row_level_write_field_strips_defaults_from_new_list_and_map_nested_fields() -> Result<()> {
+        let existing_struct = Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+            10,
+            "a",
+            Type::Primitive(PrimitiveType::Int),
+        ))]));
+        let input_struct = DataType::Struct(
+            vec![
+                Arc::new(Field::new("a", DataType::Int32, true)),
+                Arc::new(
+                    Field::new("b", DataType::Int32, false)
+                        .with_metadata(source_default_metadata()),
+                ),
+            ]
+            .into(),
+        );
+
+        let existing_list = NestedField::optional(
+            1,
+            "items",
+            Type::List(ListType::new(Arc::new(NestedField::optional(
+                2,
+                "element",
+                existing_struct.clone(),
+            )))),
+        );
+        let input_list = Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("element", input_struct.clone(), true))),
+            true,
+        );
+        let sanitized_list = row_level_write_field(&input_list, Some(&existing_list), None, true);
+        let DataType::List(elem) = sanitized_list.data_type() else {
+            return plan_err!("expected list");
+        };
+        let DataType::Struct(list_fields) = elem.data_type() else {
+            return plan_err!("expected struct element");
+        };
+        assert!(list_fields[1].is_nullable());
+        assert!(
+            !list_fields[1]
+                .metadata()
+                .contains_key("iceberg.field.initial-default")
+        );
+        assert!(
+            !list_fields[1]
+                .metadata()
+                .contains_key("iceberg.field.write-default")
+        );
+
+        let existing_map = NestedField::optional(
+            3,
+            "entries",
+            Type::Map(MapType::new(
+                Arc::new(NestedField::required(
+                    4,
+                    "key",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+                Arc::new(NestedField::optional(5, "value", existing_struct)),
+            )),
+        );
+        let input_map = Field::new(
+            "entries",
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            Arc::new(Field::new("key", DataType::Utf8, false)),
+                            Arc::new(Field::new("value", input_struct, true)),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )),
+                false,
+            ),
+            true,
+        );
+        let sanitized_map = row_level_write_field(&input_map, Some(&existing_map), None, true);
+        let DataType::Map(entries, _) = sanitized_map.data_type() else {
+            return plan_err!("expected map");
+        };
+        let DataType::Struct(kv) = entries.data_type() else {
+            return plan_err!("expected map entries struct");
+        };
+        let DataType::Struct(val_fields) = kv[1].data_type() else {
+            return plan_err!("expected struct map value");
+        };
+        assert!(val_fields[1].is_nullable());
+        assert!(
+            !val_fields[1]
+                .metadata()
+                .contains_key("iceberg.field.initial-default")
+        );
+        assert!(
+            !val_fields[1]
+                .metadata()
+                .contains_key("iceberg.field.write-default")
+        );
+        Ok(())
+    }
 }
