@@ -260,12 +260,15 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
     fn try_from(config: &SparkRuntimeConfig) -> SparkResult<Self> {
         let mut output = PlanConfig::new()?;
         for key in [
+            SparkConfigKey::SPARK_SQL_FILES_IGNORE_MISSING_FILES,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_RETENTION_DURATION_CHECK_ENABLED,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_VACUUM_RETENTION_WINDOW_IGNORE_ENABLED,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_VACUUM_LOGGING_ENABLED,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MIN_FILE_SIZE,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MAX_FILE_SIZE,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MAX_DELETED_ROWS_RATIO,
+            SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_ZORDER_CHECK_STATS_COLLECTION_ENABLED,
+            SparkConfigKey::SPARK_SQL_CASE_SENSITIVE,
         ] {
             if let Some(value) = config.get_option(key) {
                 output
@@ -312,7 +315,7 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             .get_option(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)
             .map(|x| x.to_string())
         {
-            output.session_timezone = Arc::from(value);
+            output = output.with_session_timezone(&value);
         }
 
         if let Some(value) = config
@@ -361,6 +364,14 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             .transpose()?
         {
             output.legacy_type_coercion_datetime_to_string = value;
+        }
+
+        if let Some(value) = config
+            .get_option(SparkConfigKey::SPARK_SQL_MERGE_NESTED_TYPE_COERCION_ENABLED)
+            .map(|x| x.trim().to_lowercase().parse::<bool>())
+            .transpose()?
+        {
+            output.merge_nested_type_coercion = value;
         }
 
         if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_STORE_ASSIGNMENT_POLICY) {

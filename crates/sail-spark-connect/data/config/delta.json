@@ -19,6 +19,11 @@
     "defaultValue": "1073741824"
   },
   {
+    "key": "spark.databricks.delta.optimize.zorder.checkStatsCollection.enabled",
+    "doc": "Require statistics collection for columns used by OPTIMIZE ZORDER BY.",
+    "defaultValue": "true"
+  },
+  {
     "key": "spark.databricks.delta.replaceWhere.constraintCheck.enabled",
     "doc": "Validates that incoming rows satisfy the Delta conditional overwrite predicate.",
     "defaultValue": "true"

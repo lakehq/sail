@@ -391,7 +391,8 @@ use crate::plan::r#gen::extended_window_udf::UdwfKind;
 use crate::plan::r#gen::{
     CastColumnExprNode, ExtendedAggregateUdf, ExtendedPhysicalExprNode, ExtendedPhysicalPlanNode,
     ExtendedScalarUdf, ExtendedStreamUdf, ExtendedWindowUdf, HilbertColumnPath, HilbertKeyExprNode,
-    IcebergPartitionTransformExprNode, LambdaExprNode, LambdaVariableExprNode,
+    IcebergPartitionTransformExprNode, LambdaExprNode, LambdaVariableExprNode, ZOrderColumnPath,
+    ZOrderKeyExprNode,
 };
 use crate::plan::{StageInputExec, r#gen};
 use crate::proto::converter::MAX_EMPTY_GROUPING_SETS;
@@ -6187,6 +6188,32 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     )?,
                 ))
             }
+            ExprKind::ZorderKey(node) => {
+                if !inputs.is_empty() {
+                    return plan_err!("ZOrderKeyExpr has no inputs, got {}", inputs.len());
+                }
+                let mut column_paths = Vec::with_capacity(node.column_paths.len());
+                let mut string_boundaries = Vec::with_capacity(node.column_paths.len());
+                let mut coord_bounds = Vec::with_capacity(node.column_paths.len());
+                for p in node.column_paths {
+                    column_paths.push(p.segments);
+                    string_boundaries.push(p.string_boundaries);
+                    coord_bounds.push(match (p.min_bound, p.max_bound) {
+                        (Some(lo), Some(hi)) => Some((
+                            (i128::from(p.min_bound_high) << 64) | i128::from(lo),
+                            (i128::from(p.max_bound_high) << 64) | i128::from(hi),
+                        )),
+                        _ => None,
+                    });
+                }
+                Ok(Arc::new(
+                    sail_delta_lake::clustering::zorder::ZOrderKeyExpr::try_new_with_stats(
+                        column_paths,
+                        string_boundaries,
+                        coord_bounds,
+                    )?,
+                ))
+            }
             other => plan_err!("Unsupported physical expr node: {other:?}"),
         }
     }
@@ -6238,6 +6265,25 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .map(|(segments, string_boundaries)| HilbertColumnPath {
                         segments: segments.clone(),
                         string_boundaries: string_boundaries.clone(),
+                    })
+                    .collect(),
+            })
+        } else if let Some(zorder) =
+            node.downcast_ref::<sail_delta_lake::clustering::zorder::ZOrderKeyExpr>()
+        {
+            ExprKind::ZorderKey(ZOrderKeyExprNode {
+                column_paths: zorder
+                    .column_paths()
+                    .iter()
+                    .zip(zorder.string_boundaries().iter())
+                    .zip(zorder.coord_bounds().iter())
+                    .map(|((segments, string_boundaries), bounds)| ZOrderColumnPath {
+                        segments: segments.clone(),
+                        string_boundaries: string_boundaries.clone(),
+                        min_bound: bounds.map(|(lo, _)| lo as u64),
+                        max_bound: bounds.map(|(_, hi)| hi as u64),
+                        min_bound_high: bounds.map_or(0, |(lo, _)| (lo >> 64) as i64),
+                        max_bound_high: bounds.map_or(0, |(_, hi)| (hi >> 64) as i64),
                     })
                     .collect(),
             })
@@ -8561,6 +8607,7 @@ mod tests {
             optimized_partitions: 0,
             num_bins: 4,
             parallelism: 2,
+            zorder_columns: vec![],
             clustering_columns: vec!["id".to_string()],
         };
         let maintenance = DeltaMaintenanceExec::try_new(call.clone(), Default::default(), None)?
@@ -10237,6 +10284,49 @@ mod tests {
             decoded_hilbert.string_boundaries(),
             string_boundaries.as_slice()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_zorder_key_expr() -> Result<()> {
+        let column_paths = vec![
+            vec!["amount".to_string()],
+            vec!["a".to_string()],
+            vec!["nested".to_string(), "x".to_string()],
+        ];
+        let string_boundaries = vec![
+            vec![],
+            vec!["customer0001".to_string(), "customer9999".to_string()],
+            vec![],
+        ];
+        let coord_bounds = vec![
+            Some((-10_i128.pow(37), 10_i128.pow(37) + 1)),
+            Some((10, 1000)),
+            None,
+        ];
+        let expression = Arc::new(
+            sail_delta_lake::clustering::zorder::ZOrderKeyExpr::try_new_with_stats(
+                column_paths.clone(),
+                string_boundaries.clone(),
+                coord_bounds.clone(),
+            )?,
+        ) as Arc<dyn PhysicalExpr>;
+        let context = UnusedPhysicalExprCodecContext;
+        let encode_context = PhysicalExprEncodeCtx::new(&context);
+        let mut buf = Vec::new();
+        RemoteExecutionCodec.try_encode_expr(&expression, &mut buf, &encode_context)?;
+        let schema = Schema::empty();
+        let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
+        let decoded = RemoteExecutionCodec.try_decode_expr(&buf, &[], &decode_context)?;
+        let decoded_zorder = decoded
+            .downcast_ref::<sail_delta_lake::clustering::zorder::ZOrderKeyExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected ZOrderKeyExpr after decode"))?;
+        assert_eq!(decoded_zorder.column_paths(), column_paths.as_slice());
+        assert_eq!(
+            decoded_zorder.string_boundaries(),
+            string_boundaries.as_slice()
+        );
+        assert_eq!(decoded_zorder.coord_bounds(), coord_bounds.as_slice());
         Ok(())
     }
 

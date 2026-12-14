@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 import urllib.parse
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -236,6 +238,9 @@ def test_glue_uses_java_metadata_pointer_with_conflicting_alias(spark, tmp_path,
         params["metadata-location"] = original
         _update_glue_parameters(moto_endpoint, "test_db", key, params)
         assert spark.table(table).collect() == [(1,)]
+        entries = spark.read.format("iceberg").load(f"sail.{table}.entries")
+        assert entries.select("status", "data_file.record_count").collect() == [(1, 1)]
+        assert spark.sql(f"SELECT record_count FROM {table}.all_files").collect() == [(1,)]
         spark.sql(f"INSERT INTO {table} VALUES (2)")
         assert spark.table(table).orderBy("id").collect() == [(1,), (2,)]
         spark.sql(f"CREATE OR REPLACE TABLE {table} USING iceberg AS SELECT 3 AS id")
@@ -283,7 +288,162 @@ def test_positional_insert_follows_iceberg_schema_order(spark, moto_endpoint, tm
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-def test_expiration_rejects_glue_without_mutation(spark, moto_endpoint, tmp_path):
+def test_glue_gc_rejects_ambiguous_relative_metadata_pointer(spark, moto_endpoint, tmp_path):
+    database, table = "test_db", "ambiguous_path"
+    name = f"{database}.{table}"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+        spark.sql(f"INSERT INTO {name} VALUES (0)")
+        spark.sql(f"INSERT OVERWRITE {name} VALUES (1)")
+        stale = tmp_path / "metadata" / _metadata_filename(_metadata_location(moto_endpoint, database, table))
+        spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+        properties = _glue_parameters(moto_endpoint, database, table)
+        current = tmp_path / "metadata" / _metadata_filename(properties["metadata_location"])
+        # The same table UUID appears at both keys, but only the reader's key contains row 2.
+        pointer = current.as_posix().lstrip("/")
+        shadow = tmp_path / pointer
+        shadow.parent.mkdir(parents=True)
+        shadow.write_bytes(stale.read_bytes())
+        properties["metadata_location"] = pointer
+        _update_glue_parameters(moto_endpoint, database, table, properties)
+        assert spark.table(name).collect() == [(2,)]
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        old_time = time.time() - 7 * 24 * 60 * 60
+        for path in before:
+            os.utime(path, (old_time, old_time))
+
+        clean = f"CALL system.remove_orphan_files('{name}', dry_run => false)"
+        expire = f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
+        for statement in (clean, expire):
+            with pytest.raises(Exception, match="Ambiguous Iceberg metadata pointer"):
+                spark.sql(statement).collect()
+            assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+            assert _glue_parameters(moto_endpoint, database, table) == properties
+            assert spark.table(name).collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize(
+    ("directory", "other", "protect_alias"),
+    [("new metadata", "new%20metadata", False), ("new%20metadata", "new metadata", True)],
+)
+def test_glue_gc_uses_literal_local_metadata_pointer(spark, moto_endpoint, tmp_path, directory, other, protect_alias):
+    database, table = "test_db", "literal_path"
+    name = f"{database}.{table}"
+    metadata = tmp_path / "metadata" / directory
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}' "
+            f"TBLPROPERTIES ('write.metadata.path' = '{metadata.as_uri()}')"
+        )
+        spark.sql(f"INSERT INTO {name} VALUES (1)")
+        stale = metadata / _metadata_filename(_metadata_location(moto_endpoint, database, table))
+        spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+        pointer = _metadata_location(moto_endpoint, database, table)
+        current = metadata / _metadata_filename(pointer)
+        # The catalog stores literal Hadoop paths. The other spelling contains a
+        # stale snapshot with the same UUID and must never be used for cleanup.
+        shadow = metadata.parent / other / current.name
+        shadow.parent.mkdir()
+        shadow.write_bytes(stale.read_bytes())
+        old_time = time.time() - 7 * 24 * 60 * 60
+        for path in (current, shadow):
+            os.utime(path, (old_time, old_time))
+        assert spark.table(name).collect() == [(2,)]
+        deleted = spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => false)").collect()
+        # Local orphan cleanup also protects the decoded alias of a live key
+        # containing percent escapes for readers that interpret it as a URI.
+        assert len(deleted) == (0 if protect_alias else 1)
+        assert shadow.exists() == protect_alias
+        assert current.is_file()
+        assert _metadata_location(moto_endpoint, database, table) == pointer
+        result = spark.sql(
+            f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
+        ).first()
+        assert result.deleted_data_files_count == 1
+        assert spark.table(name).collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_glue_gc_does_not_discover_unpublished_metadata(spark, moto_endpoint, tmp_path):
+    database, table = "test_db", "staged_pointer"
+    name = f"{database}.{table}"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+        spark.sql(f"INSERT INTO {name} VALUES (1)")
+        stale = _metadata_location(moto_endpoint, database, table)
+        spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+        properties = _glue_parameters(moto_endpoint, database, table)
+        current = properties["metadata_location"]
+        # An unpublished higher version would hide the current snapshot from directory discovery.
+        source = tmp_path / "metadata" / _metadata_filename(stale)
+        staged = source.with_name("99999-" + source.name.split("-", 1)[1])
+        staged.write_bytes(source.read_bytes())
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        old_time = time.time() - 7 * 24 * 60 * 60
+        for path in before:
+            os.utime(path, (old_time, old_time))
+
+        properties.pop("table_type")
+        properties.pop("classification", None)
+        _update_glue_parameters(moto_endpoint, database, table, properties)
+        clean = f"CALL system.remove_orphan_files('{name}', dry_run => false)"
+        expire = f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
+        for statement in (clean, expire):
+            with pytest.raises(Exception, match="pointer-authoritative registrations"):
+                spark.sql(statement).collect()
+            assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+            assert _glue_parameters(moto_endpoint, database, table) == properties
+
+        properties["table_type"] = "ICEBERG"
+        _update_glue_parameters(moto_endpoint, database, table, properties)
+        assert [_metadata_filename(row.orphan_file_location) for row in spark.sql(clean).collect()] == [staged.name]
+        assert _metadata_location(moto_endpoint, database, table) == current
+        assert spark.table(name).collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_glue_gc_requires_unambiguous_legacy_metadata_locations(spark, moto_endpoint, tmp_path):
+    database, table = "test_db", "legacy_pointers"
+    name = f"{database}.{table}"
+    try:
+        spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+        spark.sql(f"INSERT INTO {name} VALUES (1)")
+        stale = _metadata_location(moto_endpoint, database, table)
+        spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+        properties = _glue_parameters(moto_endpoint, database, table)
+        current = properties.pop("metadata_location")
+        properties.update({"METADATA_LOCATION": current, "metadata-location": stale})
+        _update_glue_parameters(moto_endpoint, database, table, properties)
+
+        def inventory():
+            return {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+        before = inventory()
+        old_time = time.time() - 7 * 24 * 60 * 60
+        for path in before:
+            os.utime(path, (old_time, old_time))
+        expire = f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
+        for statement in (f"CALL system.remove_orphan_files('{name}', dry_run => true)", expire):
+            with pytest.raises(Exception, match="ambiguous Iceberg metadata location"):
+                spark.sql(statement).collect()
+            assert inventory() == before
+            assert _glue_parameters(moto_endpoint, database, table) == properties
+
+        properties["metadata-location"] = current
+        _update_glue_parameters(moto_endpoint, database, table, properties)
+        assert spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => true)").collect() == []
+        assert spark.sql(expire).first()["deleted_data_files_count"] == 1
+        assert _metadata_location(moto_endpoint, database, table) != current
+        assert spark.table(name).collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_expire_snapshots_and_remove_orphan_files_on_glue(spark, moto_endpoint, tmp_path):
     database = "glue_expiration_db"
     name = f"{database}.items"
     spark.sql(f"CREATE DATABASE {database}")
@@ -291,13 +451,36 @@ def test_expiration_rejects_glue_without_mutation(spark, moto_endpoint, tmp_path
         spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
         spark.sql(f"INSERT INTO {name} VALUES (1)")
         spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+        before_location = _metadata_location(moto_endpoint, database, "items")
+        result = spark.sql(
+            f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01', retain_last => 1)"
+        ).first()
+        assert result["deleted_data_files_count"] == 1
+        assert result["deleted_manifest_files_count"] >= 1
+        assert result["deleted_manifest_lists_count"] >= 1
+        after_location = _metadata_location(moto_endpoint, database, "items")
+        assert after_location != before_location
+        _assert_uuid_metadata_location(after_location)
         client = _glue_client(moto_endpoint)
-        before = client.get_table(DatabaseName=database, Name="items")["Table"]
-        files = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
-        with pytest.raises(Exception, match="pointer-authoritative registrations"):
-            spark.sql(f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01')").collect()
-        assert client.get_table(DatabaseName=database, Name="items")["Table"] == before
-        assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files
+        params = client.get_table(DatabaseName=database, Name="items")["Table"]["Parameters"]
+        assert params.get("previous_metadata_location") == before_location
+        assert [row.id for row in spark.table(name).collect()] == [2]
+
+        # Verify remove_orphan_files (dry_run and delete) on the Glue table.
+        orphan = tmp_path / "data" / "orphan.parquet"
+        orphan.write_bytes(b"orphan")
+        old_time = time.time() - 4 * 24 * 60 * 60
+        for path in tmp_path.rglob("*"):
+            if path.is_file():
+                os.utime(path, (old_time, old_time))
+
+        dry_run_rows = spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => true)").collect()
+        assert [Path(urllib.parse.urlparse(row.orphan_file_location).path) for row in dry_run_rows] == [orphan]
+        assert orphan.exists()
+
+        deleted_rows = spark.sql(f"CALL system.remove_orphan_files('{name}', dry_run => false)").collect()
+        assert deleted_rows == dry_run_rows
+        assert not orphan.exists()
         assert [row.id for row in spark.table(name).collect()] == [2]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")

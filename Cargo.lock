@@ -7010,6 +7010,7 @@ dependencies = [
  "datafusion",
  "datafusion-common",
  "datafusion-expr",
+ "flate2",
  "lazy_static",
  "log",
  "moka",

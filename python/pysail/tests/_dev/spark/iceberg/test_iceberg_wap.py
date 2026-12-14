@@ -329,6 +329,31 @@ def test_wap_branch_validation_and_explicit_branch_priority(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_position_deletes_respect_wap_read_branch(spark, tmp_path):
+    table = "wap_position_deletes"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, v STRING) USING iceberg LOCATION '{tmp_path.as_uri()}' "
+            "TBLPROPERTIES ('format-version'='2', 'write.wap.enabled'='true', 'write.delete.mode'='merge-on-read')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
+        spark.sql(f"ALTER TABLE {table} CREATE BRANCH audit")
+        spark.sql(f"DELETE FROM {table} WHERE id=1")
+
+        deletes = f"{table}.position_deletes"
+        main = _rows(spark, f"SELECT pos FROM {deletes}")
+        assert len(main) == 1
+        with _wap_conf(spark, branch="audit"):
+            assert _rows(spark, f"SELECT id FROM {table}") == [(1,), (2,)]
+            assert _rows(spark, f"SELECT pos FROM {deletes}") == []
+            assert _rows(spark, f"SELECT data_file.content FROM {table}.entries") == [(0,), (1,)]
+            reader = spark.read.format("iceberg").option("branch", "main")
+            assert reader.load(deletes).select("pos").collect() == main
+        assert _rows(spark, f"SELECT pos FROM {deletes}") == main
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_wap_configs_ignored_when_table_property_disabled(spark, tmp_path):
     table = "wap_disabled"
     try:

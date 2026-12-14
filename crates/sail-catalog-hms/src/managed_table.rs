@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use sail_catalog::error::{CatalogError, CatalogResult};
+use sail_catalog::lakehouse::iceberg_catalog_metadata_location;
 use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions};
 use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
 use sail_common_datafusion::catalog::managed::{
-    metadata_location_update, metadata_location_value, previous_metadata_location_update,
+    metadata_location_update, previous_metadata_location_update,
 };
 use sail_common_hms::hms::{
     CheckLockRequest, DataOperationType, LockComponent, LockLevel, LockRequest, LockState,
@@ -32,6 +33,11 @@ pub(crate) fn is_metadata_location_update(options: &AlterTableOptions) -> bool {
     }
 }
 
+pub(crate) fn observed_metadata_location(table: &Table) -> Option<String> {
+    iceberg_catalog_metadata_location(crate::convert::table_parameters(table))
+        .map(ToString::to_string)
+}
+
 pub(crate) fn validate_metadata_location_precondition(
     hms_table: &Table,
     db_name: &str,
@@ -44,14 +50,7 @@ pub(crate) fn validate_metadata_location_precondition(
     if metadata_location_update(properties).is_none() {
         return Ok(());
     }
-    let current = hms_table.parameters.as_ref().and_then(|parameters| {
-        metadata_location_value(
-            parameters
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        )
-        .map(ToString::to_string)
-    });
+    let current = observed_metadata_location(hms_table);
     if current.as_deref() != Some(expected) {
         return Err(CatalogError::Conflict(format!(
             "Cannot commit catalog-managed table '{db_name}.{table_name}' because base metadata location '{expected}' does not match current HMS metadata location '{}'",
@@ -144,14 +143,7 @@ pub(crate) async fn replace_table_with_lock(
                 "Cannot replace Iceberg table '{db_name}.{table_name}' because the catalog entry is no longer an Iceberg table"
             )));
         }
-        let current = hms_table.parameters.as_ref().and_then(|parameters| {
-            metadata_location_value(
-                parameters
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str())),
-            )
-            .map(ToString::to_string)
-        });
+        let current = observed_metadata_location(&hms_table);
         if current.as_deref() != Some(expected_metadata_location) {
             return Err(CatalogError::Conflict(format!(
                 "Cannot replace Iceberg table '{db_name}.{table_name}' because base metadata location '{expected_metadata_location}' does not match current HMS metadata location '{}'",
@@ -181,14 +173,7 @@ pub(crate) async fn replace_table_with_lock(
             // Reconcile the catalog pointer before declaring non-publication.
             match provider.fetch_hms_table(database, table_name).await {
                 Ok(table) => {
-                    let current = table.parameters.as_ref().and_then(|parameters| {
-                        metadata_location_value(
-                            parameters
-                                .iter()
-                                .map(|(key, value)| (key.as_str(), value.as_str())),
-                        )
-                        .map(ToString::to_string)
-                    });
+                    let current = observed_metadata_location(&table);
                     if current.as_deref() == Some(new_metadata_location) {
                         Ok(())
                     } else if current.as_deref() == Some(expected_metadata_location) {

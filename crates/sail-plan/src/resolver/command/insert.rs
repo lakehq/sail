@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use arrow_schema::DataType;
+use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
+use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
@@ -17,15 +18,22 @@ use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{DataSourceRegistry, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::TimestampParser;
 
+use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::command::write::{
     TableInfo, WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget,
 };
 use crate::resolver::state::PlanResolverState;
+
+pub(super) enum StaticPartitionOperation {
+    Insert,
+    Truncate,
+}
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_command_insert_overwrite_directory(
@@ -206,7 +214,13 @@ impl PlanResolver<'_> {
                         ))
                     })?;
                 let value = self
-                    .resolve_static_partition_value(value, &field.field(), is_listing, state)
+                    .resolve_static_partition_value(
+                        value,
+                        &field.field(),
+                        is_listing,
+                        StaticPartitionOperation::Insert,
+                        state,
+                    )
                     .await?;
                 values.insert(name.clone(), value);
             }
@@ -236,11 +250,12 @@ impl PlanResolver<'_> {
         Ok(values)
     }
 
-    async fn resolve_static_partition_value(
+    pub(super) async fn resolve_static_partition_value(
         &self,
         value: spec::Expr,
         field: &arrow_schema::Field,
         is_listing: bool,
+        operation: StaticPartitionOperation,
         state: &mut PlanResolverState,
     ) -> PlanResult<ScalarValue> {
         let parse_timestamp = |value: &str, timezone: Option<&str>| {
@@ -290,8 +305,7 @@ impl PlanResolver<'_> {
         };
         let schema = Arc::new(DFSchema::empty());
         // Spark casts the SQL partition literal to a string before casting
-        // to the target type. A fractional value cannot silently select an
-        // integer partition by truncation.
+        // to the target type under the applicable assignment policy.
         let value = spec::Expr::Cast {
             expr: Box::new(value),
             cast_to_type: spec::DataType::Utf8,
@@ -307,7 +321,41 @@ impl PlanResolver<'_> {
                 field.name()
             )));
         }
+        let legacy = self.config.store_assignment_policy == StoreAssignmentPolicy::Legacy;
+        let truncate = matches!(operation, StaticPartitionOperation::Truncate);
+        // Arrow can read a bare number as a time or an invalid decimal exponent as
+        // zero. Use Spark's partition casts for TRUNCATE under every policy.
+        // INSERT already uses these casts for boolean and floating-point literals.
+        let use_catalog_cast = |ty: &DataType| {
+            matches!(
+                ty,
+                DataType::Boolean | DataType::Float32 | DataType::Float64
+            ) || (truncate
+                && (ty.is_signed_integer()
+                    || ty.is_decimal()
+                    || matches!(
+                        ty,
+                        DataType::Date32
+                            | DataType::Time32(_)
+                            | DataType::Time64(_)
+                            | DataType::Timestamp(_, _)
+                    )))
+        };
         let value = match (field.data_type(), value) {
+            // A quoted SQL literal is distinct from a catalog's encoded NULL marker.
+            (ty, ScalarValue::Utf8(Some(text)))
+                if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
+            {
+                cast_catalog_partition_value(text, ty, !legacy, &self.config.session_timezone)?
+            }
+            (
+                DataType::Interval(IntervalUnit::YearMonth)
+                | DataType::Duration(TimeUnit::Microsecond),
+                ScalarValue::Utf8(Some(text)),
+            ) if truncate && text != DEFAULT_PARTITION_NAME => {
+                // The declared interval qualifier determines the unit of a bare number.
+                cast_interval_partition_value(&text, field)?
+            }
             (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
                 let timezone = zone.as_ref().map(|_| self.config.session_timezone.as_ref());
                 ScalarValue::TimestampMicrosecond(

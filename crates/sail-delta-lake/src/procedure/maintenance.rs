@@ -28,7 +28,7 @@ use sail_data_source::options::ResolveOptions;
 use sail_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 
 use super::optimize::DeltaOptimizePlan;
-use super::{optimize, vacuum};
+use super::{optimize, restore, vacuum};
 use crate::DeltaLakeSource;
 use crate::catalog::coordinator::DeltaCatalogManagedTable;
 use crate::options::r#gen::DeltaReadOptions;
@@ -128,7 +128,7 @@ impl DeltaMaintenanceExec {
         call.validate()?;
         if !matches!(
             call.invocation.procedure.name.as_str(),
-            "optimize" | "vacuum"
+            "optimize" | "vacuum" | "restore"
         ) {
             return plan_err!("Unknown Delta maintenance operation");
         }
@@ -339,6 +339,9 @@ async fn execute(
         "vacuum" => {
             vacuum::execute(&session, snapshot, log_store, &call.invocation, &options).await
         }
+        "restore" => {
+            restore::execute(&session, snapshot, log_store, &call.invocation, &options).await
+        }
         _ => internal_err!("Unknown Delta maintenance operation"),
     }
 }
@@ -379,6 +382,19 @@ pub(super) fn validate_snapshot(
             if DeltaCatalogManagedTable::from_context(lakehouse).is_none() {
                 return plan_err!(
                     "Missing catalog table identity for catalog-managed Delta commit"
+                );
+            }
+            if (super::optional_string(invocation, "zorder")?.is_some()
+                || snapshot
+                    .protocol()
+                    .supports_writer_feature(&TableFeature::RowTracking))
+                && !lakehouse
+                    .delta
+                    .as_ref()
+                    .is_some_and(|state| state.data_reorganization_allowed)
+            {
+                return plan_err!(
+                    "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] OPTIMIZE requires DATA_REORGANIZATION permission from the managing catalog"
                 );
             }
         } else {

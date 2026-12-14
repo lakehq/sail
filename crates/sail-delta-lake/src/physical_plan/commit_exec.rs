@@ -40,8 +40,9 @@ use crate::schema::{
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
-    ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata, MetadataValue, SaveMode,
-    StructField, StructType, WriteOverwriteScope, update_materialized_row_tracking_column_names,
+    ColumnMappingMode, ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata,
+    MetadataValue, SaveMode, StructField, StructType, WriteOverwriteScope,
+    update_materialized_row_tracking_column_names,
 };
 use crate::table::{
     create_delta_table_with_object_store, open_catalog_table, open_table_error,
@@ -1343,6 +1344,43 @@ fn collect_identity_writer_candidates(
         );
     }
     Ok(candidates)
+}
+
+/// Carry forward identity values already issued by the destination. Match physical
+/// names across renames and round to the incoming column's start and step.
+pub(crate) fn merge_identity_high_water_marks(
+    incoming: &Metadata,
+    incoming_mode: ColumnMappingMode,
+    current: &Metadata,
+    current_mode: ColumnMappingMode,
+) -> Result<Metadata> {
+    let current_schema = current.parse_schema()?;
+    let marks = current_schema
+        .fields()
+        .filter_map(|field| {
+            let mark = metadata_i64(field, &ColumnMetadataKey::IdentityHighWaterMark)?;
+            Some((field.physical_name(current_mode), mark))
+        })
+        .collect::<HashMap<_, _>>();
+    if marks.is_empty() {
+        return Ok(incoming.clone());
+    }
+    let schema = incoming.parse_schema()?;
+    let identities = collect_identity_columns_for_commit(&schema)?;
+    let candidates = schema
+        .fields()
+        .filter_map(|field| {
+            let mark = marks.get(field.physical_name(incoming_mode))?;
+            Some((field.name.clone(), *mark))
+        })
+        .collect();
+    let (schema, changed) =
+        update_identity_high_water_marks_in_schema(schema, &identities, &candidates)?;
+    if changed {
+        Ok(incoming.clone().with_schema(&schema)?)
+    } else {
+        Ok(incoming.clone())
+    }
 }
 
 fn update_identity_high_water_marks_in_schema(

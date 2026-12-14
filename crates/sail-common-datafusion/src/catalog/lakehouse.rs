@@ -248,6 +248,8 @@ pub struct LakehouseExecutionContext {
     /// table was resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<DeltaCatalogState>,
+    #[serde(skip)]
+    pub location_reservation: Option<crate::catalog::ManagedLocationReservation>,
 }
 
 // The context is shown in query plans, where the state of a Delta table in its catalog is
@@ -271,6 +273,7 @@ impl std::fmt::Debug for LakehouseExecutionContext {
             governance,
             capability_fingerprint,
             delta,
+            location_reservation: _,
         } = self;
         let mut out = f.debug_struct("LakehouseExecutionContext");
         out.field("catalog_provider_id", catalog_provider_id)
@@ -420,6 +423,7 @@ impl LakehouseExecutionContext {
             governance: None,
             capability_fingerprint: CapabilityFingerprint(fingerprint),
             delta: None,
+            location_reservation: None,
         }
     }
 

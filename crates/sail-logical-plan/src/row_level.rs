@@ -6,25 +6,32 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use datafusion::functions::core::expr_ext::FieldAccessor;
-use datafusion_common::arrow::datatypes::{DataType, Field, Metadata};
+use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef, Metadata};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, plan_err,
 };
+use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource, UserDefinedLogicalNodeCore,
-    cast, col, lit, when,
+    Expr, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource,
+    UserDefinedLogicalNodeCore, cast, col, lit, when,
 };
 use educe::Educe;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::column_features::ColumnFeatureKey;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     DeltaCheckConstraintExpr, MergeIntoOptions, OPERATION_COLUMN, OptionLayer, RowLevelCommand,
     RowLevelOperationType, RowLevelTarget, RowLevelWriteMode, UpdateAssignment, UpdateInfo,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::schema::nullable_query_field;
+use sail_common_datafusion::schema_evolution::FIELD_DEFAULT_METADATA_KEY;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
+use sail_function::scalar::map::transform_keys::TransformKeys;
+use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::check_constraints::apply_delta_check_constraint_filter;
@@ -54,10 +61,51 @@ pub struct RowLevelEffectRequirements {
     pub change_data: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StructFieldAlignment {
     Exact,
     FillMissingWithNull,
+    /// Replace an Iceberg value, aligning nested map keys to the stored schema.
+    Evolve,
+    /// UPDATE * can inherit omitted siblings from the existing target.
+    PreserveTarget {
+        target: Expr,
+        nested_coercion: bool,
+        expand_null: bool,
+    },
+}
+
+impl StructFieldAlignment {
+    pub(crate) fn expands_null_for(&self, data_type: &DataType) -> bool {
+        matches!(data_type, DataType::Struct(_))
+            && matches!(
+                self,
+                Self::PreserveTarget {
+                    expand_null: true,
+                    ..
+                }
+            )
+    }
+
+    pub(crate) fn needs_nested_null_expansion(&self, data_type: &DataType) -> bool {
+        matches!(
+            self,
+            Self::PreserveTarget {
+                nested_coercion: true,
+                ..
+            }
+        ) && has_required_struct(data_type)
+    }
+}
+
+fn has_required_struct(data_type: &DataType) -> bool {
+    let DataType::Struct(fields) = data_type else {
+        return false;
+    };
+    fields.iter().any(|field| {
+        matches!(field.data_type(), DataType::Struct(_))
+            && (!field.is_nullable() || has_required_struct(field.data_type()))
+    })
 }
 
 pub fn align_row_level_value(
@@ -68,8 +116,120 @@ pub fn align_row_level_value(
     alignment: StructFieldAlignment,
     session_timezone_label: &str,
 ) -> Result<Expr> {
-    if source_type == target_type {
-        return Ok(value);
+    let (aligned, _) = align_row_level_value_inner(
+        value,
+        source_type,
+        target_type,
+        case_sensitive,
+        alignment,
+        session_timezone_label,
+    )?;
+    Ok(aligned)
+}
+
+// The flag indicates that a target-only field is preserved somewhere in the subtree.
+fn align_row_level_value_inner(
+    value: Expr,
+    source_type: &DataType,
+    target_type: &DataType,
+    case_sensitive: bool,
+    alignment: StructFieldAlignment,
+    session_timezone_label: &str,
+) -> Result<(Expr, bool)> {
+    let expand_null = alignment.expands_null_for(target_type);
+    if source_type == target_type
+        && !expand_null
+        && !alignment.needs_nested_null_expansion(target_type)
+    {
+        return Ok((value, false));
+    }
+
+    // Collection values replace the old collection as a whole. Align each element
+    // by name and fill missing fields with null, even for UPDATE SET *.
+    let mut value = value;
+    let evolving = matches!(
+        alignment,
+        StructFieldAlignment::Evolve | StructFieldAlignment::PreserveTarget { .. }
+    );
+    let collection = match (source_type, target_type) {
+        (
+            DataType::List(source) | DataType::LargeList(source),
+            DataType::List(target) | DataType::LargeList(target),
+        ) => Some((source, target, false)),
+        (DataType::Map(source, _), DataType::Map(target, _)) => {
+            match (source.data_type(), target.data_type()) {
+                (DataType::Struct(source), DataType::Struct(target))
+                    if source.len() == 2 && target.len() == 2 =>
+                {
+                    // Map keys cannot evolve. Align source struct keys to
+                    // the existing key type before converting map values.
+                    if evolving
+                        && source[0].data_type().is_nested()
+                        && source[0].data_type() != target[0].data_type()
+                    {
+                        let key = "__sail_key".to_string();
+                        let variable = Expr::LambdaVariable(LambdaVariable::new(
+                            key.clone(),
+                            Some(Arc::clone(&source[0])),
+                        ));
+                        let body = align_row_level_value(
+                            variable,
+                            source[0].data_type(),
+                            target[0].data_type(),
+                            case_sensitive,
+                            StructFieldAlignment::Evolve,
+                            session_timezone_label,
+                        )?;
+                        let params = vec![key, "__sail_value".to_string()];
+                        value = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                            Arc::new(HigherOrderUDF::new_from_impl(TransformKeys::default())),
+                            vec![value, Expr::Lambda(Lambda::new(params, body))],
+                        ));
+                    }
+                    Some((&source[1], &target[1], true))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some((source, target, is_map)) = collection
+        && source.data_type().is_nested()
+        && source.data_type() != target.data_type()
+    {
+        let parameter = "__sail_value".to_string();
+        let variable = Expr::LambdaVariable(LambdaVariable::new(
+            parameter.clone(),
+            Some(Arc::clone(source)),
+        ));
+        let body = align_row_level_value(
+            variable,
+            source.data_type(),
+            target.data_type(),
+            case_sensitive,
+            if evolving {
+                StructFieldAlignment::Evolve
+            } else {
+                StructFieldAlignment::FillMissingWithNull
+            },
+            session_timezone_label,
+        )?;
+        let (function, params) = if is_map {
+            (
+                HigherOrderUDF::new_from_impl(TransformValues::new()),
+                vec!["__sail_key".to_string(), parameter],
+            )
+        } else {
+            (
+                HigherOrderUDF::new_from_impl(ArrayTransform::new()),
+                vec![parameter],
+            )
+        };
+        let transformed = Expr::HigherOrderFunction(HigherOrderFunction::new(
+            Arc::new(function),
+            vec![value, Expr::Lambda(Lambda::new(params, body))],
+        ));
+        return Ok((cast(transformed, target_type.clone()), false));
     }
 
     let (DataType::Struct(source_fields), DataType::Struct(target_fields)) =
@@ -80,13 +240,12 @@ pub fn align_row_level_value(
         if let (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) =
             (source_type, target_type)
         {
-            return Ok(session_wall_clock(
-                value,
-                target_type,
-                session_timezone_label,
+            return Ok((
+                session_wall_clock(value, target_type, session_timezone_label),
+                false,
             ));
         }
-        return Ok(cast(value, target_type.clone()));
+        return Ok((cast(value, target_type.clone()), false));
     };
 
     let names_equal = |left: &str, right: &str| {
@@ -96,6 +255,7 @@ pub fn align_row_level_value(
             left.eq_ignore_ascii_case(right)
         }
     };
+    let mut preserves_target = false;
     let mut child_values = Vec::with_capacity(target_fields.len());
     for target_field in target_fields {
         let mut matching_fields = source_fields
@@ -108,25 +268,44 @@ pub fn align_row_level_value(
                 target_field.name()
             );
         }
-        let child_value = match source_field {
-            Some(source_field) => align_row_level_value(
+        let child_alignment = match &alignment {
+            StructFieldAlignment::Exact => StructFieldAlignment::Exact,
+            StructFieldAlignment::FillMissingWithNull => StructFieldAlignment::FillMissingWithNull,
+            StructFieldAlignment::Evolve => StructFieldAlignment::Evolve,
+            StructFieldAlignment::PreserveTarget {
+                target,
+                nested_coercion,
+                ..
+            } => StructFieldAlignment::PreserveTarget {
+                target: target.clone().field(target_field.name().clone()),
+                nested_coercion: *nested_coercion,
+                expand_null: *nested_coercion && !target_field.is_nullable(),
+            },
+        };
+        let (child_value, preserves_child) = match source_field {
+            Some(source_field) => align_row_level_value_inner(
                 value.clone().field(source_field.name().clone()),
                 source_field.data_type(),
                 target_field.data_type(),
                 case_sensitive,
-                alignment,
+                child_alignment,
                 session_timezone_label,
             )?,
-            None if alignment == StructFieldAlignment::FillMissingWithNull => {
-                lit(ScalarValue::try_new_null(target_field.data_type())?)
-            }
-            None => {
-                return plan_err!(
-                    "source struct is missing target field '{}' during row-level assignment",
-                    target_field.name()
-                );
-            }
+            None => match child_alignment {
+                StructFieldAlignment::FillMissingWithNull | StructFieldAlignment::Evolve => (
+                    lit(ScalarValue::try_new_null(target_field.data_type())?),
+                    false,
+                ),
+                StructFieldAlignment::PreserveTarget { target, .. } => (target, true),
+                StructFieldAlignment::Exact => {
+                    return plan_err!(
+                        "source struct is missing target field '{}' during row-level assignment",
+                        target_field.name()
+                    );
+                }
+            },
         };
+        preserves_target |= preserves_child;
         child_values.push(child_value);
     }
 
@@ -136,61 +315,253 @@ pub fn align_row_level_value(
         .collect();
     let rebuilt = ScalarUDF::from(StructFromFields::new(field_names)).call(child_values);
     let rebuilt = cast(rebuilt, target_type.clone());
-    when(
-        value.is_null(),
-        lit(ScalarValue::try_new_null(target_type)?),
-    )
-    .otherwise(rebuilt)
+    // Spark expands UPDATE * into individual assignments with nested
+    // coercion. Only nullable target paths retain a null parent struct.
+    if expand_null {
+        return Ok((rebuilt, preserves_target));
+    }
+    // A null source still updates the supplied fields of a non-null target struct.
+    let null_struct = match alignment {
+        StructFieldAlignment::PreserveTarget { target, .. } if preserves_target => {
+            value.is_null().and(target.is_null())
+        }
+        _ => value.is_null(),
+    };
+    let aligned =
+        when(null_struct, lit(ScalarValue::try_new_null(target_type)?)).otherwise(rebuilt)?;
+    Ok((aligned, preserves_target))
 }
 
 pub fn evolve_row_level_field(
     target_field: &Field,
     source_field: &Field,
     case_sensitive: bool,
-) -> Field {
-    fn evolve_data_type(
-        target_type: &DataType,
-        source_type: &DataType,
-        case_sensitive: bool,
-    ) -> DataType {
-        let (DataType::Struct(target_fields), DataType::Struct(source_fields)) =
-            (target_type, source_type)
-        else {
-            return target_type.clone();
-        };
-        let names_equal = |left: &str, right: &str| {
-            if case_sensitive {
-                left == right
-            } else {
-                left.eq_ignore_ascii_case(right)
-            }
-        };
-        let mut evolved_fields = target_fields
-            .iter()
-            .map(|field| field.as_ref().clone())
-            .collect::<Vec<_>>();
-        for source_child in source_fields {
-            if let Some(index) = evolved_fields
-                .iter()
-                .position(|target_child| names_equal(target_child.name(), source_child.name()))
-            {
-                evolved_fields[index] = evolve_row_level_field(
-                    &evolved_fields[index],
-                    source_child.as_ref(),
-                    case_sensitive,
-                );
-            } else {
-                evolved_fields.push(source_child.as_ref().clone().with_nullable(true));
-            }
-        }
-        DataType::Struct(evolved_fields.into())
-    }
-
-    target_field.clone().with_data_type(evolve_data_type(
+    widen_types: bool,
+) -> Result<Field> {
+    let evolved_type = evolve_row_level_data_type(
         target_field.data_type(),
         source_field.data_type(),
         case_sensitive,
-    ))
+        widen_types,
+    )?;
+    // A direct assignment proposes a schema change. Only equivalent Arrow
+    // representations and Iceberg promotions are valid for primitive fields.
+    // A store-assignment cast here could round numbers or truncate time.
+    if widen_types && !valid_evolved_type(&evolved_type, source_field.data_type()) {
+        return plan_err!(
+            "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot change column type: {}: {} -> {}",
+            target_field.name(),
+            target_field.data_type(),
+            source_field.data_type()
+        );
+    }
+    Ok(target_field.clone().with_data_type(evolved_type))
+}
+
+fn valid_evolved_type(evolved: &DataType, source: &DataType) -> bool {
+    // Matching containers have already checked their children recursively.
+    match (evolved, source) {
+        // Untyped NULL leaves an existing field unchanged (Spark ResolveSchemaEvolution).
+        (_, DataType::Null) => true,
+        (DataType::Struct(_), DataType::Struct(_))
+        | (
+            DataType::List(_) | DataType::LargeList(_),
+            DataType::List(_) | DataType::LargeList(_),
+        )
+        | (DataType::Map(_, _), DataType::Map(_, _)) => true,
+        (DataType::Timestamp(unit, tz), DataType::Timestamp(other_unit, other_tz)) => {
+            unit == other_unit && tz.is_some() == other_tz.is_some()
+        }
+        _ => {
+            evolved == source
+                || widen_row_level_primitive_type(source, evolved).is_some()
+                || (evolved.is_string() && source.is_string())
+                || (evolved.is_binary()
+                    && source.is_binary()
+                    && !matches!(evolved, DataType::FixedSizeBinary(_))
+                    && !matches!(source, DataType::FixedSizeBinary(_)))
+        }
+    }
+}
+
+fn widen_row_level_primitive_type(
+    target_type: &DataType,
+    source_type: &DataType,
+) -> Option<DataType> {
+    match (target_type, source_type) {
+        (DataType::Int32, DataType::Int64) => Some(DataType::Int64),
+        (DataType::Float32, DataType::Float64) => Some(DataType::Float64),
+        (DataType::Decimal128(old_p, old_s), DataType::Decimal128(new_p, new_s))
+            if old_s == new_s && new_p > old_p =>
+        {
+            Some(DataType::Decimal128(*new_p, *new_s))
+        }
+        (DataType::Decimal128(old_p, old_s), DataType::Decimal256(new_p, new_s))
+            if old_s == new_s && new_p > old_p =>
+        {
+            Some(DataType::Decimal256(*new_p, *new_s))
+        }
+        (DataType::Decimal256(old_p, old_s), DataType::Decimal256(new_p, new_s))
+            if old_s == new_s && new_p > old_p =>
+        {
+            Some(DataType::Decimal256(*new_p, *new_s))
+        }
+        _ => None,
+    }
+}
+
+/// Prepares a newly added evolved field from a source field: recursively
+/// widens nullability and strips source-owned field IDs and defaults while
+/// preserving logical-type annotations.
+pub fn evolved_new_field(field: &Field) -> Field {
+    strip_source_owned_metadata(&nullable_query_field(field))
+}
+
+fn strip_source_owned_metadata(field: &Field) -> Field {
+    let data_type = strip_source_owned_data_type_metadata(field.data_type());
+    let mut metadata = field.metadata().clone();
+    metadata.remove("PARQUET:field_id");
+    metadata.remove("iceberg.field.initial-default");
+    metadata.remove("iceberg.field.write-default");
+    metadata.remove(FIELD_DEFAULT_METADATA_KEY);
+    metadata.remove(ColumnFeatureKey::CurrentDefault.as_str());
+    metadata.remove(ColumnFeatureKey::CurrentDefaultValue.as_str());
+    field
+        .clone()
+        .with_data_type(data_type)
+        .with_metadata(metadata)
+}
+
+fn strip_source_owned_data_type_metadata(data_type: &DataType) -> DataType {
+    let child = |field: &FieldRef| Arc::new(strip_source_owned_metadata(field));
+    match data_type {
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(child).collect()),
+        DataType::List(value) => DataType::List(child(value)),
+        DataType::LargeList(value) => DataType::LargeList(child(value)),
+        DataType::FixedSizeList(value, size) => DataType::FixedSizeList(child(value), *size),
+        DataType::ListView(value) => DataType::ListView(child(value)),
+        DataType::LargeListView(value) => DataType::LargeListView(child(value)),
+        DataType::Map(entries, sorted) => DataType::Map(child(entries), *sorted),
+        DataType::Dictionary(key, value) => DataType::Dictionary(
+            key.clone(),
+            Box::new(strip_source_owned_data_type_metadata(value)),
+        ),
+        DataType::RunEndEncoded(run_ends, values) => {
+            DataType::RunEndEncoded(Arc::clone(run_ends), child(values))
+        }
+        DataType::Union(fields, mode) => DataType::Union(
+            fields
+                .iter()
+                .map(|(id, field)| (id, child(field)))
+                .collect(),
+            *mode,
+        ),
+        other => other.clone(),
+    }
+}
+
+fn evolve_row_level_data_type(
+    target_type: &DataType,
+    source_type: &DataType,
+    case_sensitive: bool,
+    widen_types: bool,
+) -> Result<DataType> {
+    let evolved_type = match (target_type, source_type) {
+        (DataType::Struct(target_fields), DataType::Struct(source_fields)) => {
+            let names_equal = |left: &str, right: &str| {
+                if case_sensitive {
+                    left == right
+                } else {
+                    left.eq_ignore_ascii_case(right)
+                }
+            };
+            let mut evolved_fields = target_fields
+                .iter()
+                .map(|field| field.as_ref().clone())
+                .collect::<Vec<_>>();
+            for source_child in source_fields {
+                if let Some(index) = evolved_fields
+                    .iter()
+                    .position(|target_child| names_equal(target_child.name(), source_child.name()))
+                {
+                    evolved_fields[index] = evolve_row_level_field(
+                        &evolved_fields[index],
+                        source_child.as_ref(),
+                        case_sensitive,
+                        widen_types,
+                    )?;
+                } else {
+                    // Spark makes newly added Iceberg fields nullable recursively.
+                    // Existing fields retain their declared nullability.
+                    evolved_fields.push(if widen_types {
+                        evolved_new_field(source_child)
+                    } else {
+                        source_child.as_ref().clone().with_nullable(true)
+                    });
+                }
+            }
+            DataType::Struct(evolved_fields.into())
+        }
+        (
+            DataType::List(target_elem) | DataType::LargeList(target_elem),
+            DataType::List(source_elem) | DataType::LargeList(source_elem),
+        ) if widen_types => {
+            let element = Arc::new(evolve_row_level_field(
+                target_elem,
+                source_elem,
+                case_sensitive,
+                widen_types,
+            )?);
+            if matches!(target_type, DataType::LargeList(_)) {
+                DataType::LargeList(element)
+            } else {
+                DataType::List(element)
+            }
+        }
+        (DataType::Map(target_entries, sorted), DataType::Map(source_entries, _))
+            if widen_types =>
+        {
+            if let (DataType::Struct(target_kv), DataType::Struct(source_kv)) =
+                (target_entries.data_type(), source_entries.data_type())
+                && target_kv.len() == 2
+                && source_kv.len() == 2
+            {
+                // Iceberg map keys are immutable, even for otherwise legal promotions.
+                let key = evolve_row_level_field(
+                    &target_kv[0],
+                    &source_kv[0],
+                    case_sensitive,
+                    widen_types,
+                )?;
+                if key.data_type() != target_kv[0].data_type() {
+                    return plan_err!("Cannot change column type for an Iceberg map key");
+                }
+                let value_field = Arc::new(evolve_row_level_field(
+                    &target_kv[1],
+                    &source_kv[1],
+                    case_sensitive,
+                    widen_types,
+                )?);
+                let entries_struct =
+                    DataType::Struct(vec![Arc::clone(&target_kv[0]), value_field].into());
+                DataType::Map(
+                    Arc::new(
+                        target_entries
+                            .as_ref()
+                            .clone()
+                            .with_data_type(entries_struct),
+                    ),
+                    *sorted,
+                )
+            } else {
+                target_type.clone()
+            }
+        }
+        _ if widen_types => widen_row_level_primitive_type(target_type, source_type)
+            .unwrap_or_else(|| target_type.clone()),
+        _ => target_type.clone(),
+    };
+    Ok(evolved_type)
 }
 
 /// Sparse logical plans required to materialize a row-level write.

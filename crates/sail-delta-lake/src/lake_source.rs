@@ -34,14 +34,14 @@ use sail_common_datafusion::column_features::{
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaCheckConstraintExpr, DeltaConstraintViolation,
-    LakeSnapshotPins, MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, OptionLayer, PhysicalSinkMode,
-    SinkInfo, SinkMode, SourceInfo, TableDefinitionReplace, create_sort_order,
-    find_path_in_options,
+    LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
+    TableDefinitionReplace, create_sort_order, find_path_in_options,
 };
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::lakesource::{
     DeltaCreateOptions, LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
     LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
+    TableMetadataRequest,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::schema::nullable_query_field;
@@ -333,8 +333,9 @@ impl LakeSource for DeltaLakeSource {
         source: futures::future::BoxFuture<'_, Result<String>>,
         destination: &str,
         mode: sail_common::spec::CreateTableMode,
+        options: sail_common_datafusion::lakesource::LakeSourceCloneOptions,
     ) -> Result<sail_common_datafusion::lakesource::LakeSourceClone> {
-        crate::clone::prepare(ctx, source, destination, mode).await
+        crate::clone::prepare(ctx, source, destination, mode, options).await
     }
 
     async fn prepare_convert_to_delta(
@@ -446,7 +447,7 @@ impl LakeSource for DeltaLakeSource {
         path: &str,
         lakehouse_table: Option<LakehouseExecutionContext>,
         _metadata_location: Option<String>,
-        _request: sail_common_datafusion::lakesource::TableMetadataRequest,
+        request: TableMetadataRequest,
     ) -> Result<Option<LakeSourceMetadata>> {
         let table_url = resolve_table_url(path.to_string())?;
         let object_store = ctx
@@ -472,8 +473,36 @@ impl LakeSource for DeltaLakeSource {
         let snapshot = table.snapshot()?;
         let schema =
             crate::datasource::df_logical_schema(snapshot, &None, &None, &None, &None, None)?;
-        let properties = table.get_properties()?;
+        let mut properties = table.get_properties()?;
+        if request.is_definition() {
+            // Copy the logical configuration. The new table assigns its own
+            // column and row identities and has a separate commit history.
+            properties.retain(|(key, _)| {
+                !is_spark_v2_reserved_table_property(key)
+                    && !is_delta_coordinated_property(key)
+                    && !crate::spec::properties::is_materialized_row_tracking_property(key)
+                    && !key.eq_ignore_ascii_case("delta.lastUpdateVersion")
+                    && !key.eq_ignore_ascii_case("delta.lastCommitTimestamp")
+                    && !key.eq_ignore_ascii_case("delta.rowTracking.rowIdHighWaterMark")
+                    && !key.eq_ignore_ascii_case("delta.columnMapping.maxColumnId")
+                    && !key.eq_ignore_ascii_case("delta.inCommitTimestampEnablementVersion")
+                    && !key.eq_ignore_ascii_case("delta.inCommitTimestampEnablementTimestamp")
+            });
+            if let Some(description) = snapshot.metadata().description() {
+                properties.push(("comment".to_string(), description.to_string()));
+            }
+        }
+        let cluster_by = if request == TableMetadataRequest::ShowCreate
+            && crate::clustering::is_liquid_clustered(snapshot)
+        {
+            Some(crate::clustering::extract_logical_clustering_columns(
+                snapshot,
+            )?)
+        } else {
+            None
+        };
         Ok(Some(LakeSourceMetadata {
+            cluster_by,
             schema,
             properties,
             partition_by: Some(sail_common_datafusion::catalog::identity_partition_fields(
@@ -1895,26 +1924,8 @@ impl DeltaLakeSource {
             .iter()
             .filter_map(|(k, v)| v.as_deref().map(|val| (k.as_str(), val)))
             .collect();
-        let allow_arbitrary_key = "spark.databricks.delta.allowArbitraryProperties.enabled";
-        let allow_arbitrary = ctx
-            .session_config()
-            .get_extension::<SessionConfigService>()
-            .map(|service| service.get_option(allow_arbitrary_key))
-            .transpose()?
-            .flatten()
-            .map(|value| {
-                value.to_ascii_lowercase().parse::<bool>().map_err(|_| {
-                    DataFusionError::Plan(format!("{allow_arbitrary_key} must be a boolean"))
-                })
-            })
-            .transpose()?
-            .unwrap_or(false);
         let mut validated_sets =
-            crate::spec::properties::canonicalize_and_validate_alter_table_properties(
-                &set_pairs,
-                allow_arbitrary,
-            )
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            validate_delta_property_overrides(ctx.session_config(), &set_pairs)?;
         let canonical_unsets: Vec<String> = unset_changes
             .iter()
             .map(|(key, _)| crate::spec::properties::canonicalize_alter_table_property_key(key))
@@ -1925,7 +1936,6 @@ impl DeltaLakeSource {
         {
             return plan_err!("Cannot unset table property '{key}'");
         }
-        validate_delta_retention_properties(ctx.session_config(), &validated_sets)?;
 
         let existing_config = snapshot.metadata().configuration().clone();
         if is_catalog_managed
@@ -2581,6 +2591,32 @@ fn delta_create_table_identity_columns(
                 .map(|identity| (column.name.clone(), identity.clone()))
         })
         .collect()
+}
+
+pub(crate) fn validate_delta_property_overrides(
+    config: &SessionConfig,
+    set_pairs: &[(&str, &str)],
+) -> Result<HashMap<String, String>> {
+    let allow_arbitrary_key = "spark.databricks.delta.allowArbitraryProperties.enabled";
+    let allow_arbitrary = config
+        .get_extension::<SessionConfigService>()
+        .map(|service| service.get_option(allow_arbitrary_key))
+        .transpose()?
+        .flatten()
+        .map(|value| {
+            value.to_ascii_lowercase().parse::<bool>().map_err(|_| {
+                DataFusionError::Plan(format!("{allow_arbitrary_key} must be a boolean"))
+            })
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let validated_sets = crate::spec::properties::canonicalize_and_validate_alter_table_properties(
+        set_pairs,
+        allow_arbitrary,
+    )
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    validate_delta_retention_properties(config, &validated_sets)?;
+    Ok(validated_sets)
 }
 
 fn validate_delta_retention_properties(
@@ -3694,9 +3730,6 @@ fn build_effective_write_schema(
     let fields = base_schema
         .fields()
         .iter()
-        .filter(|field| {
-            field.name() != OPERATION_COLUMN && field.name() != MERGE_SOURCE_METRIC_COLUMN
-        })
         .map(|field| {
             let base_field = if make_query_nullable {
                 nullable_query_field(field)

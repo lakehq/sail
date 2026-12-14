@@ -81,6 +81,8 @@ pub enum DeltaOperation {
     Optimize {
         predicate: Option<String>,
         #[serde(default)]
+        z_order_by: Vec<String>,
+        #[serde(default)]
         cluster_by: Vec<String>,
     },
     VacuumStart {
@@ -144,7 +146,7 @@ pub enum DeltaOperation {
         #[serde(skip_serializing_if = "Option::is_none")]
         version: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        datetime: Option<i64>,
+        timestamp: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     SetTableProperties {
@@ -250,6 +252,7 @@ impl DeltaOperation {
             }
             Self::Optimize {
                 predicate,
+                z_order_by,
                 cluster_by,
             } => {
                 insert_json(
@@ -257,7 +260,7 @@ impl DeltaOperation {
                     "predicate",
                     &predicate.iter().collect::<Vec<_>>(),
                 )?;
-                insert_json(&mut parameters, "zOrderBy", &Vec::<String>::new())?;
+                insert_json(&mut parameters, "zOrderBy", z_order_by)?;
                 insert_json(&mut parameters, "clusterBy", cluster_by)?;
                 insert_opt(&mut parameters, "auto", Some(false));
             }
@@ -355,9 +358,9 @@ impl DeltaOperation {
                 )?;
             }
             Self::Truncate {} | Self::FileSystemCheck {} => {}
-            Self::Restore { version, datetime } => {
+            Self::Restore { version, timestamp } => {
                 insert_opt(&mut parameters, "version", *version);
-                insert_opt(&mut parameters, "datetime", *datetime);
+                insert_opt(&mut parameters, "timestamp", timestamp.as_deref());
             }
             Self::SetTableProperties { properties } => {
                 insert_json(&mut parameters, "properties", properties)?;

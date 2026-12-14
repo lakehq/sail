@@ -111,7 +111,10 @@ pub(super) fn plan_clustering_commit(
         )
     });
     let allow_enable_clustering = operation.is_table_replace()
-        || matches!(operation, DeltaOperation::ClusterBy { .. })
+        || matches!(
+            operation,
+            DeltaOperation::ClusterBy { .. } | DeltaOperation::Clone { .. }
+        )
         || has_explicit_clustering_domain;
     if !validate_clustering_write_target(
         existing.map(|ctx| ctx.protocol),

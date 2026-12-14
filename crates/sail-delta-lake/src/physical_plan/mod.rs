@@ -35,6 +35,7 @@ pub use action_schema::{
     COL_ACTION, ExecCommitMeta, decode_actions_and_meta_from_batch, decode_adds_from_batch,
     delta_action_schema, encode_actions,
 };
+pub(crate) use commit_exec::merge_identity_high_water_marks;
 pub use commit_exec::{DeltaCommitExec, DeltaStagedCreate};
 pub use discovery_exec::DeltaDiscoveryExec;
 pub use dv_writer_exec::{
