@@ -11,7 +11,7 @@ data:
     == Analyzed Logical Plan ==
     #2: Int64
     Projection: get_field(hidden_columns.#1, Utf8("file_size")) AS #2
-      Projection: hidden_columns.id AS #0, hidden_columns._metadata AS #1
+      Projection: hidden_columns._metadata AS #1
         TableScan: hidden_columns
 
     == Optimized Logical Plan ==

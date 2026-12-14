@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
-use datafusion::logical_expr::{Expr, LogicalPlan, TableScanBuilder, Union};
-use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+use datafusion::logical_expr::{Expr, LogicalPlan, Projection, TableScanBuilder, Union};
 use sail_delta_lake::logical::table_source::DeltaTableSource;
 
 /// Use bound expressions, including attributes recovered for ORDER BY, to
@@ -75,45 +74,6 @@ impl RequiredFields {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct PruneFileMetadata;
-
-impl OptimizerRule for PruneFileMetadata {
-    fn name(&self) -> &str {
-        "prune_file_metadata"
-    }
-
-    fn apply_order(&self) -> Option<ApplyOrder> {
-        None
-    }
-
-    fn rewrite(
-        &self,
-        plan: LogicalPlan,
-        _config: &dyn OptimizerConfig,
-    ) -> Result<Transformed<LogicalPlan>> {
-        let mut has_file_metadata = false;
-        plan.apply_with_subqueries(|node| {
-            if let LogicalPlan::TableScan(scan) = node
-                && let Some(source) = scan.source.downcast_ref::<DeltaTableSource>()
-                && source.has_file_metadata()
-            {
-                has_file_metadata = true;
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        if !has_file_metadata {
-            return Ok(Transformed::no(plan));
-        }
-        let mut output = RequiredFields::default();
-        for field in plan.schema().fields() {
-            output.add(field.name(), &Usage::Whole);
-        }
-        prune_inputs(plan, &output)
-    }
-}
-
 pub(super) fn prune(plan: LogicalPlan) -> Result<LogicalPlan> {
     let mut output = RequiredFields::default();
     for field in plan.schema().fields() {
@@ -126,18 +86,36 @@ fn prune_inputs(plan: LogicalPlan, output: &RequiredFields) -> Result<Transforme
     let mut required = RequiredFields::default();
     match &plan {
         LogicalPlan::Projection(projection) => {
+            let has_live = projection
+                .schema
+                .fields()
+                .iter()
+                .any(|field| output.0.contains_key(field.name()));
+            let mut live_exprs = Vec::with_capacity(projection.expr.len());
+            let mut dropped = false;
             for (expr, field) in projection.expr.iter().zip(projection.schema.fields()) {
-                let mut expr = expr;
-                while let Expr::Alias(alias) = expr {
-                    expr = &alias.expr;
+                let live = output.0.contains_key(field.name());
+                if has_live && !live && !expr.is_volatile() {
+                    dropped = true;
+                    continue;
                 }
-                if let Expr::Column(source) = expr {
+                live_exprs.push(expr.clone());
+                let mut inner = expr;
+                while let Expr::Alias(alias) = inner {
+                    inner = &alias.expr;
+                }
+                if let Expr::Column(source) = inner {
                     if let Some(usage) = output.0.get(field.name()) {
                         required.add(&source.name, usage);
                     }
                 } else {
-                    required.visit(expr)?;
+                    required.visit(inner)?;
                 }
+            }
+            if dropped {
+                let child = prune_inputs(projection.input.as_ref().clone(), &required)?;
+                let projection = Projection::try_new(live_exprs, Arc::new(child.data))?;
+                return Ok(Transformed::yes(LogicalPlan::Projection(projection)));
             }
         }
         LogicalPlan::TableScan(scan) => {
