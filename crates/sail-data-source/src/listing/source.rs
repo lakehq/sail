@@ -460,8 +460,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             partition_directories_only,
             partition_time_zone,
             compression,
-        })?
-        .with_resolved_file_metas(resolved_metas);
+        })?;
         Ok(Arc::new(source))
     }
 

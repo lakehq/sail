@@ -905,3 +905,28 @@ def test_csv_write_preserves_input_sort(spark, tmp_path, mode):
         assert values == sorted(values, reverse=True)
         count += len(values)
     assert count == size
+
+
+def test_single_file_temp_view_observes_updated_content(spark, tmp_path):
+    csv_file = tmp_path / "single.csv"
+    csv_file.write_text("", encoding="utf-8")
+    spark.read.schema("v STRING").csv(str(csv_file)).createOrReplaceTempView("v_single_csv")
+    assert spark.sql("SELECT v FROM v_single_csv").collect() == []
+
+    csv_file.write_text("hello\nworld\n", encoding="utf-8")
+    assert spark.sql("SELECT v FROM v_single_csv ORDER BY v").collect() == [Row(v="hello"), Row(v="world")]
+
+    pq_dir = tmp_path / "pq_src"
+    spark.range(5).coalesce(1).write.mode("overwrite").parquet(str(pq_dir))
+    pq_file = next(pq_dir.glob("*.parquet"))
+    target_pq = tmp_path / "single.parquet"
+    target_pq.write_bytes(pq_file.read_bytes())
+
+    spark.read.parquet(str(target_pq)).createOrReplaceTempView("v_single_pq")
+    assert spark.sql("SELECT count(*) FROM v_single_pq").collect() == [Row(count=5)]
+
+    spark.range(10).coalesce(1).write.mode("overwrite").parquet(str(pq_dir))
+    pq_file = next(pq_dir.glob("*.parquet"))
+    target_pq.write_bytes(pq_file.read_bytes())
+    assert spark.sql("SELECT count(*) FROM v_single_pq").collect() == [Row(count=10)]
+    assert [r[0] for r in spark.sql("SELECT id FROM v_single_pq ORDER BY id").collect()] == list(range(10))

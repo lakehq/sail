@@ -159,7 +159,7 @@ impl ScalarUDFImpl for DateFormat {
                     | ScalarValue::LargeUtf8(Some(value))
                     | ScalarValue::Utf8View(Some(value)) => {
                         let default_zone = SparkZone::parse(&self.session_timezone).ok();
-                    let micros = parse_timestamp_string(&value, default_zone.as_ref())?;
+                        let micros = parse_timestamp_string(&value, default_zone.as_ref())?;
                         match micros {
                             Some(micros) => format_timestamp_value(
                                 micros,

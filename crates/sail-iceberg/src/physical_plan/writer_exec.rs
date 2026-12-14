@@ -611,14 +611,26 @@ impl ExecutionPlan for IcebergWriterExec {
             enum InputBatches {
                 Prefetched {
                     rx: tokio::sync::mpsc::Receiver<Result<RecordBatch>>,
-                    _producer: SpawnedTask<()>,
+                    producer: Option<SpawnedTask<()>>,
                 },
                 Direct(SendableRecordBatchStream),
             }
             impl InputBatches {
                 async fn next(&mut self) -> Option<Result<RecordBatch>> {
                     match self {
-                        Self::Prefetched { rx, .. } => rx.recv().await,
+                        Self::Prefetched { rx, producer } => match rx.recv().await {
+                            Some(item) => Some(item),
+                            None => {
+                                if let Some(handle) = producer.take()
+                                    && let Err(err) = handle.join().await
+                                {
+                                    return Some(Err(DataFusionError::ExecutionJoin(Box::new(
+                                        err,
+                                    ))));
+                                }
+                                None
+                            }
+                        },
                         Self::Direct(stream) => stream.next().await,
                     }
                 }
@@ -637,7 +649,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 });
                 InputBatches::Prefetched {
                     rx,
-                    _producer: producer,
+                    producer: Some(producer),
                 }
             } else {
                 InputBatches::Direct(stream)

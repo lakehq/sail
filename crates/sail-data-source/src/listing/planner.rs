@@ -552,11 +552,6 @@ async fn list_files_for_scan<'a>(
         .transpose()?;
     let meta_fetch_concurrency: usize =
         ctx.config_options().execution.meta_fetch_concurrency.into();
-    let resolved_file_metas = source.resolved_file_metas();
-    let ignore_subdirectory = ctx
-        .config_options()
-        .execution
-        .listing_table_ignore_subdirectory;
     let file_list = stream::iter(table_paths.iter())
         .map(|(root, registered_values)| {
             let glob_matcher = glob_matcher.clone();
@@ -618,34 +613,16 @@ async fn list_files_for_scan<'a>(
                         && !has_hidden_path_component(table_path, location)
                         && matches_path_glob_filter(path_glob_filter, location)
                 };
-                let files = if listing_fields.is_empty()
-                    && !table_path.is_collection()
-                    && let Some(meta) = resolved_file_metas.get(&(
-                        table_path.object_store().as_str().to_string(),
-                        table_path.prefix().clone(),
-                    )) {
-                    let selected = meta.size > 0
-                        && table_path.contains(&meta.location, ignore_subdirectory)
-                        && include_file(&meta.location);
-                    if selected {
-                        let file = PartitionedFile::from(meta.clone())
-                            .with_table_reference(table_path.get_table_ref().clone());
-                        stream::once(future::ready(Ok(file))).boxed()
-                    } else {
-                        stream::empty().boxed()
-                    }
-                } else {
-                    pruned_partition_list_with_fields(
-                        ctx,
-                        store_ref,
-                        table_path,
-                        listing_filters,
-                        include_file,
-                        listing_fields,
-                        partition_time_zone,
-                    )
-                    .await?
-                };
+                let files = pruned_partition_list_with_fields(
+                    ctx,
+                    store_ref,
+                    table_path,
+                    listing_filters,
+                    include_file,
+                    listing_fields,
+                    partition_time_zone,
+                )
+                .await?;
                 let files = if let Some(base_path) = base_path {
                     files
                         .try_filter_map(move |mut file| async move {

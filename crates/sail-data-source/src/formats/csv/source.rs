@@ -86,9 +86,25 @@ fn prefetch_byte_stream(
             let _ = tx.send(Ok(buf.freeze())).await;
         }
     });
-    stream::unfold((rx, producer), |(mut rx, producer)| async move {
-        rx.recv().await.map(|item| (item, (rx, producer)))
-    })
+    stream::unfold(
+        (rx, Some(producer)),
+        |(mut rx, mut producer)| async move {
+            match rx.recv().await {
+                Some(item) => Some((item, (rx, producer))),
+                None => {
+                    if let Some(handle) = producer.take()
+                        && let Err(err) = handle.join().await
+                    {
+                        return Some((
+                            Err(DataFusionError::ExecutionJoin(Box::new(err))),
+                            (rx, None),
+                        ));
+                    }
+                    None
+                }
+            }
+        },
+    )
     .boxed()
 }
 
@@ -332,11 +348,13 @@ impl CsvSource {
                         _ => None,
                     },
                 };
+                let file_schema = self.table_schema.file_schema();
                 if let Some((col, lit)) = pair
-                    && let Ok(file_idx) = self.table_schema.file_schema().index_of(col.name())
-                    && self.table_schema.file_schema().field(file_idx).data_type()
-                        == &DataType::Utf8
+                    && col.index() < file_schema.fields().len()
+                    && file_schema.field(col.index()).name() == col.name()
+                    && file_schema.field(col.index()).data_type() == &DataType::Utf8
                 {
+                    let file_idx = col.index();
                     let value = match lit.value() {
                         ScalarValue::Utf8(Some(s))
                         | ScalarValue::LargeUtf8(Some(s))
@@ -655,3 +673,30 @@ impl FileOpener for CsvOpener {
     }
 }
 // SPDX-SnippetEnd
+
+#[expect(clippy::panic, clippy::unwrap_used)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prefetch_byte_stream_propagates_producer_panic() {
+        let large_chunk = Bytes::from(vec![b'a'; 256 * 1024]);
+        let expected = large_chunk.clone();
+        let panicking = stream::unfold(Some(large_chunk), |state| async move {
+            match state {
+                Some(chunk) => Some((Ok(chunk), None)),
+                None => panic!("simulated producer panic"),
+            }
+        })
+        .boxed();
+        let mut prefetched = prefetch_byte_stream(panicking);
+        let first = prefetched.next().await.unwrap().unwrap();
+        assert_eq!(first, expected);
+        let second = prefetched.next().await.unwrap();
+        assert!(
+            matches!(second, Err(DataFusionError::ExecutionJoin(_))),
+            "expected ExecutionJoin error, got {second:?}"
+        );
+    }
+}

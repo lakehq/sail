@@ -885,8 +885,9 @@ pub async fn resolve_listing_urls(
 }
 
 /// Single-file `ObjectMeta` entries already fetched during URL resolution, keyed by
-/// `(object_store_url, object_path)`, reused within the same `create_source` / scan planning
-/// pass so default sessions (`file_listing_cache.type = none`) do not repeat `HEAD` calls.
+/// `(object_store_url, object_path)`, reused within the same `create_source` call
+/// so default sessions (`file_listing_cache.type = none`) do not repeat `HEAD` calls
+/// during schema sampling.
 pub(crate) type ResolvedFileMetas =
     HashMap<(String, object_store::path::Path), object_store::ObjectMeta>;
 
