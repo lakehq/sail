@@ -428,9 +428,8 @@ impl GlueCatalogProvider {
         let mut catalog_metadata = vec![];
         if self.config.vended_credentials
             && table.is_registered_with_lake_formation()
-            && location
-                .as_deref()
-                .and_then(lake_formation::s3_location)
+            && raw_table_location(table)
+                .and_then(lake_formation::raw_s3_location)
                 .is_some()
         {
             let region = self
@@ -2202,10 +2201,8 @@ impl CatalogProvider for GlueCatalogProvider {
                 }
                 let mut status = self.table_to_status(database, tbl)?;
                 if self.config.vended_credentials
-                    && status
-                        .kind
-                        .location()
-                        .and_then(lake_formation::s3_location)
+                    && raw_table_location(tbl)
+                        .and_then(lake_formation::raw_s3_location)
                         .is_some()
                 {
                     status.catalog_metadata.push((

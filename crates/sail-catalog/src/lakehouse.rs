@@ -262,6 +262,8 @@ pub struct TableStorageCredentialsRequest {
     /// The storage location of the table.
     pub location: String,
     pub access: StorageAccess,
+    /// The table format determines how storage URLs map to object keys.
+    pub format: LakehouseFormat,
     /// The catalog identifier of an existing table, if provided during resolution.
     pub table_id: Option<String>,
     /// The staging table ID allocated by the catalog, when the table has not been

@@ -382,10 +382,12 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             let source = Arc::clone(&source);
             let name = name.clone();
             let table_id = table_id.clone();
+            let format = execution.format.clone();
             Arc::new(move |access: StorageAccess| {
                 let source = Arc::clone(&source);
                 let name = name.clone();
                 let request = TableStorageCredentialsRequest {
+                    format: format.clone(),
                     table_id: table_id.clone(),
                     location: entry_location.clone(),
                     access,
@@ -452,6 +454,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                 return Ok(None);
             }
             let request = TableStorageCredentialsRequest {
+                format: execution.format.clone(),
                 table_id: table_id.clone(),
                 location: location.to_string(),
                 access: requested_access,
@@ -472,6 +475,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                     && !stores.is_not_issued(&owner, &target, StorageAccess::Read) =>
                 {
                     let read_request = TableStorageCredentialsRequest {
+                        format: execution.format.clone(),
                         table_id: table_id.clone(),
                         location: location.to_string(),
                         access: StorageAccess::Read,
@@ -1107,6 +1111,7 @@ mod tests {
                 .get_table_storage_credentials(
                     &reference,
                     TableStorageCredentialsRequest {
+                        format: LakehouseFormat::Iceberg,
                         table_id: None,
                         location: LOCATION.to_string(),
                         access: StorageAccess::Read,

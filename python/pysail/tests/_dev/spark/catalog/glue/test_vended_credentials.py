@@ -40,11 +40,11 @@ def storage(moto_endpoint):
             Schema(NestedField(1, "id", LongType())),
             PartitionSpec(),
             SortOrder(),
-            f"s3://{BUCKET}/{mode}/listed",
+            f"s3://{BUCKET}/{mode}/listed%2F",
             {"comment": "from Iceberg metadata"},
         )
         s3.put_object(
-            Bucket=BUCKET, Key=f"{mode}/listed/metadata/v1.metadata.json", Body=metadata.model_dump_json().encode()
+            Bucket=BUCKET, Key=f"{mode}/listed%2F/metadata/v1.metadata.json", Body=metadata.model_dump_json().encode()
         )
     return urlsplit(moto_endpoint)
 
@@ -64,9 +64,9 @@ def test_lake_formation_vending(storage, mode, capfd):
         "CatalogId": ACCOUNT,
         "Parameters": {
             "table_type": "ICEBERG",
-            "metadata_location": f"s3://{BUCKET}/{mode}/listed/metadata/v1.metadata.json",
+            "metadata_location": f"s3://{BUCKET}/{mode}/listed%2F/metadata/v1.metadata.json",
         },
-        "StorageDescriptor": {"Location": f"s3://{BUCKET}/{mode}/listed"},
+        "StorageDescriptor": {"Location": f"s3://{BUCKET}/{mode}/listed%2F"},
     }
     created = []
 
@@ -132,7 +132,7 @@ def test_lake_formation_vending(storage, mode, capfd):
                         lifetime = 2
                 if name == "resumed":
                     key = "resumed"
-                prefix = {"mismatch": "items", "resumed": "refresh"}.get(name, name)
+                prefix = {"mismatch": "items", "resumed": "refresh", "listed": "listed%2F"}.get(name, name)
                 self.respond(
                     {
                         "AccessKeyId": key,

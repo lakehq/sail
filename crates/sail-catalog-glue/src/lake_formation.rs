@@ -9,10 +9,12 @@ use aws_sdk_lakeformation::operation::get_temporary_glue_table_credentials::GetT
 use aws_sdk_lakeformation::primitives::DateTime;
 use aws_sdk_lakeformation::types::Permission;
 use sail_catalog::error::{CatalogError, CatalogResult};
+use sail_catalog::hive_format::file_source_location;
 use sail_catalog::lakehouse::TableStorageCredentialsRequest;
 use sail_common::telemetry::SENSITIVE_CREDENTIAL_REQUEST;
 use sail_common_datafusion::catalog::{
-    StorageAccess, StorageCredential, StorageLocationPrefix, TableStorageCredentials,
+    LakehouseFormat, StorageAccess, StorageCredential, StorageLocationPrefix,
+    TableStorageCredentials,
 };
 use tracing::dispatcher::Dispatch;
 use tracing::instrument::WithSubscriber;
@@ -22,7 +24,13 @@ use tracing::level_filters::LevelFilter;
 pub(super) const TABLE_ARN: &str = "lake_formation_table_arn";
 pub(super) const REGISTRATION_UNKNOWN: &str = "lake_formation_registration_unknown";
 
-pub(super) fn s3_location(location: &str) -> Option<StorageLocationPrefix> {
+// Glue and Lake Formation return S3 keys with literal percent signs. Iceberg
+// preserves these in its URLs. Hive URLs are already escaped by table_to_status.
+pub(super) fn raw_s3_location(location: &str) -> Option<StorageLocationPrefix> {
+    s3_location(&file_source_location(location.to_string()))
+}
+
+fn s3_location(location: &str) -> Option<StorageLocationPrefix> {
     StorageLocationPrefix::parse_credential_prefix(location)
         .ok()
         .filter(|prefix| prefix.scheme() == "s3")
@@ -81,7 +89,11 @@ pub(super) async fn fetch(
     client: &Client,
     request: TableStorageCredentialsRequest,
 ) -> CatalogResult<Option<TableStorageCredentials>> {
-    let (Some(arn), Some(location)) = (request.table_id, s3_location(&request.location)) else {
+    let location = match request.format {
+        LakehouseFormat::Iceberg => raw_s3_location(&request.location),
+        _ => s3_location(&request.location),
+    };
+    let (Some(arn), Some(location)) = (request.table_id, location) else {
         return Ok(None);
     };
     // Sail supports full table access only. Do not advertise support for filters.
@@ -146,7 +158,7 @@ fn credentials(
     if let Some(paths) = &output.vended_s3_path
         && !paths
             .iter()
-            .filter_map(|p| s3_location(p))
+            .filter_map(|p| raw_s3_location(p))
             .any(|p| p.covers(location))
     {
         return Err(CatalogError::RemoteProtocol(
