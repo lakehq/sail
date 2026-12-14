@@ -95,35 +95,6 @@ impl StoreContext {
         ))
     }
 
-    pub(crate) fn resolve_metadata<'a>(
-        &'a self,
-        raw: &str,
-    ) -> Result<(&'a Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
-        if let Some(url) = crate::utils::parse_absolute_url(raw) {
-            return Ok((&self.base, self.metadata_uri_path(&url, raw)?));
-        }
-        self.resolve(raw)
-    }
-
-    pub(crate) fn metadata_uri_path(
-        &self,
-        url: &Url,
-        raw: &str,
-    ) -> Result<ObjectPath, DataFusionError> {
-        if url.scheme() == "file" {
-            crate::table::metadata_loader::metadata_url_to_object_path(url, &self.prefix_path)
-        } else {
-            self.resolve_to_absolute_path(raw)
-        }
-    }
-
-    fn absolute_metadata_path(&self, raw: &str) -> Result<ObjectPath, DataFusionError> {
-        if let Some(url) = crate::utils::parse_absolute_url(raw) {
-            return self.metadata_uri_path(&url, raw);
-        }
-        self.resolve_to_absolute_path(raw)
-    }
-
     /// Resolve a statistics file as a URI, including a metadata directory on another store.
     pub(crate) fn statistics_object(
         &self,
@@ -146,7 +117,10 @@ impl StoreContext {
         location: &str,
     ) -> Result<ObjectPath, DataFusionError> {
         if url.scheme() == "file" {
-            crate::table::metadata_loader::local_metadata_path(url)
+            let file = url.to_file_path().map_err(|()| {
+                DataFusionError::Plan(format!("Invalid statistics file URI {url}"))
+            })?;
+            Ok(ObjectPath::from_absolute_path(file)?)
         } else {
             self.resolve_to_absolute_path(location)
         }
@@ -154,38 +128,7 @@ impl StoreContext {
 
     pub fn resolve_to_absolute_path(&self, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
         if let Some(url) = crate::utils::parse_absolute_url(raw_path) {
-            // Hadoop Path strings in manifests contain literal object keys, including
-            // spaces and Hive percent escapes. URL parsing would re-encode them.
-            if let Some((_, rest)) = raw_path.split_once(':') {
-                let path = match rest.strip_prefix("//") {
-                    Some(authority_path) => authority_path.split_once('/').map(|(_, path)| path),
-                    None => rest.strip_prefix('/'),
-                };
-                if let Some(path) = path {
-                    #[cfg(windows)]
-                    if url.scheme() == "file" {
-                        let path = url::Url::parse(&raw_path.replace('%', "%25"))
-                            .map_err(|e| DataFusionError::Plan(e.to_string()))?
-                            .to_file_path()
-                            .map_err(|_| {
-                                DataFusionError::Plan(format!("Invalid file path: {raw_path}"))
-                            })?;
-                        return Ok(ObjectPath::from_absolute_path(path)?);
-                    }
-                    // Local filesystems treat repeated separators as one. Preserve literal
-                    // percent escapes and let ObjectPath validate the remaining segments.
-                    if url.scheme() == "file" && path.contains("//") {
-                        let path = path
-                            .split('/')
-                            .filter(|segment| !segment.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        return Ok(ObjectPath::parse(path)?);
-                    }
-                    return Ok(ObjectPath::parse(path)?);
-                }
-            }
-            return crate::utils::url_to_object_path(&url);
+            return literal_uri_path(&url, raw_path);
         }
 
         if raw_path.starts_with(object_store::path::DELIMITER) {
@@ -199,6 +142,39 @@ impl StoreContext {
         }
         Ok(full)
     }
+}
+
+pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
+    // Hadoop Path strings in manifests contain literal object keys, including
+    // spaces and Hive percent escapes. URL parsing would re-encode them.
+    if let Some((_, rest)) = raw_path.split_once(':') {
+        let path = match rest.strip_prefix("//") {
+            Some(authority_path) => authority_path.split_once('/').map(|(_, path)| path),
+            None => rest.strip_prefix('/'),
+        };
+        if let Some(path) = path {
+            #[cfg(windows)]
+            if url.scheme() == "file" {
+                let path = url::Url::parse(&raw_path.replace('%', "%25"))
+                    .map_err(|e| DataFusionError::Plan(e.to_string()))?
+                    .to_file_path()
+                    .map_err(|_| DataFusionError::Plan(format!("Invalid file path: {raw_path}")))?;
+                return Ok(ObjectPath::from_absolute_path(path)?);
+            }
+            // Local filesystems treat repeated separators as one. Preserve literal
+            // percent escapes and let ObjectPath validate the remaining segments.
+            if url.scheme() == "file" && path.contains("//") {
+                let path = path
+                    .split('/')
+                    .filter(|segment| !segment.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                return Ok(ObjectPath::parse(path)?);
+            }
+            return Ok(ObjectPath::parse(path)?);
+        }
+    }
+    crate::utils::url_to_object_path(url)
 }
 
 /// Cumulative input consumed by manifest and manifest-list reads during one preparation.
@@ -220,7 +196,7 @@ impl ManifestReadBudget {
         store: &StoreContext,
         path: &str,
     ) -> Result<bytes::Bytes, DataFusionError> {
-        let (storage, object) = store.resolve_metadata(path)?;
+        let (storage, object) = store.resolve(path)?;
         let result = storage.get(&object).await?;
         // Check the size from this GET before buffering its payload. Manifest descriptors
         // in the table may contain stale or incorrect lengths.
@@ -267,7 +243,7 @@ pub(crate) async fn load_snapshot_manifest_list(
     if let Some(cache) = &store.cache
         && !snapshot.manifest_list().is_empty()
     {
-        let abs_path = store.absolute_metadata_path(snapshot.manifest_list())?;
+        let abs_path = store.resolve_to_absolute_path(snapshot.manifest_list())?;
         return match cache.lookup_manifest_list(&abs_path, snapshot.snapshot_id()) {
             CacheLookup::Hit(list) => Ok(Arc::unwrap_or_clone(list)),
             CacheLookup::Miss(guard) => {
@@ -347,7 +323,7 @@ pub async fn load_manifest_list_with_version(
     manifest_list_str: &str,
     format_version: FormatVersion,
 ) -> Result<ManifestList, DataFusionError> {
-    let (store_ref, path) = store_ctx.resolve_metadata(manifest_list_str)?;
+    let (store_ref, path) = store_ctx.resolve(manifest_list_str)?;
     let bytes = store_ref
         .get(&path)
         .await
@@ -372,7 +348,7 @@ pub(crate) async fn load_manifest_cached(
     manifest_path_str: &str,
 ) -> Result<Arc<Manifest>, DataFusionError> {
     if let Some(cache) = &store_ctx.cache {
-        let abs_path = store_ctx.absolute_metadata_path(manifest_path_str)?;
+        let abs_path = store_ctx.resolve_to_absolute_path(manifest_path_str)?;
         return match cache.lookup_manifest(&abs_path) {
             CacheLookup::Hit(manifest) => Ok(manifest),
             CacheLookup::Miss(guard) => {
@@ -392,7 +368,7 @@ async fn load_manifest_uncached(
     store_ctx: &StoreContext,
     manifest_path_str: &str,
 ) -> Result<Manifest, DataFusionError> {
-    let (store_ref, path) = store_ctx.resolve_metadata(manifest_path_str)?;
+    let (store_ref, path) = store_ctx.resolve(manifest_path_str)?;
     let bytes = store_ref
         .get(&path)
         .await

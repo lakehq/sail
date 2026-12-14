@@ -56,18 +56,18 @@ pub(super) async fn execute(
         return registration_output(schema, snapshot.as_ref().map(|s| (s.id, &s.summary)));
     }
 
-    let url = parse_absolute_url(&metadata_file)
-        .or_else(|| file_url_from_absolute_path(&metadata_file))
-        .ok_or_else(|| {
-            DataFusionError::Plan("metadata_file must be an absolute path or URL".into())
-        })?;
-    let store = get_object_store_from_context(ctx, &url)?;
-    let bytes = if url.scheme() == "file" {
-        let path = crate::table::metadata_loader::local_metadata_path(&url)?;
-        load_metadata_file_bytes(&store, path.as_ref()).await?
+    // Preserve the catalog pointer verbatim. URL serialization would turn
+    // literal spaces in Hadoop paths into different object keys.
+    let (url, location) = if let Some(url) = parse_absolute_url(&metadata_file) {
+        (url, metadata_file)
+    } else if let Some(url) = file_url_from_absolute_path(&metadata_file) {
+        let location = crate::physical_plan::write_location::local_metadata_location(&url)?;
+        (url, location)
     } else {
-        load_metadata_file_bytes(&store, url.as_str()).await?
+        return plan_err!("metadata_file must be an absolute path or URL");
     };
+    let store = get_object_store_from_context(ctx, &url)?;
+    let bytes = load_metadata_file_bytes(&store, &location).await?;
     let metadata = TableMetadata::from_json(&bytes)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let current_snapshot_id = metadata
@@ -105,7 +105,7 @@ pub(super) async fn execute(
                     mode: sail_catalog::lakehouse::PublishIcebergTableMode::Create {
                         if_not_exists: false,
                     },
-                    metadata_location: url.into(),
+                    metadata_location: location,
                     display: crate::catalog_support::table_display(&metadata)?,
                 },
             )
@@ -113,7 +113,7 @@ pub(super) async fn execute(
             .map_err(catalog_error)?;
     } else {
         manager
-            .create_table(&destination, registration_options(&metadata, url.into())?)
+            .create_table(&destination, registration_options(&metadata, location)?)
             .await
             .map_err(catalog_error)?;
     }

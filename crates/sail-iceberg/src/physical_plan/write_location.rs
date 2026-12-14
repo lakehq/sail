@@ -48,6 +48,15 @@ fn resolve_storage_location_from_property_value(
     ) {
         (Some(property_url), _) => property_url,
         (None, Some(file_url)) => file_url,
+        (None, None) if kind == "metadata" && table_url.scheme() == "file" => {
+            // Relative paths refer to literal names under the Hadoop table root.
+            let mut root = table_url.clone();
+            root.set_path(&table_url.path().replace('%', "%25"));
+            root.join(&normalized_path.replace('%', "%25"))
+                .map_err(|error| {
+                    DataFusionError::Plan(format!("Invalid Iceberg metadata path: {error}"))
+                })?
+        }
         (None, None) => table_url.join(&normalized_path).map_err(|error| {
             DataFusionError::Plan(format!("Invalid Iceberg {kind} path: {error}"))
         })?,
@@ -105,6 +114,27 @@ pub(crate) fn resolve_same_store_metadata_location_from_properties(
     )
 }
 
+/// Convert a configured local URI to a Hadoop path once, when generating a new
+/// file. Published Iceberg paths contain literal object keys, including spaces
+/// and percent signs. Readers must not reinterpret them when a table moves.
+pub(crate) fn metadata_file_location(directory: &Url, filename: &str) -> Result<String> {
+    let url = directory.join(filename).map_err(|error| {
+        DataFusionError::Plan(format!(
+            "Invalid Iceberg metadata file URL under {directory}: {error}"
+        ))
+    })?;
+    if url.scheme() == "file" {
+        local_metadata_location(&url)
+    } else {
+        Ok(url.to_string())
+    }
+}
+
+pub(crate) fn local_metadata_location(url: &Url) -> Result<String> {
+    let path = object_store::path::Path::from_url_path(url.path())?;
+    Ok(format!("file://{}/{path}", url.authority()))
+}
+
 /// Resolves `(staging_path, metadata_uri)` for a metadata artifact such as a manifest
 /// or manifest list.
 ///
@@ -119,12 +149,7 @@ pub(crate) fn resolve_same_store_metadata_artifact(
     if let Some(metadata_dir) =
         resolve_same_store_metadata_location_from_properties(properties, table_url)?
     {
-        let file_url = metadata_dir.join(filename).map_err(|error| {
-            DataFusionError::Plan(format!(
-                "Invalid Iceberg metadata file URL under {metadata_dir}: {error}"
-            ))
-        })?;
-        let uri = file_url.to_string();
+        let uri = metadata_file_location(&metadata_dir, filename)?;
         Ok((uri.clone(), uri))
     } else {
         let rel = format!("metadata/{filename}");

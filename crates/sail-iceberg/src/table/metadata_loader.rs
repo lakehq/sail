@@ -92,40 +92,14 @@ pub(crate) fn metadata_file_version_from_path(path: &str) -> Option<i32> {
 
 pub(crate) fn metadata_location_to_object_path(metadata_location: &str) -> Result<ObjectPath> {
     match crate::utils::parse_absolute_url(metadata_location) {
+        Some(url) if url.scheme() == "file" => crate::io::literal_uri_path(&url, metadata_location),
         Some(url) => crate::utils::url_to_object_path(&url),
         None => ObjectPath::parse(metadata_location.trim_start_matches('/'))
             .map_err(|e| DataFusionError::External(Box::new(e))),
     }
 }
 
-/// Custom local metadata directories are file URIs, like statistics locations.
-/// The default directory inherits the literal Hadoop object key of the table root.
-pub(crate) fn metadata_url_to_object_path(
-    url: &Url,
-    table_prefix: &ObjectPath,
-) -> Result<ObjectPath> {
-    let literal = crate::utils::url_to_object_path(url)?;
-    if url.scheme() != "file" || literal.parent() == Some(table_prefix.clone().join("metadata")) {
-        return Ok(literal);
-    }
-    local_metadata_path(url)
-}
-
-pub(crate) fn local_metadata_path(url: &Url) -> Result<ObjectPath> {
-    let file = url
-        .to_file_path()
-        .map_err(|()| DataFusionError::Plan(format!("Invalid metadata file URI {url}")))?;
-    Ok(ObjectPath::from_absolute_path(file)?)
-}
-
-pub(crate) fn metadata_location_to_object_path_string(
-    table_url: &Url,
-    metadata_location: &str,
-) -> Result<String> {
-    if let Some(url) = crate::utils::parse_absolute_url(metadata_location) {
-        let prefix = crate::utils::url_to_object_path(table_url)?;
-        return Ok(metadata_url_to_object_path(&url, &prefix)?.to_string());
-    }
+pub(crate) fn metadata_location_to_object_path_string(metadata_location: &str) -> Result<String> {
     Ok(metadata_location_to_object_path(metadata_location)?.to_string())
 }
 

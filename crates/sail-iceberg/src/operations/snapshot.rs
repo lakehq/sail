@@ -707,14 +707,14 @@ impl<'a> SnapshotProducer<'a> {
         cleanup: &mut CreatedPathCleanup,
     ) -> Result<String, String> {
         if let Some(metadata_dir) = &self.metadata_location {
-            let file_url = metadata_dir.join(filename).map_err(|error| {
-                format!("Invalid Iceberg metadata file URL under {metadata_dir}: {error}")
-            })?;
-            let object_path = crate::table::metadata_loader::metadata_url_to_object_path(
-                &file_url,
-                &store_ctx.prefix_path,
+            let location = crate::physical_plan::write_location::metadata_file_location(
+                metadata_dir,
+                filename,
             )
             .map_err(|error| error.to_string())?;
+            let object_path =
+                crate::table::metadata_loader::metadata_location_to_object_path(&location)
+                    .map_err(|error| error.to_string())?;
             store_ctx
                 .base
                 .put(
@@ -724,7 +724,7 @@ impl<'a> SnapshotProducer<'a> {
                 .await
                 .map_err(|error| error.to_string())?;
             cleanup.register_at(store_ctx.base.clone(), object_path);
-            Ok(file_url.to_string())
+            Ok(location)
         } else {
             let rel = format!("metadata/{filename}");
             let path = ObjectPath::from(rel.as_str());

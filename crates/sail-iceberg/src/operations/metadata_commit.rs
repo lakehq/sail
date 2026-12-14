@@ -109,16 +109,13 @@ impl MetadataFileCommit {
                         table_url,
                     )?
                 {
-                    let file_url = metadata_dir_url.join(&name).map_err(|error| {
-                        DataFusionError::Plan(format!(
-                            "Invalid Iceberg metadata file URL under {metadata_dir_url}: {error}"
-                        ))
-                    })?;
-                    let object_path = crate::table::metadata_loader::metadata_url_to_object_path(
-                        &file_url,
-                        &crate::utils::url_to_object_path(table_url)?,
+                    let location = crate::physical_plan::write_location::metadata_file_location(
+                        &metadata_dir_url,
+                        &name,
                     )?;
-                    (object_path, file_url.to_string(), true, name.clone(), name)
+                    let object_path =
+                        crate::table::metadata_loader::metadata_location_to_object_path(&location)?;
+                    (object_path, location, true, name.clone(), name)
                 } else {
                     let file = format!("metadata/{name}");
                     let location = relative_metadata_location(table_url, &file)?;

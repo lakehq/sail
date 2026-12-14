@@ -1548,6 +1548,8 @@ def test_glue_invalid_table_does_not_redirect_to_branch(spark, moto_endpoint, tm
 
 @pytest.mark.parametrize("directory", ["meta files", "meta%20files"])
 def test_glue_local_metadata_uri(spark, moto_endpoint, tmp_path, directory):
+    from pyiceberg.table import StaticTable
+
     name = "local_metadata_uri"
     table = f"test_db.{name}"
     location = (tmp_path / "table").as_uri()
@@ -1560,10 +1562,36 @@ def test_glue_local_metadata_uri(spark, moto_endpoint, tmp_path, directory):
         spark.sql(f"INSERT INTO {table} VALUES (1)")
         spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('custom.flag' = 'true')")
         pointer = _metadata_location(moto_endpoint, "test_db", name)
-        current = _load_metadata_json(pointer)
-        assert pointer.startswith(f"{metadata.as_uri()}/")
-        assert current["snapshots"][0]["manifest-list"].startswith(f"{metadata.as_uri()}/")
+        # Iceberg publishes Hadoop paths with literal spaces and percent escapes.
+        reference = StaticTable.from_metadata(pointer)
+        assert reference.scan().to_arrow().to_pylist() == [{"id": 1}]
+        assert len(list(metadata.glob("*.metadata.json"))) == 3
         assert len(list(metadata.glob("*.avro"))) == 2
         assert spark.table(table).collect() == [(1,)]
     finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("directory", ["orders archive", "orders%20archive"])
+@pytest.mark.parametrize("custom", [False, True])
+def test_glue_register_escaped_metadata_pointer(spark, moto_endpoint, tmp_path, directory, custom):
+    name = "escaped_registration"
+    table = f"test_db.{name}"
+    registered = "test_db.escaped_copy"
+    root = tmp_path / directory
+    location = (tmp_path / "table" if custom else root).as_uri()
+    properties = f"TBLPROPERTIES ('write.metadata.path' = '{(root / 'metadata').as_uri()}')" if custom else ""
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{location}' {properties}")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        pointer = _metadata_location(moto_endpoint, "test_db", name)
+        spark.sql(f"CALL system.register_table(table => '{registered}', metadata_file => '{pointer}')")
+        assert spark.table(registered).collect() == [(1,)]
+        spark.sql(f"DROP TABLE {registered}")
+        moved = root if custom else tmp_path / "moved"
+        spark.sql(f"ALTER TABLE {table} SET LOCATION '{moved.as_uri()}'")
+        spark.sql(f"INSERT INTO {table} VALUES (2)")
+        assert spark.table(table).orderBy("id").collect() == [(1,), (2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {registered}")
         spark.sql(f"DROP TABLE IF EXISTS {table}")

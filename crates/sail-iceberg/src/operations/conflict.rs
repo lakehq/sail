@@ -2243,10 +2243,9 @@ mod tests {
             _ => None,
         }
         .expect("metadata_location");
-        let path = crate::table::metadata_loader::metadata_location_to_object_path_string(
-            &table_url, &final_loc,
-        )
-        .expect("object path");
+        let path =
+            crate::table::metadata_loader::metadata_location_to_object_path_string(&final_loc)
+                .expect("object path");
         let bytes = load_metadata_file_bytes(&store, &path)
             .await
             .expect("final metadata bytes");

@@ -161,7 +161,7 @@ pub(super) async fn load_current_metadata(
             || catalog_managed_iceberg_from_properties(table_properties),
     )?;
     let metadata_file = match metadata_location {
-        Some(location) => metadata_location_to_object_path_string(table_url, &location)?,
+        Some(location) => metadata_location_to_object_path_string(&location)?,
         None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
     };
     let bytes = load_metadata_file_bytes(&object_store, &metadata_file).await?;

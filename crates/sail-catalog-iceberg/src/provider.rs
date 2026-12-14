@@ -803,9 +803,9 @@ impl IcebergRestCatalogProvider {
                 if error.status() == Some(reqwest::StatusCode::BAD_REQUEST)
                     && !database.tail.is_empty()
                     && error.message().is_some_and(|message| {
-                        let message = message.trim().to_ascii_lowercase();
-                        message.starts_with("invalid namespace")
-                            || message.starts_with("invalid database name")
+                        let message = message.trim().trim_end_matches('.');
+                        message.eq_ignore_ascii_case("invalid namespace name")
+                            || message.eq_ignore_ascii_case("invalid database name")
                     })
                 {
                     return CatalogError::InvalidNamespace(message);
@@ -845,27 +845,23 @@ impl IcebergRestCatalogProvider {
             "NoSuchTableException" => Some(table_not_found()),
             "NoSuchNamespaceException" => Some(namespace_not_found()),
             "EntityNotFoundException" => {
-                // AWS Glue returns `EntityNotFoundException` for both missing databases
-                // and missing tables. Inspect the earliest standalone entity keyword in the
-                // message so names containing `database` or `table` do not misclassify it.
-                let message = error_message?;
-                let first_keyword = message
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .find_map(|token| {
-                        if token.eq_ignore_ascii_case("database")
-                            || token.eq_ignore_ascii_case("namespace")
-                        {
-                            Some(CatalogObject::Namespace)
-                        } else if token.eq_ignore_ascii_case("table") {
-                            Some(CatalogObject::Table)
-                        } else {
-                            None
-                        }
-                    });
-                match first_keyword {
-                    Some(CatalogObject::Namespace) => Some(namespace_not_found()),
-                    Some(CatalogObject::Table) => Some(table_not_found()),
-                    _ => None,
+                // Glue uses one error type for multiple entities. Only a missing
+                // table can authorize a staged create, so match the requested name.
+                let message = error_message?.trim().trim_end_matches('.');
+                let (entity, detail) = message.split_once(' ')?;
+                let missing = |name: &str| {
+                    detail.eq_ignore_ascii_case("not found")
+                        || detail.eq_ignore_ascii_case(&format!("{name} not found"))
+                };
+                if entity.eq_ignore_ascii_case("table") && missing(table) {
+                    Some(table_not_found())
+                } else if (entity.eq_ignore_ascii_case("database")
+                    || entity.eq_ignore_ascii_case("namespace"))
+                    && missing(&Vec::<String>::from(database.clone()).join("."))
+                {
+                    Some(namespace_not_found())
+                } else {
+                    None
                 }
             }
             _ => None,
@@ -4248,6 +4244,18 @@ mod tests {
                 "Catalog 123 not found.",
                 false,
             ),
+            (
+                404,
+                "EntityNotFoundException",
+                "Catalog table-backup not found.",
+                false,
+            ),
+            (
+                404,
+                "EntityNotFoundException",
+                "Table version not found.",
+                false,
+            ),
             (404, "NoSuchNamespaceException", "test failure", false),
             (404, "NotFoundException", "test failure", false),
             (403, "ForbiddenException", "test failure", false),
@@ -5008,23 +5016,27 @@ mod tests {
             .unwrap_err();
         assert!(matches!(invalid_err, CatalogError::InvalidNamespace(_)));
 
-        Mock::given(method("GET"))
-            .and(path(ctx.path("/namespaces/db1%1Ftbl1/tables/branch_dev")))
-            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                "error": {
-                    "code": 400,
-                    "type": "IllegalArgumentException",
-                    "message": "Invalid table metadata."
-                }
-            })))
-            .mount(&ctx.server)
-            .await;
-        let invalid_table = ctx
-            .catalog
-            .get_table(&nested, "branch_dev")
-            .await
-            .unwrap_err();
-        assert!(matches!(invalid_table, CatalogError::External(_)));
+        for (table, message) in [
+            ("branch_dev", "Invalid table metadata."),
+            ("branch_test", "Invalid namespace property: owner."),
+            ("branch_prod", "Invalid namespace metadata."),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(
+                    ctx.path(&format!("/namespaces/db1%1Ftbl1/tables/{table}")),
+                ))
+                .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": {
+                        "code": 400,
+                        "type": "IllegalArgumentException",
+                        "message": message
+                    }
+                })))
+                .mount(&ctx.server)
+                .await;
+            let invalid_table = ctx.catalog.get_table(&nested, table).await.unwrap_err();
+            assert!(matches!(invalid_table, CatalogError::External(_)));
+        }
     }
 
     #[tokio::test]

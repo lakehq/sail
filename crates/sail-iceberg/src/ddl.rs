@@ -57,7 +57,7 @@ pub(crate) async fn alter_catalog_table(
     let runtime = ctx.runtime_env();
     let store = runtime.object_store_registry.get_store(&table_url)?;
     // Read exactly the committed pointer; directory listings may contain failed commits.
-    let metadata_path = metadata_location_to_object_path_string(&table_url, &previous)?;
+    let metadata_path = metadata_location_to_object_path_string(&previous)?;
     let bytes = load_metadata_file_bytes(&store, &metadata_path).await?;
     let mut metadata = TableMetadata::from_json(&bytes)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;

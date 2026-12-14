@@ -1140,9 +1140,7 @@ pub(crate) async fn plan_iceberg_write(
     } else if is_replacement_cas {
         // A replacement reads the captured catalog pointer. A new table needs an unused location.
         match replacement_cas_metadata_location.as_deref() {
-            Some(location) => Some(metadata_location_to_object_path_string(
-                &table_url, location,
-            )?),
+            Some(location) => Some(metadata_location_to_object_path_string(location)?),
             None => {
                 ensure_new_table_location(&store, &table_url).await?;
                 None
@@ -1154,7 +1152,7 @@ pub(crate) async fn plan_iceberg_write(
             .or(metadata_location.as_deref())
         {
             Some(location) if planned_metadata_location.is_some() || catalog_managed_table => {
-                metadata_location_to_object_path_string(&table_url, location)
+                metadata_location_to_object_path_string(location)
             }
             _ => find_latest_metadata_file(&store, &table_url).await,
         };
@@ -1657,10 +1655,7 @@ pub(crate) async fn load_iceberg_read_table(
                     table_url: read.table_url.clone(),
                     store_scheme: store_url.scheme().to_string(),
                     store_authority: store_url.authority().to_string(),
-                    object_path: metadata_location_to_object_path_string(
-                        &read.table_url,
-                        location,
-                    )?,
+                    object_path: metadata_location_to_object_path_string(location)?,
                 }
             }
             None => IcebergPinKey::TableRoot(read.table_url.clone()),

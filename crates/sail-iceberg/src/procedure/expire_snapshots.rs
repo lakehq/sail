@@ -463,8 +463,7 @@ fn external_metadata_store(table: &Url, location: &Url) -> Result<Option<Url>> {
 pub(super) fn checked_metadata_path(store: &StoreContext, table: &Url, raw: &str) -> Result<Path> {
     if let Some(url) = crate::utils::parse_absolute_url(raw) {
         external_metadata_store(table, &url)?;
-        checked_path(store, &url, raw)?;
-        store.metadata_uri_path(&url, raw)
+        checked_path(store, &url, raw)
     } else {
         checked_path(store, table, raw)
     }
@@ -569,19 +568,18 @@ enum InventoryScope<'a> {
 
 impl InventoryScope<'_> {
     fn metadata_path(&self, store: &StoreContext, table: &Url, raw: &str) -> Result<Path> {
-        let Some(url) = crate::utils::parse_absolute_url(raw) else {
-            return checked_path(store, table, raw);
-        };
         match self {
-            Self::Expiration(_) => checked_path(store, table, raw)?,
+            Self::Expiration(_) => checked_path(store, table, raw),
             Self::Orphans(prefixes) => {
+                let Some(url) = crate::utils::parse_absolute_url(raw) else {
+                    return checked_path(store, table, raw);
+                };
                 if !(prefixes.same_store)(raw, &url) {
                     return plan_err!("Conflicting authorities/schemes for {raw}");
                 }
-                checked_path(store, &url, raw)?
+                checked_path(store, &url, raw)
             }
-        };
-        store.metadata_uri_path(&url, raw)
+        }
     }
 
     fn location(

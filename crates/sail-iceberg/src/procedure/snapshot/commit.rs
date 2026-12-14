@@ -121,7 +121,7 @@ pub(crate) async fn load_commit_metadata(
         None
     };
     let metadata_file = match metadata_location.as_deref() {
-        Some(location) => metadata_location_to_object_path_string(table_url, location)?,
+        Some(location) => metadata_location_to_object_path_string(location)?,
         None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
     };
     let bytes = load_registered_metadata(
@@ -247,7 +247,7 @@ pub(crate) async fn commit_snapshot_operation(
                 )?
                 .to_string()
             }
-            Some(location) => metadata_location_to_object_path_string(table_url, location)?,
+            Some(location) => metadata_location_to_object_path_string(location)?,
             None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
         };
         let bytes = load_registered_metadata(
@@ -805,7 +805,7 @@ pub(crate) async fn stage_manifests(
     files: &[(String, Vec<u8>)],
 ) -> Result<CreatedPathCleanup> {
     stage_files(store, files, |path| {
-        let (base, object_path) = store.resolve_metadata(path)?;
+        let (base, object_path) = store.resolve(path)?;
         Ok((base.clone(), object_path))
     })
     .await

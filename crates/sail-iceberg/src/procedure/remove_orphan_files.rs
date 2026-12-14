@@ -248,7 +248,7 @@ async fn current_pointer(
             })?;
         let (external_location, path) = match crate::utils::parse_absolute_url(&pointer) {
             Some(location) if prefixes.same_store(url, &pointer, &location) => {
-                (None, checked_metadata_path(store, &location, &pointer)?)
+                (None, checked_path(store, &location, &pointer)?)
             }
             Some(_) => (
                 Some(pointer.clone()),
@@ -444,7 +444,7 @@ pub(super) async fn execute(
             .map(|entry| &entry.metadata_file),
     ) {
         let location = crate::utils::parse_absolute_url(raw);
-        let path = checked_metadata_path(&store, location.as_ref().unwrap_or(url), raw)?;
+        let path = checked_path(&store, location.as_ref().unwrap_or(url), raw)?;
         if location
             .as_ref()
             .is_none_or(|location| prefixes.matches(url, raw, location))
