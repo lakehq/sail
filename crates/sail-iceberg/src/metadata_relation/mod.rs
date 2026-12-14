@@ -1759,8 +1759,8 @@ mod tests {
         use super::metadata_relation_provider;
         use crate::io::StoreContext;
         use crate::options::r#gen::IcebergReadOptions;
-        use crate::spec::manifest_list::ManifestListWriter;
         use crate::spec::ManifestFile;
+        use crate::spec::manifest_list::ManifestListWriter;
 
         let url = Url::parse("memory://bucket/all-manifests-stream").expect("URL");
         let store = Arc::new(InMemory::new());
@@ -1967,7 +1967,10 @@ mod tests {
         let delete_batch = RecordBatch::try_new(
             delete_schema.clone(),
             vec![
-                Arc::new(StringArray::from(vec!["data/f0.parquet", "data/f0.parquet"])),
+                Arc::new(StringArray::from(vec![
+                    "data/f0.parquet",
+                    "data/f0.parquet",
+                ])),
                 Arc::new(Int64Array::from(vec![3i64, 7i64])),
                 Arc::new(row_array),
             ],

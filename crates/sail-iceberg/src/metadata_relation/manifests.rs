@@ -106,7 +106,9 @@ impl<'a> AllManifestsProjection<'a> {
                     },
                 ))),
                 "path" => Arc::new(StringArray::from_iter_values(
-                    pairs.iter().map(|(_, manifest)| manifest.manifest_path.as_str()),
+                    pairs
+                        .iter()
+                        .map(|(_, manifest)| manifest.manifest_path.as_str()),
                 )),
                 "length" => Arc::new(Int64Array::from_iter_values(
                     pairs.iter().map(|(_, manifest)| manifest.manifest_length),
@@ -117,30 +119,36 @@ impl<'a> AllManifestsProjection<'a> {
                 "added_snapshot_id" => Arc::new(Int64Array::from_iter_values(
                     pairs.iter().map(|(_, manifest)| manifest.added_snapshot_id),
                 )),
-                "added_data_files_count" => Arc::new(Int32Array::from_iter(pairs.iter().map(
-                    |(_, manifest)| data_count(manifest, manifest.added_files_count, true),
-                ))),
-                "existing_data_files_count" => Arc::new(Int32Array::from_iter(pairs.iter().map(
-                    |(_, manifest)| data_count(manifest, manifest.existing_files_count, true),
-                ))),
-                "deleted_data_files_count" => Arc::new(Int32Array::from_iter(pairs.iter().map(
-                    |(_, manifest)| data_count(manifest, manifest.deleted_files_count, true),
-                ))),
-                "added_delete_files_count" => Arc::new(Int32Array::from_iter_values(
-                    pairs
-                        .iter()
-                        .map(|(_, manifest)| delete_count(manifest, manifest.added_files_count)),
-                )),
-                "existing_delete_files_count" => Arc::new(Int32Array::from_iter_values(
-                    pairs
-                        .iter()
-                        .map(|(_, manifest)| delete_count(manifest, manifest.existing_files_count)),
-                )),
-                "deleted_delete_files_count" => Arc::new(Int32Array::from_iter_values(
-                    pairs
-                        .iter()
-                        .map(|(_, manifest)| delete_count(manifest, manifest.deleted_files_count)),
-                )),
+                "added_data_files_count" => {
+                    Arc::new(Int32Array::from_iter(pairs.iter().map(|(_, manifest)| {
+                        data_count(manifest, manifest.added_files_count, true)
+                    })))
+                }
+                "existing_data_files_count" => {
+                    Arc::new(Int32Array::from_iter(pairs.iter().map(|(_, manifest)| {
+                        data_count(manifest, manifest.existing_files_count, true)
+                    })))
+                }
+                "deleted_data_files_count" => {
+                    Arc::new(Int32Array::from_iter(pairs.iter().map(|(_, manifest)| {
+                        data_count(manifest, manifest.deleted_files_count, true)
+                    })))
+                }
+                "added_delete_files_count" => {
+                    Arc::new(Int32Array::from_iter_values(pairs.iter().map(
+                        |(_, manifest)| delete_count(manifest, manifest.added_files_count),
+                    )))
+                }
+                "existing_delete_files_count" => {
+                    Arc::new(Int32Array::from_iter_values(pairs.iter().map(
+                        |(_, manifest)| delete_count(manifest, manifest.existing_files_count),
+                    )))
+                }
+                "deleted_delete_files_count" => {
+                    Arc::new(Int32Array::from_iter_values(pairs.iter().map(
+                        |(_, manifest)| delete_count(manifest, manifest.deleted_files_count),
+                    )))
+                }
                 "partition_summaries" => {
                     let manifests = pairs
                         .iter()
