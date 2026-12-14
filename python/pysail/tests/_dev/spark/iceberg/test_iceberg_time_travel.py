@@ -187,6 +187,41 @@ def test_iceberg_time_travel_by_epoch_millis(spark, iceberg_snapshot_history, en
         _read_with_selector(spark, table, path, entry, {"as-of-timestamp": first - 1}).collect()
 
 
+@pytest.mark.parametrize("entry", ["path", "table", "identifier"])
+def test_time_travel_rejects_incremental_bounds(spark, iceberg_snapshot_history, entry):
+    table, path, snapshots = iceberg_snapshot_history
+    millis = _read_latest_metadata(path)["snapshot-log"][1]["timestamp-ms"]
+    stamp = datetime.fromtimestamp(millis / 1000, timezone.utc).isoformat(timespec="milliseconds")
+    start = {"start-snapshot-id": snapshots[0]["snapshot-id"]}
+    end = {"end-snapshot-id": snapshots[1]["snapshot-id"]}
+    for bounds in [start, end, start | end]:
+        for selector in [{"as-of-timestamp": millis}, {"timestampAsOf": stamp}, {"timestamp_as_of": stamp}]:
+            with pytest.raises(Exception, match="Cannot use time travel in incremental scan"):
+                _read_with_selector(spark, table, path, entry, bounds | selector).collect()
+
+
+@pytest.mark.parametrize("history", ["missing", "empty", "missing-snapshot"])
+def test_time_travel_needs_snapshot_log(spark, iceberg_snapshot_history, history):
+    table, path, snapshots = iceberg_snapshot_history
+    metadata = _read_latest_metadata(path)
+    millis = metadata["snapshot-log"][1]["timestamp-ms"]
+    if history == "missing":
+        del metadata["snapshot-log"]
+    elif history == "empty":
+        metadata["snapshot-log"] = []
+    else:
+        metadata["snapshot-log"][1]["snapshot-id"] = -10
+    _write_latest_metadata(path, metadata)
+    stamp = datetime.fromtimestamp(millis / 1000, timezone.utc).isoformat(timespec="milliseconds")
+    for options in [{"as-of-timestamp": millis}, {"timestampAsOf": stamp}]:
+        with pytest.raises(Exception, match="snapshot-log"):
+            spark.read.format("iceberg").options(**options).load(str(path)).collect()
+
+    assert spark.table(table).orderBy("id").collect() == [(1,), (2,), (3,)]
+    by_id = spark.read.format("iceberg").option("snapshot-id", snapshots[1]["snapshot-id"]).load(str(path))
+    assert by_id.orderBy("id").collect() == [(1,), (2,)]
+
+
 @pytest.mark.parametrize("snapshot_option", ["versionAsOf", "snapshotId", "snapshot-id"])
 def test_iceberg_time_travel_rejects_snapshot_and_timestamp(spark, tmp_path, snapshot_option):
     table_path, table_location = _table_path_and_uri(tmp_path, "tt_conflict")

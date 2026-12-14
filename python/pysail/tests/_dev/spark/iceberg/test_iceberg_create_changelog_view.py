@@ -374,6 +374,9 @@ def test_create_changelog_view_timestamp_options(spark, iceberg_snapshot_history
     assert changes({"start-timestamp": t2}) == [(3, "INSERT", 0, s3)]
     assert changes({"start-timestamp": t1, "end-timestamp": t2 - 1}) == []
     assert changes({"end-timestamp": t1 - 1}) == []
+    # Preserve an explicit upper bound even when no snapshot precedes it.
+    assert changes({"start-snapshot-id": s1, "end-timestamp": t1 - 1}) == []
+    assert changes({"start-snapshot-id": s1, "end-timestamp": t1}) == []
     assert changes({"start-timestamp": t3 + 1}) == []
 
     for options, error in [

@@ -203,7 +203,7 @@ The final query returns `(1, 'Alicia')`, `(3, 'Caroline')`, and `(4, 'Dave')`. V
 
 ## Time Travel
 
-Time travel selects an Iceberg snapshot by ID, timestamp, or an existing branch or tag. A timestamp selects the snapshot that was current at or before that time.
+Time travel selects an Iceberg snapshot by ID, timestamp, or an existing branch or tag. A timestamp selects the snapshot that was current at or before that time. Timestamp reads require a populated `snapshot-log` and fail if no entry exists at or before the requested time. You cannot combine time travel with `start-snapshot-id` or `end-snapshot-id`.
 
 ```python
 df = spark.read.format("iceberg").option("snapshotId", "123").load(path)
@@ -215,7 +215,7 @@ df = spark.read.format("iceberg").option("tag", "release_1").load(path)
 
 Choose one selector per read. The two timestamp examples select the same instant in UTC. Spark 4.1 uses `timestampAsOf`. Sail also accepts the Spark 3.5 Iceberg option `as-of-timestamp`, which takes milliseconds since the Unix epoch.
 
-Use `start-timestamp` and `end-timestamp` only in the `options` map for `system.create_changelog_view`. The changelog excludes the starting commit and includes the ending commit.
+Use `start-timestamp` and `end-timestamp` only in the `options` map for `system.create_changelog_view`. The changelog excludes the starting commit and includes the ending commit. If the end timestamp precedes the first snapshot, Sail returns an empty changelog even when you specify a starting snapshot ID.
 
 For catalog-backed tables, read and write by table name so Sail follows the catalog metadata pointer. See [catalogs and maintenance](./features#catalogs-and-maintenance) for details.
 

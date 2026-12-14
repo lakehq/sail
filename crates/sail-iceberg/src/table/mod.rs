@@ -378,16 +378,7 @@ impl Table {
                 use_snapshot_schema,
             )
         } else if let Some(ts_ms) = options.timestamp_as_of {
-            (
-                find_snapshot_by_ts(&self.metadata, ts_ms)
-                    .cloned()
-                    .ok_or_else(|| {
-                        DataFusionError::Plan(format!(
-                            "No Iceberg snapshot exists at or before timestamp {ts_ms}"
-                        ))
-                    })?,
-                true,
-            )
+            (find_snapshot_by_ts(&self.metadata, ts_ms)?.clone(), true)
         } else {
             (
                 self.metadata.current_snapshot().cloned().ok_or_else(|| {
@@ -425,46 +416,26 @@ impl Table {
     }
 }
 
-fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Option<&Snapshot> {
-    if !meta.snapshot_log.is_empty() {
-        return meta
-            .snapshot_log
-            .iter()
-            .rfind(|e| e.timestamp_ms <= ts_ms)
-            .and_then(|log_entry| {
-                meta.snapshots
-                    .iter()
-                    .find(|s| s.snapshot_id() == log_entry.snapshot_id)
-            });
-    }
-
-    // Legacy metadata without a snapshot log: walk main's published ancestry only so
-    // unpublished staged WAP or branch-only snapshots are never exposed.
-    let mut current_id = meta.current_snapshot_id;
-    let mut visited = std::collections::HashSet::new();
-    let mut best: Option<&Snapshot> = None;
-    while let Some(snapshot_id) = current_id {
-        if !visited.insert(snapshot_id) {
-            break;
-        }
-        let Some(snapshot) = meta
-            .snapshots
-            .iter()
-            .find(|s| s.snapshot_id() == snapshot_id)
-        else {
-            break;
-        };
-        if snapshot.timestamp_ms() <= ts_ms
-            && best.is_none_or(|prev| {
-                (snapshot.timestamp_ms(), snapshot.snapshot_id())
-                    > (prev.timestamp_ms(), prev.snapshot_id())
-            })
-        {
-            best = Some(snapshot);
-        }
-        current_id = snapshot.parent_snapshot_id();
-    }
-    best
+fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Result<&Snapshot> {
+    // A snapshot may have been created on a different branch before publication on main.
+    let entry = meta
+        .snapshot_log
+        .iter()
+        .rfind(|entry| entry.timestamp_ms <= ts_ms)
+        .ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "No Iceberg snapshot exists at or before timestamp {ts_ms} in the snapshot-log"
+            ))
+        })?;
+    meta.snapshots
+        .iter()
+        .find(|snapshot| snapshot.snapshot_id() == entry.snapshot_id)
+        .ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "Snapshot with id {} referenced by the snapshot-log was not found",
+                entry.snapshot_id
+            ))
+        })
 }
 
 /// Return the metadata's own table location when it names the same scheme as `table_url` but a
