@@ -35,6 +35,10 @@ For S3 tables that Glue reports as registered with Lake Formation, Sail calls [G
 Sail caches and refreshes the temporary credentials for the table location within the session.
 Sail does not support Lake Formation row, column, or cell filters.
 
+For a table resource link, Sail uses the target region when Glue returns it in `TargetTable.Region`.
+For a database resource link, `GetTable` can omit the target region. Sail then uses the configured Glue region.
+For a cross-region database link, configure a catalog in the target region and query the target database directly.
+
 Sail uses the configured or ambient storage credentials for unregistered tables and locations outside the table prefix.
 It can also fall back to those credentials if Lake Formation denies or fails to issue credentials.
 To enforce Lake Formation permissions, restrict direct S3 access for the role running Sail.

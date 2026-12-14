@@ -356,6 +356,24 @@ impl VendedObjectStores {
         self.is_not_issued_impl(owner, target, access)
     }
 
+    /// Bind the local owner to the catalog table for an on-demand credential fetch.
+    /// A resource link can change targets without changing the storage location.
+    /// Hold the guard through cache lookup and installation, including refusals.
+    pub async fn bind_table_id(&self, owner: &TableOwnerKey, table_id: &str) -> impl Drop + use<> {
+        let binding = self
+            .session()
+            .table_ids
+            .entry(owner.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(table_id.to_string())))
+            .clone();
+        let mut current = binding.lock_owned().await;
+        if *current != table_id {
+            self.remove_owner_locked(&mut self.session(), owner);
+            table_id.clone_into(&mut current);
+        }
+        current
+    }
+
     /// Returns the current install generation for `owner`, if any routes are installed.
     pub fn owner_generation(&self, owner: &TableOwnerKey) -> Option<u64> {
         self.session().owner_generations.get(owner).copied()

@@ -205,6 +205,9 @@ pub(super) struct SessionRoutes {
     pub(super) version: u64,
     /// Monotonic counter used to assign a unique install generation per owner.
     next_generation: u64,
+    /// Catalog IDs for owners that fetch credentials by ID. Serialize resolution and
+    /// installation for the same owner so a late response cannot restore the old ID.
+    pub(super) table_ids: HashMap<TableOwnerKey, Arc<tokio::sync::Mutex<String>>>,
     /// The latest install generation recorded for each owner.
     pub(super) owner_generations: HashMap<TableOwnerKey, u64>,
     /// The routes by `(owner, canonical_place)`. A single owner may have multiple
@@ -505,7 +508,24 @@ impl VendedObjectStores {
         {
             return false;
         }
-        let mut session = PolicyTransitionGuard::enter(&self.policy_version, &mut session_guard);
+        // Keep the serialization point alive for an in-flight credential request.
+        if session_guard
+            .table_ids
+            .get(owner)
+            .is_some_and(|id| Arc::strong_count(id) == 1)
+        {
+            session_guard.table_ids.remove(owner);
+        }
+        self.remove_owner_locked(&mut session_guard, owner);
+        true
+    }
+
+    pub(super) fn remove_owner_locked(
+        &self,
+        session_guard: &mut SessionRoutes,
+        owner: &TableOwnerKey,
+    ) {
+        let mut session = PolicyTransitionGuard::enter(&self.policy_version, session_guard);
         session.owner_generations.remove(owner);
         let stores = read_unpoisoned(&self.stores);
         remove_owner_routes(&stores, owner);
@@ -515,7 +535,6 @@ impl VendedObjectStores {
         // same owner cannot have its newer state wiped after `session` is dropped.
         lock_unpoisoned(&self.reported_refused).remove(owner);
         lock_unpoisoned(&self.storage_changed).remove(owner);
-        true
     }
 
     pub(super) fn remove_by_namespace_impl(
@@ -528,6 +547,10 @@ impl VendedObjectStores {
             return;
         }
         let mut session_guard = self.session();
+        session_guard.table_ids.retain(|owner, id| {
+            Arc::strong_count(id) > 1
+                || !owner.matches_namespace(catalog, namespace, case_insensitive)
+        });
         let has_matching_owner = session_guard
             .routes
             .keys()

@@ -41,6 +41,7 @@ def test_lake_formation_vending(storage, mode, capfd):
     signing_regions = []
     lookups = []
     refresh_keys = []
+    alias_target = "refresh"
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -67,7 +68,7 @@ def test_lake_formation_vending(storage, mode, capfd):
                     table["TargetTable"] = {
                         "CatalogId": "999999999999",
                         "DatabaseName": "producer",
-                        "Name": "refresh",
+                        "Name": alias_target,
                         "Region": "us-west-2",
                     }
                 self.respond({"Table": table})
@@ -88,7 +89,9 @@ def test_lake_formation_vending(storage, mode, capfd):
                     refresh_keys.append(key)
                     if len(refresh_keys) == 1:
                         lifetime = 2
-                prefix = "items" if name == "mismatch" else name
+                if name == "resumed":
+                    key = "resumed"
+                prefix = {"mismatch": "items", "resumed": "refresh"}.get(name, name)
                 self.respond(
                     {
                         "AccessKeyId": key,
@@ -171,3 +174,17 @@ def test_lake_formation_vending(storage, mode, capfd):
             assert ("GET", "temporary-1", "token-temporary-1") in signatures
             assert requests[-1]["TableArn"] == "arn:aws:glue:us-west-2:999999999999:table/producer/refresh"
             assert signing_regions[-1] == "us-west-2"
+
+            # Retarget the link twice without moving the data. Neither the old credentials
+            # nor the subsequent refusal should be reused for a different table ARN.
+            alias_target = "denied"
+            signatures.clear()
+            assert spark.table("sail.test_db.alias").first().id == 1
+            assert requests[-1]["TableArn"].endswith("/producer/denied")
+            assert ("GET", "ambient", None) in signatures
+
+            alias_target = "resumed"
+            signatures.clear()
+            assert spark.table("sail.test_db.alias").first().id == 1
+            assert requests[-1]["TableArn"].endswith("/producer/resumed")
+            assert ("GET", "resumed", "token-resumed") in signatures

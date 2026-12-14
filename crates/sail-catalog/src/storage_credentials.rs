@@ -441,6 +441,10 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             let Some(target) = storage_route_target(location, &execution.format) else {
                 return Ok(None);
             };
+            let _binding = match &table_id {
+                Some(id) => Some(stores.bind_table_id(&owner, id).await),
+                None => None,
+            };
             let requested_access = required_storage_access(execution.operation, purpose);
             if stores.contains_access(&owner, &target, requested_access)
                 || stores.is_not_issued(&owner, &target, requested_access)
