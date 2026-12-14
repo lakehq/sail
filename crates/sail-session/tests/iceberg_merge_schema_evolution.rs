@@ -1109,6 +1109,67 @@ async fn test_iceberg_merge_with_schema_evolution_nested_uuid_addition() -> Test
         u_field.id, 999,
         "source PARQUET:field_id must not be copied onto added Iceberg field"
     );
+
+    // Also verify top-level UUID column addition via MERGE preserves Iceberg uuid logical type
+    // across CASE/Projection expressions.
+    let top_uuid_field =
+        Field::new("top_u", DataType::FixedSizeBinary(16), true).with_metadata(HashMap::from([
+            ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+            ("PARQUET:field_id".to_string(), "998".to_string()),
+        ]));
+    let top_src_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        top_uuid_field,
+    ]));
+    let top_src_batch = RecordBatch::try_new(
+        Arc::clone(&top_src_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(FixedSizeBinaryArray::try_from_iter(std::iter::once(
+                uuid_bytes.as_slice(),
+            ))?),
+        ],
+    )?;
+    let top_mem = Arc::new(MemTable::try_new(
+        top_src_schema,
+        vec![vec![top_src_batch]],
+    )?);
+    let top_plan =
+        LogicalPlanBuilder::scan("src_top_uuid", provider_as_source(top_mem), None)?.build()?;
+    ctx.extension::<CatalogManager>()?
+        .create_temporary_view(
+            "src_top_uuid",
+            CreateTemporaryViewOptions {
+                input: Arc::new(top_plan),
+                columns: vec![],
+                if_not_exists: false,
+                replace: true,
+                comment: None,
+                properties: vec![],
+                source: None,
+            },
+        )
+        .await?;
+
+    execute_sql(
+        &ctx,
+        "MERGE WITH SCHEMA EVOLUTION INTO t \
+         USING src_top_uuid AS s ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET top_u = s.top_u",
+    )
+    .await?;
+
+    let meta_after_top = latest_metadata(&table_dir)?;
+    let schema_after_top = meta_after_top.current_schema().expect("current schema");
+    let top_u_iceberg = schema_after_top
+        .field_by_name("top_u")
+        .expect("top_u field added");
+    assert_eq!(
+        top_u_iceberg.field_type.as_ref(),
+        &Type::Primitive(PrimitiveType::Uuid),
+        "top-level UUID addition must preserve Iceberg uuid logical type"
+    );
+    assert_ne!(top_u_iceberg.id, 998);
     Ok(())
 }
 

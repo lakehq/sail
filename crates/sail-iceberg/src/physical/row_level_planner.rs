@@ -16,7 +16,9 @@ use sail_common_datafusion::catalog::CatalogPartitionField;
 use sail_common_datafusion::datasource::{PhysicalSinkMode, RowLevelCommand, RowLevelWriteMode};
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_data_source::options::ResolveOptions;
-use sail_logical_plan::row_level::{RowLevelWriteNode, rewrite_row_level_target_condition};
+use sail_logical_plan::row_level::{
+    RowLevelWriteNode, evolved_new_field, rewrite_row_level_target_condition,
+};
 
 use crate::datasource::predicate::Predicate;
 use crate::lake_source::{
@@ -399,7 +401,7 @@ fn prepare_row_level_write_context(
     partition_columns: &[CatalogPartitionField],
     commit_target: &crate::wap::SnapshotCommitTarget,
 ) -> Result<(IcebergWriteContext, Option<Option<i64>>)> {
-    let data_schema = row_level_write_schema(input, table, options)?;
+    let data_schema = row_level_write_schema(node, input, table, options)?;
     let mut context = prepare_iceberg_write_context(
         table.table_url(),
         Some(table.metadata()),
@@ -435,6 +437,7 @@ fn prepare_row_level_write_context(
 }
 
 fn row_level_write_schema(
+    node: &RowLevelWriteNode,
     input: SchemaRef,
     table: &Table,
     options: &IcebergWriterExecOptions,
@@ -443,19 +446,34 @@ fn row_level_write_schema(
     if !options.merge_schema {
         return Ok(data);
     }
-    // Outer joins and CASE expressions make MERGE output nullable even for required columns.
-    // Preserve the table constraint so the writer still checks the actual values.
+    // Outer joins and CASE expressions make MERGE output nullable even for required columns
+    // and drop top-level Arrow extension metadata (e.g., arrow.uuid).
+    // Preserve table nullability constraints and logical-type metadata from evolved write_fields,
+    // while ensuring newly added fields never inherit source-owned defaults or field IDs.
     let current = table.metadata().current_schema().ok_or_else(|| {
         datafusion_common::plan_datafusion_err!("Iceberg table metadata is missing current schema")
     })?;
+    let write_fields = node
+        .merge_options()
+        .map(|options| options.write_fields.as_ref())
+        .unwrap_or(&[]);
     let fields = data
         .fields()
         .iter()
         .map(|field| {
-            let required = current
-                .field_by_name(field.name())
-                .is_some_and(|f| f.required);
-            field.as_ref().clone().with_nullable(!required)
+            if let Some(existing) = current.field_by_name(field.name()) {
+                field.as_ref().clone().with_nullable(!existing.required)
+            } else if let Some(evolved) = write_fields.iter().find(|f| f.name() == field.name()) {
+                let mut metadata = evolved.metadata().clone();
+                for (key, value) in field.metadata() {
+                    if !metadata.contains_key(key) {
+                        metadata.insert(key.clone(), value.clone());
+                    }
+                }
+                evolved_new_field(&field.as_ref().clone().with_metadata(metadata))
+            } else {
+                evolved_new_field(field)
+            }
         })
         .collect::<Vec<_>>();
     Ok(Arc::new(Schema::new_with_metadata(
