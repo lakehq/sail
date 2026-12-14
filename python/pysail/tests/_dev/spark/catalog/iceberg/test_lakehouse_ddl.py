@@ -372,6 +372,15 @@ def test_rest_create_table_rejects_default_below_v3(spark, reference_catalog, pr
         with pytest.raises(Exception, match="Iceberg column defaults require format-version=3"):
             spark.sql(f"CREATE TABLE {ns}.bad_default (id INT, c INT DEFAULT 5) USING iceberg {props}")
         assert not reference_catalog.table_exists(f"{ns}.bad_default")
+        with pytest.raises(Exception, match="Iceberg column defaults require format-version=3"):
+            spark.sql(f"CREATE OR REPLACE TABLE {ns}.bad_default (id INT, c INT DEFAULT 5) USING iceberg {props}")
+        assert not reference_catalog.table_exists(f"{ns}.bad_default")
+        if props == "":
+            spark.sql(f"CREATE TABLE {ns}.existing_v2 (id INT) USING iceberg TBLPROPERTIES ('format-version'='2')")
+            before = reference_catalog.load_table(f"{ns}.existing_v2").metadata_location
+            with pytest.raises(Exception, match="Iceberg column defaults require format-version=3"):
+                spark.sql(f"CREATE OR REPLACE TABLE {ns}.existing_v2 (id INT, c INT DEFAULT 5) USING iceberg")
+            assert reference_catalog.load_table(f"{ns}.existing_v2").metadata_location == before
     finally:
         spark.sql(f"DROP NAMESPACE IF EXISTS {ns} CASCADE")
 

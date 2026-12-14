@@ -25,14 +25,6 @@ data:
     LakeProcedureExec: lake_source=iceberg, procedure=rewrite_data_files, invocation_id=<invocation_id>
       IcebergProcedureExec: procedure=rewrite_data_files, invocation_id=<invocation_id>
         StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 2 ===
-    inputs=[StageInput(stage=1, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_rewrite_data_files_uses_workers_and_coordinator_commit[2-2]"
 data:
@@ -58,14 +50,6 @@ data:
     LakeProcedureExec: lake_source=iceberg, procedure=rewrite_data_files, invocation_id=<invocation_id>
       IcebergProcedureExec: procedure=rewrite_data_files, invocation_id=<invocation_id>
         StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 2 ===
-    inputs=[StageInput(stage=1, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_rewrite_data_files_uses_workers_and_coordinator_commit[8-1]"
 data:
@@ -92,11 +76,3 @@ data:
     LakeProcedureExec: lake_source=iceberg, procedure=rewrite_data_files, invocation_id=<invocation_id>
       IcebergProcedureExec: procedure=rewrite_data_files, invocation_id=<invocation_id>
         StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 2 ===
-    inputs=[StageInput(stage=1, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)

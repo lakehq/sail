@@ -5,7 +5,7 @@ use datafusion::catalog::Session;
 use datafusion_common::{DataFusionError, Result};
 use sail_common_datafusion::datasource::OptionLayer;
 
-use crate::listing::source::{FormatFactory, ListingDataSource};
+use crate::listing::source::{FormatFactory, ListingDataSource, WriteFormat};
 use crate::options::ResolveOptions;
 use crate::options::r#gen::{CsvReadOptions, CsvWriteOptions};
 
@@ -102,6 +102,49 @@ impl FormatFactory for CsvFormatFactory {
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
         let options = CsvWriteOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
         Ok(CsvWriteFormat { options })
+    }
+
+    fn catalog_table_options(
+        ctx: &dyn Session,
+        options: Vec<OptionLayer>,
+    ) -> Result<Vec<(String, String)>> {
+        let mut table_options = Self::write(ctx, options.clone())?.catalog_write_options();
+        let read_format = Self::read(ctx, options)?;
+        if !read_format.options.null_value.is_empty() && !read_format.options.null_regex.is_empty()
+        {
+            return Err(DataFusionError::from(
+                crate::error::DataSourceError::InvalidOption {
+                    key: "null_value/null_regex".to_string(),
+                    value: "CSV `null_value` and `null_regex` cannot be both set".to_string(),
+                    cause: None,
+                },
+            ));
+        }
+        if let Some(line_sep) = read_format.options.line_sep {
+            upsert_catalog_option(&mut table_options, "lineSep", line_sep.to_string());
+        }
+        if let Some(comment) = read_format.options.comment {
+            upsert_catalog_option(&mut table_options, "comment", comment.to_string());
+        }
+        if !read_format.options.null_regex.is_empty() {
+            upsert_catalog_option(
+                &mut table_options,
+                "nullRegex",
+                read_format.options.null_regex,
+            );
+        }
+        Ok(table_options)
+    }
+}
+
+fn upsert_catalog_option(options: &mut Vec<(String, String)>, key: &str, value: String) {
+    if let Some((_, existing)) = options
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+    {
+        *existing = value;
+    } else {
+        options.push((key.to_string(), value));
     }
 }
 

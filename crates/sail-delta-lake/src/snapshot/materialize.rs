@@ -6,7 +6,9 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     Array, ArrayRef, MapArray, StringArray, StructArray, new_empty_array,
 };
-use datafusion::arrow::datatypes::{Field, Fields, Schema as ArrowSchema};
+use datafusion::arrow::datatypes::{
+    Field, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::scalar::ScalarValue;
 
@@ -16,8 +18,9 @@ use crate::spec::fields::{
     FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS, FIELD_NAME_STATS_PARSED,
 };
 use crate::spec::{
-    Add, ColumnMappingMode, DataType, DeltaError as DeltaTableError, DeltaResult, StructType,
-    parse_stats_json_array, stats_schema,
+    Add, ColumnMappingMode, ColumnName, DataType, DeltaError as DeltaTableError, DeltaResult,
+    StructField, StructType, TableProperties, clustering_columns, parse_stats_json_array,
+    stats_schema,
 };
 
 impl DeltaSnapshot {
@@ -54,49 +57,72 @@ fn encode_snapshot_add_rows(rows: &[Add]) -> DeltaResult<RecordBatch> {
     serde_arrow::to_record_batch(&fields, &owned_rows).map_err(DeltaTableError::generic_err)
 }
 
-fn build_partition_schema(
-    schema: &ArrowSchema,
+pub(crate) fn stats_arrow_schema(
+    table_schema: &StructType,
     partition_columns: &[String],
-) -> DeltaResult<Option<ArrowSchema>> {
+    table_properties: &TableProperties,
+    column_mapping_mode: ColumnMappingMode,
+    required_physical_columns: &[ColumnName],
+) -> DeltaResult<ArrowSchemaRef> {
+    let non_partition_fields: Vec<StructField> = table_schema
+        .fields()
+        .filter(|field| !partition_columns.contains(field.name()))
+        .cloned()
+        .collect();
+    let non_partition_schema = StructType::try_new(non_partition_fields)?;
+    let stats_struct = stats_schema(
+        &non_partition_schema,
+        table_properties,
+        column_mapping_mode,
+        required_physical_columns,
+    )?;
+    Ok(Arc::new(ArrowSchema::try_from(&stats_struct)?))
+}
+
+pub(crate) fn partition_struct_type(
+    table_schema: &StructType,
+    partition_columns: &[String],
+) -> DeltaResult<Option<StructType>> {
     if partition_columns.is_empty() {
         return Ok(None);
     }
     let fields = partition_columns
         .iter()
         .map(|col| {
-            schema
-                .field_with_name(col)
+            table_schema
+                .fields()
+                .find(|field| field.name() == col)
                 .cloned()
-                .map_err(|_| DeltaTableError::missing_column(col))
+                .ok_or_else(|| DeltaTableError::missing_column(col))
         })
         .collect::<DeltaResult<Vec<_>>>()?;
-    Ok(Some(ArrowSchema::new(fields)))
-}
-
-fn build_stats_source_schema(snapshot: &DeltaSnapshot) -> DeltaResult<ArrowSchema> {
-    let partition_columns = snapshot.metadata().partition_columns();
-    let non_partition_fields: Vec<Field> = snapshot
-        .schema()
-        .fields()
-        .iter()
-        .filter(|field| !partition_columns.contains(field.name()))
-        .map(|field| field.as_ref().clone())
-        .collect();
-    Ok(ArrowSchema::new(non_partition_fields))
+    Ok(Some(StructType::try_new(fields)?))
 }
 
 fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaResult<RecordBatch> {
     let mut fields = raw.schema().fields().to_vec();
     let mut columns = raw.columns().to_vec();
     let mode = snapshot.effective_column_mapping_mode();
+    let partition_columns = snapshot.metadata().partition_columns();
+    let stats_col = raw.schema_ref().column_with_name(FIELD_NAME_STATS);
+    let table_schema = if stats_col.is_some() || !partition_columns.is_empty() {
+        Some(snapshot.metadata().parse_schema()?)
+    } else {
+        None
+    };
 
-    if let Some((stats_idx, _)) = raw.schema_ref().column_with_name(FIELD_NAME_STATS) {
-        let stats_source_arrow = build_stats_source_schema(snapshot)?;
-        let stats_source_kernel = StructType::try_from(&stats_source_arrow)?;
-        let stats_schema =
-            stats_schema(&stats_source_kernel, snapshot.table_properties())?.make_physical(mode);
-        let stats_schema = Arc::new(stats_schema);
-        let arrow_stats_schema = Arc::new(ArrowSchema::try_from(stats_schema.as_ref())?);
+    if let Some((stats_idx, _)) = stats_col
+        && let Some(table_schema) = table_schema.as_ref()
+    {
+        let clustering_columns =
+            clustering_columns(snapshot.protocol(), snapshot.domain_metadata())?;
+        let arrow_stats_schema = stats_arrow_schema(
+            table_schema,
+            partition_columns,
+            snapshot.table_properties(),
+            mode,
+            &clustering_columns,
+        )?;
         let stats_batch = raw.project(&[stats_idx])?;
         let stats_json = stats_batch
             .column(0)
@@ -114,10 +140,9 @@ fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaRe
         columns.push(stats_array);
     }
 
-    if let Some(partition_schema_arrow) =
-        build_partition_schema(snapshot.schema(), snapshot.metadata().partition_columns())?
+    if let Some(table_schema) = table_schema.as_ref()
+        && let Some(partition_schema) = partition_struct_type(table_schema, partition_columns)?
     {
-        let partition_schema = StructType::try_from(&partition_schema_arrow)?;
         let partition_array =
             parse_partition_values_array(&raw, &partition_schema, "partitionValues", mode)?;
         fields.push(Arc::new(Field::new(

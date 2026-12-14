@@ -225,6 +225,7 @@ mod tests {
             )?),
             path_glob_filter: None,
             partition_directories_only: false,
+            partition_time_zone: None,
             compression: CompressionTypeVariant::UNCOMPRESSED,
         })?;
         LogicalPlanBuilder::scan(name, Arc::new(source), None)

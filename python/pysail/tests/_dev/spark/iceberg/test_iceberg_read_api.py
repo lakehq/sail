@@ -3,11 +3,13 @@
 import json
 
 import pytest
+from pyiceberg.manifest import ManifestContent
 from pyiceberg.table import StaticTable
-from pyspark.errors import PySparkException
+from pyspark.errors import AnalysisException, PySparkException
 
+from pysail.testing.spark.utils.common import pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
-from pysail.tests._dev.spark.iceberg.utils import pyiceberg_file_io_properties
+from pysail.tests._dev.spark.iceberg.utils import _current_manifest_entries, pyiceberg_file_io_properties
 
 
 def _quoted(name):
@@ -61,6 +63,41 @@ def test_iceberg_load_identifier_matches_table_and_path(spark, read_table, ident
     for dataframe in [loaded, spark.table(identifier), spark.read.format("iceberg").load(str(path))]:
         _assert_table(dataframe, expected)
     assert [tuple(row) for row in loaded.where("id > 1").select("value").collect()] == [("two",)]
+
+
+@pytest.mark.parametrize(
+    ("case", "condition", "sql_state"),
+    [
+        ("missing", "PATH_NOT_FOUND", "42K03"),
+        ("empty", "TABLE_OR_VIEW_NOT_FOUND", "42P01"),
+        ("empty_metadata", "TABLE_OR_VIEW_NOT_FOUND", "42P01"),
+    ],
+)
+def test_iceberg_read_without_table_metadata(spark, tmp_path, case, condition, sql_state):
+    path = tmp_path / case
+    if case == "empty":
+        path.mkdir()
+    elif case == "empty_metadata":
+        (path / "metadata").mkdir(parents=True)
+
+    with pytest.raises(AnalysisException, match=rf"\[{condition}\]") as error:
+        spark.read.format("iceberg").load(str(path)).collect()
+    if pyspark_version() >= (4,):
+        assert error.value.getCondition() == condition
+        assert error.value.getSqlState() == sql_state
+    assert path.as_posix() in str(error.value)
+
+
+def test_iceberg_empty_object_store_root(spark):
+    with pytest.raises(AnalysisException, match=r"\[TABLE_OR_VIEW_NOT_FOUND\]") as error:
+        spark.read.format("iceberg").load("memory:///").collect()
+    assert "memory:///" in str(error.value)
+    assert "No table metadata found" in str(error.value)
+
+    missing = "memory:///missing-table"
+    with pytest.raises(AnalysisException, match=r"\[PATH_NOT_FOUND\]") as error:
+        spark.read.format("iceberg").load(missing).collect()
+    assert missing in str(error.value)
 
 
 @pytest.mark.parametrize("directory", ["ordinary", "literal#files"])
@@ -130,18 +167,53 @@ def test_iceberg_load_invalid_identifier_does_not_fall_back_to_path(spark):
         spark.read.format("iceberg").load("invalid..identifier").collect()
 
 
-@pytest.mark.parametrize(
-    ("relation", "message"),
-    [
-        ("entries", "Iceberg metadata table 'entries' is recognized but not implemented"),
-        ("all_files", "Iceberg metadata table 'all_files' is recognized but not implemented"),
-        ("unknown_relation", r"(?i)(not found|table_or_view_not_found)"),
-    ],
-)
-def test_iceberg_load_rejects_unsupported_metadata_relations(spark, read_table, relation, message):
+def test_iceberg_load_entries_and_historical_files(spark, read_table):
+    name, path, _ = read_table
+    identifier = f"sail.default.{name}"
+    entries = _current_manifest_entries(path, ManifestContent.DATA)
+    assert len(entries) == 2
+
+    rows = (
+        spark.read.format("iceberg")
+        .load(f"{identifier}.entries")
+        .select("status", "snapshot_id", "sequence_number", "file_sequence_number", "data_file.file_path")
+    )
+    assert sorted(map(tuple, rows.collect())) == sorted(
+        (e.status.value, e.snapshot_id, e.sequence_number, e.file_sequence_number, e.data_file.file_path)
+        for e in entries
+    )
+
+    spark.sql(f"DELETE FROM {identifier}")  # noqa: S608
+    assert spark.read.format("iceberg").load(f"{identifier}.files").count() == 0
+    files = spark.read.format("iceberg").load(f"{identifier}.all_files").select("file_path", "record_count")
+    assert sorted(map(tuple, files.collect())) == sorted(
+        (e.data_file.file_path, e.data_file.record_count) for e in entries
+    )
+
+
+def test_iceberg_load_metadata_table_branch_selection(spark, read_table):
+    name, _, metadata_path = read_table
+    first = json.loads(metadata_path.read_text(encoding="utf-8"))["snapshots"][0]["snapshot-id"]
+    spark.sql(f"ALTER TABLE {name} CREATE BRANCH old AS OF VERSION {first}")
+    spark.sql(f"ALTER TABLE {name} CREATE BRANCH tip")
+
+    def read(relation, branch):
+        return spark.read.format("iceberg").option("branch", branch).load(f"{name}.{relation}")
+
+    assert read("entries", "old").select("snapshot_id").collect() == [(first,)]
+    for relation in ("all_files", "all_entries", "snapshots"):
+        assert read(relation, "main").count() == 2
+        assert read(relation, "tip").count() == 2
+        with pytest.raises(PySparkException, match=rf"time travel is not supported for lake relation '{relation}'"):
+            read(relation, "old").collect()
+        with pytest.raises(PySparkException, match="Unknown Iceberg ref: unknown"):
+            read(relation, "unknown").collect()
+
+
+def test_iceberg_load_rejects_unknown_metadata_relation(spark, read_table):
     name, _, _ = read_table
-    with pytest.raises(PySparkException, match=message):
-        spark.read.format("iceberg").load(f"sail.default.{name}.{relation}").collect()
+    with pytest.raises(PySparkException, match=r"(?i)(not found|table_or_view_not_found)"):
+        spark.read.format("iceberg").load(f"sail.default.{name}.unknown_relation").collect()
 
 
 @pytest.mark.parametrize("kind", ["parquet", "view", "temporary_view", "global_temporary_view"])

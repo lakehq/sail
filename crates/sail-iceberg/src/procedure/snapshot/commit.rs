@@ -4,6 +4,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use object_store::path::Path;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
 use crate::catalog_support::commit::{
@@ -23,6 +24,7 @@ use crate::operations::snapshot::CreatedPathCleanup;
 use crate::procedure::cherrypick::CherryPick;
 use crate::procedure::expire_snapshots::{Expiration, ExpireSnapshots};
 use crate::procedure::rewrite_manifests::RewriteManifests;
+use crate::procedure::rewrite_position_delete_files::RewritePositionDeleteFiles;
 use crate::spec::TableMetadata;
 use crate::table::metadata_loader::{
     load_registered_metadata, metadata_file_version_from_path,
@@ -38,6 +40,7 @@ pub(crate) enum ProcedureCommitOperation {
     CherryPick(CherryPick),
     AddFiles(crate::procedure::add_files::AddFiles),
     RewriteManifests(RewriteManifests),
+    RewritePositionDeleteFiles(RewritePositionDeleteFiles),
     ExpireSnapshots(ExpireSnapshots),
 }
 
@@ -77,6 +80,62 @@ impl From<RewriteManifests> for ProcedureCommitOperation {
     }
 }
 
+impl From<RewritePositionDeleteFiles> for ProcedureCommitOperation {
+    fn from(operation: RewritePositionDeleteFiles) -> Self {
+        Self::RewritePositionDeleteFiles(operation)
+    }
+}
+
+pub(crate) async fn load_commit_metadata(
+    ctx: &TaskContext,
+    table_url: &url::Url,
+    table_properties: &[(String, String)],
+    lakehouse_table: Option<&sail_common_datafusion::catalog::LakehouseExecutionContext>,
+) -> Result<(StoreContext, TableMetadata)> {
+    let object_store = ctx
+        .runtime_env()
+        .object_store_registry
+        .get_store(table_url)
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    let store_context =
+        StoreContext::new(object_store.clone(), table_url)?.with_runtime(ctx.try_runtime_handle());
+    let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
+    let catalog_info = match catalog_table.as_ref() {
+        Some(table) => IcebergCatalogCommitCoordinator::load_table_info(ctx, table).await?,
+        None => CatalogTableInfo::default(),
+    };
+    let commit_mode =
+        IcebergCatalogCommitMode::resolve(lakehouse_table, &catalog_info, table_properties)?;
+    let recorded_metadata_location = catalog_info
+        .metadata_location
+        .clone()
+        .or_else(|| metadata_location_from_properties(table_properties));
+    let metadata_location = if commit_mode.uses_catalog_metadata() {
+        resolve_iceberg_metadata_location(
+            lakehouse_table,
+            recorded_metadata_location,
+            catalog_info.is_catalog_managed_iceberg_table
+                || catalog_managed_iceberg_from_properties(table_properties),
+        )?
+    } else {
+        None
+    };
+    let metadata_file = match metadata_location.as_deref() {
+        Some(location) => metadata_location_to_object_path_string(location)?,
+        None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
+    };
+    let bytes = load_registered_metadata(
+        &ctx.runtime_env(),
+        &object_store,
+        metadata_location.as_deref(),
+        &metadata_file,
+    )
+    .await?;
+    let metadata = TableMetadata::from_json(&bytes)
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    Ok((store_context, metadata))
+}
+
 pub(crate) async fn commit_snapshot_operation(
     ctx: &TaskContext,
     table_url: &url::Url,
@@ -92,7 +151,8 @@ pub(crate) async fn commit_snapshot_operation(
         .object_store_registry
         .get_store(table_url)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let store_context = StoreContext::new(object_store.clone(), table_url)?;
+    let store_context =
+        StoreContext::new(object_store.clone(), table_url)?.with_runtime(ctx.try_runtime_handle());
     let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
 
     let mut initial_catalog = None;
@@ -180,7 +240,7 @@ pub(crate) async fn commit_snapshot_operation(
         };
         let metadata_file = match metadata_location.as_deref() {
             Some(location) if is_expiration => {
-                crate::procedure::expire_snapshots::checked_metadata_path(
+                crate::procedure::expire_snapshots::checked_metadata_pointer(
                     &store_context,
                     table_url,
                     location,
@@ -233,6 +293,8 @@ pub(crate) async fn commit_snapshot_operation(
             metadata.ensure_required_format_fields();
         }
         let mut expiration: Option<Expiration> = None;
+        let mut staged_delete_cleanup: Option<CreatedPathCleanup> = None;
+        let mut _staged_delete_guard = None;
         let prepared = match &mut operation {
             ProcedureCommitOperation::Stats(operation) => {
                 operation
@@ -301,6 +363,20 @@ pub(crate) async fn commit_snapshot_operation(
                     output: prepared.output,
                 }
             }
+            ProcedureCommitOperation::RewritePositionDeleteFiles(operation) => {
+                let prepared = operation
+                    .prepare(
+                        ctx,
+                        &store_context,
+                        table_url,
+                        &metadata,
+                        output_schema.clone(),
+                    )
+                    .await?;
+                staged_delete_cleanup = Some(prepared.cleanup);
+                _staged_delete_guard = Some(prepared.cleanup_guard);
+                prepared.operation
+            }
         };
         if !prepared.changed {
             return Ok(prepared.output);
@@ -331,6 +407,8 @@ pub(crate) async fn commit_snapshot_operation(
                 store_context.statistics_object(ctx, path)
             })
             .await?
+        } else if let Some(cleanup) = staged_delete_cleanup.take() {
+            cleanup
         } else {
             stage_manifests(&store_context, &prepared.staged_files).await?
         };
@@ -473,9 +551,13 @@ pub(crate) async fn commit_snapshot_operation(
                 || matches!(commit_mode, IcebergCatalogCommitMode::Filesystem))
             && let Err(error) = IcebergCatalogCommitCoordinator::new(ctx, table)
                 .update_metadata_location(
-                    table_properties,
+                    strict_catalog
+                        .as_ref()
+                        .map(|table| table.status.display_properties.as_slice())
+                        .unwrap_or(table_properties),
                     recorded_metadata_location.as_deref(),
                     prepared_metadata.location(),
+                    use_metadata_location_fallback.then_some(&metadata),
                 )
                 .await
         {
@@ -566,7 +648,7 @@ async fn finish_expiration(
                     None
                 };
                 let file = match pointer.as_deref() {
-                    Some(location) => crate::procedure::expire_snapshots::checked_metadata_path(
+                    Some(location) => crate::procedure::expire_snapshots::checked_metadata_pointer(
                         store, url, location,
                     )?
                     .to_string(),
@@ -635,7 +717,7 @@ fn validate_expiration_response(
             .ok_or_else(|| {
                 DataFusionError::Execution("Missing expiration commit pointer".into())
             })?;
-        crate::procedure::expire_snapshots::checked_metadata_path(store, url, pointer)?;
+        crate::procedure::expire_snapshots::checked_metadata_pointer(store, url, pointer)?;
         if Some(pointer) == previous {
             return plan_err!("Expiration response did not publish a new metadata pointer");
         }

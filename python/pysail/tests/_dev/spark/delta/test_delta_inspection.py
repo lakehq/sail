@@ -7,13 +7,15 @@ import os
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlparse
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import Row
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.plan import normalize_plan_text
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _active_files, _commits, _tree
+from pysail.tests._dev.spark.delta.utils import _active_files, _commits, _effective, _tree
 
 
 @pytest.fixture
@@ -192,6 +194,89 @@ def test_history_optional_fields(spark, tmp_path):
         assert spark.sql("DESCRIBE DETAIL raw_inspection").first().tableFeatures == ["domainMetadata"]
     finally:
         spark.sql("DROP TABLE raw_inspection")
+
+
+_UNSUPPORTED_WRITER_FEATURES = ["icebergCompatV2", "futureFeature"]
+
+
+@pytest.fixture
+def unsupported_writer_table(spark, tmp_path):
+    path = tmp_path / "raw"
+    # The table has a data file with a row that UPDATE, DELETE, and MERGE could rewrite.
+    path.mkdir()
+    data_file = path / "part-00000.parquet"
+    pq.write_table(pa.table({"id": pa.array([1], type=pa.int64())}), data_file)
+    add = {
+        "add": {
+            "path": data_file.name,
+            "partitionValues": {},
+            "size": data_file.stat().st_size,
+            "modificationTime": 1700000000000,
+            "dataChange": True,
+            "stats": json.dumps(
+                {"numRecords": 1, "minValues": {"id": 1}, "maxValues": {"id": 1}, "nullCount": {"id": 0}}
+            ),
+        }
+    }
+    _write_log(
+        path,
+        [[add]],
+        protocol={"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": _UNSUPPORTED_WRITER_FEATURES},
+    )
+    spark.sql(f"CREATE TABLE raw_unsupported_writer USING delta LOCATION '{escape_sql_string_literal(path.as_uri())}'")
+    try:
+        assert spark.table("raw_unsupported_writer").collect() == [Row(id=1)]
+        yield path, data_file.name
+    finally:
+        spark.sql("DROP TABLE raw_unsupported_writer")
+
+
+def _assert_unsupported_writer_features_error(spark, statement):
+    with pytest.raises(Exception, match="Unsupported table features required") as error:
+        spark.sql(statement).collect()
+    for feature in _UNSUPPORTED_WRITER_FEATURES:
+        assert feature in str(error.value)
+
+
+def test_unsupported_writer_features_reject_insert_before_data_files_are_written(spark, unsupported_writer_table):
+    path, data_file = unsupported_writer_table
+    _assert_unsupported_writer_features_error(spark, "INSERT INTO raw_unsupported_writer VALUES (2)")
+    assert sorted(os.listdir(path)) == ["_delta_log", data_file]
+    assert sorted(os.listdir(path / "_delta_log")) == [f"{0:020d}.json"]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE raw_unsupported_writer SET id = 2 WHERE id = 1",
+        "DELETE FROM raw_unsupported_writer WHERE id = 1",
+        "MERGE INTO raw_unsupported_writer t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE",
+    ],
+)
+def test_unsupported_writer_features_reject_row_level_changes(spark, unsupported_writer_table, statement):
+    path, data_file = unsupported_writer_table
+    _assert_unsupported_writer_features_error(spark, statement)
+    assert sorted(os.listdir(path)) == ["_delta_log", data_file]
+    assert sorted(os.listdir(path / "_delta_log")) == [f"{0:020d}.json"]
+    assert spark.table("raw_unsupported_writer").collect() == [Row(id=1)]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "DELETE FROM raw_unsupported_writer WHERE false",
+        "DELETE FROM raw_unsupported_writer WHERE id = 99",
+        "UPDATE raw_unsupported_writer SET id = 2 WHERE false",
+        "UPDATE raw_unsupported_writer SET id = 2 WHERE id = 99",
+        "MERGE INTO raw_unsupported_writer t USING (SELECT 99 AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE",
+    ],
+)
+def test_unsupported_writer_features_reject_row_level_no_ops_at_planning(spark, unsupported_writer_table, statement):
+    path, data_file = unsupported_writer_table
+    _assert_unsupported_writer_features_error(spark, statement)
+    assert sorted(os.listdir(path)) == ["_delta_log", data_file]
+    assert sorted(os.listdir(path / "_delta_log")) == [f"{0:020d}.json"]
+    assert spark.table("raw_unsupported_writer").collect() == [Row(id=1)]
 
 
 @pytest.mark.parametrize(
@@ -536,3 +621,85 @@ def test_history_limit_and_operation_boundaries(spark, semantic_table, limit):
             assert result[0].operationParameters["mode"] == "Overwrite"
     assert _tree(path) == before
     assert spark.table(name).collect() == [Row(id=2, part="b")]
+
+
+def test_detail_handles_tombstoned_and_unicode_clustering_columns(spark, tmp_path):
+    name = "inspection_unicode_clustered"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, `Éclair` BIGINT, value STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    ).collect()
+    try:
+        protocol = _effective(path, "protocol")
+        writer_features = sorted(
+            set(protocol.get("writerFeatures") or ["appendOnly", "invariants"]) | {"clustering", "domainMetadata"}
+        )
+        # Unmapped clustering domain uses lowercase Unicode `éclair`, matching `Éclair` case-insensitively.
+        (path / "_delta_log" / "00000000000000000001.json").write_text(
+            json.dumps({"protocol": {**protocol, "minWriterVersion": 7, "writerFeatures": writer_features}})
+            + "\n"
+            + json.dumps(
+                {
+                    "domainMetadata": {
+                        "domain": "delta.clustering",
+                        "configuration": json.dumps({"clusteringColumns": [["éclair"]]}),
+                        "removed": False,
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        detail = spark.sql(f"DESCRIBE DETAIL {name}").first()
+        assert detail.clusteringColumns == ["`Éclair`"]
+
+        # Tombstoning `delta.clustering` (`removed: true`) must report empty clusteringColumns.
+        (path / "_delta_log" / "00000000000000000002.json").write_text(
+            json.dumps(
+                {
+                    "domainMetadata": {
+                        "domain": "delta.clustering",
+                        "configuration": json.dumps({"clusteringColumns": [["éclair"]]}),
+                        "removed": True,
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        detail = spark.sql(f"DESCRIBE DETAIL {name}").first()
+        assert detail.clusteringColumns == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_memory_catalog_managed_delta_replace_and_cross_format_replace(spark, tmp_path):
+    """Non-ratified memory catalog preserves managed Delta CREATE OR REPLACE, REPLACE, and Parquet->Delta replace."""
+    db = "mem_managed_delta_replace_db"
+    warehouse = escape_sql_string_literal(str(tmp_path / "warehouse"))
+    managed = f"{db}.mem_managed_delta_replace"
+    cross = f"{db}.mem_cross_format_replace"
+    spark.sql(f"CREATE DATABASE {db} LOCATION '{warehouse}'").collect()
+    try:
+        spark.sql(f"CREATE TABLE {managed} (id INT) USING delta").collect()
+        spark.sql(f"INSERT INTO {managed} VALUES (1)").collect()  # noqa: S608
+        spark.sql(f"CREATE OR REPLACE TABLE {managed} (id BIGINT, name STRING) USING delta").collect()
+        spark.sql(f"INSERT INTO {managed} VALUES (2, 'two')").collect()  # noqa: S608
+        assert spark.table(managed).collect() == [Row(id=2, name="two")]
+
+        spark.sql(f"REPLACE TABLE {managed} (id INT) USING delta").collect()
+        assert spark.table(managed).collect() == []
+        spark.sql(f"INSERT INTO {managed} VALUES (3)").collect()  # noqa: S608
+        assert spark.table(managed).collect() == [Row(id=3)]
+
+        # Cross-format CREATE OR REPLACE TABLE ... USING delta over an existing Parquet table succeeds.
+        spark.sql(f"CREATE TABLE {cross} (id INT) USING parquet").collect()
+        spark.sql(f"INSERT INTO {cross} VALUES (10)")  # noqa: S608
+        assert spark.table(cross).collect() == [Row(id=10)]
+        spark.sql(f"CREATE OR REPLACE TABLE {cross} (id INT, tag STRING) USING delta").collect()
+        spark.sql(f"INSERT INTO {cross} VALUES (20, 'delta')").collect()  # noqa: S608
+        assert spark.table(cross).collect() == [Row(id=20, tag="delta")]
+        assert spark.sql(f"DESCRIBE DETAIL {cross}").first().format == "delta"
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE").collect()

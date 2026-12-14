@@ -84,15 +84,35 @@ impl<'a> ProtoBuilder<'a> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     ProtoBuilder::new("plan", &["physical.proto"])
-        .boxed_fields(&[".sail.plan.ExtendedPhysicalPlanNode.NodeKind.delta_writer"])
+        .boxed_fields(&[
+            ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.delta_writer",
+            ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.file_write_commit",
+            ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.staged_file_write_commit",
+            ".sail.plan.DeltaCommitExecNode.staged_create",
+        ])
         .build()?;
     ProtoBuilder::new("stream", &["common.proto"]).build()?;
     ProtoBuilder::new("task", &["common.proto"]).build()?;
+    // The messages with storage credentials cannot be formatted, so that they are not logged.
     ProtoBuilder::new("driver", &["service.proto", "celeborn.proto"])
+        .skip_debug(&[
+            "sail.driver.GetStorageCredentialsRequest",
+            "sail.driver.GetStorageCredentialsResponse",
+            "sail.driver.ReportFailedStorageRoutesRequest",
+            "sail.driver.S3StorageCredential",
+            "sail.driver.S3StorageEndpoint",
+            "sail.driver.S3EnvironmentStorageEndpoint",
+            "sail.driver.AzureSasStorageCredential",
+            "sail.driver.GcsOauthStorageCredential",
+        ])
         .with_service()
         .build()?;
     ProtoBuilder::new("worker", &["service.proto"])
-        .skip_debug(&["sail.worker.RunTaskBatchRequest", "sail.worker.JobSession"])
+        .skip_debug(&[
+            "sail.worker.RunTaskBatchRequest",
+            "sail.worker.JobSession",
+            "sail.worker.StorageRoutes",
+        ])
         .with_service()
         .build()?;
     Ok(())

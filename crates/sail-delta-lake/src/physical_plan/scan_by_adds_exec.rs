@@ -27,7 +27,6 @@ use datafusion_physical_expr::{
     Distribution, EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr,
 };
 use futures::stream::{self, StreamExt, TryStreamExt};
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::input_file::{
     InputFileMetadataSource, is_input_file_metadata_function,
@@ -40,12 +39,14 @@ use crate::datasource::scan::{
     FileScanParams, TableStatsMode, file_scan_projection_for_schema, map_statistics_to_schema,
     sanitize_statistics_for_schema,
 };
-use crate::datasource::{DeltaScanConfig, PATH_COLUMN, build_file_scan_config};
+use crate::datasource::{
+    DeltaScanConfig, PATH_COLUMN, RowTrackingScanColumns, build_file_scan_config,
+};
 use crate::delta_log::LogStoreRef;
 use crate::physical_plan::{COL_ACTION, DeltaDecodePath, decode_adds_from_batch, meta_adds};
 use crate::schema::{arrow_field_physical_name, get_physical_schema, restore_logical_record_batch};
-use crate::session_extension::{DeltaTableCache, load_table_uncached, load_table_with_config};
-use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig, GroupedCountMetadataRow};
+use crate::session_extension::{DeltaTableCache, create_task_log_store, load_table_uncached};
+use crate::snapshot::{CatalogManagedCommitSet, GroupedCountMetadataRow};
 use crate::spec::StructType;
 use crate::table::DeltaSnapshot;
 
@@ -54,17 +55,27 @@ const ADD_SCAN_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
 const FILE_OPEN_COST_BYTES: u64 = 4 * 1024 * 1024;
 type ScanMetrics = Arc<Mutex<Vec<ExecutionPlanMetricsSet>>>;
 
+#[derive(Default, Clone)]
+struct PlanTableCache(Arc<tokio::sync::OnceCell<Arc<DeltaSnapshot>>>);
+
+impl fmt::Debug for PlanTableCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PlanTableCache")
+    }
+}
+
 struct ScanByAddsStreamState {
     input: SendableRecordBatchStream,
     context: Arc<TaskContext>,
     table_url: Url,
+    table_id: String,
     table_version: i64,
     output_schema: SchemaRef,
     scan_schema: SchemaRef,
     input_file_projection: Option<ProjectionExprs>,
     scan_config: DeltaScanConfig,
-    lakehouse_table: Option<LakehouseExecutionContext>,
     catalog_managed_commits: Option<CatalogManagedCommitSet>,
+    plan_table_cache: PlanTableCache,
     remaining_rows: Option<usize>,
     pushdown_filter: Option<Arc<dyn PhysicalExpr>>,
 
@@ -91,13 +102,14 @@ impl ScanByAddsStreamState {
         input: SendableRecordBatchStream,
         context: Arc<TaskContext>,
         table_url: Url,
+        table_id: String,
         table_version: i64,
         scan_output_schema: SchemaRef,
         output_schema: SchemaRef,
         input_file_projection: Option<ProjectionExprs>,
         scan_config: DeltaScanConfig,
-        lakehouse_table: Option<LakehouseExecutionContext>,
         catalog_managed_commits: Option<CatalogManagedCommitSet>,
+        plan_table_cache: PlanTableCache,
         limit: Option<usize>,
         pushdown_filter: Option<Arc<dyn PhysicalExpr>>,
         scan_parallelism: usize,
@@ -118,13 +130,14 @@ impl ScanByAddsStreamState {
             input,
             context,
             table_url,
+            table_id,
             table_version,
             output_schema,
             scan_schema,
             input_file_projection,
             scan_config,
-            lakehouse_table,
             catalog_managed_commits,
+            plan_table_cache,
             remaining_rows: limit,
             pushdown_filter,
             scan_parallelism,
@@ -145,46 +158,42 @@ impl ScanByAddsStreamState {
         if self.table_opened {
             return Ok(());
         }
-        let cached = if let Some(catalog_managed_commits) = self.catalog_managed_commits.clone() {
-            load_table_with_config(
-                self.context.as_ref(),
-                &self.table_url,
-                self.table_version,
-                DeltaSnapshotConfig {
-                    require_files: false,
-                    catalog_managed_commits: Some(catalog_managed_commits),
-                    ..Default::default()
-                },
-            )
-            .await?
-        } else {
-            // Prefer a session-scoped cache. This avoids leaking state across sessions / RuntimeEnvs.
-            // If the cache extension is not installed, fall back to no caching.
-            let lakehouse_table = self.lakehouse_table.as_ref();
-            match self.context.as_ref().extension::<DeltaTableCache>() {
-                Ok(cache) => {
-                    cache
-                        .get(
+        // The table is loaded at the version of the scan with the catalog commits that the
+        // snapshot of the plan was loaded with, so the catalog is not asked here. Share the
+        // loaded table across partitions of this plan execution via `plan_table_cache`, and
+        // back it with the session-scoped `DeltaTableCache` across queries.
+        let snapshot_state = self
+            .plan_table_cache
+            .0
+            .get_or_try_init(|| async {
+                let catalog_managed_commits = self.catalog_managed_commits.as_ref();
+                match self.context.as_ref().extension::<DeltaTableCache>() {
+                    Ok(cache) => {
+                        cache
+                            .get(
+                                self.context.as_ref(),
+                                &self.table_url,
+                                &self.table_id,
+                                self.table_version,
+                                catalog_managed_commits,
+                            )
+                            .await
+                    }
+                    Err(_) => {
+                        load_table_uncached(
                             self.context.as_ref(),
                             &self.table_url,
+                            &self.table_id,
                             self.table_version,
-                            lakehouse_table,
+                            catalog_managed_commits.cloned(),
                         )
-                        .await?
+                        .await
+                    }
                 }
-                Err(_) => {
-                    load_table_uncached(
-                        self.context.as_ref(),
-                        &self.table_url,
-                        self.table_version,
-                        lakehouse_table,
-                    )
-                    .await?
-                }
-            }
-        };
+            })
+            .await?
+            .clone();
 
-        let snapshot_state = cached.snapshot.clone();
         snapshot_state
             .ensure_data_read_supported()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -216,16 +225,45 @@ impl ScanByAddsStreamState {
             })
             .collect();
 
-        let file_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(
-            physical_arrow
-                .fields()
-                .iter()
-                .filter(|f| !physical_partition_cols.contains(f.name()))
-                .cloned()
-                .collect::<Vec<_>>(),
-        ));
+        let mut file_fields = physical_arrow
+            .fields()
+            .iter()
+            .filter(|f| !physical_partition_cols.contains(f.name()))
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(tracking) = &scan_config.row_tracking_columns {
+            for col_name in [&tracking.row_id, &tracking.commit_version] {
+                let mut metadata = std::collections::HashMap::new();
+                match kmode {
+                    crate::spec::ColumnMappingMode::Name => {
+                        metadata.insert(
+                            crate::spec::ColumnMetadataKey::ColumnMappingPhysicalName
+                                .as_ref()
+                                .to_string(),
+                            col_name.clone(),
+                        );
+                    }
+                    crate::spec::ColumnMappingMode::Id => {
+                        if let Ok(aliases) = serde_json::to_string(&[col_name.as_str()]) {
+                            metadata.insert(
+                                sail_common_datafusion::schema_evolution::FIELD_ALIASES_METADATA_KEY
+                                    .to_string(),
+                                aliases,
+                            );
+                        }
+                    }
+                    crate::spec::ColumnMappingMode::None => {}
+                }
+                file_fields.push(Arc::new(
+                    datafusion::arrow::datatypes::Field::new(col_name, DataType::Int64, true)
+                        .with_metadata(metadata),
+                ));
+            }
+        }
+        let file_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(file_fields));
 
-        self.log_store = Some(cached.log_store.clone());
+        let log_store = create_task_log_store(self.context.as_ref(), &self.table_url)?;
+        self.log_store = Some(log_store);
         self.snapshot = Some(snapshot_state);
         self.session_state = Some(session_state);
         self.file_schema = Some(file_schema);
@@ -374,11 +412,40 @@ impl ScanByAddsStreamState {
         scan_metrics: &ScanMetrics,
         context: &Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let effective_file_output_schema: SchemaRef =
+            if let Some(tracking) = &scan_config.row_tracking_columns {
+                let mut fields = file_output_schema
+                    .fields()
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
+                    &tracking.base_row_id,
+                    DataType::Int64,
+                    true,
+                )));
+                fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
+                    &tracking.default_commit_version,
+                    DataType::Int64,
+                    true,
+                )));
+                fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
+                    &tracking.row_index,
+                    DataType::Int64,
+                    false,
+                )));
+                Arc::new(Schema::new_with_metadata(
+                    fields,
+                    file_output_schema.metadata().clone(),
+                ))
+            } else {
+                Arc::clone(file_output_schema)
+            };
         let file_projection = file_scan_projection_for_schema(
             snapshot,
             scan_config,
             &file_schema,
-            file_output_schema,
+            &effective_file_output_schema,
         )?;
         let mut file_scan_config = build_file_scan_config(
             snapshot,
@@ -431,13 +498,13 @@ impl ScanByAddsStreamState {
             Some(projection) => {
                 let (config, schema, projector) = materialize_input_file_metadata(
                     file_scan_config,
-                    file_output_schema,
+                    &effective_file_output_schema,
                     projection,
                 )?;
                 file_scan_config = config;
                 (schema, Some(projector))
             }
-            None => (Arc::clone(file_output_schema), None),
+            None => (Arc::clone(&effective_file_output_schema), None),
         };
         scan_metrics
             .lock()
@@ -452,13 +519,20 @@ impl ScanByAddsStreamState {
             .collect::<Vec<_>>();
         let scan_exec = rename_physical_plan(scan_exec, &file_logical_names)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let row_tracking_cols = scan_config.row_tracking_columns.clone();
+        let target_output_schema = Arc::clone(file_output_schema);
         let output_schema = projector
             .as_ref()
             .map(|projector| Arc::clone(projector.output_schema()))
-            .unwrap_or_else(|| Arc::clone(&scan_schema));
+            .unwrap_or_else(|| Arc::clone(&target_output_schema));
         let column_mapping_mode = snapshot.effective_column_mapping_mode();
         let stream = execute_stream(scan_exec, Arc::clone(context))?.map(move |batch| {
             let batch = restore_logical_record_batch(&batch?, &scan_schema, column_mapping_mode)?;
+            let batch = if let Some(tracking) = &row_tracking_cols {
+                materialize_row_tracking_batch(&batch, &target_output_schema, tracking)?
+            } else {
+                batch
+            };
             match &projector {
                 Some(projector) => projector.project_batch(&batch),
                 None => Ok(batch),
@@ -485,6 +559,82 @@ impl ScanByAddsStreamState {
             Some(&partition_value_columns),
         )
     }
+}
+
+fn materialize_row_tracking_batch(
+    batch: &RecordBatch,
+    target_schema: &SchemaRef,
+    tracking: &RowTrackingScanColumns,
+) -> Result<RecordBatch> {
+    use datafusion::arrow::array::{Array, Int64Builder};
+
+    fn get_i64<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int64Array> {
+        let idx = batch.schema().index_of(name)?;
+        batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!("row tracking column '{name}' is not Int64"))
+            })
+    }
+
+    let num_rows = batch.num_rows();
+    let mat_row_ids = get_i64(batch, &tracking.row_id)?;
+    let mat_commit_vers = get_i64(batch, &tracking.commit_version)?;
+    let base_row_ids = get_i64(batch, &tracking.base_row_id)?;
+    let default_commit_vers = get_i64(batch, &tracking.default_commit_version)?;
+    let row_indices = get_i64(batch, &tracking.row_index)?;
+
+    let mut out_row_ids = Int64Builder::with_capacity(num_rows);
+    let mut out_commit_vers = Int64Builder::with_capacity(num_rows);
+
+    for i in 0..num_rows {
+        let row_id = if mat_row_ids.is_valid(i) {
+            mat_row_ids.value(i)
+        } else {
+            if !base_row_ids.is_valid(i) {
+                return Err(DataFusionError::Execution(
+                    "Row tracking file is missing baseRowId for non-materialized row".to_string(),
+                ));
+            }
+            base_row_ids
+                .value(i)
+                .checked_add(row_indices.value(i))
+                .ok_or_else(|| {
+                    DataFusionError::Execution("Row ID overflow during OPTIMIZE".to_string())
+                })?
+        };
+        let commit_ver = if mat_commit_vers.is_valid(i) {
+            mat_commit_vers.value(i)
+        } else {
+            if !default_commit_vers.is_valid(i) {
+                return Err(DataFusionError::Execution(
+                    "Row tracking file is missing defaultRowCommitVersion for non-materialized row"
+                        .to_string(),
+                ));
+            }
+            default_commit_vers.value(i)
+        };
+        out_row_ids.append_value(row_id);
+        out_commit_vers.append_value(commit_ver);
+    }
+
+    let final_row_ids: Arc<dyn Array> = Arc::new(out_row_ids.finish());
+    let final_commit_vers: Arc<dyn Array> = Arc::new(out_commit_vers.finish());
+
+    let mut columns = Vec::with_capacity(target_schema.fields().len());
+    for field in target_schema.fields() {
+        if field.name() == &tracking.row_id {
+            columns.push(Arc::clone(&final_row_ids));
+        } else if field.name() == &tracking.commit_version {
+            columns.push(Arc::clone(&final_commit_vers));
+        } else {
+            let idx = batch.schema().index_of(field.name())?;
+            columns.push(Arc::clone(batch.column(idx)));
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::clone(target_schema), columns)?)
 }
 
 fn materialize_input_file_metadata(
@@ -620,6 +770,7 @@ fn metadata_record_batches(
 pub struct DeltaScanByAddsExec {
     input: Arc<dyn ExecutionPlan>,
     table_url: Url,
+    table_id: String,
     version: i64,
     table_schema: SchemaRef,
     scan_output_schema: SchemaRef,
@@ -629,10 +780,13 @@ pub struct DeltaScanByAddsExec {
     projection: Option<Vec<usize>>,
     limit: Option<usize>,
     pushdown_filter: Option<Arc<dyn PhysicalExpr>>,
-    lakehouse_table: Option<LakehouseExecutionContext>,
+    /// The catalog commits that the snapshot of the plan was loaded with, for a
+    /// catalog-managed table. The scan loads the table with them, so that it reads the
+    /// version of the plan without asking the catalog.
     catalog_managed_commits: Option<CatalogManagedCommitSet>,
     statistics: Statistics,
     scan_metrics: ScanMetrics,
+    plan_table_cache: PlanTableCache,
     cache: Arc<PlanProperties>,
     preserve_file_groups: bool,
 }
@@ -642,6 +796,7 @@ impl DeltaScanByAddsExec {
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
         table_url: Url,
+        table_id: String,
         version: i64,
         table_schema: SchemaRef,
         output_schema: SchemaRef,
@@ -649,7 +804,6 @@ impl DeltaScanByAddsExec {
         projection: Option<Vec<usize>>,
         limit: Option<usize>,
         pushdown_filter: Option<Arc<dyn PhysicalExpr>>,
-        lakehouse_table: Option<LakehouseExecutionContext>,
         catalog_managed_commits: Option<CatalogManagedCommitSet>,
     ) -> Self {
         let statistics = Statistics::new_unknown(output_schema.as_ref());
@@ -658,6 +812,7 @@ impl DeltaScanByAddsExec {
         Self {
             input,
             table_url,
+            table_id,
             version,
             table_schema,
             scan_output_schema: Arc::clone(&output_schema),
@@ -667,10 +822,10 @@ impl DeltaScanByAddsExec {
             projection,
             limit,
             pushdown_filter,
-            lakehouse_table,
             catalog_managed_commits,
             statistics,
             scan_metrics: Arc::new(Mutex::new(Vec::new())),
+            plan_table_cache: PlanTableCache::default(),
             cache,
             preserve_file_groups: false,
         }
@@ -707,6 +862,10 @@ impl DeltaScanByAddsExec {
         &self.table_url
     }
 
+    pub fn table_id(&self) -> &str {
+        &self.table_id
+    }
+
     pub fn version(&self) -> i64 {
         self.version
     }
@@ -737,6 +896,7 @@ impl DeltaScanByAddsExec {
         };
         self.input_file_projection = projection;
         self.statistics = Statistics::new_unknown(self.output_schema.as_ref());
+        self.plan_table_cache = PlanTableCache::default();
         self.cache = Self::compute_properties(
             self.input.as_ref(),
             Arc::clone(&self.output_schema),
@@ -760,16 +920,6 @@ impl DeltaScanByAddsExec {
 
     pub fn pushdown_filter(&self) -> Option<&Arc<dyn PhysicalExpr>> {
         self.pushdown_filter.as_ref()
-    }
-
-    pub fn catalog_table(&self) -> Option<&[String]> {
-        self.lakehouse_table
-            .as_ref()
-            .map(LakehouseExecutionContext::catalog_table)
-    }
-
-    pub fn lakehouse_table(&self) -> Option<&LakehouseExecutionContext> {
-        self.lakehouse_table.as_ref()
     }
 
     pub fn catalog_managed_commits(&self) -> Option<&CatalogManagedCommitSet> {
@@ -870,6 +1020,7 @@ impl ExecutionPlan for DeltaScanByAddsExec {
         }
         let mut cloned = (*self).clone();
         cloned.input = children[0].clone();
+        cloned.plan_table_cache = PlanTableCache::default();
         cloned.cache = Self::compute_properties(
             cloned.input.as_ref(),
             cloned.output_schema.clone(),
@@ -921,10 +1072,10 @@ impl ExecutionPlan for DeltaScanByAddsExec {
         }
         let input_stream = self.input.execute(partition, Arc::clone(&context))?;
         let table_url = self.table_url.clone();
+        let table_id = self.table_id.clone();
         let table_version = self.version;
         let output_schema = self.schema();
         let scan_config = self.scan_config.clone();
-        let lakehouse_table = self.lakehouse_table.clone();
         let catalog_managed_commits = self.catalog_managed_commits.clone();
         let limit = self.limit;
         let pushdown_filter = self.pushdown_filter.as_ref().map(Arc::clone);
@@ -937,13 +1088,14 @@ impl ExecutionPlan for DeltaScanByAddsExec {
             input_stream,
             context,
             table_url,
+            table_id,
             table_version,
             Arc::clone(&self.scan_output_schema),
             Arc::clone(&output_schema),
             self.input_file_projection.clone(),
             scan_config,
-            lakehouse_table,
             catalog_managed_commits,
+            self.plan_table_cache.clone(),
             limit,
             pushdown_filter,
             scan_parallelism,
@@ -1247,6 +1399,7 @@ mod tests {
             input,
             Url::parse("file:///tmp/delta-table")
                 .map_err(|error| DataFusionError::External(Box::new(error)))?,
+            "table-1".to_string(),
             0,
             Arc::clone(&schema),
             schema,
@@ -1255,7 +1408,6 @@ mod tests {
                 hash_partition_files: true,
                 ..Default::default()
             },
-            None,
             None,
             None,
             None,
@@ -1385,11 +1537,11 @@ mod tests {
         let scan = DeltaScanByAddsExec::new(
             input,
             table_url,
+            "table-1".to_string(),
             1,
             table_schema,
             output_schema,
             crate::datasource::DeltaScanConfig::default(),
-            None,
             None,
             None,
             None,
@@ -1442,11 +1594,11 @@ mod tests {
         let scan = DeltaScanByAddsExec::new(
             input,
             table_url,
+            "table-1".to_string(),
             1,
             table_schema,
             output_schema,
             crate::datasource::DeltaScanConfig::default(),
-            None,
             None,
             None,
             None,

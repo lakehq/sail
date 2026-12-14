@@ -251,6 +251,13 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
     match expr {
         Expr::Atom(atom) => from_ast_atom_expression(atom),
         Expr::UnaryOperator(op, expr) => {
+            // Spark checks the range of a signed literal before applying any enclosing operators.
+            if matches!(op, UnaryOperator::Minus(_))
+                && let Expr::Atom(AtomExpr::NumberLiteral(mut number)) = *expr
+            {
+                number.value.insert(0, '-');
+                return from_ast_number_literal(number);
+            }
             Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
                 function_name: spec::ObjectName::bare(from_ast_unary_operator(op)?),
                 arguments: vec![from_ast_expression(*expr)?],

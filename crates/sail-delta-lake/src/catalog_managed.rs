@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use sail_common_datafusion::catalog::delta::{
-    DELTA_TABLE_TYPE_VALUE, DELTA_UNITY_TABLE_ID_KEY, unity_table_id_value,
+use sail_common_datafusion::catalog::delta::{DELTA_TABLE_TYPE_VALUE, DELTA_UNITY_TABLE_ID_KEY};
+use sail_common_datafusion::catalog::{
+    CatalogPartitionField, TableColumnStatus, TableKind, TableStatus,
 };
-use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus, TableKind};
 
 use crate::spec::{CommitAction, DeltaError, DeltaResult, Metadata, Protocol, TableFeature};
 
@@ -17,7 +17,14 @@ pub(crate) struct CatalogManagedDeltaTable {
     pub(crate) table_id: String,
 }
 
-pub(crate) fn catalog_managed_delta_table(kind: TableKind) -> Option<CatalogManagedDeltaTable> {
+pub(crate) fn catalog_managed_delta_table(status: TableStatus) -> Option<CatalogManagedDeltaTable> {
+    let table_id = status
+        .catalog_metadata_value("table_id")
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let is_managed_metadata = status
+        .catalog_metadata_value("table_type")
+        .is_some_and(|value| value.eq_ignore_ascii_case("MANAGED"));
     let TableKind::Table {
         columns,
         comment,
@@ -27,28 +34,16 @@ pub(crate) fn catalog_managed_delta_table(kind: TableKind) -> Option<CatalogMana
         properties,
         is_external,
         ..
-    } = kind
+    } = status.kind
     else {
         return None;
     };
     if !format.eq_ignore_ascii_case(DELTA_TABLE_TYPE_VALUE) {
         return None;
     }
-    let is_managed = !is_external
-        || properties.iter().any(|(key, value)| {
-            key.eq_ignore_ascii_case("table_type") && value.eq_ignore_ascii_case("MANAGED")
-        });
-    if !is_managed {
+    if is_external && !is_managed_metadata {
         return None;
     }
-    // The Unity table id is the explicit marker that this table participates in
-    // Unity coordinated commits. Other managed Delta catalogs may not use UC rules.
-    let table_id = unity_table_id_value(
-        properties
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    )?
-    .to_string();
 
     Some(CatalogManagedDeltaTable {
         columns,
@@ -58,6 +53,29 @@ pub(crate) fn catalog_managed_delta_table(kind: TableKind) -> Option<CatalogMana
         properties,
         table_id,
     })
+}
+
+/// Returns `true` for Spark V2 / Delta catalog reserved table properties that are not
+/// persisted in Delta `metaData.configuration`.
+///
+/// Matches the union of Spark's `CatalogV2Util.TABLE_RESERVED_PROPERTIES` and Delta's
+/// `AbstractDeltaCatalog` property filter (excluding user-settable `created_by` / `updated_by`).
+pub(crate) fn is_spark_v2_reserved_table_property(key: &str) -> bool {
+    const RESERVED: [&str; 10] = [
+        "comment",
+        "collation",
+        "location",
+        "provider",
+        "owner",
+        "external",
+        "is_managed_location",
+        "table_type",
+        "path",
+        "option.path",
+    ];
+    RESERVED
+        .iter()
+        .any(|reserved| key.eq_ignore_ascii_case(reserved))
 }
 
 pub(crate) fn protocol_with_catalog_managed(protocol: &Protocol) -> Protocol {
@@ -78,10 +96,6 @@ pub(crate) fn protocol_with_catalog_managed(protocol: &Protocol) -> Protocol {
 
 pub(crate) fn metadata_with_catalog_managed(metadata: Metadata, table_id: &str) -> Metadata {
     metadata
-        .add_config_key(
-            "delta.feature.catalogManaged".to_string(),
-            "supported".to_string(),
-        )
         .add_config_key(
             "delta.enableInCommitTimestamps".to_string(),
             "true".to_string(),

@@ -81,9 +81,19 @@ def _delete_files(path):
     return files
 
 
+def _referenced_data_file(file):
+    if file.get("referenced_data_file") is not None:
+        return file["referenced_data_file"]
+    lower = (file.get("lower_bounds") or {}).get(2147483546)
+    upper = (file.get("upper_bounds") or {}).get(2147483546)
+    if lower is not None and lower == upper:
+        return lower.decode()
+    return None
+
+
 def _removed_delete_count(delete_files, selected_files):
     return sum(
-        file["content"] == DataFileContent.POSITION_DELETES and file.get("referenced_data_file") in selected_files
+        file["content"] == DataFileContent.POSITION_DELETES and _referenced_data_file(file) in selected_files
         for file in delete_files
     )
 
@@ -391,7 +401,7 @@ def test_rewrite_all_deleted_file_commits_removal_and_then_is_noop(spark, tmp_pa
         assert old_files
         before = _find_latest_metadata(path)
         removed = _removed_delete_count(_delete_files(path), old_files)
-        assert removed == (1 if version == FORMAT_VERSION_WITH_ROW_LINEAGE else 0)
+        assert removed == 1
         result = _rewrite(spark, name)
         after = _assert_rewrite_commit(path, before, old_files, result, removed)
         assert result.added_data_files_count == 0
@@ -794,5 +804,151 @@ def test_rewrite_default_delete_ratio(spark, tmp_path, deleted):
         assert (after["current-snapshot-id"] != before["current-snapshot-id"]) == (deleted == 3)
         assert spark.table(table).orderBy("id").collect() == [(i,) for i in range(deleted, 10)]
         assert spark.sql(f"CALL system.rewrite_data_files('{table}')").collect() == [(0, 0, 0, 0, 0)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rewrite_data_files_where_partition_and_metrics_pruning(spark, tmp_path):
+    table = "rewrite_where_partitioned"
+    path = tmp_path / table
+    spark.sql(f"""
+        CREATE TABLE {table} (id BIGINT, p INT, v STRING) USING iceberg
+        PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(path))}'
+    """)
+    try:
+        for p in (1, 2, 3):
+            spark.sql(f"INSERT INTO {table} VALUES ({p * 10 + 1}, {p}, 'a')")
+            spark.sql(f"INSERT INTO {table} VALUES ({p * 10 + 2}, {p}, 'b')")
+        assert len(_data_entries(path)) == 6
+
+        # Unsupported predicate is rejected.
+        with pytest.raises(Exception, match="Cannot convert Spark filter"):
+            spark.sql(f"CALL system.rewrite_data_files('{table}', where => 'substr(v, 2) = \"a\"')").collect()
+
+        # Constant false predicate is a no-op with no new snapshot.
+        before_false = _find_latest_metadata(path)
+        assert spark.sql(
+            f"CALL system.rewrite_data_files('{table}', where => 'false', options => map('rewrite-all', 'true'))"
+        ).collect() == [(0, 0, 0, 0, 0)]
+        assert _find_latest_metadata(path) == before_false
+
+        # Partition predicate rewrites only p IN (1, 2); partition 3 stays untouched.
+        before = _find_latest_metadata(path)
+        old_files = _data_entries(path)
+        p3_files = {f for f, e in old_files.items() if e.data_file.partition[0] == 3}
+        assert len(p3_files) == 2
+
+        result = spark.sql(
+            f"CALL system.rewrite_data_files('{table}', where => 'p IN (1, 2)', options => map('rewrite-all', 'true'))"
+        ).first()
+        _assert_rewrite_commit(path, before, old_files, result, 0)
+        assert (result.rewritten_data_files_count, result.added_data_files_count) == (4, 2)
+        assert p3_files.issubset(_data_entries(path).keys())
+
+        # Case sensitivity check on column reference in `where`.
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        try:
+            with pytest.raises(Exception, match="P"):
+                spark.sql(
+                    f"CALL system.rewrite_data_files('{table}', where => 'P = 3', options => map('rewrite-all', 'true'))"
+                ).collect()
+        finally:
+            spark.conf.set("spark.sql.caseSensitive", "false")
+
+        # File-level column metrics pruning on id within partition 3 (id=31 vs id=32).
+        result_metrics = spark.sql(
+            f"CALL system.rewrite_data_files('{table}', where => 'p = 3 AND id = 31', options => map('rewrite-all', 'true'))"
+        ).first()
+        assert (result_metrics.rewritten_data_files_count, result_metrics.added_data_files_count) == (1, 1)
+        assert [(r.id, r.p, r.v) for r in spark.table(table).orderBy("id").collect()] == [
+            (11, 1, "a"),
+            (12, 1, "b"),
+            (21, 2, "a"),
+            (22, 2, "b"),
+            (31, 3, "a"),
+            (32, 3, "b"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rewrite_data_files_options_delete_thresholds_group_limits_and_sequence(spark, tmp_path):
+    table = "rewrite_extra_options"
+    path = tmp_path / table
+    spark.sql(f"""
+        CREATE TABLE {table} (id BIGINT) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(path))}'
+        TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read', 'write.delete.granularity'='file')
+    """)
+    try:
+        spark.sql(f"INSERT INTO {table} SELECT /*+ COALESCE(1) */ id FROM range(10)")
+        spark.sql(f"DELETE FROM {table} WHERE id < 2")
+
+        # 2/10 = 0.2: skipped at default 0.3, skipped at 0.25, rewritten at 0.2.
+        assert spark.sql(
+            f"CALL system.rewrite_data_files('{table}', options => map('delete-ratio-threshold', '0.25'))"
+        ).collect() == [(0, 0, 0, 0, 0)]
+        res_ratio = spark.sql(
+            f"CALL system.rewrite_data_files('{table}', options => map('delete-ratio-threshold', '0.2', 'use-starting-sequence-number', 'false'))"
+        ).first()
+        assert (res_ratio.rewritten_data_files_count, res_ratio.added_data_files_count) == (1, 1)
+        # With use-starting-sequence-number=false on V2, new data file gets the new commit's sequence number.
+        after_meta = _find_latest_metadata(path)
+        new_seq = _current_snapshot(after_meta)["sequence-number"]
+        entries = list(_data_entries(path).values())
+        assert len(entries) == 1
+        assert entries[0].sequence_number == new_seq
+
+        # Delete 1 of 8 rows (0.125 < 0.3): skipped by default, but triggered by delete-file-threshold=1.
+        spark.sql(f"DELETE FROM {table} WHERE id = 2")
+        assert spark.sql(f"CALL system.rewrite_data_files('{table}')").collect() == [(0, 0, 0, 0, 0)]
+        res_del_thresh = spark.sql(
+            f"CALL system.rewrite_data_files('{table}', options => map('delete-file-threshold', '1'))"
+        ).first()
+        assert (res_del_thresh.rewritten_data_files_count, res_del_thresh.added_data_files_count) == (1, 1)
+
+        # Insert 3 more files (total 4), cap each group to 2 files with max-file-group-input-files=2.
+        for val in (100, 101, 102):
+            spark.sql(f"INSERT INTO {table} VALUES ({val})")
+        assert len(_data_entries(path)) == 4
+        res_group = spark.sql(
+            f"""CALL system.rewrite_data_files(
+                '{table}',
+                options => map(
+                    'rewrite-all', 'true',
+                    'max-file-group-input-files', '2',
+                    'rewrite-job-order', 'bytes-desc',
+                    'output-spec-id', '0',
+                    'remove-dangling-deletes', 'false',
+                    'partial-progress.enabled', 'false'
+                )
+            )"""
+        ).first()
+        assert (res_group.rewritten_data_files_count, res_group.added_data_files_count) == (4, 2)
+        assert [r.id for r in spark.table(table).orderBy("id").collect()] == [3, 4, 5, 6, 7, 8, 9, 100, 101, 102]
+
+        # delete-file-threshold=0 is allowed for Apache Iceberg Spark compatibility.
+        res_del_zero = spark.sql(
+            f"CALL system.rewrite_data_files('{table}', options => map('delete-file-threshold', '0'))"
+        ).first()
+        assert (res_del_zero.rewritten_data_files_count, res_del_zero.added_data_files_count) == (2, 1)
+        assert [r.id for r in spark.table(table).orderBy("id").collect()] == [3, 4, 5, 6, 7, 8, 9, 100, 101, 102]
+
+        # Invalid option values are rejected cleanly.
+        with pytest.raises(Exception, match="delete-file-threshold"):
+            spark.sql(
+                f"CALL system.rewrite_data_files('{table}', options => map('delete-file-threshold', '-1'))"
+            ).collect()
+        with pytest.raises(Exception, match="delete-ratio-threshold"):
+            spark.sql(
+                f"CALL system.rewrite_data_files('{table}', options => map('delete-ratio-threshold', '1.5'))"
+            ).collect()
+        with pytest.raises(Exception, match="Invalid rewrite job order"):
+            spark.sql(
+                f"CALL system.rewrite_data_files('{table}', options => map('rewrite-job-order', 'bad'))"
+            ).collect()
+        with pytest.raises(Exception, match="Cannot find partition spec"):
+            spark.sql(f"CALL system.rewrite_data_files('{table}', options => map('output-spec-id', '99'))").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

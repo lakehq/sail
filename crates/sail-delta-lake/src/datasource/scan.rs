@@ -17,7 +17,7 @@ use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::config::TableParquetOptions;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
+use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource, wrap_partition_type_in_dict,
     wrap_partition_value_in_dict,
@@ -26,7 +26,7 @@ use datafusion::datasource::table_schema::TableSchema;
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
 use object_store::path::Path;
 use parquet::arrow::RowNumber;
-use sail_cache::scope::scoped_file_metadata_cache;
+use sail_cache::scope::{ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher};
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 use sail_common_datafusion::scan::{load_parquet_scan_metadata, with_parquet_options};
 use sail_common_datafusion::schema_evolution::{
@@ -37,7 +37,9 @@ use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 
 use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
-use crate::datasource::pruning::{arrow_type_contains_timestamp, widen_timestamp_max_scalar};
+use crate::datasource::pruning::{
+    arrow_type_contains_timestamp, canonicalize_float_nan_scalar, widen_timestamp_max_scalar,
+};
 use crate::datasource::{DeltaScanConfig, create_object_store_url, partitioned_file_from_action};
 use crate::delta_log::LogStoreRef;
 use crate::schema::arrow_field_physical_name;
@@ -105,7 +107,11 @@ pub(crate) fn file_scan_logical_names(
     if let Some(commit_timestamp_column_name) = &scan_config.commit_timestamp_column_name {
         names.push(commit_timestamp_column_name.clone());
     }
-    if let Some(row_index_column_name) = &scan_config.row_index_column_name {
+    if let Some(tracking) = &scan_config.row_tracking_columns {
+        names.push(tracking.base_row_id.clone());
+        names.push(tracking.default_commit_version.clone());
+        names.push(tracking.row_index.clone());
+    } else if let Some(row_index_column_name) = &scan_config.row_index_column_name {
         names.push(row_index_column_name.clone());
     }
     names
@@ -308,6 +314,16 @@ pub async fn build_file_scan_config(
                     action.commit_timestamp,
                 ));
         }
+        if config.row_tracking_columns.is_some() {
+            part.partition_values
+                .push(datafusion::common::scalar::ScalarValue::Int64(
+                    action.base_row_id,
+                ));
+            part.partition_values
+                .push(datafusion::common::scalar::ScalarValue::Int64(
+                    action.default_row_commit_version,
+                ));
+        }
 
         file_groups
             .entry(part.partition_values.clone())
@@ -375,8 +391,20 @@ pub async fn build_file_scan_config(
             true,
         )));
     }
+    if let Some(tracking) = &config.row_tracking_columns {
+        table_partition_cols_schema.push(Arc::new(Field::new(
+            &tracking.base_row_id,
+            ArrowDataType::Int64,
+            true,
+        )));
+        table_partition_cols_schema.push(Arc::new(Field::new(
+            &tracking.default_commit_version,
+            ArrowDataType::Int64,
+            true,
+        )));
+    }
 
-    // Configure Parquet source with pushdown filter
+    // Configure Parquet source with pushdown filter.
     let parquet_options = TableParquetOptions {
         global: session.config_options().execution.parquet.clone(),
         ..Default::default()
@@ -386,7 +414,11 @@ pub async fn build_file_scan_config(
     let mut table_schema = TableSchema::builder(logical_file_schema)
         .with_table_partition_cols(table_partition_cols_schema)
         .build();
-    let mut row_index_name = config.row_index_column_name.clone();
+    let mut row_index_name = config
+        .row_tracking_columns
+        .as_ref()
+        .map(|tracking| tracking.row_index.clone())
+        .or_else(|| config.row_index_column_name.clone());
     if row_index_name.is_none() && has_deletion_vectors {
         let mut name = "__sail_delta_physical_row_index".to_string();
         while table_schema.table_schema().field_with_name(&name).is_ok() {
@@ -460,18 +492,32 @@ pub async fn build_file_scan_config(
     let object_store_url = create_object_store_url(&log_store.config().location)?;
     let metadata_size_hint = parquet_options.global.metadata_size_hint;
     let store = session.runtime_env().object_store(&object_store_url)?;
-    let metadata_cache = scoped_file_metadata_cache(
-        session
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache(),
-        &object_store_url,
-        session.session_id(),
+    let metadata_cache = session
+        .runtime_env()
+        .cache_manager
+        .get_file_metadata_cache();
+    let metadata_fetcher =
+        ScopedParquetMetadataFetcher::new(&object_store_url, session, Arc::clone(&metadata_cache))
+            .with_immutable_files(true);
+    let scoped_reader: Arc<dyn ParquetFileReaderFactory> = Arc::new(
+        ScopedParquetFileReaderFactory::new(
+            Arc::clone(&store),
+            &object_store_url,
+            session,
+            metadata_cache,
+        )
+        .with_immutable_files(true),
     );
-    let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(
-        Arc::clone(&store),
-        Arc::clone(&metadata_cache),
-    ));
+    let reader_factory: Arc<dyn ParquetFileReaderFactory> =
+        if sail_data_source::formats::parquet::schema_contains_float_or_variant(
+            table_schema.file_schema(),
+        ) {
+            Arc::new(
+                sail_data_source::formats::parquet::FloatSafeParquetReaderFactory(scoped_reader),
+            )
+        } else {
+            scoped_reader
+        };
     let mut parquet_source =
         with_parquet_options(ParquetSource::new(table_schema), parquet_options)
             .with_parquet_file_reader_factory(reader_factory);
@@ -515,7 +561,7 @@ pub async fn build_file_scan_config(
     file_groups = load_parquet_scan_metadata(
         file_groups,
         &store,
-        &metadata_cache,
+        &metadata_fetcher,
         metadata_size_hint,
         session
             .config_options()
@@ -715,7 +761,7 @@ fn bounds_have_mismatched_types(a: &Precision<ScalarValue>, b: &Precision<Scalar
     }
 }
 
-fn rewrite_data_file_location(table_root: &url::Url, location: &str) -> Result<Path> {
+pub(crate) fn rewrite_data_file_location(table_root: &url::Url, location: &str) -> Result<Path> {
     let mut root = table_root.clone();
     if !root.path().ends_with('/') {
         root.set_path(&format!("{}/", root.path()));
@@ -751,6 +797,7 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
                     .flatten()
             })
             .filter(|value| !value.is_null())
+            .map(canonicalize_float_nan_scalar)
             .map(bound)
             .unwrap_or(Precision::Absent);
         let mut max_value = stats
@@ -762,6 +809,7 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
                     .flatten()
             })
             .filter(|value| !value.is_null())
+            .map(canonicalize_float_nan_scalar)
             .map(bound)
             .unwrap_or(Precision::Absent);
         let null_count = stats

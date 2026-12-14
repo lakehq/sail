@@ -9,8 +9,8 @@ use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 
 enum SortKeyResolution {
     /// A column absent from `writer_schema` (such as a Hive partition column),
-    /// which is constant within each file and can be skipped without breaking
-    /// the lexicographic sort prefix.
+    /// which is constant within each file when the sort order clusters rows by
+    /// all partition columns.
     PartitionColumn,
     /// A non-nested top-level column in `writer_schema` mapped to its 0-based
     /// Parquet leaf column index.
@@ -69,14 +69,17 @@ fn resolve_sorting_column(
 
 /// Convert a [`LexOrdering`] to `Vec<SortingColumn>` for Parquet.
 ///
-/// Partition columns absent from `writer_schema` are skipped because they are
-/// constant within every file. Conversion stops at the first non-partition sort
-/// key that cannot be represented as a single top-level Parquet leaf column,
-/// preserving any valid sort prefix before it.
+/// Partition columns absent from `writer_schema` are skipped when
+/// `skip_partition_columns` is `true` (every partition column is constant
+/// within each file); otherwise conversion stops at a partition column.
+/// Conversion also stops at the first non-partition sort key that cannot be
+/// represented as a single top-level Parquet leaf column, preserving any valid
+/// sort prefix before it.
 pub(crate) fn lex_ordering_to_sorting_columns(
     ordering: &LexOrdering,
     input_schema: &Schema,
     writer_schema: &Schema,
+    skip_partition_columns: bool,
 ) -> Result<Vec<SortingColumn>> {
     let parquet_schema = ArrowSchemaConverter::new().convert(writer_schema)?;
     let mut leaf_indices = vec![None; writer_schema.fields().len()];
@@ -92,9 +95,9 @@ pub(crate) fn lex_ordering_to_sorting_columns(
     let mut columns = Vec::with_capacity(ordering.len());
     for sort_expr in ordering {
         match resolve_sorting_column(sort_expr, input_schema, writer_schema, &leaf_indices)? {
-            SortKeyResolution::PartitionColumn => continue,
+            SortKeyResolution::PartitionColumn if skip_partition_columns => continue,
             SortKeyResolution::LeafColumn(column) => columns.push(column),
-            SortKeyResolution::Unrepresentable => break,
+            SortKeyResolution::PartitionColumn | SortKeyResolution::Unrepresentable => break,
         }
     }
     Ok(columns)

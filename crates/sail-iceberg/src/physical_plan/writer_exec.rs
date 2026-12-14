@@ -655,6 +655,10 @@ impl ExecutionPlan for IcebergWriterExec {
             }
 
             let data_files = writer.close().await.map_err(DataFusionError::Execution)?;
+            let referenced_data_file_paths = position_deletes
+                .as_ref()
+                .map(PositionDeleteAccumulator::referenced_data_file_paths)
+                .unwrap_or_default();
             let delete_files = if let Some(position_deletes) = position_deletes {
                 let data_store_ctx = StoreContext::new(data_object_store, &data_location)?;
                 if base_table_context.is_some_and(|base| base.format_version == FormatVersion::V3) {
@@ -688,6 +692,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 table_uri: table_url.to_string(),
                 row_count: total_rows,
                 removed_data_file_paths: removed_data_file_paths.into_iter().collect(),
+                referenced_data_file_paths,
                 skip_empty_commit: action_summary.is_none()
                     && (row_level_mode == Some(RowLevelWriteMode::CopyOnWrite)
                         || (row_level_mode == Some(RowLevelWriteMode::MergeOnRead)

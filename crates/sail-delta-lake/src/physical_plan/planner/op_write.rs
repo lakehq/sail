@@ -24,7 +24,7 @@ use crate::physical_plan::{
     DeltaCommitExec, DeltaDiscoveryExec, DeltaRemoveActionsExec, DeltaScanByAddsExec,
     DeltaWriterExec, DeltaWriterExecOptions,
 };
-use crate::spec::{DeltaOperation, SaveMode};
+use crate::spec::{DeltaOperation, SaveMode, WriteOverwriteScope};
 use crate::table::DeltaSnapshot;
 
 pub async fn build_write_plan(
@@ -72,7 +72,7 @@ async fn build_full_overwrite_plan(
 
     let writer_schema = plan.schema();
     let write_context =
-        ctx.prepare_write_context(&writer_schema, &PhysicalSinkMode::Overwrite, None)?;
+        ctx.prepare_write_context(&input_schema, &PhysicalSinkMode::Overwrite, None)?;
     let writer: Arc<dyn ExecutionPlan> = Arc::new(DeltaWriterExec::new(
         plan,
         ctx.table_url().clone(),
@@ -85,7 +85,6 @@ async fn build_full_overwrite_plan(
         ctx.table_exists(),
         writer_schema,
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?);
 
     // For existing tables, build a remove plan from the active file set and union it with the
@@ -176,9 +175,49 @@ async fn build_overwrite_if_plan(
     )
     .await?;
 
+    let input_schema = input.schema();
     let single_stream_cdf = crate::change_data_feed::enabled(snapshot_state.metadata())
         && !ctx.config().identity_columns_to_track.is_empty();
-    let (aligned_new, aligned_old) = align_schemas_for_union(Arc::clone(&input), old_data_plan)?;
+    let operation_override = Some(DeltaOperation::Write {
+        mode: SaveMode::Overwrite,
+        partition_by: if ctx.partition_columns().is_empty() {
+            None
+        } else {
+            Some(ctx.partition_columns().to_vec())
+        },
+        predicate: predicate_source.clone(),
+        overwrite_scope: Some(WriteOverwriteScope::Partial),
+    });
+    let mut writer_options = DeltaWriterExecOptions::from(ctx.options().clone())
+        .with_generation_expressions(ctx.generation_expressions().clone())
+        .with_identity_columns(ctx.identity_columns().clone());
+    writer_options.change_data_row_tags = single_stream_cdf;
+    let write_context = ctx.prepare_write_context_for_snapshot(
+        Some(&snapshot_state),
+        &input_schema,
+        &PhysicalSinkMode::OverwriteIf {
+            condition: None,
+            source: predicate_source.clone(),
+        },
+        operation_override,
+        single_stream_cdf,
+    )?;
+    let target_schema = write_context.final_schema_ref()?;
+    let session_timezone = ctx
+        .session()
+        .config()
+        .options()
+        .execution
+        .time_zone
+        .as_ref()
+        .map(|tz| tz.as_str());
+
+    let (aligned_new, aligned_old) = align_schemas_for_union(
+        Arc::clone(&input),
+        old_data_plan,
+        target_schema.as_ref(),
+        session_timezone,
+    )?;
     let union_plan = if single_stream_cdf {
         use sail_common_datafusion::datasource::RowLevelOperationType;
 
@@ -194,7 +233,12 @@ async fn build_overwrite_if_plan(
             table_schema.clone(),
         )
         .await?;
-        let (_, deleted) = align_schemas_for_union(aligned_new.clone(), deleted)?;
+        let (_, deleted) = align_schemas_for_union(
+            aligned_new.clone(),
+            deleted,
+            target_schema.as_ref(),
+            session_timezone,
+        )?;
         UnionExec::try_new(vec![
             tag_row_operation(aligned_new, RowLevelOperationType::Insert)?,
             tag_row_operation(aligned_old, RowLevelOperationType::Copy)?,
@@ -205,35 +249,6 @@ async fn build_overwrite_if_plan(
     };
     let union_plan = prepare_delta_writer_input(union_plan, ctx.partition_columns(), sort_order)?;
 
-    let input_schema = input.schema();
-    let operation_override = Some(DeltaOperation::Write {
-        mode: SaveMode::Overwrite,
-        partition_by: if ctx.partition_columns().is_empty() {
-            None
-        } else {
-            Some(ctx.partition_columns().to_vec())
-        },
-        predicate: predicate_source.clone(),
-    });
-    let mut writer_options = DeltaWriterExecOptions::from(ctx.options().clone())
-        .with_generation_expressions(ctx.generation_expressions().clone())
-        .with_identity_columns(ctx.identity_columns().clone());
-    writer_options.change_data_row_tags = single_stream_cdf;
-    let mut write_context = crate::physical_plan::prepare_delta_write_context(
-        ctx.table_url(),
-        Some(snapshot_state.as_ref()),
-        &writer_options,
-        ctx.metadata_configuration(),
-        ctx.partition_columns(),
-        &PhysicalSinkMode::OverwriteIf {
-            condition: None,
-            source: predicate_source.clone(),
-        },
-        ctx.table_exists(),
-        &union_plan.schema(),
-        operation_override,
-    )?;
-    ctx.configure_write_commit(&mut write_context.commit_context);
     let change_data_writer = if crate::change_data_feed::enabled(snapshot_state.metadata())
         && !single_stream_cdf
     {
@@ -250,7 +265,8 @@ async fn build_overwrite_if_plan(
         let deleted = super::change_data::tag_change_rows(deleted, &table_schema, "delete")?;
         let inserted = datafusion::physical_plan::execution_plan::reset_plan_states(input.clone())?;
         let inserted = super::change_data::tag_change_rows(inserted, &input_schema, "insert")?;
-        let (inserted, deleted) = align_schemas_for_union(inserted, deleted)?;
+        let (inserted, deleted) =
+            align_schemas_for_union(inserted, deleted, target_schema.as_ref(), session_timezone)?;
         let changes = UnionExec::try_new(vec![inserted, deleted])?;
         Some(super::change_data::build_change_data_writer(
             ctx,
@@ -275,7 +291,6 @@ async fn build_overwrite_if_plan(
         ctx.table_exists(),
         union_plan.schema(),
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?);
 
     let partition_only = !predicate_requires_stats(&condition_expr, &partition_columns);
@@ -375,6 +390,7 @@ async fn build_old_data_plan(
     let scan_exec = Arc::new(DeltaScanByAddsExec::new(
         Arc::clone(&find_files_exec),
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         table_schema.clone(),
         table_schema.clone(),
@@ -382,7 +398,6 @@ async fn build_old_data_plan(
         None,
         None,
         None,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
 

@@ -155,8 +155,8 @@ def test_sql_view_with_dataframe_parameter_refreshes_table(spark, tables, fmt):
     t = tables(fmt, "id INT")
     t.insert("(1)")
     view = f"param_v_{uuid.uuid4().hex}"
-    spark.sql(f"CREATE TEMPORARY VIEW {view} AS SELECT id FROM {{df}}", df=spark.table(t.name))
     try:
+        spark.sql(f"CREATE TEMPORARY VIEW {view} AS SELECT id FROM {{df}}", df=spark.table(t.name))
         assert rows(spark, f"SELECT * FROM {view}") == [(1,)]
         t.insert("(2)")
         assert rows(spark, f"SELECT * FROM {view}") == [(1,), (2,)]
@@ -861,7 +861,7 @@ def test_delta_cdf_bool_one_pinned_and_empty_options_refresh(spark, tmp_path):
         spark.sql("INSERT INTO t_cdf_pin VALUES (2)")
 
         (
-            spark.read.option("readChangeFeed", "1")
+            spark.read.option("readChangeFeed", "TRUE")
             .option("startingVersion", "1")
             .option("endingVersion", "2")
             .table("t_cdf_pin")

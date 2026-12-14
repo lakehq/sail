@@ -5,6 +5,7 @@ use std::fmt;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
 use futures::future::try_join_all;
+use sail_common_datafusion::error::CommonErrorCause;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStreamWriteState {
@@ -25,6 +26,9 @@ pub trait TaskStreamSink: Send {
     async fn write(&mut self, batches: Vec<Option<RecordBatch>>) -> Result<TaskStreamWriteState>;
     async fn commit(self: Box<Self>) -> Result<()>;
     async fn abort(self: Box<Self>) -> Result<()>;
+    async fn fail(self: Box<Self>, _cause: CommonErrorCause) -> Result<()> {
+        self.abort().await
+    }
 }
 
 /// A physical sink for exactly one channel of the task stream.

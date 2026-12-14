@@ -23,8 +23,10 @@ use datafusion::physical_plan::{
     PlanProperties, ReplaceChildrenOptions, apply_expression_roots,
 };
 use futures::StreamExt;
+use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
+use sail_python_udf::error::PyErrExtractor;
 
 use crate::plan::shuffle_buffer::{Round, ShuffleBuffer};
 use crate::stream::writer::{TaskStreamSink, TaskStreamWriteState, TaskStreamWriter};
@@ -582,7 +584,8 @@ async fn shuffle_write(
             sink.abort().await
         }
         Err(error) => {
-            let _ = sink.abort().await;
+            let cause = CommonErrorCause::new::<PyErrExtractor>(&error);
+            let _ = sink.fail(cause).await;
             Err(error)
         }
     }

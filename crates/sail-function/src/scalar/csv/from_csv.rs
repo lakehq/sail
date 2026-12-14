@@ -7,7 +7,7 @@ use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::*;
 use datafusion::error::{DataFusionError, Result};
-use datafusion_common::{ScalarValue, exec_err, plan_err};
+use datafusion_common::{ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
@@ -154,17 +154,25 @@ impl ScalarUDFImpl for FromCSV {
         &self.signature
     }
 
-    /// The base return type is unknown until arguments are provided
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        // We cannot know the final DataType result without knowing the schema input args
-        Ok(DataType::Struct(Fields::empty()))
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     /// Determines the return type of the function based on the schema string and separator
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let ReturnFieldArgs {
-            scalar_arguments, ..
+            arg_fields,
+            scalar_arguments,
         } = args;
+        let ([csv, _] | [csv, _, _]) = arg_fields else {
+            return plan_err!(
+                "`{}` function requires 2 or 3 arguments, got {}",
+                Self::FROM_CSV_NAME,
+                arg_fields.len()
+            );
+        };
         let schema_str = if let Some(schema) = scalar_arguments.get(1) {
             match schema {
                 Some(ScalarValue::Utf8(Some(s)))
@@ -186,7 +194,7 @@ impl ScalarUDFImpl for FromCSV {
         };
 
         let dt = DataType::Struct(parse_csv_schema(schema_str, &self.session_timezone)?);
-        Ok(Arc::new(Field::new(self.name(), dt, true)))
+        Ok(Arc::new(Field::new(self.name(), dt, csv.is_nullable())))
     }
 
     /// Executes the function with given arguments and produces the resulting array

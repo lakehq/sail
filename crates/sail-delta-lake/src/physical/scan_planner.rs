@@ -368,6 +368,7 @@ pub(crate) async fn plan_delta_scan(
         DeltaScanByAddsExec::new(
             find_files,
             table_url,
+            snapshot.metadata().id().to_string(),
             snapshot.version(),
             stats_source_schema,
             logical_schema.clone(),
@@ -375,7 +376,6 @@ pub(crate) async fn plan_delta_scan(
             scan_projection.clone(),
             limit,
             pushdown_filter,
-            None,
             snapshot.load_config().catalog_managed_commits.clone(),
         )
         .with_output_statistics(output_statistics),
@@ -424,11 +424,11 @@ pub(crate) async fn plan_delta_metadata_aggregate(
     Ok(Arc::new(DeltaScanByAddsExec::new(
         find_files,
         table.log_store().config().location.clone(),
+        snapshot.metadata().id().to_string(),
         snapshot.version(),
         Arc::new(snapshot.schema().clone()),
         Arc::clone(&source.schema),
         config,
-        None,
         None,
         None,
         None,

@@ -86,8 +86,12 @@ impl FlightTransport {
         http.set_nodelay(true);
         let connector = if options.enable_tls {
             http.enforce_http(false);
-            // Match Tonic's provider selection and native trust roots. Do not load certificates
-            // for plaintext cluster connections.
+            // Keep the ring fallback aligned with Tonic until both transports migrate together.
+            #[expect(
+                clippy::allow_attributes,
+                reason = "rustls versions before 0.23.48 do not emit this deprecation"
+            )]
+            #[allow(deprecated)]
             let provider = rustls::crypto::CryptoProvider::get_default()
                 .cloned()
                 .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));

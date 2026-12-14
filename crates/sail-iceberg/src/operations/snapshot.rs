@@ -6,6 +6,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+use sail_common::runtime::HandleExt;
 use serde::{Deserialize, Serialize};
 
 use super::{ActionCommit, Transaction};
@@ -443,6 +444,9 @@ pub struct SnapshotProducer<'a> {
     pub dynamic_partition_overwrite: bool,
     pub snapshot_properties: BTreeMap<String, String>,
     action_summary_properties: crate::operation_metrics::ActionSummaryProperties,
+    commit_target: crate::wap::SnapshotCommitTarget,
+    target_branch_exists: bool,
+    target_branch_retention: SnapshotRetention,
 }
 
 pub(crate) struct PreparedSnapshotCommit {
@@ -519,9 +523,9 @@ impl Drop for CreatedPathCleanup {
         let store_ctx = self.store_ctx.clone();
         let paths = std::mem::take(&mut self.created_paths);
         let external = std::mem::take(&mut self.external_paths);
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn(async move {
+        match store_ctx.runtime_handle() {
+            Ok(runtime) => {
+                runtime.primary().spawn_detached(async move {
                     cleanup_created_paths(&store_ctx, &paths, external).await;
                 });
             }
@@ -608,7 +612,29 @@ impl<'a> SnapshotProducer<'a> {
             dynamic_partition_overwrite: false,
             snapshot_properties: BTreeMap::new(),
             action_summary_properties: Default::default(),
+            commit_target: crate::wap::SnapshotCommitTarget::default(),
+            target_branch_exists: true,
+            target_branch_retention: SnapshotRetention::Branch {
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            },
         }
+    }
+
+    pub(crate) fn with_commit_target(
+        mut self,
+        commit_target: crate::wap::SnapshotCommitTarget,
+        table_meta: Option<&crate::spec::TableMetadata>,
+    ) -> Self {
+        self.target_branch_exists = table_meta
+            .map(|meta| crate::wap::target_branch_exists(meta, &commit_target))
+            .unwrap_or(!self.is_bootstrap);
+        if let Some(branch) = commit_target.branch_name() {
+            self.target_branch_retention = crate::wap::target_branch_retention(table_meta, branch);
+        }
+        self.commit_target = commit_target;
+        self
     }
 
     pub fn with_snapshot_properties(mut self, properties: BTreeMap<String, String>) -> Self {
@@ -746,7 +772,7 @@ impl<'a> SnapshotProducer<'a> {
             .added_delete_files
             .iter()
             .filter(|file| file.is_deletion_vector())
-            .filter_map(|file| file.referenced_data_file.as_ref())
+            .filter_map(|file| file.referenced_data_file.as_deref())
             .collect::<HashSet<_>>();
         let mut output = Vec::new();
         let mut removed = RemovedPositionDeletes::default();
@@ -763,7 +789,7 @@ impl<'a> SnapshotProducer<'a> {
             let removes = |file: &DataFile| {
                 remove_all
                     || (file.content == crate::spec::DataContentType::PositionDeletes
-                        && file.referenced_data_file.as_ref().is_some_and(|path| {
+                        && crate::spec::delete_index::referenced_path(file).is_some_and(|path| {
                             replaced.contains(path) || removed_data_file_paths.contains(path)
                         }))
             };
@@ -1496,35 +1522,43 @@ impl<'a> SnapshotProducer<'a> {
 
         let new_snapshot = snapshot_builder.build()?;
 
-        let updates = vec![
-            TableUpdate::AddSnapshot {
-                snapshot: new_snapshot.clone(),
-            },
-            TableUpdate::SetSnapshotRef {
-                ref_name: MAIN_BRANCH.to_string(),
+        let mut updates = vec![TableUpdate::AddSnapshot {
+            snapshot: new_snapshot.clone(),
+        }];
+        if let Some(branch) = self.commit_target.branch_name() {
+            updates.push(TableUpdate::SetSnapshotRef {
+                ref_name: branch.to_string(),
                 reference: SnapshotReference {
                     snapshot_id: new_snapshot.snapshot_id(),
-                    retention: SnapshotRetention::Branch {
-                        min_snapshots_to_keep: None,
-                        max_snapshot_age_ms: None,
-                        max_ref_age_ms: None,
-                    },
+                    retention: self.target_branch_retention.clone(),
                 },
-            },
-        ];
+            });
+        }
 
-        // For bootstrap mode, expect no existing snapshot (None)
-        // For normal mode, expect the current snapshot ID
-        let expected_snapshot_id = if self.is_bootstrap {
-            None
-        } else {
-            Some(self.tx.snapshot().snapshot_id())
+        let requirements = match &self.commit_target {
+            crate::wap::SnapshotCommitTarget::StageOnly => {
+                let expected_snapshot_id = if self.is_bootstrap {
+                    None
+                } else {
+                    Some(self.tx.snapshot().snapshot_id())
+                };
+                vec![TableRequirement::RefSnapshotIdMatch {
+                    r#ref: MAIN_BRANCH.to_string(),
+                    snapshot_id: expected_snapshot_id,
+                }]
+            }
+            crate::wap::SnapshotCommitTarget::Branch { name: branch, .. } => {
+                let expected_snapshot_id = if self.is_bootstrap || !self.target_branch_exists {
+                    None
+                } else {
+                    Some(self.tx.snapshot().snapshot_id())
+                };
+                vec![TableRequirement::RefSnapshotIdMatch {
+                    r#ref: branch.clone(),
+                    snapshot_id: expected_snapshot_id,
+                }]
+            }
         };
-
-        let requirements = vec![TableRequirement::RefSnapshotIdMatch {
-            r#ref: MAIN_BRANCH.to_string(),
-            snapshot_id: expected_snapshot_id,
-        }];
 
         Ok(ActionCommit::new(updates, requirements))
     }
@@ -2284,6 +2318,21 @@ mod tests {
             let mut targeted = delete_file("data/targeted.parquet", 0);
             targeted.referenced_data_file = Some("data/remove.parquet".to_string());
             writer.add(targeted);
+            let mut bounded_targeted = delete_file("data/bounded_targeted.parquet", 0);
+            bounded_targeted.referenced_data_file = None;
+            let bound = crate::spec::Datum::new(
+                crate::spec::types::PrimitiveType::String,
+                crate::spec::types::values::PrimitiveLiteral::String(
+                    "data/remove.parquet".to_string(),
+                ),
+            );
+            bounded_targeted
+                .lower_bounds
+                .insert(crate::spec::manifest::DELETE_FILE_PATH_ID, bound.clone());
+            bounded_targeted
+                .upper_bounds
+                .insert(crate::spec::manifest::DELETE_FILE_PATH_ID, bound);
+            writer.add(bounded_targeted);
             let mut generic = delete_file("data/generic.parquet", 0);
             generic.referenced_data_file = None;
             writer.add(generic.clone());
@@ -2310,16 +2359,17 @@ mod tests {
                 .await
                 .expect("prune selected deletes");
             assert_eq!(removed.deletion_vectors, 1);
-            assert_eq!(removed.position_delete_files, 1);
+            assert_eq!(removed.position_delete_files, 2);
             assert_eq!(removed.equality_delete_files, 0);
             let manifest = crate::io::load_manifest(&store_ctx, &rewritten[0].manifest_path)
                 .await
                 .expect("rewritten manifest");
             let entries = manifest.entries();
-            assert_eq!(entries.len(), 5);
+            assert_eq!(entries.len(), 6);
             for entry in entries {
                 let file = &entry.data_file;
-                let removed = file.referenced_data_file.as_deref() == Some("data/remove.parquet");
+                let removed =
+                    crate::spec::delete_index::referenced_path(file) == Some("data/remove.parquet");
                 assert_eq!(
                     entry.status,
                     if removed {

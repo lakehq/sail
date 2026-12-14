@@ -28,6 +28,27 @@ pub(crate) struct ExistsRewriter<'s> {
     state: &'s mut PlanResolverState,
 }
 
+/// Pulling up a filter can add a correlation column to a projection below a join.
+/// Refresh the join output before the DataFusion rewriter visits its parent.
+struct PredicatePullUp<'a>(&'a mut PullUpCorrelatedExpr);
+
+impl TreeNodeRewriter for PredicatePullUp<'_> {
+    type Node = LogicalPlan;
+
+    fn f_down(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        self.0.f_down(plan)
+    }
+
+    fn f_up(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let plan = if matches!(plan, LogicalPlan::Join(_)) && !self.0.join_filters.is_empty() {
+            plan.recompute_schema()?
+        } else {
+            plan
+        };
+        self.0.f_up(plan)
+    }
+}
+
 impl<'s> PlanRewriter<'s> for ExistsRewriter<'s> {
     fn new_from_plan(plan: LogicalPlan, state: &'s mut PlanResolverState) -> Self {
         Self { plan, state }
@@ -294,7 +315,7 @@ impl ExistsRewriter<'_> {
         }
         Self::validate_correlated_operators(&query)?;
         let mut pull_up = PullUpCorrelatedExpr::new();
-        let query = query.rewrite(&mut pull_up).data()?;
+        let query = query.rewrite(&mut PredicatePullUp(&mut pull_up)).data()?;
         if !pull_up.can_pull_up {
             return not_impl_err!("projected EXISTS with unsupported correlation");
         }

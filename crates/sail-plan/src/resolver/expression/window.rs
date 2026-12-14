@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, IntervalMonthDayNano};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::WindowFunctionParams;
@@ -384,14 +384,27 @@ impl PlanResolver<'_> {
         expr: spec::Expr,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
-    ) -> PlanResult<ScalarValue> {
+    ) -> PlanResult<(ScalarValue, Option<spec::SparkIntervalMetadata>)> {
         if let spec::Expr::Literal(value) = expr {
-            return self.resolve_literal(value, state);
+            let interval = value.spark_interval_metadata()?;
+            let scalar = self.resolve_literal(value, state)?;
+            return Ok((scalar, interval));
         }
         let resolved = self.resolve_expression(expr, schema, state).await?;
-        if let datafusion_expr::Expr::Literal(scalar, _) = resolved {
-            return Ok(scalar);
+        if let datafusion_expr::Expr::Literal(scalar, metadata) = resolved {
+            let interval = metadata
+                .as_ref()
+                .and_then(|m| m.inner().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY))
+                .map(|value| spec::SparkIntervalMetadata::from_json(value))
+                .transpose()?;
+            return Ok((scalar, interval));
         }
+        let interval = resolved.to_field(schema).ok().and_then(|(_, field)| {
+            field
+                .metadata()
+                .get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                .cloned()
+        });
         // Apply type coercion so that expressions like `CAST(0 AS INTERVAL SECOND)`
         // have compatible types before physical evaluation.
         let context = SimplifyContextBuilder::default()
@@ -403,12 +416,24 @@ impl PlanResolver<'_> {
                 "window boundary must be a constant expression: {e}"
             ))
         })?;
+        let interval = match interval {
+            Some(value) => Some(value),
+            None => coerced.to_field(schema).ok().and_then(|(_, field)| {
+                field
+                    .metadata()
+                    .get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    .cloned()
+            }),
+        }
+        .map(|value| spec::SparkIntervalMetadata::from_json(&value))
+        .transpose()?;
         let evaluator = LiteralEvaluator::new();
-        evaluator.evaluate(&coerced).map_err(|e| {
+        let scalar = evaluator.evaluate(&coerced).map_err(|e| {
             PlanError::invalid(format!(
                 "window boundary must be a constant expression: {e}"
             ))
-        })
+        })?;
+        Ok((scalar, interval))
     }
 
     async fn resolve_window_boundary_offset(
@@ -426,19 +451,19 @@ impl PlanResolver<'_> {
                 Ok(WindowFrameBound::Following(ScalarValue::UInt64(None)))
             }
             spec::WindowFrameBoundary::Preceding(expr) => {
-                let value = self.resolve_window_boundary(*expr, schema, state).await?;
+                let (value, _) = self.resolve_window_boundary(*expr, schema, state).await?;
                 Ok(WindowFrameBound::Preceding(
                     value.cast_to(&DataType::UInt64)?,
                 ))
             }
             spec::WindowFrameBoundary::Following(expr) => {
-                let value = self.resolve_window_boundary(*expr, schema, state).await?;
+                let (value, _) = self.resolve_window_boundary(*expr, schema, state).await?;
                 Ok(WindowFrameBound::Following(
                     value.cast_to(&DataType::UInt64)?,
                 ))
             }
             spec::WindowFrameBoundary::Value(expr) => {
-                let value = self.resolve_window_boundary(*expr, schema, state).await?;
+                let (value, _) = self.resolve_window_boundary(*expr, schema, state).await?;
                 let ScalarValue::Int64(Some(value)) = value.cast_to(&DataType::Int64)? else {
                     return Err(PlanError::invalid("invalid window boundary offset"));
                 };
@@ -483,30 +508,31 @@ impl PlanResolver<'_> {
                 Ok(WindowFrameBound::Following(ScalarValue::Null))
             }
             spec::WindowFrameBoundary::Preceding(expr) => {
-                let value = self.resolve_window_boundary(*expr, schema, state).await?;
+                let (value, interval) = self.resolve_window_boundary(*expr, schema, state).await?;
                 // Cast numeric boundaries to match the ORDER BY type.
                 // Non-numeric boundaries (e.g. INTERVAL for TIMESTAMP ORDER BY) are left as-is
-                // since DataFusion handles interval arithmetic directly.
+                // since DataFusion handles interval arithmetic directly, except an offset
+                // over a DATE (see `date_frame_offset`).
                 let data_type = get_order_by_type()?;
                 let value = if data_type.is_numeric() {
                     value.cast_to(&data_type)?
                 } else {
-                    value
+                    date_frame_offset(value, interval, &data_type)?
                 };
                 Ok(WindowFrameBound::Preceding(value))
             }
             spec::WindowFrameBoundary::Following(expr) => {
-                let value = self.resolve_window_boundary(*expr, schema, state).await?;
+                let (value, interval) = self.resolve_window_boundary(*expr, schema, state).await?;
                 let data_type = get_order_by_type()?;
                 let value = if data_type.is_numeric() {
                     value.cast_to(&data_type)?
                 } else {
-                    value
+                    date_frame_offset(value, interval, &data_type)?
                 };
                 Ok(WindowFrameBound::Following(value))
             }
             spec::WindowFrameBoundary::Value(expr) => {
-                let value = self.resolve_window_boundary(*expr, schema, state).await?;
+                let (value, _) = self.resolve_window_boundary(*expr, schema, state).await?;
                 if value.is_null() {
                     Err(PlanError::invalid("window boundary value cannot be null"))
                 } else {
@@ -531,5 +557,143 @@ impl PlanResolver<'_> {
                 }
             }
         }
+    }
+}
+
+/// Returns the offset of a RANGE frame ordered by a DATE as a calendar interval.
+///
+/// Day-time intervals are microsecond durations and integer offsets are plain numbers, and
+/// DATE has no kernel for either: a frame bound that cannot be computed is taken as the
+/// partition edge, so `RANGE BETWEEN INTERVAL 10 DAYS PRECEDING AND CURRENT ROW` (or
+/// `RANGE BETWEEN 10 PRECEDING AND CURRENT ROW`) counted every earlier row.
+/// DATE +/- a month-day-nano interval of whole days is supported.
+///
+/// As in Spark, a DATE takes an INT number of days or an `INTERVAL DAY`. Other integer types
+/// and day-time intervals (`INTERVAL 24 HOURS`, `INTERVAL '1 0' DAY TO HOUR`) are refused with
+/// `RANGE_FRAME_INVALID_TYPE`. When the interval metadata is unavailable, an offset of whole days
+/// is accepted.
+fn date_frame_offset(
+    value: ScalarValue,
+    interval: Option<spec::SparkIntervalMetadata>,
+    order_by_type: &DataType,
+) -> PlanResult<ScalarValue> {
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+    match (order_by_type, value) {
+        (DataType::Date32, ScalarValue::DurationMicrosecond(micros)) => {
+            let day_field = match interval {
+                Some(spec::SparkIntervalMetadata::DayTime {
+                    start_field: spec::DayTimeIntervalField::Day,
+                    end_field: spec::DayTimeIntervalField::Day,
+                })
+                | None => true,
+                Some(_) => false,
+            };
+            if !day_field {
+                return Err(date_range_frame_invalid_type());
+            }
+            match micros {
+                Some(micros) => match i32::try_from(micros / MICROS_PER_DAY) {
+                    Ok(days) if micros % MICROS_PER_DAY == 0 => Ok(days_interval(days)),
+                    _ => Err(date_range_frame_invalid_type()),
+                },
+                None => Ok(ScalarValue::DurationMicrosecond(None)),
+            }
+        }
+        (DataType::Date32, ScalarValue::Int32(Some(days))) => Ok(days_interval(days)),
+        (DataType::Date32, ScalarValue::Int32(None)) => Ok(ScalarValue::Int32(None)),
+        (DataType::Date32, value) if value.data_type().is_integer() => {
+            Err(date_range_frame_invalid_type())
+        }
+        (_, value) => Ok(value),
+    }
+}
+
+fn days_interval(days: i32) -> ScalarValue {
+    ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, days, 0)))
+}
+
+fn date_range_frame_invalid_type() -> PlanError {
+    PlanError::invalid(
+        "[DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE] The data type \"DATE\" used in the order \
+         specification does not match the data type of the range frame offset: a RANGE frame \
+         over a DATE takes an INT or an INTERVAL DAY.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_date_frame_offset() -> PlanResult<()> {
+        let ten_days = ScalarValue::DurationMicrosecond(Some(10 * 86_400_000_000));
+        assert_eq!(
+            date_frame_offset(ten_days.clone(), None, &DataType::Date32)?,
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 10, 0)))
+        );
+        // Spark refuses an offset smaller than a day over a DATE.
+        let thirty_six_hours = ScalarValue::DurationMicrosecond(Some(36 * 3_600_000_000));
+        assert!(date_frame_offset(thirty_six_hours, None, &DataType::Date32).is_err());
+        // A whole number of days written in hours is refused, as in Spark.
+        let one_day = ScalarValue::DurationMicrosecond(Some(86_400_000_000));
+        let hours = Some(spec::SparkIntervalMetadata::DayTime {
+            start_field: spec::DayTimeIntervalField::Hour,
+            end_field: spec::DayTimeIntervalField::Hour,
+        });
+        assert!(date_frame_offset(one_day.clone(), hours, &DataType::Date32).is_err());
+        let day_to_hour = Some(spec::SparkIntervalMetadata::DayTime {
+            start_field: spec::DayTimeIntervalField::Day,
+            end_field: spec::DayTimeIntervalField::Hour,
+        });
+        assert!(date_frame_offset(one_day.clone(), day_to_hour, &DataType::Date32).is_err());
+        let day = Some(spec::SparkIntervalMetadata::DayTime {
+            start_field: spec::DayTimeIntervalField::Day,
+            end_field: spec::DayTimeIntervalField::Day,
+        });
+        assert_eq!(
+            date_frame_offset(one_day, day, &DataType::Date32)?,
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 1, 0)))
+        );
+        // Typed NULL offsets of valid types are passed through, while invalid types are refused.
+        assert_eq!(
+            date_frame_offset(ScalarValue::Int32(None), None, &DataType::Date32)?,
+            ScalarValue::Int32(None)
+        );
+        assert_eq!(
+            date_frame_offset(
+                ScalarValue::DurationMicrosecond(None),
+                day,
+                &DataType::Date32
+            )?,
+            ScalarValue::DurationMicrosecond(None)
+        );
+        assert!(
+            date_frame_offset(
+                ScalarValue::DurationMicrosecond(None),
+                hours,
+                &DataType::Date32
+            )
+            .is_err()
+        );
+        assert!(date_frame_offset(ScalarValue::Int64(None), None, &DataType::Date32).is_err());
+        // An integer offset is a number of days.
+        assert_eq!(
+            date_frame_offset(ScalarValue::Int32(Some(4)), None, &DataType::Date32)?,
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 4, 0)))
+        );
+        // Spark takes INT, not other integer types.
+        let bigint = ScalarValue::Int64(Some(4));
+        assert!(date_frame_offset(bigint, None, &DataType::Date32).is_err());
+        // Other ORDER BY types keep the duration.
+        let timestamp = DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None);
+        assert_eq!(
+            date_frame_offset(ten_days.clone(), None, &timestamp)?,
+            ten_days
+        );
+        // The DATE bound computed from the offset.
+        let offset = date_frame_offset(ten_days, None, &DataType::Date32)?;
+        let bound = ScalarValue::Date32(Some(19_727)).sub_checked(offset)?;
+        assert_eq!(bound, ScalarValue::Date32(Some(19_717)));
+        Ok(())
     }
 }

@@ -22,6 +22,8 @@ use datafusion_expr::{
     ColumnarValue, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
     HigherOrderUDFImpl, LambdaArgument, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
+use sail_common_datafusion::data_type::equals_structurally_ignore_nullability;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ArrayAggregate {
@@ -106,7 +108,7 @@ impl HigherOrderUDFImpl for ArrayAggregate {
         };
 
         let element = list_element_field(self.name(), list.data_type())?;
-        let acc = Arc::new(Field::new("", zero.data_type().clone(), true));
+        let acc = Arc::new(field_with_type_metadata("", zero, true));
         let merge_params = if self.element_first {
             vec![element, Arc::clone(&acc)]
         } else {
@@ -132,6 +134,10 @@ impl HigherOrderUDFImpl for ArrayAggregate {
             );
         }
 
+        // DataFusion 56's `Expr::HigherOrderFunction::to_field` constructs lambda
+        // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
+        // whereas physical planning keeps `body.return_field()`. Do not copy
+        // `finish.metadata()` here so logical and physical schemas stay identical.
         Ok(Arc::new(Field::new(
             "",
             finish.data_type().clone(),
@@ -228,31 +234,6 @@ fn list_element_field(name: &str, data_type: &DataType) -> Result<FieldRef> {
         | DataType::LargeListView(field)
         | DataType::FixedSizeList(field, _) => Ok(Arc::clone(field)),
         other => plan_err!("{name} expected a list as first argument, got {other}"),
-    }
-}
-
-fn equals_structurally_ignore_nullability(left: &DataType, right: &DataType) -> bool {
-    match (left, right) {
-        (DataType::List(left), DataType::List(right))
-        | (DataType::LargeList(left), DataType::LargeList(right))
-        | (DataType::ListView(left), DataType::ListView(right))
-        | (DataType::LargeListView(left), DataType::LargeListView(right)) => {
-            equals_structurally_ignore_nullability(left.data_type(), right.data_type())
-        }
-        (DataType::FixedSizeList(left, left_size), DataType::FixedSizeList(right, right_size)) => {
-            left_size == right_size
-                && equals_structurally_ignore_nullability(left.data_type(), right.data_type())
-        }
-        (DataType::Struct(left), DataType::Struct(right)) => {
-            left.len() == right.len()
-                && left.iter().zip(right).all(|(left, right)| {
-                    equals_structurally_ignore_nullability(left.data_type(), right.data_type())
-                })
-        }
-        (DataType::Map(left, _), DataType::Map(right, _)) => {
-            equals_structurally_ignore_nullability(left.data_type(), right.data_type())
-        }
-        _ => left == right,
     }
 }
 

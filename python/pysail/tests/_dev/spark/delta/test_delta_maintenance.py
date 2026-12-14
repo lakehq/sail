@@ -586,8 +586,8 @@ def test_maintenance_errors_and_explain_do_not_mutate(spark, maintenance_table):
         spark.sql(f"EXPLAIN EXTENDED {sql}").collect()
     assert _commits(path) == before
     for sql, message in [
-        (f"OPTIMIZE {name} FULL", "not implemented"),
-        (f"OPTIMIZE {name} ZORDER BY (id)", "not implemented"),
+        (f"OPTIMIZE {name} FULL", "not supported on non-liquid-clustered tables"),
+        (f"OPTIMIZE {name} ZORDER BY (part)", "Cannot Z-order by partition column"),
         (f"VACUUM {name} LITE", "FULL mode only"),
         (f"VACUUM {name} RETAIN 1 HOURS RETAIN 2 HOURS", "Duplicate argument"),
         ("VACUUM missing_table", "(?i)(not found|does not exist)"),

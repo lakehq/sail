@@ -10,6 +10,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{
     LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr, RangePartitioning,
 };
+use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{
     Boundedness, CardinalityEffect, EmissionType, reset_plan_states,
@@ -28,13 +29,15 @@ use datafusion::physical_plan::{
 use datafusion_common::{DataFusionError, Result, Statistics, internal_err};
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
+use sail_common_datafusion::session::job::AccessCleanupExec;
 use tokio::sync::OnceCell;
 
+use crate::barrier::BarrierExec;
 use crate::range_sample::{
     RangePartitionResampleExec, RangePartitionSampleExec, RangeSketch, RangeSplit,
 };
 use crate::range_split::RangeSampleOptions;
-use crate::shared_cte::{SharedCteExec, SharedCteScanExec};
+use crate::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec};
 
 type SharedResult<T> = std::result::Result<T, Arc<DataFusionError>>;
 
@@ -477,9 +480,9 @@ async fn repartition_by_sample(
 /// partitions of Spark's `RangePartitioner`, before the plan is executed in this
 /// process. The partitions of a plan cannot change once it runs.
 ///
-/// The sample can read scalar subqueries, whose values a [`ScalarSubqueryExec`] above
-/// the range repartitioning gives when it runs. So such a node runs its subqueries
-/// here first, and is then left out, since it only passes its input through.
+/// The sample can read scalar subqueries or follow [`BarrierExec`] preconditions; nodes
+/// above a range repartitioning run their subqueries and preconditions here first, and
+/// are then left out, since they only pass their input through.
 ///
 /// The sample of a range repartitioning that reads another one is planned with the
 /// partitions asked for of the other one. Its empty partitions add no sampled keys, but
@@ -488,7 +491,113 @@ pub async fn resolve_range_partitions(
     plan: Arc<dyn ExecutionPlan>,
     context: Arc<TaskContext>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    if !plan.exists(|node| Ok(node.is::<RangeRepartitionExec>()))? {
+        return Ok(plan);
+    }
     resolve(plan, context).await
+}
+
+fn collect_direct_cte_references(
+    plan: &Arc<dyn ExecutionPlan>,
+    ctes: &[(Arc<SharedCte>, Arc<dyn ExecutionPlan>)],
+    needed: &mut [bool],
+) -> Result<()> {
+    apply_with_samples(plan, &mut |node| {
+        if let Some(scan) = node.downcast_ref::<SharedCteScanExec>() {
+            for (idx, (cte, _)) in ctes.iter().enumerate() {
+                if Arc::ptr_eq(cte, scan.cte())
+                    && let Some(slot) = needed.get_mut(idx)
+                {
+                    *slot = true;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn transitive_cte_references(
+    plan: &Arc<dyn ExecutionPlan>,
+    ctes: &[(Arc<SharedCte>, Arc<dyn ExecutionPlan>)],
+) -> Result<Vec<bool>> {
+    let mut needed = vec![false; ctes.len()];
+    collect_direct_cte_references(plan, ctes, &mut needed)?;
+    loop {
+        let before = needed.clone();
+        for (idx, (_, cte_plan)) in ctes.iter().enumerate().rev() {
+            if needed.get(idx).copied().unwrap_or(false) {
+                collect_direct_cte_references(cte_plan, ctes, &mut needed)?;
+            }
+        }
+        if needed == before {
+            break;
+        }
+    }
+    Ok(needed)
+}
+
+async fn ensure_ctes_resolved(
+    shared: &SharedCteExec,
+    needed: &[bool],
+    resolved_ctes: &mut [Option<Arc<dyn ExecutionPlan>>],
+    context: &Arc<TaskContext>,
+) -> Result<()> {
+    for (idx, (_, cte_plan)) in shared.ctes().iter().enumerate() {
+        if !needed.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if resolved_ctes.get(idx).is_some_and(Option::is_some) {
+            continue;
+        }
+        let resolved = resolve(Arc::clone(cte_plan), Arc::clone(context)).await?;
+        shared.produce_cte(idx, &resolved, context)?;
+        if let Some(slot) = resolved_ctes.get_mut(idx) {
+            *slot = Some(resolved);
+        }
+    }
+    Ok(())
+}
+
+fn drain_leading_barriers_for_shared_cte<'a>(
+    plan: Arc<dyn ExecutionPlan>,
+    shared: &'a SharedCteExec,
+    resolved_ctes: &'a mut [Option<Arc<dyn ExecutionPlan>>],
+    context: &'a Arc<TaskContext>,
+) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
+    Box::pin(async move {
+        let passthrough_child = if let Some(coop) = plan.downcast_ref::<CooperativeExec>() {
+            Some(Arc::clone(coop.input()))
+        } else {
+            plan.downcast_ref::<AccessCleanupExec>()
+                .map(|cleanup| Arc::clone(cleanup.input()))
+        };
+        if let Some(child) = passthrough_child
+            && child.exists(|node| Ok(node.is::<BarrierExec>()))?
+        {
+            let child =
+                drain_leading_barriers_for_shared_cte(child, shared, resolved_ctes, context)
+                    .await?;
+            return replace_children_if_necessary(plan, vec![child]);
+        }
+        if let Some(barrier) = plan.downcast_ref::<BarrierExec>() {
+            for precondition in barrier.preconditions() {
+                let needed = transitive_cte_references(precondition, shared.ctes())?;
+                ensure_ctes_resolved(shared, &needed, resolved_ctes, context).await?;
+                let precondition = resolve(Arc::clone(precondition), Arc::clone(context)).await?;
+                execute_stream(precondition, Arc::clone(context))?
+                    .try_for_each(|_| futures::future::ready(Ok(())))
+                    .await?;
+            }
+            return drain_leading_barriers_for_shared_cte(
+                Arc::clone(barrier.plan()),
+                shared,
+                resolved_ctes,
+                context,
+            )
+            .await;
+        }
+        Ok(plan)
+    })
 }
 
 fn resolve(
@@ -496,33 +605,70 @@ fn resolve(
     context: Arc<TaskContext>,
 ) -> BoxFuture<'static, Result<Arc<dyn ExecutionPlan>>> {
     Box::pin(async move {
-        if !plan.exists(|node| Ok(node.is::<RangeRepartitionExec>()))? {
+        if !plan.exists(|node| Ok(node.is::<RangeRepartitionExec>() || node.is::<BarrierExec>()))? {
             return Ok(plan);
         }
-        if let Some(scalar) = plan.downcast_ref::<ScalarSubqueryExec>() {
+        if let Some(scalar) = plan.downcast_ref::<ScalarSubqueryExec>()
+            && plan.exists(|node| Ok(node.is::<RangeRepartitionExec>()))?
+        {
             let mut subqueries = vec![];
             for link in scalar.subqueries() {
-                subqueries.push(ScalarSubqueryLink {
-                    plan: resolve(Arc::clone(&link.plan), Arc::clone(&context)).await?,
-                    index: link.index,
-                });
+                if scalar.results().get(link.index).is_none() {
+                    subqueries.push(ScalarSubqueryLink {
+                        plan: resolve(Arc::clone(&link.plan), Arc::clone(&context)).await?,
+                        index: link.index,
+                    });
+                }
             }
             // The node runs the subqueries before its input, so this runs only them.
             let input = Arc::clone(scalar.input());
-            let subqueries = ScalarSubqueryExec::new(
-                Arc::new(EmptyExec::new(input.schema())),
-                subqueries,
-                scalar.results().clone(),
-            );
-            subqueries
-                .execute(0, Arc::clone(&context))?
-                .try_collect::<Vec<_>>()
-                .await?;
+            if !subqueries.is_empty() {
+                let subqueries = ScalarSubqueryExec::new(
+                    Arc::new(EmptyExec::new(input.schema())),
+                    subqueries,
+                    scalar.results().clone(),
+                );
+                subqueries
+                    .execute(0, Arc::clone(&context))?
+                    .try_collect::<Vec<_>>()
+                    .await?;
+            }
             return resolve(input, context).await;
         }
-        // A sample can read the shared CTEs of the node, before the node is executed.
+        if let Some(barrier) = plan.downcast_ref::<BarrierExec>() {
+            for precondition in barrier.preconditions() {
+                let precondition = resolve(Arc::clone(precondition), Arc::clone(&context)).await?;
+                execute_stream(precondition, Arc::clone(&context))?
+                    .try_for_each(|_| futures::future::ready(Ok(())))
+                    .await?;
+            }
+            return resolve(Arc::clone(barrier.plan()), context).await;
+        }
+        // Resolve leading barrier preconditions on a `SharedCteExec`'s input before
+        // resolving post-barrier CTEs (resolving only CTEs transitively referenced by a
+        // precondition first), then resolve all remaining CTEs in topological order before
+        // resolving the post-barrier input so range samples read already-resolved CTEs.
         if let Some(shared) = plan.downcast_ref::<SharedCteExec>() {
-            shared.produce(&context)?;
+            let mut resolved_ctes = vec![None; shared.ctes().len()];
+            let post_barrier_input = drain_leading_barriers_for_shared_cte(
+                Arc::clone(shared.input()),
+                shared,
+                &mut resolved_ctes,
+                &context,
+            )
+            .await?;
+            let all_ctes = vec![true; shared.ctes().len()];
+            ensure_ctes_resolved(shared, &all_ctes, &mut resolved_ctes, &context).await?;
+            let resolved_input = resolve(post_barrier_input, Arc::clone(&context)).await?;
+            let children = std::iter::once(resolved_input)
+                .chain(
+                    resolved_ctes
+                        .into_iter()
+                        .zip(shared.ctes())
+                        .map(|(resolved, (_, orig))| resolved.unwrap_or_else(|| Arc::clone(orig))),
+                )
+                .collect();
+            return replace_children_if_necessary(plan, children);
         }
         let mut children = vec![];
         for child in plan.children() {

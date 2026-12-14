@@ -20,6 +20,7 @@ use datafusion_expr::{
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
 use sail_common::spec::{SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
+use sail_common_datafusion::metadata::{coerced_type_field, field_with_type_metadata};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 
 use crate::scalar::utils::lambda::{evaluate_lambda_rows, scatter_active_rows};
@@ -52,6 +53,35 @@ impl MapZipWith {
 
     pub fn session_timezone(&self) -> &str {
         &self.session_timezone
+    }
+
+    fn zip_lambda_params(&self, left: &FieldRef, right: &FieldRef) -> Result<Vec<FieldRef>> {
+        let (left_key, left_value, _) = map_fields(self.name(), left)?;
+        let (right_key, right_value, _) = map_fields(self.name(), right)?;
+        let key_type = common_map_key_type(
+            self.name(),
+            &left_key,
+            &right_key,
+            self.ansi_mode,
+            &self.session_timezone,
+        )?;
+        let key_field = Arc::new(coerced_type_field(
+            &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
+            &[left_key.as_ref(), right_key.as_ref()],
+        )?);
+        Ok(vec![
+            key_field,
+            Arc::new(field_with_type_metadata(
+                left_value.name(),
+                left_value.as_ref(),
+                true,
+            )),
+            Arc::new(field_with_type_metadata(
+                right_value.name(),
+                right_value.as_ref(),
+                true,
+            )),
+        ])
     }
 }
 
@@ -88,28 +118,9 @@ impl HigherOrderUDFImpl for MapZipWith {
                 ValueOrLambda::Value(left),
                 ValueOrLambda::Value(right),
                 ValueOrLambda::Lambda(_),
-            ] => {
-                let (left_key, left_value, _) = map_fields(self.name(), left)?;
-                let (right_key, right_value, _) = map_fields(self.name(), right)?;
-                let key_type = common_map_key_type(
-                    self.name(),
-                    &left_key,
-                    &right_key,
-                    self.ansi_mode,
-                    &self.session_timezone,
-                )?;
-                Ok(LambdaParametersProgress::Complete(vec![vec![
-                    Arc::new(
-                        left_key
-                            .as_ref()
-                            .clone()
-                            .with_data_type(key_type)
-                            .with_nullable(false),
-                    ),
-                    Arc::new(left_value.as_ref().clone().with_nullable(true)),
-                    Arc::new(right_value.as_ref().clone().with_nullable(true)),
-                ]]))
-            }
+            ] => Ok(LambdaParametersProgress::Complete(vec![
+                self.zip_lambda_params(left, right)?,
+            ])),
             [
                 ValueOrLambda::Value(_),
                 ValueOrLambda::Lambda(None),
@@ -126,29 +137,10 @@ impl HigherOrderUDFImpl for MapZipWith {
                 ValueOrLambda::Lambda(Some(right)),
                 ValueOrLambda::Lambda(_),
             ] => {
-                let (left_key, left_value, _) = map_fields(self.name(), left)?;
-                let (right_key, right_value, _) = map_fields(self.name(), right)?;
-                let key_type = common_map_key_type(
-                    self.name(),
-                    &left_key,
-                    &right_key,
-                    self.ansi_mode,
-                    &self.session_timezone,
-                )?;
                 let dummy = Arc::new(Field::new("", DataType::Null, true));
                 Ok(LambdaParametersProgress::Complete(vec![
                     vec![dummy],
-                    vec![
-                        Arc::new(
-                            left_key
-                                .as_ref()
-                                .clone()
-                                .with_data_type(key_type)
-                                .with_nullable(false),
-                        ),
-                        Arc::new(left_value.as_ref().clone().with_nullable(true)),
-                        Arc::new(right_value.as_ref().clone().with_nullable(true)),
-                    ],
+                    self.zip_lambda_params(left, right)?,
                 ]))
             }
             _ => plan_err!("{} expects map inputs and a lambda", self.name()),
@@ -166,14 +158,20 @@ impl HigherOrderUDFImpl for MapZipWith {
             self.ansi_mode,
             &self.session_timezone,
         )?;
-        let fields = Fields::from(vec![
-            Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
-            Field::new(
-                SAIL_MAP_VALUE_FIELD_NAME,
-                lambda.data_type().clone(),
-                lambda.is_nullable(),
-            ),
-        ]);
+        let key_field = coerced_type_field(
+            &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
+            &[left_key.as_ref(), right_key.as_ref()],
+        )?;
+        // DataFusion 56's `Expr::HigherOrderFunction::to_field` constructs lambda
+        // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
+        // whereas physical planning keeps `body.return_field()`. Do not copy
+        // `lambda.metadata()` here so logical and physical schemas stay identical.
+        let value_field = Field::new(
+            SAIL_MAP_VALUE_FIELD_NAME,
+            lambda.data_type().clone(),
+            lambda.is_nullable(),
+        );
+        let fields = Fields::from(vec![key_field, value_field]);
         Ok(Arc::new(Field::new(
             "",
             DataType::Map(

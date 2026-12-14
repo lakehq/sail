@@ -5,7 +5,7 @@ rank: 1
 
 # Compatibility
 
-Sail supports Arrow data types that is a superset of data types available in Spark SQL.
+Sail supports a broader range of data types through Arrow than Spark SQL offers.
 For more background information, you can refer to the [Data Types](/guide/dataframe/data-types/) guide for the Spark DataFrame API.
 
 The following table shows the SQL type syntax along with the corresponding Spark data types and Arrow data types.
@@ -128,6 +128,11 @@ but they are still supported in Sail. You can work with these types in Python UD
       <td>
         Time32(Second)<br />Time32(Millisecond)<br />Time64(Microsecond)
       </td>
+    </tr>
+    <tr>
+      <td><code>TIME(9)</code></td>
+      <td>-</td>
+      <td>Time64(Nanosecond)</td>
     </tr>
     <tr>
       <td>
@@ -326,11 +331,11 @@ but they are still supported in Sail. You can work with these types in Python UD
 
 1. The SQL string types (except `TEXT`) are mapped to either the Utf8 or LargeUtf8 type in Arrow, depending on the `spark.sql.execution.arrow.useLargeVarTypes` configuration option.
 2. The SQL binary types are mapped to either the Binary or LargeBinary type in Arrow, depending on the `spark.sql.execution.arrow.useLargeVarTypes` configuration option.
-3. The SQL `TIMESTAMP` type can either represent timestamps with local time zone (`TIMESTAMP_LTZ`, the default) or timestamps without time zone (`TIMESTAMP_NTZ`), depending on the `spark.sql.timestampType` configuration option.
-4. For the SQL timestamp types, the optional <code><SyntaxText raw="<p>" /></code> parameter specifies the precision of the timestamp. A number of `0`, `3`, `6`, or `9` represents second, millisecond, microsecond, or nanosecond precision respectively. The default value is `6` (microsecond precision). Note that only the microsecond precision timestamp is compatible with Spark.
-5. For the SQL decimal types, the optional <code><SyntaxText raw="<p>" /></code> and <code><SyntaxText raw="<s>" /></code> parameters specify the precision and scale of the decimal number respectively. The default precision is `10` and the default scale is `0`. The decimal type maps to either Decimal128 or Decimal256 type in Arrow depending on the specified precision.
-6. The SQL `INTERVAL` type is mapped to the Interval(MonthDayNano) Arrow type which has nanosecond precision. **CalendarIntervalType** in Spark has microsecond precision so the supported data range is different.
-7. For the SQL `TIME` type, the optional <code><SyntaxText raw="<p>" /></code> parameter specifies the precision of the time value. Spark 4.0 supports precision `0`, `3`, and `6` (second, millisecond, and microsecond). The default value is `6` (microsecond). The `TIME` type is available in Spark 4.0 and later.
+3. The SQL `TIMESTAMP` type can represent either timestamps with a local time zone (`TIMESTAMP_LTZ`, the default) or timestamps without a time zone (`TIMESTAMP_NTZ`), depending on the `spark.sql.timestampType` configuration option.
+4. For the SQL timestamp types, the optional <code><SyntaxText raw="<p>" /></code> parameter specifies the precision of the timestamp. The values `0`, `3`, `6`, and `9` represent second, millisecond, microsecond, and nanosecond precision, respectively. The default is `6`. Sail supports microsecond timestamps in Spark Connect schemas. Spark 4.3 adds nanosecond timestamp types, which Sail does not accept through Spark Connect.
+5. For the SQL decimal types, the optional <code><SyntaxText raw="<p>" /></code> and <code><SyntaxText raw="<s>" /></code> parameters specify the precision and scale of the decimal number, respectively. The default precision is `10` and the default scale is `0`. The decimal type maps to either Decimal128 or Decimal256 in Arrow, depending on the specified precision.
+6. The SQL `INTERVAL` type is mapped to the Interval(MonthDayNano) Arrow type, which has nanosecond precision. **CalendarIntervalType** in Spark has microsecond precision, so the supported data range is different.
+7. In Sail, the SQL `TIME` type supports precisions `0`, `3`, `6`, and `9` for seconds, milliseconds, microseconds, and nanoseconds, respectively. The default is `6`. PySpark exposes **TimeType** starting in Spark 4.1. To collect time values as Python rows through Spark Connect, cast them to `TIME(6)` first.
 
 <script setup>
 import SyntaxText from "@theme/components/SyntaxText.vue";

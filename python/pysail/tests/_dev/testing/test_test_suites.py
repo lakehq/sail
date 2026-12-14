@@ -105,6 +105,8 @@ def test_inferred_integration_marker_is_available_to_pytest_filter(suite_tests):
         ("spark/test_tpch.py", "benchmark"),
         ("spark/test_tpcds.py", "benchmark"),
         ("spark/test_clickbench.py", "benchmark"),
+        ("spark/tpch/test_tpch_sf100_plan.py", "tpch"),
+        ("spark/tpcds/test_tpcds_sf100_plan.py", "tpcds"),
         ("utils/test_proxy.py", "default"),
     ],
 )

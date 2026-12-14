@@ -93,6 +93,17 @@ pub(crate) struct QueueLimit {
     pub stall_timeout: Duration,
 }
 
+/// How the writer of a task ended its queues.
+#[derive(Debug, Clone)]
+enum QueueEnd<E> {
+    Finished,
+    Aborted(Option<E>),
+}
+
+/// Returned to readers when the writer ended without calling [`QueueWriter::finish`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueueAborted<E>(pub Option<E>);
+
 /// Creates the queues for one writer, and one reader for each queue. Each channel
 /// of the writer has the given number of queues, which all get the items that are
 /// written to the channel. The readers are returned in the order of the channels.
@@ -112,12 +123,12 @@ pub(crate) struct QueueLimit {
 /// and the write still has to wait.
 ///
 /// `size` returns the size of an item in bytes.
-pub(crate) fn task_queues<T>(
+pub(crate) fn task_queues<T, E>(
     channels: &[usize],
     limit: Option<QueueLimit>,
     memory: Arc<StreamMemory>,
     size: fn(&T) -> usize,
-) -> (QueueWriter<T>, Vec<QueueReader<T>>) {
+) -> (QueueWriter<T, E>, Vec<QueueReader<T, E>>) {
     let mut queues = 0;
     let channels = channels
         .iter()
@@ -140,7 +151,7 @@ pub(crate) fn task_queues<T>(
         waiting_readers: 0,
         taken: 0,
         writer: None,
-        ended: false,
+        end: None,
         limit,
     };
     let shared = Arc::new(Shared {
@@ -151,6 +162,7 @@ pub(crate) fn task_queues<T>(
         .map(|index| QueueReader {
             shared: shared.clone(),
             index,
+            done: false,
         })
         .collect();
     let writer = QueueWriter {
@@ -158,24 +170,25 @@ pub(crate) fn task_queues<T>(
         shared,
         channels,
         size,
+        end: None,
         wakers: vec![],
     };
     (writer, readers)
 }
 
-struct Shared<T> {
-    state: Mutex<State<T>>,
+struct Shared<T, E> {
+    state: Mutex<State<T, E>>,
     memory: Arc<StreamMemory>,
 }
 
-impl<T> Shared<T> {
-    fn lock(&self) -> MutexGuard<'_, State<T>> {
+impl<T, E> Shared<T, E> {
+    fn lock(&self) -> MutexGuard<'_, State<T, E>> {
         // The state is consistent whenever the lock is released.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-struct State<T> {
+struct State<T, E> {
     queues: Vec<Queue<T>>,
     /// The bytes of the items in all queues.
     bytes: usize,
@@ -187,8 +200,8 @@ struct State<T> {
     taken: u64,
     /// The writer if it waits for the readers.
     writer: Option<Waker>,
-    /// Whether the writer has finished or has been dropped.
-    ended: bool,
+    /// How the writer ended, or `None` while the writer is open.
+    end: Option<QueueEnd<E>>,
     limit: Option<QueueLimit>,
 }
 
@@ -212,7 +225,7 @@ impl<T> Item<T> {
     }
 }
 
-impl<T> State<T> {
+impl<T, E> State<T, E> {
     /// Whether a write with bytes has to wait. This is the only place that decides it,
     /// for the writer and for the readers that look for a writer to wake up.
     fn is_full(&self, memory: &StreamMemory) -> bool {
@@ -262,20 +275,22 @@ enum Admission {
     },
 }
 
-/// The writer of all queues of a task. The readers get the items that remain in
-/// their queues, followed by the end, once the writer has finished or has been
-/// dropped.
-pub(crate) struct QueueWriter<T> {
-    shared: Arc<Shared<T>>,
+/// The writer of all queues of a task. When [`Self::finish`] is called, readers
+/// receive the items remaining in their queues followed by `None`. When
+/// [`Self::abort`] is called or the writer is dropped without [`Self::finish`],
+/// unread items are freed immediately and readers receive [`QueueAborted`].
+pub(crate) struct QueueWriter<T, E = ()> {
+    shared: Arc<Shared<T, E>>,
     /// The queues of each channel.
     channels: Vec<Range<usize>>,
     size: fn(&T) -> usize,
     stall_timeout: Duration,
+    end: Option<QueueEnd<E>>,
     /// The readers to wake up after a write, kept here to reuse the allocation.
     wakers: Vec<Waker>,
 }
 
-impl<T: Clone> QueueWriter<T> {
+impl<T: Clone, E> QueueWriter<T, E> {
     /// Adds at most one item to the queues of each channel, after waiting for the
     /// readers as described in [`task_queues`]. Either all items are added or none
     /// of them, so nothing is added if the returned future is dropped before it
@@ -394,24 +409,39 @@ impl<T: Clone> QueueWriter<T> {
         }
         stalled
     }
+}
 
+impl<T, E> QueueWriter<T, E> {
     /// Returns how long the writer waits for its readers while none of them takes
     /// anything, before it checks whether one of them waits for the writer in turn.
     pub(crate) fn stall_timeout(&self) -> Duration {
         self.stall_timeout
     }
 
-    /// Ends the queues, which is the same as dropping the writer.
-    pub(crate) fn finish(self) {}
+    /// Marks the queues as cleanly completed, leaving buffered items for readers.
+    pub(crate) fn finish(mut self) {
+        self.end = Some(QueueEnd::Finished);
+    }
+
+    /// Marks the queues as aborted, draining unread items and notifying readers.
+    pub(crate) fn abort(mut self, error: Option<E>) {
+        self.end = Some(QueueEnd::Aborted(error));
+    }
 }
 
-impl<T> Drop for QueueWriter<T> {
-    /// Ends the queues. The items stay for their readers, since a reader may as
-    /// well have taken them before the writer was dropped.
+impl<T, E> Drop for QueueWriter<T, E> {
     fn drop(&mut self) {
+        let end = self.end.take().unwrap_or(QueueEnd::Aborted(None));
+        let mut dropped_items = Vec::new();
         let mut guard = self.shared.lock();
         let state = &mut *guard;
-        state.ended = true;
+        if matches!(&end, QueueEnd::Aborted(_)) {
+            for queue in state.queues.iter_mut() {
+                dropped_items.extend(queue.items.drain(..));
+            }
+            state.bytes = 0;
+        }
+        state.end = Some(end);
         state.writer = None;
         for queue in state.queues.iter_mut() {
             self.wakers.extend(queue.reader.take());
@@ -419,6 +449,7 @@ impl<T> Drop for QueueWriter<T> {
         state.waiting_readers = 0;
         debug_assert!(state.is_consistent());
         drop(guard);
+        drop(dropped_items);
         for waker in self.wakers.drain(..) {
             waker.wake();
         }
@@ -426,21 +457,33 @@ impl<T> Drop for QueueWriter<T> {
 }
 
 /// The reader of one queue. It is a stream of the items in the queue, which ends
-/// when the writer has finished or has been dropped. The queue is closed when the
-/// reader is dropped.
-pub(crate) struct QueueReader<T> {
-    shared: Arc<Shared<T>>,
+/// cleanly when [`QueueWriter::finish`] was called or yields [`QueueAborted`] if
+/// the writer aborted or was dropped without finishing. The queue is closed when
+/// the reader is dropped.
+pub(crate) struct QueueReader<T, E = ()> {
+    shared: Arc<Shared<T, E>>,
     index: usize,
+    done: bool,
 }
 
-impl<T> Stream for QueueReader<T> {
-    type Item = T;
+impl<T, E: Clone> Stream for QueueReader<T, E> {
+    type Item = Result<T, QueueAborted<E>>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let memory = &self.shared.memory;
-        let mut guard = self.shared.lock();
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        let memory = &this.shared.memory;
+        let mut guard = this.shared.lock();
         let state = &mut *guard;
-        let queue = &mut state.queues[self.index];
+        if let Some(QueueEnd::Aborted(error)) = &state.end {
+            let error = error.clone();
+            drop(guard);
+            this.done = true;
+            return Poll::Ready(Some(Err(QueueAborted(error))));
+        }
+        let queue = &mut state.queues[this.index];
         if let Some(item) = queue.items.pop_front() {
             state.bytes -= item.bytes();
             state.taken = state.taken.wrapping_add(1);
@@ -456,9 +499,11 @@ impl<T> Stream for QueueReader<T> {
             if let Some(writer) = writer {
                 writer.wake();
             }
-            return Poll::Ready(Some(item.value));
+            return Poll::Ready(Some(Ok(item.value)));
         }
-        if state.ended {
+        if matches!(state.end, Some(QueueEnd::Finished)) {
+            drop(guard);
+            this.done = true;
             return Poll::Ready(None);
         }
         if queue.reader.is_none() {
@@ -475,7 +520,7 @@ impl<T> Stream for QueueReader<T> {
     }
 }
 
-impl<T> Drop for QueueReader<T> {
+impl<T, E> Drop for QueueReader<T, E> {
     fn drop(&mut self) {
         let mut guard = self.shared.lock();
         let state = &mut *guard;
@@ -503,7 +548,7 @@ mod tests {
     use std::pin::pin;
 
     use futures::task::ArcWake;
-    use futures::{FutureExt, StreamExt, poll};
+    use futures::{FutureExt, StreamExt, TryStreamExt, poll};
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
     use tokio::time::Instant;
@@ -546,13 +591,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), future).await
     }
 
-    fn write_now<T: Clone>(writer: &mut QueueWriter<T>, items: Vec<Option<T>>) {
+    fn write_now<T: Clone, E>(writer: &mut QueueWriter<T, E>, items: Vec<Option<T>>) {
         let outcome = writer.write(items).now_or_never();
         assert_eq!(outcome, Some(QueueWrite::Queued));
     }
 
-    async fn read_all<T>(reader: QueueReader<T>) -> Vec<T> {
-        reader.collect().await
+    async fn read_all<T>(reader: QueueReader<T>) -> Result<Vec<T>, QueueAborted<()>> {
+        reader.try_collect().await
     }
 
     /// Counts how many times a waker is notified.
@@ -579,14 +624,14 @@ mod tests {
             let mut write = pin!(writer.write(vec![Some(1), None]));
             assert!(poll!(&mut write).is_pending());
             // Any reader can make room for the writer.
-            assert_eq!(readers[1].next().await, Some(1));
+            assert_eq!(readers[1].next().await, Some(Ok(1)));
             assert_eq!(soon(write).await?, QueueWrite::Queued);
         }
         // The queues have four bytes again.
         {
             let mut write = pin!(writer.write(vec![None, Some(2)]));
             assert!(poll!(&mut write).is_pending());
-            assert_eq!(readers[0].next().await, Some(3));
+            assert_eq!(readers[0].next().await, Some(Ok(3)));
             assert_eq!(soon(write).await?, QueueWrite::Queued);
         }
 
@@ -597,7 +642,7 @@ mod tests {
         {
             let mut write = pin!(writer.write(vec![Some(3), Some(1)]));
             assert!(poll!(&mut write).is_pending());
-            assert_eq!(readers[1].next().await, Some(1));
+            assert_eq!(readers[1].next().await, Some(Ok(1)));
             assert_eq!(soon(write).await?, QueueWrite::Queued);
         }
         Ok(())
@@ -610,14 +655,14 @@ mod tests {
         {
             let mut write = pin!(writer.write(vec![Some(5), Some(5)]));
             assert!(poll!(&mut write).is_pending());
-            assert_eq!(readers[0].next().await, Some(1));
+            assert_eq!(readers[0].next().await, Some(Ok(1)));
             assert!(poll!(&mut write).is_pending());
-            assert_eq!(readers[1].next().await, Some(1));
+            assert_eq!(readers[1].next().await, Some(Ok(1)));
             // A write into empty queues never waits, whatever its size.
             assert_eq!(soon(write).await?, QueueWrite::Queued);
         }
-        assert_eq!(readers[0].next().await, Some(5));
-        assert_eq!(readers[1].next().await, Some(5));
+        assert_eq!(readers[0].next().await, Some(Ok(5)));
+        assert_eq!(readers[1].next().await, Some(Ok(5)));
         write_now(&mut writer, vec![Some(100), None]);
         Ok(())
     }
@@ -632,7 +677,7 @@ mod tests {
         assert!(poll!(readers[1].next()).is_pending());
         assert!(poll!(&mut write).is_pending());
         // Only the reader that has items lets the writer continue.
-        assert_eq!(readers[0].next().await, Some(0));
+        assert_eq!(readers[0].next().await, Some(Ok(0)));
         assert_eq!(soon(write).await?, QueueWrite::Queued);
         Ok(())
     }
@@ -645,7 +690,7 @@ mod tests {
         }
         writer.finish();
         for reader in readers {
-            assert_eq!(read_all(reader).await, (0..100).collect::<Vec<_>>());
+            assert_eq!(read_all(reader).await, Ok((0..100).collect::<Vec<_>>()));
         }
     }
 
@@ -662,7 +707,7 @@ mod tests {
             let mut write = pin!(writer.write(vec![Some(4), None, None]));
             assert!(write.as_mut().poll(&mut cx).is_pending());
             assert_eq!(wakes.count(), 0);
-            assert_eq!(readers[1].next().await, Some(1));
+            assert_eq!(readers[1].next().await, Some(Ok(1)));
             assert_eq!(wakes.count(), 1);
             let outcome = write.as_mut().poll(&mut cx);
             assert_eq!(outcome, Poll::Ready(QueueWrite::Queued));
@@ -671,9 +716,9 @@ mod tests {
         // The writer is not notified while the queues are still at the limit.
         let mut write = pin!(writer.write(vec![Some(4), None, None]));
         assert!(write.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(readers[2].next().await, Some(1));
+        assert_eq!(readers[2].next().await, Some(Ok(1)));
         assert_eq!(wakes.count(), 1);
-        assert_eq!(readers[0].next().await, Some(3));
+        assert_eq!(readers[0].next().await, Some(Ok(3)));
         assert_eq!(wakes.count(), 2);
         assert_eq!(soon(write).await?, QueueWrite::Queued);
         Ok(())
@@ -737,38 +782,65 @@ mod tests {
         assert!(!waiting.is_finished());
         writer.finish();
         // The reader that waits for an item sees the end.
-        assert_eq!(soon(waiting).await??, Vec::<usize>::new());
+        assert_eq!(soon(waiting).await??, Ok(Vec::<usize>::new()));
         let mut readers = readers.into_iter();
-        assert_eq!(read_all(readers.next().ok_or("no reader")?).await, [0, 1]);
+        assert_eq!(
+            read_all(readers.next().ok_or("no reader")?).await,
+            Ok(vec![0, 1])
+        );
         let mut reader = readers.next().ok_or("no reader")?;
-        assert_eq!(reader.next().await, Some(0));
+        assert_eq!(reader.next().await, Some(Ok(0)));
         assert_eq!(reader.next().await, None);
         assert_eq!(reader.next().await, None);
         Ok(())
     }
 
     #[tokio::test]
-    async fn dropped_writer_leaves_the_items_to_the_readers() -> TestResult {
-        let (mut writer, mut readers) = strict_queues(2, Some(8), one);
-        let item = Arc::new(0);
-        let data = Arc::downgrade(&item);
-        let items = vec![Some(item), None];
-        assert_eq!(writer.write(items).await, QueueWrite::Queued);
-        let items = vec![Some(Arc::new(1)), None];
-        assert_eq!(writer.write(items).await, QueueWrite::Queued);
-        let waiting = readers.split_off(1);
-        let waiting = tokio::spawn(read_all(waiting.into_iter().next().ok_or("no reader")?));
-        tokio::task::yield_now().await;
-        assert!(!waiting.is_finished());
-        drop(writer);
-        // The reader that waits for an item sees the end.
-        assert!(soon(waiting).await??.is_empty());
-        // The other reader gets its items first.
-        assert_eq!(data.strong_count(), 1);
-        assert_eq!(readers[0].next().await.as_deref(), Some(&0));
-        assert_eq!(data.strong_count(), 0);
-        assert_eq!(readers[0].next().await.as_deref(), Some(&1));
-        assert!(readers[0].next().await.is_none());
+    async fn dropped_or_aborted_writer_fails_readers_and_frees_memory() -> TestResult {
+        fn arc_bytes(item: &Arc<usize>) -> usize {
+            **item
+        }
+
+        type TestQueue = (
+            QueueWriter<Arc<usize>, &'static str>,
+            Vec<QueueReader<Arc<usize>, &'static str>>,
+        );
+
+        for explicit_cause in [None, Some("producer failed")] {
+            let memory = Arc::new(StreamMemory::new(usize::MAX));
+            let (mut writer, mut readers): TestQueue =
+                task_queues(&[2, 1], None, memory.clone(), arc_bytes);
+            let item = Arc::new(64);
+            let data = Arc::downgrade(&item);
+            assert_eq!(
+                writer.write(vec![Some(item), None]).await,
+                QueueWrite::Queued
+            );
+            assert_eq!(memory.used(), 64);
+
+            let waiting_reader = readers.pop().ok_or("missing waiting reader")?;
+            let waiting = tokio::spawn(async move { waiting_reader.collect::<Vec<_>>().await });
+            tokio::task::yield_now().await;
+            assert!(!waiting.is_finished());
+
+            match explicit_cause {
+                Some(cause) => writer.abort(Some(cause)),
+                None => drop(writer),
+            }
+            // Memory and item references are freed immediately without waiting for readers.
+            assert_eq!(memory.used(), 0);
+            assert_eq!(data.strong_count(), 0);
+
+            // Both active waiting readers and not-yet-polled readers receive `QueueAborted` then `None`.
+            assert_eq!(
+                soon(waiting).await??,
+                vec![Err(QueueAborted(explicit_cause))]
+            );
+            for mut reader in readers {
+                assert_eq!(reader.next().await, Some(Err(QueueAborted(explicit_cause))));
+                assert_eq!(reader.next().await, None);
+            }
+        }
         Ok(())
     }
 
@@ -780,12 +852,12 @@ mod tests {
             let mut write = pin!(writer.write(vec![Some(1), Some(1)]));
             assert!(poll!(&mut write).is_pending());
         }
-        assert_eq!(readers[0].next().await, Some(0));
+        assert_eq!(readers[0].next().await, Some(Ok(0)));
         // The writer can be used for other writes afterwards.
         write_now(&mut writer, vec![Some(2), None]);
         writer.finish();
         let items = futures::future::join_all(readers.into_iter().map(read_all)).await;
-        assert_eq!(items, [vec![2], vec![0]]);
+        assert_eq!(items, [Ok(vec![2]), Ok(vec![0])]);
     }
 
     #[tokio::test]
@@ -803,13 +875,13 @@ mod tests {
         assert_eq!(wakes.count(), 1);
         write_now(&mut writer, vec![Some(2), None]);
         assert_eq!(wakes.count(), 1);
-        assert_eq!(readers[0].next().await, Some(1));
-        assert_eq!(readers[0].next().await, Some(2));
+        assert_eq!(readers[0].next().await, Some(Ok(1)));
+        assert_eq!(readers[0].next().await, Some(Ok(2)));
         assert!(readers[0].poll_next_unpin(&mut cx).is_pending());
         writer.finish();
         assert_eq!(wakes.count(), 2);
         assert_eq!(readers[0].next().await, None);
-        assert_eq!(readers[1].next().await, Some(0));
+        assert_eq!(readers[1].next().await, Some(Ok(0)));
     }
 
     #[tokio::test]
@@ -827,7 +899,7 @@ mod tests {
         }
         writer.finish();
         for (reader, expected) in readers.into_iter().zip(expected) {
-            assert_eq!(read_all(reader).await, expected);
+            assert_eq!(read_all(reader).await, Ok(expected));
         }
     }
 
@@ -865,10 +937,12 @@ mod tests {
     async fn writer_continues_when_another_task_releases_the_memory_of_the_process() -> TestResult {
         let memory = Arc::new(StreamMemory::new(100));
         // The queue of another writer takes all the memory.
-        let (mut other, mut others) = task_queues(&[1], None, memory.clone(), value);
+        let (mut other, mut others): (QueueWriter<usize>, _) =
+            task_queues(&[1], None, memory.clone(), value);
         write_now(&mut other, vec![Some(100)]);
         let limit = limit(1);
-        let (mut writer, mut readers) = task_queues(&[1, 1], limit, memory.clone(), one);
+        let (mut writer, mut readers): (QueueWriter<usize>, _) =
+            task_queues(&[1, 1], limit, memory.clone(), one);
         write_now(&mut writer, vec![Some(0), None]);
         // The second reader waits for an item while the first reader takes nothing.
         assert!(poll!(readers[1].next()).is_pending());
@@ -881,14 +955,15 @@ mod tests {
         assert!(!write.is_finished());
         // The writer is notified when the reader of the other task takes its item,
         // and continues although its own readers have not taken anything.
-        assert_eq!(others[0].next().await, Some(100));
+        assert_eq!(others[0].next().await, Some(Ok(100)));
         assert_eq!(memory.used(), 1);
         let (mut writer, outcome) = write.await?;
         assert_eq!(outcome, QueueWrite::Queued);
         assert!(start.elapsed() < STALL_TIMEOUT);
 
         // The writer waits again when the process is short of memory.
-        let (mut other, _others) = task_queues(&[1], None, memory.clone(), value);
+        let (mut other, _others): (QueueWriter<usize>, _) =
+            task_queues(&[1], None, memory.clone(), value);
         write_now(&mut other, vec![Some(100)]);
         assert!(writer.write(vec![Some(2), None]).now_or_never().is_none());
         Ok(())
@@ -908,7 +983,7 @@ mod tests {
         let slow = tokio::spawn(async move {
             tokio::time::sleep(STALL_TIMEOUT / 4).await;
             for reader in readers.iter_mut() {
-                assert_eq!(reader.next().await, Some(0));
+                assert_eq!(reader.next().await, Some(Ok(0)));
                 tokio::time::sleep(STALL_TIMEOUT * 2 / 3).await;
             }
             readers
@@ -917,7 +992,7 @@ mod tests {
         items.push(Some(1));
         assert_eq!(writer.write(items).await, QueueWrite::Queued);
         assert!(start.elapsed() >= 6 * STALL_TIMEOUT);
-        assert_eq!(waiting[0].next().await, Some(1));
+        assert_eq!(waiting[0].next().await, Some(Ok(1)));
         assert!(slow.await.is_ok());
     }
 
@@ -925,7 +1000,8 @@ mod tests {
     async fn write_never_waits_while_the_process_has_memory() {
         let memory = Arc::new(StreamMemory::new(usize::MAX));
         let limit = limit(1);
-        let (mut writer, readers) = task_queues(&[1, 1], limit, memory.clone(), value);
+        let (mut writer, readers): (QueueWriter<usize>, _) =
+            task_queues(&[1, 1], limit, memory.clone(), value);
         // The queues have far more bytes than the writer can always add.
         for _ in 0..1000 {
             write_now(&mut writer, vec![Some(3), Some(4)]);
@@ -938,7 +1014,8 @@ mod tests {
     #[tokio::test]
     async fn write_waits_only_for_the_bytes_above_the_ceiling() -> TestResult {
         let memory = Arc::new(StreamMemory::new(100));
-        let (mut writer, mut readers) = task_queues(&[1], limit(2), memory, value);
+        let (mut writer, mut readers): (QueueWriter<usize>, _) =
+            task_queues(&[1], limit(2), memory, value);
         for _ in 0..10 {
             write_now(&mut writer, vec![Some(10)]);
         }
@@ -947,7 +1024,7 @@ mod tests {
             assert!(poll!(&mut write).is_pending());
             // The queue is below the ceiling again, though far above the two
             // bytes that the writer can always add.
-            assert_eq!(readers[0].next().await, Some(10));
+            assert_eq!(readers[0].next().await, Some(Ok(10)));
             assert_eq!(soon(write).await?, QueueWrite::Queued);
         }
         Ok(())
@@ -957,12 +1034,14 @@ mod tests {
     async fn write_waits_at_the_ceiling_only_above_its_limit() -> TestResult {
         let memory = Arc::new(StreamMemory::new(100));
         // The queue of another writer takes all the memory.
-        let (mut other, mut others) = task_queues(&[1], None, memory.clone(), value);
+        let (mut other, mut others): (QueueWriter<usize>, _) =
+            task_queues(&[1], None, memory.clone(), value);
         write_now(&mut other, vec![Some(100)]);
         assert_eq!(memory.used(), 100);
 
         let limit = limit(3);
-        let (mut writer, mut readers) = task_queues(&[1], limit, memory.clone(), one);
+        let (mut writer, mut readers): (QueueWriter<usize>, _) =
+            task_queues(&[1], limit, memory.clone(), one);
         for i in 0..3 {
             write_now(&mut writer, vec![Some(i)]);
         }
@@ -973,25 +1052,25 @@ mod tests {
             let mut write = pin!(writer.write(vec![Some(3)]));
             assert!(write.as_mut().poll(&mut cx).is_pending());
             // The reader of the writer lets it continue.
-            assert_eq!(readers[0].next().await, Some(0));
+            assert_eq!(readers[0].next().await, Some(Ok(0)));
             assert_eq!(wakes.count(), 1);
             let outcome = write.as_mut().poll(&mut cx);
             assert_eq!(outcome, Poll::Ready(QueueWrite::Queued));
         }
 
         // The writer adds far more than three items while the process has memory.
-        assert_eq!(others[0].next().await, Some(100));
+        assert_eq!(others[0].next().await, Some(Ok(100)));
         for i in 4..10 {
             write_now(&mut writer, vec![Some(i)]);
         }
         write_now(&mut other, vec![Some(100)]);
         let mut write = pin!(writer.write(vec![Some(10)]));
         assert!(write.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(readers[0].next().await, Some(1));
+        assert_eq!(readers[0].next().await, Some(Ok(1)));
         assert_eq!(wakes.count(), 1);
         // The writer is notified when the other queue is taken, whatever its own
         // queue holds then.
-        assert_eq!(others[0].next().await, Some(100));
+        assert_eq!(others[0].next().await, Some(Ok(100)));
         assert_eq!(memory.used(), 8);
         assert_eq!(wakes.count(), 2);
         assert_eq!(soon(write).await?, QueueWrite::Queued);
@@ -1002,18 +1081,19 @@ mod tests {
     async fn item_counts_for_the_memory_until_it_is_gone() {
         // The items count whether or not the writer ever waits.
         let memory = Arc::new(StreamMemory::new(usize::MAX));
-        let (mut writer, mut readers) = task_queues(&[1, 1, 1], None, memory.clone(), value);
+        let (mut writer, mut readers): (QueueWriter<usize>, _) =
+            task_queues(&[1, 1, 1], None, memory.clone(), value);
         write_now(&mut writer, vec![Some(2), Some(30), Some(500)]);
         write_now(&mut writer, vec![Some(7), None, Some(9000)]);
         assert_eq!(memory.used(), 9539);
         // Each item counts on its own, whichever write it came with.
-        assert_eq!(readers[0].next().await, Some(2));
+        assert_eq!(readers[0].next().await, Some(Ok(2)));
         assert_eq!(memory.used(), 9537);
-        assert_eq!(readers[2].next().await, Some(500));
+        assert_eq!(readers[2].next().await, Some(Ok(500)));
         assert_eq!(memory.used(), 9037);
         write_now(&mut writer, vec![Some(0), Some(1), None]);
         assert_eq!(memory.used(), 9038);
-        drop(writer);
+        writer.finish();
         assert_eq!(memory.used(), 9038);
         drop(readers.remove(2));
         assert_eq!(memory.used(), 38);
@@ -1024,17 +1104,18 @@ mod tests {
     #[tokio::test]
     async fn item_counts_once_for_all_queues_of_its_channel() {
         let memory = Arc::new(StreamMemory::new(usize::MAX));
-        let (mut writer, mut readers) = task_queues(&[3, 1], None, memory.clone(), value);
+        let (mut writer, mut readers): (QueueWriter<usize>, _) =
+            task_queues(&[3, 1], None, memory.clone(), value);
         write_now(&mut writer, vec![Some(100), Some(1)]);
         write_now(&mut writer, vec![Some(20), None]);
         assert_eq!(memory.used(), 121);
         // The queues of a channel have the same data, which stays in memory
         // until the last one of them is taken or its reader is gone.
-        assert_eq!(readers[0].next().await, Some(100));
-        assert_eq!(readers[1].next().await, Some(100));
-        assert_eq!(readers[0].next().await, Some(20));
+        assert_eq!(readers[0].next().await, Some(Ok(100)));
+        assert_eq!(readers[1].next().await, Some(Ok(100)));
+        assert_eq!(readers[0].next().await, Some(Ok(20)));
         assert_eq!(memory.used(), 121);
-        assert_eq!(readers[2].next().await, Some(100));
+        assert_eq!(readers[2].next().await, Some(Ok(100)));
         assert_eq!(memory.used(), 21);
         drop(readers.remove(1));
         assert_eq!(memory.used(), 21);
@@ -1042,7 +1123,7 @@ mod tests {
         assert_eq!(memory.used(), 1);
         // An item only counts for the queues that it is added to.
         write_now(&mut writer, vec![Some(3), None]);
-        assert_eq!(readers[0].next().await, Some(3));
+        assert_eq!(readers[0].next().await, Some(Ok(3)));
         assert_eq!(memory.used(), 1);
         drop(readers);
         assert_eq!(memory.used(), 0);
@@ -1051,14 +1132,15 @@ mod tests {
     #[tokio::test]
     async fn dropped_write_counts_for_nothing() {
         let memory = Arc::new(StreamMemory::new(1));
-        let (mut writer, mut readers) = task_queues(&[1], limit(1), memory.clone(), value);
+        let (mut writer, mut readers): (QueueWriter<usize>, _) =
+            task_queues(&[1], limit(1), memory.clone(), value);
         write_now(&mut writer, vec![Some(5)]);
         {
             let mut write = pin!(writer.write(vec![Some(5)]));
             assert!(poll!(&mut write).is_pending());
         }
         assert_eq!(memory.used(), 5);
-        assert_eq!(readers[0].next().await, Some(5));
+        assert_eq!(readers[0].next().await, Some(Ok(5)));
         assert_eq!(memory.used(), 0);
     }
 
@@ -1071,7 +1153,7 @@ mod tests {
             let mut rng = StdRng::seed_from_u64(seed);
             let ceiling = [1, 1000, usize::MAX][rng.random_range(0..3)];
             let memory = Arc::new(StreamMemory::new(ceiling));
-            let mut writers = vec![];
+            let mut writers: Vec<(QueueWriter<usize>, usize)> = vec![];
             let mut readers = vec![];
             for _ in 0..rng.random_range(1..=4usize) {
                 let channels = (0..rng.random_range(1..=3usize))
@@ -1088,7 +1170,12 @@ mod tests {
             for _ in 0..rng.random_range(0..400) {
                 match rng.random_range(0..20) {
                     0 if !writers.is_empty() => {
-                        drop(writers.swap_remove(rng.random_range(0..writers.len())));
+                        let (writer, _) = writers.swap_remove(rng.random_range(0..writers.len()));
+                        if rng.random_range(0..2) == 0 {
+                            writer.finish();
+                        } else {
+                            drop(writer);
+                        }
                     }
                     1 if !readers.is_empty() => {
                         drop(readers.swap_remove(rng.random_range(0..readers.len())));
@@ -1134,7 +1221,8 @@ mod tests {
             let memory = Arc::new(StreamMemory::new(CEILING));
             // The memory falls below the ceiling when the last of these items is taken,
             // and stays there whatever the writers add.
-            let (mut other, mut others) = task_queues(&[1], None, memory.clone(), value);
+            let (mut other, mut others): (QueueWriter<usize>, _) =
+                task_queues(&[1], None, memory.clone(), value);
             let items = rng.random_range(1..=4usize);
             for _ in 0..items {
                 write_now(&mut other, vec![Some(CEILING)]);
@@ -1143,7 +1231,8 @@ mod tests {
             let mut unread = vec![];
             for _ in 0..rng.random_range(4..=8usize) {
                 let limit = limit(1);
-                let (mut writer, readers) = task_queues(&[1], limit, memory.clone(), one);
+                let (mut writer, readers): (QueueWriter<usize>, _) =
+                    task_queues(&[1], limit, memory.clone(), one);
                 write_now(&mut writer, vec![Some(0)]);
                 writers.push((writer, rng.random_range(0..3usize)));
                 unread.push(readers);
@@ -1164,7 +1253,7 @@ mod tests {
                         for _ in 0..pause {
                             tokio::task::yield_now().await;
                         }
-                        if others[0].next().await.is_none() {
+                        if !matches!(others[0].next().await, Some(Ok(CEILING))) {
                             return false;
                         }
                     }
@@ -1211,7 +1300,7 @@ mod tests {
             let writes = rng.random_range(1..=3000usize);
             let ceiling = [1, 64, usize::MAX][rng.random_range(0..3)];
             let memory = Arc::new(StreamMemory::new(ceiling));
-            let (mut writer, readers) = task_queues(
+            let (mut writer, readers): (QueueWriter<(usize, usize)>, _) = task_queues(
                 &channels,
                 Some(QueueLimit {
                     bytes: limit,
@@ -1250,9 +1339,11 @@ mod tests {
                                 }
                                 _ => reader.next().await,
                             };
-                            let Some((value, _)) = item else {
+                            let Some(item) = item else {
                                 return Ok(());
                             };
+                            let (value, _) =
+                                item.map_err(|_| format!("queue {index}: unexpected abort"))?;
                             if value != next {
                                 return Err(format!("queue {index}: got {value} for {next}"));
                             }
@@ -1278,7 +1369,10 @@ mod tests {
                         match writer.write(items).await {
                             QueueWrite::Queued => {}
                             QueueWrite::QueuedAfterStall => return Err("stalled".to_string()),
-                            QueueWrite::Closed => return Ok(()),
+                            QueueWrite::Closed => {
+                                writer.finish();
+                                return Ok(());
+                            }
                         }
                     }
                     writer.finish();

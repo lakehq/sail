@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-use datafusion::common::config::{CsvOptions, TableParquetOptions};
+use datafusion::common::config::{ArrowOptions, CsvOptions, TableParquetOptions};
 use datafusion::common::parsers::CompressionTypeVariant;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{
@@ -17,9 +17,7 @@ use datafusion::common::{
 };
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::datasource::physical_plan::parquet::{
-    CachedParquetFileReaderFactory, ParquetFileReaderFactory,
-};
+use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
     FileScanConfig, FileScanConfigBuilder, FileSink, FileSinkConfig, FileSource, JsonSource,
     ParquetSource,
@@ -57,7 +55,14 @@ use datafusion::physical_expr::{
 };
 use datafusion::physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
 use datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::aggregates::{AggregateExec, PhysicalGroupBy};
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::{
+    Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
+};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, PushedDownPredicate,
+};
 use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -101,7 +106,7 @@ use datafusion_spark::function::url::try_url_decode::TryUrlDecode;
 use datafusion_spark::function::url::url_decode::UrlDecode;
 use datafusion_spark::function::url::url_encode::UrlEncode;
 use prost::Message;
-use sail_cache::scope::scoped_file_metadata_cache;
+use sail_cache::scope::ScopedParquetFileReaderFactory;
 use sail_catalog_system::physical_plan::SystemTableExec;
 use sail_common::spec::SparkIntervalMetadata;
 use sail_common_datafusion::array::record_batch::{read_record_batches, write_record_batches};
@@ -109,7 +114,7 @@ use sail_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, PartitionTransform,
 };
 use sail_common_datafusion::command::CommandOutput;
-use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_common_datafusion::datasource::{CatalogFileCommit, PhysicalSinkMode};
 use sail_common_datafusion::input_file::{
     InputFileBlockLengthFunc, InputFileBlockStartFunc, InputFileMetadataSource,
 };
@@ -121,8 +126,8 @@ use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
 };
 use sail_common_datafusion::udf::StreamUDF;
-use sail_data_source::formats::arrow::ArrowSource;
-use sail_data_source::formats::avro::AvroSource;
+use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
+use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
 use sail_data_source::formats::csv::CsvSource;
@@ -136,15 +141,17 @@ use sail_data_source::formats::rate::RateSourceExec;
 use sail_data_source::formats::socket::{SocketReadOptions, SocketSourceExec};
 use sail_data_source::formats::text::source::TextSource;
 use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
-use sail_data_source::listing::commit::FileWriteCommitExec;
+use sail_data_source::listing::commit::{FileWriteCommitExec, FileWriteOverwriteMode};
 use sail_data_source::listing::delete::FileDeleteExec;
 use sail_data_source::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
+use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
 use sail_data_source::options::r#gen::RateReadOptions;
 use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
     DeltaCommitContext, DeltaCommitExec, DeltaDecodePath, DeltaDiscoveryExec, DeltaLogReplayExec,
     DeltaLogReplayMode, DeltaMetadataStatsExec, DeltaPathKey, DeltaRemoveActionsExec,
-    DeltaScanByAddsExec, DeltaSnapshotContext, DeltaWriteContext, DeltaWriterExec,
+    DeltaScanByAddsExec, DeltaSnapshotContext, DeltaStagedCreate, DeltaWriteContext,
+    DeltaWriterExec,
 };
 use sail_delta_lake::schema::PhysicalPartitionColumn;
 use sail_delta_lake::spec::{
@@ -152,6 +159,7 @@ use sail_delta_lake::spec::{
 };
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
 use sail_function::aggregate::array_agg::ArrayAgg;
+use sail_function::aggregate::average::Avg;
 use sail_function::aggregate::bit_and_or_xor::{BitwiseOperation, BitwiseOperationType};
 use sail_function::aggregate::bitmap_and_agg::BitmapAndAgg;
 use sail_function::aggregate::bitmap_construct_agg::BitmapConstructAgg;
@@ -227,6 +235,7 @@ use sail_function::scalar::hash::murmur3_hash::Murmur3Hash;
 use sail_function::scalar::json::{
     FromJson, JsonAsText, JsonLength, JsonObjectKeys, SchemaOfJson, ToJson,
 };
+use sail_function::scalar::map::canonicalize_map::CanonicalizeMap;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from;
 use sail_function::scalar::map::str_to_map::StrToMap;
@@ -317,6 +326,7 @@ use sail_function::scalar::xml::to_xml::ToXml;
 use sail_function::scalar::xml::xpath::Xpath;
 use sail_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
 use sail_function::window::{FirstLastValue, FirstLastValueKind, Ntile};
+use sail_iceberg::datasource::iceberg_schema_evolution_adapter;
 use sail_iceberg::datasource::imported_source::IcebergImportedFileSource;
 use sail_iceberg::physical_plan::merge_metadata_exec::UnsupportedIcebergRowScanExec;
 use sail_iceberg::physical_plan::{
@@ -380,10 +390,12 @@ use crate::plan::r#gen::extended_stream_udf::StreamUdfKind;
 use crate::plan::r#gen::extended_window_udf::UdwfKind;
 use crate::plan::r#gen::{
     CastColumnExprNode, ExtendedAggregateUdf, ExtendedPhysicalExprNode, ExtendedPhysicalPlanNode,
-    ExtendedScalarUdf, ExtendedStreamUdf, ExtendedWindowUdf, IcebergPartitionTransformExprNode,
-    LambdaExprNode, LambdaVariableExprNode,
+    ExtendedScalarUdf, ExtendedStreamUdf, ExtendedWindowUdf, HilbertColumnPath, HilbertKeyExprNode,
+    IcebergPartitionTransformExprNode, LambdaExprNode, LambdaVariableExprNode, ZOrderColumnPath,
+    ZOrderKeyExprNode,
 };
 use crate::plan::{StageInputExec, r#gen};
+use crate::proto::converter::MAX_EMPTY_GROUPING_SETS;
 use crate::proto::decode::{
     try_decode_field_ref, try_decode_message, try_decode_physical_expr_with_converter,
     try_decode_physical_plan_with_converter, try_decode_schema,
@@ -422,6 +434,93 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             None => return plan_err!("no physical plan node found"),
         };
         match node_kind {
+            NodeKind::EmptyGroupingSets(r#gen::EmptyGroupingSetsExecNode { group_count }) => {
+                if group_count > MAX_EMPTY_GROUPING_SETS as u64 {
+                    return plan_err!(
+                        "empty grouping set count {group_count} exceeds supported maximum {MAX_EMPTY_GROUPING_SETS}"
+                    );
+                }
+                let count = usize::try_from(group_count)
+                    .map_err(|_| plan_datafusion_err!("group count does not fit in usize"))?;
+                let [plan] = inputs else {
+                    return plan_err!("expected one aggregate for empty grouping sets");
+                };
+                let aggregate = plan.downcast_ref::<AggregateExec>().ok_or_else(|| {
+                    plan_datafusion_err!("expected an empty grouping sets aggregate")
+                })?;
+                let groups = aggregate.group_expr();
+                if !groups.is_empty()
+                    || !groups.has_grouping_set()
+                    || !groups.null_expr().is_empty()
+                {
+                    return plan_err!("expected zero-column grouping sets");
+                }
+                let mut masks = Vec::new();
+                masks.try_reserve_exact(count).map_err(|error| {
+                    plan_datafusion_err!("cannot allocate empty grouping sets: {error}")
+                })?;
+                masks.resize_with(count, Vec::new);
+                let restored = AggregateExec::try_new(
+                    *aggregate.mode(),
+                    PhysicalGroupBy::new(vec![], vec![], masks, true),
+                    aggregate.aggr_expr().to_vec(),
+                    aggregate.filter_expr().to_vec(),
+                    Arc::clone(aggregate.input()),
+                    aggregate.input_schema(),
+                )?;
+                #[expect(deprecated)]
+                let restored = restored.with_limit_options(aggregate.limit_options());
+                if restored.limit_options() != aggregate.limit_options()
+                    || restored.schema() != aggregate.schema()
+                {
+                    return plan_err!("cannot preserve empty grouping sets aggregate properties");
+                }
+                #[expect(deprecated)]
+                if let Some(filter) = aggregate.dynamic_filter_expr() {
+                    return Ok(Arc::new(
+                        restored.with_dynamic_filter_expr(Arc::clone(filter))?,
+                    ));
+                }
+                let generated = restored.dynamic_expressions_produced();
+                if generated.is_empty() {
+                    return Ok(Arc::new(restored));
+                }
+                // try_new may recreate a MIN/MAX filter removed by the optimizer.
+                // The native post-pushdown hook clears it. Isolate the new filter
+                // first: process-local IDs can collide with unrelated wire IDs.
+                // Child replacement with Keep retains all other native properties.
+                let input = Arc::clone(restored.input());
+                let isolated = Arc::new(restored).replace_children(
+                    vec![Arc::new(EmptyExec::new(input.schema()))],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+                )?;
+                let result = isolated.handle_child_pushdown_result(
+                    FilterPushdownPhase::Post,
+                    ChildPushdownResult {
+                        parent_filters: vec![],
+                        self_filters: vec![
+                            generated
+                                .into_iter()
+                                .map(PushedDownPredicate::unsupported)
+                                .collect(),
+                        ],
+                    },
+                    ctx.session_config().options(),
+                )?;
+                let restored = result
+                    .updated_node
+                    .ok_or_else(|| {
+                        plan_datafusion_err!("cannot preserve absent aggregate dynamic filter")
+                    })?
+                    .replace_children(
+                        vec![input],
+                        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+                    )?;
+                if !restored.dynamic_expressions_produced().is_empty() {
+                    return plan_err!("cannot preserve absent aggregate dynamic filter");
+                }
+                Ok(restored)
+            }
             NodeKind::Range(r#gen::RangeExecNode {
                 start,
                 end,
@@ -719,6 +818,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 struct_field_matching,
                 cast_mode,
                 virtual_columns,
+                file_validators,
+                immutable_files,
             }) => {
                 let mut base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
@@ -769,34 +870,79 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     true => datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
                 };
                 let store = ctx.runtime_env().object_store(&object_store_url)?;
-                let metadata_cache = scoped_file_metadata_cache(
-                    ctx.runtime_env().cache_manager.get_file_metadata_cache(),
-                    &object_store_url,
-                    &ctx.session_id(),
-                );
+                let metadata_cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
                 let cast_mode = Self::try_decode_schema_evolution_cast_mode(cast_mode)?;
-                let cached_reader = CachedParquetFileReaderFactory::new(store, metadata_cache);
+                let scoped_reader: Arc<dyn ParquetFileReaderFactory> = Arc::new(
+                    ScopedParquetFileReaderFactory::new(
+                        store,
+                        &object_store_url,
+                        ctx,
+                        metadata_cache,
+                    )
+                    .with_immutable_files(immutable_files),
+                );
                 let reader_factory: Arc<dyn ParquetFileReaderFactory> =
                     if cast_mode == SchemaEvolutionCastMode::Parquet {
                         Arc::new(
                             sail_data_source::formats::parquet::ListingParquetReaderFactory(
-                                cached_reader,
+                                scoped_reader,
+                            ),
+                        )
+                    } else if sail_data_source::formats::parquet::schema_contains_float_or_variant(
+                        table_schema.file_schema(),
+                    ) {
+                        Arc::new(
+                            sail_data_source::formats::parquet::FloatSafeParquetReaderFactory(
+                                scoped_reader,
                             ),
                         )
                     } else {
-                        Arc::new(cached_reader)
+                        scoped_reader
                     };
                 let mut source = with_parquet_options(ParquetSource::new(table_schema), options)
                     .with_parquet_file_reader_factory(reader_factory);
                 if let Some(predicate) = predicate {
                     source = source.with_predicate(predicate);
                 }
-                let source = parse_protobuf_file_scan_config(
+                let mut source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
                     Arc::new(source),
                 )?;
+                if !file_validators.is_empty() {
+                    if file_validators.len() != source.file_groups.len() {
+                        return plan_err!(
+                            "ParquetExecNode file_validators group count ({}) does not match file_groups ({})",
+                            file_validators.len(),
+                            source.file_groups.len()
+                        );
+                    }
+                    for (group, group_validators) in
+                        source.file_groups.iter_mut().zip(file_validators)
+                    {
+                        if group_validators.files.len() != group.len() {
+                            return plan_err!(
+                                "ParquetExecNode file_validators file count ({}) does not match file group ({})",
+                                group_validators.files.len(),
+                                group.len()
+                            );
+                        }
+                        for (idx, validator) in group_validators.files.into_iter().enumerate() {
+                            group[idx].object_meta.e_tag = validator.e_tag;
+                            group[idx].object_meta.version = validator.version;
+                        }
+                    }
+                }
+                if immutable_files {
+                    for group in &mut source.file_groups {
+                        for idx in 0..group.len() {
+                            group[idx]
+                                .extensions
+                                .insert(sail_common_datafusion::scan::ImmutableParquetFile);
+                        }
+                    }
+                }
                 let struct_field_matching =
                     Self::try_decode_struct_field_matching(struct_field_matching)?;
                 let adapter_factory =
@@ -824,18 +970,21 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::Arrow(r#gen::ArrowExecNode {
                 base_config,
                 struct_field_matching,
+                stream,
             }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
                 let field_matching = Self::try_decode_struct_field_matching(struct_field_matching)?;
+                let source = if stream {
+                    ArrowSource::new_stream_file_source(table_schema)
+                } else {
+                    ArrowSource::new_file_source(table_schema)
+                };
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(
-                        ArrowSource::new_file_source(table_schema)
-                            .with_field_matching(field_matching),
-                    ),
+                    Arc::new(source.with_field_matching(field_matching)),
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
@@ -885,6 +1034,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::IcebergImported(r#gen::IcebergImportedExecNode {
                 base_config,
                 format,
+                schema_evolution,
             }) => {
                 if format != "avro" {
                     return plan_err!("Unsupported imported Iceberg file format: {format}");
@@ -897,6 +1047,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     proto_converter,
                     Arc::new(IcebergImportedFileSource::new(table_schema)),
                 )?;
+                let source = if schema_evolution {
+                    FileScanConfigBuilder::from(source)
+                        .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
+                        .build()
+                } else {
+                    source
+                };
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
             NodeKind::Avro(r#gen::AvroExecNode {
@@ -1100,7 +1257,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     sink_mode,
                     metadata_configuration,
                     write_context,
-                    lakehouse_table_json,
                 } = *delta_writer;
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1119,7 +1275,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     Some(write_context) => self.try_decode_delta_write_context(&write_context)?,
                     None => return plan_err!("Missing write_context for DeltaWriterExec"),
                 };
-                let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
 
                 Ok(Arc::new(DeltaWriterExec::new(
                     input,
@@ -1131,7 +1286,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     table_exists,
                     Arc::new(sink_schema),
                     write_context,
-                    lakehouse_table,
                 )?))
             }
             NodeKind::DeltaCommit(r#gen::DeltaCommitExecNode {
@@ -1145,6 +1299,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 commit_context,
                 lakehouse_table_json,
                 output,
+                staged_create,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1165,6 +1320,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
 
                 let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
+                let staged_create = staged_create.map(|staged| {
+                    let r#gen::DeltaStagedCreate {
+                        catalog_table,
+                        location,
+                        staging_table_id,
+                        comment,
+                        ignore_if_exists,
+                        staging_context,
+                    } = *staged;
+                    DeltaStagedCreate {
+                        catalog_table,
+                        location,
+                        staging_table_id,
+                        staging_context,
+                        comment,
+                        ignore_if_exists,
+                    }
+                });
                 Ok(Arc::new(
                     DeltaCommitExec::new(
                         input,
@@ -1177,12 +1350,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         commit_context,
                         lakehouse_table,
                     )
-                    .with_output(Self::try_decode_command_output(output)?),
+                    .with_output(Self::try_decode_command_output(output)?)
+                    .with_staged_create(staged_create),
                 ))
             }
             NodeKind::DeltaScanByAdds(r#gen::DeltaScanByAddsExecNode {
                 input,
                 table_url,
+                table_id,
                 table_schema,
                 output_schema,
                 scan_config_json,
@@ -1191,7 +1366,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 pushdown_filter,
                 version,
                 statistics,
-                lakehouse_table_json,
                 catalog_managed_commits_json,
                 input_file_projection,
                 preserve_file_groups,
@@ -1246,7 +1420,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .as_ref()
                     .map(|bytes| self.try_decode_statistics(bytes))
                     .transpose()?;
-                let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
                 let catalog_managed_commits = if catalog_managed_commits_json.is_empty() {
                     None
                 } else {
@@ -1258,6 +1431,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let scan = DeltaScanByAddsExec::new(
                     input,
                     table_url,
+                    table_id,
                     version,
                     table_schema,
                     output_schema,
@@ -1265,7 +1439,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     projection,
                     limit,
                     pushdown_filter,
-                    lakehouse_table,
                     catalog_managed_commits,
                 )
                 .with_input_file_projection(input_file_projection)?
@@ -1328,9 +1501,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 checkpoint_files,
                 commit_files,
                 replay_input,
+                legacy_int96_stats_paths,
             }) => {
                 let table_url = Url::parse(&table_url)
                     .map_err(|e| plan_datafusion_err!("failed to parse table URL: {e}"))?;
+                let legacy_int96_stats_paths: Vec<Vec<String>> = legacy_int96_stats_paths
+                    .into_iter()
+                    .map(|path| path.segments)
+                    .collect();
                 match replay_input.ok_or_else(|| {
                     plan_datafusion_err!("Delta log replay requires a replay input")
                 })? {
@@ -1347,14 +1525,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             proto_converter,
                             &inputs.commits_input,
                         )?;
-                        Ok(Arc::new(DeltaLogReplayExec::try_new_hash(
-                            checkpoint_input,
-                            commits_input,
-                            table_url,
-                            version,
-                            checkpoint_files,
-                            commit_files,
-                        )?))
+                        Ok(Arc::new(
+                            DeltaLogReplayExec::try_new_hash(
+                                checkpoint_input,
+                                commits_input,
+                                table_url,
+                                version,
+                                checkpoint_files,
+                                commit_files,
+                            )?
+                            .with_legacy_int96_stats_paths(legacy_int96_stats_paths),
+                        ))
                     }
                     r#gen::delta_log_replay_exec_node::ReplayInput::SortInput(input) => {
                         let input = try_decode_physical_plan_with_converter(
@@ -1363,13 +1544,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             proto_converter,
                             &input,
                         )?;
-                        Ok(Arc::new(DeltaLogReplayExec::new(
-                            input,
-                            table_url,
-                            version,
-                            checkpoint_files,
-                            commit_files,
-                        )))
+                        Ok(Arc::new(
+                            DeltaLogReplayExec::new(
+                                input,
+                                table_url,
+                                version,
+                                checkpoint_files,
+                                commit_files,
+                            )
+                            .with_legacy_int96_stats_paths(legacy_int96_stats_paths),
+                        ))
                     }
                     r#gen::delta_log_replay_exec_node::ReplayInput::HashCommitsInput(input) => {
                         let commits = try_decode_physical_plan_with_converter(
@@ -1378,13 +1562,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             proto_converter,
                             &input,
                         )?;
-                        Ok(Arc::new(DeltaLogReplayExec::new_hash_commits(
-                            commits,
-                            table_url,
-                            version,
-                            checkpoint_files,
-                            commit_files,
-                        )))
+                        Ok(Arc::new(
+                            DeltaLogReplayExec::new_hash_commits(
+                                commits,
+                                table_url,
+                                version,
+                                checkpoint_files,
+                                commit_files,
+                            )
+                            .with_legacy_int96_stats_paths(legacy_int96_stats_paths),
+                        ))
                     }
                 }
             }
@@ -1444,6 +1631,89 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     Arc::new(schema),
                     projection,
                 )?))
+            }
+            NodeKind::ArrowSink(r#gen::ArrowSinkExecNode {
+                base_config,
+                compression,
+                compression_level,
+                alignment,
+                sort_order,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!("Arrow sink expects exactly one input, got {}", inputs.len());
+                };
+                let config: datafusion_proto::protobuf::FileSinkConfig =
+                    try_decode_message(&base_config)?;
+                let config = FileSinkConfig::try_from(&config)?;
+                if config.output_schema != input.schema() {
+                    return plan_err!("Arrow sink schema does not match its input");
+                }
+                let options = ArrowOptions {
+                    compression: compression.parse()?,
+                    compression_level,
+                    alignment: usize::try_from(alignment)
+                        .map_err(|_| plan_datafusion_err!("invalid Arrow sink alignment"))?,
+                };
+                let sink = ArrowSink::try_new(config, options)?;
+                let sort_order = sort_order
+                    .map(|order| {
+                        let nodes = order
+                            .physical_sort_expr_nodes
+                            .iter()
+                            .map(|node| try_decode_message(node))
+                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                        parse_physical_sort_exprs(
+                            &nodes,
+                            &PhysicalPlanDecodeContext::new(ctx, self),
+                            &input.schema(),
+                            proto_converter,
+                        )
+                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+                    })
+                    .transpose()?
+                    .flatten();
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::AvroSink(r#gen::AvroSinkExecNode {
+                base_config,
+                sort_order,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!("Avro sink expects exactly one input, got {}", inputs.len());
+                };
+                let config: datafusion_proto::protobuf::FileSinkConfig =
+                    try_decode_message(&base_config)?;
+                let config = FileSinkConfig::try_from(&config)?;
+                if config.output_schema != input.schema() {
+                    return plan_err!("Avro sink schema does not match its input");
+                }
+                let sink = AvroSink::try_new(config)?;
+                let sort_order = sort_order
+                    .map(|order| {
+                        let nodes = order
+                            .physical_sort_expr_nodes
+                            .iter()
+                            .map(|node| try_decode_message(node))
+                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                        parse_physical_sort_exprs(
+                            &nodes,
+                            &PhysicalPlanDecodeContext::new(ctx, self),
+                            &input.schema(),
+                            proto_converter,
+                        )
+                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+                    })
+                    .transpose()?
+                    .flatten();
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
             }
             NodeKind::TextSink(r#gen::TextSinkExecNode {
                 input,
@@ -1524,6 +1794,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 max_open_files_per_task,
                 schema,
                 max_records_per_file,
+                partition_time_zone,
+                partition_ansi_mode,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1564,17 +1836,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         max_open_files_per_task,
                     )?
                     .try_with_schema(Arc::new(try_decode_schema(&schema)?))?
+                    .with_partition_format(partition_time_zone, partition_ansi_mode.unwrap_or(true))
                     .with_max_records_per_file(max_records_per_file),
                 ))
             }
-            NodeKind::FileWriteCommit(r#gen::FileWriteCommitExecNode {
-                input,
-                object_store_url,
-                table_path,
-                write_id,
-                overwrite,
-                write_success_file,
-            }) => {
+            NodeKind::FileWriteCommit(file_write_commit) => {
+                let r#gen::FileWriteCommitExecNode {
+                    input,
+                    object_store_url,
+                    table_path,
+                    write_id,
+                    overwrite,
+                    write_success_file,
+                    overwrite_mode,
+                    overwrite_static_prefix,
+                    catalog_commit,
+                } = *file_write_commit;
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 let object_store_url =
@@ -1583,11 +1860,70 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .map_err(|e| plan_datafusion_err!("invalid file write commit path: {e}"))?;
                 let write_id = uuid::Uuid::try_parse(&write_id)
                     .map_err(|e| plan_datafusion_err!("invalid file write commit ID: {e}"))?;
+                let overwrite_mode = try_decode_file_write_overwrite_mode(
+                    overwrite_mode,
+                    overwrite_static_prefix,
+                    overwrite,
+                )?;
+                let catalog_commit = self.decode_catalog_file_commit(catalog_commit);
                 Ok(Arc::new(
                     FileWriteCommitExec::new(input, object_store_url, table_path, write_id)
-                        .with_overwrite(overwrite)
-                        .with_success_file(write_success_file),
+                        .with_overwrite_mode(overwrite_mode)
+                        .with_success_file(write_success_file)
+                        .with_catalog_commit(catalog_commit),
                 ))
+            }
+            NodeKind::StagedFileWrite(r#gen::StagedFileWriteExecNode {
+                input,
+                object_store_url,
+                staging_path,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let object_store_url =
+                    datafusion::execution::object_store::ObjectStoreUrl::parse(object_store_url)?;
+                let staging_path = object_store::path::Path::parse(staging_path)
+                    .map_err(|e| plan_datafusion_err!("invalid staged file write path: {e}"))?;
+                Ok(Arc::new(StagedFileWriteExec::new(
+                    input,
+                    object_store_url,
+                    staging_path,
+                )))
+            }
+            NodeKind::StagedFileWriteCommit(staged_file_write_commit) => {
+                let r#gen::StagedFileWriteCommitExecNode {
+                    input,
+                    object_store_url,
+                    table_path,
+                    write_id,
+                    overwrite_mode,
+                    overwrite_static_prefix,
+                    catalog_commit,
+                } = *staged_file_write_commit;
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let object_store_url =
+                    datafusion::execution::object_store::ObjectStoreUrl::parse(object_store_url)?;
+                let table_path = object_store::path::Path::parse(table_path).map_err(|e| {
+                    plan_datafusion_err!("invalid staged file write commit path: {e}")
+                })?;
+                let write_id = uuid::Uuid::try_parse(&write_id).map_err(|e| {
+                    plan_datafusion_err!("invalid staged file write commit ID: {e}")
+                })?;
+                let overwrite_mode = try_decode_file_write_overwrite_mode(
+                    overwrite_mode,
+                    overwrite_static_prefix,
+                    false,
+                )?;
+                let catalog_commit = self.decode_catalog_file_commit(catalog_commit);
+                Ok(Arc::new(StagedFileWriteCommitExec::new(
+                    input,
+                    object_store_url,
+                    table_path,
+                    write_id,
+                    overwrite_mode,
+                    catalog_commit,
+                )))
             }
             NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input }) => {
                 let input =
@@ -1958,7 +2294,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 snapshot_update_kind,
                 dynamic_partition_overwrite,
                 removed_data_file_paths,
+                referenced_data_file_paths,
                 output,
+                overwrite_filter,
+                row_level_conflict_json,
+                target_branch,
+                stage_only,
+                create_branch_if_missing,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1967,14 +2309,51 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
                 let snapshot_update_kind =
                     Self::try_decode_iceberg_snapshot_update_kind(snapshot_update_kind)?;
+                let overwrite_filter = overwrite_filter
+                    .map(|filter| -> Result<_> {
+                        let probe_schema = Arc::new(try_decode_schema(&filter.probe_schema)?);
+                        let predicate = try_decode_physical_expr_with_converter(
+                            ctx,
+                            self,
+                            proto_converter,
+                            &filter.predicate,
+                            probe_schema.as_ref(),
+                        )?;
+                        Ok(sail_iceberg::operations::conflict::OverwriteFilter::new(
+                            predicate,
+                            probe_schema,
+                        ))
+                    })
+                    .transpose()?;
+                let commit_target = if stage_only {
+                    sail_iceberg::wap::SnapshotCommitTarget::StageOnly
+                } else if let Some(branch) = target_branch {
+                    sail_iceberg::wap::SnapshotCommitTarget::Branch {
+                        name: branch,
+                        create_if_missing: create_branch_if_missing,
+                    }
+                } else {
+                    sail_iceberg::wap::SnapshotCommitTarget::default()
+                };
 
+                let row_level_conflict = row_level_conflict_json
+                    .map(|json| {
+                        serde_json::from_str(&json).map_err(|error| {
+                            plan_datafusion_err!("invalid Iceberg row-level conflict: {error}")
+                        })
+                    })
+                    .transpose()?;
                 let commit =
                     IcebergCommitExec::new(input, table_url, lakehouse_table, snapshot_update_kind)
+                        .with_commit_target(commit_target)
                         .with_expected_snapshot_id(
                             validate_read_snapshot.then_some(expected_snapshot_id),
                         )
                         .with_dynamic_partition_overwrite(dynamic_partition_overwrite)
+                        .with_overwrite_filter(overwrite_filter)
+                        .with_row_level_conflict(row_level_conflict)
                         .with_removed_data_file_paths(removed_data_file_paths)
+                        .with_referenced_data_file_paths(referenced_data_file_paths)
                         .with_table_replacement(
                             table_replacement_json
                                 .map(|json| {
@@ -2173,6 +2552,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 table_url,
                 iceberg_schema_json,
                 input_file_projection,
+                include_positional_deletes_json,
+                include_equality_deletes_json,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -2184,6 +2565,28 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     serde_json::from_str(&equality_deletes_json).map_err(|e| {
                         plan_datafusion_err!("failed to decode equality delete descriptors: {e}")
                     })?;
+                let include_positional_deletes: Vec<
+                    sail_iceberg::spec::delete_index::PositionDeleteFile,
+                > = if include_positional_deletes_json.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&include_positional_deletes_json).map_err(|e| {
+                        plan_datafusion_err!(
+                            "failed to decode include positional delete descriptors: {e}"
+                        )
+                    })?
+                };
+                let include_equality_deletes: Vec<
+                    sail_iceberg::spec::delete_index::EqualityDeleteFile,
+                > = if include_equality_deletes_json.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&include_equality_deletes_json).map_err(|e| {
+                        plan_datafusion_err!(
+                            "failed to decode include equality delete descriptors: {e}"
+                        )
+                    })?
+                };
                 let iceberg_schema: sail_iceberg::spec::Schema =
                     serde_json::from_str(&iceberg_schema_json).map_err(|e| {
                         plan_datafusion_err!("failed to decode Iceberg schema: {e}")
@@ -2203,6 +2606,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         table_url,
                         iceberg_schema,
                     )
+                    .with_include_deletes(include_positional_deletes, include_equality_deletes)
                     .with_input_file_projection(input_file_projection)?,
                 ))
             }
@@ -2456,6 +2860,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 planned_table,
                 input,
                 rewrite_data_files,
+                predicate,
             }) => {
                 let call: sail_common_datafusion::lakeprocedure::LakeProcedureCall =
                     serde_json::from_str(&call).map_err(|e| {
@@ -2475,6 +2880,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     call,
                     &planned_table,
                     &rewrite_data_files,
+                    &predicate,
                     input,
                 )?;
                 procedure.validate()?;
@@ -2915,6 +3321,40 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .transpose()?;
                     let (struct_field_matching, cast_mode) =
                         Self::parquet_schema_evolution_modes(file_scan)?;
+                    // Only opt into remote caching without object validators when every
+                    // file in the scan is explicitly marked protocol-immutable.
+                    let has_files = file_scan.file_groups.iter().any(|group| !group.is_empty());
+                    let immutable_files = has_files
+                        && file_scan.file_groups.iter().all(|group| {
+                            group.files().iter().all(|file| {
+                                file.extensions
+                                    .get::<sail_common_datafusion::scan::ImmutableParquetFile>()
+                                    .is_some()
+                            })
+                        });
+                    let has_validators = file_scan.file_groups.iter().any(|group| {
+                        group.files().iter().any(|file| {
+                            file.object_meta.e_tag.is_some() || file.object_meta.version.is_some()
+                        })
+                    });
+                    let file_validators = if has_validators {
+                        file_scan
+                            .file_groups
+                            .iter()
+                            .map(|group| r#gen::FileGroupValidators {
+                                files: group
+                                    .files()
+                                    .iter()
+                                    .map(|file| r#gen::PartitionedFileValidator {
+                                        e_tag: file.object_meta.e_tag.clone(),
+                                        version: file.object_meta.version.clone(),
+                                    })
+                                    .collect(),
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     NodeKind::Parquet(r#gen::ParquetExecNode {
                         base_config,
                         options,
@@ -2930,6 +3370,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             .iter()
                             .map(try_encode_field_ref)
                             .collect::<Result<Vec<_>>>()?,
+                        file_validators,
+                        immutable_files,
                     })
                 } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -2954,16 +3396,21 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     NodeKind::Arrow(r#gen::ArrowExecNode {
                         base_config,
                         struct_field_matching,
+                        stream: arrow_source.is_stream(),
                     })
                 } else if file_source.is::<IcebergImportedFileSource>() {
+                    // Reconstruct the field-ID adapter separately from the base file scan.
+                    let mut base_scan = file_scan.clone();
+                    let schema_evolution = base_scan.expr_adapter_factory.take().is_some();
                     let base_config = try_encode_message(serialize_file_scan_config(
-                        file_scan,
+                        &base_scan,
                         self,
                         proto_converter,
                     )?)?;
                     NodeKind::IcebergImported(r#gen::IcebergImportedExecNode {
                         base_config,
                         format: "avro".into(),
+                        schema_evolution,
                     })
                 } else if let Some(avro_source) = file_source.downcast_ref::<AvroSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -3030,8 +3477,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 write_context: Some(
                     self.try_encode_delta_write_context(delta_writer_exec.write_context())?,
                 ),
-                lakehouse_table_json: self
-                    .try_encode_lakehouse_table(delta_writer_exec.lakehouse_table())?,
             }))
         } else if let Some(delta_commit_exec) = node.downcast_ref::<DeltaCommitExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -3040,6 +3485,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 delta_commit_exec.input().clone(),
             )?;
             let sink_mode = self.try_encode_physical_sink_mode(delta_commit_exec.sink_mode())?;
+            let staged_create = delta_commit_exec.staged_create().map(|staged| {
+                Box::new(r#gen::DeltaStagedCreate {
+                    catalog_table: staged.catalog_table.clone(),
+                    location: staged.location.clone(),
+                    staging_table_id: staged.staging_table_id.clone(),
+                    comment: staged.comment.clone(),
+                    ignore_if_exists: staged.ignore_if_exists,
+                    staging_context: staged.staging_context.clone(),
+                })
+            });
             NodeKind::DeltaCommit(r#gen::DeltaCommitExecNode {
                 input,
                 table_url: delta_commit_exec.table_url().to_string(),
@@ -3054,6 +3509,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 ),
                 lakehouse_table_json: self
                     .try_encode_lakehouse_table(delta_commit_exec.lakehouse_table())?,
+                staged_create,
             })
         } else if let Some(delta_scan_by_adds_exec) = node.downcast_ref::<DeltaScanByAddsExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -3100,6 +3556,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::DeltaScanByAdds(r#gen::DeltaScanByAddsExecNode {
                 input,
                 table_url: delta_scan_by_adds_exec.table_url().to_string(),
+                table_id: delta_scan_by_adds_exec.table_id().to_string(),
                 table_schema,
                 output_schema: Some(output_schema),
                 scan_config_json,
@@ -3109,8 +3566,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 version: delta_scan_by_adds_exec.version(),
                 preserve_file_groups: delta_scan_by_adds_exec.preserves_file_groups(),
                 statistics,
-                lakehouse_table_json: self
-                    .try_encode_lakehouse_table(delta_scan_by_adds_exec.lakehouse_table())?,
                 catalog_managed_commits_json,
                 input_file_projection,
             })
@@ -3202,6 +3657,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 checkpoint_files: delta_log_replay_exec.checkpoint_files().to_vec(),
                 commit_files: delta_log_replay_exec.commit_files().to_vec(),
                 replay_input: Some(replay_input),
+                legacy_int96_stats_paths: delta_log_replay_exec
+                    .legacy_int96_stats_paths()
+                    .iter()
+                    .map(|segments| r#gen::delta_log_replay_exec_node::ColumnPath {
+                        segments: segments.clone(),
+                    })
+                    .collect(),
             })
         } else if let Some(console_sink) = node.downcast_ref::<ConsoleSinkExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -3249,11 +3711,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 projection,
             })
         } else if let Some(data_sink) = node.downcast_ref::<DataSinkExec>() {
-            let input = try_encode_physical_plan_with_converter(
-                self,
-                proto_converter,
-                data_sink.input().clone(),
-            )?;
             let sort_order = match data_sink.sort_order() {
                 Some(requirements) => {
                     let expr = requirements
@@ -3290,7 +3747,31 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             } else {
                 None
             };
-            if let Some(sink) = data_sink.sink().downcast_ref::<TextSink>() {
+            if let Some(sink) = data_sink.sink().downcast_ref::<ArrowSink>() {
+                NodeKind::ArrowSink(r#gen::ArrowSinkExecNode {
+                    base_config: try_encode_message(
+                        datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
+                    )?,
+                    compression: sink.options().compression.to_string(),
+                    compression_level: sink.options().compression_level,
+                    alignment: u64::try_from(sink.options().alignment)
+                        .map_err(|_| plan_datafusion_err!("invalid Arrow sink alignment"))?,
+                    sort_order,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<AvroSink>() {
+                NodeKind::AvroSink(r#gen::AvroSinkExecNode {
+                    base_config: try_encode_message(
+                        datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
+                    )?,
+                    sort_order,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<TextSink>() {
+                let input = try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    Arc::clone(data_sink.input()),
+                )?;
+
                 let base_config = try_encode_message(
                     datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())
                         .map_err(|e| plan_datafusion_err!("failed to encode text sink: {e}"))?,
@@ -3602,6 +4083,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 iceberg_commit_exec.input().clone(),
             )?;
             let expected_snapshot_id = iceberg_commit_exec.expected_snapshot_id();
+            let commit_target = iceberg_commit_exec.commit_target();
+            let (target_branch, stage_only, create_branch_if_missing) = match commit_target {
+                sail_iceberg::wap::SnapshotCommitTarget::StageOnly => (None, true, false),
+                sail_iceberg::wap::SnapshotCommitTarget::Branch {
+                    name,
+                    create_if_missing,
+                } => (Some(name.clone()), false, *create_if_missing),
+            };
             NodeKind::IcebergCommit(r#gen::IcebergCommitExecNode {
                 input,
                 table_url: iceberg_commit_exec.table_url().to_string(),
@@ -3614,8 +4103,34 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 ),
                 dynamic_partition_overwrite: iceberg_commit_exec.dynamic_partition_overwrite(),
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
+                referenced_data_file_paths: iceberg_commit_exec
+                    .referenced_data_file_paths()
+                    .to_vec(),
                 table_replacement_json: iceberg_commit_exec.table_replacement().map(serde_json::to_string)
                     .transpose().map_err(|error| plan_datafusion_err!("failed to encode Iceberg replacement: {error}"))?,
+                row_level_conflict_json: iceberg_commit_exec
+                    .row_level_conflict()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| {
+                        plan_datafusion_err!("failed to encode Iceberg row-level conflict: {error}")
+                    })?,
+                overwrite_filter: iceberg_commit_exec
+                    .overwrite_filter()
+                    .map(|filter| -> Result<_> {
+                        Ok(r#gen::IcebergOverwriteFilter {
+                            predicate: try_encode_physical_expr_with_converter(
+                                self,
+                                proto_converter,
+                                &filter.predicate,
+                            )?,
+                            probe_schema: try_encode_schema(filter.probe_schema.as_ref())?,
+                        })
+                    })
+                    .transpose()?,
+                target_branch,
+                stage_only,
+                create_branch_if_missing,
                 output: Some(match iceberg_commit_exec.output() {
                     sail_iceberg::physical_plan::commit::commit_exec::CommitOutput::Command(output) =>
                         r#gen::iceberg_commit_exec_node::Output::CommandOutput(Self::encode_command_output(*output)),
@@ -3748,6 +4263,28 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 delete_apply.input_file_projection(),
                 proto_converter,
             )?;
+            let include_positional_deletes_json = if delete_apply
+                .include_positional_deletes()
+                .is_empty()
+            {
+                String::new()
+            } else {
+                serde_json::to_string(delete_apply.include_positional_deletes()).map_err(|e| {
+                    plan_datafusion_err!(
+                        "failed to encode include positional delete descriptors: {e}"
+                    )
+                })?
+            };
+            let include_equality_deletes_json =
+                if delete_apply.include_equality_deletes().is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(delete_apply.include_equality_deletes()).map_err(|e| {
+                        plan_datafusion_err!(
+                            "failed to encode include equality delete descriptors: {e}"
+                        )
+                    })?
+                };
             NodeKind::IcebergDeleteApply(r#gen::IcebergDeleteApplyExecNode {
                 input,
                 data_file_path: delete_apply.data_file_path().to_string(),
@@ -3756,6 +4293,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 table_url: delete_apply.table_url().to_string(),
                 iceberg_schema_json,
                 input_file_projection,
+                include_positional_deletes_json,
+                include_equality_deletes_json,
             })
         } else if node.is::<UnsupportedIcebergRowScanExec>() {
             NodeKind::UnsupportedIcebergRowScanSchema(try_encode_schema(node.schema().as_ref())?)
@@ -3947,6 +4486,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })?;
             let planned_table = procedure_exec.serialized_table()?;
             let rewrite_data_files = procedure_exec.serialized_rewrite_data_files()?;
+            let predicate = procedure_exec.serialized_predicate()?;
             let input = procedure_exec
                 .input()
                 .map(|input| {
@@ -3963,6 +4503,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 planned_table,
                 input,
                 rewrite_data_files,
+                predicate,
             })
         } else if let Some(write) = node.downcast_ref::<HivePartitionWriteExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -3998,9 +4539,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 max_open_files_per_task: write.max_open_files_per_task().get() as u64,
                 schema: try_encode_schema(write.data_schema().as_ref())?,
                 max_records_per_file: write.max_records_per_file(),
+                partition_time_zone: write.partition_time_zone().map(str::to_owned),
+                partition_ansi_mode: Some(write.partition_ansi_mode()),
             })
         } else if let Some(commit) = node.downcast_ref::<FileWriteCommitExec>() {
-            NodeKind::FileWriteCommit(r#gen::FileWriteCommitExecNode {
+            let (overwrite_mode, overwrite_static_prefix) =
+                encode_file_write_overwrite_mode(commit.overwrite_mode());
+            let catalog_commit = self.encode_catalog_file_commit(commit.catalog_commit());
+            NodeKind::FileWriteCommit(Box::new(r#gen::FileWriteCommitExecNode {
                 input: try_encode_physical_plan_with_converter(
                     self,
                     proto_converter,
@@ -4011,7 +4557,37 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 write_id: commit.write_id().as_hyphenated().to_string(),
                 overwrite: commit.overwrite(),
                 write_success_file: commit.write_success_file(),
+                overwrite_mode,
+                overwrite_static_prefix,
+                catalog_commit,
+            }))
+        } else if let Some(writer) = node.downcast_ref::<StagedFileWriteExec>() {
+            NodeKind::StagedFileWrite(r#gen::StagedFileWriteExecNode {
+                input: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    writer.input().clone(),
+                )?,
+                object_store_url: writer.object_store_url().as_str().to_string(),
+                staging_path: writer.staging_path().to_string(),
             })
+        } else if let Some(commit) = node.downcast_ref::<StagedFileWriteCommitExec>() {
+            let (overwrite_mode, overwrite_static_prefix) =
+                encode_file_write_overwrite_mode(commit.overwrite_mode());
+            let catalog_commit = self.encode_catalog_file_commit(commit.catalog_commit());
+            NodeKind::StagedFileWriteCommit(Box::new(r#gen::StagedFileWriteCommitExecNode {
+                input: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    commit.input().clone(),
+                )?,
+                object_store_url: commit.object_store_url().as_str().to_string(),
+                table_path: commit.table_path().to_string(),
+                write_id: commit.write_id().as_hyphenated().to_string(),
+                overwrite_mode,
+                overwrite_static_prefix,
+                catalog_commit,
+            }))
         } else if let Some(barrier_exec) = node.downcast_ref::<BarrierExec>() {
             let preconditions = barrier_exec
                 .preconditions()
@@ -4240,8 +4816,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = FloatToDecimal::new(precision, scale, null_on_overflow);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf { session_timezone }) => {
-                let udf = DateFormat::new(Arc::from(session_timezone));
+            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
+                session_timezone,
+                nullable,
+            }) => {
+                let udf = if nullable {
+                    DateFormat::new_nullable(Arc::from(session_timezone))
+                } else {
+                    DateFormat::new(Arc::from(session_timezone))
+                };
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkMapFromArrays(r#gen::SparkMapFromArraysUdf { last_value_wins }) => {
@@ -4435,6 +5018,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             ))),
             "spark_bit_length" => Ok(Arc::new(ScalarUDF::from(BitLength::new()))),
             "spark_octet_length" => Ok(Arc::new(ScalarUDF::from(OctetLength::new()))),
+            "canonicalize_map" => Ok(Arc::new(ScalarUDF::from(CanonicalizeMap::new()))),
             "map_entries" => Ok(Arc::new(ScalarUDF::from(MapEntries::new()))),
             "map_from_arrays" => Ok(Arc::new(ScalarUDF::from(MapFromArrays::new()))),
             "map_from_entries" => Ok(Arc::new(ScalarUDF::from(MapFromEntries::new()))),
@@ -4686,6 +5270,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<SparkLengthFunc>()
             || node_inner.is::<BitLength>()
             || node_inner.is::<OctetLength>()
+            || node_inner.is::<CanonicalizeMap>()
             || node_inner.is::<MapEntries>()
             || node_inner.is::<MapFromArrays>()
             || node_inner.is::<MapFromEntries>()
@@ -4929,7 +5514,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })
         } else if let Some(func) = node.inner().downcast_ref::<DateFormat>() {
             let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf { session_timezone })
+            let nullable = func.nullable();
+            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
+                session_timezone,
+                nullable,
+            })
         } else if let Some(func) = node.inner().downcast_ref::<StructFromFields>() {
             let field_names = func.field_names().to_vec();
             UdfKind::StructFunction(r#gen::StructFunctionUdf { field_names })
@@ -5073,6 +5662,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         let ExtendedAggregateUdf { udaf_kind } = udaf;
         match udaf_kind {
             Some(UdafKind::Standard(r#gen::StandardUdaf {})) => match name {
+                "avg" => Ok(Arc::new(AggregateUDF::from(Avg::new()))),
                 "bit_and" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
                     BitwiseOperationType::And,
                 )))),
@@ -5262,6 +5852,34 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })) => Ok(Arc::new(AggregateUDF::from(
                 LastValue::with_input_pre_ordered(is_input_pre_ordered),
             ))),
+            Some(UdafKind::CountMinSketch(r#gen::CountMinSketchUdaf {
+                eps,
+                confidence,
+                seed,
+            })) => match (eps, confidence, seed) {
+                (Some(eps), Some(confidence), Some(seed)) => {
+                    CountMinSketch::validate_config(eps, confidence)?;
+                    Ok(Arc::new(AggregateUDF::from(CountMinSketch::with_config(
+                        eps, confidence, seed,
+                    ))))
+                }
+                (None, None, None) => Ok(Arc::new(AggregateUDF::from(CountMinSketch::new()))),
+                _ => plan_err!("CountMinSketchUdaf must specify either all config fields or none"),
+            },
+            Some(UdafKind::HllSketchAgg(r#gen::HllSketchAggUdaf { lg_config_k })) => {
+                let udaf = match lg_config_k {
+                    Some(value) => {
+                        let value = i32::try_from(value).map_err(|_| {
+                            plan_datafusion_err!(
+                                "invalid lg_config_k for HllSketchAggUdaf: {value}"
+                            )
+                        })?;
+                        HllSketchAgg::with_lg_config_k(HllSketchAgg::validate_lg_config_k(value)?)
+                    }
+                    None => HllSketchAgg::new(),
+                };
+                Ok(Arc::new(AggregateUDF::from(udaf)))
+            }
             None => plan_err!("ExtendedAggregateUdf: no UDF found for {name}"),
         }
     }
@@ -5269,16 +5887,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
         let udaf_kind = if node.inner().is::<Max>()
             || node.inner().is::<Min>()
+            || node.inner().is::<Avg>()
             || node.inner().is::<BitwiseOperation>()
             || node.inner().is::<BitmapAndAgg>()
             || node.inner().is::<BitmapConstructAgg>()
             || node.inner().is::<BitmapOrAgg>()
             || node.inner().is::<BoolAnd>()
             || node.inner().is::<BoolOr>()
-            || node.inner().is::<CountMinSketch>()
             || node.inner().is::<GroupingId>()
             || node.inner().is::<HistogramNumeric>()
-            || node.inner().is::<HllSketchAgg>()
             || node.inner().is::<HllUnionAgg>()
             || node.inner().is::<Kurtosis>()
             || node.inner().is::<MaxBy>()
@@ -5368,6 +5985,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<LastValue>() {
             UdafKind::LastValue(r#gen::LastValueUdaf {
                 is_input_pre_ordered: func.is_input_pre_ordered(),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<CountMinSketch>() {
+            let (eps, confidence, seed) = match func.config() {
+                Some(config) => (
+                    Some(config.eps()),
+                    Some(config.confidence()),
+                    Some(config.seed()),
+                ),
+                None => (None, None, None),
+            };
+            UdafKind::CountMinSketch(r#gen::CountMinSketchUdaf {
+                eps,
+                confidence,
+                seed,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<HllSketchAgg>() {
+            UdafKind::HllSketchAgg(r#gen::HllSketchAggUdaf {
+                lg_config_k: func.lg_config_k().map(u32::from),
             })
         } else {
             return Ok(());
@@ -5536,6 +6171,49 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     transform,
                 )))
             }
+            ExprKind::HilbertKey(node) => {
+                if !inputs.is_empty() {
+                    return plan_err!("HilbertKeyExpr has no inputs, got {}", inputs.len());
+                }
+                let mut column_paths = Vec::with_capacity(node.column_paths.len());
+                let mut string_boundaries = Vec::with_capacity(node.column_paths.len());
+                for p in node.column_paths {
+                    column_paths.push(p.segments);
+                    string_boundaries.push(p.string_boundaries);
+                }
+                Ok(Arc::new(
+                    sail_delta_lake::clustering::hilbert::HilbertKeyExpr::try_new_with_boundaries(
+                        column_paths,
+                        string_boundaries,
+                    )?,
+                ))
+            }
+            ExprKind::ZorderKey(node) => {
+                if !inputs.is_empty() {
+                    return plan_err!("ZOrderKeyExpr has no inputs, got {}", inputs.len());
+                }
+                let mut column_paths = Vec::with_capacity(node.column_paths.len());
+                let mut string_boundaries = Vec::with_capacity(node.column_paths.len());
+                let mut coord_bounds = Vec::with_capacity(node.column_paths.len());
+                for p in node.column_paths {
+                    column_paths.push(p.segments);
+                    string_boundaries.push(p.string_boundaries);
+                    coord_bounds.push(match (p.min_bound, p.max_bound) {
+                        (Some(lo), Some(hi)) => Some((
+                            (i128::from(p.min_bound_high) << 64) | i128::from(lo),
+                            (i128::from(p.max_bound_high) << 64) | i128::from(hi),
+                        )),
+                        _ => None,
+                    });
+                }
+                Ok(Arc::new(
+                    sail_delta_lake::clustering::zorder::ZOrderKeyExpr::try_new_with_stats(
+                        column_paths,
+                        string_boundaries,
+                        coord_bounds,
+                    )?,
+                ))
+            }
             other => plan_err!("Unsupported physical expr node: {other:?}"),
         }
     }
@@ -5575,6 +6253,39 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             ExprKind::IcebergPartitionTransform(IcebergPartitionTransformExprNode {
                 transform: transform.transform().to_string(),
+            })
+        } else if let Some(hilbert) =
+            node.downcast_ref::<sail_delta_lake::clustering::hilbert::HilbertKeyExpr>()
+        {
+            ExprKind::HilbertKey(HilbertKeyExprNode {
+                column_paths: hilbert
+                    .column_paths()
+                    .iter()
+                    .zip(hilbert.string_boundaries().iter())
+                    .map(|(segments, string_boundaries)| HilbertColumnPath {
+                        segments: segments.clone(),
+                        string_boundaries: string_boundaries.clone(),
+                    })
+                    .collect(),
+            })
+        } else if let Some(zorder) =
+            node.downcast_ref::<sail_delta_lake::clustering::zorder::ZOrderKeyExpr>()
+        {
+            ExprKind::ZorderKey(ZOrderKeyExprNode {
+                column_paths: zorder
+                    .column_paths()
+                    .iter()
+                    .zip(zorder.string_boundaries().iter())
+                    .zip(zorder.coord_bounds().iter())
+                    .map(|((segments, string_boundaries), bounds)| ZOrderColumnPath {
+                        segments: segments.clone(),
+                        string_boundaries: string_boundaries.clone(),
+                        min_bound: bounds.map(|(lo, _)| lo as u64),
+                        max_bound: bounds.map(|(_, hi)| hi as u64),
+                        min_bound_high: bounds.map_or(0, |(lo, _)| (lo >> 64) as i64),
+                        max_bound_high: bounds.map_or(0, |(_, hi)| (hi >> 64) as i64),
+                    })
+                    .collect(),
             })
         } else {
             return plan_err!("unsupported physical expr extension: {node}");
@@ -5946,6 +6657,13 @@ impl RemoteExecutionCodec {
                 .map_err(|_| {
                     plan_datafusion_err!("identity writer partition count is too large")
                 })?,
+            domain_metadata_actions: context
+                .domain_metadata_actions_json
+                .as_deref()
+                .map(|s| self.try_decode_json(s, "Delta domain metadata actions"))
+                .transpose()?
+                .unwrap_or_default(),
+            reads_target_table: context.reads_target_table,
         })
     }
 
@@ -5969,6 +6687,15 @@ impl RemoteExecutionCodec {
             identity_writer_partitions: context
                 .identity_writer_partitions
                 .map(|count| count as u64),
+            domain_metadata_actions_json: (!context.domain_metadata_actions.is_empty())
+                .then(|| {
+                    self.try_encode_json(
+                        &context.domain_metadata_actions,
+                        "Delta domain metadata actions",
+                    )
+                })
+                .transpose()?,
+            reads_target_table: context.reads_target_table,
         })
     }
 
@@ -7025,6 +7752,107 @@ impl RemoteExecutionCodec {
     fn try_encode_statistics(&self, statistics: &Statistics) -> Result<Vec<u8>> {
         try_encode_message::<gen_datafusion_common::Statistics>(statistics.into())
     }
+
+    fn decode_catalog_file_commit(
+        &self,
+        commit: Option<r#gen::CatalogFileCommit>,
+    ) -> Option<CatalogFileCommit> {
+        commit.map(|commit| CatalogFileCommit {
+            catalog_table: commit.catalog_table,
+            table_url: commit.table_url,
+            write_format: commit.write_format,
+            write_options: commit
+                .write_options
+                .into_iter()
+                .map(|opt| (opt.key, opt.value))
+                .collect(),
+            table_options: commit
+                .table_options
+                .into_iter()
+                .map(|opt| (opt.key, opt.value))
+                .collect(),
+            is_existing_table: commit.is_existing_table,
+            partition_columns: commit.partition_columns,
+            static_partition: commit
+                .static_partition
+                .into_iter()
+                .map(|item| item.value)
+                .collect(),
+            replace_table_json: commit.replace_table_json,
+            path_glob_filter: commit.path_glob_filter,
+        })
+    }
+
+    fn encode_catalog_file_commit(
+        &self,
+        commit: Option<&CatalogFileCommit>,
+    ) -> Option<r#gen::CatalogFileCommit> {
+        commit.map(|commit| r#gen::CatalogFileCommit {
+            catalog_table: commit.catalog_table.clone(),
+            table_url: commit.table_url.clone(),
+            write_format: commit.write_format.clone(),
+            write_options: commit
+                .write_options
+                .iter()
+                .map(|(key, value)| r#gen::CatalogWriteOption {
+                    key: key.clone(),
+                    value: value.clone(),
+                })
+                .collect(),
+            table_options: commit
+                .table_options
+                .iter()
+                .map(|(key, value)| r#gen::CatalogWriteOption {
+                    key: key.clone(),
+                    value: value.clone(),
+                })
+                .collect(),
+            is_existing_table: commit.is_existing_table,
+            partition_columns: commit.partition_columns.clone(),
+            static_partition: commit
+                .static_partition
+                .iter()
+                .map(|value| r#gen::OptionalPartitionValue {
+                    value: value.clone(),
+                })
+                .collect(),
+            replace_table_json: commit.replace_table_json.clone(),
+            path_glob_filter: commit.path_glob_filter.clone(),
+        })
+    }
+}
+
+fn try_decode_file_write_overwrite_mode(
+    overwrite_mode: i32,
+    overwrite_static_prefix: String,
+    legacy_overwrite: bool,
+) -> Result<FileWriteOverwriteMode> {
+    match r#gen::FileWriteOverwriteMode::try_from(overwrite_mode)
+        .map_err(|_| plan_datafusion_err!("invalid file write overwrite mode: {overwrite_mode}"))?
+    {
+        r#gen::FileWriteOverwriteMode::None if legacy_overwrite => Ok(FileWriteOverwriteMode::Full),
+        r#gen::FileWriteOverwriteMode::None => Ok(FileWriteOverwriteMode::None),
+        r#gen::FileWriteOverwriteMode::Full => Ok(FileWriteOverwriteMode::Full),
+        r#gen::FileWriteOverwriteMode::Static => Ok(FileWriteOverwriteMode::Static {
+            prefix: object_store::path::Path::parse(overwrite_static_prefix)
+                .map_err(|e| plan_datafusion_err!("invalid static overwrite prefix: {e}"))?,
+        }),
+        r#gen::FileWriteOverwriteMode::Dynamic => Ok(FileWriteOverwriteMode::Dynamic),
+    }
+}
+
+fn encode_file_write_overwrite_mode(mode: &FileWriteOverwriteMode) -> (i32, String) {
+    match mode {
+        FileWriteOverwriteMode::None => (r#gen::FileWriteOverwriteMode::None as i32, String::new()),
+        FileWriteOverwriteMode::Full => (r#gen::FileWriteOverwriteMode::Full as i32, String::new()),
+        FileWriteOverwriteMode::Static { prefix } => (
+            r#gen::FileWriteOverwriteMode::Static as i32,
+            prefix.to_string(),
+        ),
+        FileWriteOverwriteMode::Dynamic => {
+            (r#gen::FileWriteOverwriteMode::Dynamic as i32, String::new())
+        }
+    }
 }
 
 /// Stage metadata can infer constants from scalar predicates in the producer.
@@ -7222,18 +8050,23 @@ mod tests {
                     .is_err()
             );
         }
-        let commit = DeltaCommitContext {
-            identity_columns_to_track: vec!["positive".into()],
-            identity_writer_partitions: Some(19),
-            ..Default::default()
-        };
-        let decoded = codec
-            .try_decode_delta_commit_context(&codec.try_encode_delta_commit_context(&commit)?)?;
-        assert_eq!(
-            decoded.identity_columns_to_track,
-            commit.identity_columns_to_track
-        );
-        assert_eq!(decoded.identity_writer_partitions, Some(19));
+        for reads_target_table in [false, true] {
+            let commit = DeltaCommitContext {
+                identity_columns_to_track: vec!["positive".into()],
+                identity_writer_partitions: Some(19),
+                reads_target_table,
+                ..Default::default()
+            };
+            let decoded = codec.try_decode_delta_commit_context(
+                &codec.try_encode_delta_commit_context(&commit)?,
+            )?;
+            assert_eq!(
+                decoded.identity_columns_to_track,
+                commit.identity_columns_to_track
+            );
+            assert_eq!(decoded.identity_writer_partitions, Some(19));
+            assert_eq!(decoded.reads_target_table, reads_target_table);
+        }
         Ok(())
     }
 
@@ -7279,6 +8112,9 @@ mod tests {
         let decoded = round_trip_udaf(AggregateUDF::from(Min::new()))?;
         assert!(decoded.inner().is::<Min>());
         assert_eq!(decoded.name(), "min");
+        let decoded = round_trip_udaf(AggregateUDF::from(Avg::new()))?;
+        assert!(decoded.inner().is::<Avg>());
+        assert_eq!(decoded.name(), "avg");
         for (operation, name) in [
             (BitwiseOperationType::And, "bit_and"),
             (BitwiseOperationType::Or, "bit_or"),
@@ -7358,6 +8194,46 @@ mod tests {
 
         assert!(decoded.inner().downcast_ref::<VectorSum>().is_some());
         assert_eq!(decoded.name(), "vector_sum");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_sketch_udafs() -> Result<()> {
+        let decoded = round_trip_udaf(AggregateUDF::from(CountMinSketch::new()))?;
+        let cms = decoded
+            .inner()
+            .downcast_ref::<CountMinSketch>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not CountMinSketch"))?;
+        assert_eq!(cms.config(), None);
+
+        let decoded = round_trip_udaf(AggregateUDF::from(CountMinSketch::with_config(
+            0.1, 0.95, 42,
+        )))?;
+        let cms = decoded
+            .inner()
+            .downcast_ref::<CountMinSketch>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not CountMinSketch"))?;
+        let cfg = cms
+            .config()
+            .ok_or_else(|| plan_datafusion_err!("expected bound CountMinSketch config"))?;
+        assert_eq!(cfg.eps(), 0.1);
+        assert_eq!(cfg.confidence(), 0.95);
+        assert_eq!(cfg.seed(), 42);
+
+        let decoded = round_trip_udaf(AggregateUDF::from(HllSketchAgg::new()))?;
+        let hll = decoded
+            .inner()
+            .downcast_ref::<HllSketchAgg>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not HllSketchAgg"))?;
+        assert_eq!(hll.lg_config_k(), None);
+
+        let decoded = round_trip_udaf(AggregateUDF::from(HllSketchAgg::with_lg_config_k(14)))?;
+        let hll = decoded
+            .inner()
+            .downcast_ref::<HllSketchAgg>()
+            .ok_or_else(|| plan_datafusion_err!("decoded UDAF is not HllSketchAgg"))?;
+        assert_eq!(hll.lg_config_k(), Some(14));
 
         Ok(())
     }
@@ -7620,9 +8496,14 @@ mod tests {
                 arguments: vec![],
             },
         };
-        let implementation: Arc<dyn ExecutionPlan> = Arc::new(
-            IcebergProcedureExec::try_new_from_serialized_table(call.clone(), "")?,
-        );
+        let implementation: Arc<dyn ExecutionPlan> =
+            Arc::new(IcebergProcedureExec::try_new_from_serialized(
+                call.clone(),
+                "",
+                "",
+                r#"{"Constant":true}"#,
+                None,
+            )?);
         let plan: Arc<dyn ExecutionPlan> = Arc::new(LakeProcedureExec::try_new(
             call.clone(),
             implementation,
@@ -7638,7 +8519,14 @@ mod tests {
 
         assert_eq!(decoded.call(), &call);
         assert_eq!(decoded.schema(), procedure.schema());
-        assert!(decoded.input().is::<IcebergProcedureExec>());
+        let decoded_inner = decoded
+            .input()
+            .downcast_ref::<IcebergProcedureExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded inner is not IcebergProcedureExec"))?;
+        assert_eq!(
+            decoded_inner.serialized_predicate()?,
+            r#"{"Constant":true}"#
+        );
         assert_eq!(
             decoded.root_placement(),
             LakeProcedureRootPlacement::Distributed
@@ -7683,11 +8571,11 @@ mod tests {
             DeltaScanByAddsExec::new(
                 files,
                 Url::parse("file:///tmp/optimize").map_err(|e| plan_datafusion_err!("{e}"))?,
+                "table-1".to_string(),
                 42,
                 schema.clone(),
                 schema,
                 Default::default(),
-                None,
                 None,
                 None,
                 None,
@@ -7726,6 +8614,8 @@ mod tests {
             optimized_partitions: 0,
             num_bins: 4,
             parallelism: 2,
+            zorder_columns: vec![],
+            clustering_columns: vec!["id".to_string()],
         };
         let maintenance = DeltaMaintenanceExec::try_new(call.clone(), Default::default(), None)?
             .with_optimize(rewrite, plan)?;
@@ -7756,6 +8646,7 @@ mod tests {
             .downcast_ref::<DeltaScanByAddsExec>()
             .ok_or_else(|| plan_datafusion_err!("expected scan"))?;
         assert!(scan.preserves_file_groups());
+        assert_eq!(scan.table_id(), "table-1");
         assert_eq!(scan.version(), 42);
         assert_eq!(scan.properties().output_partitioning().partition_count(), 4);
         assert_eq!(scan.benefits_from_input_partitioning(), vec![false]);
@@ -8254,6 +9145,44 @@ mod tests {
             };
             cases.push(rest);
         }
+        for existing in [true, false] {
+            use sail_common_datafusion::catalog::*;
+            let mut cas = replacement.clone();
+            cas.catalog.existing = existing;
+            cas.catalog.require_existing = existing;
+            cas.base_metadata_file =
+                existing.then(|| "tmp/replacement-codec/metadata/00001-base.metadata.json".into());
+            if !existing {
+                cas.metadata.snapshots.clear();
+                cas.metadata.snapshot_log.clear();
+                cas.metadata.metadata_log.clear();
+                cas.metadata.refs.clear();
+            }
+            let execution = LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("hms".into()),
+                cas.catalog.catalog_table.clone(),
+                CatalogTableIdentity {
+                    table_id: None,
+                    table_uri: Some(cas.metadata.location.clone()),
+                },
+                LakehouseOperation::Write,
+                LakehouseFormat::Iceberg,
+                LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: TableLifecycle::External,
+                    pointer: MetadataPointerAuthority::CatalogPropertyCas,
+                    commit: CommitAuthority::IcebergMetadataLocationCas,
+                },
+                ScanAuthority::ClientLakeSource,
+            );
+            cas.catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+                ignore_if_exists: false,
+                metadata_location: existing.then(|| {
+                    "file:///tmp/replacement-codec/metadata/00001-base.metadata.json".into()
+                }),
+                execution,
+            };
+            cases.push(cas);
+        }
         for replacement in cases {
             let expected =
                 serde_json::to_value(&replacement).map_err(|e| plan_datafusion_err!("{e}"))?;
@@ -8290,6 +9219,52 @@ mod tests {
                 commit.properties().output_partitioning().partition_count(),
                 1
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_staged_create_round_trips_proto() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let url = Url::parse("file:///tmp/delta-staged-create-codec/")
+            .map_err(|e| plan_datafusion_err!("{e}"))?;
+        let codec = RemoteExecutionCodec;
+        for staging_context in [Some("v1".into()), Some("preview".into()), None] {
+            let staged = DeltaStagedCreate {
+                catalog_table: vec!["catalog".into(), "schema".into(), "table".into()],
+                location: "s3://bucket/warehouse/staged".into(),
+                staging_table_id: "12345678-1234-1234-1234-123456789abc".into(),
+                staging_context,
+                comment: Some("staged table".into()),
+                ignore_if_exists: true,
+            };
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(
+                DeltaCommitExec::new(
+                    input.clone(),
+                    url.clone(),
+                    vec![],
+                    false,
+                    input.schema(),
+                    PhysicalSinkMode::IgnoreIfExists,
+                    None,
+                    DeltaCommitContext::default(),
+                    None,
+                )
+                .with_staged_create(Some(staged.clone())),
+            );
+            let rebuilt = plan.replace_children(
+                vec![input.clone()],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            let bytes = try_encode_physical_plan(&codec, rebuilt)?;
+            let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            let commit = decoded
+                .downcast_ref::<DeltaCommitExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a DeltaCommitExec"))?;
+            assert_eq!(commit.staged_create(), Some(&staged));
         }
         Ok(())
     }
@@ -8332,6 +9307,49 @@ mod tests {
                 assert_eq!(commit.removed_data_file_paths(), &["data/old.parquet"]);
             }
         }
+        // Also verify overwrite_filter round-trips cleanly.
+        let probe_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("part", DataType::Utf8, true),
+        ]));
+        let predicate: Arc<dyn PhysicalExpr> =
+            Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
+                Arc::new(datafusion::physical_expr::expressions::Column::new(
+                    "part", 1,
+                )),
+                datafusion::logical_expr::Operator::Eq,
+                Arc::new(datafusion::physical_expr::expressions::Literal::new(
+                    datafusion::common::ScalarValue::Utf8(Some("p1".to_string())),
+                )),
+            ));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            IcebergCommitExec::new(
+                input,
+                Url::parse("file:///tmp/iceberg-commit-codec-filter/")
+                    .map_err(|error| plan_datafusion_err!("{error}"))?,
+                None,
+                SnapshotUpdateKind::CopyOnWrite,
+            )
+            .with_expected_snapshot_id(Some(Some(7)))
+            .with_overwrite_filter(Some(
+                sail_iceberg::operations::conflict::OverwriteFilter::new(
+                    predicate.clone(),
+                    probe_schema.clone(),
+                ),
+            )),
+        );
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let commit = decoded
+            .downcast_ref::<IcebergCommitExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergCommitExec"))?;
+        let filter = commit
+            .overwrite_filter()
+            .ok_or_else(|| plan_datafusion_err!("decoded commit is missing overwrite_filter"))?;
+        assert_eq!(filter.probe_schema, probe_schema);
+        assert_eq!(filter.predicate.to_string(), predicate.to_string());
         Ok(())
     }
 
@@ -8361,7 +9379,10 @@ mod tests {
                     input.schema(),
                     PhysicalSinkMode::Append,
                     None,
-                    DeltaCommitContext::default(),
+                    DeltaCommitContext {
+                        reads_target_table: matches!(output, CommandOutput::Empty),
+                        ..Default::default()
+                    },
                     None,
                 )
                 .with_output(output),
@@ -8373,12 +9394,13 @@ mod tests {
             let bytes = try_encode_physical_plan(&codec, rebuilt)?;
             let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
             assert_eq!(decoded.schema(), output.schema());
+            let decoded_commit = decoded
+                .downcast_ref::<DeltaCommitExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected Delta commit"))?;
+            assert_eq!(decoded_commit.output(), output);
             assert_eq!(
-                decoded
-                    .downcast_ref::<DeltaCommitExec>()
-                    .ok_or_else(|| plan_datafusion_err!("expected Delta commit"))?
-                    .output(),
-                output
+                decoded_commit.commit_context().reads_target_table,
+                matches!(output, CommandOutput::Empty)
             );
         }
         for output in [CommandOutput::Empty, CommandOutput::Count] {
@@ -8953,6 +9975,141 @@ mod tests {
     }
 
     #[test]
+    fn parquet_exec_roundtrips_partitioned_file_validators() -> Result<()> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileGroup;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        let file_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let table_schema = TableSchema::from(file_schema);
+        let fixed_mtime = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .map_err(|e| plan_datafusion_err!("{e}"))?
+            .into();
+        let make_file = |path: &str, e_tag: Option<&str>, version: Option<&str>| {
+            PartitionedFile::new_from_meta(object_store::ObjectMeta {
+                location: object_store::path::Path::from(path),
+                last_modified: fixed_mtime,
+                size: 128,
+                e_tag: e_tag.map(str::to_string),
+                version: version.map(str::to_string),
+            })
+        };
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(table_schema)),
+        )
+        .with_file_groups(vec![
+            FileGroup::from(vec![
+                make_file("a.parquet", Some("etag-a"), None),
+                make_file("b.parquet", None, Some("ver-b")),
+            ]),
+            FileGroup::from(vec![
+                make_file("c.parquet", Some("etag-c"), Some("ver-c")),
+                make_file("d.parquet", None, None),
+            ]),
+        ])
+        .build();
+        let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
+        let codec = RemoteExecutionCodec;
+        let bytes = crate::proto::encode_remote_physical_plan(&codec, Arc::clone(&plan))?;
+        let decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let scan = decoded
+            .downcast_ref::<DataSourceExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a Parquet scan"))?;
+        let decoded_config = scan
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .ok_or_else(|| plan_datafusion_err!("decoded source is not a file scan"))?;
+        assert_eq!(decoded_config.file_groups.len(), 2);
+        let g0 = decoded_config.file_groups[0].files();
+        assert_eq!(g0[0].object_meta.e_tag.as_deref(), Some("etag-a"));
+        assert_eq!(g0[0].object_meta.version, None);
+        assert_eq!(g0[1].object_meta.e_tag, None);
+        assert_eq!(g0[1].object_meta.version.as_deref(), Some("ver-b"));
+        let g1 = decoded_config.file_groups[1].files();
+        assert_eq!(g1[0].object_meta.e_tag.as_deref(), Some("etag-c"));
+        assert_eq!(g1[0].object_meta.version.as_deref(), Some("ver-c"));
+        assert_eq!(g1[1].object_meta.e_tag, None);
+        assert_eq!(g1[1].object_meta.version, None);
+
+        // Mismatched file_validators group count must fail decoding.
+        let converter = crate::proto::converter::RemotePhysicalProtoConverter::default();
+        let mut raw_bytes = Vec::new();
+        let remote = Arc::new(RemoteDataSourceExec::new(
+            plan.downcast_ref::<DataSourceExec>()
+                .ok_or_else(|| plan_datafusion_err!("original plan is not a Parquet scan"))?,
+        ));
+        codec.try_encode(remote, &mut raw_bytes, &converter)?;
+        let node = try_decode_message::<ExtendedPhysicalPlanNode>(&raw_bytes)?;
+        let Some(NodeKind::Parquet(orig_parquet)) = node.node_kind.as_ref() else {
+            return plan_err!("Expected Parquet codec node");
+        };
+        // Unmarked scans must default to `immutable_files = false` even under Strict cast mode.
+        assert!(!orig_parquet.immutable_files);
+
+        let mut bad_groups = node.clone();
+        if let Some(NodeKind::Parquet(parquet)) = bad_groups.node_kind.as_mut() {
+            parquet.file_validators.pop();
+        }
+        assert!(
+            codec
+                .try_decode(
+                    &bad_groups.encode_to_vec(),
+                    &[],
+                    &TaskContext::default(),
+                    &converter
+                )
+                .is_err()
+        );
+
+        // Mismatched per-group file count must also fail decoding.
+        let mut bad_files = node;
+        if let Some(NodeKind::Parquet(parquet)) = bad_files.node_kind.as_mut() {
+            parquet.file_validators[0].files.pop();
+        }
+        assert!(
+            codec
+                .try_decode(
+                    &bad_files.encode_to_vec(),
+                    &[],
+                    &TaskContext::default(),
+                    &converter
+                )
+                .is_err()
+        );
+
+        // Explicitly marked protocol-immutable files must round-trip `immutable_files = true`.
+        let mut imm_file = make_file("immutable.parquet", None, None);
+        imm_file
+            .extensions
+            .insert(sail_common_datafusion::scan::ImmutableParquetFile);
+        let imm_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(TableSchema::from(Arc::new(
+                Schema::new(vec![Field::new("id", DataType::Int64, false)]),
+            )))),
+        )
+        .with_file_groups(vec![FileGroup::from(vec![imm_file])])
+        .build();
+        let imm_scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(imm_config);
+        let imm_bytes = crate::proto::encode_remote_physical_plan(&codec, Arc::clone(&imm_scan))?;
+        let imm_decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &imm_bytes)?;
+        let imm_decoded_config = imm_decoded
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|s| s.data_source().downcast_ref::<FileScanConfig>())
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a Parquet file scan"))?;
+        assert!(
+            imm_decoded_config.file_groups[0].files()[0]
+                .extensions
+                .get::<sail_common_datafusion::scan::ImmutableParquetFile>()
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_round_trip_iceberg_merge_lineage() -> Result<()> {
         use datafusion::physical_plan::empty::EmptyExec;
         use sail_iceberg::physical_plan::RowLineage;
@@ -9100,6 +10257,83 @@ mod tests {
                 .try_encode_expr(&unknown, &mut Vec::new(), &encode_context)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_hilbert_key_expr() -> Result<()> {
+        let column_paths = vec![
+            vec!["id".to_string()],
+            vec!["nested".to_string(), "x".to_string()],
+        ];
+        let string_boundaries = vec![
+            vec!["customer0001".to_string(), "customer9999".to_string()],
+            vec![],
+        ];
+        let expression = Arc::new(
+            sail_delta_lake::clustering::hilbert::HilbertKeyExpr::try_new_with_boundaries(
+                column_paths.clone(),
+                string_boundaries.clone(),
+            )?,
+        ) as Arc<dyn PhysicalExpr>;
+        let context = UnusedPhysicalExprCodecContext;
+        let encode_context = PhysicalExprEncodeCtx::new(&context);
+        let mut buf = Vec::new();
+        RemoteExecutionCodec.try_encode_expr(&expression, &mut buf, &encode_context)?;
+        let schema = Schema::empty();
+        let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
+        let decoded = RemoteExecutionCodec.try_decode_expr(&buf, &[], &decode_context)?;
+        let decoded_hilbert = decoded
+            .downcast_ref::<sail_delta_lake::clustering::hilbert::HilbertKeyExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected HilbertKeyExpr after decode"))?;
+        assert_eq!(decoded_hilbert.column_paths(), column_paths.as_slice());
+        assert_eq!(
+            decoded_hilbert.string_boundaries(),
+            string_boundaries.as_slice()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_zorder_key_expr() -> Result<()> {
+        let column_paths = vec![
+            vec!["amount".to_string()],
+            vec!["a".to_string()],
+            vec!["nested".to_string(), "x".to_string()],
+        ];
+        let string_boundaries = vec![
+            vec![],
+            vec!["customer0001".to_string(), "customer9999".to_string()],
+            vec![],
+        ];
+        let coord_bounds = vec![
+            Some((-10_i128.pow(37), 10_i128.pow(37) + 1)),
+            Some((10, 1000)),
+            None,
+        ];
+        let expression = Arc::new(
+            sail_delta_lake::clustering::zorder::ZOrderKeyExpr::try_new_with_stats(
+                column_paths.clone(),
+                string_boundaries.clone(),
+                coord_bounds.clone(),
+            )?,
+        ) as Arc<dyn PhysicalExpr>;
+        let context = UnusedPhysicalExprCodecContext;
+        let encode_context = PhysicalExprEncodeCtx::new(&context);
+        let mut buf = Vec::new();
+        RemoteExecutionCodec.try_encode_expr(&expression, &mut buf, &encode_context)?;
+        let schema = Schema::empty();
+        let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
+        let decoded = RemoteExecutionCodec.try_decode_expr(&buf, &[], &decode_context)?;
+        let decoded_zorder = decoded
+            .downcast_ref::<sail_delta_lake::clustering::zorder::ZOrderKeyExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected ZOrderKeyExpr after decode"))?;
+        assert_eq!(decoded_zorder.column_paths(), column_paths.as_slice());
+        assert_eq!(
+            decoded_zorder.string_boundaries(),
+            string_boundaries.as_slice()
+        );
+        assert_eq!(decoded_zorder.coord_bounds(), coord_bounds.as_slice());
         Ok(())
     }
 
@@ -10443,6 +11677,87 @@ mod tests {
     }
 
     #[test]
+    fn test_round_trip_partition_commit_nodes() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let codec = RemoteExecutionCodec;
+        let ctx = TaskContext::default();
+        let write_id = uuid::Uuid::from_u128(99);
+        let store_url = datafusion::execution::object_store::ObjectStoreUrl::parse("s3://bucket")?;
+        let table_path = object_store::path::Path::from("warehouse/t");
+        let empty = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+
+        let catalog_config = CatalogFileCommit {
+            catalog_table: vec!["glue".into(), "db".into(), "t".into()],
+            table_url: "s3://bucket/warehouse/t/".into(),
+            write_format: "parquet".into(),
+            write_options: vec![("delimiter".into(), "|".into())],
+            table_options: vec![("delimiter".into(), ",".into())],
+            is_existing_table: true,
+            partition_columns: vec!["p1".into(), "p2".into()],
+            static_partition: vec![Some("1".into()), None],
+            replace_table_json: Some("{\"mode\":\"CreateOrReplace\"}".into()),
+            path_glob_filter: Some("*.csv.gz".into()),
+        };
+
+        for mode in [
+            FileWriteOverwriteMode::None,
+            FileWriteOverwriteMode::Full,
+            FileWriteOverwriteMode::Static {
+                prefix: object_store::path::Path::from("p1=1/p2=a%2Fb"),
+            },
+            FileWriteOverwriteMode::Dynamic,
+        ] {
+            let file_commit = FileWriteCommitExec::new(
+                Arc::clone(&empty) as Arc<dyn ExecutionPlan>,
+                store_url.clone(),
+                table_path.clone(),
+                write_id,
+            )
+            .with_overwrite_mode(mode.clone())
+            .with_catalog_commit(Some(catalog_config.clone()));
+            let bytes = try_encode_physical_plan(&codec, Arc::new(file_commit))?;
+            let decoded = try_decode_physical_plan(&ctx, &codec, &bytes)?;
+            let decoded = decoded
+                .downcast_ref::<FileWriteCommitExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected FileWriteCommitExec"))?;
+            assert_eq!(decoded.overwrite_mode(), &mode);
+            assert_eq!(decoded.catalog_commit(), Some(&catalog_config));
+
+            let staged_writer = Arc::new(StagedFileWriteExec::new(
+                Arc::clone(&empty) as Arc<dyn ExecutionPlan>,
+                store_url.clone(),
+                object_store::path::Path::from("warehouse/t/._sail_staging_test"),
+            ));
+            let staged_commit = StagedFileWriteCommitExec::new(
+                staged_writer,
+                store_url.clone(),
+                table_path.clone(),
+                write_id,
+                mode.clone(),
+                Some(catalog_config.clone()),
+            );
+            let bytes = try_encode_physical_plan(&codec, Arc::new(staged_commit))?;
+            let decoded = try_decode_physical_plan(&ctx, &codec, &bytes)?;
+            let decoded = decoded
+                .downcast_ref::<StagedFileWriteCommitExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected StagedFileWriteCommitExec"))?;
+            assert_eq!(decoded.overwrite_mode(), &mode);
+            assert_eq!(decoded.catalog_commit(), Some(&catalog_config));
+            assert_eq!(decoded.table_path(), &table_path);
+            let decoded_writer = decoded
+                .input()
+                .downcast_ref::<StagedFileWriteExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected StagedFileWriteExec"))?;
+            assert_eq!(
+                decoded_writer.staging_path(),
+                &object_store::path::Path::from("warehouse/t/._sail_staging_test")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_round_trip_parquet_write_plan_keeps_planned_schema() -> Result<()> {
         use std::collections::HashMap;
 
@@ -10771,6 +12086,16 @@ mod tests {
 
     #[test]
     fn test_range_split_points_and_channel_round_trip() -> Result<()> {
+        // Nested physical plan codec round trips can exceed the default test thread stack in debug builds.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(range_split_points_and_channel_round_trip)
+            .map_err(|e| plan_datafusion_err!("{e}"))?
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    fn range_split_points_and_channel_round_trip() -> Result<()> {
         use datafusion::arrow::compute::SortOptions;
         use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
         use datafusion::physical_plan::empty::EmptyExec;
@@ -11234,6 +12559,78 @@ mod tests {
                 Arc::new(Int64Array::from(vec![Some(2), Some(3), None])),
             ],
         )
+    }
+
+    #[test]
+    fn test_round_trip_distributed_coalesce_lazy_with_metadata() -> Result<()> {
+        use std::collections::{BTreeMap, HashMap};
+
+        use datafusion::arrow::array::{ArrayRef, FixedSizeBinaryArray};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::common::DFSchema;
+        use datafusion::logical_expr::ExprSchemable;
+        use datafusion::logical_expr::execution_props::ExecutionProps;
+        use datafusion::physical_expr::create_physical_expr;
+        use sail_common_datafusion::uuid::{UUID_EXTENSION_NAME, UUID_METADATA_KEY};
+        use sail_function::scalar::conditional::coalesce_lazy::CoalesceLazy;
+
+        let uuid_meta = BTreeMap::from([(
+            UUID_METADATA_KEY.to_string(),
+            UUID_EXTENSION_NAME.to_string(),
+        )]);
+        let field_meta = HashMap::from([(
+            UUID_METADATA_KEY.to_string(),
+            UUID_EXTENSION_NAME.to_string(),
+        )]);
+        let fields = vec![
+            Field::new("a", DataType::FixedSizeBinary(16), true).with_metadata(field_meta.clone()),
+            Field::new("b", DataType::FixedSizeBinary(16), true).with_metadata(field_meta.clone()),
+        ];
+        let schema = Arc::new(Schema::new(fields.clone()));
+        let dfschema = DFSchema::from_unqualified_fields(fields.into(), HashMap::new())?;
+        let logical = CoalesceLazy::call_with_metadata(
+            vec![
+                datafusion::logical_expr::col("a"),
+                datafusion::logical_expr::col("b"),
+            ],
+            uuid_meta.clone(),
+        )?;
+        let (_, logical_field) = logical.to_field(&dfschema)?;
+        assert_eq!(logical_field.metadata(), &field_meta);
+
+        let physical = create_physical_expr(
+            &logical,
+            &dfschema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )?;
+        let physical_field = physical.return_field(schema.as_ref())?;
+        assert_eq!(physical_field.metadata(), &field_meta);
+
+        let decoded = round_trip_expr(&physical, schema.as_ref())?;
+        let hof = as_hof(&decoded)?;
+        let udf_any = hof.fun().inner().as_ref() as &dyn std::any::Any;
+        let decoded_udf = udf_any
+            .downcast_ref::<CoalesceLazy>()
+            .ok_or_else(|| plan_datafusion_err!("decoded HOF should be CoalesceLazy"))?;
+        assert_eq!(decoded_udf.return_metadata(), Some(&uuid_meta));
+        assert_eq!(decoded_udf, &CoalesceLazy::with_metadata(uuid_meta));
+        assert_eq!(decoded.return_field(schema.as_ref())?, physical_field);
+
+        let a_array: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some([1_u8; 16].as_slice()), None, None].into_iter(),
+            16,
+        )?);
+        let b_array: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [
+                Some([2_u8; 16].as_slice()),
+                Some([3_u8; 16].as_slice()),
+                None,
+            ]
+            .into_iter(),
+            16,
+        )?);
+        assert_same_result(&physical, &decoded, schema, vec![a_array, b_array])
     }
 
     /// A right-only comparator routed to `ArraySort::new_swapped()`. Proves
@@ -11722,8 +13119,14 @@ mod tests {
     #[test]
     fn test_round_trip_spark_date_format_round_trip() -> Result<()> {
         let decoded = round_trip_udf(ScalarUDF::from(DateFormat::new(Arc::from("UTC"))))?;
+        let udf = downcast_udf::<DateFormat>(&decoded, "SparkDateFormat")?;
+        assert_eq!(udf.session_timezone(), "UTC");
+        assert!(!udf.nullable());
 
-        assert!(decoded.inner().downcast_ref::<DateFormat>().is_some());
+        let decoded = round_trip_udf(ScalarUDF::from(DateFormat::new_nullable(Arc::from("UTC"))))?;
+        let udf = downcast_udf::<DateFormat>(&decoded, "SparkDateFormat")?;
+        assert_eq!(udf.session_timezone(), "UTC");
+        assert!(udf.nullable());
         Ok(())
     }
 

@@ -38,6 +38,48 @@ impl PlanResolver<'_> {
         }
     }
 
+    pub(in super::super) async fn resolve_delta_time_travel_target(
+        &self,
+        temporal: Option<spec::TableTemporal>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(Option<i64>, Option<String>)> {
+        let Some(temporal) = temporal else {
+            return Ok((None, None));
+        };
+        match temporal {
+            spec::TableTemporal::Version { value } => {
+                let version = self
+                    .evaluate_time_travel_version_i64(value, "version", state)
+                    .await?;
+                Ok((Some(version), None))
+            }
+            spec::TableTemporal::Timestamp { value } => {
+                // Use Spark's LTZ cast for DST gaps and overlaps even when the default is NTZ.
+                // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaTimeTravelSpec.scala#L52-L74
+                let timestamp = spec::Expr::Cast {
+                    expr: Box::new(value),
+                    cast_to_type: spec::DataType::Timestamp {
+                        time_unit: spec::TimeUnit::Microsecond,
+                        timestamp_type: spec::TimestampType::WithLocalTimeZone,
+                    },
+                    naming: spec::CastNaming::Cast,
+                    is_try: true,
+                };
+                let resolved = self
+                    .resolve_time_travel_expression(timestamp, "timestamp", state)
+                    .await?;
+                let scalar = self.execute_time_travel_scalar(resolved).await?;
+                if scalar.is_null() {
+                    return Err(PlanError::invalid(
+                        "[DELTA_TIMESTAMP_INVALID] The provided timestamp cannot be converted to a valid timestamp.",
+                    ));
+                }
+                let timestamp = Self::normalize_time_travel_timestamp_scalar(scalar)?;
+                Ok((None, Some(timestamp)))
+            }
+        }
+    }
+
     async fn resolve_delta_time_travel_options(
         &self,
         temporal: spec::TableTemporal,

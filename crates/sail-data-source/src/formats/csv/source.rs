@@ -31,6 +31,7 @@ use datafusion_datasource::{FileRange, PartitionedFile, TableSchema};
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{GetOptions, GetResultPayload, ObjectStore};
+use regex::Regex;
 
 use super::decoder::{CsvInputDecoder, CsvInputReader, decode_csv_input_stream};
 use super::projected::{DecoderBatchReader, ProjectedCsvDecoder, ProjectedCsvOptions};
@@ -183,6 +184,20 @@ impl CsvSource {
         self.options.escape
     }
 
+    fn null_regex(&self) -> Option<&str> {
+        self.options.null_regex.as_deref()
+    }
+
+    fn compile_null_regex(&self) -> Result<Option<Regex>> {
+        self.null_regex()
+            .map(|pattern| {
+                Regex::new(pattern).map_err(|e| {
+                    exec_datafusion_err!("Unable to parse CSV null regex '{pattern}': {e}")
+                })
+            })
+            .transpose()
+    }
+
     fn open<R: Read + Send + 'static>(&self, reader: R) -> Result<CsvBatchReader> {
         let schema = self.table_schema.file_schema();
         match self.projected_decoder()? {
@@ -206,6 +221,7 @@ impl CsvSource {
         if !self.all_string_fields() {
             return Ok(None);
         }
+        let null_regex = self.compile_null_regex()?;
         let decoder = ProjectedCsvDecoder::try_new(ProjectedCsvOptions {
             schema: Arc::clone(self.table_schema.file_schema()),
             projection: self.projection.file_indices.clone(),
@@ -217,6 +233,7 @@ impl CsvSource {
             has_header: self.has_header(),
             truncated_rows: self.truncate_rows(),
             ignore_extra_fields: self.permissive_multiline(),
+            null_regex,
             batch_size: self.batch_size()?,
         })?;
         Ok(Some(decoder))
@@ -239,6 +256,9 @@ impl CsvSource {
         }
         if let Some(comment) = self.comment() {
             builder = builder.with_comment(comment);
+        }
+        if let Some(null_regex) = self.compile_null_regex()? {
+            builder = builder.with_null_regex(null_regex);
         }
 
         Ok(builder)

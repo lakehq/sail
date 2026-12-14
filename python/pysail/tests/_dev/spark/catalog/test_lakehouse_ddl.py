@@ -296,6 +296,10 @@ def test_iceberg_create_table_distinguishes_dotted_column_from_nested_struct_fie
         nested_meta = _find_latest_metadata(nested_dir)
         nested_spec = next(s for s in nested_meta["partition-specs"] if s["spec-id"] == nested_meta["default-spec-id"])
         assert [f["source-id"] for f in nested_spec["fields"]] == [nested_id]
+        dot_ddl = spark.sql("SHOW CREATE TABLE default.iceberg_dot").first().createtab_stmt
+        nested_ddl = spark.sql("SHOW CREATE TABLE default.iceberg_nested").first().createtab_stmt
+        assert "PARTITIONED BY (`p.x`)" in dot_ddl
+        assert "PARTITIONED BY (`p`.`x`)" in nested_ddl
 
         dup_loc = escape_sql_string_literal(str(tmp_path / "iceberg_dup"))
         with pytest.raises(Exception, match=r"(?i)duplicate partition field"):

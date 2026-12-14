@@ -9,6 +9,8 @@ use datafusion::physical_plan::metrics::Time;
 use sail_common::process_memory::available_memory;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
+use crate::formats::parquet::writer::zstd_store::{ZstdContextPool, ZstdOversizedLease};
+
 /// Maximum uncompressed input bytes per row-group slab before dividing a batch.
 const SLAB_BYTES: usize = 64 * 1024 * 1024;
 
@@ -62,6 +64,9 @@ pub(super) struct EncodeLimits {
     queue: usize,
     /// Wakes files that wait to start jobs when waiting jobs drop below the queue limit.
     turn: Notify,
+    /// Shared pool of oversized (`> 2 MiB`) Zstandard contexts retained only while
+    /// active tasks that produced or borrowed oversized contexts are still running.
+    zstd_pool: Arc<ZstdContextPool>,
 }
 
 /// Counts a job as waiting for its turn to encode until this is dropped.
@@ -153,6 +158,7 @@ impl EncodeLimits {
             waiting: AtomicUsize::new(0),
             queue: jobs.saturating_mul(QUEUE_PER_JOB),
             turn: Notify::new(),
+            zstd_pool: Arc::new(ZstdContextPool::new(jobs)),
         })
     }
 
@@ -193,6 +199,12 @@ impl EncodeLimits {
     pub(super) fn active_files(&self) -> usize {
         self.active_files.load(Ordering::Acquire)
     }
+
+    /// The shared pool of oversized Zstandard contexts for these limits.
+    #[cfg(test)]
+    pub(super) fn zstd_pool(&self) -> &Arc<ZstdContextPool> {
+        &self.zstd_pool
+    }
 }
 
 /// What the files of a writer task share for encoding.
@@ -201,6 +213,7 @@ pub(super) struct EncodeResources {
     pool: Arc<dyn MemoryPool>,
     reserved: AtomicUsize,
     elapsed_compute: Time,
+    zstd_lease: Arc<ZstdOversizedLease>,
 }
 
 impl Drop for EncodeResources {
@@ -216,12 +229,19 @@ impl EncodeResources {
         pool: Arc<dyn MemoryPool>,
         elapsed_compute: Time,
     ) -> Self {
+        let zstd_lease = Arc::new(ZstdOversizedLease::new(Arc::clone(&limits.zstd_pool)));
         Self {
             limits,
             pool,
             reserved: AtomicUsize::new(0),
             elapsed_compute,
+            zstd_lease,
         }
+    }
+
+    /// The per-task lazy lease on the shared oversized Zstandard context pool.
+    pub(super) fn zstd_lease(&self) -> &Arc<ZstdOversizedLease> {
+        &self.zstd_lease
     }
 
     /// The size of the input that the jobs of a row group of a file

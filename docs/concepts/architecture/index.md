@@ -6,7 +6,7 @@ rank: 1
 # Architecture
 
 Sail is a high-performance, user-friendly compute engine that supports both local and cluster modes.
-The **local mode** is designed for ad-hoc data analysis and development, while the **cluster mode** supports distributed data processing at scale.
+The **local mode** is designed for ad hoc data analysis and development, while the **cluster mode** supports distributed data processing at scale.
 The architecture of Sail allows for transitions between these modes, so users can scale their workloads from laptops to clusters with minimal friction.
 
 Sail is a Spark Connect server that maintains a bidirectional gRPC connection with the PySpark client.

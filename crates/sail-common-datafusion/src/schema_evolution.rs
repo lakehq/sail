@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -1017,6 +1017,10 @@ fn is_pure_name_structural_narrowing_inner(
 
     match (source.data_type(), target.data_type()) {
         (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
+            let mut seen = HashSet::with_capacity(source_fields.len());
+            if !source_fields.iter().all(|f| seen.insert(f.name().as_str())) {
+                return false;
+            }
             target_fields.iter().all(|target_field| {
                 source_fields
                     .iter()
@@ -1221,6 +1225,18 @@ fn struct_field_id(field: &Field) -> Option<&str> {
     STRUCT_FIELD_ID_METADATA_KEYS
         .iter()
         .find_map(|key| field.metadata().get(key).map(String::as_str))
+}
+
+pub(crate) fn has_exact_positional_names(
+    source: &[Arc<Field>],
+    target: &[Arc<Field>],
+    matching: StructFieldMatching,
+) -> bool {
+    matches!(
+        matching,
+        StructFieldMatching::Name | StructFieldMatching::CaseInsensitiveName
+    ) && source.len() == target.len()
+        && source.iter().zip(target).all(|(s, t)| s.name() == t.name())
 }
 
 pub fn find_matching_struct_field<'a>(
@@ -1505,6 +1521,25 @@ fn validate_struct_compatibility_with_variant(
     matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
 ) -> Result<()> {
+    if has_exact_positional_names(source_fields, target_fields, matching) {
+        for (source_field, target_field) in source_fields.iter().zip(target_fields.iter()) {
+            if !can_cast_field_with_schema_evolution(
+                source_field,
+                target_field,
+                matching,
+                cast_mode,
+            )? {
+                return exec_err!(
+                    "Cannot cast struct field '{}' from type {} to type {}",
+                    target_field.name(),
+                    source_field.data_type(),
+                    target_field.data_type()
+                );
+            }
+        }
+        return Ok(());
+    }
+
     if cast_mode != SchemaEvolutionCastMode::Parquet
         && matching == StructFieldMatching::Name
         && !target_fields.iter().any(|target| {
@@ -4351,31 +4386,39 @@ fn cast_struct_array_to_fields(
     let effective_nulls = NullBuffer::union(parent_nulls, source_struct.nulls());
     let mut fields: Vec<Arc<Field>> = Vec::with_capacity(target_fields.len());
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
+    let positional = has_exact_positional_names(source_struct.fields(), target_fields, matching);
 
-    for target_child in target_fields {
+    for (target_index, target_child) in target_fields.iter().enumerate() {
         fields.push(Arc::clone(target_child));
-        let child_array =
-            match find_matching_struct_field(source_struct.fields(), target_child, matching)? {
-                Some((source_index, source_child)) => cast_array_with_schema_evolution_inner(
-                    source_struct.column(source_index),
-                    Some(source_child),
-                    target_child.as_ref(),
-                    effective_nulls.as_ref(),
-                    cast_options,
-                    matching,
-                    cast_mode,
+        let matched = if positional {
+            source_struct
+                .fields()
+                .get(target_index)
+                .map(|source_child| (target_index, source_child))
+        } else {
+            find_matching_struct_field(source_struct.fields(), target_child, matching)?
+        };
+        let child_array = match matched {
+            Some((source_index, source_child)) => cast_array_with_schema_evolution_inner(
+                source_struct.column(source_index),
+                Some(source_child),
+                target_child.as_ref(),
+                effective_nulls.as_ref(),
+                cast_options,
+                matching,
+                cast_mode,
+            )?,
+            None => match field_default_array(target_child, num_rows)? {
+                Some(value) => value,
+                None => new_null_array_for_schema_evolution(
+                    target_child.data_type(),
+                    num_rows,
+                    effective_nulls
+                        .as_ref()
+                        .is_some_and(|nulls| nulls.null_count() == num_rows),
                 )?,
-                None => match field_default_array(target_child, num_rows)? {
-                    Some(value) => value,
-                    None => new_null_array_for_schema_evolution(
-                        target_child.data_type(),
-                        num_rows,
-                        effective_nulls
-                            .as_ref()
-                            .is_some_and(|nulls| nulls.null_count() == num_rows),
-                    )?,
-                },
-            };
+            },
+        };
         validate_child_field_logical_nullability(
             &child_array,
             target_child.as_ref(),
@@ -8911,6 +8954,193 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn struct_exact_positional_names_widens_duplicate_and_case_variant_fields() -> Result<()> {
+        // 1. Case-variant struct fields (`a`, `A`): exact positional widening from NOT NULL to
+        //    NULLABLE succeeds under CaseInsensitiveName while preserving both columns.
+        let case_source_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("A", DataType::Utf8, false),
+        ]);
+        let case_target_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("A", DataType::Utf8, true),
+        ]);
+        let case_source_field = Arc::new(Field::new(
+            "s",
+            DataType::Struct(case_source_fields.clone()),
+            true,
+        ));
+        let case_target_field = Field::new("s", DataType::Struct(case_target_fields), true);
+        validate_parquet_field(
+            "s",
+            &case_target_field,
+            &case_source_field,
+            StructFieldMatching::CaseInsensitiveName,
+        )?;
+        assert!(can_cast_field_with_schema_evolution(
+            &case_source_field,
+            &case_target_field,
+            StructFieldMatching::CaseInsensitiveName,
+            SchemaEvolutionCastMode::Parquet,
+        )?);
+        let case_source_array: ArrayRef = Arc::new(StructArray::try_new(
+            case_source_fields,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["x", "y"])),
+            ],
+            None,
+        )?);
+        let case_casted = cast_array_with_schema_evolution_inner(
+            &case_source_array,
+            Some(&case_source_field),
+            &case_target_field,
+            None,
+            &DEFAULT_CAST_OPTIONS,
+            StructFieldMatching::CaseInsensitiveName,
+            SchemaEvolutionCastMode::Parquet,
+        )?;
+        assert_eq!(
+            case_casted
+                .as_struct()
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[1, 2]
+        );
+        assert_eq!(
+            case_casted
+                .as_struct()
+                .column(1)
+                .as_string::<i32>()
+                .value(0),
+            "x"
+        );
+        assert_eq!(
+            case_casted
+                .as_struct()
+                .column(1)
+                .as_string::<i32>()
+                .value(1),
+            "y"
+        );
+
+        // 2. Duplicate struct field names (`a`, `a`): positional widening preserves distinct
+        //    values and refuses DataFusion's name-based narrowing fast path.
+        let dup_source_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("a", DataType::Int32, false),
+        ]);
+        let dup_target_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]);
+        let dup_source_field = Arc::new(Field::new(
+            "s",
+            DataType::Struct(dup_source_fields.clone()),
+            true,
+        ));
+        let dup_target_field = Field::new("s", DataType::Struct(dup_target_fields), true);
+        assert!(!is_pure_name_structural_narrowing(
+            &dup_source_field,
+            &dup_target_field
+        ));
+        let dup_source_array: ArrayRef = Arc::new(StructArray::try_new(
+            dup_source_fields,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+            None,
+        )?);
+        for matching in [
+            StructFieldMatching::Name,
+            StructFieldMatching::CaseInsensitiveName,
+        ] {
+            validate_parquet_field("s", &dup_target_field, &dup_source_field, matching)?;
+            assert!(can_cast_field_with_schema_evolution(
+                &dup_source_field,
+                &dup_target_field,
+                matching,
+                SchemaEvolutionCastMode::Parquet,
+            )?);
+            let dup_casted = cast_array_with_schema_evolution_inner(
+                &dup_source_array,
+                Some(&dup_source_field),
+                &dup_target_field,
+                None,
+                &DEFAULT_CAST_OPTIONS,
+                matching,
+                SchemaEvolutionCastMode::Parquet,
+            )?;
+            assert_eq!(
+                dup_casted
+                    .as_struct()
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .as_ref(),
+                &[1, 2]
+            );
+            assert_eq!(
+                dup_casted
+                    .as_struct()
+                    .column(1)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .as_ref(),
+                &[10, 20]
+            );
+        }
+
+        // 3. Subset projection with case-variant names still errors with ambiguity.
+        let subset_target = Field::new(
+            "s",
+            DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int32, true)])),
+            true,
+        );
+        let err = validate_parquet_field(
+            "s",
+            &subset_target,
+            &case_source_field,
+            StructFieldMatching::CaseInsensitiveName,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Multiple physical fields match"),
+            "{err}"
+        );
+        let err = can_cast_field_with_schema_evolution(
+            &case_source_field,
+            &subset_target,
+            StructFieldMatching::CaseInsensitiveName,
+            SchemaEvolutionCastMode::Parquet,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Multiple physical fields match"),
+            "{err}"
+        );
+        let err = cast_array_with_schema_evolution_inner(
+            &case_source_array,
+            Some(&case_source_field),
+            &subset_target,
+            None,
+            &DEFAULT_CAST_OPTIONS,
+            StructFieldMatching::CaseInsensitiveName,
+            SchemaEvolutionCastMode::Parquet,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Multiple physical fields match"),
+            "{err}"
+        );
+
         Ok(())
     }
 }

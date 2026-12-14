@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::functions_aggregate::{average, sum};
+use datafusion::functions_aggregate::sum;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchemaRef, DataFusionError, Result as DataFusionResult, ScalarValue,
@@ -17,6 +17,7 @@ use datafusion_expr::{
 use sail_common::spec;
 use sail_common_datafusion::input_file::is_input_file_metadata_function;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::aggregate::average::Avg;
 use sail_function::scalar::explode::Explode;
 use sail_function::scalar::misc::monotonically_increasing_id::MonotonicallyIncreasingId;
 use sail_function::scalar::misc::partition_id::PartitionId;
@@ -863,9 +864,7 @@ impl PlanResolver<'_> {
                 return Ok(true);
             };
             let udf = function.func.as_ref();
-            if !has_grouping
-                && (udf == sum::sum_udaf().as_ref() || udf == average::avg_udaf().as_ref())
-            {
+            if !has_grouping && (udf == sum::sum_udaf().as_ref() || udf.inner().is::<Avg>()) {
                 continue;
             }
             if !is_order_irrelevant_aggregate(udf, &function.params.args, schema)? {

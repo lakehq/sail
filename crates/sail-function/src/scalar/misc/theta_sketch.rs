@@ -5,9 +5,9 @@ use std::sync::Arc;
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, Int32Array, Int64Builder, new_null_array,
 };
-use arrow::datatypes::DataType;
-use datafusion_common::{Result, exec_err};
-use datafusion_expr::{ScalarFunctionArgs, ScalarUDFImpl};
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::{Result, exec_err, internal_err};
+use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::signature::{Signature, TypeSignature, Volatility};
 use datafusion_functions::utils::make_scalar_function;
@@ -51,16 +51,26 @@ impl ScalarUDFImpl for ThetaSketchEstimate {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if arg_types.len() != 1 {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
             return exec_err!(
                 "theta_sketch_estimate requires 1 argument, got {}",
-                arg_types.len()
+                args.arg_fields.len()
             );
-        }
-        match arg_types[0] {
-            DataType::Binary | DataType::Null => Ok(DataType::Int64),
-            ref data_type => {
+        };
+        match arg.data_type() {
+            DataType::Binary | DataType::Null => Ok(Arc::new(Field::new(
+                self.name(),
+                DataType::Int64,
+                arg.is_nullable() || arg.data_type().is_null(),
+            ))),
+            data_type => {
                 exec_err!("theta_sketch_estimate requires a binary argument, got {data_type}")
             }
         }
@@ -109,9 +119,23 @@ impl ScalarUDFImpl for ThetaUnion {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        validate_binary_set_op_types("theta_union", arg_types, true)?;
-        Ok(DataType::Binary)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        validate_binary_set_op_fields("theta_union", args.arg_fields, true)?;
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|f| f.is_nullable() || f.data_type().is_null());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Binary,
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -164,9 +188,23 @@ impl ScalarUDFImpl for ThetaIntersection {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        validate_binary_set_op_types("theta_intersection", arg_types, false)?;
-        Ok(DataType::Binary)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        validate_binary_set_op_fields("theta_intersection", args.arg_fields, false)?;
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|f| f.is_nullable() || f.data_type().is_null());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Binary,
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -217,9 +255,23 @@ impl ScalarUDFImpl for ThetaDifference {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        validate_binary_set_op_types("theta_difference", arg_types, false)?;
-        Ok(DataType::Binary)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        validate_binary_set_op_fields("theta_difference", args.arg_fields, false)?;
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|f| f.is_nullable() || f.data_type().is_null());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Binary,
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -322,27 +374,35 @@ fn theta_difference_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
     Ok(Arc::new(builder.finish()))
 }
 
-fn validate_binary_set_op_types(
+fn validate_binary_set_op_fields(
     function_name: &str,
-    arg_types: &[DataType],
+    arg_fields: &[FieldRef],
     has_lg_nom_entries: bool,
 ) -> Result<()> {
-    let expected = if has_lg_nom_entries { 2..=3 } else { 2..=2 };
-    if !expected.contains(&arg_types.len()) {
-        return exec_err!(
-            "{function_name} received invalid argument count: {}",
-            arg_types.len()
-        );
-    }
-    for data_type in &arg_types[0..2] {
-        if !matches!(data_type, DataType::Binary | DataType::Null) {
-            return exec_err!("{function_name} requires binary sketch arguments, got {data_type}");
+    let (left, right, lg_nom_entries) = match arg_fields {
+        [left, right] => (left, right, None),
+        [left, right, lg] if has_lg_nom_entries => (left, right, Some(lg)),
+        _ => {
+            return exec_err!(
+                "{function_name} received invalid argument count: {}",
+                arg_fields.len()
+            );
+        }
+    };
+    for field in [left, right] {
+        if !matches!(field.data_type(), DataType::Binary | DataType::Null) {
+            return exec_err!(
+                "{function_name} requires binary sketch arguments, got {}",
+                field.data_type()
+            );
         }
     }
-    if arg_types.len() == 3 && !matches!(arg_types[2], DataType::Int32 | DataType::Null) {
+    if let Some(lg) = lg_nom_entries
+        && !matches!(lg.data_type(), DataType::Int32 | DataType::Null)
+    {
         return exec_err!(
             "{function_name} requires an integer lgNomEntries argument, got {}",
-            arg_types[2]
+            lg.data_type()
         );
     }
     Ok(())

@@ -2,18 +2,17 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit};
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan, ScalarUDF, SortExpr};
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
-use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::spark_order_key::SparkOrderKey;
 use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitionNode};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::normalize_range_floats;
 use crate::resolver::PlanResolver;
+use crate::resolver::data_type::is_orderable_field;
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::seeded_random::SeededRandomScope;
 
@@ -152,24 +151,5 @@ impl PlanResolver<'_> {
             )),
         });
         Self::restore_missing_input_output(plan, output_schema)
-    }
-}
-
-/// Whether Spark can order values of the type, as in `RowOrdering.isOrderable`.
-fn is_orderable_field(field: &Field) -> bool {
-    !is_variant_storage_field(field) && is_orderable(field.data_type())
-}
-
-fn is_orderable(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Map(_, _) | DataType::Interval(IntervalUnit::MonthDayNano) => false,
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field) => is_orderable_field(field),
-        DataType::Struct(fields) => fields.iter().all(|field| is_orderable_field(field)),
-        DataType::Dictionary(_, value) => is_orderable(value),
-        _ => true,
     }
 }

@@ -25,10 +25,10 @@ This rule also applies to calls with literal arguments and to `jev_models()`.
 | `jev_system_one(state, questions [, options])`           | `answers MAP<STRING, VARIANT>` and inference metadata.                                                                           |
 | `jev_models([options])`                                  | `models ARRAY<STRUCT<name: STRING, description: STRING, release_date: STRING>>` and `request_id STRING`.                         |
 
-Each result is a `STRUCT`, except when a SQL `NULL` state produces a SQL `NULL` result.
+Each result is a `STRUCT` unless a SQL `NULL` state produces a SQL `NULL` result.
 
 Sail returns values from the [TypeSafe service](https://docs.typesafe.ai/api).
-Noul returns the probability of yes, from 0 to 1.
+Noul returns the probability of a yes answer, from 0 to 1.
 Noul does not convert this probability to a boolean value.
 Choice returns the selected answer and the probabilities for all choices.
 Score returns a probability-weighted value over rubric positions, with the first position at zero.
@@ -247,7 +247,7 @@ Within one function invocation, nearby rows can share a request when these value
 - API root URL
 - Model
 - Request options
-- Encoded state.
+- Encoded state
 
 A function invocation is one execution of a function on a batch of rows.
 Every question in one System One request sees the same state.
@@ -327,7 +327,7 @@ It includes subsequent delays and waits for an active-attempt slot.
 
 If elapsed time plus the next delay reaches the budget, Sail stops without another attempt.
 Sail does another check of the remaining budget after it gets an active-attempt slot.
-The budget does not cancel an attempt that already runs.
+An attempt that has already started can continue after the budget expires.
 Sail returns the last error when retries stop.
 
 ### Retry Delays and Errors

@@ -8,6 +8,7 @@ use std::time::Duration;
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::StringifiedPlan;
+use sail_common::runtime::RuntimeHandle;
 use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtension;
 use sail_common_datafusion::session::config::SessionConfigProvider;
@@ -293,6 +294,7 @@ impl SparkSession {
         name: String,
         info: Vec<StringifiedPlan>,
         stream: SendableRecordBatchStream,
+        runtime: &RuntimeHandle,
     ) -> SparkResult<StreamingQueryId> {
         if !stream.schema().fields().is_empty() {
             return Err(SparkError::invalid(
@@ -306,15 +308,17 @@ impl SparkSession {
             run_id: uuid::Uuid::new_v4().to_string(),
         };
         let mut state = self.state.lock()?;
-        let query = StreamingQuery::new(name, info, stream);
+        let query = StreamingQuery::new(name, info, stream, runtime);
         state.streaming_queries.add_query(id.clone(), query);
         Ok(id)
     }
 
-    pub(crate) fn stop_streaming_query(&self, id: &StreamingQueryId) -> SparkResult<()> {
+    pub(crate) fn stop_streaming_query(
+        &self,
+        id: &StreamingQueryId,
+    ) -> SparkResult<StreamingQueryAwaitHandle> {
         let mut state = self.state.lock()?;
-        state.streaming_queries.stop_query(id)?;
-        Ok(())
+        state.streaming_queries.stop_query(id)
     }
 
     pub(crate) fn explain_streaming_query(

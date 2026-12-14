@@ -12,7 +12,10 @@ use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     CreateTableColumnOptions, CreateTableMode, CreateTableOptions, StageTableOptions,
 };
-use sail_common_datafusion::catalog::{LakehouseExecutionContext, TableKind, TableReplacement};
+use sail_common::runtime::HandleExt;
+use sail_common_datafusion::catalog::{
+    LakehouseExecutionContext, TableAccessCleanupGuard, TableKind, TableReplacement,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
 
@@ -34,6 +37,7 @@ use crate::operations::metadata_commit::{
 use crate::schema_evolution::SchemaEvolver;
 use crate::spec::TableMetadata;
 use crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING;
+use crate::table::metadata_loader::ensure_new_table_location;
 
 mod registration;
 
@@ -207,6 +211,7 @@ pub(crate) async fn execute(
         partition_by: partition_by.clone(),
         sort_by: vec![],
         bucket_by: None,
+        cluster_by: None,
         mode: if migrate {
             CreateTableMode::Replace
         } else {
@@ -236,29 +241,32 @@ pub(crate) async fn execute(
         let url =
             location.ok_or_else(|| DataFusionError::Plan("Missing import location".into()))?;
         let metadata = empty_table_metadata(&url, iceberg_schema, spec, &options.properties)?;
+        let runtime = ctx.runtime_handle();
         let ctx = Arc::clone(ctx);
         let output_schema = invocation.procedure.schema();
-        return tokio::spawn(async move {
-            registration::import(
-                &ctx,
-                registration::Import {
-                    destination,
-                    source,
-                    source_kind: status.kind,
-                    backup,
-                    drop_backup,
-                    options,
-                    url,
-                    metadata,
-                    parallelism,
-                    ignore_missing,
-                    output_schema,
-                },
-            )
+        return runtime
+            .primary()
+            .spawn_detached(async move {
+                registration::import(
+                    &ctx,
+                    registration::Import {
+                        destination,
+                        source,
+                        source_kind: status.kind,
+                        backup,
+                        drop_backup,
+                        options,
+                        url,
+                        metadata,
+                        parallelism,
+                        ignore_missing,
+                        output_schema,
+                    },
+                )
+                .await
+            })
             .await
-        })
-        .await
-        .map_err(|e| catalog_error(CatalogError::CommitStateUnknown(e.to_string().into())))?;
+            .map_err(|e| catalog_error(CatalogError::CommitStateUnknown(e.to_string().into())))?;
     }
     let stage = if let Some(name) = backup {
         StageTableOptions::IcebergMigration {
@@ -272,10 +280,24 @@ pub(crate) async fn execute(
     } else {
         StageTableOptions::Definition(options)
     };
-    let replacement = manager
+    let Some(mut staged) = manager
         .stage_table_replacement(&destination, stage)
         .await
-        .map_err(catalog_error)?;
+        .map_err(catalog_error)?
+    else {
+        return Err(catalog_error(CatalogError::UnsupportedCapability(
+            "atomic Iceberg table replacement".to_string(),
+        )));
+    };
+    let cleanup = sail_catalog::storage_credentials::install_replacement_storage_credentials(
+        ctx.as_ref(),
+        &destination,
+        &mut staged,
+    )
+    .await
+    .map_err(catalog_error)?;
+    let mut cleanup_guard = TableAccessCleanupGuard::new(cleanup);
+    let replacement = staged.replacement;
     let url = catalog_directory_url(replacement.location.clone())?;
     if location.as_ref() != Some(&url) {
         check_location(migrate, &source_url, &url)?;
@@ -296,9 +318,21 @@ pub(crate) async fn execute(
     )
     .await?;
     if let Some(execution) = replacement.authority.execution().cloned() {
-        publish_rest_import(ctx, &store, replacement, execution, metadata, prepared).await
+        publish_rest_import(
+            ctx,
+            &store,
+            replacement,
+            execution,
+            metadata,
+            prepared,
+            cleanup_guard,
+        )
+        .await
     } else {
-        publish_path_import(&manager, store, url, replacement, metadata, prepared).await
+        let result =
+            publish_path_import(&manager, store, url, replacement, metadata, prepared).await;
+        cleanup_guard.run_now();
+        result
     }
 }
 
@@ -309,18 +343,20 @@ async fn publish_rest_import(
     execution: LakehouseExecutionContext,
     metadata: TableMetadata,
     prepared: PreparedSnapshotOperation,
+    mut access_cleanup: TableAccessCleanupGuard,
 ) -> Result<RecordBatch> {
     use crate::catalog_support::commit::{CatalogCommitOutcome, IcebergCatalogCommitCoordinator};
     let (requirements, mut updates) =
         crate::operations::replacement::rest_table_changes(&replacement, &metadata, &metadata)?;
     updates.extend(prepared.updates);
     let mut cleanup = stage_manifests(store, &prepared.staged_files).await?;
+    let runtime = ctx.runtime_handle();
     let ctx = Arc::clone(ctx);
     let publish = async move {
         let coordinator =
             IcebergCatalogCommitCoordinator::new(ctx.as_ref(), &replacement.catalog_table);
         cleanup.publication_started();
-        match coordinator.commit(&execution, requirements, updates).await {
+        let result = match coordinator.commit(&execution, requirements, updates).await {
             Ok(CatalogCommitOutcome::Committed(response))
                 if response.metadata_location().is_some() =>
             {
@@ -341,11 +377,17 @@ async fn publish_rest_import(
                 }
                 Err(error)
             }
-        }
+        };
+        access_cleanup.run_now();
+        result
     };
-    tokio::spawn(publish).await.map_err(|error| {
-        catalog_error(CatalogError::CommitStateUnknown(error.to_string().into()))
-    })??;
+    runtime
+        .primary()
+        .spawn_detached(publish)
+        .await
+        .map_err(|error| {
+            catalog_error(CatalogError::CommitStateUnknown(error.to_string().into()))
+        })??;
     Ok(prepared.output)
 }
 
@@ -374,7 +416,7 @@ async fn publish_path_import(
         .publish_table_replacement(
             replacement,
             Box::pin(async move {
-                ensure_new_table_location(&store, &url).await?;
+                ensure_new_table_location(&store.base, &url).await?;
                 let mut cleanup = stage_manifests(&store, &prepared.staged_files).await?;
                 cleanup.publication_started();
                 match publication.write(&store).await {
@@ -406,7 +448,8 @@ async fn prepare_import(
     ignore_missing: bool,
     output_schema: datafusion::arrow::datatypes::SchemaRef,
 ) -> Result<(StoreContext, PreparedSnapshotOperation)> {
-    let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?;
+    let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?
+        .with_runtime(ctx.try_runtime_handle());
     let prepared = AddFiles::for_migration(source.to_vec(), parallelism as usize, ignore_missing)
         .prepare(
             ctx,
@@ -442,14 +485,4 @@ fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Resul
 
 fn is_unknown_commit(error: &DataFusionError) -> bool {
     matches!(error, DataFusionError::External(cause) if cause.downcast_ref::<CatalogError>().is_some_and(|error|matches!(error,CatalogError::CommitStateUnknown(_))))
-}
-
-async fn ensure_new_table_location(store: &StoreContext, url: &url::Url) -> Result<()> {
-    if crate::table::metadata_loader::latest_metadata_file(&store.base, url)
-        .await?
-        .is_some()
-    {
-        return plan_err!("Iceberg metadata already exists at {url}");
-    }
-    Ok(())
 }

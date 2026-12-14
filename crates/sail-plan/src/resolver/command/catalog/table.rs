@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
+
 use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::LogicalPlan;
-use sail_catalog::command::{CatalogCommand, CloneTarget};
+use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
+use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
@@ -10,8 +13,11 @@ use sail_catalog::provider::{
 };
 use sail_common::spec;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
+use sail_common_datafusion::catalog::display::is_user_table_property;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
+    TableKind,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
@@ -33,6 +39,16 @@ impl UnresolvedPartitionField {
             column: self.column.join("."),
             column_path: self.column,
             transform: self.transform,
+        }
+    }
+}
+
+impl From<CatalogPartitionField> for UnresolvedPartitionField {
+    fn from(field: CatalogPartitionField) -> Self {
+        let column = field.effective_column_path().into_owned();
+        Self {
+            column,
+            transform: field.transform,
         }
     }
 }
@@ -193,6 +209,18 @@ where
     Ok(resolved)
 }
 
+async fn occupied_table_directory(dir: &std::path::Path) -> std::io::Result<bool> {
+    match tokio::fs::symlink_metadata(dir).await {
+        Ok(meta) => Ok(!meta.is_dir()
+            || tokio::fs::read_dir(dir)
+                .await?
+                .next_entry()
+                .await?
+                .is_some()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
 impl PlanResolver<'_> {
     fn resolve_column_change(
         &self,
@@ -236,11 +264,250 @@ impl PlanResolver<'_> {
         }
     }
 
-    pub(in super::super) async fn resolve_catalog_clone_table(
+    pub(in super::super) async fn resolve_catalog_create_table_like(
         &self,
         table: spec::ObjectName,
         source: spec::ObjectName,
         definition: spec::TableDefinition,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
+
+        let spec::TableDefinition {
+            external,
+            columns,
+            comment,
+            constraints,
+            location,
+            file_format,
+            row_format,
+            partition_by,
+            sort_by,
+            bucket_by,
+            cluster_by,
+            mode,
+            options,
+            properties,
+        } = definition;
+
+        if !columns.is_empty() {
+            return Err(PlanError::invalid(
+                "Columns cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if !constraints.is_empty() {
+            return Err(PlanError::invalid(
+                "Constraints cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if !partition_by.is_empty() {
+            return Err(PlanError::invalid(
+                "PARTITIONED BY cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if !sort_by.is_empty() {
+            return Err(PlanError::invalid(
+                "SORT BY cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if bucket_by.is_some() {
+            return Err(PlanError::invalid(
+                "CLUSTERED BY cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if cluster_by.is_some() {
+            return Err(PlanError::invalid(
+                "CLUSTER BY cannot be specified with CREATE TABLE ... LIKE",
+            ));
+        }
+        if row_format.is_some() {
+            return Err(PlanError::todo(
+                "ROW FORMAT in CREATE TABLE ... LIKE statement",
+            ));
+        }
+        if matches!(
+            mode,
+            spec::CreateTableMode::CreateOrReplace | spec::CreateTableMode::Replace
+        ) {
+            return Err(PlanError::invalid(
+                "OR REPLACE is not allowed with CREATE TABLE ... LIKE",
+            ));
+        }
+
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let source_ref: Vec<String> = source.into();
+        let source_kind = sail_catalog::command::resolve_table_like_source(
+            &self.ctx.task_ctx(),
+            &manager,
+            &source_ref,
+            self.config.case_sensitive,
+        )
+        .await?;
+
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        let format = if let Some(file_format) = file_format {
+            let format = self.resolve_catalog_data_source_format(Some(file_format))?;
+            let target = manager.resolve_fully_qualified_object_name(table.parts())?;
+            if let Some(catalog) = target.first()
+                && manager.session_local_catalog_provider(catalog)?.is_some()
+            {
+                registry.get_data_source(&format)?;
+            }
+            format
+        } else if let Some(source_format) = source_kind.format() {
+            source_format.to_owned()
+        } else {
+            self.resolve_catalog_data_source_format(None)?
+        };
+        let mut inherited_properties = Vec::new();
+        let mut comment = comment;
+        let (
+            source_columns,
+            source_constraints,
+            source_partition_by,
+            source_sort_by,
+            source_bucket_by,
+        ) = match source_kind {
+            TableKind::Table {
+                columns,
+                constraints,
+                format: source_format,
+                partition_by,
+                sort_by,
+                bucket_by,
+                properties: source_properties,
+                comment: source_comment,
+                ..
+            } => {
+                // Delta targets inherit user configuration, including CHECK constraints.
+                if format.eq_ignore_ascii_case("delta")
+                    && (source_format.eq_ignore_ascii_case("delta")
+                        || !is_lakehouse_format(&source_format))
+                {
+                    comment = comment.or(source_comment);
+                    inherited_properties = source_properties;
+                    inherited_properties.retain(|(key, _)| {
+                        !key.starts_with("option.")
+                            && !key.starts_with("__sail.")
+                            && !key.eq_ignore_ascii_case("path")
+                            && is_user_table_property(key)
+                            && !is_delta_coordinated_property(key)
+                            && !properties.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
+                    });
+                } else if let Some(target) = registry.get_data_source_if_registered(&format)?
+                    && let Some(source) = registry.get_data_source_if_registered(&source_format)?
+                {
+                    // USING can switch formats. Carry over only options understood
+                    // by both readers and writers, excluding paths and credentials.
+                    inherited_properties = source_properties;
+                    inherited_properties.retain(|(key, _)| {
+                        sail_data_source::options::is_file_table_option(source.name(), key)
+                            && sail_data_source::options::is_file_table_option(target.name(), key)
+                            && !options.iter().any(|(k, _)| {
+                                key.strip_prefix("option.")
+                                    .is_some_and(|option| option.eq_ignore_ascii_case(k))
+                            })
+                    });
+                }
+                (columns, constraints, partition_by, sort_by, bucket_by)
+            }
+            TableKind::View { columns, .. }
+            | TableKind::TemporaryView { columns, .. }
+            | TableKind::GlobalTemporaryView { columns, .. } => {
+                (columns, vec![], vec![], vec![], None)
+            }
+        };
+
+        let target_columns: Vec<_> = source_columns
+            .into_iter()
+            .map(|col| CreateTableColumnOptions {
+                name: col.name,
+                data_type: col.data_type,
+                nullable: col.nullable,
+                comment: col.comment,
+                default: col.default,
+                generated_always_as: col.generated_always_as,
+                identity: col.identity,
+                metadata: col.metadata.into_iter().collect(),
+            })
+            .collect();
+
+        inherited_properties.extend(properties);
+        if let Some(path) = manager.delta_table_path(table.parts()).await? {
+            if location.is_some() {
+                return Err(PlanError::invalid(
+                    "Cannot specify LOCATION when creating a path-based Delta table",
+                ));
+            }
+            if !format.eq_ignore_ascii_case("delta") {
+                return Err(PlanError::invalid(format!(
+                    "Path-based Delta table requires USING DELTA, got `{format}`"
+                )));
+            }
+            if !source_constraints.is_empty() {
+                return Err(PlanError::todo(
+                    "CONSTRAINTS in path-based Delta CREATE TABLE statement",
+                ));
+            }
+            let builder = super::super::write::WritePlanBuilder::new()
+                .with_partition_by(
+                    source_partition_by
+                        .into_iter()
+                        .map(UnresolvedPartitionField::from)
+                        .collect(),
+                )
+                .with_table_properties(inherited_properties)
+                .with_table_comment(comment)
+                .with_options(options);
+            return self
+                .resolve_create_delta_path(path, &target_columns, mode, builder, state)
+                .await;
+        }
+        let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
+        let (location, location_reservation) = if let Some(location) = location {
+            (location, None)
+        } else {
+            self.resolve_default_table_location(&table).await?
+        };
+        let properties = inherited_properties
+            .into_iter()
+            .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
+            .collect();
+
+        let (target_sort_by, target_bucket_by) = if is_lakehouse_format(&format) {
+            (vec![], None)
+        } else {
+            (source_sort_by, source_bucket_by)
+        };
+
+        let command = CatalogCommand::CreateTable {
+            table: table.into(),
+            options: CreateTableOptions {
+                columns: target_columns,
+                comment,
+                constraints: source_constraints,
+                location: Some(location),
+                format,
+                partition_by: source_partition_by,
+                sort_by: target_sort_by,
+                bucket_by: target_bucket_by,
+                cluster_by: None,
+                mode,
+                properties,
+                is_external,
+                is_write_precondition: false,
+            },
+        };
+        self.resolve_catalog_command_with_reservation(command, location_reservation)
+    }
+
+    pub(in super::super) async fn resolve_catalog_clone_table(
+        &self,
+        table: spec::ObjectName,
+        source: spec::ObjectName,
+        temporal: Option<spec::TableTemporal>,
+        definition: spec::TableDefinition,
+        state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         if !definition.columns.is_empty()
             || definition.comment.is_some()
@@ -250,31 +517,192 @@ impl PlanResolver<'_> {
             || !definition.partition_by.is_empty()
             || !definition.sort_by.is_empty()
             || definition.bucket_by.is_some()
-            || !definition.cluster_by.is_empty()
+            || definition.cluster_by.is_some()
             || !definition.options.is_empty()
-            || !definition.properties.is_empty()
         {
             return Err(PlanError::unsupported(
-                "SHALLOW CLONE supports only LOCATION; schema, properties and layout are inherited from the source",
+                "SHALLOW CLONE supports only LOCATION and TBLPROPERTIES; schema and layout are inherited from the source",
             ));
         }
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        let target = if let Some(path) = manager.delta_table_path(table.parts()).await? {
-            CloneTarget::Path(path.into())
-        } else {
-            let default_location = self.resolve_default_table_location(&table).await?;
-            CloneTarget::Table {
-                name: table.into(),
-                default_location,
+        // Delta checks exact property names before resolving the target or normalizing Delta keys.
+        let mut keys = HashSet::new();
+        for (key, _) in &definition.properties {
+            if !keys.insert(key) {
+                let key = key.replace('`', "``").replace('.', "`.`");
+                return Err(PlanError::invalid(format!(
+                    "[DUPLICATE_KEY] Found duplicate keys `{key}`."
+                )));
             }
+        }
+        let (version_as_of, timestamp_as_of) = self
+            .resolve_delta_time_travel_target(temporal, state)
+            .await?;
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let (target, location_reservation) =
+            if let Some(path) = manager.delta_table_path(table.parts()).await? {
+                (CloneTarget::Path(path.into()), None)
+            } else {
+                let (default_location, reservation) = match &definition.location {
+                    Some(location) => (location.clone(), None),
+                    None => self.resolve_default_table_location(&table).await?,
+                };
+                (
+                    CloneTarget::Table {
+                        name: table.into(),
+                        default_location,
+                    },
+                    reservation,
+                )
+            };
+        self.resolve_catalog_command_with_reservation(
+            CatalogCommand::CloneTable {
+                target,
+                source: source.into(),
+                version_as_of,
+                timestamp_as_of,
+                properties: definition.properties,
+                location: definition.location,
+                mode: definition.mode,
+                is_external: definition.external,
+            },
+            location_reservation,
+        )
+    }
+
+    pub(in super::super) async fn resolve_catalog_convert_to_delta(
+        &self,
+        table: spec::ObjectName,
+        collect_stats: bool,
+        partition_by: Vec<spec::TableColumnDefinition>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let target = if let Some(path) = manager.format_table_path(table.parts(), "parquet").await?
+        {
+            ConvertTarget::Path(path.into())
+        } else if let [format, _] = table.parts()
+            && matches!(
+                format.as_ref().to_ascii_lowercase().as_str(),
+                "csv" | "json" | "orc" | "avro" | "text" | "binaryfile" | "iceberg" | "delta"
+            )
+            && manager
+                .format_table_path(table.parts(), format.as_ref())
+                .await?
+                .is_some()
+        {
+            return Err(PlanError::unsupported(format!(
+                "CONVERT TO DELTA only supports Parquet tables, got '{}'",
+                format.as_ref()
+            )));
+        } else {
+            ConvertTarget::Table(table.into())
         };
-        self.resolve_catalog_command(CatalogCommand::CloneTable {
+
+        let partition_by = partition_by
+            .into_iter()
+            .map(|col| {
+                let field = self.resolve_field(
+                    &spec::Field {
+                        name: col.name.clone(),
+                        data_type: col.data_type,
+                        nullable: col.nullable,
+                        metadata: vec![],
+                    },
+                    state,
+                )?;
+                Ok(CreateTableColumnOptions {
+                    metadata: field
+                        .metadata()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    name: col.name,
+                    data_type: field.data_type().clone(),
+                    nullable: col.nullable,
+                    comment: col.comment,
+                    default: col.default,
+                    generated_always_as: col.generated_always_as,
+                    identity: None,
+                })
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+
+        self.resolve_catalog_command(CatalogCommand::ConvertToDelta {
             target,
-            source: source.into(),
-            location: definition.location,
-            mode: definition.mode,
-            is_external: definition.external,
+            collect_stats,
+            partition_by,
         })
+    }
+
+    async fn resolve_create_delta_path(
+        &self,
+        path: &str,
+        columns: &[CreateTableColumnOptions],
+        mode: spec::CreateTableMode,
+        builder: super::super::write::WritePlanBuilder,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let arrow_fields: Vec<datafusion::arrow::datatypes::Field> = columns
+            .iter()
+            .map(|col| {
+                let mut metadata: std::collections::HashMap<String, String> = col
+                    .metadata
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if let Some(default) = &col.default {
+                    metadata.insert("CURRENT_DEFAULT".to_string(), default.clone());
+                }
+                if let Some(gen_expr) = &col.generated_always_as {
+                    metadata.insert("delta.generationExpression".to_string(), gen_expr.clone());
+                }
+                if let Some(comment) = &col.comment {
+                    metadata.insert("comment".to_string(), comment.clone());
+                }
+                if let Some(identity) = &col.identity {
+                    let identity_meta =
+                        sail_common_datafusion::column_features::ColumnFeaturesBuilder::new()
+                            .with_identity(identity)
+                            .build();
+                    metadata.extend(identity_meta);
+                }
+                datafusion::arrow::datatypes::Field::new(
+                    col.name.clone(),
+                    col.data_type.clone(),
+                    col.nullable,
+                )
+                .with_metadata(metadata)
+            })
+            .collect();
+        let empty_schema = datafusion_common::DFSchema::try_from(
+            datafusion::arrow::datatypes::Schema::new(arrow_fields),
+        )?;
+        let empty_input = LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
+            produce_one_row: false,
+            schema: std::sync::Arc::new(empty_schema),
+        });
+        let write_mode = match mode {
+            spec::CreateTableMode::Create => super::super::write::WriteMode::ErrorIfExists,
+            spec::CreateTableMode::CreateIfNotExists => {
+                super::super::write::WriteMode::IgnoreIfExists
+            }
+            spec::CreateTableMode::CreateOrReplace => super::super::write::WriteMode::Replace {
+                error_if_absent: false,
+            },
+            spec::CreateTableMode::Replace => super::super::write::WriteMode::Replace {
+                error_if_absent: true,
+            },
+        };
+        let builder = builder
+            .with_target(super::super::write::WriteTarget::DeltaPath {
+                path: path.to_string(),
+                overwrite_predicate: None,
+            })
+            .with_mode(write_mode)
+            .with_format("delta".to_string())
+            .with_table_is_external(true);
+        self.resolve_write_with_builder(empty_input, builder, state)
+            .await
     }
 
     pub(in super::super) async fn resolve_catalog_create_table(
@@ -304,13 +732,117 @@ impl PlanResolver<'_> {
         if row_format.is_some() {
             return Err(PlanError::todo("ROW FORMAT in CREATE TABLE statement"));
         }
-        if !cluster_by.is_empty() {
-            return Err(PlanError::todo("CLUSTER BY in CREATE TABLE statement"));
-        }
         let mut columns = self.resolve_table_columns(columns, state)?;
         let constraints = self.resolve_table_constraints(constraints)?;
-        let location = if let Some(location) = location {
-            location
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        if let Some(path) = manager.delta_table_path(table.parts()).await? {
+            if location.is_some() {
+                return Err(PlanError::invalid(
+                    "Cannot specify LOCATION when creating a path-based Delta table",
+                ));
+            }
+            if !constraints.is_empty() {
+                return Err(PlanError::todo(
+                    "CONSTRAINTS in path-based Delta CREATE TABLE statement",
+                ));
+            }
+            if !sort_by.is_empty() {
+                return Err(PlanError::todo(
+                    "SORT BY in path-based Delta CREATE TABLE statement",
+                ));
+            }
+            if bucket_by.is_some() {
+                return Err(PlanError::todo(
+                    "BUCKET BY in path-based Delta CREATE TABLE statement",
+                ));
+            }
+            match file_format {
+                Some(spec::TableFileFormat::General { format })
+                    if !format.eq_ignore_ascii_case("delta") =>
+                {
+                    return Err(PlanError::invalid(format!(
+                        "Path-based Delta table requires USING DELTA, got `{format}`"
+                    )));
+                }
+                Some(spec::TableFileFormat::Table { .. }) => {
+                    return Err(PlanError::invalid(
+                        "Path-based Delta table requires USING DELTA",
+                    ));
+                }
+                _ => {}
+            }
+            let partition_by =
+                self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
+            for partition in &partition_by {
+                if columns.iter().any(|column| {
+                    column.identity.is_some()
+                        && partition.effective_column_path().as_ref()
+                            == std::slice::from_ref(&column.name)
+                }) {
+                    return Err(PlanError::invalid(format!(
+                        "PARTITIONED BY IDENTITY column `{}` is not supported",
+                        partition.column
+                    )));
+                }
+            }
+            if columns.is_empty() {
+                if matches!(
+                    mode,
+                    spec::CreateTableMode::Create | spec::CreateTableMode::CreateIfNotExists
+                ) {
+                    let registry = self
+                        .ctx
+                        .extension::<sail_common_datafusion::datasource::DataSourceRegistry>(
+                    )?;
+                    let lake_source = registry.get_lake_source("delta")?;
+                    let exists = lake_source
+                        .infer_metadata(
+                            &self.ctx.state(),
+                            sail_common_datafusion::datasource::SourceInfo {
+                                paths: vec![path.to_string()],
+                                lakehouse_table: None,
+                                schema: None,
+                                constraints: Default::default(),
+                                partition_by: vec![],
+                                bucket_by: None,
+                                sort_order: vec![],
+                                options: vec![],
+                                read_case_sensitive: self.config.case_sensitive,
+                                snapshot_pins: state.existing_lake_snapshot_pins(),
+                            },
+                        )
+                        .await
+                        .is_ok();
+                    if exists {
+                        return if matches!(mode, spec::CreateTableMode::CreateIfNotExists) {
+                            Ok(datafusion_expr::LogicalPlanBuilder::empty(false).build()?)
+                        } else {
+                            Err(PlanError::analysis(format!(
+                                "Delta table already exists at path `{path}`"
+                            )))
+                        };
+                    }
+                }
+                return Err(PlanError::invalid(
+                    "CREATE TABLE for a Delta path requires column definitions or AS SELECT",
+                ));
+            }
+            let builder = super::super::write::WritePlanBuilder::new()
+                .with_partition_by(
+                    partition_by
+                        .into_iter()
+                        .map(UnresolvedPartitionField::from)
+                        .collect(),
+                )
+                .with_table_properties(properties)
+                .with_table_comment(comment)
+                .with_options(options);
+            return self
+                .resolve_create_delta_path(path, &columns, mode, builder, state)
+                .await;
+        }
+        let (location, location_reservation) = if let Some(location) = location {
+            (location, None)
         } else {
             self.resolve_default_table_location(&table).await?
         };
@@ -345,6 +877,28 @@ impl PlanResolver<'_> {
             )
             .map_err(PlanError::analysis)?;
         }
+        let cluster_by = cluster_by.map(|cols| {
+            cols.into_iter()
+                .map(Vec::<String>::from)
+                .collect::<Vec<_>>()
+        });
+        if cluster_by.is_some() {
+            if !partition_by.is_empty() {
+                return Err(PlanError::invalid(
+                    "Cannot specify both PARTITIONED BY and CLUSTER BY in CREATE TABLE",
+                ));
+            }
+            if bucket_by.is_some() {
+                return Err(PlanError::invalid(
+                    "Cannot specify both CLUSTERED BY and CLUSTER BY in CREATE TABLE",
+                ));
+            }
+            if !format.eq_ignore_ascii_case("delta") {
+                return Err(PlanError::unsupported(
+                    "CLUSTER BY is only supported for Delta Lake tables",
+                ));
+            }
+        }
         let properties = properties
             .into_iter()
             .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
@@ -361,13 +915,14 @@ impl PlanResolver<'_> {
                 partition_by,
                 sort_by,
                 bucket_by,
+                cluster_by,
                 mode,
                 properties,
                 is_external,
                 is_write_precondition: false,
             },
         };
-        self.resolve_catalog_command(command)
+        self.resolve_catalog_command_with_reservation(command, location_reservation)
     }
 
     pub(in super::super) async fn resolve_catalog_create_table_as_select(
@@ -399,11 +954,6 @@ impl PlanResolver<'_> {
         if row_format.is_some() {
             return Err(PlanError::todo(
                 "ROW FORMAT in CREATE TABLE AS SELECT statement",
-            ));
-        }
-        if !cluster_by.is_empty() {
-            return Err(PlanError::todo(
-                "CLUSTER BY in CREATE TABLE AS SELECT statement",
             ));
         }
         if !sort_by.is_empty() {
@@ -445,7 +995,36 @@ impl PlanResolver<'_> {
         let input = self.resolve_query_plan(query, state).await?;
         let column_names = PlanResolver::get_field_names(input.schema(), state)?;
         let input = rename_logical_plan(input, &column_names)?;
-        let format = self.resolve_catalog_data_source_format(file_format)?;
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let delta_path = manager
+            .delta_table_path(table.parts())
+            .await?
+            .map(str::to_string);
+        if delta_path.is_some() && location.is_some() {
+            return Err(PlanError::invalid(
+                "Cannot specify LOCATION when creating a path-based Delta table",
+            ));
+        }
+        let format = if delta_path.is_some() {
+            match file_format {
+                Some(spec::TableFileFormat::General { format }) => {
+                    if !format.eq_ignore_ascii_case("delta") {
+                        return Err(PlanError::invalid(format!(
+                            "Path-based Delta table requires USING DELTA, got `{format}`"
+                        )));
+                    }
+                    "delta".to_string()
+                }
+                Some(spec::TableFileFormat::Table { .. }) => {
+                    return Err(PlanError::invalid(
+                        "Path-based Delta table requires USING DELTA",
+                    ));
+                }
+                None => "delta".to_string(),
+            }
+        } else {
+            self.resolve_catalog_data_source_format(file_format)?
+        };
         let mut write_options = options;
         if let Some(location) = location {
             write_options.push(("path".to_string(), location));
@@ -463,17 +1042,27 @@ impl PlanResolver<'_> {
             },
         };
         let partition_by = self.resolve_write_partition_by_expressions(partition_by_exprs)?;
-        let builder = WritePlanBuilder::new()
-            .with_target(WriteTarget::Table {
+        let is_delta_path = delta_path.is_some();
+        let target = if let Some(path) = delta_path {
+            WriteTarget::DeltaPath {
+                path,
+                overwrite_predicate: None,
+            }
+        } else {
+            WriteTarget::Table {
                 table,
                 column_match: WriteColumnMatch::ByName,
-            })
+            }
+        };
+        let builder = WritePlanBuilder::new()
+            .with_target(target)
             .with_mode(write_mode)
             .with_format(format)
             .with_partition_by(partition_by)
+            .with_cluster_by(cluster_by)
             .with_table_properties(properties)
             .with_table_comment(comment)
-            .with_table_is_external(is_external)
+            .with_table_is_external(is_external || is_delta_path)
             .with_options(write_options);
 
         self.resolve_write_with_builder(input, builder, state).await
@@ -482,7 +1071,10 @@ impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_default_table_location(
         &self,
         table: &spec::ObjectName,
-    ) -> PlanResult<String> {
+    ) -> PlanResult<(
+        String,
+        Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
+    )> {
         let [qualifier @ .., last] = table.parts() else {
             return Err(PlanError::invalid("missing table name"));
         };
@@ -510,31 +1102,73 @@ impl PlanResolver<'_> {
         // Note that this is different from how Spark handles table locations
         // for the default catalog.
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
-        let location = catalog_manager
-            .get_database_by_qualifier(qualifier)
-            .await?
-            .location;
-        // FIXME: Avoid reusing a renamed table's directory when recreating its
-        // old name, while preserving the default location naming scheme.
-        let (base, suffix) = match &location {
-            Some(loc) => (
-                loc.trim_end_matches(object_store::path::DELIMITER),
-                String::new(),
-            ),
-            None => (
-                self.config
-                    .default_warehouse_directory
-                    .trim_end_matches(object_store::path::DELIMITER),
-                format!("-{}", uuid::Uuid::new_v4()),
-            ),
+        let database = catalog_manager.get_database_by_qualifier(qualifier).await?;
+        let base = database
+            .location
+            .as_deref()
+            .unwrap_or(&self.config.default_warehouse_directory);
+        let delimiter = object_store::path::DELIMITER;
+        let location = format!("{}{delimiter}{name}", base.trim_end_matches(delimiter));
+        let unique_location = || format!("{location}-{}", uuid::Uuid::new_v4());
+        if database.location.is_none() {
+            return Ok((unique_location(), None));
+        }
+        let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)?
+        else {
+            return Ok((location, None));
         };
-        Ok(format!(
-            "{}{}{}{}",
-            base,
-            object_store::path::DELIMITER,
-            name,
-            suffix,
-        ))
+        // Uncertain commits must block access to their own table only.
+        let namespace = database.database.try_into()?;
+        match provider.get_table(&namespace, last.as_ref()).await {
+            Ok(existing) => {
+                return Ok((
+                    match existing.kind {
+                        TableKind::Table {
+                            location: Some(current),
+                            is_external: false,
+                            ..
+                        } => current,
+                        // A refresh keeps the external table's own location.
+                        // Its unused default must not block IF NOT EXISTS.
+                        _ => unique_location(),
+                    },
+                    None,
+                ));
+            }
+            Err(CatalogError::NotFound(CatalogObject::Table, _)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let dir = sail_catalog::utils::resolve_local_table_dir(&location, "CREATE TABLE")?
+            .map(sail_catalog::utils::normalize_local_table_dir);
+        let occupied = match dir.as_deref() {
+            Some(dir) => occupied_table_directory(dir)
+                .await
+                .map_err(datafusion_common::DataFusionError::IoError)?,
+            None => false,
+        };
+        // Session-local renames retain their original location. A new table
+        // with the old name must not share that directory, and concurrent
+        // creates in databases sharing a location must reserve atomically.
+        let empty_dir = dir.as_deref().filter(|_| !occupied);
+        let Some(reservation) = provider
+            .reserve_managed_table_location(
+                &namespace,
+                last.as_ref(),
+                &location,
+                empty_dir,
+                !occupied,
+            )
+            .await?
+        else {
+            return Ok((unique_location(), None));
+        };
+        // An implicit managed location can later be truncated or purged.
+        if occupied {
+            return Err(PlanError::analysis(format!(
+                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
+            )));
+        }
+        Ok((location, Some(reservation)))
     }
 
     fn resolve_catalog_table_partition_by(
@@ -1000,6 +1634,10 @@ impl PlanResolver<'_> {
                     "ALTER TABLE ADD CONSTRAINT is only supported for Delta Lake tables",
                 ));
             }
+            spec::AlterTableOperation::ClusterBy { columns } => AlterTableOptions::ClusterBy {
+                columns: columns.into_iter().map(Vec::<String>::from).collect(),
+                case_sensitive: self.config.case_sensitive,
+            },
             spec::AlterTableOperation::Unknown => {
                 return Err(PlanError::todo("unsupported ALTER TABLE operation"));
             }

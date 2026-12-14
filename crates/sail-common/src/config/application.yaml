@@ -523,8 +523,8 @@
     The type of cache for file metadata when listing files.
     The cache avoids repeatedly listing file metadata,
     which may be expensive in certain situations (e.g., when using remote object storage).
-    When the cache is used, updates to the underlying location may not be visible until
-    the cache entry expires (controlled by `execution.file_listing_cache.ttl`).
+    When the cache is used, updates made outside Sail to the underlying location
+    may not be visible until the cache entry expires (controlled by `execution.file_listing_cache.ttl`).
     Valid values are `none`, `global` (for a global cache), and `session` (for a per-session cache).
   experimental: true
 
@@ -546,6 +546,67 @@
   description: |
     Maximum number of directory listings to cache.
     This setting is only effective when the cache is enabled.
+    Setting the value to `0` disables the limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.delta_snapshot_cache.type
+  type: string
+  default: "global"
+  description: |
+    The type of cache for Delta Lake table snapshots across queries.
+    Cached snapshots are validated against the latest catalog-ratified commits or
+    Delta log entries before reuse so stale table states are never served.
+    Valid values are `none`, `global` (for a global cache), and `session` (for a per-session cache).
+  experimental: true
+
+- key: execution.delta_snapshot_cache.ttl
+  type: number
+  default: "1800"
+  description: |
+    The time-to-live (TTL) in seconds for cached Delta Lake snapshots.
+    This setting is only effective when the cache is enabled.
+    Setting the value to `0` disables the TTL.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.delta_snapshot_cache.max_entries
+  type: number
+  default: "256"
+  description: |
+    Maximum number of Delta Lake table snapshots to cache.
+    This setting is only effective when the cache is enabled.
+    When the limit is reached, least recently used entries are evicted.
+    Setting the value to `0` disables the limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_metadata_cache.type
+  type: string
+  default: "global"
+  description: |
+    The type of cache for immutable Iceberg table metadata JSON, manifest list Avro,
+    and manifest Avro files read from remote object storage.
+    Valid values are `none`, `global` (for a global cache), and `session` (for a per-session cache).
+  experimental: true
+
+- key: execution.iceberg_metadata_cache.ttl
+  type: number
+  default: "1800"
+  description: |
+    The time-to-live (TTL) in seconds for cached Iceberg metadata entries.
+    This setting is only effective when the cache is enabled.
+    Setting the value to `0` disables the TTL.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_metadata_cache.max_entries
+  type: number
+  default: "1024"
+  description: |
+    Maximum number of Iceberg metadata entries (table metadata, manifest lists, and manifests) to cache.
+    This setting is only effective when the cache is enabled.
+    When the limit is reached, least recently used entries are evicted.
     Setting the value to `0` disables the limit.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
@@ -948,6 +1009,48 @@
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
 
+- key: parquet.file_range_cache.type
+  type: string
+  default: "global"
+  description: |
+    (Reading) The type of cache for Parquet byte ranges read from object storage.
+    This setting avoids repeatedly fetching identical Parquet column byte ranges
+    across queries or repeated scans within the same query.
+    Cached entries are keyed by object metadata and automatically invalidated
+    when the underlying file is modified.
+    Valid values are `none`, `global` (for a global cache), and `session` (for a per-session cache).
+  experimental: true
+
+- key: parquet.file_range_cache.ttl
+  type: number
+  default: "1800"
+  description: |
+    (Reading) The time-to-live (TTL) in seconds for cached Parquet byte ranges.
+    This setting is only effective when the cache is enabled.
+    Setting the value to `0` disables the TTL.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: parquet.file_range_cache.size_limit
+  type: number
+  default: "268435456"
+  description: |
+    (Reading) Maximum total size in bytes for the Parquet byte-range cache.
+    When the limit is reached, least recently used entries are evicted.
+    Setting the value to `0` disables the limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: parquet.file_range_cache.max_entry_size
+  type: number
+  default: "16777216"
+  description: |
+    (Reading) Maximum size in bytes of a single Parquet byte range eligible for caching.
+    Ranges larger than this limit bypass the cache to avoid evicting smaller hot entries.
+    Setting the value to `0` disables the per-entry size limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
 - key: kubernetes.image
   type: string
   default: "sail:latest"
@@ -1125,22 +1228,13 @@
   description: The existing directory used by the disk-backed system catalog store.
   experimental: true
 
-- key: telemetry.export_traces
-  type: boolean
-  default: "false"
-  description: Whether to export traces to an OpenTelemetry collector.
-  experimental: true
-
-- key: telemetry.export_metrics
-  type: boolean
-  default: "false"
-  description: Whether to export metrics to an OpenTelemetry collector.
-  experimental: true
-
-- key: telemetry.export_logs
-  type: boolean
-  default: "false"
-  description: Whether to export logs to an OpenTelemetry collector.
+- key: telemetry.exporter.otlp.signals
+  type: array
+  default: "[]"
+  description: |
+    The list of telemetry signals to export via OTLP.
+    Valid values are `traces`, `metrics`, and `logs`.
+    The OTLP exporter is disabled when this list is empty.
   experimental: true
 
 - key: telemetry.exporter.otlp.endpoint
@@ -1148,7 +1242,9 @@
   default: ""
   description: |
     The OTLP endpoint for telemetry data export.
-    The OTLP exporter is disabled unless this option is set.
+    An endpoint is required when any signals are configured for OTLP export.
+    For HTTP protocols, the signal-specific path (`/v1/traces`, `/v1/metrics`, or `/v1/logs`)
+    is appended to this base endpoint.
   experimental: true
 
 - key: telemetry.exporter.otlp.protocol
@@ -1156,43 +1252,57 @@
   default: "grpc"
   description: |
     The OTLP protocol for telemetry data export.
-    Valid values are `grpc`, `http-binary`, and `http-json`.
+    Valid values are `grpc`, `http/protobuf`, and `http/json`.
+    Aliases `http_protobuf`, `http-protobuf`, `http_binary`, `http-binary`, `http_json`, and `http-json` are also accepted.
   experimental: true
 
 - key: telemetry.exporter.otlp.timeout_secs
   type: number
   default: "10"
-  description: The timeout in seconds for OTLP telemetry data export.
+  description: |
+    The timeout in seconds for OTLP telemetry data export.
+    The value must be greater than `0`.
   experimental: true
 
-- key: telemetry.exporter.system.enabled
-  type: boolean
-  default: "false"
-  description: Whether metrics are written to the system catalog store.
+- key: telemetry.exporter.system.signals
+  type: array
+  default: "[]"
+  description: |
+    The list of telemetry signals to export to the system catalog store.
+    Valid values are `metrics`.
+    The system exporter is disabled when this list is empty.
   experimental: true
 
 - key: telemetry.traces_export_interval_secs
   type: number
   default: "5"
-  description: The interval in seconds for exporting traces.
+  description: |
+    The interval in seconds for exporting traces.
+    The value must be greater than `0`.
   experimental: true
 
 - key: telemetry.metrics_export_interval_secs
   type: number
   default: "5"
-  description: The interval in seconds for exporting metrics.
+  description: |
+    The interval in seconds for exporting metrics.
+    The value must be greater than `0`.
   experimental: true
 
 - key: telemetry.metrics_collection_interval_secs
   type: number
   default: "5"
-  description: The interval in seconds for collecting metrics.
+  description: |
+    The interval in seconds for collecting metrics.
+    The value must be greater than `0`.
   experimental: true
 
 - key: telemetry.logs_export_interval_secs
   type: number
   default: "1"
-  description: The interval in seconds for exporting logs.
+  description: |
+    The interval in seconds for exporting logs.
+    The value must be greater than `0`.
   experimental: true
 
 - key: telemetry.logs_export_max_queue_size
@@ -1201,6 +1311,7 @@
   description: |
     The maximum number of log records to queue for exporting.
     The log record will be dropped if the queue gets full between export intervals.
+    The value must be greater than `0`.
   experimental: true
 
 - key: telemetry.logs_export_batch_size
@@ -1209,6 +1320,7 @@
   description: |
     The batch size for exporting logs. Multiple batches may be sent in each export interval
     if the number of queued log records exceeds the batch size.
+    The value must be greater than `0` and at most the maximum log queue size.
   experimental: true
 
 - key: python.data_source_write_channel_capacity

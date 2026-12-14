@@ -886,3 +886,22 @@ def test_csv_read_field_count_mismatch(spark, tmp_path):
     _write_csv(path, "data", b"a,b,c\n1\n1,2\n")
     df = spark.read.option("header", True).option("allowTruncatedRows", True).csv(str(path))
     assert df.select("c", "a").collect() == [Row(c=None, a="1"), Row(c=None, a="1")]
+
+
+@pytest.mark.parametrize("mode", ["error", "overwrite"])
+def test_csv_write_preserves_input_sort(spark, tmp_path, mode):
+    size = 200000
+    df = spark.range(size, numPartitions=4).selectExpr("(id * 7919) % 200000 AS k")
+    path = tmp_path / "sorted_csv"
+    if mode == "overwrite":
+        df.write.csv(str(path))
+    df.orderBy(df.k.desc()).write.mode(mode).csv(str(path))
+
+    files = list(path.rglob("*.csv"))
+    assert files
+    count = 0
+    for file in files:
+        values = [int(line.split(",")[0]) for line in file.read_text().splitlines()]
+        assert values == sorted(values, reverse=True)
+        count += len(values)
+    assert count == size

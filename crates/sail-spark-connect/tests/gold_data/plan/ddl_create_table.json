@@ -24,7 +24,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "createIfNotExists",
               "options": [],
               "properties": [
@@ -101,7 +101,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "createIfNotExists",
               "options": [],
               "properties": [
@@ -402,7 +402,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -435,7 +435,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [
                 [
@@ -488,7 +488,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -532,7 +532,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -588,7 +588,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "createIfNotExists",
               "options": [],
               "properties": []
@@ -810,7 +810,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -874,7 +874,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -942,7 +942,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1011,7 +1011,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1069,7 +1069,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1137,7 +1137,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1205,7 +1205,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1272,7 +1272,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1340,7 +1340,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1394,7 +1394,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1459,7 +1459,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1544,7 +1544,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1645,7 +1645,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1711,7 +1711,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1773,7 +1773,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1824,7 +1824,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1880,7 +1880,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -1947,7 +1947,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2020,7 +2020,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2090,7 +2090,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2154,7 +2154,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2210,7 +2210,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2493,7 +2493,7 @@
                 ],
                 "numBuckets": 5
               },
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2549,7 +2549,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2605,7 +2605,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2661,7 +2661,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": [
@@ -2729,7 +2729,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2785,7 +2785,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2841,7 +2841,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2897,7 +2897,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -2953,7 +2953,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3009,7 +3009,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3065,7 +3065,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3121,7 +3121,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3177,7 +3177,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3233,7 +3233,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3289,7 +3289,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3345,7 +3345,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3401,7 +3401,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3457,7 +3457,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3513,7 +3513,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3569,7 +3569,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3625,7 +3625,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3681,7 +3681,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3737,7 +3737,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3793,7 +3793,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3849,7 +3849,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3905,7 +3905,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -3961,7 +3961,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4017,7 +4017,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4073,7 +4073,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4129,7 +4129,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4185,7 +4185,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4241,7 +4241,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4297,7 +4297,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4353,7 +4353,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4409,7 +4409,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4465,7 +4465,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4554,7 +4554,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4601,7 +4601,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4648,7 +4648,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4695,7 +4695,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4742,7 +4742,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4814,7 +4814,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4862,7 +4862,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4922,7 +4922,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -4982,7 +4982,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -5030,7 +5030,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -5097,7 +5097,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -5197,7 +5197,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []
@@ -5255,7 +5255,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "create",
               "options": [],
               "properties": []

@@ -7,13 +7,11 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::prelude::SessionContext;
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan};
-use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, ResolveLakehouseTableRequest, TableAccessPurpose,
-};
+use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
@@ -230,6 +228,28 @@ impl PlanResolver<'_> {
         for (parameter, argument) in procedure.parameters.iter().zip(bound) {
             values.push(match argument {
                 Some(argument) => {
+                    if lake_source_name == "delta"
+                        && procedure.name == "restore"
+                        && parameter.data_type == LakeProcedureDataType::TimestampMicros
+                    {
+                        let expression = self
+                            .resolve_expression(argument.clone(), &schema, state)
+                            .await?;
+                        let source = expression.get_type(&schema)?;
+                        if !matches!(
+                            source,
+                            DataType::Utf8
+                                | DataType::LargeUtf8
+                                | DataType::Utf8View
+                                | DataType::Timestamp(..)
+                                | DataType::Date32
+                                | DataType::Date64
+                        ) {
+                            return Err(PlanError::invalid(
+                                "RESTORE TIMESTAMP AS OF requires a string or timestamp expression",
+                            ));
+                        }
+                    }
                     self.evaluate_procedure_argument(
                         argument,
                         parameter.data_type,
@@ -246,19 +266,20 @@ impl PlanResolver<'_> {
             arguments: values,
             procedure,
         };
-        if lake_source_name == "iceberg"
+        let location_reservation = if lake_source_name == "iceberg"
             && matches!(
                 invocation.procedure.name.as_str(),
                 "migrate" | "snapshot" | "register_table"
-            )
-        {
+            ) {
             self.bind_iceberg_catalog_procedure_tables(
                 &manager,
                 &procedure_catalog,
                 &mut invocation,
             )
-            .await?;
-        }
+            .await?
+        } else {
+            None
+        };
         let (target, mut planning_target) = match &invocation.procedure.target {
             LakeProcedureTarget::Catalog => (
                 None,
@@ -334,6 +355,7 @@ impl PlanResolver<'_> {
                     canonical_table.extend(table_status.database.iter().cloned());
                     canonical_table.push(table_status.name.clone());
                     let planning = resolve_procedure_table_planning(
+                        self.ctx,
                         manager.as_ref(),
                         &canonical_table,
                         format,
@@ -486,11 +508,10 @@ impl PlanResolver<'_> {
             .plan_procedure(&session, planning_target, &call)
             .await?;
         Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(LakeProcedureNode::try_new(
-                call,
-                plan.implementation,
-                plan.root_placement,
-            )?),
+            node: Arc::new(
+                LakeProcedureNode::try_new(call, plan.implementation, plan.root_placement)?
+                    .with_reservation(location_reservation),
+            ),
         }))
     }
 
@@ -499,7 +520,7 @@ impl PlanResolver<'_> {
         manager: &CatalogManager,
         procedure_catalog: &str,
         invocation: &mut LakeProcedureInvocation,
-    ) -> PlanResult<()> {
+    ) -> PlanResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
         let register = invocation.procedure.name == "register_table";
         let mut destination = None;
         for (parameter, value) in invocation
@@ -548,10 +569,10 @@ impl PlanResolver<'_> {
             invocation.argument("location"),
             Some(LakeProcedureValue::Null)
         ) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(parts) = destination else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(catalog) = parts.first() else {
             return Err(PlanError::invalid("Missing destination catalog"));
@@ -560,13 +581,13 @@ impl PlanResolver<'_> {
             Some(LakeProcedureValue::StringMap(properties)) => properties.get("location").cloned(),
             _ => None,
         };
-        let location = if let Some(location) = location {
-            location
+        let (location, reservation) = if let Some(location) = location {
+            (location, None)
         } else if manager
             .catalog_capabilities(catalog)?
             .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergRestCommit)
         {
-            return Ok(());
+            return Ok(None);
         } else {
             self.resolve_default_table_location(&spec::ObjectName::from(parts))
                 .await?
@@ -580,7 +601,7 @@ impl PlanResolver<'_> {
         {
             *value = LakeProcedureValue::Utf8(location);
         }
-        Ok(())
+        Ok(reservation)
     }
 
     async fn evaluate_procedure_argument(
@@ -697,6 +718,7 @@ struct ProcedureTablePlanning {
 }
 
 async fn resolve_procedure_table_planning(
+    ctx: &SessionContext,
     manager: &CatalogManager,
     table: &[String],
     format: &str,
@@ -713,23 +735,16 @@ async fn resolve_procedure_table_planning(
             },
         )
         .await?;
-    let binding = resolved.execution;
-    let access = match manager
-        .begin_table_access(
-            table,
-            BeginTableAccessRequest {
-                context: binding.clone(),
-                purpose: procedure_access_purpose(access),
-            },
-        )
-        .await
-    {
-        Ok(session) => session.context,
-        Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            binding.clone()
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let binding = resolved.execution.clone();
+    let access = sail_catalog::storage_credentials::begin_table_access_and_install_credentials(
+        ctx,
+        table,
+        None,
+        binding.clone(),
+        procedure_access_purpose(access),
+        resolved.initial_credentials,
+    )
+    .await?;
     Ok(ProcedureTablePlanning { binding, access })
 }
 

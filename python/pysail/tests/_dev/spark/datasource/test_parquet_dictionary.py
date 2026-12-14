@@ -10,7 +10,6 @@ read the files that Sail writes, and every value is compared with the input.
 
 import datetime
 import decimal
-import os
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -113,10 +112,6 @@ _WRITES = {
     "partition_by_one_open_file": lambda df: df.write.partitionBy("p").option("max_open_files_per_task", "1"),
 }
 
-# An exchange of rows between the workers of a cluster does not combine batches
-# that have dictionaries of their own.
-_EXCHANGES_ROWS = os.environ.get("SAIL_MODE") in ("local-cluster", "kubernetes-cluster")
-
 
 def _read_files(path, key_type):
     """Reads each data file of the directory with PyArrow, and returns the rows of all files by their id.
@@ -154,8 +149,6 @@ def _checksums(df):
 
 @pytest.mark.parametrize("write", _WRITES.keys())
 def test_parquet_dictionary_columns_are_read_back(spark, dictionary_input, tmp_path, write):
-    if _EXCHANGES_ROWS and write != "plain":
-        pytest.skip("the rows of the write are exchanged between the workers of the cluster")
     key_type, source, plain, expected = dictionary_input
     path = tmp_path / "table"
     _WRITES[write](spark.read.format("arrow").load(str(source))).parquet(str(path))

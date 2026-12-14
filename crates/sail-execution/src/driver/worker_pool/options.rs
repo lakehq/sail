@@ -3,6 +3,7 @@
 //! A dedicated module for worker pool options to ensure readonly access.
 use std::time::Duration;
 
+use sail_common::runtime::RuntimeHandle;
 use sail_common::utils::retry::RetryStrategy;
 
 use crate::driver::DriverOptions;
@@ -28,6 +29,7 @@ pub struct WorkerPoolOptions {
     pub task_stream_creation_timeout: Duration,
     pub rpc_retry_strategy: RetryStrategy,
     pub shuffle_backend: ShuffleBackendKind,
+    pub runtime: RuntimeHandle,
 }
 
 impl From<&DriverOptions> for WorkerPoolOptions {
@@ -50,6 +52,7 @@ impl From<&DriverOptions> for WorkerPoolOptions {
             task_stream_creation_timeout: options.task_stream_creation_timeout,
             rpc_retry_strategy: options.rpc_retry_strategy.clone(),
             shuffle_backend: options.shuffle_backend.clone(),
+            runtime: options.runtime.clone(),
         }
     }
 }

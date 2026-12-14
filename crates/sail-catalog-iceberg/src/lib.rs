@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod adapter;
+mod credentials;
 mod provider;
 mod sigv4;
 mod sigv4_state;

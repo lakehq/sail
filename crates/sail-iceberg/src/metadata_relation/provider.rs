@@ -10,42 +10,54 @@ use datafusion::logical_expr::{Expr, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use url::Url;
 
-use super::{IcebergMetadataRelationType, files};
+use super::IcebergMetadataRelationType;
+use crate::options::r#gen::IcebergReadOptions;
 use crate::physical_plan::metadata_relation_exec::{
     IcebergMetadataRelationExec, MetadataRelationScan, MetadataScanSource,
 };
 use crate::table::Table;
-use crate::table::files::{
-    EntrySelection, ManifestScope, SnapshotScope, balance_by_size, scan_manifests,
-};
+use crate::table::files::{balance_by_size, scan_manifests};
 
 pub(crate) async fn metadata_relation_provider(
     session: &dyn Session,
     table_url: Url,
     metadata_location: Option<String>,
     relation_type: IcebergMetadataRelationType,
+    options: &IcebergReadOptions,
 ) -> Result<Arc<dyn TableProvider>> {
     if !relation_type.is_supported() {
         return Err(DataFusionError::NotImplemented(
             relation_type.unsupported_reason(),
         ));
     }
-    let table = Arc::new(
-        Table::load_with_metadata_location(
-            session.runtime_env().as_ref(),
-            table_url,
-            metadata_location,
-        )
-        .await?,
-    );
-    let schema = if relation_type == IcebergMetadataRelationType::Files {
-        files::schema(table.metadata())?
+    let table = Arc::new(Table::load_with_session(session, table_url, metadata_location).await?);
+    let snapshot_id = if relation_type == IcebergMetadataRelationType::PositionDeletes {
+        // Only the position deletes metadata table inherits the base table's
+        // write.wap.enabled property. Explicit read selectors take precedence.
+        let mut options = options.clone();
+        crate::wap::apply_wap_read_branch(session, table.metadata(), &mut options)?;
+        table.resolve_metadata_snapshot_id(&options)?
+    } else if relation_type.supports_time_travel() {
+        table.resolve_metadata_snapshot_id(options)?
     } else {
-        relation_type.schema()
+        // A named branch is valid only when it resolves to the scan's current snapshot.
+        if options.has_snapshot_selector()
+            && (options.branch.is_none()
+                || table.resolve_metadata_snapshot_id(options)?
+                    != table.metadata().current_snapshot_id)
+        {
+            return Err(DataFusionError::NotImplemented(format!(
+                "SQL time travel is not supported for lake relation '{}'",
+                relation_type.name()
+            )));
+        }
+        None
     };
+    let schema = relation_type.schema(table.metadata())?;
     Ok(Arc::new(IcebergMetadataRelationProvider {
         table,
         relation_type,
+        snapshot_id,
         schema,
     }))
 }
@@ -53,6 +65,7 @@ pub(crate) async fn metadata_relation_provider(
 struct IcebergMetadataRelationProvider {
     table: Arc<Table>,
     relation_type: IcebergMetadataRelationType,
+    snapshot_id: Option<i64>,
     schema: Arc<ArrowSchema>,
 }
 
@@ -62,6 +75,7 @@ impl std::fmt::Debug for IcebergMetadataRelationProvider {
             .field("table_url", self.table.table_url())
             .field("metadata_location", &self.table.metadata_location())
             .field("relation_type", &self.relation_type)
+            .field("snapshot_id", &self.snapshot_id)
             .finish()
     }
 }
@@ -83,22 +97,21 @@ impl TableProvider for IcebergMetadataRelationProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let source = if self.relation_type == IcebergMetadataRelationType::Files {
+        let source = if self.relation_type.uses_manifest_entry_scan() {
+            let (manifest_scope, selection) =
+                self.relation_type.manifest_scan_config(self.snapshot_id)?;
             MetadataScanSource::ManifestEntries {
                 groups: balance_by_size(
                     scan_manifests(
                         self.table.store_context(),
                         self.table.metadata(),
-                        &ManifestScope {
-                            snapshots: SnapshotScope::Current,
-                            content: None,
-                        },
+                        &manifest_scope,
                     )
                     .await?,
                     session.config().target_partitions(),
                     |manifest| manifest.manifest_length.max(0) as u64,
                 ),
-                selection: EntrySelection::live(),
+                selection,
             }
         } else {
             MetadataScanSource::TableMetadata
@@ -116,6 +129,7 @@ impl TableProvider for IcebergMetadataRelationProvider {
                     .map(<[usize]>::to_vec)
                     .unwrap_or_else(|| (0..self.schema.fields().len()).collect()),
                 limit,
+                snapshot_id: self.snapshot_id,
             },
         )?))
     }

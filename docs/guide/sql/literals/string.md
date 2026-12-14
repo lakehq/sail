@@ -18,14 +18,13 @@ supported character set.
 
 - Use `\` to escape special characters.
 - Use <code><SyntaxText raw="'\u'<XXXX>" /></code> or <code><SyntaxText raw="'\U'<xxxxxxxx>" /></code> to represent Unicode characters, where <code><SyntaxText raw="<XXXX>" /></code> and <code><SyntaxText raw="<xxxxxxxx>" /></code> are 16-bit and 32-bit code
-  points in hexadecimal respectively. For example, `\u03C0` → `π`, `\U0001F44B` → `👋`.
+  points in hexadecimal, respectively. For example, `\u03C0` → `π`, `\U0001F44B` → `👋`.
 - Use an octal number preceded by `\` to represent an ASCII character. For example, `\142` → `b`.
 
 `r` (case-insensitive) is an optional prefix that indicates a raw string literal.
 If a string literal starts with the `r` prefix, neither special characters nor Unicode characters are escaped by `\`.
 
-The following escape sequences are recognized in regular string literals without the `r` prefix, and replaced according
-to the following rules:
+Sail replaces these escape sequences in string literals without the `r` prefix.
 
 - `\0`->`\u0000` (null)
 - `\b`->`\u0008` (backspace)

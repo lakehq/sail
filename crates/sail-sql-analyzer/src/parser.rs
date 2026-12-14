@@ -297,6 +297,94 @@ mod tests {
     }
 
     #[test]
+    fn test_restore_statement() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        for (sql, expected_target, expected_key, expected_value) in [
+            (
+                "RESTORE TABLE t TO VERSION AS OF 1",
+                LakehouseCommandTarget::Table(ObjectName::bare("t")),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(1) }),
+            ),
+            (
+                "RESTORE t TO VERSION AS OF 0",
+                LakehouseCommandTarget::Table(ObjectName::bare("t")),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(0) }),
+            ),
+            (
+                "RESTORE TABLE t VERSION AS OF 2",
+                LakehouseCommandTarget::Table(ObjectName::bare("t")),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(2) }),
+            ),
+            (
+                "RESTORE db.t VERSION AS OF 3",
+                LakehouseCommandTarget::Table(ObjectName::from(["db", "t"])),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(3) }),
+            ),
+            (
+                "RESTORE TABLE delta.`/tmp/delta_table` TO VERSION AS OF 0",
+                LakehouseCommandTarget::Table(ObjectName::from(["delta", "/tmp/delta_table"])),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(0) }),
+            ),
+            (
+                "RESTORE '/tmp/delta_table' TO TIMESTAMP AS OF '2024-01-01 00:00:00'",
+                LakehouseCommandTarget::Path("/tmp/delta_table".to_string()),
+                "timestamp",
+                Expr::Literal(Literal::Utf8 {
+                    value: Some("2024-01-01 00:00:00".to_string()),
+                }),
+            ),
+            (
+                "RESTORE TABLE cat.db.t TO TIMESTAMP AS OF '2024-01-01'",
+                LakehouseCommandTarget::Table(ObjectName::from(["cat", "db", "t"])),
+                "timestamp",
+                Expr::Literal(Literal::Utf8 {
+                    value: Some("2024-01-01".to_string()),
+                }),
+            ),
+        ] {
+            let plan = from_ast_statement(parse_one_statement(sql)?)?;
+            assert_eq!(
+                plan,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".to_string(),
+                    procedure: "restore".to_string(),
+                    target: expected_target,
+                    arguments: vec![(expected_key.into(), expected_value)],
+                })),
+                "{sql}"
+            );
+        }
+
+        // Verify RESTORE remains a non-reserved keyword usable as an identifier.
+        let select = from_ast_statement(parse_one_statement("SELECT restore FROM restore")?)?;
+        assert!(matches!(select, Plan::Query(_)));
+
+        // Verify timestamp expression (e.g. current_timestamp() - INTERVAL 1 DAY) parses.
+        let expr_restore = from_ast_statement(parse_one_statement(
+            "RESTORE TABLE t TO TIMESTAMP AS OF current_timestamp() - INTERVAL 1 DAY",
+        )?)?;
+        assert!(matches!(
+            expr_restore,
+            Plan::Command(CommandPlan {
+                node: CommandNode::CallTableProcedure { ref procedure, ref arguments, .. },
+                ..
+            }) if procedure == "restore" && arguments.len() == 1 && arguments[0].0.as_ref() == "timestamp"
+        ));
+
+        Ok(())
+    }
+
+    #[test]
     fn test_optimize_predicate_preserves_semantics() -> SqlResult<()> {
         use sail_common::spec;
 
@@ -614,6 +702,239 @@ mod tests {
             )?,
             Statement::InsertOverwriteDirectory { with: Some(_), .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_clone_table_syntax() -> SqlResult<()> {
+        use sail_common::spec;
+
+        use crate::statement::from_ast_statement;
+
+        // Explicit SHALLOW CLONE with VERSION AS OF, TBLPROPERTIES, and LOCATION.
+        let plan = from_ast_statement(parse_one_statement(
+            "CREATE OR REPLACE TABLE dst SHALLOW CLONE src VERSION AS OF 2 TBLPROPERTIES ('k' = 'v') LOCATION '/tmp/dst'",
+        )?)?;
+        assert!(matches!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan {
+                node: spec::CommandNode::CloneTable {
+                    temporal: Some(temporal),
+                    definition: spec::TableDefinition {
+                        mode: spec::CreateTableMode::CreateOrReplace,
+                        location: Some(_),
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }) if matches!(temporal.as_ref(), spec::TableTemporal::Version { .. })
+        ));
+
+        // Explicit SHALLOW CLONE with TIMESTAMP AS OF and IF NOT EXISTS.
+        let plan = from_ast_statement(parse_one_statement(
+            "CREATE TABLE IF NOT EXISTS dst SHALLOW CLONE delta.`/tmp/src` TIMESTAMP AS OF '2024-01-01 00:00:00'",
+        )?)?;
+        assert!(matches!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan {
+                node: spec::CommandNode::CloneTable {
+                    temporal: Some(temporal),
+                    definition: spec::TableDefinition {
+                        mode: spec::CreateTableMode::CreateIfNotExists,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }) if matches!(temporal.as_ref(), spec::TableTemporal::Timestamp { .. })
+        ));
+
+        // REPLACE TABLE with SHALLOW CLONE.
+        let plan = from_ast_statement(parse_one_statement(
+            "REPLACE TABLE dst SHALLOW CLONE src VERSION AS OF 0",
+        )?)?;
+        assert!(matches!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan {
+                node: spec::CommandNode::CloneTable {
+                    temporal: Some(temporal),
+                    definition: spec::TableDefinition {
+                        mode: spec::CreateTableMode::Replace,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }) if matches!(temporal.as_ref(), spec::TableTemporal::Version { .. })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_convert_to_delta() -> SqlResult<()> {
+        use sail_common::spec;
+
+        use crate::statement::from_ast_statement;
+
+        let plan = from_ast_statement(parse_one_statement(
+            "CONVERT TO DELTA parquet.`/tmp/my_table`",
+        )?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
+                table: spec::ObjectName::from(vec![
+                    "parquet".to_string(),
+                    "/tmp/my_table".to_string()
+                ]),
+                collect_stats: true,
+                partition_by: vec![],
+            }))
+        );
+
+        let plan = from_ast_statement(parse_one_statement(
+            "CONVERT TO DELTA parquet.`/tmp/my_table` NO STATISTICS PARTITIONED BY (p INT, q STRING)",
+        )?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
+                table: spec::ObjectName::from(vec![
+                    "parquet".to_string(),
+                    "/tmp/my_table".to_string()
+                ]),
+                collect_stats: false,
+                partition_by: vec![
+                    spec::TableColumnDefinition {
+                        name: "p".to_string(),
+                        data_type: spec::DataType::Int32,
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                    },
+                    spec::TableColumnDefinition {
+                        name: "q".to_string(),
+                        data_type: spec::DataType::ConfiguredUtf8 {
+                            utf8_type: spec::Utf8Type::Configured,
+                        },
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                    },
+                ],
+            }))
+        );
+
+        let plan = from_ast_statement(parse_one_statement("CONVERT TO DELTA db.my_table")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
+                table: spec::ObjectName::from(vec!["db".to_string(), "my_table".to_string()]),
+                collect_stats: true,
+                partition_by: vec![],
+            }))
+        );
+
+        // Ensure `convert` and `delta` remain usable as non-reserved identifiers.
+        assert!(parse_one_statement("SELECT convert, delta FROM delta").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_ddl_parity_statements() -> SqlResult<()> {
+        use sail_common::spec;
+
+        use crate::statement::from_ast_statement;
+
+        // 1. CREATE TABLE ... LIKE
+        let plan = from_ast_statement(parse_one_statement(
+            "CREATE TABLE IF NOT EXISTS db.t2 LIKE db.t1 USING delta LOCATION '/tmp/t2' TBLPROPERTIES ('k' = 'v')",
+        )?)?;
+        assert!(matches!(
+            &plan,
+            spec::Plan::Command(cmd) if matches!(
+                &cmd.node,
+                spec::CommandNode::CreateTableLike { table, source, definition }
+                    if table == &spec::ObjectName::from(vec!["db".to_string(), "t2".to_string()])
+                        && source == &spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()])
+                        && definition.mode == spec::CreateTableMode::CreateIfNotExists
+                        && definition.location.as_deref() == Some("/tmp/t2")
+                        && definition.properties == vec![("k".to_string(), "v".to_string())]
+            )
+        ));
+        assert!(
+            from_ast_statement(parse_one_statement("CREATE OR REPLACE TABLE t2 LIKE t1")?).is_err()
+        );
+        assert!(from_ast_statement(parse_one_statement("CREATE TEMP TABLE t2 LIKE t1")?).is_err());
+        assert!(
+            from_ast_statement(parse_one_statement("CREATE TABLE t2 (a INT) LIKE t1")?).is_err()
+        );
+        assert!(
+            from_ast_statement(parse_one_statement("CREATE TABLE t2 LIKE t1 AS SELECT 1")?)
+                .is_err()
+        );
+
+        // 2. SHOW CREATE TABLE [AS SERDE]
+        let plan = from_ast_statement(parse_one_statement("SHOW CREATE TABLE db.t1")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ShowCreateTable {
+                table: spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()]),
+                as_serde: false,
+            }))
+        );
+        let plan = from_ast_statement(parse_one_statement("SHOW CREATE TABLE t1 AS SERDE")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ShowCreateTable {
+                table: spec::ObjectName::from(vec!["t1".to_string()]),
+                as_serde: true,
+            }))
+        );
+
+        // 3. TRUNCATE TABLE ... PARTITION (...)
+        let plan = from_ast_statement(parse_one_statement("TRUNCATE TABLE t1")?)?;
+        assert!(matches!(
+            &plan,
+            spec::Plan::Command(cmd) if matches!(
+                &cmd.node,
+                spec::CommandNode::TruncateTable { partition, .. } if partition.is_empty()
+            )
+        ));
+        let plan = from_ast_statement(parse_one_statement(
+            "TRUNCATE TABLE db.t1 PARTITION (year = 2024, month = 1)",
+        )?)?;
+        assert!(matches!(
+            &plan,
+            spec::Plan::Command(cmd) if matches!(
+                &cmd.node,
+                spec::CommandNode::TruncateTable { table, partition }
+                    if table == &spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()])
+                        && partition.len() == 2
+                        && partition[0].0.as_ref() == "year"
+                        && partition[0].1.is_some()
+                        && partition[1].0.as_ref() == "month"
+                        && partition[1].1.is_some()
+            )
+        ));
+        assert!(
+            from_ast_statement(parse_one_statement("TRUNCATE TABLE t1 PARTITION (year)")?).is_err()
+        );
+
+        // 4. DROP TABLE [IF EXISTS] ... PURGE
+        let plan = from_ast_statement(parse_one_statement("DROP TABLE IF EXISTS db.t1 PURGE")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::DropTable {
+                table: spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()]),
+                if_exists: true,
+                purge: true,
+            }))
+        );
         Ok(())
     }
 }

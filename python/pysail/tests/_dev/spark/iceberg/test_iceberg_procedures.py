@@ -558,6 +558,7 @@ def test_procedures_on_table_without_snapshots(spark, tmp_path):
             spark.sql(f"CALL system.ancestors_of('{table}')").collect()
         assert spark.sql(f"CALL system.rewrite_data_files('{table}')").collect() == [(0, 0, 0, 0, 0)]
         assert spark.sql(f"CALL system.rewrite_manifests('{table}')").collect() == [(0, 0)]
+        assert spark.sql(f"CALL system.rewrite_position_delete_files('{table}')").collect() == [(0, 0, 0, 0)]
         assert _latest_metadata_file(tmp_path) == before
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

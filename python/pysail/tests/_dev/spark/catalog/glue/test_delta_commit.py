@@ -26,8 +26,22 @@ def _glue_client(moto_endpoint: str):
     )
 
 
+def _glue_table(moto_endpoint: str, database: str, table: str) -> dict:
+    return _glue_client(moto_endpoint).get_table(DatabaseName=database, Name=table)["Table"]
+
+
 def _glue_parameters(moto_endpoint: str, database: str, table: str) -> dict[str, str]:
-    return _glue_client(moto_endpoint).get_table(DatabaseName=database, Name=table)["Table"].get("Parameters", {})
+    return _glue_table(moto_endpoint, database, table).get("Parameters", {})
+
+
+def _glue_serde_path(moto_endpoint: str, database: str, table: str) -> str | None:
+    return (
+        _glue_table(moto_endpoint, database, table)
+        .get("StorageDescriptor", {})
+        .get("SerdeInfo", {})
+        .get("Parameters", {})
+        .get("path")
+    )
 
 
 def _delta_actions(table_path: Path, version: int) -> list[dict]:
@@ -63,6 +77,7 @@ def test_create_table_materializes_delta_log_and_marks_glue_provider(
 
         parameters = _glue_parameters(moto_endpoint, database, table)
         assert parameters["spark.sql.sources.provider"] == "delta"
+        assert _glue_serde_path(moto_endpoint, database, table) == location
 
         actions = _delta_actions(location_path, 0)
         assert any("protocol" in action for action in actions)
@@ -122,6 +137,7 @@ def test_create_table_if_not_exists_does_not_materialize_new_delta_location(
         assert not (alternate_path / "_delta_log").exists()
         parameters = _glue_parameters(moto_endpoint, database, table)
         assert parameters["spark.sql.sources.provider"] == "delta"
+        assert _glue_serde_path(moto_endpoint, database, table) == location_path.as_uri()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
@@ -152,6 +168,7 @@ def test_ctas_materializes_delta_log_and_marks_glue_provider(
 
         parameters = _glue_parameters(moto_endpoint, database, table)
         assert parameters["spark.sql.sources.provider"] == "delta"
+        assert _glue_serde_path(moto_endpoint, database, table) == location
 
         actions = _delta_actions(location_path, 0)
         assert any("protocol" in action for action in actions)

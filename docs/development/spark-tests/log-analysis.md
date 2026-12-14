@@ -21,7 +21,7 @@ You can replace `test.jsonl` with a different log file name if you are analyzing
   jq -r -f scripts/spark-tests/show-passed-tests.jq \
     tmp/spark-tests/latest/test.jsonl | less
   ```
-- Show the differences of passed tests between two runs.
+- Compare which tests passed in two runs.
   ```bash
   diff -U 0 \
     <(jq -r -f scripts/spark-tests/show-passed-tests.jq tmp/spark-tests/baseline/test.jsonl) \

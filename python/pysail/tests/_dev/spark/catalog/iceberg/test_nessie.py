@@ -95,7 +95,7 @@ def test_nessie_lakehouse_ddl(spark: SparkSession, nessie_iceberg_rest_endpoint:
     table = f"{namespace}.t"
     spark.sql(f"CREATE NAMESPACE {namespace}")
     try:
-        # Nessie 0.107.5 serves Iceberg v2 metadata; defaults require a v3 server.
+        # Nessie 0.110.1 serves Iceberg v2 metadata; defaults require a v3 server.
         spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg TBLPROPERTIES ('format-version'='2')")
         spark.sql(f"INSERT INTO {table} VALUES (1)")  # noqa: S608
         spark.sql(f"ALTER TABLE {table} ALTER COLUMN id TYPE BIGINT")
@@ -123,7 +123,7 @@ def test_stats_procedures(spark, nessie_iceberg_rest_endpoint):
 
         catalog = RestCatalog("reference", uri=nessie_iceberg_rest_endpoint)
         table = "nessie_stats.procedure_stats"
-        # Nessie 0.107 publishes only its branch head in each Iceberg metadata file.
+        # Nessie 0.110.1 publishes only its branch head in each Iceberg metadata file.
         check_iceberg_stats(
             spark, table, lambda: catalog.load_table(table).metadata.model_dump(by_alias=True), retains_history=False
         )

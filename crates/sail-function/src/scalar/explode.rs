@@ -5,10 +5,12 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::Result;
 use datafusion::logical_expr::{ColumnarValue, ScalarUDFImpl, Signature, Volatility};
-use datafusion_common::{exec_err, plan_err};
+use datafusion_common::{exec_err, internal_err, plan_err};
 use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs};
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
-/// Marks an entry from a non-outer map generator as non-null after unnest.
+/// Marks an entry from a non-outer struct generator (map explode/posexplode or
+/// list posexplode) as non-null after unnest.
 /// Unnest's generic schema allows padding, but this lowering emits no padded rows.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MapExplodeEntry {
@@ -32,18 +34,19 @@ impl ScalarUDFImpl for MapExplodeEntry {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match arg_types {
-            [data_type @ DataType::Struct(_)] => Ok(data_type.clone()),
-            _ => plan_err!("map_explode_entry expects a struct"),
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [field] = args.arg_fields else {
             return plan_err!("map_explode_entry expects one argument");
         };
-        self.return_type(&[field.data_type().clone()])?;
+        if !matches!(field.data_type(), DataType::Struct(_)) {
+            return plan_err!("map_explode_entry expects a struct");
+        }
         Ok(Arc::new(field.as_ref().clone().with_nullable(false)))
     }
 
@@ -57,7 +60,7 @@ impl ScalarUDFImpl for MapExplodeEntry {
             ColumnarValue::Scalar(value) => value.is_null(),
         };
         if has_null {
-            return exec_err!("non-outer map generator produced a null entry");
+            return exec_err!("non-outer generator produced a null entry");
         }
         Ok(value)
     }
@@ -184,14 +187,36 @@ impl ScalarUDFImpl for Explode {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match &arg_types {
-            &[DataType::List(f)]
-            | &[DataType::LargeList(f)]
-            | &[DataType::FixedSizeList(f, _)]
-            | &[DataType::Map(f, _)] => Ok(f.data_type().clone()),
-            _ => plan_err!("{} should only be called with a list or map", self.name()),
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
+            return plan_err!("{} should only be called with a list or map", self.name());
+        };
+        let element = match arg.data_type() {
+            DataType::List(f)
+            | DataType::LargeList(f)
+            | DataType::FixedSizeList(f, _)
+            | DataType::Map(f, _) => f,
+            _ => return plan_err!("{} should only be called with a list or map", self.name()),
+        };
+        let nullable = match self.kind {
+            ExplodeKind::ExplodeOuter | ExplodeKind::PosExplodeOuter | ExplodeKind::InlineOuter => {
+                true
+            }
+            ExplodeKind::Explode | ExplodeKind::PosExplode | ExplodeKind::Inline => {
+                element.is_nullable()
+            }
+        };
+        Ok(Arc::new(field_with_type_metadata(
+            self.name(),
+            element.as_ref(),
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {

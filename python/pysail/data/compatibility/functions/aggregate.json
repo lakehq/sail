@@ -419,13 +419,11 @@
   {
     "module": "pyspark.sql.functions",
     "function": "vector_avg",
-    "status": "supported",
-    "note": "This is Spark SQL only (not available in PySpark)."
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "vector_sum",
-    "status": "supported",
-    "note": "This is Spark SQL only (not available in PySpark)."
+    "status": "supported"
   }
 ]

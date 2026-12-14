@@ -15,7 +15,7 @@ use sail_logical_plan::row_level::RowLevelWriteNode;
 use sail_physical_plan::merge_cardinality_check::MergeCardinalityCheckExec;
 
 use crate::lake_source::{IcebergWriteNode, plan_iceberg_write};
-use crate::logical::IcebergTableSource;
+use crate::logical::{IcebergChangelogTableSource, IcebergTableSource};
 use crate::physical::row_level_planner::plan_iceberg_row_level_write;
 use crate::physical_plan::{
     IcebergFileTasksExec, IcebergProcedureExec, IcebergRewriteExec, IcebergScanByDataFilesExec,
@@ -37,9 +37,10 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         if let Some(node) = node.as_any().downcast_ref::<IcebergProcedureNode>() {
             let procedure = match physical_inputs {
-                [] => IcebergProcedureExec::try_new(
+                [] => IcebergProcedureExec::try_new_with_predicate(
                     node.call().clone(),
                     node.planned_table().cloned(),
+                    node.predicate().cloned(),
                 )?,
                 [input] => IcebergProcedureExec::try_new_with_input(
                     node.call().clone(),
@@ -139,6 +140,14 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
         session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if let Some(source) = scan.source.downcast_ref::<IcebergChangelogTableSource>() {
+            let filters = unnormalize_cols(scan.filters.clone());
+            let plan = source
+                .scan()
+                .create_physical_plan(session, scan.projection.as_ref(), &filters, scan.fetch)
+                .await?;
+            return Ok(Some(plan));
+        }
         let Some(source) = scan.source.downcast_ref::<IcebergTableSource>() else {
             return Ok(None);
         };

@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, TableReference, plan_err};
+use datafusion_common::{Column, JoinType, TableReference, plan_err};
+use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
-    AggregateUDF, AggregateUDFImpl, Expr, Extension, LogicalPlan, Projection, ScalarUDF, Subquery,
-    TableSource, Union, UserDefinedLogicalNode, Volatility, WindowFunctionDefinition,
+    AggregateUDF, AggregateUDFImpl, Distinct, Expr, Extension, LogicalPlan, Projection, ScalarUDF,
+    Subquery, SubqueryAlias, TableSource, Union, UserDefinedLogicalNode, Volatility,
+    WindowFunctionDefinition,
 };
 use sail_common_datafusion::input_file::is_input_file_metadata_function;
 use sail_common_datafusion::udf::StreamUDF;
@@ -89,16 +91,38 @@ impl SourceKey {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum KeyPurpose {
+    ShareScalarResult,
+    CompareMembershipBranches,
+}
+
 impl ScalarSubqueryKey {
     /// Returns `None` if the subquery must not be shared.
     pub fn try_new(subquery: &Subquery) -> datafusion_common::Result<Option<Self>> {
         if !subquery.outer_ref_columns.is_empty() {
             return Ok(None);
         }
+        Self::from_plan(&subquery.subquery, KeyPurpose::ShareScalarResult)
+    }
+
+    /// Compares deterministic branches in the same outer scope. Outer references
+    /// keep their resolved columns while local names are normalized.
+    pub fn for_membership_branch(subquery: &Subquery) -> datafusion_common::Result<Option<Self>> {
+        if !subquery.outer_ref_columns.is_empty() && !has_outer_only_filters(&subquery.subquery) {
+            return Ok(None);
+        }
+        Self::from_plan(&subquery.subquery, KeyPurpose::CompareMembershipBranches)
+    }
+
+    fn from_plan(
+        plan: &Arc<LogicalPlan>,
+        purpose: KeyPurpose,
+    ) -> datafusion_common::Result<Option<Self>> {
         let mut sources = vec![];
         let mut literal_types = vec![];
         let mut shareable = true;
-        subquery.subquery.apply_with_subqueries(|plan| {
+        plan.apply_with_subqueries(|plan| {
             match plan {
                 LogicalPlan::TableScan(scan) => {
                     if !is_reusable_source(&scan.source) {
@@ -107,11 +131,16 @@ impl ScalarSubqueryKey {
                     }
                     sources.push(SourceKey::new(&scan.source));
                 }
-                LogicalPlan::Extension(extension)
-                    if !is_shareable_extension(extension.node.as_ref()) =>
-                {
-                    shareable = false;
-                    return Ok(TreeNodeRecursion::Stop);
+                LogicalPlan::Extension(extension) => {
+                    let node = extension.node.as_ref();
+                    let allowed = match purpose {
+                        KeyPurpose::ShareScalarResult => is_shareable_extension(node),
+                        KeyPurpose::CompareMembershipBranches => is_deterministic_extension(node),
+                    };
+                    if !allowed {
+                        shareable = false;
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
                 }
                 _ => {}
             }
@@ -121,6 +150,9 @@ impl ScalarSubqueryKey {
                         literal_types.push(value.data_type());
                     }
                     let reusable = match expr {
+                        _ if purpose == KeyPurpose::CompareMembershipBranches => {
+                            !expr.is_volatile_node()
+                        }
                         Expr::ScalarFunction(function) => {
                             function.func.signature().volatility != Volatility::Volatile
                                 || is_reusable_volatile_scalar(&function.func, &function.args)
@@ -153,11 +185,9 @@ impl ScalarSubqueryKey {
         }
         // Each reference to a table, view or CTE gets fresh column names. A body that
         // cannot be normalized is compared as it is.
-        let normalized = normalize_names(&subquery.subquery);
+        let normalized = normalize_names(plan);
         let is_normalized = normalized.is_some();
-        let body = normalized
-            .map(Arc::new)
-            .unwrap_or_else(|| Arc::clone(&subquery.subquery));
+        let body = normalized.map(Arc::new).unwrap_or_else(|| Arc::clone(plan));
         // Skip the output names, which differ between the references to a CTE and
         // between repeated subqueries, including the renamed column of a single-column
         // input (e.g. under a cast added by type coercion).
@@ -197,8 +227,7 @@ impl ScalarSubqueryKey {
                 _ => break,
             }
         }
-        let fields = subquery
-            .subquery
+        let fields = plan
             .schema()
             .fields()
             .iter()
@@ -212,6 +241,38 @@ impl ScalarSubqueryKey {
             literal_types,
             fields,
         }))
+    }
+}
+
+/// Spark compares the branches after pulling up correlated predicates. A predicate
+/// that uses only outer columns keeps the same bindings in both branches. A join
+/// condition involving an inner column (including one introduced by decorrelation)
+/// refers to a different binding in each branch.
+fn has_outer_only_filters(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(p) => {
+            !p.expr.iter().any(Expr::contains_outer) && has_outer_only_filters(&p.input)
+        }
+        LogicalPlan::SubqueryAlias(a) => has_outer_only_filters(&a.input),
+        // An outer-only filter keeps every row or removes them all, so it can
+        // move above DISTINCT without introducing an inner binding.
+        LogicalPlan::Distinct(Distinct::All(input)) => has_outer_only_filters(input),
+        LogicalPlan::Join(j)
+            if j.join_type == JoinType::Inner && !plan.contains_outer_reference() =>
+        {
+            has_outer_only_filters(&j.left) && has_outer_only_filters(&j.right)
+        }
+        LogicalPlan::Sort(s) if s.fetch.is_none() => {
+            !s.expr.iter().any(|sort| sort.expr.contains_outer())
+                && has_outer_only_filters(&s.input)
+        }
+        LogicalPlan::Filter(f) => {
+            split_conjunction(&f.predicate)
+                .iter()
+                .all(|expr| !expr.contains_outer() || !expr.any_column_refs())
+                && has_outer_only_filters(&f.input)
+        }
+        _ => plan.all_out_ref_exprs().is_empty(),
     }
 }
 
@@ -264,7 +325,19 @@ impl NameNormalizer {
         let inputs = plan.inputs();
         let new_inputs = inputs
             .iter()
-            .map(|input| self.plan(input))
+            .map(|input| {
+                let input = self.plan(input)?;
+                // Removing relation aliases can give both join inputs a field called
+                // column1 (for example, two VALUES relations). Bind each side separately.
+                if matches!(plan, LogicalPlan::Join(_)) {
+                    Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                        Arc::new(input),
+                        self.fresh(),
+                    )?))
+                } else {
+                    Ok(input)
+                }
+            })
             .collect::<datafusion_common::Result<Vec<_>>>()?;
         for (input, new_input) in inputs.iter().zip(&new_inputs) {
             if input.schema().fields().len() != new_input.schema().fields().len() {
@@ -340,9 +413,6 @@ impl NameNormalizer {
                         Expr::SetComparison(mut comparison) => {
                             comparison.subquery = self.subquery(comparison.subquery)?;
                             Transformed::yes(Expr::SetComparison(comparison))
-                        }
-                        Expr::OuterReferenceColumn(_, _) => {
-                            return plan_err!("unexpected outer reference");
                         }
                         // The calls of a Python UDF are only equal to themselves, but equal
                         // subqueries are shared regardless of determinism.
@@ -510,15 +580,19 @@ pub(crate) fn is_volatile_call(expr: &Expr) -> bool {
 /// equal subqueries regardless of determinism. Other extension nodes may hold sources or
 /// state (e.g. checkpoints or streams).
 fn is_shareable_extension(node: &dyn UserDefinedLogicalNode) -> bool {
+    is_deterministic_extension(node)
+        || node.as_any().is::<MonotonicIdNode>()
+        || node.as_any().is::<SparkPartitionIdNode>()
+        || node.as_any().is::<SeededRandomNode>()
+        || node.as_any().is::<MapPartitionsNode>()
+}
+
+fn is_deterministic_extension(node: &dyn UserDefinedLogicalNode) -> bool {
     let node = node.as_any();
     node.is::<RangeNode>()
         || node.is::<RequiredSortNode>()
         || node.is::<SortWithinPartitionsNode>()
         || node.is::<ExplicitRepartitionNode>()
-        || node.is::<MonotonicIdNode>()
-        || node.is::<SparkPartitionIdNode>()
-        || node.is::<SeededRandomNode>()
-        || node.is::<MapPartitionsNode>()
 }
 
 /// Returns whether calls to the volatile scalar function compute the same result for the

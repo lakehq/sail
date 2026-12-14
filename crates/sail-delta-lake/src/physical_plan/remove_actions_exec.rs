@@ -23,7 +23,7 @@ use crate::physical_plan::{
     delta_action_schema, encode_actions, meta_adds,
 };
 use crate::schema::PhysicalPartitionColumn;
-use crate::spec::{Action, Add, Remove, RemoveOptions, Stats};
+use crate::spec::{Action, Add, Remove, RemoveOptions};
 use crate::transaction::OperationMetrics;
 
 /// Physical execution node to convert Add actions (from FindFiles) into Remove actions
@@ -246,8 +246,8 @@ fn logical_touched_rows(
     stats_json: Option<&str>,
     deletion_vector_cardinality: Option<i64>,
 ) -> Option<u64> {
-    let stats = Stats::from_json_str(stats_json?).ok()?;
-    let physical_rows = u64::try_from(stats.num_records).ok()?;
+    let num_records = crate::spec::actions::stats_num_records(stats_json?).ok()??;
+    let physical_rows = u64::try_from(num_records).ok()?;
     let deleted_rows = deletion_vector_cardinality
         .map(u64::try_from)
         .transpose()

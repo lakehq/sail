@@ -297,6 +297,117 @@ def test_write_to(spark, tmp_path):
     assert_frame_equal(actual, expected(1))
 
 
+@pytest.mark.spark(skip_if_jvm=True, reason="Checks Sail table replacement semantics")
+@pytest.mark.parametrize("provider", ["parquet", "delta"])
+def test_write_to_rejects_relocation(spark, tmp_path, provider):
+    original = tmp_path / "original+table"
+    other = tmp_path / "other"
+    spark.range(1).writeTo("t3").using(provider).option("path", original.as_uri()).create()
+    writer = spark.range(1, 2).writeTo("t3").using(provider)
+    writer.option("path", other.as_uri())
+    for replace in (writer.replace, writer.createOrReplace):
+        with pytest.raises(Exception, match="relocating an existing table"):
+            replace()
+        assert spark.table("t3").collect() == [(0,)]
+        assert not other.exists()
+
+    writer.option("path", str(original)).replace()
+    assert spark.table("t3").collect() == [(1,)]
+
+
+def test_write_to_preserves_case_sensitive_location_metadata(spark, tmp_path):
+    location = tmp_path / "actual"
+    spark.range(1).writeTo("t3").using("parquet").option("path", location.as_uri()).tableProperty(
+        "LOCATION", "annotation"
+    ).create()
+    assert spark.sql("SHOW TBLPROPERTIES t3 ('LOCATION')").collect() == [("LOCATION", "annotation")]
+    assert spark.read.parquet(str(location)).collect() == [(0,)]
+
+
+def test_write_to_parquet_location_property_keeps_managed_destination(spark, tmp_path):
+    location = tmp_path / "unused"
+    spark.range(1).writeTo("t3").using("parquet").tableProperty("location", location.as_uri()).create()
+    assert spark.catalog.getTable("t3").tableType == "MANAGED"
+    assert "location" not in {row.key for row in spark.sql("SHOW TBLPROPERTIES t3").collect()}
+    assert spark.table("t3").collect() == [(0,)]
+    assert not location.exists()
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Checks Sail table replacement semantics")
+def test_replace_rejects_relocation_for_save_as_table_and_ctas(spark, tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    spark.range(1).write.format("parquet").option("path", str(first)).saveAsTable("t3")
+
+    with pytest.raises(Exception, match="relocating an existing table"):
+        spark.range(1, 2).write.format("parquet").mode("overwrite").option("path", str(second)).saveAsTable("t3")
+    assert spark.table("t3").collect() == [(0,)]
+    assert spark.read.parquet(str(first)).collect() == [(0,)]
+    assert not second.exists()
+
+    spark.range(1, 2).write.format("parquet").mode("overwrite").option("path", first.as_uri()).saveAsTable("t3")
+    assert spark.table("t3").collect() == [(1,)]
+
+    with pytest.raises(Exception, match="relocating an existing table"):
+        spark.sql(
+            f"CREATE OR REPLACE TABLE t3 USING parquet LOCATION '{escape_sql_string_literal(str(second))}' AS SELECT 2 AS id"
+        )
+    assert spark.table("t3").collect() == [(1,)]
+    assert not second.exists()
+
+    spark.sql(
+        f"CREATE OR REPLACE TABLE t3 USING parquet LOCATION '{escape_sql_string_literal(str(first))}' AS SELECT 2 AS id"
+    )
+    assert spark.table("t3").collect() == [(2,)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Checks Sail CTAS LOCATION precedence over path option")
+def test_ctas_location_overrides_path_option(spark, tmp_path):
+    wrong = tmp_path / "wrong"
+    right = tmp_path / "right"
+    spark.sql(
+        f"""
+        CREATE TABLE t3 USING parquet
+        OPTIONS ('path' '{escape_sql_string_literal(str(wrong))}')
+        LOCATION '{escape_sql_string_literal(str(right))}'
+        AS SELECT 1 AS id
+        """
+    )
+    assert not wrong.exists()
+    assert spark.read.parquet(str(right)).collect() == [(1,)]
+    assert spark.table("t3").collect() == [(1,)]
+
+
+def test_write_to_accepts_case_variants_of_path(spark, tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    spark.range(1).writeTo("t3").using("parquet").option("path", first.as_uri()).option(
+        "PATH", second.as_uri()
+    ).create()
+    destinations = [path for path in (first, second) if path.is_dir()]
+    assert len(destinations) == 1
+    assert spark.read.parquet(str(destinations[0])).collect() == spark.table("t3").collect() == [(0,)]
+
+
+@pytest.mark.parametrize("writer", ["write_to", "save_as_table"])
+def test_location_option_keeps_managed_parquet_destination(spark, tmp_path, writer):
+    location = tmp_path / "unused"
+    df = spark.range(1)
+    if writer == "write_to":
+        df.writeTo("t3").using("parquet").option("location", location.as_uri()).create()
+    else:
+        df.write.format("parquet").option("location", location.as_uri()).saveAsTable("t3")
+    assert spark.catalog.getTable("t3").tableType == "MANAGED"
+    assert spark.table("t3").collect() == [(0,)]
+    assert not location.exists()
+
+
+def test_empty_save_as_table_path_is_rejected(spark):
+    with pytest.raises(Exception, match=r"(?i)empty"):
+        spark.range(1).write.format("parquet").option("path", "").saveAsTable("t3")
+    assert not spark.catalog.tableExists("t3")
+
+
 @pytest.mark.skipif(not is_jvm_spark(), reason="the options overwrite logic is not fully compatible yet")
 def test_write_options(spark, tmp_path):
     location = str(tmp_path / "t4")

@@ -541,6 +541,35 @@ impl DataTypeResolver {
     }
 }
 
+/// Compare positional types independently of nested field names and nullability.
+pub fn equals_structurally_ignore_nullability(left: &adt::DataType, right: &adt::DataType) -> bool {
+    match (left, right) {
+        (adt::DataType::List(left), adt::DataType::List(right))
+        | (adt::DataType::LargeList(left), adt::DataType::LargeList(right))
+        | (adt::DataType::ListView(left), adt::DataType::ListView(right))
+        | (adt::DataType::LargeListView(left), adt::DataType::LargeListView(right)) => {
+            equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+        }
+        (
+            adt::DataType::FixedSizeList(left, left_size),
+            adt::DataType::FixedSizeList(right, right_size),
+        ) => {
+            left_size == right_size
+                && equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+        }
+        (adt::DataType::Struct(left), adt::DataType::Struct(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(left, right)| {
+                    equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+                })
+        }
+        (adt::DataType::Map(left, _), adt::DataType::Map(right, _)) => {
+            equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+        }
+        _ => left == right,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

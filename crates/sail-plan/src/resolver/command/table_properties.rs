@@ -7,7 +7,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion_expr::LogicalPlan;
-use fancy_regex::Regex;
+use sail_catalog::lakehouse::ResolveLakehouseTableRequest;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
@@ -61,11 +61,25 @@ impl PlanResolver<'_> {
                 .await?;
             (properties, false)
         } else {
-            let status = self
-                .ctx
-                .extension::<CatalogManager>()?
-                .get_table_or_view(table.parts())
-                .await?;
+            let table_name: Vec<String> = table.clone().into();
+            let manager = self.ctx.extension::<CatalogManager>()?;
+            // Resolve temporary views first, then load catalog table + lakehouse resolution once.
+            let (status, resolved) = match manager.find_temporary_view(&table_name).await? {
+                Some(view) => (view, None),
+                None => {
+                    manager
+                        .get_catalog_lakehouse_table_or_view(
+                            &table_name,
+                            ResolveLakehouseTableRequest {
+                                catalog_table: table_name.clone(),
+                                operation: LakehouseOperation::Read,
+                                requested_format: None,
+                                options: vec![],
+                            },
+                        )
+                        .await?
+                }
+            };
             let temporary = status.kind.is_temporary();
             let properties = match &status.kind {
                 TableKind::Table {
@@ -77,14 +91,11 @@ impl PlanResolver<'_> {
                     let location = location
                         .clone()
                         .ok_or_else(|| PlanError::invalid("table does not have a location"))?;
-                    let table_name: Vec<String> = table.clone().into();
+                    let resolved = resolved.ok_or_else(|| {
+                        PlanError::internal("catalog table without lakehouse resolution")
+                    })?;
                     let context = self
-                        .resolve_lakehouse_table_context(
-                            &table_name,
-                            LakehouseOperation::Read,
-                            Some(format),
-                            vec![],
-                        )
+                        .begin_resolved_table_access(&resolved, LakehouseOperation::Read)
                         .await?;
                     registry
                         .get_lake_source(format)?
@@ -114,37 +125,12 @@ impl PlanResolver<'_> {
         let mut properties: BTreeMap<_, _> = properties
             .into_iter()
             .filter(|(key, _)| {
-                !matches!(
-                    key.as_str(),
-                    "comment"
-                        | "collation"
-                        | "location"
-                        | "provider"
-                        | "owner"
-                        | "external"
-                        | "is_managed_location"
-                        | "table_type"
-                )
+                sail_common_datafusion::catalog::display::is_user_table_property(key)
             })
             .collect();
-        // Spark's SQLConf.redactOptions applies both patterns to keys and values.
-        for pattern in [
-            &self.config.redaction_options_regex,
-            &self.config.redaction_regex,
-        ] {
-            let pattern = Regex::new(pattern).map_err(|error| {
-                PlanError::invalid(format!("invalid property redaction pattern: {error}"))
-            })?;
-            for (key, value) in &mut properties {
-                let is_match = |text: &str| {
-                    pattern.is_match(text).map_err(|error| {
-                        PlanError::invalid(format!("property redaction failed: {error}"))
-                    })
-                };
-                if is_match(key)? || is_match(value)? {
-                    *value = "*********(redacted)".to_string();
-                }
-            }
+        let redactor = self.config.property_redaction.compile()?;
+        for (key, value) in &mut properties {
+            *value = redactor.value(key, value)?.to_owned();
         }
         let rows: Vec<_> = if temporary {
             vec![]

@@ -14,6 +14,9 @@ use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::iceberg::{
     ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE, is_iceberg_table_marker,
 };
+use sail_common_datafusion::catalog::managed::{
+    METADATA_LOCATION_UNDERSCORE_KEY, is_metadata_location_key,
+};
 use sail_common_datafusion::catalog::{
     DatabaseStatus, TableColumnStatus, TableKind, TableStatus, identity_partition_fields,
 };
@@ -74,6 +77,23 @@ pub(crate) fn database_to_status(
     })
 }
 
+// HiveCatalog reads and updates the exact metadata_location key. Other spellings can
+// be stale even when they were once equal, so hide them from both resolution and CAS.
+pub(crate) fn table_parameters(table: &Table) -> impl Iterator<Item = (&str, &str)> + Clone {
+    let parameters = table.parameters.as_ref();
+    let canonical = parameters.is_some_and(|p| p.contains_key(METADATA_LOCATION_UNDERSCORE_KEY))
+        && is_iceberg_table_parameters(parameters);
+    parameters
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .filter(move |(key, _)| {
+            !canonical
+                || *key == METADATA_LOCATION_UNDERSCORE_KEY
+                || !is_metadata_location_key(key.trim())
+        })
+}
+
 pub(crate) fn table_to_status(
     catalog: &str,
     database: &Namespace,
@@ -84,7 +104,11 @@ pub(crate) fn table_to_status(
         .as_ref()
         .ok_or_else(|| CatalogError::External("Table is missing a name".to_string()))?
         .to_string();
-    let mut properties = filter_spark_properties(map_to_vec(table.parameters.as_ref()));
+    let mut properties = filter_spark_properties(
+        table_parameters(table)
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    );
     // Spark persists file-source OPTIONS in the storage descriptor's SerDe parameters.
     if let Some(parameters) = table
         .sd
@@ -95,7 +119,11 @@ pub(crate) fn table_to_status(
         for (key, value) in parameters {
             if matches!(
                 key.to_ascii_lowercase().as_str(),
-                "pathglobfilter" | "path_glob_filter" | "recursivefilelookup" | "basepath"
+                "pathglobfilter"
+                    | "path_glob_filter"
+                    | "recursivefilelookup"
+                    | "basepath"
+                    | "timezone"
             ) {
                 let option = format!("option.{key}");
                 if !properties
@@ -106,8 +134,8 @@ pub(crate) fn table_to_status(
                 }
             }
         }
-        properties.sort();
     }
+    properties.sort();
     let comment = extract_property(table.parameters.as_ref(), COMMENT_KEY);
     let storage = table.sd.as_ref();
     let partition_columns = table
@@ -159,6 +187,7 @@ pub(crate) fn table_to_status(
             properties,
             is_external,
         },
+        catalog_metadata: vec![],
     })
 }
 
@@ -195,6 +224,7 @@ pub(crate) fn view_to_status(
             comment: extract_property(table.parameters.as_ref(), COMMENT_KEY),
             properties: map_to_vec(table.parameters.as_ref()),
         },
+        catalog_metadata: vec![],
     })
 }
 
@@ -569,7 +599,7 @@ fn get_case_insensitive<'a>(
         .map(|(_, value)| value.as_str())
 }
 
-fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
+pub(crate) fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
     parameters.is_some_and(|properties| {
         properties
             .iter()
@@ -834,7 +864,7 @@ pub(crate) fn map_to_vec(values: Option<&HashMap<String, String>>) -> Vec<(Strin
     values
 }
 
-fn build_columns(
+pub(crate) fn build_columns(
     columns: Vec<CreateTableColumnOptions>,
     partition_columns: &[String],
 ) -> CatalogResult<(Vec<FieldSchema>, Vec<FieldSchema>)> {

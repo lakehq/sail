@@ -16,6 +16,9 @@ pub struct WorkerDescriptor {
     /// The list is only used by the driver to avoid redundant information
     /// when propagating worker locations when running tasks.
     pub peers: HashSet<WorkerId>,
+    /// The highest version of session storage routes acknowledged by the worker.
+    /// Used by the driver to avoid resending unchanged storage routes on every task batch.
+    pub known_storage_routes_version: u64,
 }
 
 pub enum WorkerState {

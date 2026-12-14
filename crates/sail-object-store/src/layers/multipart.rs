@@ -7,15 +7,17 @@ use log::debug;
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
 use object_store::{MultipartId, PutMultipartOptions, PutPayload, PutResult, Result};
+use sail_common::runtime::HandleExt;
 use sail_common::telemetry::{SpanAttribute, TracingFutureExt, record_error};
 use tokio::runtime::Handle;
-use tokio_util::task::AbortOnDropHandle;
 
 /// The multipart upload interface of an object store, with the requests
 /// logged and traced, and run in the runtime of the handle.
 ///
 /// This is the counterpart of the layers that the object store itself has,
 /// for the requests that are not part of the object store interface.
+/// Detached methods use `Handle::spawn` directly so the `MultipartStore::*`
+/// span stays the top-level span without an extra `HandleExt` wrapper span.
 pub struct RuntimeAwareMultipartStore {
     inner: Arc<dyn MultipartStore>,
     handle: Handle,
@@ -88,13 +90,12 @@ impl MultipartStore for RuntimeAwareMultipartStore {
         // The request is canceled when the caller is. An upload must be aborted
         // only after the requests for its parts have ended, since a part that
         // is stored after the upload was aborted is not removed.
-        AbortOnDropHandle::new(
-            self.handle.spawn(
+        self.handle
+            .spawn_abortable(
                 async move { inner.put_part(&path, &id, part_idx, data).await }
                     .in_span_with_recorder(span, record_error),
-            ),
-        )
-        .await?
+            )
+            .await?
     }
 
     async fn complete_multipart(

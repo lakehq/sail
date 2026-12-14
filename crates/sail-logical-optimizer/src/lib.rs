@@ -12,6 +12,7 @@ mod correlated_limit;
 mod deduplicate;
 mod eliminate_sorts;
 mod float_decimal_keys;
+mod grouped_scalar_subquery;
 mod input_file_metadata;
 mod lateral_join;
 mod nested_cast;
@@ -39,7 +40,7 @@ use prune_seeded_random::PruneSeededRandomColumns;
 use resolve_lambda_variables::ResolveLambdaVariables;
 use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
-use scalar_subquery_keys::NormalizeScalarSubqueryKeys;
+use scalar_subquery_keys::{NormalizePredicateSubqueryKeys, NormalizeScalarSubqueryKeys};
 
 use crate::type_coercion::TypeCoercion;
 
@@ -100,6 +101,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             // are converted to joins.
             custom.push(Arc::new(correlated_limit::RemoveExistsLimit));
             custom.push(Arc::new(correlated_limit::DecorrelateLimit));
+            custom.push(Arc::new(NormalizePredicateSubqueryKeys));
             custom.push(Arc::new(RestorePredicateSubqueryCastKeys));
             custom.push(rule);
             continue;

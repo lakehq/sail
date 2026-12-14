@@ -11,6 +11,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::spec::domain_metadata::{
+    ENABLE_ROW_TRACKING_KEY, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
+    MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, ROW_TRACKING_SUSPENDED_KEY,
+};
 use crate::spec::schema::{ColumnMappingMode, ColumnName};
 use crate::spec::{DeltaError as DeltaTableError, DeltaResult};
 
@@ -21,6 +25,18 @@ use crate::spec::{DeltaError as DeltaTableError, DeltaResult};
 pub enum DataSkippingNumIndexedCols {
     AllColumns,
     NumColumns(u64),
+}
+
+impl DataSkippingNumIndexedCols {
+    pub const DEFAULT_NUM_COLUMNS: u64 = 32;
+
+    /// Returns `None` for [`Self::AllColumns`], or `Some(n)` for a bounded column limit.
+    pub fn limit(self) -> Option<u64> {
+        match self {
+            Self::AllColumns => None,
+            Self::NumColumns(n) => Some(n),
+        }
+    }
 }
 
 impl TryFrom<&str> for DataSkippingNumIndexedCols {
@@ -113,6 +129,10 @@ pub struct TableProperties {
     pub enable_in_commit_timestamps: Option<bool>,
     pub enable_type_widening: Option<bool>,
     pub enable_variant_shredding: Option<bool>,
+    pub enable_row_tracking: Option<bool>,
+    pub row_tracking_suspended: Option<bool>,
+    pub materialized_row_id_column_name: Option<String>,
+    pub materialized_row_commit_version_column_name: Option<String>,
     pub in_commit_timestamp_enablement_version: Option<i64>,
     pub in_commit_timestamp_enablement_timestamp: Option<i64>,
     pub column_mapping_mode: Option<ColumnMappingMode>,
@@ -193,6 +213,29 @@ impl TableProperties {
         self.enable_variant_shredding.unwrap_or(false)
     }
 
+    pub fn enable_row_tracking(&self) -> bool {
+        self.enable_row_tracking.unwrap_or(false)
+    }
+
+    pub fn row_tracking_suspended(&self) -> bool {
+        self.row_tracking_suspended.unwrap_or(false)
+    }
+
+    pub fn materialized_row_id_column_name(&self) -> Option<&str> {
+        self.materialized_row_id_column_name.as_deref()
+    }
+
+    pub fn materialized_row_commit_version_column_name(&self) -> Option<&str> {
+        self.materialized_row_commit_version_column_name.as_deref()
+    }
+
+    pub fn data_skipping_num_indexed_cols(&self) -> DataSkippingNumIndexedCols {
+        self.data_skipping_num_indexed_cols
+            .unwrap_or(DataSkippingNumIndexedCols::NumColumns(
+                DataSkippingNumIndexedCols::DEFAULT_NUM_COLUMNS,
+            ))
+    }
+
     pub fn in_commit_timestamp_enablement_version(&self) -> Option<i64> {
         self.in_commit_timestamp_enablement_version
     }
@@ -220,6 +263,12 @@ impl TableProperties {
     }
 }
 
+fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 pub fn canonicalize_and_validate_table_properties<K, V, I>(
     properties: I,
 ) -> DeltaResult<HashMap<String, String>>
@@ -230,11 +279,30 @@ where
 {
     let mut canonicalized = HashMap::new();
     for (key, value) in properties {
-        let key = canonicalize_table_property_key(key.as_ref()).unwrap_or_else(|| key.as_ref());
-        validate_table_property(key, value.as_ref())?;
-        canonicalized.insert(key.to_string(), value.as_ref().to_string());
+        let raw_key = key.as_ref();
+        let key = if let Some(canonical) = canonicalize_table_property_key(raw_key) {
+            canonical.to_string()
+        } else if starts_with_ascii_ignore_case(raw_key, "delta.feature.") {
+            raw_key.to_ascii_lowercase()
+        } else {
+            raw_key.to_string()
+        };
+        let value = canonicalize_and_validate_table_property_value(&key, value.as_ref())?;
+        canonicalized.insert(key, value);
     }
     Ok(canonicalized)
+}
+
+fn is_canonical_materialized_row_tracking_property(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        MATERIALIZED_ROW_ID_COLUMN_NAME_KEY | MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY
+    )
+}
+
+pub(crate) fn is_materialized_row_tracking_property(key: &str) -> bool {
+    canonicalize_table_property_key(key)
+        .is_some_and(is_canonical_materialized_row_tracking_property)
 }
 
 pub(crate) fn canonicalize_and_validate_alter_table_properties(
@@ -243,9 +311,18 @@ pub(crate) fn canonicalize_and_validate_alter_table_properties(
 ) -> DeltaResult<HashMap<String, String>> {
     let mut canonicalized = HashMap::new();
     for &(key, value) in properties {
+        let canonical = canonicalize_table_property_key(key);
+        if let Some(canonical) = canonical
+            && is_canonical_materialized_row_tracking_property(canonical)
+        {
+            return Err(DeltaTableError::generic(format!(
+                "Cannot modify table property '{canonical}'"
+            )));
+        }
         let lower = key.to_ascii_lowercase();
-        if lower.starts_with("delta.")
-            && canonicalize_table_property_key(key).is_none()
+        let is_delta_key = lower.starts_with("delta.");
+        if is_delta_key
+            && canonical.is_none()
             && !lower.starts_with("delta.feature.")
             && !allow_arbitrary_properties
         {
@@ -253,11 +330,15 @@ pub(crate) fn canonicalize_and_validate_alter_table_properties(
                 "[DELTA_UNKNOWN_CONFIGURATION] Unknown configuration was specified: {key}"
             )));
         }
-        let key = canonicalize_alter_table_property_key(key);
-        if lower.starts_with("delta.") {
-            validate_table_property(&key, value)?;
-        }
-        canonicalized.insert(key, value.to_string());
+        let key = if lower.starts_with("delta.feature.") {
+            lower
+        } else if is_delta_key {
+            canonical.unwrap_or(key).to_string()
+        } else {
+            key.to_string()
+        };
+        let value = canonicalize_and_validate_table_property_value(&key, value)?;
+        canonicalized.insert(key, value);
     }
     if canonicalized
         .get("delta.randomizeFilePrefixes")
@@ -287,15 +368,32 @@ pub(crate) fn canonicalize_alter_table_property_key(key: &str) -> String {
 ///
 /// Returns `Some(canonical_key)` for recognized modeled properties and aliases, and `None`
 /// for unrecognized keys that should be preserved as-is.
-fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
+pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
     match key.to_ascii_lowercase().as_str() {
         "delta.appendonly" | "append_only" | "appendonly" => Some("delta.appendOnly"),
         "delta.minreaderversion" => Some("delta.minReaderVersion"),
         "delta.minwriterversion" => Some("delta.minWriterVersion"),
         "delta.randomprefixlength" => Some("delta.randomPrefixLength"),
         "delta.randomizefileprefixes" => Some("delta.randomizeFilePrefixes"),
-        "delta.enabledeletionvectors" => Some("delta.enableDeletionVectors"),
+        "delta.enabledeletionvectors" | "enable_deletion_vectors" | "enabledeletionvectors" => {
+            Some("delta.enableDeletionVectors")
+        }
+        "delta.enableicebergcompatv1" | "enable_iceberg_compat_v1" | "enableicebergcompatv1" => {
+            Some("delta.enableIcebergCompatV1")
+        }
+        "delta.enableicebergcompatv2" | "enable_iceberg_compat_v2" | "enableicebergcompatv2" => {
+            Some("delta.enableIcebergCompatV2")
+        }
+        "delta.universalformat.enabledformats" => Some("delta.universalFormat.enabledFormats"),
         "delta.enablechangedatafeed" => Some("delta.enableChangeDataFeed"),
+        "delta.enablerowtracking" => Some(ENABLE_ROW_TRACKING_KEY),
+        "delta.rowtrackingsuspended" => Some(ROW_TRACKING_SUSPENDED_KEY),
+        "delta.rowtracking.materializedrowidcolumnname" => {
+            Some(MATERIALIZED_ROW_ID_COLUMN_NAME_KEY)
+        }
+        "delta.rowtracking.materializedrowcommitversioncolumnname" => {
+            Some(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY)
+        }
         "delta.checkpointinterval" | "checkpoint_interval" | "checkpointinterval" => {
             Some("delta.checkpointInterval")
         }
@@ -304,10 +402,12 @@ fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
         }
         "delta.checkpoint.writestatsasjson"
         | "checkpoint_write_stats_as_json"
-        | "checkpointwritestatsasjson" => Some("delta.checkpoint.writeStatsAsJson"),
+        | "checkpointwritestatsasjson"
+        | "write_stats_as_json" => Some("delta.checkpoint.writeStatsAsJson"),
         "delta.checkpoint.writestatsasstruct"
         | "checkpoint_write_stats_as_struct"
-        | "checkpointwritestatsasstruct" => Some("delta.checkpoint.writeStatsAsStruct"),
+        | "checkpointwritestatsasstruct"
+        | "write_stats_as_struct" => Some("delta.checkpoint.writeStatsAsStruct"),
         "delta.writechecksumfile.enabled"
         | "write_checksum_file_enabled"
         | "writechecksumfileenabled" => Some("delta.writeChecksumFile.enabled"),
@@ -368,22 +468,28 @@ pub fn route_table_property_key(key: &str) -> Option<String> {
         return Some(canonical.to_string());
     }
 
-    if key.len() >= 6 && key[..6].eq_ignore_ascii_case("delta.") {
+    if starts_with_ascii_ignore_case(key, "delta.feature.") {
+        return Some(key.to_ascii_lowercase());
+    }
+
+    if starts_with_ascii_ignore_case(key, "delta.") {
         if key.starts_with("delta.") {
             return Some(key.to_string());
         }
-        return Some(format!("delta.{}", &key[6..]));
+        return key
+            .get("delta.".len()..)
+            .map(|rest| format!("delta.{rest}"));
     }
 
     None
 }
 
-/// Validate modeled Delta table property values while allowing unknown properties through.
+/// Produce the value to persist for a modeled Delta property, preserving unknown values verbatim.
 ///
 /// Known properties are parsed using the same type-specific rules Delta snapshots rely on
 /// (boolean, positive integer, interval, column mapping mode, etc.). Unknown properties are
 /// accepted so they can still be persisted in `metaData.configuration`.
-fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
+fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> DeltaResult<String> {
     match key {
         "delta.appendOnly"
         | "delta.checkpoint.writeStatsAsJson"
@@ -395,16 +501,51 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
         | "delta.enableExpiredLogCleanup"
         | "delta.enableDeletionVectors"
         | "delta.enableChangeDataFeed"
+        | ENABLE_ROW_TRACKING_KEY
+        | ROW_TRACKING_SUSPENDED_KEY
         | "delta.randomizeFilePrefixes" => parse_bool(value).map(|_| ()).ok_or_else(|| {
             DeltaTableError::generic(format!("invalid boolean value for {key}: {value}"))
         }),
-        "delta.checkpointInterval" | "delta.logCompactionInterval" => {
-            parse_positive_int(value).map(|_| ()).ok_or_else(|| {
-                DeltaTableError::generic(format!(
-                    "invalid value for {key}: expected positive integer"
-                ))
-            })
+        "delta.enableIcebergCompatV1" | "delta.enableIcebergCompatV2" => match parse_bool(value) {
+            Some(true) => Err(DeltaTableError::generic(format!(
+                "Enabling '{key}' is not supported"
+            ))),
+            Some(false) => Ok(()),
+            None => Err(DeltaTableError::generic(format!(
+                "invalid boolean value for {key}: {value}"
+            ))),
+        },
+        // Java's String.split drops trailing empty fields. Preserve the original property value.
+        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L859-L870
+        "delta.universalFormat.enabledFormats" => match value.trim_end_matches(',') {
+            "" | "hudi" | "iceberg" | "hudi,iceberg" | "iceberg,hudi" => Ok(()),
+            _ => Err(DeltaTableError::generic(format!(
+                "{key} Must be a comma-separated list of formats from the list: {{hudi,iceberg}}."
+            ))),
+        },
+        // Delta Spark parses these settings as signed 32-bit integers, including
+        // during post-commit checkpointing. Keep snapshot parsing permissive for
+        // existing tables, but do not publish values that Spark cannot consume.
+        "delta.checkpointInterval" | "delta.dataSkippingNumIndexedCols" => {
+            let minimum = if key == "delta.checkpointInterval" {
+                1
+            } else {
+                -1
+            };
+            if value.parse::<i32>().is_ok_and(|n| n >= minimum) {
+                Ok(())
+            } else {
+                Err(DeltaTableError::generic(format!(
+                    "invalid value for {key}: expected integer from {minimum} to {}",
+                    i32::MAX
+                )))
+            }
         }
+        "delta.logCompactionInterval" => parse_positive_int(value).map(|_| ()).ok_or_else(|| {
+            DeltaTableError::generic(format!(
+                "invalid value for {key}: expected positive integer"
+            ))
+        }),
         "delta.minReaderVersion" | "delta.minWriterVersion" => {
             let maximum = if key == "delta.minReaderVersion" {
                 3
@@ -444,9 +585,6 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
             })
         }
         "delta.columnMapping.mode" => ColumnMappingMode::try_from(value).map(|_| ()),
-        "delta.dataSkippingNumIndexedCols" => {
-            DataSkippingNumIndexedCols::try_from(value).map(|_| ())
-        }
         "delta.dataSkippingStatsColumns" => ColumnName::parse_column_name_list(value).map(|_| ()),
         "delta.deletedFileRetentionDuration"
         | "delta.logRetentionDuration"
@@ -457,9 +595,11 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
                 ))
             })
         }
-        "delta.isolationLevel" => IsolationLevel::from_str(value).map(|_| ()),
+        // Spark reads this value when writing and does not recognize Sail's snake_case aliases.
+        "delta.isolationLevel" => return Ok(IsolationLevel::from_str(value)?.as_ref().to_string()),
         _ => Ok(()),
-    }
+    }?;
+    Ok(value.to_string())
 }
 
 // SPDX-SnippetBegin
@@ -486,6 +626,14 @@ fn try_parse_table_property(props: &mut TableProperties, key: &str, value: &str)
         }
         "delta.enableTypeWidening" => props.enable_type_widening = Some(parse_bool(value)?),
         "delta.enableVariantShredding" => props.enable_variant_shredding = Some(parse_bool(value)?),
+        ENABLE_ROW_TRACKING_KEY => props.enable_row_tracking = Some(parse_bool(value)?),
+        ROW_TRACKING_SUSPENDED_KEY => props.row_tracking_suspended = Some(parse_bool(value)?),
+        MATERIALIZED_ROW_ID_COLUMN_NAME_KEY => {
+            props.materialized_row_id_column_name = Some(value.to_string())
+        }
+        MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY => {
+            props.materialized_row_commit_version_column_name = Some(value.to_string())
+        }
         "delta.inCommitTimestampEnablementVersion" => {
             props.in_commit_timestamp_enablement_version = Some(parse_non_negative_i64(value)?)
         }
@@ -673,6 +821,102 @@ mod tests {
             Some(&"true".to_string())
         );
         assert_eq!(props.get("custom.key"), Some(&"value".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_aliases_are_readable_and_written_canonically() -> DeltaResult<()> {
+        let key = "delta.isolationLevel";
+        for (value, expected) in [
+            ("serialIZABLE", IsolationLevel::Serializable),
+            ("WriteSerializable", IsolationLevel::WriteSerializable),
+            ("WRITE_SERIALIZABLE", IsolationLevel::WriteSerializable),
+            ("snapshotisolation", IsolationLevel::SnapshotIsolation),
+            ("snapshot_isolation", IsolationLevel::SnapshotIsolation),
+        ] {
+            let existing = TableProperties::from([(key, value)]);
+            assert_eq!(existing.isolation_level(), expected);
+            let create = canonicalize_and_validate_table_properties([("isolation_level", value)])?;
+            let alter = canonicalize_and_validate_alter_table_properties(
+                &[("DELTA.ISOLATIONLEVEL", value), ("isolation_level", value)],
+                false,
+            )?;
+            assert_eq!(create.get(key).map(String::as_str), Some(expected.as_ref()));
+            assert_eq!(alter.get(key).map(String::as_str), Some(expected.as_ref()));
+            assert_eq!(
+                alter.get("isolation_level").map(String::as_str),
+                Some(value)
+            );
+        }
+        Ok(())
+    }
+
+    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/UniversalFormatSuiteBase.scala#L545-L560
+    #[test]
+    fn uniform_formats_are_distinct_case_sensitive_names() -> DeltaResult<()> {
+        let key = "delta.universalFormat.enabledFormats";
+        for valid in [
+            "",
+            ",",
+            "iceberg",
+            "hudi",
+            "iceberg,hudi",
+            "hudi,iceberg",
+            "iceberg,,",
+        ] {
+            let create = canonicalize_and_validate_table_properties([(key, valid)])?;
+            let alter = canonicalize_and_validate_alter_table_properties(&[(key, valid)], false)?;
+            assert_eq!(create.get(key).map(String::as_str), Some(valid));
+            assert_eq!(alter, create);
+        }
+        for invalid in [
+            "ICEBERG",
+            "iceberg,iceberg",
+            "iceber",
+            "paimon",
+            "hudi,hudi",
+            "hudi,,iceberg",
+            ",iceberg",
+            " ",
+            " hudi",
+            "iceberg ",
+            "iceberg, hudi",
+        ] {
+            assert!(
+                canonicalize_and_validate_table_properties([(key, invalid)]).is_err(),
+                "{invalid:?}"
+            );
+            assert!(
+                canonicalize_and_validate_alter_table_properties(&[(key, invalid)], true).is_err(),
+                "{invalid:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_integer_bounds_apply_to_new_properties_only() -> DeltaResult<()> {
+        let checkpoint = "delta.checkpointInterval";
+        let indexed = "delta.dataSkippingNumIndexedCols";
+        for (key, lower) in [(checkpoint, "1"), (indexed, "-1")] {
+            for valid in [lower, "2147483647"] {
+                canonicalize_and_validate_table_properties([(key, valid)])?;
+                canonicalize_and_validate_alter_table_properties(&[(key, valid)], false)?;
+            }
+            for invalid in ["-2", "2147483648"] {
+                assert!(canonicalize_and_validate_table_properties([(key, invalid)]).is_err());
+                assert!(
+                    canonicalize_and_validate_alter_table_properties(&[(key, invalid)], true)
+                        .is_err()
+                );
+            }
+        }
+        let existing = TableProperties::from([(checkpoint, "2147483648"), (indexed, "2147483648")]);
+        assert_eq!(existing.checkpoint_interval().get(), 2_147_483_648);
+        assert_eq!(
+            existing.data_skipping_num_indexed_cols(),
+            DataSkippingNumIndexedCols::NumColumns(2_147_483_648)
+        );
         Ok(())
     }
 

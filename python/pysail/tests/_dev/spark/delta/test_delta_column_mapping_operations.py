@@ -555,9 +555,6 @@ def test_column_mapped_append_and_overwrite(spark: SparkSession, table_pair: _Ta
     table_pair.assert_same()
 
 
-@pytest.mark.xfail(
-    reason="replaceWhere fails with mismatched nested types in the union, also without column mapping", strict=True
-)
 def test_column_mapped_replace_where(spark: SparkSession, table_pair: _TablePair) -> None:
     replacement = [_row(11, "g1", a=11, b="replaced", c=110)]
     options = {"partitionBy": "grp"} if table_pair.partitioned else {}

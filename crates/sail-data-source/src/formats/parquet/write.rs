@@ -53,6 +53,9 @@ impl WriteFormat for ParquetWriteFormat {
             sort_order,
             write_id,
             overwrite,
+            catalog_commit,
+            partition_time_zone,
+            partition_ansi_mode,
         } = input;
         let table_path = sink
             .table_paths
@@ -97,12 +100,14 @@ impl WriteFormat for ParquetWriteFormat {
                 max_open_files_per_task,
             )?
             .try_with_schema(schema)?
+            .with_partition_format(partition_time_zone, partition_ansi_mode)
             .with_max_records_per_file(max_records_per_file),
         );
         Ok(Arc::new(
             FileWriteCommitExec::new(writer, sink.object_store_url, table_path, write_id)
-                .with_overwrite(overwrite)
-                .with_success_file(write_success_file),
+                .with_overwrite_mode(overwrite)
+                .with_success_file(write_success_file)
+                .with_catalog_commit(catalog_commit),
         ))
     }
 

@@ -77,7 +77,7 @@ impl CsvReadOptions {
                     cause: None,
                 });
             }
-            (nv, _) if !nv.is_empty() => Some(regex::escape(nv)),
+            (nv, _) if !nv.is_empty() => Some(format!("^{}$", regex::escape(nv))),
             (_, nr) if !nr.is_empty() => Some(nr.to_string()),
             _ => None,
         };
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(options.comment, Some(b'^'));
         assert_eq!(options.has_header, Some(true));
         assert_eq!(options.null_value, None);
-        assert_eq!(options.null_regex, Some("MEOW".to_string()));
+        assert_eq!(options.null_regex, Some("^MEOW$".to_string()));
         assert_eq!(options.terminator, Some(b'@'));
         // `inferSchema` defaults to `false` (Spark parity), which collapses
         // `schema_infer_max_rec` to `Some(0)` regardless of the user-supplied

@@ -26,6 +26,7 @@ impl PyIcebergRestCatalogProvider {
         prefix=None,
         namespace_separator=None,
         properties=None,
+        vended_credentials=false,
     ))]
     fn new(
         py: Python<'_>,
@@ -35,6 +36,7 @@ impl PyIcebergRestCatalogProvider {
         prefix: Option<String>,
         namespace_separator: Option<String>,
         properties: Option<Vec<(String, String)>>,
+        vended_credentials: bool,
     ) -> PyResult<PyClassInitializer<Self>> {
         let runtime = GlobalState::instance(py)?.runtime.handle();
         let mut properties: HashMap<_, _> = properties.unwrap_or_default().into_iter().collect();
@@ -57,10 +59,11 @@ impl PyIcebergRestCatalogProvider {
                         credentials: Arc::new(EmptyCatalogCredentials),
                         properties,
                         sigv4: None,
+                        vended_credentials,
                     },
                 )
             },
-            runtime.io().clone(),
+            runtime.primary().clone(),
         )
         .map_err(to_py_error)?;
 

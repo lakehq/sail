@@ -224,24 +224,71 @@ def test_merge_cardinality_failure_preserves_table(spark, merge_table, api, reco
 
 
 @pytest.mark.parametrize("api", MERGE_APIS)
-def test_merge_schema_evolution_rejection_preserves_table(spark, merge_table, api):
+def test_merge_schema_evolution_adds_columns(spark, merge_table, api):
     name, path, _, _ = merge_table
-    spark.sql(f"INSERT INTO {name} VALUES (1, 'original')")
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'original'), (3, 'keep')")
     source = spark.createDataFrame(
-        [(1, "updated", "extra"), (2, "insert", "extra")], "id INT, dep STRING, extra STRING"
+        [(1, "updated", "extra-1"), (2, "insert", "extra-2")], "id INT, dep STRING, extra STRING"
     )
     source.createOrReplaceTempView(SOURCE_VIEW)
     before_metadata = _find_latest_metadata(path)
-    before_head = _latest_metadata_path(path)
-    before_files = _table_files(path)
 
-    with pytest.raises(Exception, match=r"Iceberg MERGE WITH SCHEMA EVOLUTION.*not supported"):
-        _merge_stars(spark, name, source, api, schema_evolution=True)
+    _merge_stars(spark, name, source, api, schema_evolution=True)
 
-    _assert_rows_and_schema(spark.table(name), [(1, "original")])
-    assert _find_latest_metadata(path) == before_metadata
-    assert _latest_metadata_path(path) == before_head
-    assert _table_files(path) == before_files
+    evolved_schema = StructType(
+        [
+            StructField("id", IntegerType()),
+            StructField("dep", StringType()),
+            StructField("extra", StringType()),
+        ]
+    )
+    expected = [(1, "updated", "extra-1"), (2, "insert", "extra-2"), (3, "keep", None)]
+    for frame in (spark.table(name), spark.read.format("iceberg").load(str(path))):
+        assert frame.schema == evolved_schema
+        assert [tuple(row) for row in frame.orderBy("id").collect()] == expected
+
+    after_metadata = _find_latest_metadata(path)
+    assert len(after_metadata["schemas"]) == len(before_metadata["schemas"]) + 1
+    assert after_metadata["current-schema-id"] == before_metadata["current-schema-id"] + 1
+    assert after_metadata["last-column-id"] == before_metadata["last-column-id"] + 1
+
+
+@pytest.mark.skipif(not hasattr(SparkDataFrame, "mergeInto"), reason="DataFrame.mergeInto requires Spark 4.0+")
+def test_dataframe_merge_schema_evolution_alias_on_nested_source(spark, tmp_path):
+    name = "iceberg_merge_api_alias"
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id INT, a STRUCT<x:INT>) USING iceberg
+            LOCATION '{escape_sql_string_literal(str(tmp_path))}'""")
+        spark.sql(f"INSERT INTO {name} VALUES (1,named_struct('x',3)),(2,named_struct('x',9))")
+        source = spark.sql("SELECT 1 id, named_struct('x',37,'y',95) a").alias("s")
+        child = F.col("s.a.y")
+
+        def merge(value):
+            (
+                source.mergeInto(name, F.col(f"{name}.id") == F.col("s.id"))
+                .whenMatched()
+                .update({"a.y": value})
+                .withSchemaEvolution()
+                .merge()
+            )
+
+        before = _latest_metadata_path(tmp_path)
+        for value in ((child + 1).alias("y"), F.col("s.a.x").alias("y"), F.col("s.a").alias("a").getField("y")):
+            with pytest.raises(Exception, match="Cannot resolve MERGE target column"):
+                merge(value)
+            assert _latest_metadata_path(tmp_path) == before
+        merge(child.alias("out"))
+        rows = [(1, (3, 95)), (2, (9, None))]
+        assert spark.table(name).orderBy("id").collect() == rows
+
+        source = spark.sql("SELECT 1 id, named_struct('y',5.8D) a").alias("s")
+        before = _latest_metadata_path(tmp_path)
+        with pytest.raises(Exception, match="Cannot change column type"):
+            merge(F.col("s.a").getField("y").alias("y"))
+        assert _latest_metadata_path(tmp_path) == before
+        assert spark.table(name).orderBy("id").collect() == rows
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
 @pytest.mark.skipif(not hasattr(SparkDataFrame, "mergeInto"), reason="DataFrame.mergeInto requires Spark 4.0+")

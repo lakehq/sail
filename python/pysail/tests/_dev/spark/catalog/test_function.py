@@ -7,8 +7,6 @@ import uuid
 import pytest
 from pyspark.errors import AnalysisException
 
-from pysail.testing.spark.utils.common import is_jvm_spark
-
 SPARK_4_2_VERSION_UPDATE_BUILT_INS = {
     "current_path",
     "is_valid_variant",
@@ -315,9 +313,6 @@ def python_function(spark):
 
 # Adapted from Spark 3 (3.5.9): pyspark/sql/tests/connect/test_parity_catalog.py,
 # CatalogParityTests.test_get_function; uses built-ins/Python UDFs instead of persistent Java functions.
-@pytest.mark.xfail(
-    not is_jvm_spark(), reason="Catalog.getFunction is not implemented", raises=AnalysisException, strict=True
-)
 def test_get_builtin_function_metadata(spark):
     function = spark.catalog.getFunction("to_date")
     assert function.name == "to_date"
@@ -330,12 +325,6 @@ def test_get_builtin_function_metadata(spark):
 
 # Adapted from Spark 3 (3.5.9): pyspark/sql/tests/connect/test_parity_catalog.py,
 # CatalogParityTests.test_get_function; uses built-ins/Python UDFs instead of persistent Java functions.
-@pytest.mark.xfail(
-    not is_jvm_spark(),
-    reason="Catalog.getFunction does not report missing functions yet",
-    raises=AssertionError,
-    strict=True,
-)
 @pytest.mark.parametrize("name", ["missing_catalog_function", "default.to_date"])
 def test_get_missing_or_qualified_builtin_function(spark, name):
     with pytest.raises(AnalysisException, match=r"(?i)(not found|cannot be found|unresolved|does not exist)"):
@@ -344,9 +333,6 @@ def test_get_missing_or_qualified_builtin_function(spark, name):
 
 # Adapted from Spark 3 (3.5.9): pyspark/sql/tests/connect/test_parity_catalog.py,
 # CatalogParityTests.test_get_function; uses built-ins/Python UDFs instead of persistent Java functions.
-@pytest.mark.xfail(
-    not is_jvm_spark(), reason="Catalog.getFunction is not implemented", raises=AnalysisException, strict=True
-)
 @pytest.mark.spark(cross_version=True)
 def test_get_python_function_metadata(spark, python_function):
     function = spark.catalog.getFunction(python_function)

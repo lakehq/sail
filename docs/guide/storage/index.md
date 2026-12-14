@@ -37,7 +37,7 @@ LOCATION 's3://bucket/path/to/data'
 
 ## Storage Support Matrix
 
-Here is a summary of the supported (:white_check_mark:) and unsupported (:x:) storage features for reading and writing data. There are also features that are planned in our roadmap (:construction:).
+The table summarizes supported (:white_check_mark:) and unsupported (:x:) storage features for reading and writing data. It also lists features on the roadmap (:construction:).
 
 | Storage                                   | Read Support       | Write Support      |
 | ----------------------------------------- | ------------------ | ------------------ |

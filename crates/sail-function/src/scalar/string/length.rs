@@ -5,13 +5,11 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, PrimitiveArray};
 use datafusion::arrow::compute::kernels::length::{bit_length, length};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int32Type, Int64Type};
-use datafusion_common::Result;
+use datafusion_common::{Result, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
-
-use crate::error::generic_internal_err;
 
 /// Spark measures the byte length of both string and binary data, unlike DataFusion's
 /// `octet_length` and `bit_length`, whose signatures accept string data only. Feeding them
@@ -62,10 +60,9 @@ macro_rules! define_length_udf {
             }
 
             fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-                Err(generic_internal_err(
-                    $name,
-                    "`return_type` should not be called; `return_field_from_args` is used instead",
-                ))
+                internal_err!(
+                    "`return_type` should not be called; `return_field_from_args` is used instead"
+                )
             }
 
             fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {

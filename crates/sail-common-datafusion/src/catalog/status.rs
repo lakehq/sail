@@ -8,6 +8,7 @@ use datafusion_common::{Result, plan_err};
 use datafusion_expr::LogicalPlan;
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::display::PropertyRedactor;
 use crate::catalog::{
     CatalogPartitionField, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
 };
@@ -36,6 +37,9 @@ pub struct TableStatus {
     pub database: Vec<String>,
     pub name: String,
     pub kind: TableKind,
+    /// Catalog-level envelope metadata (such as `owner`, `table_id`, `table_type`,
+    /// `created_by`) kept separate from user table properties in [`TableKind`].
+    pub catalog_metadata: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -263,13 +267,29 @@ impl TableKind {
 }
 
 impl TableStatus {
+    pub fn catalog_metadata_value(&self, key: &str) -> Option<&str> {
+        self.catalog_metadata
+            .iter()
+            .rev()
+            .find_map(|(k, v)| k.eq_ignore_ascii_case(key).then_some(v.as_str()))
+    }
+
     /// Returns metadata key-value pairs for the DESCRIBE EXTENDED output,
     /// following Spark's CatalogTable.toLinkedHashMap row ordering.
-    pub fn describe_extended_metadata(&self) -> Vec<(String, String)> {
+    pub fn describe_extended_metadata(
+        &self,
+        redactor: &PropertyRedactor,
+    ) -> Result<Vec<(String, String)>> {
         let mut rows = Vec::new();
 
         rows.push(("Database".to_string(), self.database.join(".")));
         rows.push(("Table".to_string(), self.name.clone()));
+        if let Some(owner) = self
+            .catalog_metadata_value("owner")
+            .filter(|value| !value.is_empty())
+        {
+            rows.push(("Owner".to_string(), owner.to_string()));
+        }
         rows.push(("Type".to_string(), self.kind.type_name().to_string()));
 
         if let Some(format) = self.kind.format() {
@@ -288,8 +308,8 @@ impl TableStatus {
         if !properties.is_empty() {
             let props_str = properties
                 .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
+                .map(|(k, v)| Ok(format!("{k}={}", redactor.value(k, v)?)))
+                .collect::<Result<Vec<_>>>()?
                 .join(", ");
             rows.push(("Table Properties".to_string(), format!("[{props_str}]")));
         }
@@ -298,13 +318,17 @@ impl TableStatus {
             rows.push(("Location".to_string(), loc.to_string()));
         }
 
-        rows
+        Ok(rows)
     }
 
-    pub fn show_table_extended_information(&self, formatter: &dyn PlanFormatter) -> Result<String> {
+    pub fn show_table_extended_information(
+        &self,
+        formatter: &dyn PlanFormatter,
+        redactor: &PropertyRedactor,
+    ) -> Result<String> {
         let mut output = String::new();
 
-        for (key, value) in self.describe_extended_metadata() {
+        for (key, value) in self.describe_extended_metadata(redactor)? {
             output.push_str(&format!("{key}: {value}\n"));
         }
 
@@ -792,6 +816,57 @@ mod tests {
                 .with("comment", "updated")
         );
         assert_eq!(columns[1].field(), uuid);
+        Ok(())
+    }
+
+    #[test]
+    fn describe_extended_metadata_renders_owner_and_omits_table_type_from_envelope() -> Result<()> {
+        let status = TableStatus {
+            catalog: Some("uc".to_string()),
+            database: vec!["default".to_string()],
+            name: "items".to_string(),
+            kind: TableKind::Table {
+                columns: vec![],
+                comment: Some("table doc".to_string()),
+                constraints: vec![],
+                location: Some("s3://bucket/items".to_string()),
+                format: "delta".to_string(),
+                partition_by: vec![],
+                sort_by: vec![],
+                bucket_by: None,
+                properties: vec![("custom.key".to_string(), "val".to_string())],
+                is_external: false,
+            },
+            catalog_metadata: vec![
+                ("owner".to_string(), "alice".to_string()),
+                ("table_type".to_string(), "MANAGED".to_string()),
+                ("table_id".to_string(), "tbl-123".to_string()),
+            ],
+        };
+
+        assert_eq!(status.catalog_metadata_value("OWNER"), Some("alice"));
+        assert_eq!(status.catalog_metadata_value("table_id"), Some("tbl-123"));
+        assert_eq!(status.catalog_metadata_value("missing"), None);
+
+        let redactor = crate::catalog::display::PropertyRedaction::default().compile()?;
+        let rows = status.describe_extended_metadata(&redactor)?;
+        assert_eq!(
+            rows,
+            vec![
+                ("Database".to_string(), "default".to_string()),
+                ("Table".to_string(), "items".to_string()),
+                ("Owner".to_string(), "alice".to_string()),
+                ("Type".to_string(), "MANAGED".to_string()),
+                ("Provider".to_string(), "delta".to_string()),
+                ("Comment".to_string(), "table doc".to_string()),
+                (
+                    "Table Properties".to_string(),
+                    "[custom.key=val]".to_string()
+                ),
+                ("Location".to_string(), "s3://bucket/items".to_string()),
+            ]
+        );
+        assert_eq!(rows.iter().filter(|(k, _)| k == "Type").count(), 1);
         Ok(())
     }
 }

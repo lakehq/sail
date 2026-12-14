@@ -9,6 +9,7 @@ mod resources;
 mod schema;
 mod sorting;
 mod task;
+mod zstd_store;
 
 #[cfg(test)]
 mod tests;

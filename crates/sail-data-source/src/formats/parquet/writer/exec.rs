@@ -88,8 +88,8 @@ fn check_columns(
 
 /// Writes each input partition to Parquet files in a table directory.
 ///
-/// The input partitioning is kept. Each output partition has a single batch,
-/// which is the number of rows that the partition has written.
+/// The input partitioning is kept. Each output partition yields batches of its
+/// staged files (or a single empty-partition row) for `FileWriteCommitExec`.
 #[derive(Debug)]
 pub struct ParquetWriteExec {
     input: Arc<dyn ExecutionPlan>,
@@ -102,6 +102,8 @@ pub struct ParquetWriteExec {
     table_path: Path,
     write_id: Uuid,
     partition_columns: Vec<String>,
+    partition_time_zone: Option<String>,
+    partition_ansi_mode: bool,
     options: TableParquetOptions,
     file_suffix: String,
     ordering: Option<LexOrdering>,
@@ -166,6 +168,8 @@ impl ParquetWriteExec {
             table_path,
             write_id,
             partition_columns,
+            partition_time_zone: None,
+            partition_ansi_mode: true,
             options,
             file_suffix,
             ordering,
@@ -184,6 +188,20 @@ impl ParquetWriteExec {
         check_columns(&schema, &self.partition_columns, &self.options)?;
         self.schema = schema;
         Ok(self)
+    }
+
+    pub fn with_partition_format(mut self, zone: Option<String>, ansi_mode: bool) -> Self {
+        self.partition_time_zone = zone;
+        self.partition_ansi_mode = ansi_mode;
+        self
+    }
+
+    pub fn partition_ansi_mode(&self) -> bool {
+        self.partition_ansi_mode
+    }
+
+    pub fn partition_time_zone(&self) -> Option<&str> {
+        self.partition_time_zone.as_deref()
     }
 
     /// Returns the plan with the given limit on the rows of each file.
@@ -322,6 +340,7 @@ impl ExecutionPlan for ParquetWriteExec {
         plan.require_ordering = require_ordering;
         Ok(Arc::new(
             plan.try_with_schema(Arc::clone(&self.schema))?
+                .with_partition_format(self.partition_time_zone.clone(), self.partition_ansi_mode)
                 .with_max_records_per_file(self.max_records_per_file),
         ))
     }
@@ -342,7 +361,8 @@ impl ExecutionPlan for ParquetWriteExec {
             } else {
                 Box::pin(EmptyRecordBatchStream::new(Arc::clone(&self.schema)))
             };
-        let publisher = Publisher::try_new(&context, &self.object_store_url)?;
+        let publisher =
+            Publisher::try_new_for_path(&context, &self.object_store_url, &self.table_path)?;
         let max_file_size = file_size_limit(publisher.limits_parts());
         let task = ParquetWriteTask {
             publisher,
@@ -352,6 +372,8 @@ impl ExecutionPlan for ParquetWriteExec {
             partitions: self.properties.partitioning.partition_count(),
             file_suffix: self.file_suffix.clone(),
             partition_columns: self.partition_columns.clone(),
+            partition_time_zone: self.partition_time_zone.clone(),
+            partition_ansi_mode: self.partition_ansi_mode,
             options: self.options.clone(),
             ordering: self.ordering.clone(),
             write_sorting_columns: self.write_sorting_columns,

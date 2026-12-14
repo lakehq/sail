@@ -624,7 +624,7 @@ fn session_timezone(input: &ScalarFunctionInput) -> Expr {
     lit(input
         .function_context
         .plan_config
-        .session_timezone
+        .session_timezone_id
         .to_string())
 }
 
@@ -1010,7 +1010,7 @@ fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
         expr,
         DataType::Timestamp(TimeUnit::Second, Some(timezone.clone())),
     );
-    date_format(expr, format, &input.function_context)
+    Ok(ScalarUDF::from(DateFormat::new_nullable(timezone)).call(vec![expr, format]))
 }
 
 fn unix_time_unit(input: ScalarFunctionInput, time_unit: TimeUnit) -> PlanResult<Expr> {
@@ -1322,7 +1322,12 @@ fn date_part(input: ScalarFunctionInput) -> PlanResult<Expr> {
         _ => None,
     };
     let date = date_part_argument(date, field, &input.function_context)?;
-    Ok(ScalarUDF::from(DatePart::new()).call(vec![part, date]))
+    let udf = ScalarUDF::from(DatePart::new());
+    match field.map(str::to_ascii_uppercase).as_deref() {
+        Some("DOW" | "DAYOFWEEK") => Ok(udf.call(vec![lit("DOW"), date]) + lit(1)),
+        Some("DOW_ISO" | "DAYOFWEEK_ISO") => Ok(udf.call(vec![lit("ISODOW"), date])),
+        _ => Ok(udf.call(vec![part, date])),
+    }
 }
 
 fn months_between(input: ScalarFunctionInput) -> PlanResult<Expr> {

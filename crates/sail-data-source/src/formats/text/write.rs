@@ -49,4 +49,18 @@ impl WriteFormat for TextWriteFormat {
             input.sort_order,
         )))
     }
+
+    fn catalog_write_options(&self) -> Vec<(String, String)> {
+        let compression = crate::listing::catalog_commit::resolve_write_compression(
+            self.options
+                .clone()
+                .into_table_options()
+                .map(|o| o.compression),
+            &self.options.compression,
+        );
+        vec![
+            ("lineSep".to_string(), self.options.line_sep.to_string()),
+            ("compression".to_string(), compression),
+        ]
+    }
 }
