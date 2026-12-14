@@ -1572,6 +1572,30 @@ def test_glue_local_metadata_uri(spark, moto_endpoint, tmp_path, directory):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("directory", ["custom", "custom//"])
+def test_glue_relative_metadata_directory_moves_with_table(spark, moto_endpoint, tmp_path, directory):
+    name = "relative_metadata"
+    table = f"test_db.{name}"
+    old = tmp_path / "original"
+    moved = tmp_path / "moved"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{old.as_uri()}' "
+            f"TBLPROPERTIES ('write.metadata.path' = '{directory}')"
+        )
+        previous = _metadata_location(moto_endpoint, "test_db", name)
+        spark.sql(f"ALTER TABLE {table} SET LOCATION '{moved.as_uri()}'")
+        pointer = _metadata_location(moto_endpoint, "test_db", name)
+        assert pointer.startswith(f"{moved.as_uri()}/custom/")
+        assert _load_metadata_json(pointer)["metadata-log"][-1]["metadata-file"] == previous
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        assert len(list((old / "custom").glob("*.metadata.json"))) == 1
+        assert len(list((moved / "custom").glob("*.metadata.json"))) == 2
+        assert spark.table(table).collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 @pytest.mark.parametrize("directory", ["orders archive", "orders%20archive"])
 @pytest.mark.parametrize("custom", [False, True])
 def test_glue_register_escaped_metadata_pointer(spark, moto_endpoint, tmp_path, directory, custom):

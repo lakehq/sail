@@ -71,8 +71,10 @@ fn resolve_storage_directory(
         })?,
     };
 
-    if !resolved_url.path().ends_with('/') {
-        resolved_url.set_path(&format!("{}/", resolved_url.path()));
+    if !resolved_url.path().ends_with('/')
+        || (kind == "metadata" && resolved_url.path().ends_with("//"))
+    {
+        resolved_url.set_path(&format!("{}/", resolved_url.path().trim_end_matches('/')));
     }
     Ok(Some(resolved_url))
 }
@@ -105,7 +107,7 @@ pub(crate) fn resolve_metadata_directory(
     Ok(Some(directory))
 }
 
-fn same_store(directory: &Url, table_url: &Url) -> bool {
+pub(crate) fn same_store(directory: &Url, table_url: &Url) -> bool {
     directory.scheme() == table_url.scheme() && directory.authority() == table_url.authority()
 }
 
@@ -355,6 +357,26 @@ mod tests {
             resolve_same_store_metadata_artifact(&external_prefix, &s3_table, "manifest-1.avro")?;
         assert_eq!(staging, "s3://bucket/shared-meta/manifest-1.avro");
         assert_eq!(uri, "s3://bucket/shared-meta/manifest-1.avro");
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_directory_normalizes_trailing_slashes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let table = table_url()?;
+        for (input, expected) in [
+            ("custom//", "file:///tmp/iceberg/table/custom/"),
+            ("file:///tmp/stats///", "file:///tmp/stats/"),
+            ("s3://bucket/stats//", "s3://bucket/stats/"),
+            ("s3://bucket///", "s3://bucket/"),
+            ("file:///", "file:///"),
+        ] {
+            let properties = HashMap::from([("write.metadata.path".into(), input.into())]);
+            assert_eq!(
+                resolve_metadata_directory(&properties, &table)?,
+                Some(Url::parse(expected)?)
+            );
+        }
         Ok(())
     }
 

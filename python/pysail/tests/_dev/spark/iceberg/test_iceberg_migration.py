@@ -72,6 +72,26 @@ def test_table_import(spark, tmp_path, procedure, partition):
             spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_snapshot_rejects_metadata_in_source(spark, tmp_path):
+    source = tmp_path / "source"
+    dest = tmp_path / "dest"
+    spark.sql(f"CREATE TABLE src (id INT) USING avro LOCATION '{source.as_uri()}'")
+    try:
+        spark.sql("INSERT INTO src VALUES (1)")
+        original = set(source.rglob("*"))
+        for directory in [source.as_uri(), "../source/metadata"]:
+            with pytest.raises(PySparkException, match="overlap"):
+                spark.sql(
+                    f"CALL system.snapshot('src','dest','{dest.as_uri()}', "
+                    f"properties => map('write.metadata.path','{directory}'))"
+                ).collect()
+            assert set(source.rglob("*")) == original
+            assert not spark.catalog.tableExists("dest")
+    finally:
+        spark.sql("DROP TABLE IF EXISTS dest")
+        spark.sql("DROP TABLE IF EXISTS src")
+
+
 def test_migration_collisions_and_empty_source(spark, tmp_path):
     source = tmp_path / "empty"
     source.mkdir()

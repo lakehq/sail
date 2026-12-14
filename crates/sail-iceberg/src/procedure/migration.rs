@@ -34,6 +34,7 @@ use crate::operations::metadata_commit::{
     BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
     apply_snapshot_actions,
 };
+use crate::physical_plan::write_location::resolve_metadata_directory;
 use crate::schema_evolution::SchemaEvolver;
 use crate::spec::TableMetadata;
 use crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING;
@@ -241,6 +242,7 @@ pub(crate) async fn execute(
         let url =
             location.ok_or_else(|| DataFusionError::Plan("Missing import location".into()))?;
         let metadata = empty_table_metadata(&url, iceberg_schema, spec, &options.properties)?;
+        check_metadata_location(migrate, &source_url, &url, &metadata)?;
         let runtime = ctx.runtime_handle();
         let ctx = Arc::clone(ctx);
         let output_schema = invocation.procedure.schema();
@@ -307,6 +309,7 @@ pub(crate) async fn execute(
     } else {
         empty_table_metadata(&url, iceberg_schema, spec, &replacement.property_updates)?
     };
+    check_metadata_location(migrate, &source_url, &url, &metadata)?;
     let (store, prepared) = prepare_import(
         ctx,
         &url,
@@ -460,6 +463,19 @@ async fn prepare_import(
         )
         .await?;
     Ok((store, prepared))
+}
+
+fn check_metadata_location(
+    migrate: bool,
+    source_url: &url::Url,
+    url: &url::Url,
+    metadata: &TableMetadata,
+) -> Result<()> {
+    // A file table may treat Iceberg manifests as source Avro data.
+    if !migrate && let Some(directory) = resolve_metadata_directory(&metadata.properties, url)? {
+        check_location(migrate, source_url, &directory)?;
+    }
+    Ok(())
 }
 
 fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Result<()> {

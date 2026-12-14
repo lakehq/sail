@@ -82,6 +82,22 @@ pub(crate) async fn alter_catalog_table(
     metadata.metadata_log.push(previous_entry);
     metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     let version = metadata_file_version_from_path(&previous).unwrap_or(0) + 1;
+    // Resolve a relative metadata directory from the new root on the move
+    // commit itself. The store above belongs to the previous location.
+    let table_url = if matches!(operation, LakeSourceAlterTableOperation::SetLocation { .. })
+        && metadata.properties.contains_key("write.metadata.path")
+    {
+        let destination =
+            IcebergLakeSource::parse_table_url(vec![metadata.location.clone()]).await?;
+        if !crate::physical_plan::write_location::same_store(&destination, &table_url) {
+            return plan_err!(
+                "Moving an Iceberg table with write.metadata.path requires the same object store"
+            );
+        }
+        destination
+    } else {
+        table_url
+    };
     let store_ctx = StoreContext::new(store, &table_url)?;
     let publication =
         MetadataFileCommit::prepare(&table_url, &metadata, version, MetadataFileStyle::Unique)?;
