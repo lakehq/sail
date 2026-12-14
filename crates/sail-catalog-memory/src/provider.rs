@@ -448,12 +448,46 @@ impl CatalogProvider for MemoryCatalogProvider {
 
     async fn is_table_location_registered(
         &self,
+        database: &Namespace,
         candidate: &str,
         local_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {
         let candidate_trimmed = candidate.trim_end_matches('/');
+        let current_db_location = self
+            .databases
+            .get(database)
+            .and_then(|db| db.status.location.clone());
+        let current_db_dir = current_db_location.as_deref().and_then(|loc| {
+            let loc = if loc.is_empty() { "." } else { loc };
+            resolve_local_table_dir(loc, "CREATE TABLE")
+                .ok()
+                .flatten()
+                .map(sail_catalog::utils::normalize_local_table_dir)
+        });
         let mut locations = HashSet::new();
+        let mut db_locations = HashSet::new();
         for db in self.databases.iter() {
+            if db.key() != database
+                && let Some(current_loc) = current_db_location.as_deref()
+                && let Some(other_loc) = db.status.location.as_deref()
+            {
+                if other_loc == current_loc
+                    || (!other_loc.is_empty()
+                        && other_loc.trim_end_matches('/') == current_loc.trim_end_matches('/'))
+                {
+                    return Ok(true);
+                }
+                if let Some(cur_dir) = current_db_dir.as_deref() {
+                    let other_loc = if other_loc.is_empty() { "." } else { other_loc };
+                    if let Ok(Some(path)) = resolve_local_table_dir(other_loc, "CREATE TABLE") {
+                        let path = sail_catalog::utils::normalize_local_table_dir(path);
+                        if path == cur_dir {
+                            return Ok(true);
+                        }
+                        db_locations.insert(path);
+                    }
+                }
+            }
             for status in db.tables.values() {
                 let Some(location) = status.kind.location() else {
                     continue;
@@ -480,20 +514,35 @@ impl CatalogProvider for MemoryCatalogProvider {
                 locations.insert(path);
             }
         }
-        let Some(dir) = local_dir.filter(|_| !locations.is_empty()) else {
+        let table_check = local_dir
+            .filter(|_| !locations.is_empty())
+            .map(std::path::Path::to_path_buf);
+        let db_check = current_db_dir.filter(|_| !db_locations.is_empty());
+        if table_check.is_none() && db_check.is_none() {
             return Ok(false);
-        };
-        // A symlink can alias the table itself under a different name, not
-        // just the warehouse. Do filesystem work outside the catalog locks.
-        let dir = dir.to_path_buf();
+        }
+        // A symlink can alias the warehouse or table itself under a different
+        // name. Do filesystem work outside the catalog locks.
         tokio::task::spawn_blocking(move || {
-            let Some(dir) = physical_table_directory(dir) else {
-                return false;
-            };
-            locations
-                .into_iter()
-                .filter_map(physical_table_directory)
-                .any(|path| path == dir)
+            if let Some(dir) = table_check
+                && let Some(dir) = physical_table_directory(dir)
+                && locations
+                    .into_iter()
+                    .filter_map(physical_table_directory)
+                    .any(|path| path == dir)
+            {
+                return true;
+            }
+            if let Some(dir) = db_check
+                && let Some(dir) = physical_table_directory(dir)
+                && db_locations
+                    .into_iter()
+                    .filter_map(physical_table_directory)
+                    .any(|path| path == dir)
+            {
+                return true;
+            }
+            false
         })
         .await
         .map_err(|e| CatalogError::External(format!("cannot check table directory: {e}")))
@@ -1098,19 +1147,44 @@ mod tests {
             )
             .await?;
 
+        let third = Namespace::try_from(vec!["db3".to_string()])?;
+        provider
+            .create_database(
+                &third,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: Some("s3://bucket/other_warehouse".to_string()),
+                    properties: vec![],
+                },
+            )
+            .await?;
+
+        // Shared warehouse (db1 and db2) always isolates new managed tables.
         assert!(
             provider
-                .is_table_location_registered("s3://bucket/warehouse/item", None)
+                .is_table_location_registered(&second, "s3://bucket/warehouse/item", None)
                 .await?
         );
         assert!(
             provider
-                .is_table_location_registered("s3://bucket/warehouse/item/", None)
+                .is_table_location_registered(&second, "s3://bucket/warehouse/fresh", None)
+                .await?
+        );
+        // Unshared warehouse (db3) still matches exact registered table locations across namespaces.
+        assert!(
+            provider
+                .is_table_location_registered(&third, "s3://bucket/warehouse/item", None)
+                .await?
+        );
+        assert!(
+            provider
+                .is_table_location_registered(&third, "s3://bucket/warehouse/item/", None)
                 .await?
         );
         assert!(
             !provider
-                .is_table_location_registered("s3://bucket/warehouse/other", None)
+                .is_table_location_registered(&third, "s3://bucket/other_warehouse/fresh", None)
                 .await?
         );
         Ok(())

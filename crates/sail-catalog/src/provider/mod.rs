@@ -72,10 +72,11 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
-    /// Check whether any table in the catalog is registered at this location.
-    /// A local directory may also match via a normalized or symlinked path.
+    /// Check whether a default table location needs isolation because another
+    /// table already uses it or another namespace shares the database warehouse.
     async fn is_table_location_registered(
         &self,
+        _database: &Namespace,
         _location: &str,
         _local_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {

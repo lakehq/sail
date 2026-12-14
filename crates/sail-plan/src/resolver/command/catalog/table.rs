@@ -680,7 +680,7 @@ impl PlanResolver<'_> {
         // table directory. Allocate a unique location before rejecting
         // unregistered occupied directories.
         if provider
-            .is_table_location_registered(&location, dir.as_deref())
+            .is_table_location_registered(&namespace, &location, dir.as_deref())
             .await?
         {
             return Ok(unique_location());

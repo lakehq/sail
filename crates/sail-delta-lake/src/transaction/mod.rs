@@ -986,6 +986,7 @@ async fn finalize_attempt(
         &finalized_actions,
         protocol.as_ref(),
         metadata.as_ref(),
+        operation,
     )?;
     Ok(finalized_actions)
 }
@@ -1228,6 +1229,7 @@ fn validate_final_actions(
     actions: &[CommitAction],
     protocol: &Protocol,
     metadata: &Metadata,
+    operation: &DeltaOperation,
 ) -> DeltaResult<()> {
     let mut seen_domains = HashSet::new();
     let mut has_cdc = false;
@@ -1281,6 +1283,7 @@ fn validate_final_actions(
     }
     if !table_property_enabled(metadata.configuration(), "delta.enableDeletionVectors")
         && has_add_deletion_vector
+        && !matches!(operation, DeltaOperation::Clone { is_shallow: true, .. })
     {
         let existing_deletion_vectors: HashSet<_> = read_snapshot
             .into_iter()
@@ -4186,7 +4189,13 @@ mod tests {
                         metadata,
                         &append_operation(),
                     )?;
-                    validate_final_actions(read_snapshot, actions, protocol, metadata)
+                    validate_final_actions(
+                        read_snapshot,
+                        actions,
+                        protocol,
+                        metadata,
+                        &append_operation(),
+                    )
                 });
         if let Some(expected) = expected_error {
             assert!(

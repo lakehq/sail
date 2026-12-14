@@ -1434,3 +1434,35 @@ def test_clone_timestamp_as_of_preserves_historical_ict_after_disable(spark, tmp
         assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {source}")
+
+
+def test_clone_preserves_existing_deletion_vectors_when_dv_disabled(spark, tmp_path):
+    source = f"clone_dv_src_{uuid.uuid4().hex}"
+    dest = _identifier(tmp_path / "dest")
+    source_path = tmp_path / "src"
+    source_loc = escape_sql_string_literal(str(source_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {source} (id INT) USING DELTA LOCATION '{source_loc}' "
+            "TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+        )
+        spark.sql(f"INSERT INTO {source} VALUES (1), (2), (3)")
+        spark.sql(f"DELETE FROM {source} WHERE id = 2")
+        # Confirm an active deletion vector exists before disabling the property.
+        assert any("deletionVector" in a["add"] for a in _actions(source_path) if "add" in a)
+        spark.sql(f"ALTER TABLE {source} SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'false')")
+
+        spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+        assert _effective(tmp_path / "dest", "metaData")["configuration"]["delta.enableDeletionVectors"] == "false"
+        assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 3]
+
+        # Refreshing when a new DV-bearing file appears in source (after re-enabling and disabling) also works.
+        spark.sql(f"ALTER TABLE {source} SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')")
+        spark.sql(f"INSERT INTO {source} VALUES (4), (5)")
+        spark.sql(f"DELETE FROM {source} WHERE id = 4")
+        spark.sql(f"ALTER TABLE {source} SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'false')")
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
+        assert _effective(tmp_path / "dest", "metaData")["configuration"]["delta.enableDeletionVectors"] == "false"
+        assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 3, 5]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {source}")
