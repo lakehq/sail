@@ -85,15 +85,13 @@ pub(crate) fn resolve_metadata_directory(
     properties: &HashMap<String, String>,
     table_url: &Url,
 ) -> Result<Option<Url>> {
-    let Some(directory) = resolve_storage_directory(
-        "metadata",
-        properties.get("write.metadata.path").map(String::as_str),
-        table_url,
-    )?
-    else {
+    let Some(raw) = properties.get("write.metadata.path") else {
         return Ok(None);
     };
-    if directory.scheme() != "file" && directory.as_str().contains('\\') {
+    let Some(directory) = resolve_storage_directory("metadata", Some(raw), table_url)? else {
+        return Ok(None);
+    };
+    if directory.scheme() != "file" && (raw.contains('\\') || directory.as_str().contains('\\')) {
         return Err(DataFusionError::Plan(
             "Iceberg write.metadata.path cannot contain backslashes in remote URLs".into(),
         ));
@@ -113,7 +111,8 @@ pub(crate) fn resolve_metadata_directory(
 }
 
 pub(crate) fn same_store(directory: &Url, table_url: &Url) -> bool {
-    directory.scheme() == table_url.scheme() && directory.authority() == table_url.authority()
+    // Path-style HTTPS endpoints include the bucket or container in the path.
+    sail_object_store::store_base_url(directory) == sail_object_store::store_base_url(table_url)
 }
 
 pub(crate) fn resolve_metadata_location_from_properties(
@@ -387,15 +386,40 @@ mod tests {
 
     #[test]
     fn metadata_directory_rejects_remote_backslashes() -> std::result::Result<(), url::ParseError> {
-        let properties = HashMap::from([(
-            "write.metadata.path".into(),
-            r"s3://bucket/meta\archive".into(),
-        )]);
         let table = Url::parse("s3://bucket/table/")?;
-        assert!(matches!(
-            resolve_same_store_metadata_artifact(&properties, &table, "snap-1.avro"),
-            Err(DataFusionError::Plan(message)) if message.contains("backslashes")
-        ));
+        for raw in [
+            r"s3://bucket/meta\archive",
+            r"..\archive",
+            r"https://example.com/meta\archive",
+        ] {
+            let properties = HashMap::from([("write.metadata.path".into(), raw.into())]);
+            assert!(matches!(
+                resolve_same_store_metadata_artifact(&properties, &table, "snap-1.avro"),
+                Err(DataFusionError::Plan(message)) if message.contains("backslashes")
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_directory_checks_path_style_cloud_roots()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for host in [
+            "s3.us-east-1.amazonaws.com",
+            "account.blob.core.windows.net",
+        ] {
+            let table = Url::parse(&format!("https://{host}/data-bucket/table/"))?;
+            let same = table.join("/data-bucket/meta/")?;
+            let other = table.join("/other-bucket/meta/")?;
+            assert!(same_store(&same, &table));
+            assert!(!same_store(&other, &table));
+            let properties = HashMap::from([("write.metadata.path".into(), other.to_string())]);
+            assert!(resolve_metadata_location_from_properties(&properties, &table).is_err());
+            assert!(
+                resolve_same_store_metadata_location_from_properties(&properties, &table)?
+                    .is_none()
+            );
+        }
         Ok(())
     }
 

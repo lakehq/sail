@@ -118,6 +118,11 @@ fn registration_location(metadata_file: String) -> Result<(url::Url, String)> {
         let location = if url.scheme() == "file" {
             metadata_file
         } else {
+            if metadata_file.contains('\\') {
+                return plan_err!(
+                    "Iceberg metadata_file cannot contain backslashes in remote URLs"
+                );
+            }
             url.to_string()
         };
         (url, location)
@@ -127,9 +132,6 @@ fn registration_location(metadata_file: String) -> Result<(url::Url, String)> {
     } else {
         return plan_err!("metadata_file must be an absolute path or URL");
     };
-    if url.scheme() != "file" && location.contains('\\') {
-        return plan_err!("Iceberg metadata_file cannot contain backslashes in remote URLs");
-    }
     if url.query().is_some()
         || url.fragment().is_some()
         || (url.scheme() == "file" && location.contains(['?', '#']))
