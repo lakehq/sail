@@ -7068,8 +7068,10 @@ dependencies = [
  "aws-sdk-lakeformation",
  "regex",
  "sail-catalog",
+ "sail-common",
  "sail-common-datafusion",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

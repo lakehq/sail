@@ -2,33 +2,59 @@
 
 use std::time::SystemTime;
 
+use aws_sdk_glue::types::Table;
 use aws_sdk_lakeformation::Client;
+use aws_sdk_lakeformation::config::{Builder, Region};
 use aws_sdk_lakeformation::operation::get_temporary_glue_table_credentials::GetTemporaryGlueTableCredentialsOutput;
 use aws_sdk_lakeformation::primitives::DateTime;
 use aws_sdk_lakeformation::types::Permission;
 use sail_catalog::error::{CatalogError, CatalogResult};
-use sail_catalog::lakehouse::{TableStorageCredentialsRequest, TableStorageCredentialsUpdate};
+use sail_catalog::lakehouse::TableStorageCredentialsRequest;
+use sail_common::telemetry::SENSITIVE_CREDENTIAL_REQUEST;
 use sail_common_datafusion::catalog::{
-    StorageAccess, StorageCredential, StorageLocationPrefix, TableStatus, TableStorageCredentials,
+    StorageAccess, StorageCredential, StorageLocationPrefix, TableStorageCredentials,
 };
+use tracing::dispatcher::Dispatch;
+use tracing::instrument::WithSubscriber;
+use tracing::level_filters::LevelFilter;
 
 /// Only set on registered tables. Keep this separate from user-defined table properties.
-pub(super) const CATALOG_ID: &str = "lake_formation_catalog_id";
+pub(super) const TABLE_ARN: &str = "lake_formation_table_arn";
 
-fn s3_location(location: &str) -> Option<StorageLocationPrefix> {
+pub(super) fn s3_location(location: &str) -> Option<StorageLocationPrefix> {
     StorageLocationPrefix::parse_credential_prefix(location)
         .ok()
         .filter(|prefix| prefix.scheme() == "s3")
 }
 
-pub(super) fn credential_update(
-    status: &TableStatus,
-    catalog_id: &str,
-    region: &str,
-) -> TableStorageCredentialsUpdate {
-    if status.kind.location().and_then(s3_location).is_none() {
-        return TableStorageCredentialsUpdate::NoneIssued;
-    }
+/// Glue follows resource links. Use the returned target identity for Lake Formation
+/// while keeping the local namespace and name for session routing.
+pub(super) fn table_arn(
+    table: &Table,
+    database: &str,
+    catalog_id: Option<&str>,
+    region: Option<&str>,
+) -> CatalogResult<String> {
+    let target = table.target_table();
+    let region = target.and_then(|t| t.region()).or(region).ok_or_else(|| {
+        CatalogError::InvalidArgument("Lake Formation requires an AWS region".into())
+    })?;
+    let catalog_id = target
+        .and_then(|t| t.catalog_id())
+        .or(table.catalog_id())
+        .or(catalog_id)
+        .ok_or_else(|| {
+            CatalogError::RemoteProtocol(
+                "Glue returned no catalog ID for a Lake Formation table".into(),
+            )
+        })?;
+    let database = target
+        .and_then(|t| t.database_name())
+        .or(table.database_name())
+        .unwrap_or(database);
+    let name = target
+        .and_then(|t| t.name())
+        .unwrap_or_else(|| table.name());
     let partition = match region {
         r if r.starts_with("cn-") => "aws-cn",
         r if r.starts_with("us-gov-") => "aws-us-gov",
@@ -39,10 +65,8 @@ pub(super) fn credential_update(
         r if r.starts_with("eusc-") => "aws-eusc",
         _ => "aws",
     };
-    let database = status.database.join(".");
-    let table = &status.name;
-    TableStorageCredentialsUpdate::FetchById(format!(
-        "arn:{partition}:glue:{region}:{catalog_id}:table/{database}/{table}"
+    Ok(format!(
+        "arn:{partition}:glue:{region}:{catalog_id}:table/{database}/{name}"
     ))
 }
 
@@ -58,11 +82,32 @@ pub(super) async fn fetch(
         StorageAccess::Read => Permission::Select,
         StorageAccess::ReadWrite => Permission::All,
     };
-    let output = client
+    // A resource link can refer to a table in a different region.
+    let region = arn
+        .split(':')
+        .nth(3)
+        .ok_or_else(|| CatalogError::InvalidArgument("Invalid Glue table ARN".into()))?;
+    let config = Builder::new().region(Region::new(region.to_string()));
+    let request_future = client
         .get_temporary_glue_table_credentials()
         .table_arn(arn)
         .permissions(permission)
-        .send()
+        .customize()
+        .config_override(config)
+        .send();
+
+    // Smithy traces both the response body and the unredacted deserialized output.
+    // Suppress forwarding to the Sail logger and any active tracing subscriber.
+    // Installing a dispatcher when none exists would disable tracing-to-log forwarding
+    // for the entire process, including unrelated calls.
+    let output = SENSITIVE_CREDENTIAL_REQUEST
+        .scope((), async {
+            if LevelFilter::current() == LevelFilter::OFF {
+                request_future.await
+            } else {
+                request_future.with_subscriber(Dispatch::none()).await
+            }
+        })
         .await
         .map_err(|error| {
             // Never include a raw response or service-provided message in diagnostics.

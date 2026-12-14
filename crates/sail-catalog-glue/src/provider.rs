@@ -168,24 +168,14 @@ impl GlueCatalogProvider {
             .await
     }
 
-    async fn credential_update(
-        &self,
-        status: &TableStatus,
-    ) -> CatalogResult<TableStorageCredentialsUpdate> {
+    fn credential_update(&self, status: &TableStatus) -> TableStorageCredentialsUpdate {
         if !self.config.vended_credentials {
-            return Ok(TableStorageCredentialsUpdate::NotLoaded);
+            return TableStorageCredentialsUpdate::NotLoaded;
         }
-        let Some(catalog_id) = status.catalog_metadata_value(lake_formation::CATALOG_ID) else {
-            return Ok(TableStorageCredentialsUpdate::NoneIssued);
-        };
-        let region = self.get_client().await?.config().region().ok_or_else(|| {
-            CatalogError::InvalidArgument("Lake Formation requires an AWS region".into())
-        })?;
-        Ok(lake_formation::credential_update(
-            status,
-            catalog_id,
-            region.as_ref(),
-        ))
+        match status.catalog_metadata_value(lake_formation::TABLE_ARN) {
+            Some(arn) => TableStorageCredentialsUpdate::FetchById(arn.to_string()),
+            None => TableStorageCredentialsUpdate::NoneIssued,
+        }
     }
 
     /// Returns the configured AWS Glue Data Catalog ID.
@@ -438,13 +428,26 @@ impl GlueCatalogProvider {
         let mut catalog_metadata = vec![];
         if self.config.vended_credentials
             && table.is_registered_with_lake_formation()
-            && let Some(catalog_id) = table.catalog_id().or(self.config.catalog_id.as_deref())
+            && location
+                .as_deref()
+                .and_then(lake_formation::s3_location)
+                .is_some()
         {
-            catalog_metadata.push((
-                lake_formation::CATALOG_ID.to_string(),
-                catalog_id.to_string(),
-            ));
+            let region = self
+                .clients
+                .get()
+                .and_then(|clients| clients.glue.config().region())
+                .map(Region::as_ref)
+                .or(self.config.region.as_deref());
+            let arn = lake_formation::table_arn(
+                table,
+                &database.head,
+                self.config.catalog_id.as_deref(),
+                region,
+            )?;
+            catalog_metadata.push((lake_formation::TABLE_ARN.to_string(), arn));
         }
+
         Ok(TableStatus {
             catalog: Some(self.name.clone()),
             database: database.clone().into(),
@@ -1629,7 +1632,7 @@ impl CatalogProvider for GlueCatalogProvider {
                         )
                     })?;
                 let status = self.table_to_status(database, glue_table)?;
-                initial_credentials = self.credential_update(&status).await?;
+                initial_credentials = self.credential_update(&status);
                 let properties = match &status.kind {
                     TableKind::Table { properties, .. } => properties.clone(),
                     _ => vec![],
@@ -2140,7 +2143,7 @@ impl CatalogProvider for GlueCatalogProvider {
             request.operation,
             &self.lakehouse_capabilities(),
         );
-        resolved.initial_credentials = self.credential_update(status).await?;
+        resolved.initial_credentials = self.credential_update(status);
         Ok(resolved)
     }
 

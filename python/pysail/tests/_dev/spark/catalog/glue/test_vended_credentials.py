@@ -35,9 +35,10 @@ def storage(moto_endpoint):
 
 
 @pytest.mark.parametrize("mode", ["local", "local-cluster"])
-def test_lake_formation_vending(storage, mode):
+def test_lake_formation_vending(storage, mode, capfd):
     requests = []
     signatures = []
+    signing_regions = []
     lookups = []
     refresh_keys = []
 
@@ -50,22 +51,28 @@ def test_lake_formation_vending(storage, mode):
             if self.headers.get("X-Amz-Target") == "AWSGlue.GetTable":
                 name = body["Name"]
                 lookups.append(name)
-                self.respond(
-                    {
-                        "Table": {
-                            "Name": name,
-                            "DatabaseName": "test_db",
-                            "CatalogId": ACCOUNT,
-                            "IsRegisteredWithLakeFormation": name != "ordinary",
-                            "Parameters": {"spark.sql.sources.provider": "parquet"},
-                            "StorageDescriptor": {
-                                "Location": f"s3://{BUCKET}/{mode}/{name}",
-                                "Columns": [{"Name": "id", "Type": "bigint"}],
-                            },
-                        }
+                table = {
+                    "Name": name,
+                    "DatabaseName": "test_db",
+                    "CatalogId": ACCOUNT,
+                    "IsRegisteredWithLakeFormation": name != "ordinary",
+                    "Parameters": {"spark.sql.sources.provider": "parquet"},
+                    "StorageDescriptor": {
+                        "Location": f"s3://{BUCKET}/{mode}/{name}",
+                        "Columns": [{"Name": "id", "Type": "bigint"}],
+                    },
+                }
+                if name == "alias":
+                    table["StorageDescriptor"]["Location"] = f"s3://{BUCKET}/{mode}/refresh"
+                    table["TargetTable"] = {
+                        "CatalogId": "999999999999",
+                        "DatabaseName": "producer",
+                        "Name": "refresh",
+                        "Region": "us-west-2",
                     }
-                )
+                self.respond({"Table": table})
             elif self.path == "/GetTemporaryGlueTableCredentials":
+                signing_regions.append(self.headers["Authorization"].split("Credential=")[1].split("/")[2])
                 requests.append(body)
                 name = body["TableArn"].rsplit("/", 1)[1]
                 if name == "denied":
@@ -85,7 +92,7 @@ def test_lake_formation_vending(storage, mode):
                 self.respond(
                     {
                         "AccessKeyId": key,
-                        "SecretAccessKey": "secret",
+                        "SecretAccessKey": "lake-formation-secret-canary",
                         "SessionToken": f"token-{key}",
                         "Expiration": time.time() + lifetime,
                         "VendedS3Path": [f"s3://{BUCKET}/{mode}/{prefix}/"],
@@ -117,6 +124,7 @@ def test_lake_formation_vending(storage, mode):
             "AWS_ACCESS_KEY_ID": "ambient",
             "AWS_SECRET_ACCESS_KEY": "ambient-secret",
             "AWS_REGION": "us-east-1",
+            "RUST_LOG": "aws_smithy_runtime=trace",
             "AWS_ENDPOINT_URL_S3": endpoint,
             "AWS_ALLOW_HTTP": "true",
         }
@@ -125,13 +133,18 @@ def test_lake_formation_vending(storage, mode):
             spark_session_factory(server.remote) as sessions,
         ):
             spark = sessions.create()
+            # A database resource link resolves shared_db to test_db in the Glue response.
             for _ in range(2):
-                assert spark.table("sail.test_db.items").first().id == 1
+                assert spark.table("sail.shared_db.items").first().id == 1
             assert lookups == ["items", "items"]
             assert requests == [{"TableArn": TABLE_ARN, "Permissions": ["SELECT"]}]
             assert ("GET", "SELECT", "token-SELECT") in signatures
+            logs = capfd.readouterr().err
+            assert "aws_smithy_runtime" in logs
+            assert "lake-formation-secret-canary" not in logs
+            assert "token-SELECT" not in logs
 
-            spark.sql("INSERT INTO sail.test_db.items VALUES (2)")
+            spark.sql("INSERT INTO sail.shared_db.items VALUES (2)")
             assert requests[-1] == {"TableArn": TABLE_ARN, "Permissions": ["ALL"]}
             assert ("PUT", "ALL", "token-ALL") in signatures
 
@@ -151,8 +164,10 @@ def test_lake_formation_vending(storage, mode):
             with pytest.raises(Exception, match="expired table credentials"):
                 spark.table("sail.test_db.expired").collect()
 
-            assert spark.table("sail.test_db.refresh").first().id == 1
+            assert spark.table("sail.test_db.alias").first().id == 1
             time.sleep(2.1)
             signatures.clear()
-            assert spark.table("sail.test_db.refresh").first().id == 1
+            assert spark.table("sail.test_db.alias").first().id == 1
             assert ("GET", "temporary-1", "token-temporary-1") in signatures
+            assert requests[-1]["TableArn"] == "arn:aws:glue:us-west-2:999999999999:table/producer/refresh"
+            assert signing_regions[-1] == "us-west-2"
