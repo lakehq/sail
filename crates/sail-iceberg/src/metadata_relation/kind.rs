@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{Field, Schema as ArrowSchema};
+use datafusion::arrow::datatypes::Schema as ArrowSchema;
 use datafusion::common::Result;
 
-use super::{history, manifests, metadata_log_entries, refs, snapshots};
+use super::{
+    entries, files, history, manifests, metadata_log_entries, partitions, position_deletes, refs,
+    snapshots,
+};
+use crate::spec::{ManifestContentType, TableMetadata};
 use crate::table::Table;
+use crate::table::files::{EntrySelection, ManifestScope, SnapshotScope};
 
 /// Metadata relations owned by an Iceberg table rather than by its catalog.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -32,7 +36,7 @@ pub(crate) enum IcebergMetadataRelationType {
     Refs,
     /// Manifest-list entries referenced by the current snapshot.
     Manifests,
-    /// Current-snapshot content-file metrics aggregated by partition spec and partition tuple.
+    /// Current-snapshot content-file metrics aggregated by projected field count and partition tuple.
     Partitions,
     /// Data files reachable across all retained snapshots; a file may appear more than once.
     AllDataFiles,
@@ -99,15 +103,8 @@ impl IcebergMetadataRelationType {
     }
 
     pub(crate) fn is_supported(self) -> bool {
-        matches!(
-            self,
-            Self::Files
-                | Self::History
-                | Self::MetadataLogEntries
-                | Self::Snapshots
-                | Self::Refs
-                | Self::Manifests
-        )
+        let _ = self;
+        true
     }
 
     pub(crate) fn unsupported_reason(self) -> String {
@@ -117,22 +114,139 @@ impl IcebergMetadataRelationType {
         )
     }
 
-    pub(super) fn schema(self) -> Arc<ArrowSchema> {
+    /// Whether this metadata table is scoped to a single snapshot and supports time travel
+    /// (`VERSION AS OF` / `TIMESTAMP AS OF`).
+    pub(crate) fn supports_time_travel(self) -> bool {
+        matches!(
+            self,
+            Self::Entries
+                | Self::Files
+                | Self::DataFiles
+                | Self::DeleteFiles
+                | Self::Manifests
+                | Self::Partitions
+                | Self::PositionDeletes
+        )
+    }
+
+    /// Whether this metadata table scans manifest entries across worker partitions.
+    pub(crate) fn uses_manifest_entry_scan(self) -> bool {
+        matches!(
+            self,
+            Self::Entries
+                | Self::Files
+                | Self::DataFiles
+                | Self::DeleteFiles
+                | Self::AllDataFiles
+                | Self::AllDeleteFiles
+                | Self::AllFiles
+                | Self::AllEntries
+                | Self::PositionDeletes
+        )
+    }
+
+    pub(super) fn manifest_scan_config(
+        self,
+        snapshot_id: Option<i64>,
+    ) -> Result<(ManifestScope, EntrySelection)> {
+        let single_snapshot = snapshot_id.map_or(SnapshotScope::Current, SnapshotScope::Snapshot);
         match self {
-            Self::History => history::schema(),
-            Self::MetadataLogEntries => metadata_log_entries::schema(),
-            Self::Snapshots => snapshots::schema(),
-            Self::Refs => refs::schema(),
-            Self::Manifests => manifests::schema(),
-            Self::Files => Arc::new(ArrowSchema::empty()),
-            unsupported => Arc::new(ArrowSchema::new_with_metadata(
-                Vec::<Field>::new(),
-                HashMap::from([("unsupported".to_string(), unsupported.name().to_string())]),
+            Self::Files => Ok((
+                ManifestScope {
+                    snapshots: single_snapshot,
+                    content: None,
+                },
+                EntrySelection::live(),
             )),
+            Self::DataFiles => Ok((
+                ManifestScope {
+                    snapshots: single_snapshot,
+                    content: Some(ManifestContentType::Data),
+                },
+                EntrySelection::live_data(),
+            )),
+            Self::DeleteFiles => Ok((
+                ManifestScope {
+                    snapshots: single_snapshot,
+                    content: Some(ManifestContentType::Deletes),
+                },
+                EntrySelection::live_deletes(),
+            )),
+            Self::AllFiles => Ok((
+                ManifestScope {
+                    snapshots: SnapshotScope::All,
+                    content: None,
+                },
+                EntrySelection::live(),
+            )),
+            Self::AllDataFiles => Ok((
+                ManifestScope {
+                    snapshots: SnapshotScope::All,
+                    content: Some(ManifestContentType::Data),
+                },
+                EntrySelection::live_data(),
+            )),
+            Self::AllDeleteFiles => Ok((
+                ManifestScope {
+                    snapshots: SnapshotScope::All,
+                    content: Some(ManifestContentType::Deletes),
+                },
+                EntrySelection::live_deletes(),
+            )),
+            Self::Entries => Ok((
+                ManifestScope {
+                    snapshots: single_snapshot,
+                    content: None,
+                },
+                EntrySelection::all(),
+            )),
+            Self::AllEntries => Ok((
+                ManifestScope {
+                    snapshots: SnapshotScope::All,
+                    content: None,
+                },
+                EntrySelection::all(),
+            )),
+            Self::PositionDeletes => Ok((
+                ManifestScope {
+                    snapshots: single_snapshot,
+                    content: Some(ManifestContentType::Deletes),
+                },
+                EntrySelection::live_position_deletes(),
+            )),
+            other => Err(datafusion::common::DataFusionError::Internal(format!(
+                "Iceberg metadata table '{}' does not use a manifest entry scan",
+                other.name()
+            ))),
         }
     }
 
-    pub(crate) async fn record_batch(self, table: &Table) -> Result<RecordBatch> {
+    pub(super) fn schema(self, metadata: &TableMetadata) -> Result<Arc<ArrowSchema>> {
+        match self {
+            Self::History => Ok(history::schema()),
+            Self::MetadataLogEntries => Ok(metadata_log_entries::schema()),
+            Self::Snapshots => Ok(snapshots::schema()),
+            Self::Refs => Ok(refs::schema()),
+            Self::Manifests => Ok(manifests::schema()),
+            Self::AllManifests => Ok(manifests::all_manifests_schema()),
+            Self::Files
+            | Self::DataFiles
+            | Self::DeleteFiles
+            | Self::AllFiles
+            | Self::AllDataFiles
+            | Self::AllDeleteFiles => files::schema(metadata),
+            Self::Entries | Self::AllEntries => entries::schema(metadata),
+            Self::Partitions => partitions::schema(metadata),
+            Self::PositionDeletes => position_deletes::schema(metadata),
+        }
+    }
+
+    pub(crate) async fn record_batch(
+        self,
+        table: &Table,
+        snapshot_id: Option<i64>,
+    ) -> Result<RecordBatch> {
+        let single_snapshot = snapshot_id.map_or(SnapshotScope::Current, SnapshotScope::Snapshot);
         match self {
             Self::History => history::batch(table.metadata()),
             Self::MetadataLogEntries => {
@@ -140,13 +254,12 @@ impl IcebergMetadataRelationType {
             }
             Self::Refs => refs::batch(table.metadata()),
             Self::Snapshots => snapshots::batch(table.metadata()),
-            Self::Manifests => manifests::batch(table).await,
-            Self::Files => Err(datafusion::common::DataFusionError::Internal(
-                "files requires a manifest scan".to_string(),
-            )),
-            unsupported => Err(datafusion::common::DataFusionError::NotImplemented(
-                unsupported.unsupported_reason(),
-            )),
+            Self::Manifests => manifests::batch(table, single_snapshot).await,
+            Self::Partitions => partitions::batch(table, single_snapshot).await,
+            other => Err(datafusion::common::DataFusionError::Internal(format!(
+                "{} requires a streaming metadata scan",
+                other.name()
+            ))),
         }
     }
 }
