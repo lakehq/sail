@@ -43,9 +43,9 @@ pub use features::{
 
 use crate::delta_log::{
     LogStoreRef, StorageConfig, complete_checkpoint_file_sets, default_logstore,
-    latest_version_from_entries, list_delta_log_entries_from, non_ict_timestamps,
-    parse_checkpoint_version_from_location, parse_commit_version_from_location,
-    parse_compacted_json_versions_from_location, resolve_version_timestamp,
+    list_delta_log_entries_from, non_ict_timestamps, parse_checkpoint_version_from_location,
+    parse_commit_version_from_location, parse_compacted_json_versions_from_location,
+    read_last_checkpoint_hint_from_store, resolve_version_timestamp,
     version_uses_in_commit_timestamps,
 };
 use crate::logical::table_source::DeltaTableSource;
@@ -1721,13 +1721,60 @@ pub(crate) async fn find_commit_for_timestamp(
     table: &mut DeltaTable,
     datetime: DateTime<Utc>,
 ) -> DeltaResult<(i64, i64)> {
+    table.load().await?;
     let log_store = table.log_store();
-    let entries = list_delta_log_entries_from(log_store.object_store(None), 0).await?;
+    let store = log_store.object_store(None);
     let catalog = table.config.catalog_managed_commits.as_ref();
-    let latest_version = catalog
-        .and_then(CatalogManagedCommitSet::latest_replay_version)
-        .or_else(|| latest_version_from_entries(&entries))
-        .ok_or(DeltaError::MissingVersion)?;
+    let latest_version = table.snapshot()?.version();
+    let target_ts = datetime.timestamp_millis();
+
+    let (uses_ict_at_latest, ict_enablement) = {
+        let snapshot = table.snapshot()?;
+        (
+            version_uses_in_commit_timestamps(
+                latest_version,
+                snapshot.protocol(),
+                snapshot.metadata(),
+            ),
+            snapshot.in_commit_timestamp_enablement(),
+        )
+    };
+
+    // Fast path for in-commit timestamps: avoid listing the full retained log
+    // when the requested timestamp falls at or after the latest commit or
+    // the latest checkpoint.
+    if uses_ict_at_latest
+        && ict_enablement.is_none_or(|(_, enablement_ts)| target_ts >= enablement_ts)
+    {
+        let latest_ts = table.get_version_timestamp(latest_version).await?;
+        if latest_ts <= target_ts {
+            return Ok((latest_version, latest_ts));
+        }
+
+        let ict_floor = ict_enablement.map(|(version, _)| version).unwrap_or(0);
+        if let Some(hint) = read_last_checkpoint_hint_from_store(store.clone()).await
+            && hint.version >= ict_floor
+            && hint.version <= latest_version
+        {
+            let tail_entries = list_delta_log_entries_from(store.clone(), hint.version).await?;
+            if earliest_searchable_version(&tail_entries, catalog, latest_version)
+                == Some(hint.version)
+            {
+                let cp_ts = table.get_version_timestamp(hint.version).await?;
+                if cp_ts <= target_ts {
+                    return binary_search_ict_timestamp(
+                        table,
+                        hint.version,
+                        latest_version,
+                        target_ts,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    let entries = list_delta_log_entries_from(store, 0).await?;
     // Cleanup may leave JSON files older than the first replayable snapshot or
     // gaps before a checkpoint/compacted log. Only include the contiguous suffix
     // of replayable versions that have commit files so unreplayable commits cannot
@@ -1735,12 +1782,8 @@ pub(crate) async fn find_commit_for_timestamp(
     // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaHistoryManager.scala#L376-L428
     let earliest_version = earliest_searchable_version(&entries, catalog, latest_version)
         .ok_or(DeltaError::MissingVersion)?;
-    if table.version() != Some(latest_version) {
-        table.load_version(latest_version).await?;
-    }
     let snapshot = table.snapshot()?;
-    let target_ts = datetime.timestamp_millis();
-    let (mut min_version, mut max_version) = match snapshot.in_commit_timestamp_enablement() {
+    let (min_version, max_version) = match ict_enablement {
         Some((version, timestamp)) if target_ts >= timestamp => {
             (earliest_version.max(version), latest_version)
         }
@@ -1759,6 +1802,15 @@ pub(crate) async fn find_commit_for_timestamp(
             .ok_or(DeltaError::MissingVersion);
     }
 
+    binary_search_ict_timestamp(table, min_version, max_version, target_ts).await
+}
+
+async fn binary_search_ict_timestamp(
+    table: &DeltaTable,
+    mut min_version: i64,
+    mut max_version: i64,
+    target_ts: i64,
+) -> DeltaResult<(i64, i64)> {
     // In-commit timestamps are already strictly increasing.
     let mut target = None;
     while min_version <= max_version {
