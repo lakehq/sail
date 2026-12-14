@@ -7,7 +7,6 @@ pub mod metadata_loader;
 use std::sync::Arc;
 
 pub use cache::IcebergMetadataCache;
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
@@ -378,16 +377,13 @@ impl Table {
                     })?,
                 use_snapshot_schema,
             )
-        } else if let Some(ts_str) = options.timestamp_as_of.as_deref() {
-            let ts_ms =
-                parse_timestamp_to_ms(ts_str).map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        } else if let Some(ts_ms) = options.timestamp_as_of {
             (
                 find_snapshot_by_ts(&self.metadata, ts_ms)
                     .cloned()
                     .ok_or_else(|| {
                         DataFusionError::Plan(format!(
-                            "No Iceberg snapshot exists at or before timestamp {}",
-                            ts_str
+                            "No Iceberg snapshot exists at or before timestamp {ts_ms}"
                         ))
                     })?,
                 true,
@@ -427,38 +423,6 @@ impl Table {
 
         Ok((schema, chosen_snapshot))
     }
-}
-
-fn parse_timestamp_to_ms(s: &str) -> std::result::Result<i64, String> {
-    let rfc3339_result = DateTime::parse_from_rfc3339(s);
-    if let Ok(dt) = rfc3339_result {
-        return Ok(dt.with_timezone(&Utc).timestamp_millis());
-    }
-
-    let mut last_error = rfc3339_result
-        .err()
-        .map(|e| format!("RFC3339 parsing error: {e}"));
-
-    for format in [
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-    ] {
-        match NaiveDateTime::parse_from_str(s, format) {
-            Ok(naive) => return Ok(Utc.from_utc_datetime(&naive).timestamp_millis()),
-            Err(e) => {
-                last_error = Some(format!("Failed to parse with format '{format}': {e}"));
-            }
-        }
-    }
-
-    let detail = last_error
-        .map(|e| format!(" Details: {e}"))
-        .unwrap_or_default();
-    Err(format!(
-        "Invalid timestamp '{s}'. Supported formats are: RFC3339 (e.g. '2024-01-02T03:04:05Z'), '%Y-%m-%d %H:%M:%S%.f', '%Y-%m-%dT%H:%M:%S%.f', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'.{detail}"
-    ))
 }
 
 fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Option<&Snapshot> {

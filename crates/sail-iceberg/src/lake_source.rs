@@ -2551,6 +2551,7 @@ mod tests {
         assert!(!source.pins_snapshot(&opts(&[("snapshot-id", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(!source.pins_snapshot(&opts(&[("as-of-timestamp", "1000")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
     }
 

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, NaiveDateTime};
 use datafusion::catalog::Session;
 use datafusion::prelude::SessionConfig;
 use sail_common_datafusion::datasource::OptionLayer;
@@ -68,6 +69,28 @@ pub(crate) fn session_snapshot_properties(
         cause: Some(cause),
     })?;
     Ok(properties)
+}
+
+pub(crate) fn parse_timestamp_millis(value: &str) -> Option<i64> {
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
+        return Some(timestamp.timestamp_millis());
+    }
+    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+        .map(|timestamp| timestamp.and_utc().timestamp_millis())
+}
+
+fn parse_timestamp_as_of(key: &str, value: &str) -> DataSourceResult<Option<i64>> {
+    parse_timestamp_millis(value)
+        .map(Some)
+        .ok_or_else(|| DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(
+                "Invalid timestamp. Expected RFC3339 or 'yyyy-MM-dd HH:mm:ss.SSS'".to_string(),
+            ),
+        })
 }
 
 pub mod r#gen {

@@ -127,6 +127,7 @@ def test_iceberg_time_travel_same_millisecond(spark, tmp_path):
             table = f"{name}.{relation}"
             assert spark.sql(f"SELECT count(*) FROM {table} TIMESTAMP AS OF '{stamp}'").first()[0] == len(expected)
             assert spark.read.format("iceberg").option("timestampAsOf", stamp).load(table).count() == len(expected)
+            assert spark.read.format("iceberg").option("as-of-timestamp", tied_ms).load(table).count() == len(expected)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
@@ -162,6 +163,25 @@ def test_iceberg_time_travel_by_timestamp(spark, tmp_path):
         .collect()
     )
     assert rows == [Row(id=1, value="v0"), Row(id=2, value="v1"), Row(id=3, value="v2")]
+
+
+@pytest.mark.parametrize("entry", ["path", "table", "identifier"])
+def test_iceberg_time_travel_by_epoch_millis(spark, iceberg_snapshot_history, entry):
+    # Spark 3.5.9 + Iceberg 1.12.0 accepts as-of-timestamp. Spark 4.1 uses timestampAsOf.
+    table, path, snapshots = iceberg_snapshot_history
+    first, second, third = (snapshot["timestamp-ms"] for snapshot in snapshots)
+    for millis, expected in [
+        (first, [(1,)]),
+        (second - 1, [(1,)]),
+        (second, [(1,), (2,)]),
+        (third, [(1,), (2,), (3,)]),
+    ]:
+        actual = _read_with_selector(spark, table, path, entry, {"AS-OF-TIMESTAMP": millis})
+        assert actual.schema.simpleString() == "struct<id:bigint>"
+        assert actual.orderBy("id").collect() == expected
+
+    with pytest.raises(Exception, match="No Iceberg snapshot exists"):
+        _read_with_selector(spark, table, path, entry, {"as-of-timestamp": first - 1}).collect()
 
 
 @pytest.mark.parametrize("snapshot_option", ["versionAsOf", "snapshotId", "snapshot-id"])
@@ -302,6 +322,7 @@ def test_snapshot_reference_schema_evolution(spark, selector_table, entry):
         ("versionAsOf", "frozen", False),
         ("versionAsOf", snapshot_id, False),
         ("timestampAsOf", timestamp, False),
+        ("as-of-timestamp", _ordered_snapshots(_read_latest_metadata(table_path))[0]["timestamp-ms"], False),
         ("ref", "audit", True),
         ("use_ref", "frozen", False),
         ("tag", "frozen", False),
@@ -321,7 +342,13 @@ def test_snapshot_reference_schema_evolution(spark, selector_table, entry):
 def test_conflicting_snapshot_selectors(spark, selector_table, entry):
     table, table_path, snapshot_id, timestamp = selector_table
     before = _read_latest_metadata(table_path)
+    timestamp_ms = _ordered_snapshots(before)[0]["timestamp-ms"]
     for options in [
+        {"as-of-timestamp": timestamp_ms, "timestampAsOf": timestamp},
+        {"as-of-timestamp": timestamp_ms + 1, "timestamp_as_of": timestamp},
+        {"as-of-timestamp": timestamp_ms, "snapshot-id": snapshot_id},
+        {"as-of-timestamp": timestamp_ms, "branch": "audit"},
+        {"as-of-timestamp": timestamp_ms, "tag": "frozen"},
         {"versionAsOf": snapshot_id, "timestampAsOf": timestamp},
         {"branch": "audit", "versionAsOf": "audit"},
         {"branch": "audit", "timestampAsOf": timestamp},
@@ -357,6 +384,11 @@ def test_invalid_snapshot_selectors_do_not_fall_back(spark, selector_table, entr
         ("tag", "audit", "not a tag"),
         ("tag", "main", "not a tag"),
         ("snapshotId", "not-an-id", "invalid option"),
+        ("as-of-timestamp", "2025-01-01T00:00:00Z", "invalid option"),
+        ("as-of-timestamp", "9223372036854775808", "invalid option"),
+        ("as-of-timestamp", "", "must not be empty"),
+        ("start-timestamp", "1000", "Only changelog scans support"),
+        ("END-TIMESTAMP", "1000", "Only changelog scans support"),
         ("timestampAsOf", "not-a-timestamp", "Invalid timestamp"),
         ("timestampAsOf", "1900-01-01T00:00:00Z", "No Iceberg snapshot exists"),
         *[(option, "", "must not be empty") for option in ["versionAsOf", "snapshotId", "timestampAsOf", "ref", "tag"]],
@@ -386,6 +418,7 @@ def test_snapshot_selectors_on_empty_table(spark, tmp_path, entry):
             ({"branch": "missing"}, "Unknown Iceberg ref"),
             ({"tag": "main"}, "not a tag"),
             ({"timestampAsOf": "2000-01-01T00:00:00Z"}, "No Iceberg snapshot exists"),
+            ({"as-of-timestamp": 1000}, "No Iceberg snapshot exists"),
             ({"branch": "main", "versionAsOf": "-10"}, "Conflicting Iceberg snapshot selectors"),
             ({"versionAsOf": ""}, "must not be empty"),
         ]:
