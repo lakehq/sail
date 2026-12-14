@@ -29,6 +29,7 @@ fn test_deserialize_hive_metastore_catalog_type() {
             kerberos_service_principal,
             min_sasl_qop,
             connect_timeout_secs,
+            vended_credentials,
             cache: _,
         } => {
             assert_eq!(name, "hms");
@@ -41,6 +42,7 @@ fn test_deserialize_hive_metastore_catalog_type() {
             );
             assert_eq!(min_sasl_qop.as_deref(), Some("auth_int"));
             assert_eq!(connect_timeout_secs, Some(9));
+            assert!(!vended_credentials);
         }
         other => panic!("unexpected catalog type: {other:?}"),
     }

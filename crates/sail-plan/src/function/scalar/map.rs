@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
-use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
@@ -48,21 +46,16 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let timezone = &input.function_context.plan_config.session_timezone;
     let keys = coerce_timestamp_ntz_values(keys, schema, timezone)?;
     let values = coerce_timestamp_ntz_values(values, schema, timezone)?;
-    let value_contains_null = values.iter().try_fold(false, |nullable, value| {
-        Ok::<_, PlanError>(nullable || value.nullable(schema.as_ref())?)
-    })?;
 
     let array = ScalarUDF::from(ArrayFromValues::new());
     let keys = array.call(keys);
     let values = array.call(values);
-    let values = cast_list_value_nullability(values, schema, true)?;
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
-    let expr = F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {
+    F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {
         arguments: vec![keys, values],
         function_context: input.function_context,
-    })?;
-    cast_map_value_nullability(expr, schema, value_contains_null)
+    })
 }
 
 fn coerce_ansi_map_strings(
@@ -130,175 +123,30 @@ fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
 fn map_from_arrays(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
-    let schema = input.function_context.schema;
     let (keys, values) = input.arguments.two()?;
-    let value_contains_null = match values.get_type(schema.as_ref())? {
-        DataType::List(field) | DataType::LargeList(field) => field.is_nullable(),
-        _ => true,
-    };
-    let values = cast_list_value_nullability(values, schema, true)?;
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
-    let expr = F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {
+    F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {
         arguments: vec![keys, values],
         function_context: input.function_context,
-    })?;
-    cast_map_value_nullability(expr, schema, value_contains_null)
+    })
 }
 
 fn map_from_entries(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
-    let schema = input.function_context.schema;
     let entries = input.arguments.one()?;
-    let value_contains_null = map_entries_value_contains_null(&entries.get_type(schema.as_ref())?);
-    let entries = cast_map_entries_value_nullability(entries, schema, true)?;
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
-    let expr = F::udf(MapFromEntries::new(last_value_wins))(ScalarFunctionInput {
+    F::udf(MapFromEntries::new(last_value_wins))(ScalarFunctionInput {
         arguments: vec![entries],
         function_context: input.function_context,
-    })?;
-    cast_map_value_nullability(expr, schema, value_contains_null)
+    })
 }
 
 fn map_entries(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let map = input.arguments.one()?;
     Ok(ScalarUDF::from(MapEntries::new()).call(vec![map]))
-}
-
-fn map_values(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let schema = input.function_context.schema;
-    let map = input.arguments.one()?;
-    let value_contains_null = map_value_contains_null(&map.get_type(schema.as_ref())?);
-    let map = cast_map_value_nullability(map, schema, true)?;
-    let expr = expr_fn::map_values(map);
-    cast_list_value_nullability(expr, schema, value_contains_null)
-}
-
-fn map_value_contains_null(data_type: &DataType) -> bool {
-    let DataType::Map(entries, _) = data_type else {
-        return true;
-    };
-    let DataType::Struct(fields) = entries.data_type() else {
-        return true;
-    };
-    fields
-        .get(1)
-        .map(|field| field.is_nullable())
-        .unwrap_or(true)
-}
-
-fn map_entries_value_contains_null(data_type: &DataType) -> bool {
-    let (DataType::List(field) | DataType::LargeList(field)) = data_type else {
-        return true;
-    };
-    let DataType::Struct(fields) = field.data_type() else {
-        return true;
-    };
-    fields
-        .get(1)
-        .map(|field| field.is_nullable())
-        .unwrap_or(true)
-}
-
-fn cast_list_value_nullability(
-    expr: expr::Expr,
-    schema: &datafusion_common::DFSchemaRef,
-    nullable: bool,
-) -> PlanResult<expr::Expr> {
-    let data_type = expr.get_type(schema.as_ref())?;
-    let target_type = match data_type {
-        DataType::List(field) if field.is_nullable() != nullable => {
-            DataType::List(with_nullable(&field, nullable))
-        }
-        DataType::LargeList(field) if field.is_nullable() != nullable => {
-            DataType::LargeList(with_nullable(&field, nullable))
-        }
-        _ => return Ok(expr),
-    };
-    Ok(cast(expr, target_type))
-}
-
-fn cast_map_entries_value_nullability(
-    expr: expr::Expr,
-    schema: &datafusion_common::DFSchemaRef,
-    nullable: bool,
-) -> PlanResult<expr::Expr> {
-    let data_type = expr.get_type(schema.as_ref())?;
-    let (target_type, changed) = match data_type {
-        DataType::List(field) => {
-            let target_field = cast_map_entry_field_value_nullability(&field, nullable)?;
-            let changed = !Arc::ptr_eq(&field, &target_field);
-            (DataType::List(target_field), changed)
-        }
-        DataType::LargeList(field) => {
-            let target_field = cast_map_entry_field_value_nullability(&field, nullable)?;
-            let changed = !Arc::ptr_eq(&field, &target_field);
-            (DataType::LargeList(target_field), changed)
-        }
-        _ => return Ok(expr),
-    };
-    if changed {
-        Ok(cast(expr, target_type))
-    } else {
-        Ok(expr)
-    }
-}
-
-fn cast_map_entry_field_value_nullability(
-    field: &FieldRef,
-    nullable: bool,
-) -> PlanResult<FieldRef> {
-    let DataType::Struct(fields) = field.data_type() else {
-        return Ok(field.clone());
-    };
-    let fields_vec = fields.iter().collect::<Vec<_>>();
-    let [key_field, value_field] = fields_vec.as_slice() else {
-        return Ok(field.clone());
-    };
-    if value_field.is_nullable() == nullable {
-        return Ok(field.clone());
-    }
-    Ok(Arc::new(field.as_ref().clone().with_data_type(
-        DataType::Struct(vec![(*key_field).clone(), with_nullable(value_field, nullable)].into()),
-    )))
-}
-
-fn cast_map_value_nullability(
-    expr: expr::Expr,
-    schema: &datafusion_common::DFSchemaRef,
-    value_contains_null: bool,
-) -> PlanResult<expr::Expr> {
-    let data_type = expr.get_type(schema.as_ref())?;
-    let DataType::Map(entries_field, keys_sorted) = data_type else {
-        return Ok(expr);
-    };
-    let DataType::Struct(fields) = entries_field.data_type() else {
-        return Ok(expr);
-    };
-    let fields_vec = fields.iter().collect::<Vec<_>>();
-    let [key_field, value_field] = fields_vec.as_slice() else {
-        return Ok(expr);
-    };
-    if value_field.is_nullable() == value_contains_null {
-        return Ok(expr);
-    }
-    let fields = Fields::from(vec![
-        (*key_field).clone(),
-        with_nullable(value_field, value_contains_null),
-    ]);
-    let entries_field = Arc::new(
-        entries_field
-            .as_ref()
-            .clone()
-            .with_data_type(DataType::Struct(fields)),
-    );
-    Ok(cast(expr, DataType::Map(entries_field, keys_sorted)))
-}
-
-fn with_nullable(field: &FieldRef, nullable: bool) -> FieldRef {
-    Arc::new(field.as_ref().clone().with_nullable(nullable))
 }
 
 fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -397,7 +245,7 @@ pub(super) fn list_built_in_map_functions() -> Vec<(&'static str, ScalarFunction
         ("map_from_arrays", F::custom(map_from_arrays)),
         ("map_from_entries", F::custom(map_from_entries)),
         ("map_keys", F::unary(expr_fn::map_keys)),
-        ("map_values", F::custom(map_values)),
+        ("map_values", F::unary(expr_fn::map_values)),
         ("str_to_map", F::custom(str_to_map)),
     ]
 }

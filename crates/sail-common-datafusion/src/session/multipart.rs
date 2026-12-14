@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use datafusion_common::Result;
 use object_store::multipart::MultipartStore;
+use object_store::path::Path;
 use url::Url;
 
 use crate::extension::SessionExtension;
 
-type Resolver = dyn Fn(&Url) -> Result<Option<Arc<dyn MultipartStore>>> + Send + Sync;
+type Resolver = dyn Fn(&Url, &Path) -> Result<Option<Arc<dyn MultipartStore>>> + Send + Sync;
 
 /// Gives the multipart upload interface of the object stores of the session.
 ///
@@ -27,6 +28,18 @@ impl MultipartStoreProvider {
     pub fn new(
         resolver: impl Fn(&Url) -> Result<Option<Arc<dyn MultipartStore>>> + Send + Sync + 'static,
     ) -> Self {
+        Self::new_for_path(move |url, _| resolver(url))
+    }
+
+    /// Creates the provider from a function that returns the multipart upload
+    /// interface of the object store for a URL and object path, or [`None`] if
+    /// the object store has no such interface.
+    pub fn new_for_path(
+        resolver: impl Fn(&Url, &Path) -> Result<Option<Arc<dyn MultipartStore>>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         Self {
             resolver: Box::new(resolver),
         }
@@ -35,7 +48,17 @@ impl MultipartStoreProvider {
     /// Returns the multipart upload interface of the object store for the URL,
     /// or [`None`] if the object store has no such interface.
     pub fn multipart_store(&self, url: &Url) -> Result<Option<Arc<dyn MultipartStore>>> {
-        (self.resolver)(url)
+        self.multipart_store_for_path(url, &Path::default())
+    }
+
+    /// Returns the multipart upload interface of the object store for the URL
+    /// and object path, or [`None`] if the object store has no such interface.
+    pub fn multipart_store_for_path(
+        &self,
+        url: &Url,
+        path: &Path,
+    ) -> Result<Option<Arc<dyn MultipartStore>>> {
+        (self.resolver)(url, path)
     }
 }
 

@@ -34,6 +34,19 @@ pub enum SaveMode {
     Ignore,
 }
 
+/// Explicit overwrite scope for [`DeltaOperation::Write`] when `mode == SaveMode::Overwrite`.
+///
+/// Decouples overwrite semantics (row-tracking preservation, enablement safety, clustering
+/// resets) from whether a human-readable SQL `predicate` string happened to be captured.
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WriteOverwriteScope {
+    /// Unconditionally replaces the entire table (`INSERT OVERWRITE`, `df.write.mode("overwrite")`).
+    FullTable,
+    /// Replaces only a subset of rows (`replaceWhere`, `DataFrameWriterV2.overwrite(condition)`).
+    Partial,
+}
+
 impl std::str::FromStr for SaveMode {
     type Err = DeltaTableError;
 
@@ -59,8 +72,16 @@ pub enum DeltaOperation {
         source_version: i64,
         is_shallow: bool,
     },
+    #[serde(rename_all = "camelCase")]
+    Convert {
+        num_files: i64,
+        partition_by: Vec<String>,
+        collect_stats: bool,
+    },
     Optimize {
         predicate: Option<String>,
+        #[serde(default)]
+        cluster_by: Vec<String>,
     },
     VacuumStart {
         retention_check_enabled: bool,
@@ -97,6 +118,8 @@ pub enum DeltaOperation {
         partition_by: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         predicate: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overwrite_scope: Option<WriteOverwriteScope>,
     },
     Delete {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,12 +169,18 @@ pub enum DeltaOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         position: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
+    ClusterBy {
+        old_clustering_columns: Vec<String>,
+        new_clustering_columns: Vec<String>,
+    },
 }
 
 impl DeltaOperation {
     pub fn name(&self) -> &str {
         match self {
             Self::Clone { .. } => "CLONE",
+            Self::Convert { .. } => "CONVERT",
             Self::Optimize { .. } => "OPTIMIZE",
             Self::VacuumStart { .. } => "VACUUM START",
             Self::VacuumEnd { .. } => "VACUUM END",
@@ -176,6 +205,7 @@ impl DeltaOperation {
             Self::DropConstraint { .. } => "DROP CONSTRAINT",
             Self::UnsetTableProperties { .. } => "UNSET TBLPROPERTIES",
             Self::AlterColumn { .. } => "CHANGE COLUMN",
+            Self::ClusterBy { .. } => "CLUSTER BY",
         }
     }
 
@@ -209,14 +239,26 @@ impl DeltaOperation {
                 insert_opt(&mut parameters, "sourceVersion", Some(source_version));
                 insert_opt(&mut parameters, "isShallow", Some(is_shallow));
             }
-            Self::Optimize { predicate } => {
+            Self::Convert {
+                num_files,
+                partition_by,
+                collect_stats,
+            } => {
+                insert_opt(&mut parameters, "numFiles", Some(num_files));
+                insert_json(&mut parameters, "partitionedBy", partition_by)?;
+                insert_opt(&mut parameters, "collectStats", Some(collect_stats));
+            }
+            Self::Optimize {
+                predicate,
+                cluster_by,
+            } => {
                 insert_json(
                     &mut parameters,
                     "predicate",
                     &predicate.iter().collect::<Vec<_>>(),
                 )?;
                 insert_json(&mut parameters, "zOrderBy", &Vec::<String>::new())?;
-                insert_json(&mut parameters, "clusterBy", &Vec::<String>::new())?;
+                insert_json(&mut parameters, "clusterBy", cluster_by)?;
                 insert_opt(&mut parameters, "auto", Some(false));
             }
             Self::VacuumStart {
@@ -277,6 +319,7 @@ impl DeltaOperation {
                 mode,
                 partition_by,
                 predicate,
+                overwrite_scope: _,
             } => {
                 parameters.insert("mode".to_string(), format!("{mode:?}"));
                 if let Some(partition_by) = partition_by {
@@ -335,6 +378,21 @@ impl DeltaOperation {
                 insert_json(&mut parameters, "column", column)?;
                 insert_opt(&mut parameters, "position", position.as_deref());
             }
+            Self::ClusterBy {
+                old_clustering_columns,
+                new_clustering_columns,
+            } => {
+                insert_json(
+                    &mut parameters,
+                    "oldClusteringColumns",
+                    old_clustering_columns,
+                )?;
+                insert_json(
+                    &mut parameters,
+                    "newClusteringColumns",
+                    new_clustering_columns,
+                )?;
+            }
         }
 
         Ok(parameters)
@@ -349,8 +407,38 @@ impl DeltaOperation {
         })
     }
 
+    /// Whether this operation replaces an existing table (`REPLACE TABLE` / `CREATE OR REPLACE TABLE`).
+    pub fn is_table_replace(&self) -> bool {
+        matches!(
+            self,
+            Self::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            }
+        )
+    }
+
+    /// Whether this operation unconditionally overwrites the entire table
+    /// (e.g., `INSERT OVERWRITE` or `df.write.mode("overwrite")`).
+    pub fn is_unconditional_overwrite(&self) -> bool {
+        matches!(
+            self,
+            Self::Write {
+                mode: SaveMode::Overwrite,
+                overwrite_scope: Some(WriteOverwriteScope::FullTable),
+                ..
+            }
+        )
+    }
+
     pub fn changes_data(&self) -> bool {
-        !matches!(self, Self::FileSystemCheck {})
+        !matches!(
+            self,
+            Self::FileSystemCheck {}
+                | Self::Optimize { .. }
+                | Self::VacuumStart { .. }
+                | Self::VacuumEnd {}
+        )
     }
 
     pub fn get_commit_info(&self) -> CommitInfo {
@@ -376,7 +464,6 @@ impl DeltaOperation {
         match self {
             Self::Write { predicate, .. } => predicate.clone(),
             Self::Delete { predicate, .. } => predicate.clone(),
-            Self::Update { predicate, .. } => predicate.clone(),
             Self::Merge { predicate, .. } => predicate.clone(),
             _ => None,
         }
@@ -384,10 +471,21 @@ impl DeltaOperation {
 
     pub fn read_whole_table(&self) -> bool {
         match self {
-            Self::Clone { .. } | Self::Truncate {} | Self::DynamicPartitionOverwrite { .. } => true,
-            // UPDATE predicates are not yet evaluated against concurrent file additions, so
-            // conservatively retain the full read set until predicate conflict checks are wired.
-            Self::Update { .. } => true,
+            Self::Clone { .. }
+            | Self::Truncate {}
+            | Self::Restore { .. }
+            | Self::DynamicPartitionOverwrite { .. }
+            | Self::AddConstraint { .. }
+            | Self::Update { .. }
+            | Self::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            } => true,
+            Self::Write {
+                mode: SaveMode::Overwrite,
+                predicate,
+                ..
+            } if predicate.is_none() => true,
             Self::Delete { predicate } if predicate.is_none() => true,
             Self::Merge { predicate, .. } if predicate.is_none() => true,
             _ => false,

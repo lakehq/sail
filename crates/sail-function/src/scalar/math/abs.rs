@@ -9,7 +9,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{
     DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
-    DurationSecondType, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
+    DurationSecondType, FieldRef, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
     IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType, TimeUnit,
 };
 use datafusion::functions::math::expr_fn::abs;
@@ -18,8 +18,9 @@ use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
-    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
@@ -62,17 +63,37 @@ impl ScalarUDFImpl for Abs {
         true
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if arg_types[0].is_numeric()
-            || arg_types[0].is_null()
-            || matches!(arg_types[0], DataType::Interval(_) | DataType::Duration(_))
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
+            return Err(invalid_arg_count_exec_err(
+                "abs",
+                (1, 1),
+                args.arg_fields.len(),
+            ));
+        };
+        if arg.data_type().is_numeric()
+            || arg.data_type().is_null()
+            || matches!(
+                arg.data_type(),
+                DataType::Interval(_) | DataType::Duration(_)
+            )
         {
-            Ok(arg_types[0].clone())
+            Ok(Arc::new(field_with_type_metadata(
+                self.name(),
+                arg,
+                arg.is_nullable() || arg.data_type().is_null(),
+            )))
         } else {
             Err(unsupported_data_type_exec_err(
                 "abs",
                 "Numeric, Interval, or Duration type",
-                &arg_types[0],
+                arg.data_type(),
             ))
         }
     }

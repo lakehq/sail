@@ -47,7 +47,33 @@ impl ScalarUDFImpl for ToBinary {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Binary)
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let nullable = match (args.arg_fields, args.scalar_arguments) {
+            (
+                [arg0, _],
+                [
+                    _,
+                    Some(
+                        ScalarValue::Utf8(Some(format))
+                        | ScalarValue::LargeUtf8(Some(format))
+                        | ScalarValue::Utf8View(Some(format)),
+                    ),
+                ],
+            ) if format.trim().eq_ignore_ascii_case("base64") => {
+                arg0.is_nullable() || arg0.data_type().is_null()
+            }
+            _ => true,
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Binary,
+            nullable,
+        )))
     }
 
     // This will only be called by TryToBinary

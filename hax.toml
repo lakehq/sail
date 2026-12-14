@@ -1,0 +1,12 @@
+# The shared Lake project at the repository root owns the project files.
+project-files = false
+
+[tools]
+aeneas = "build-2b9e3ea"
+charon = "nightly-2026.10.31"
+
+[scenario.common-utils]
+backend = "lean"
+package = "sail-common"
+include = ["sail_common::utils::datetime::civil_from_days"]
+output-dir = "../../lean/scenarios/common-utils"

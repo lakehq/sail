@@ -772,7 +772,7 @@ impl<'a> SnapshotProducer<'a> {
             .added_delete_files
             .iter()
             .filter(|file| file.is_deletion_vector())
-            .filter_map(|file| file.referenced_data_file.as_ref())
+            .filter_map(|file| file.referenced_data_file.as_deref())
             .collect::<HashSet<_>>();
         let mut output = Vec::new();
         let mut removed = RemovedPositionDeletes::default();
@@ -789,7 +789,7 @@ impl<'a> SnapshotProducer<'a> {
             let removes = |file: &DataFile| {
                 remove_all
                     || (file.content == crate::spec::DataContentType::PositionDeletes
-                        && file.referenced_data_file.as_ref().is_some_and(|path| {
+                        && crate::spec::delete_index::referenced_path(file).is_some_and(|path| {
                             replaced.contains(path) || removed_data_file_paths.contains(path)
                         }))
             };
@@ -2318,6 +2318,21 @@ mod tests {
             let mut targeted = delete_file("data/targeted.parquet", 0);
             targeted.referenced_data_file = Some("data/remove.parquet".to_string());
             writer.add(targeted);
+            let mut bounded_targeted = delete_file("data/bounded_targeted.parquet", 0);
+            bounded_targeted.referenced_data_file = None;
+            let bound = crate::spec::Datum::new(
+                crate::spec::types::PrimitiveType::String,
+                crate::spec::types::values::PrimitiveLiteral::String(
+                    "data/remove.parquet".to_string(),
+                ),
+            );
+            bounded_targeted
+                .lower_bounds
+                .insert(crate::spec::manifest::DELETE_FILE_PATH_ID, bound.clone());
+            bounded_targeted
+                .upper_bounds
+                .insert(crate::spec::manifest::DELETE_FILE_PATH_ID, bound);
+            writer.add(bounded_targeted);
             let mut generic = delete_file("data/generic.parquet", 0);
             generic.referenced_data_file = None;
             writer.add(generic.clone());
@@ -2344,16 +2359,17 @@ mod tests {
                 .await
                 .expect("prune selected deletes");
             assert_eq!(removed.deletion_vectors, 1);
-            assert_eq!(removed.position_delete_files, 1);
+            assert_eq!(removed.position_delete_files, 2);
             assert_eq!(removed.equality_delete_files, 0);
             let manifest = crate::io::load_manifest(&store_ctx, &rewritten[0].manifest_path)
                 .await
                 .expect("rewritten manifest");
             let entries = manifest.entries();
-            assert_eq!(entries.len(), 5);
+            assert_eq!(entries.len(), 6);
             for entry in entries {
                 let file = &entry.data_file;
-                let removed = file.referenced_data_file.as_deref() == Some("data/remove.parquet");
+                let removed =
+                    crate::spec::delete_index::referenced_path(file) == Some("data/remove.parquet");
                 assert_eq!(
                     entry.status,
                     if removed {

@@ -13,7 +13,9 @@ use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use indexmap::{IndexMap, IndexSet};
 use log::{debug, warn};
 use sail_common::actor::ActorContext;
+use sail_common_datafusion::catalog::{TableAccessCleanup, TableAccessCleanupGuard};
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::session::job::extract_access_cleanups;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::listing::commit::{AbortedWriteCleanup, FileWriteCommitExec};
 use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
@@ -59,7 +61,14 @@ impl JobScheduler {
         ctx: &mut ActorContext<DriverActor>,
         plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
+        mut access_cleanups: Vec<TableAccessCleanup>,
     ) -> ExecutionResult<(JobId, SendableRecordBatchStream)> {
+        let mut cleanup_guard = TableAccessCleanupGuard::new(access_cleanups.clone());
+        let (plan, extracted_cleanups) = extract_access_cleanups(plan)?;
+        if !extracted_cleanups.is_empty() {
+            cleanup_guard.extend(extracted_cleanups.clone());
+            access_cleanups.extend(extracted_cleanups);
+        }
         let job_id = self.next_job_id()?;
 
         debug!(
@@ -75,10 +84,17 @@ impl JobScheduler {
         debug!("job {job_id} job graph \n{graph}");
         let (context, abort_cleanups) = Self::register_abort_cleanups(&graph, &context)?;
 
-        let (output, stream) =
-            build_job_output(ctx, job_id, graph.schema().clone(), self.shutdown.clone());
+        let (output, stream) = build_job_output(
+            ctx,
+            job_id,
+            graph.schema().clone(),
+            self.shutdown.clone(),
+            access_cleanups.clone(),
+        );
         let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
         descriptor.abort_cleanups = abort_cleanups;
+        descriptor.access_cleanups = access_cleanups;
+        cleanup_guard.defuse();
         self.jobs.insert(job_id, descriptor);
 
         if let Some(job) = self.jobs.get(&job_id) {
@@ -115,14 +131,16 @@ impl JobScheduler {
         stage_idx: usize,
         input: &Arc<dyn ExecutionPlan>,
     ) -> bool {
-        let stage = &graph.stages()[stage_idx];
+        let Some(stage) = graph.stages().get(stage_idx) else {
+            return false;
+        };
         let mut persisted = false;
         let _ = input.apply(|node| {
             if let Some(placeholder) = node.downcast_ref::<StageInputExec<usize>>()
                 && let Some(input) = stage.inputs.get(*placeholder.input())
                 && let Some(producer) = graph.stages().get(input.stage)
                 && (!matches!(producer.mode, OutputMode::Pipelined)
-                    || graph.reads_after_range_split_points(input.stage, stage_idx))
+                    || graph.reads_after_phase_cut(input.stage, stage_idx))
             {
                 persisted = true;
                 return Ok(TreeNodeRecursion::Stop);
@@ -291,6 +309,7 @@ impl JobScheduler {
             .iter()
             .any(|x| matches!(x.state, TaskRegionState::Failed))
         {
+            job.run_access_cleanups();
             let cause = Self::infer_job_failure_cause(job);
             if let JobState::Running { output, .. } = &job.state {
                 actions.push(JobAction::FailJobOutput {
@@ -320,6 +339,7 @@ impl JobScheduler {
             .iter()
             .all(|x| matches!(x.state, TaskRegionState::Succeeded))
         {
+            job.run_access_cleanups();
             // This drops `JobOutputManager` in the job state,
             // so that `JobOutputStream` turns to the draining state as well.
             job.state = JobState::Draining;
@@ -418,6 +438,7 @@ impl JobScheduler {
             }
         };
         let mut actions = vec![];
+        job.run_access_cleanups();
         if let JobState::Running { output, .. } = &job.state {
             actions.push(JobAction::FailJobOutput {
                 handle: output.handle(),
@@ -882,6 +903,7 @@ impl JobScheduler {
             warn!("job {job_id} not found");
             return vec![];
         };
+        job.run_access_cleanups();
         let abort_cleanups = if outcome != JobOutputOutcome::Completed {
             job.aborted = true;
             job.abort_cleanups
@@ -998,7 +1020,14 @@ impl JobScheduler {
             .iter()
             .map(|input| TaskInputBuilder::try_new(job, key, input, assignments)?.build())
             .collect::<ExecutionResult<Vec<_>>>()?;
-        let output = TaskOutputBuilder::new(job, key, stage, self.codec.as_ref()).build()?;
+        let output = TaskOutputBuilder::new(
+            job,
+            key,
+            stage,
+            self.codec.as_ref(),
+            self.options.task_max_attempts,
+        )
+        .build()?;
         let definition = TaskDefinition {
             plan: Arc::from(plan),
             inputs,
@@ -1008,6 +1037,11 @@ impl JobScheduler {
     }
 
     pub fn stop(&mut self) {
+        // Run table access cleanups before signaling shutdown so paused consumers
+        // observe cleanups completed before receiving cancellation.
+        for job in self.jobs.values_mut() {
+            job.run_access_cleanups();
+        }
         // Release remote task streams even when their consumer has stopped reading.
         self.shutdown.cancel();
         let event_reporter = self.event_reporter.clone();
@@ -1330,6 +1364,7 @@ struct TaskOutputBuilder<'a> {
     key: &'a TaskKey,
     stage: &'a Stage,
     codec: &'a dyn PhysicalExtensionCodec,
+    task_max_attempts: usize,
 }
 
 impl<'a> TaskOutputBuilder<'a> {
@@ -1338,12 +1373,14 @@ impl<'a> TaskOutputBuilder<'a> {
         key: &'a TaskKey,
         stage: &'a Stage,
         codec: &'a dyn PhysicalExtensionCodec,
+        task_max_attempts: usize,
     ) -> Self {
         Self {
             job,
             key,
             stage,
             codec,
+            task_max_attempts,
         }
     }
 
@@ -1392,7 +1429,10 @@ impl<'a> TaskOutputBuilder<'a> {
         };
         let locator = match self.stage.mode {
             OutputMode::Pipelined => TaskOutputLocator::Pipelined {
-                replicas: self.job.graph.replicas(self.key.stage),
+                replicas: self
+                    .job
+                    .graph
+                    .replicas_with_max_attempts(self.key.stage, self.task_max_attempts)?,
                 bounded: self.job.graph.bounded_output(self.key.stage),
             },
             OutputMode::Blocking => TaskOutputLocator::Blocking,
@@ -1478,15 +1518,15 @@ pub(super) mod tests {
         Ok(global_system_event_reporter().ok_or("missing event reporter")?)
     }
 
+    pub(crate) type TestDriverArgs = (
+        crate::driver::DriverOptions,
+        crate::driver::DriverComponents,
+        std::sync::Arc<std::sync::OnceLock<std::sync::Arc<sail_object_store::VendedObjectStores>>>,
+    );
+
     pub(crate) fn test_driver_args(
         session_id: &str,
-    ) -> Result<
-        (
-            crate::driver::DriverOptions,
-            crate::driver::DriverComponents,
-        ),
-        Box<dyn std::error::Error>,
-    > {
+    ) -> Result<TestDriverArgs, Box<dyn std::error::Error>> {
         use datafusion::prelude::SessionContext;
         use sail_common::config::{AppConfig, SystemCatalogStore};
         use sail_common::runtime::RuntimeHandle;
@@ -1511,7 +1551,11 @@ pub(super) mod tests {
             worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
             event_reporter: reporter,
         };
-        Ok((options, components))
+        Ok((
+            options,
+            components,
+            std::sync::Arc::new(std::sync::OnceLock::new()),
+        ))
     }
 
     #[tokio::test]
@@ -1585,6 +1629,7 @@ pub(super) mod tests {
                 worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
                 event_reporter: reporter,
             },
+            std::sync::Arc::new(std::sync::OnceLock::new()),
         ));
         let mut ctx = ActorContext::new(&driver);
         let input = Arc::new(CoalescePartitionsExec::new(
@@ -1597,7 +1642,7 @@ pub(super) mod tests {
             SnapshotUpdateKind::FastAppend,
         ));
         let (job_id, _output) =
-            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()))?;
+            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()), Vec::new())?;
         scheduler.refresh_job(job_id);
         let original = TaskKey {
             job_id,
@@ -1713,6 +1758,7 @@ pub(super) mod tests {
                 worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
                 event_reporter: reporter,
             },
+            std::sync::Arc::new(std::sync::OnceLock::new()),
         ));
         let mut ctx = ActorContext::new(&driver);
 
@@ -1725,7 +1771,7 @@ pub(super) mod tests {
             Partitioning::RoundRobinBatch(2),
         )?);
         let (job_id, _output) =
-            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()))?;
+            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()), Vec::new())?;
         scheduler.refresh_job(job_id);
         let key = |stage, partition, attempt| TaskKey {
             job_id,
@@ -1833,6 +1879,7 @@ pub(super) mod tests {
                 worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
                 event_reporter: reporter,
             },
+            std::sync::Arc::new(std::sync::OnceLock::new()),
         ));
         let mut ctx = ActorContext::new(&driver);
 
@@ -1851,7 +1898,7 @@ pub(super) mod tests {
         let ordering = [PhysicalSortExpr::new_default(col("k", &schema)?)].into();
         let plan = Arc::new(RangeRepartitionExec::try_new(input()?, sample, ordering)?);
         let (job_id, _output) =
-            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()))?;
+            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()), Vec::new())?;
         let (split_points, writer) = {
             let graph = &scheduler.jobs[&job_id].graph;
             (
@@ -1925,7 +1972,7 @@ pub(super) mod tests {
         };
         let plan = range(range(input()?)?)?;
         let (job_id, _output) =
-            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()))?;
+            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()), Vec::new())?;
         let shuffles = scheduler.jobs[&job_id].graph.range_shuffles().len();
         let mut resolved = 0;
         for _ in 0..100 {
@@ -2079,7 +2126,7 @@ pub(super) mod tests {
                 attempt: 0,
             };
             let output =
-                TaskOutputBuilder::new(&job, &key, stage, &RemoteExecutionCodec).build()?;
+                TaskOutputBuilder::new(&job, &key, stage, &RemoteExecutionCodec, 1).build()?;
             // The first stage is read by the second stage, which is read by the driver.
             // The tasks that produce the result of the job never wait for the client.
             assert!(matches!(
@@ -2330,6 +2377,7 @@ pub(super) mod tests {
                 worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
                 event_reporter: reporter,
             },
+            std::sync::Arc::new(std::sync::OnceLock::new()),
         ));
         let mut ctx = ActorContext::new(&driver);
 
@@ -2341,7 +2389,7 @@ pub(super) mod tests {
         let sort = SortExec::new(ordering.clone(), input).with_preserve_partitioning(true);
         let plan = Arc::new(SortPreservingMergeExec::new(ordering, Arc::new(sort)));
         let (job_id, _output) =
-            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()))?;
+            scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()), Vec::new())?;
         scheduler.refresh_job(job_id);
         let key = TaskKey {
             job_id,
@@ -2596,13 +2644,14 @@ pub(super) mod tests {
         use crate::driver::job_scheduler::JobSchedulerOptions;
         use crate::driver::output::JobOutputOutcome;
 
-        let (options, components) = test_driver_args("aborted-write-cleanup")?;
+        let (options, components, vended_object_stores) =
+            test_driver_args("aborted-write-cleanup")?;
         let mut scheduler = JobScheduler::new(
             JobSchedulerOptions::from(&options),
             components.event_reporter.clone(),
         );
         let mut system = ActorSystem::new();
-        let driver = system.spawn::<DriverActor>((options, components));
+        let driver = system.spawn::<DriverActor>((options, components, vended_object_stores));
         let mut ctx = ActorContext::new(&driver);
 
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2621,7 +2670,8 @@ pub(super) mod tests {
                 table_path.clone(),
                 write_id,
             ));
-            let (job_id, _output) = scheduler.accept_job(ctx, plan, session.task_ctx())?;
+            let (job_id, _output) =
+                scheduler.accept_job(ctx, plan, session.task_ctx(), Vec::new())?;
             Ok::<_, Box<dyn std::error::Error>>((job_id, write_id))
         };
         let stage_object = |write_id: Uuid| {
@@ -2791,7 +2841,11 @@ pub(super) mod tests {
                 components.event_reporter.clone(),
             );
             let mut system = ActorSystem::new();
-            let driver = system.spawn::<DriverActor>((options, components));
+            let driver = system.spawn::<DriverActor>((
+                options,
+                components,
+                std::sync::Arc::new(std::sync::OnceLock::new()),
+            ));
             let mut ctx = ActorContext::new(&driver);
 
             let write_id = Uuid::new_v4();
@@ -2820,7 +2874,8 @@ pub(super) mod tests {
                 write_id,
             ));
 
-            let (job_id, _output) = scheduler.accept_job(&mut ctx, plan, session.task_ctx())?;
+            let (job_id, _output) =
+                scheduler.accept_job(&mut ctx, plan, session.task_ctx(), Vec::new())?;
             let job = scheduler
                 .jobs
                 .get(&job_id)

@@ -5,6 +5,77 @@ next: false
 
 # Changelog
 
+## 0.8.0
+
+_December 8, 2026_
+
+- Added support for Spark 4.3 and aligned the built-in function catalog with Spark 4.3 ([#2976](https://github.com/lakehq/sail/pull/2976), [#2978](https://github.com/lakehq/sail/pull/2978), and [#3140](https://github.com/lakehq/sail/pull/3140)).
+- Improved Delta Lake integration ([#2893](https://github.com/lakehq/sail/pull/2893), [#2894](https://github.com/lakehq/sail/pull/2894), [#2895](https://github.com/lakehq/sail/pull/2895), [#2896](https://github.com/lakehq/sail/pull/2896), [#2919](https://github.com/lakehq/sail/pull/2919), [#2989](https://github.com/lakehq/sail/pull/2989), [#3003](https://github.com/lakehq/sail/pull/3003), [#3025](https://github.com/lakehq/sail/pull/3025), [#3052](https://github.com/lakehq/sail/pull/3052), [#3068](https://github.com/lakehq/sail/pull/3068), [#3080](https://github.com/lakehq/sail/pull/3080), [#3095](https://github.com/lakehq/sail/pull/3095), [#3132](https://github.com/lakehq/sail/pull/3132), [#3137](https://github.com/lakehq/sail/pull/3137), [#3152](https://github.com/lakehq/sail/pull/3152), [#3154](https://github.com/lakehq/sail/pull/3154), and [#3204](https://github.com/lakehq/sail/pull/3204)).
+- Improved Iceberg integration ([#2897](https://github.com/lakehq/sail/pull/2897), [#2898](https://github.com/lakehq/sail/pull/2898), [#2905](https://github.com/lakehq/sail/pull/2905), [#2916](https://github.com/lakehq/sail/pull/2916), [#2933](https://github.com/lakehq/sail/pull/2933), [#2968](https://github.com/lakehq/sail/pull/2968), [#2969](https://github.com/lakehq/sail/pull/2969), [#2981](https://github.com/lakehq/sail/pull/2981), [#3018](https://github.com/lakehq/sail/pull/3018), [#3021](https://github.com/lakehq/sail/pull/3021), [#3046](https://github.com/lakehq/sail/pull/3046), [#3068](https://github.com/lakehq/sail/pull/3068), [#3096](https://github.com/lakehq/sail/pull/3096), [#3104](https://github.com/lakehq/sail/pull/3104), [#3106](https://github.com/lakehq/sail/pull/3106), [#3115](https://github.com/lakehq/sail/pull/3115), [#3116](https://github.com/lakehq/sail/pull/3116), [#3129](https://github.com/lakehq/sail/pull/3129), [#3150](https://github.com/lakehq/sail/pull/3150), [#3151](https://github.com/lakehq/sail/pull/3151), [#3153](https://github.com/lakehq/sail/pull/3153), [#3154](https://github.com/lakehq/sail/pull/3154), [#3182](https://github.com/lakehq/sail/pull/3182), [#3190](https://github.com/lakehq/sail/pull/3190), [#3191](https://github.com/lakehq/sail/pull/3191), [#3192](https://github.com/lakehq/sail/pull/3192), and [#3239](https://github.com/lakehq/sail/pull/3239)).
+- Improved Iceberg REST catalog support, including basic and SigV4 authentication and configurable access delegation headers ([#2920](https://github.com/lakehq/sail/pull/2920), [#2922](https://github.com/lakehq/sail/pull/2922), [#2972](https://github.com/lakehq/sail/pull/2972), [#3026](https://github.com/lakehq/sail/pull/3026), [#3071](https://github.com/lakehq/sail/pull/3071), [#3138](https://github.com/lakehq/sail/pull/3138), and [#3166](https://github.com/lakehq/sail/pull/3166)).
+- Improved AWS Glue catalog support for views, partitioned datasets, and Spark compatibility ([#2977](https://github.com/lakehq/sail/pull/2977), [#3099](https://github.com/lakehq/sail/pull/3099), [#3213](https://github.com/lakehq/sail/pull/3213), and [#3247](https://github.com/lakehq/sail/pull/3247)).
+- Added support for forwarding table rename requests in the OneLake catalog ([#3011](https://github.com/lakehq/sail/pull/3011)).
+- Fixed an issue with object name quoting for Unity Catalog ([#3041](https://github.com/lakehq/sail/pull/3041)).
+- Added support for the `Catalog.getFunction()` method in the Spark API ([#3178](https://github.com/lakehq/sail/pull/3178)).
+- Added support for persisting table comments in `CREATE TABLE AS SELECT` ([#3051](https://github.com/lakehq/sail/pull/3051)).
+- Fixed an issue where a catalog table could be loaded more than once within a query ([#3093](https://github.com/lakehq/sail/pull/3093)).
+- Fixed issues with file cache scoping and invalidating cached file listings on writes, `TRUNCATE TABLE`, and `DROP TABLE` ([#3068](https://github.com/lakehq/sail/pull/3068) and [#3206](https://github.com/lakehq/sail/pull/3206)).
+- Fixed an issue where catalog credentials could appear in debug output ([#2954](https://github.com/lakehq/sail/pull/2954)).
+- Added support for the following SQL functions ([#2907](https://github.com/lakehq/sail/pull/2907), [#3022](https://github.com/lakehq/sail/pull/3022), [#3091](https://github.com/lakehq/sail/pull/3091), and [#3094](https://github.com/lakehq/sail/pull/3094)):
+  - `from_base32`
+  - `jaro_winkler_similarity`
+  - `map_zip_with`
+  - `schema_of_xml`
+  - `time_from_micros`
+  - `time_from_millis`
+  - `time_from_seconds`
+  - `time_to_micros`
+  - `time_to_millis`
+  - `time_to_seconds`
+  - `to_base32`
+  - `zip_with`
+- Improved Spark compatibility for SQL expressions, SQL functions, and queries ([#2924](https://github.com/lakehq/sail/pull/2924), [#2925](https://github.com/lakehq/sail/pull/2925), [#2934](https://github.com/lakehq/sail/pull/2934), [#2948](https://github.com/lakehq/sail/pull/2948), [#2955](https://github.com/lakehq/sail/pull/2955), [#2956](https://github.com/lakehq/sail/pull/2956), [#2959](https://github.com/lakehq/sail/pull/2959), [#2962](https://github.com/lakehq/sail/pull/2962), [#2963](https://github.com/lakehq/sail/pull/2963), [#2965](https://github.com/lakehq/sail/pull/2965), [#2986](https://github.com/lakehq/sail/pull/2986), [#2993](https://github.com/lakehq/sail/pull/2993), [#3010](https://github.com/lakehq/sail/pull/3010), [#3019](https://github.com/lakehq/sail/pull/3019), [#3024](https://github.com/lakehq/sail/pull/3024), [#3029](https://github.com/lakehq/sail/pull/3029), [#3030](https://github.com/lakehq/sail/pull/3030), [#3031](https://github.com/lakehq/sail/pull/3031), [#3043](https://github.com/lakehq/sail/pull/3043), [#3085](https://github.com/lakehq/sail/pull/3085), [#3097](https://github.com/lakehq/sail/pull/3097), [#3121](https://github.com/lakehq/sail/pull/3121), [#3122](https://github.com/lakehq/sail/pull/3122), [#3127](https://github.com/lakehq/sail/pull/3127), [#3134](https://github.com/lakehq/sail/pull/3134), [#3143](https://github.com/lakehq/sail/pull/3143), [#3158](https://github.com/lakehq/sail/pull/3158), [#3160](https://github.com/lakehq/sail/pull/3160), [#3193](https://github.com/lakehq/sail/pull/3193), [#3194](https://github.com/lakehq/sail/pull/3194), [#3195](https://github.com/lakehq/sail/pull/3195), [#3200](https://github.com/lakehq/sail/pull/3200), [#3212](https://github.com/lakehq/sail/pull/3212), [#3214](https://github.com/lakehq/sail/pull/3214), and [#3221](https://github.com/lakehq/sail/pull/3221)).
+- Improved UUID handling using Arrow canonical extension metadata ([#2990](https://github.com/lakehq/sail/pull/2990)).
+- Improved data type handling across SQL functions, catalogs, and data sources ([#2992](https://github.com/lakehq/sail/pull/2992) and [#3016](https://github.com/lakehq/sail/pull/3016)).
+- Improved range repartitioning support for the `DataFrame.repartitionByRange()` method in the Spark DataFrame API ([#2953](https://github.com/lakehq/sail/pull/2953) and [#3105](https://github.com/lakehq/sail/pull/3105)).
+- Fixed an issue with reading the system time zone from the `TZ` environment variable ([#2921](https://github.com/lakehq/sail/pull/2921)).
+- Fixed an issue with restoring startup configuration values on `RESET` ([#3131](https://github.com/lakehq/sail/pull/3131)).
+- Enabled cost-based join reordering and the window top-N optimizer by default ([#3063](https://github.com/lakehq/sail/pull/3063) and [#3064](https://github.com/lakehq/sail/pull/3064)).
+- Added shared CTE evaluation, eliminated order-irrelevant sorts, and improved sharing of repeated scalar subqueries and catalog table sources ([#2912](https://github.com/lakehq/sail/pull/2912), [#2963](https://github.com/lakehq/sail/pull/2963), and [#2991](https://github.com/lakehq/sail/pull/2991)).
+- Improved join reordering, physical statistics estimation, and broadcast join selection ([#3172](https://github.com/lakehq/sail/pull/3172) and [#3225](https://github.com/lakehq/sail/pull/3225)).
+- Added support for the Python Kafka batch data source ([#2267](https://github.com/lakehq/sail/pull/2267)).
+- Fixed issues with preserving sliced array inputs to Python UDFs and releasing the GIL while Python data source readers send batches ([#2943](https://github.com/lakehq/sail/pull/2943) and [#3038](https://github.com/lakehq/sail/pull/3038)).
+- Improved file write commits and Parquet file writing, including one writer per partition, row-group sizing fixes, and Zstd compression optimizations ([#3092](https://github.com/lakehq/sail/pull/3092), [#3185](https://github.com/lakehq/sail/pull/3185), and [#3203](https://github.com/lakehq/sail/pull/3203)).
+- Improved Parquet configuration options, session setting handling for reading binary columns as strings, and metadata size hint handling across Parquet scans ([#2923](https://github.com/lakehq/sail/pull/2923), [#3065](https://github.com/lakehq/sail/pull/3065), and [#3117](https://github.com/lakehq/sail/pull/3117)).
+- Improved Hive partition path escaping, partition discovery, partition pruning, and schema merging and inference for file data sources ([#3088](https://github.com/lakehq/sail/pull/3088) and [#3198](https://github.com/lakehq/sail/pull/3198)).
+- Fixed handling of nullable file data against `NOT NULL` table schemas for file, Delta Lake, and Iceberg data sources ([#3136](https://github.com/lakehq/sail/pull/3136)).
+- Fixed an issue with preserving sort order before CSV and JSON writes in overwrite mode ([#3135](https://github.com/lakehq/sail/pull/3135)).
+- Fixed an issue with single-partition bounds in the JDBC data source ([#3086](https://github.com/lakehq/sail/pull/3086)).
+- Improved S3 bucket region discovery ([#3187](https://github.com/lakehq/sail/pull/3187)).
+- Fixed an issue with parsing root listing URLs ([#2914](https://github.com/lakehq/sail/pull/2914)).
+- Improved computation and IO isolation across Tokio runtimes ([#3120](https://github.com/lakehq/sail/pull/3120)).
+- Improved graceful shutdown for Sail servers and workers ([#3098](https://github.com/lakehq/sail/pull/3098)).
+- Fixed session scoping by user with server-generated session IDs ([#2913](https://github.com/lakehq/sail/pull/2913)).
+- Improved shuffle memory management, output buffering, per-worker shuffle fetching, and pipelined task stream handling ([#2999](https://github.com/lakehq/sail/pull/2999), [#3001](https://github.com/lakehq/sail/pull/3001), [#3035](https://github.com/lakehq/sail/pull/3035), [#3037](https://github.com/lakehq/sail/pull/3037), and [#3184](https://github.com/lakehq/sail/pull/3184)).
+- Fixed batch header encoding and connection reuse for the Celeborn shuffle backend ([#3028](https://github.com/lakehq/sail/pull/3028)).
+- Fixed issues with cluster control RPC buffering, worker session settings, task retries, local worker shutdown, and query semantics in cluster mode ([#3000](https://github.com/lakehq/sail/pull/3000), [#3117](https://github.com/lakehq/sail/pull/3117), [#3145](https://github.com/lakehq/sail/pull/3145), [#3229](https://github.com/lakehq/sail/pull/3229), and [#3248](https://github.com/lakehq/sail/pull/3248)).
+- Added per-exporter telemetry signal configuration and validation ([#3220](https://github.com/lakehq/sail/pull/3220) and [#3224](https://github.com/lakehq/sail/pull/3224)).
+- Fixed an issue with merging duplicate execution metrics before emitting ([#2970](https://github.com/lakehq/sail/pull/2970)).
+- Fixed an issue with loading system TLS root certificates for HTTPS OTLP exporters ([#3196](https://github.com/lakehq/sail/pull/3196)).
+- Upgraded DataFusion to 56.0.0 and Arrow to 60.2.0 ([#3103](https://github.com/lakehq/sail/pull/3103), [#3107](https://github.com/lakehq/sail/pull/3107), [#3114](https://github.com/lakehq/sail/pull/3114), and [#3143](https://github.com/lakehq/sail/pull/3143)).
+- Increased the Rust MSRV to 1.99.1 ([#3039](https://github.com/lakehq/sail/pull/3039)).
+
+### Breaking Changes
+
+- Most Python tests are no longer included in the release Python package, which now ships only sanity tests ([#2915](https://github.com/lakehq/sail/pull/2915)).
+- The `system.session.sessions` system table now stores a server-generated UUID in `session_id` and adds a `client_session_id` column for the client-provided session identifier ([#2913](https://github.com/lakehq/sail/pull/2913)).
+- Telemetry signal configuration was changed from `telemetry.export_traces`, `telemetry.export_metrics`, `telemetry.export_logs`, and `telemetry.exporter.system.enabled` to per-exporter lists via `telemetry.exporter.otlp.signals` and `telemetry.exporter.system.signals` ([#3220](https://github.com/lakehq/sail/pull/3220)).
+- The Parquet configuration options `parquet.write_batch_size`, `parquet.encoding`, `parquet.allow_single_file_parallelism`, `parquet.maximum_parallel_row_group_writers`, and `parquet.maximum_buffered_record_batches_per_stream` (and the corresponding Parquet data source options) were removed ([#3092](https://github.com/lakehq/sail/pull/3092)).
+
+### Contributors
+
+Huge thanks to [@FreakingMind](https://github.com/FreakingMind), [@zemin-piao](https://github.com/zemin-piao), [@jey1987-cmd](https://github.com/jey1987-cmd) (_first-time contributor_), [@Louis5oaks](https://github.com/Louis5oaks) (_first-time contributor_), [@chris762](https://github.com/chris762) (_first-time contributor_), [@whompratt](https://github.com/whompratt), [@kinolaev](https://github.com/kinolaev) (_first-time contributor_), [@s5dsn-eqee](https://github.com/s5dsn-eqee), [@maxvwa](https://github.com/maxvwa), [@twsl](https://github.com/twsl), [@iSparshP](https://github.com/iSparshP) (_first-time contributor_), [@Robin-Everaars](https://github.com/Robin-Everaars), [@nirmalpatel008](https://github.com/nirmalpatel008) (_first-time contributor_), [@djouallah](https://github.com/djouallah), and [@fallintoplace](https://github.com/fallintoplace) (_first-time contributor_) for your contributions!
+
 ## 0.7.3
 
 _October 30, 2026_

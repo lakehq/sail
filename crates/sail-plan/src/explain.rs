@@ -14,9 +14,10 @@ use datafusion_common::display::{PlanType, StringifiedPlan, ToStringifiedPlan};
 use datafusion_common::{DataFusionError, Result};
 use datafusion_expr::LogicalPlan;
 use sail_common::spec;
+use sail_common_datafusion::catalog::TableAccessCleanupGuard;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
-use sail_common_datafusion::session::job::JobService;
+use sail_common_datafusion::session::job::{JobService, strip_access_cleanup_nodes};
 
 use crate::config::PlanConfig;
 use crate::error::{PlanError, PlanResult};
@@ -95,6 +96,7 @@ struct CollectedPlan {
     physical_plan: Option<Arc<dyn ExecutionPlan>>,
     physical_error: Option<String>,
     stringified: Vec<StringifiedPlan>,
+    _access_cleanups: TableAccessCleanupGuard,
 }
 
 impl CollectedPlan {
@@ -284,6 +286,8 @@ async fn collect_plan_with(
     plan_future: impl Future<Output = PlanResult<(LogicalPlan, Option<Vec<String>>)>>,
 ) -> PlanResult<CollectedPlan> {
     let (plan, fields) = plan_future.await?;
+    let (plan, access_cleanups) = strip_access_cleanup_nodes(plan)?;
+    let _access_cleanups = TableAccessCleanupGuard::new(access_cleanups);
     let mut initial_logical = plan.clone();
     let mut stringified = vec![];
 
@@ -432,6 +436,7 @@ async fn collect_plan_with(
         physical_plan,
         physical_error,
         stringified,
+        _access_cleanups,
     })
 }
 

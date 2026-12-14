@@ -29,7 +29,7 @@ Note that a regular identifier can start with a digit.
 
 <code><SyntaxText raw="<char>" /></code> is a character drawn from the
 supported character set. The backtick character <code>&#96;</code> can be
-escaped by repeating it twice (i.e. <code>&#96;&#96;</code>).
+escaped by writing two backticks (<code>&#96;&#96;</code>).
 
 Delimited identifiers are required when the identifier contains special characters. For example, `SELECT * FROM a.b` represents a query that selects all columns from table `b` in database `a`, while <code>SELECT \* FROM &#96;a.b&#96;</code> represents a query that selects all columns from a table named `a.b`.
 

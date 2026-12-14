@@ -554,12 +554,46 @@ pub struct ExecutionConfig {
     pub collect_statistics: bool,
     pub use_row_number_estimates_to_optimize_partitioning: bool,
     pub file_listing_cache: FileListingCacheConfig,
+    pub delta_snapshot_cache: DeltaSnapshotCacheConfig,
+    pub iceberg_metadata_cache: IcebergMetadataCacheConfig,
     pub checkpoint: CheckpointConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileListingCacheConfig {
+    pub r#type: CacheType,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub ttl: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub max_entries: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeltaSnapshotCacheConfig {
+    pub r#type: CacheType,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub ttl: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub max_entries: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergMetadataCacheConfig {
     pub r#type: CacheType,
     #[serde(
         serialize_with = "serialize_non_zero",
@@ -641,6 +675,7 @@ pub struct ParquetConfig {
     pub content_defined_chunking: ParquetCdcConfig,
     pub file_statistics_cache: FileStatisticsCacheConfig,
     pub file_metadata_cache: FileMetadataCacheConfig,
+    pub file_range_cache: FileRangeCacheConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -682,6 +717,27 @@ pub struct FileMetadataCacheConfig {
         deserialize_with = "deserialize_non_zero"
     )]
     pub size_limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRangeCacheConfig {
+    pub r#type: CacheType,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub ttl: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub size_limit: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub max_entry_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -883,8 +939,13 @@ pub enum CatalogType {
         prefix: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         namespace_separator: Option<String>,
-        /// The value of the `X-Iceberg-Access-Delegation` header sent when loading a table.
-        /// The header is not sent if this is not set, is empty, or is `none`.
+        /// The value of the `X-Iceberg-Access-Delegation` header sent when loading a table
+        /// (and when creating or staging a table if `vended_credentials` is `true`). When
+        /// `vended_credentials` is `true`, defaults to `vended-credentials` unless overridden
+        /// (set to empty or `none` to omit the header). When `vended_credentials` is `false`,
+        /// `/v1/config` `access-delegation` defaults and overrides are ignored and the header
+        /// is only sent on table loads if explicitly configured to a non-empty value other
+        /// than `none`.
         #[serde(skip_serializing_if = "Option::is_none")]
         access_delegation: Option<String>,
         #[serde(
@@ -928,6 +989,8 @@ pub enum CatalogType {
         /// The SigV4 signing name, such as `s3tables` or `s3`. Defaults to `execute-api`.
         #[serde(skip_serializing_if = "Option::is_none")]
         signing_name: Option<String>,
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -942,6 +1005,12 @@ pub enum CatalogType {
             serialize_with = "serialize_optional_secret"
         )]
         token: Option<SecretString>,
+        /// The value of the `User-Agent` header of the requests to the catalog.
+        /// Defaults to `Sail/<version> Delta Spark`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -956,6 +1025,8 @@ pub enum CatalogType {
             serialize_with = "serialize_optional_secret"
         )]
         bearer_token: Option<SecretString>,
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -967,6 +1038,8 @@ pub enum CatalogType {
         region: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint_url: Option<String>,
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -979,6 +1052,8 @@ pub enum CatalogType {
         kerberos_service_principal: Option<String>,
         min_sasl_qop: Option<String>,
         connect_timeout_secs: Option<u64>,
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },

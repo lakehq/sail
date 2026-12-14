@@ -20,7 +20,7 @@
 //! Delta on-disk key). That coincidence is not load-bearing and future keys
 //! should prefer the `sail.column.*` prefix to keep the layers distinct.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use datafusion::arrow::datatypes::{Field, Metadata};
 
@@ -81,25 +81,53 @@ impl AsRef<str> for ColumnFeatureKey {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum MetadataRef<'a> {
+    Arrow(&'a Metadata),
+    BTree(&'a BTreeMap<String, String>),
+}
+
+impl<'a> MetadataRef<'a> {
+    fn get(self, key: &str) -> Option<&'a String> {
+        match self {
+            Self::Arrow(m) => m.get(key),
+            Self::BTree(m) => m.get(key),
+        }
+    }
+}
+
 /// Typed read-only view over a column's engine-level feature metadata.
 ///
-/// Construct via [`ColumnFeatures::from_field`] or [`ColumnFeatures::from_metadata`]
-/// to read generation expressions, identity specs, defaults, etc.
-/// without touching raw string keys.
+/// Construct via [`ColumnFeatures::from_field`], [`ColumnFeatures::from_metadata`],
+/// or [`ColumnFeatures::from_metadata_map`] to read generation expressions,
+/// identity specs, defaults, comments, etc. without touching raw string keys.
 #[derive(Debug, Clone, Copy)]
 pub struct ColumnFeatures<'a> {
-    metadata: &'a Metadata,
+    metadata: MetadataRef<'a>,
 }
 
 impl<'a> ColumnFeatures<'a> {
     pub fn from_metadata(metadata: &'a Metadata) -> Self {
-        Self { metadata }
+        Self {
+            metadata: MetadataRef::Arrow(metadata),
+        }
+    }
+
+    pub fn from_metadata_map(metadata: &'a BTreeMap<String, String>) -> Self {
+        Self {
+            metadata: MetadataRef::BTree(metadata),
+        }
     }
 
     pub fn from_field(field: &'a Field) -> Self {
         Self {
-            metadata: field.metadata(),
+            metadata: MetadataRef::Arrow(field.metadata()),
         }
+    }
+
+    /// Returns the column comment, if present in metadata.
+    pub fn comment(&self) -> Option<String> {
+        self.metadata.get("comment").cloned()
     }
 
     /// Returns the generation expression SQL text, if this column is generated.

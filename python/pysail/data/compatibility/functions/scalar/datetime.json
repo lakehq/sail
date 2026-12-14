@@ -31,6 +31,12 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "current_time",
+    "status": "partially supported",
+    "note": "Sail supports the zero-argument form. Cast the result to TIME(6) to return it through Spark Connect."
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "current_timestamp",
     "status": "supported"
   },
@@ -313,6 +319,11 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "to_time",
+    "status": "partially supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "to_timestamp",
     "status": "supported"
   },
@@ -365,6 +376,11 @@
     "module": "pyspark.sql.functions",
     "function": "try_to_date",
     "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "try_to_time",
+    "status": "partially supported"
   },
   {
     "module": "pyspark.sql.functions",

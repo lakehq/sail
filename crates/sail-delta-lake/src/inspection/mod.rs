@@ -60,6 +60,7 @@ pub(crate) async fn load_state(
         None,
         options,
         metadata_only,
+        false,
         info.lakehouse_table,
         DeltaPinAccess::None,
     )

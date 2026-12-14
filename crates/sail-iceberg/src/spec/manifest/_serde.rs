@@ -318,6 +318,10 @@ fn bytes_map_into(
                 && entry.key == super::DELETE_FILE_PATH_ID
             {
                 PrimitiveType::String
+            } else if content == DataContentType::PositionDeletes
+                && entry.key == super::DELETE_FILE_POS_ID
+            {
+                PrimitiveType::Long
             } else {
                 match schema?.field_by_id(entry.key)?.field_type.as_ref() {
                     Type::Primitive(primitive) => primitive.clone(),
@@ -771,5 +775,43 @@ mod tests {
                 vec![Some(Literal::Primitive(PrimitiveLiteral::Int(7)))]
             );
         }
+    }
+
+    #[test]
+    fn position_delete_bounds_roundtrip_path_and_pos() {
+        let mut file = data_file()
+            .into_data_file(0, &unpartitioned(), None)
+            .expect("valid file");
+        file.content = DataContentType::PositionDeletes;
+        file.lower_bounds.insert(
+            super::super::DELETE_FILE_PATH_ID,
+            Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String("s3://bucket/a.parquet".to_string()),
+            ),
+        );
+        file.upper_bounds.insert(
+            super::super::DELETE_FILE_PATH_ID,
+            Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String("s3://bucket/b.parquet".to_string()),
+            ),
+        );
+        file.lower_bounds.insert(
+            super::super::DELETE_FILE_POS_ID,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(3)),
+        );
+        file.upper_bounds.insert(
+            super::super::DELETE_FILE_POS_ID,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(42)),
+        );
+
+        let serde = DataFileSerde::from_data_file(file.clone(), &unpartitioned())
+            .expect("serialize position delete");
+        let roundtripped = serde
+            .into_data_file(0, &unpartitioned(), None)
+            .expect("deserialize position delete");
+        assert_eq!(roundtripped.lower_bounds, file.lower_bounds);
+        assert_eq!(roundtripped.upper_bounds, file.upper_bounds);
     }
 }

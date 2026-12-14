@@ -258,6 +258,56 @@ fn push_metadata_through_file_context(
     if !projection_references_input_file_metadata(projection.projection_expr()) {
         return Ok(Transformed::no(plan));
     }
+    if let Some(child) = projection.input().downcast_ref::<ProjectionExec>()
+        && !projection_references_input_file_metadata(child.projection_expr())
+    {
+        let schema = child.input().schema();
+        let (expressions, metadata) = extract_metadata_expressions(projection, &schema)?;
+        if metadata.is_empty() {
+            return Ok(Transformed::no(plan));
+        }
+        let input_len = schema.fields().len();
+        let metadata_len = metadata.len();
+        let identity = ProjectionExprs::from_indices(&(0..input_len).collect::<Vec<_>>(), &schema);
+        let input = Arc::new(ProjectionExec::try_new(
+            identity.iter().cloned().chain(metadata),
+            Arc::clone(child.input()),
+        )?) as Arc<dyn ExecutionPlan>;
+        let child_exprs = child
+            .expr()
+            .iter()
+            .cloned()
+            .map(|mut expr| {
+                expr.expr = shift_lambda_variables(expr.expr, metadata_len)?;
+                Ok(expr)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let input_schema = input.schema();
+        let passthrough = input_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .skip(input_len)
+            .map(|(index, field)| {
+                ProjectionExpr::new(
+                    Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>,
+                    field.name().clone(),
+                )
+            });
+        let mut child_schema = SchemaBuilder::from(child.schema().as_ref());
+        child_schema.extend(input_schema.fields().iter().skip(input_len).cloned());
+        let child = Arc::new(ProjectionExec::try_new_with_schema_metadata(
+            child_exprs.into_iter().chain(passthrough),
+            input,
+            &child_schema.finish(),
+        )?) as Arc<dyn ExecutionPlan>;
+        let rewritten = ProjectionExec::try_new_with_schema_metadata(
+            expressions.iter().cloned(),
+            child,
+            projection.schema().as_ref(),
+        )?;
+        return Ok(Transformed::yes(Arc::new(rewritten)));
+    }
     if let Some(filter) = projection.input().downcast_ref::<FilterExec>() {
         let schema = filter.input().schema();
         let (expressions, metadata) = extract_metadata_expressions(projection, &schema)?;

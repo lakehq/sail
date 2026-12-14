@@ -25,8 +25,8 @@ cargo +nightly fmt && \
    The GitHub Actions workflow runs `cargo clippy` with the `-D warnings` option,
    so that the build will fail if there are any warnings from either the compiler or the linter.
 
-3. The `SAIL_UPDATE_GOLD_DATA` environment variable update the test gold data files to match the behavior of the code.
-   Running `cargo test` without the environment variable will validate the gold data. The test would fail if the gold data is outdated.
+3. Set `SAIL_UPDATE_GOLD_DATA=1` to update the test gold data files to match the behavior of the code.
+   Running `cargo test` without the environment variable validates the gold data. Tests fail if the gold data is outdated.
 
 :::
 

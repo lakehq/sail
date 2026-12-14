@@ -6,6 +6,14 @@ from importlib.abc import MetaPathFinder
 from importlib.util import spec_from_file_location
 from pathlib import Path
 
+# The version must be the same as the one defined in `pyproject.toml`.
+# We have a CI step that verifies this.
+# We cannot use the Hatch dynamic version feature since the project
+# may be built with Maturin outside of Hatch.
+__version__: str = "0.8.0"
+
+__all__ = ["__version__"]
+
 
 def _register_dev_packages():
     # `PYSAIL_SOURCE_PATH` points to `python/pysail` in a source checkout, allowing
@@ -36,11 +44,3 @@ def _register_dev_packages():
 
 
 _register_dev_packages()
-
-# The version must be the same as the one defined in `pyproject.toml`.
-# We have a CI step that verifies this.
-# We cannot use the Hatch dynamic version feature since the project
-# may be built with Maturin outside of Hatch.
-__version__: str = "0.7.3"
-
-__all__ = ["__version__"]

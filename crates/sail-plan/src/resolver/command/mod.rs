@@ -98,6 +98,7 @@ impl PlanResolver<'_> {
             }
             CommandNode::ShowTableExtended { database, pattern } => {
                 self.resolve_catalog_command(CatalogCommand::ShowTableExtended {
+                    redaction: self.config.property_redaction.clone(),
                     database: database.map(|x| x.into()).unwrap_or_default(),
                     pattern,
                 })
@@ -180,6 +181,14 @@ impl PlanResolver<'_> {
                 definition,
             } => {
                 self.resolve_catalog_clone_table(table, source, definition)
+                    .await
+            }
+            CommandNode::ConvertToDelta {
+                table,
+                collect_stats,
+                partition_by,
+            } => {
+                self.resolve_catalog_convert_to_delta(table, collect_stats, partition_by, state)
                     .await
             }
             CommandNode::CreateTableAsSelect {
@@ -396,6 +405,7 @@ impl PlanResolver<'_> {
                     return Err(PlanError::todo("DESCRIBE TABLE with column"));
                 }
                 self.resolve_catalog_command(CatalogCommand::DescribeTable {
+                    redaction: self.config.property_redaction.clone(),
                     table: table.into(),
                     extended,
                 })

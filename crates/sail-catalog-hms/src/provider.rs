@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures::future::try_join_all;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::HiveCatalogFormat;
+use sail_catalog::lakehouse::StagedTableReplacement;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
@@ -261,6 +262,7 @@ pub(crate) fn apply_alter_table_options(
                 "CHECK constraints are handled by lake sources".to_string(),
             ));
         }
+        AlterTableOptions::ClusterBy { .. } => {}
     }
     Ok(())
 }
@@ -1170,7 +1172,7 @@ impl CatalogProvider for HmsCatalogProvider {
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let StageTableOptions::Definition(options) = options else {
             return Err(CatalogError::UnsupportedCapability(
                 "file-table migration or shallow clone in the HMS catalog".into(),
@@ -1299,48 +1301,51 @@ impl CatalogProvider for HmsCatalogProvider {
             property_updates.push(("comment".to_string(), comment));
         }
 
-        Ok(TableReplacement {
-            migration_backup: None,
-            catalog_table,
-            authority: ReplacementAuthority::IcebergMetadataLocationCas {
-                metadata_location,
-                execution,
+        Ok(Some(StagedTableReplacement::without_credentials(
+            TableReplacement {
+                migration_backup: None,
+                catalog_table,
+                authority: ReplacementAuthority::IcebergMetadataLocationCas {
+                    ignore_if_exists: false,
+                    metadata_location,
+                    execution,
+                },
+                require_existing: options.mode.replace_requires_existing(),
+                existing,
+                columns: options
+                    .columns
+                    .into_iter()
+                    .map(|mut column| {
+                        if let Some(comment) = column.comment {
+                            column.metadata.entry("comment".into()).or_insert(comment);
+                        }
+                        if let Some(default) = column.default {
+                            column
+                                .metadata
+                                .entry(
+                                    sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                        .as_str()
+                                        .into(),
+                                )
+                                .or_insert(default);
+                        }
+                        (
+                            column.name,
+                            column.data_type,
+                            column.nullable,
+                            column.metadata,
+                        )
+                    })
+                    .collect(),
+                location,
+                format: options.format,
+                partition_by: options.partition_by,
+                sort_by: options.sort_by,
+                properties,
+                property_updates,
+                is_external: options.is_external,
             },
-            require_existing: options.mode.replace_requires_existing(),
-            existing,
-            columns: options
-                .columns
-                .into_iter()
-                .map(|mut column| {
-                    if let Some(comment) = column.comment {
-                        column.metadata.entry("comment".into()).or_insert(comment);
-                    }
-                    if let Some(default) = column.default {
-                        column
-                            .metadata
-                            .entry(
-                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
-                                    .as_str()
-                                    .into(),
-                            )
-                            .or_insert(default);
-                    }
-                    (
-                        column.name,
-                        column.data_type,
-                        column.nullable,
-                        column.metadata,
-                    )
-                })
-                .collect(),
-            location,
-            format: options.format,
-            partition_by: options.partition_by,
-            sort_by: options.sort_by,
-            properties,
-            property_updates,
-            is_external: options.is_external,
-        })
+        )))
     }
 
     async fn publish_table_replacement(
@@ -2042,6 +2047,7 @@ mod tests {
             partition_by: vec![],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode: super::CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: true,

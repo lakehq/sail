@@ -16,11 +16,11 @@ use sail_logical_plan::row_level::{RowLevelEffectPlans, RowLevelWriteNode};
 use crate::lake_source::{DeltaLakeSource, split_delta_write_options_and_table_properties};
 use crate::logical::table_source::DeltaTableSource;
 use crate::options::r#gen::DeltaWriteOptions;
-use crate::physical_plan::DeletionVectorRowOperationMode;
 use crate::physical_plan::planner::{
     DeltaPlannerConfig, PlannerContext, RowLevelWriteInfo, plan_delete, plan_delete_mor,
     plan_merge, plan_merge_mor, plan_update, plan_update_mor,
 };
+use crate::physical_plan::{DeletionVectorRowOperationMode, DeltaWriteContext};
 use crate::spec::{DeltaOperation, MergePredicate};
 use crate::table::DeltaSnapshot;
 
@@ -185,6 +185,11 @@ async fn create_delta_row_level_writer(
     output: CommandOutput,
     identity_columns_to_track: Vec<String>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    DeltaWriteContext::validate_snapshot_write_target(
+        &target_snapshot,
+        &super::op_merge::fallback_row_level_operation(&info),
+    )?;
+
     let (target_options, _) =
         split_delta_write_options_and_table_properties(info.target.options.clone())?;
     let table_url =

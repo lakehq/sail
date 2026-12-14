@@ -26,7 +26,7 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
-use sail_common::utils::hive_partition::partition_value_for_column;
+use sail_common::utils::hive_partition::{partition_value_for_column, unescape_path_name};
 
 use crate::listing::partition::{
     BasePathOptions, cast_partition_value_with_null_name, resolve_partition_read_options,
@@ -137,6 +137,7 @@ fn leading_equalities(fields: &[FieldRef], filters: &[Expr]) -> Result<Vec<Parti
 /// Find the physical spellings of each leading equality key without listing files in
 /// unrelated partitions. A full cached listing already contains the directory snapshot.
 async fn matching_partition_prefixes(
+    ctx: &dyn Session,
     store: &dyn ObjectStore,
     table: &ListingTableUrl,
     equalities: &[PartitionEquality],
@@ -147,43 +148,184 @@ async fn matching_partition_prefixes(
     if !table.is_collection() || equalities.is_empty() {
         return Ok(vec![None]);
     }
-    let mut parents = vec![table.prefix().clone()];
+    enum CandidateParent {
+        Live(Path),
+        VirtualNotFound(Path),
+        VirtualDenied { path: Path, denied_id: usize },
+    }
+    let vended = ctx
+        .config()
+        .get_extension::<sail_object_store::VendedObjectStores>();
+    let store_url = table.object_store();
+    let mut parents = vec![CandidateParent::Live(table.prefix().clone())];
+    let mut denied_errors: Vec<Option<object_store::Error>> = Vec::new();
     for equality in equalities {
         let field = equality.schema.field(0);
-        let results: Vec<_> = stream::iter(parents)
-            .map(|parent| async move { store.list_with_delimiter(Some(&parent)).await })
+        let matches_dir = |dir: &Path| -> Result<bool> {
+            let Some(raw) = dir
+                .filename()
+                .and_then(|part| partition_value_for_column(part, field.name(), true))
+            else {
+                return Ok(false);
+            };
+            let value = cast_partition_value_with_null_name(options, raw, field, null_name);
+            equality.matches(&value)
+        };
+        let listed_parents: Vec<_> = stream::iter(parents)
+            .map(|candidate| async move {
+                match candidate {
+                    CandidateParent::Live(parent) => {
+                        let result = store.list_with_delimiter(Some(&parent)).await;
+                        (CandidateParent::Live(parent), Some(result))
+                    }
+                    other => (other, None),
+                }
+            })
             .buffered(concurrency)
             .collect()
             .await;
         let mut matches = Vec::new();
-        for result in results {
-            let listing = match result {
-                Ok(listing) => listing,
-                Err(object_store::Error::NotFound { .. }) => continue,
-                Err(
-                    object_store::Error::NotSupported { .. }
-                    | object_store::Error::NotImplemented { .. },
-                ) => return Ok(vec![None]),
-                Err(error) => return Err(error.into()),
-            };
-            for dir in listing.common_prefixes {
-                let Some(raw) = dir
-                    .filename()
-                    .and_then(|part| partition_value_for_column(part, field.name(), true))
-                else {
-                    continue;
-                };
-                let value = cast_partition_value_with_null_name(options, raw, field, null_name);
-                if equality.matches(&value)? {
-                    matches.push(dir);
+        for (candidate, listed) in listed_parents {
+            match candidate {
+                CandidateParent::Live(parent) => {
+                    let descendant_dirs = vended.as_deref().map_or_else(Vec::new, |v| {
+                        v.descendant_read_child_prefixes(store_url.as_ref(), &parent)
+                    });
+                    let Some(listed) = listed else {
+                        unreachable!("Live candidate always fetches listing");
+                    };
+                    match listed {
+                        Ok(listing) => {
+                            for dir in &listing.common_prefixes {
+                                if matches_dir(dir)? {
+                                    matches.push(CandidateParent::Live(dir.clone()));
+                                }
+                            }
+                            for child in descendant_dirs {
+                                if !listing.common_prefixes.contains(&child.path)
+                                    && matches_dir(&child.path)?
+                                {
+                                    matches.push(if child.has_own_reader {
+                                        CandidateParent::Live(child.path)
+                                    } else {
+                                        CandidateParent::VirtualNotFound(child.path)
+                                    });
+                                }
+                            }
+                        }
+                        Err(object_store::Error::NotFound { .. }) => {
+                            for child in descendant_dirs {
+                                if matches_dir(&child.path)? {
+                                    matches.push(if child.has_own_reader {
+                                        CandidateParent::Live(child.path)
+                                    } else {
+                                        CandidateParent::VirtualNotFound(child.path)
+                                    });
+                                }
+                            }
+                        }
+                        Err(
+                            object_store::Error::NotSupported { .. }
+                            | object_store::Error::NotImplemented { .. },
+                        ) => return Ok(vec![None]),
+                        Err(error) => {
+                            let mut routed_matches = Vec::new();
+                            for child in descendant_dirs {
+                                if matches_dir(&child.path)? {
+                                    routed_matches.push(child);
+                                }
+                            }
+                            if routed_matches.is_empty() {
+                                return Err(error.into());
+                            }
+                            let denied_id = denied_errors.len();
+                            let mut reached_own = false;
+                            for child in routed_matches {
+                                if child.has_own_reader {
+                                    reached_own = true;
+                                    matches.push(CandidateParent::Live(child.path));
+                                } else {
+                                    matches.push(CandidateParent::VirtualDenied {
+                                        path: child.path,
+                                        denied_id,
+                                    });
+                                }
+                            }
+                            denied_errors.push(if reached_own { None } else { Some(error) });
+                        }
+                    }
                 }
+                CandidateParent::VirtualNotFound(parent) => {
+                    let descendant_dirs = vended.as_deref().map_or_else(Vec::new, |v| {
+                        v.descendant_read_child_prefixes(store_url.as_ref(), &parent)
+                    });
+                    for child in descendant_dirs {
+                        if matches_dir(&child.path)? {
+                            matches.push(if child.has_own_reader {
+                                CandidateParent::Live(child.path)
+                            } else {
+                                CandidateParent::VirtualNotFound(child.path)
+                            });
+                        }
+                    }
+                }
+                CandidateParent::VirtualDenied {
+                    path: parent,
+                    denied_id,
+                } => {
+                    let descendant_dirs = vended.as_deref().map_or_else(Vec::new, |v| {
+                        v.descendant_read_child_prefixes(store_url.as_ref(), &parent)
+                    });
+                    for child in descendant_dirs {
+                        if matches_dir(&child.path)? {
+                            if child.has_own_reader {
+                                if let Some(slot) = denied_errors.get_mut(denied_id) {
+                                    *slot = None;
+                                }
+                                matches.push(CandidateParent::Live(child.path));
+                            } else {
+                                matches.push(CandidateParent::VirtualDenied {
+                                    path: child.path,
+                                    denied_id,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (id, slot) in denied_errors.iter_mut().enumerate() {
+            if slot.is_some()
+                && !matches.iter().any(|c| {
+                    matches!(
+                        c,
+                        CandidateParent::VirtualDenied { denied_id, .. } if *denied_id == id
+                    )
+                })
+                && let Some(err) = slot.take()
+            {
+                return Err(err.into());
             }
         }
         parents = matches;
     }
     parents
         .into_iter()
-        .map(|dir| {
+        .map(|candidate| {
+            let dir = match candidate {
+                CandidateParent::Live(dir) | CandidateParent::VirtualNotFound(dir) => dir,
+                CandidateParent::VirtualDenied {
+                    path: dir,
+                    denied_id,
+                } => {
+                    if let Some(slot) = denied_errors.get_mut(denied_id)
+                        && let Some(err) = slot.take()
+                    {
+                        return Err(err.into());
+                    }
+                    dir
+                }
+            };
             let parts = dir.prefix_match(table.prefix()).ok_or_else(|| {
                 internal_datafusion_err!(
                     "partition directory {dir} outside table prefix {}",
@@ -265,6 +407,118 @@ fn partition_values_for_file(
     Ok(Some(partition_values.into_iter().collect::<Result<_>>()?))
 }
 
+/// Parses and prunes partition values for URL-glob reads whose Hive partition
+/// directories may be separated by ordinary directory components.
+pub(super) struct GlobPartitionMatcher {
+    fields: Vec<FieldRef>,
+    schema: DFSchema,
+    options: BasePathOptions,
+    null_name: String,
+    equalities: Vec<PartitionEquality>,
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+}
+
+impl GlobPartitionMatcher {
+    pub(super) fn try_new(
+        ctx: &dyn Session,
+        partition_fields: &[FieldRef],
+        filters: &[Expr],
+        partition_time_zone: Option<&str>,
+    ) -> Result<Self> {
+        let fields: Vec<FieldRef> = partition_fields
+            .iter()
+            .map(|f| Arc::new(f.as_ref().clone().with_nullable(true)))
+            .collect();
+        let schema =
+            DFSchema::from_unqualified_fields(fields.iter().cloned().collect(), Metadata::new())?;
+        let options = resolve_partition_read_options(ctx, partition_time_zone)?;
+        let null_name = ctx
+            .config_options()
+            .execution
+            .listing_table_hive_default_partition_name
+            .clone();
+        let equalities = leading_equalities(&fields, filters)?;
+        let predicate = utils::conjunction(filters.iter().cloned())
+            .map(|expr| {
+                create_physical_expr(
+                    &expr,
+                    &schema,
+                    &ExecutionProps::new(),
+                    &PhysicalPlanningContext::default(),
+                )
+            })
+            .transpose()?;
+        Ok(Self {
+            fields,
+            schema,
+            options,
+            null_name,
+            equalities,
+            predicate,
+        })
+    }
+
+    pub(super) fn match_file(
+        &self,
+        table_path: &ListingTableUrl,
+        object: ObjectMeta,
+    ) -> Result<Option<PartitionedFile>> {
+        let mut file =
+            PartitionedFile::from(object).with_table_reference(table_path.get_table_ref().clone());
+        if self.fields.is_empty() {
+            return Ok(Some(file));
+        }
+        let path = &file.object_meta.location;
+        let directory = validate_partition_directory(table_path, path);
+        let expected_fields = if directory.is_err() {
+            &self.fields[..self.equalities.len()]
+        } else {
+            &self.fields[..]
+        };
+        let Some(parts) = table_path.strip_prefix(path) else {
+            return Err(internal_datafusion_err!(
+                "file {path} is outside the partition discovery root {table_path}"
+            ));
+        };
+        let mut directories = parts.collect::<Vec<_>>();
+        directories.pop();
+        let parsed: Vec<_> = directories
+            .into_iter()
+            .filter_map(|part| part.split_once('='))
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(name, value)| (unescape_path_name(name), value))
+            .collect();
+        if parsed.len() < expected_fields.len()
+            || parsed
+                .iter()
+                .zip(expected_fields)
+                .any(|((name, _), field)| name.as_ref() != field.name())
+        {
+            return Ok(None);
+        }
+        let mut partition_values = Vec::with_capacity(self.fields.len());
+        for (index, ((_, raw), field)) in parsed.into_iter().zip(&self.fields).enumerate() {
+            let value =
+                cast_partition_value_with_null_name(&self.options, raw, field, &self.null_name);
+            if let Some(equality) = self.equalities.get(index)
+                && !equality.matches(&value)?
+            {
+                return Ok(None);
+            }
+            partition_values.push(value);
+        }
+        directory?;
+        let values = partition_values.into_iter().collect::<Result<Vec<_>>>()?;
+        if let Some(predicate) = &self.predicate
+            && !partition_values_match(&values, &self.schema, predicate.as_ref())?
+        {
+            return Ok(None);
+        }
+        file.partition_values = values;
+        Ok(Some(file))
+    }
+}
+
 /// Discover the partitions on the given path and prune out files
 /// that belong to irrelevant partitions using `filters` expressions.
 /// `filters` should only contain expressions that can be evaluated
@@ -328,31 +582,18 @@ async fn pruned_partition_list_inner<'a>(
             "Got partition filters for unpartitioned table {}",
             table_path
         );
-        if !table_path.is_collection() {
-            return Ok(
-                crate::listing::utils::list_all_files(table_path, ctx, store, None, false)
-                    .await?
-                    .try_filter(move |object| futures::future::ready(selected(object)))
-                    .try_filter_map(|object_meta| {
-                        futures::future::ready(object_meta_to_partitioned_file(
-                            object_meta,
-                            table_path.get_table_ref().as_ref(),
-                        ))
-                    })
-                    .boxed(),
-            );
-        }
-        return Ok(table_path
-            .list_prefixed_files(ctx, store, None, "")
-            .await?
-            .try_filter(move |object| futures::future::ready(selected(object)))
-            .try_filter_map(|object_meta| {
-                futures::future::ready(object_meta_to_partitioned_file(
-                    object_meta,
-                    table_path.get_table_ref().as_ref(),
-                ))
-            })
-            .boxed());
+        return Ok(super::pruned_partition_list::list_prefixed_files(
+            table_path, ctx, store, None, "",
+        )
+        .await?
+        .try_filter(move |object| futures::future::ready(selected(object)))
+        .try_filter_map(|object_meta| {
+            futures::future::ready(object_meta_to_partitioned_file(
+                object_meta,
+                table_path.get_table_ref().as_ref(),
+            ))
+        })
+        .boxed());
     }
     let schema = DFSchema::from_unqualified_fields(
         partition_fields.iter().cloned().collect(),
@@ -370,8 +611,13 @@ async fn pruned_partition_list_inner<'a>(
             .cache_manager
             .get_list_files_cache()
             .and_then(|cache| {
+                let table_ref = sail_cache::scope::try_uniform_listing_table_ref_for_subtree(
+                    &table_path.object_store(),
+                    table_path.prefix(),
+                    ctx,
+                )?;
                 cache.get(&TableScopedPath {
-                    table: table_path.get_table_ref().clone(),
+                    table: Some(table_ref),
                     path: table_path.prefix().clone(),
                 })
             })
@@ -381,6 +627,7 @@ async fn pruned_partition_list_inner<'a>(
     let prefixes = if cached.is_none() {
         let concurrency: usize = ctx.config_options().execution.meta_fetch_concurrency.into();
         matching_partition_prefixes(
+            ctx,
             store,
             table_path,
             &equalities,
@@ -451,7 +698,9 @@ async fn pruned_partition_list_inner<'a>(
         }.boxed());
     }
     Ok(stream::iter(prefixes)
-        .then(move |prefix| table_path.list_prefixed_files(ctx, store, prefix, ""))
+        .then(move |prefix| {
+            super::pruned_partition_list::list_prefixed_files(table_path, ctx, store, prefix, "")
+        })
         .try_flatten()
         .try_filter(move |object| futures::future::ready(selected(object)))
         .try_filter_map(move |object| {
@@ -538,19 +787,41 @@ mod tests {
     #[derive(Debug)]
     struct CountingStore {
         inner: InMemory,
+        deny: bool,
         list_prefixes: Mutex<Vec<Option<Path>>>,
+        delimiter_prefixes: Mutex<Vec<Option<Path>>>,
     }
 
     impl CountingStore {
         fn new() -> Self {
             Self {
                 inner: InMemory::new(),
+                deny: false,
                 list_prefixes: Mutex::new(Vec::new()),
+                delimiter_prefixes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn denied() -> Self {
+            Self {
+                inner: InMemory::new(),
+                deny: true,
+                list_prefixes: Mutex::new(Vec::new()),
+                delimiter_prefixes: Mutex::new(Vec::new()),
             }
         }
 
         fn take_list_prefixes(&self) -> Vec<Option<Path>> {
             std::mem::take(&mut *self.list_prefixes.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+
+        fn take_delimiter_prefixes(&self) -> Vec<Option<Path>> {
+            std::mem::take(
+                &mut *self
+                    .delimiter_prefixes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            )
         }
     }
 
@@ -610,6 +881,16 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(prefix.cloned());
+            if self.deny {
+                let path = prefix.cloned().unwrap_or_default().to_string();
+                return stream::once(async move {
+                    Err(object_store::Error::PermissionDenied {
+                        path,
+                        source: "403 Forbidden".into(),
+                    })
+                })
+                .boxed();
+            }
             self.inner.list(prefix)
         }
 
@@ -617,6 +898,16 @@ mod tests {
             &self,
             prefix: Option<&Path>,
         ) -> object_store::Result<ListResult> {
+            self.delimiter_prefixes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(prefix.cloned());
+            if self.deny {
+                return Err(object_store::Error::PermissionDenied {
+                    path: prefix.cloned().unwrap_or_default().to_string(),
+                    source: "403 Forbidden".into(),
+                });
+            }
             self.inner.list_with_delimiter(prefix).await
         }
 
@@ -742,10 +1033,16 @@ mod tests {
             vec![ScalarValue::Int32(Some(2026))]
         );
         // A cached full listing uses the same typed equality before reading any sibling key.
-        url.list_prefixed_files(&cold_state, &int_store, None, "")
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
+        crate::listing::pruned_partition_list::list_prefixed_files(
+            &url,
+            &cold_state,
+            &int_store,
+            None,
+            "",
+        )
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
         int_store.take_list_prefixes();
         let filter = [col("year").eq(lit(2026_i32))];
         let warm_files = pruned_partition_list(&cold_state, &int_store, &url, &filter, &int_cols)
@@ -772,11 +1069,12 @@ mod tests {
                 store.put(&path, PutPayload::from_static(b"data")).await?;
             }
         }
-        table
-            .list_prefixed_files(&state, &store, None, "")
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
+        crate::listing::pruned_partition_list::list_prefixed_files(
+            &table, &state, &store, None, "",
+        )
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
         store.take_list_prefixes();
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
@@ -815,11 +1113,12 @@ mod tests {
         let fields = [("k".into(), DataType::Int32), ("s".into(), DataType::Int32)];
         for warm in [false, true] {
             if warm {
-                table
-                    .list_prefixed_files(&state, &store, None, "")
-                    .await?
-                    .try_collect::<Vec<_>>()
-                    .await?;
+                crate::listing::pruned_partition_list::list_prefixed_files(
+                    &table, &state, &store, None, "",
+                )
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
             }
             for s in [1, 2] {
                 let filters = [col("k").is_null(), col("s").eq(lit(s))];
@@ -1074,6 +1373,382 @@ mod tests {
                 Some("UTC".into())
             )]
         );
+        Ok(())
+    }
+
+    fn build_routed_test_env(
+        base_store: Arc<CountingStore>,
+        routes: Vec<(&str, Arc<CountingStore>)>,
+    ) -> Result<(datafusion::execution::SessionState, Arc<dyn ObjectStore>)> {
+        use datafusion::execution::object_store::ObjectStoreRegistry;
+        use datafusion::prelude::SessionConfig;
+        use sail_common::runtime::RuntimeHandle;
+        use sail_common_datafusion::catalog::{
+            StorageAccess, StorageCredential, TableStorageCredentials,
+        };
+        use sail_object_store::{
+            DynamicObjectStoreRegistry, ScopedRouteInstall, StorageCredentialFetch,
+            StorageRouteTarget, TableOwnerKey, VendedObjectStores, VendedRegistryTarget,
+            VendedStoreFactory,
+        };
+        use url::Url;
+
+        let handle = tokio::runtime::Handle::current();
+        let reg = Arc::new(DynamicObjectStoreRegistry::new(RuntimeHandle::new(
+            handle.clone(),
+            handle,
+        )));
+        let root_url =
+            Url::parse("s3://bucket").map_err(|e| internal_datafusion_err!("invalid url: {e}"))?;
+        reg.register_store(&root_url, base_store);
+
+        let mut by_key: HashMap<String, Arc<dyn ObjectStore>> = HashMap::new();
+        for (idx, (_, store)) in routes.iter().enumerate() {
+            by_key.insert(
+                format!("route-{idx}"),
+                Arc::clone(store) as Arc<dyn ObjectStore>,
+            );
+        }
+        let factory: VendedStoreFactory = Arc::new(move |req| {
+            let key = match req.initial.as_ref().map(|c| &c.credential) {
+                Some(StorageCredential::S3 { access_key_id, .. }) => access_key_id.as_str(),
+                _ => "",
+            };
+            by_key
+                .get(key)
+                .cloned()
+                .ok_or_else(|| object_store::Error::Generic {
+                    store: "test",
+                    source: format!("missing route store for {key}").into(),
+                })
+        });
+        let vended = Arc::new(VendedObjectStores::with_factory(
+            VendedRegistryTarget::Dynamic(Arc::clone(&reg)),
+            factory,
+        ));
+
+        for (idx, (prefix, _)) in routes.into_iter().enumerate() {
+            let key = format!("route-{idx}");
+            let creds = TableStorageCredentials {
+                credential: StorageCredential::S3 {
+                    access_key_id: key.clone(),
+                    secret_access_key: "secret".to_string(),
+                    session_token: None,
+                    endpoint: None,
+                },
+                expires_at_ms: None,
+                access: StorageAccess::ReadWrite,
+            };
+            let creds_for_fetch = creds.clone();
+            let fetch: StorageCredentialFetch =
+                Arc::new(move |_| Box::pin(futures::future::ready(Ok(creds_for_fetch.clone()))));
+            let owner = TableOwnerKey::new("cat", ["db"], &key, false);
+            let target = StorageRouteTarget::new(root_url.clone(), Path::from(prefix));
+            vended.install_all(&owner, vec![ScopedRouteInstall::new(target, creds, fetch)])?;
+        }
+
+        let routed_store = reg.get_store(&root_url)?;
+        let config = SessionConfig::new().with_extension(vended);
+        let state = SessionContext::new_with_config(config).state();
+        Ok((state, routed_store))
+    }
+
+    #[tokio::test]
+    async fn test_vended_subpartition_discovery_merges_live_and_virtual_not_found() -> Result<()> {
+        let base_store = Arc::new(CountingStore::new());
+        base_store
+            .put(
+                &Path::from("table/a=1/b=1/part-0.parquet"),
+                PutPayload::from_static(b"base"),
+            )
+            .await?;
+
+        let store_12 = Arc::new(CountingStore::new());
+        store_12
+            .put(
+                &Path::from("table/a=1/b=2/part-0.parquet"),
+                PutPayload::from_static(b"sub12"),
+            )
+            .await?;
+
+        let store_23 = Arc::new(CountingStore::new());
+        store_23
+            .put(
+                &Path::from("table/a=2/b=3/part-0.parquet"),
+                PutPayload::from_static(b"sub23"),
+            )
+            .await?;
+
+        let (state, routed_store) = build_routed_test_env(
+            Arc::clone(&base_store),
+            vec![
+                ("table/a=1/b=2", Arc::clone(&store_12)),
+                ("table/a=2/b=3", Arc::clone(&store_23)),
+            ],
+        )?;
+        let url = ListingTableUrl::parse("s3://bucket/table/")?;
+        let cols = vec![
+            ("a".to_string(), DataType::Int32),
+            ("b".to_string(), DataType::Int32),
+        ];
+
+        // `Ok` merge: `table/a=1` exists on `base_store`, `table/a=1/b=2` is merged from routes.
+        base_store.take_delimiter_prefixes();
+        let files_12: Vec<PartitionedFile> = pruned_partition_list(
+            &state,
+            routed_store.as_ref(),
+            &url,
+            &[col("a").eq(lit(1_i32)), col("b").eq(lit(2_i32))],
+            &cols,
+        )
+        .await?
+        .try_collect()
+        .await?;
+        assert_eq!(files_12.len(), 1);
+        assert_eq!(
+            files_12[0].object_meta.location,
+            Path::from("table/a=1/b=2/part-0.parquet")
+        );
+
+        // `VirtualNotFound` zero-RPC intermediate walk: `table/a=2` does not exist on `base_store`,
+        // so `table/a=2` is not queried via `list_with_delimiter`.
+        base_store.take_delimiter_prefixes();
+        let files_23: Vec<PartitionedFile> = pruned_partition_list(
+            &state,
+            routed_store.as_ref(),
+            &url,
+            &[col("a").eq(lit(2_i32)), col("b").eq(lit(3_i32))],
+            &cols,
+        )
+        .await?
+        .try_collect()
+        .await?;
+        assert_eq!(files_23.len(), 1);
+        assert_eq!(
+            files_23[0].object_meta.location,
+            Path::from("table/a=2/b=3/part-0.parquet")
+        );
+        assert_eq!(
+            base_store.take_delimiter_prefixes(),
+            vec![Some(Path::from("table"))]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_vended_subpartition_virtual_denied_sibling_spellings_and_403_propagation()
+    -> Result<()> {
+        let denied_base = Arc::new(CountingStore::denied());
+
+        let store_1_2 = Arc::new(CountingStore::new());
+        store_1_2
+            .put(
+                &Path::from("table/a=1/b=2/part-0.parquet"),
+                PutPayload::from_static(b"s12"),
+            )
+            .await?;
+
+        let store_01_3 = Arc::new(CountingStore::new());
+        store_01_3
+            .put(
+                &Path::from("table/a=01/b=3/part-0.parquet"),
+                PutPayload::from_static(b"s013"),
+            )
+            .await?;
+
+        let (state, routed_store) = build_routed_test_env(
+            Arc::clone(&denied_base),
+            vec![
+                ("table/a=1/b=2", Arc::clone(&store_1_2)),
+                ("table/a=01/b=3", Arc::clone(&store_01_3)),
+            ],
+        )?;
+        let url = ListingTableUrl::parse("s3://bucket/table/")?;
+        let cols = vec![
+            ("a".to_string(), DataType::Int32),
+            ("b".to_string(), DataType::Int32),
+        ];
+
+        // Sibling physical spellings (`a=1/b=2` and `a=01/b=3`) under a `403` parent:
+        // `WHERE a = 1 AND b = 3` must NOT abort when `a=1/b=2` fails `b = 3`, because
+        // sibling `a=01/b=3` matches and reaches its own authorized reader with zero
+        // intermediate `list_with_delimiter` calls on `a=1` or `a=01`.
+        denied_base.take_delimiter_prefixes();
+        let files: Vec<PartitionedFile> = pruned_partition_list(
+            &state,
+            routed_store.as_ref(),
+            &url,
+            &[col("a").eq(lit(1_i32)), col("b").eq(lit(3_i32))],
+            &cols,
+        )
+        .await?
+        .try_collect()
+        .await?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].object_meta.location,
+            Path::from("table/a=01/b=3/part-0.parquet")
+        );
+        assert_eq!(
+            files[0].partition_values,
+            vec![ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(3))]
+        );
+        assert_eq!(
+            denied_base.take_delimiter_prefixes(),
+            vec![Some(Path::from("table"))]
+        );
+
+        // Unauthorized sub-partition (`WHERE a = 1 AND b = 99`): all virtual branches die out
+        // without reaching an authorized reader, so the parent `403` error must propagate.
+        let sub_filters = [col("a").eq(lit(1_i32)), col("b").eq(lit(99_i32))];
+        let err_sub =
+            pruned_partition_list(&state, routed_store.as_ref(), &url, &sub_filters, &cols).await;
+        assert!(
+            err_sub.is_err_and(|e| e.to_string().contains("403 Forbidden")),
+            "expected 403 propagation when all virtual branches die out"
+        );
+
+        // Unauthorized top-level partition (`WHERE a = 99`): propagates `403` immediately.
+        let top_filters = [col("a").eq(lit(99_i32))];
+        let err_top =
+            pruned_partition_list(&state, routed_store.as_ref(), &url, &top_filters, &cols).await;
+        assert!(
+            err_top.is_err_and(|e| e.to_string().contains("403 Forbidden")),
+            "expected 403 propagation on unauthorized top-level partition"
+        );
+
+        // Stopping short of `has_own_reader` (`WHERE a = 1` without constraining `b`):
+        // `VirtualDenied` remains unresolved, so `403` propagates instead of listing `a=1`.
+        let partial_filters = [col("a").eq(lit(1_i32))];
+        let err_partial =
+            pruned_partition_list(&state, routed_store.as_ref(), &url, &partial_filters, &cols)
+                .await;
+        assert!(
+            err_partial.is_err_and(|e| e.to_string().contains("403 Forbidden")),
+            "expected 403 propagation when predicate stops short of authorized leaf route"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn glob_partition_matcher_preserves_hive_escaping_nulls_and_timezone() -> Result<()> {
+        use arrow::datatypes::TimeUnit;
+
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        let base = Path::from("table/dir");
+        let make_object = |location: Path| ObjectMeta {
+            location,
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size: 1,
+            e_tag: None,
+            version: None,
+        };
+
+        let string_fields = vec![Arc::new(Field::new("p", DataType::Utf8, true))];
+        let matcher = GlobPartitionMatcher::try_new(&state, &string_fields, &[], None)?;
+
+        let null_file = matcher
+            .match_file(
+                &root,
+                make_object(
+                    append_partition_directory(base.clone(), "p", DEFAULT_PARTITION_NAME)?
+                        .join("part.parquet"),
+                ),
+            )?
+            .ok_or_else(|| internal_datafusion_err!("expected null partition match"))?;
+        assert_eq!(null_file.partition_values, vec![ScalarValue::Utf8(None)]);
+
+        let escaped_default = matcher
+            .match_file(
+                &root,
+                make_object(
+                    append_partition_directory(base.clone(), "p", "%5F_HIVE_DEFAULT_PARTITION__")?
+                        .join("part.parquet"),
+                ),
+            )?
+            .ok_or_else(|| internal_datafusion_err!("expected escaped literal match"))?;
+        assert_eq!(
+            escaped_default.partition_values,
+            vec![ScalarValue::Utf8(Some(DEFAULT_PARTITION_NAME.to_string()))]
+        );
+
+        let escaped_bytes = matcher
+            .match_file(
+                &root,
+                make_object(
+                    append_partition_directory(base.clone(), "p", "%C3%A9")?.join("part.parquet"),
+                ),
+            )?
+            .ok_or_else(|| internal_datafusion_err!("expected escaped bytes match"))?;
+        assert_eq!(
+            escaped_bytes.partition_values,
+            vec![ScalarValue::Utf8(Some("Ã©".to_string()))]
+        );
+
+        let ts_fields = vec![Arc::new(Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            true,
+        ))];
+        let utc_matcher = GlobPartitionMatcher::try_new(&state, &ts_fields, &[], Some("UTC"))?;
+        let plus_two_matcher =
+            GlobPartitionMatcher::try_new(&state, &ts_fields, &[], Some("+02:00"))?;
+        let ts_object = make_object(
+            append_partition_directory(base, "ts", "2024-01-02 03%3A04%3A05")?.join("part.parquet"),
+        );
+        let utc_file = utc_matcher
+            .match_file(&root, ts_object.clone())?
+            .ok_or_else(|| internal_datafusion_err!("expected UTC timestamp match"))?;
+        let plus_two_file = plus_two_matcher
+            .match_file(&root, ts_object)?
+            .ok_or_else(|| internal_datafusion_err!("expected +02:00 timestamp match"))?;
+        let (
+            ScalarValue::TimestampMicrosecond(Some(utc_micros), _),
+            ScalarValue::TimestampMicrosecond(Some(plus_two_micros), _),
+        ) = (
+            &utc_file.partition_values[0],
+            &plus_two_file.partition_values[0],
+        )
+        else {
+            return Err(internal_datafusion_err!("expected timestamp scalars"));
+        };
+        assert_eq!(utc_micros - plus_two_micros, 2 * 3600 * 1_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn glob_partition_matcher_prunes_leading_equality_before_casting_remaining_keys() -> Result<()>
+    {
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        let fields = vec![
+            Arc::new(Field::new("k", DataType::Int32, true)),
+            Arc::new(Field::new("s", DataType::Int32, true)),
+        ];
+        let filters = [col("k").eq(lit(1_i32))];
+        let matcher = GlobPartitionMatcher::try_new(&state, &fields, &filters, None)?;
+        let make_object = |location: &str| ObjectMeta {
+            location: Path::from(location),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size: 1,
+            e_tag: None,
+            version: None,
+        };
+
+        let matching = matcher
+            .match_file(&root, make_object("table/dir/k=1/s=2/part.parquet"))?
+            .ok_or_else(|| internal_datafusion_err!("expected matching partition"))?;
+        assert_eq!(
+            matching.partition_values,
+            vec![ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2))]
+        );
+
+        let excluded =
+            matcher.match_file(&root, make_object("table/dir/k=2/s=bad/part.parquet"))?;
+        assert!(excluded.is_none());
         Ok(())
     }
 }

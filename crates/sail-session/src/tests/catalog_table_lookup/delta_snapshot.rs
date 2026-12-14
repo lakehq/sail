@@ -331,9 +331,36 @@ async fn test_delta_reads_do_not_load_the_log_again() -> TestResult {
     Ok(())
 }
 
+/// The initial v0 commit of a catalog-managed Delta table `d` with table ID `id`.
+fn catalog_managed_initial_commit(id: &str) -> (Path, String) {
+    let path = Path::from(format!("d/_delta_log/{:020}.json", 0));
+    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"k\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"v\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"#;
+    let contents = format!(
+        r#"{{"commitInfo":{{"timestamp":1700000000000,"inCommitTimestamp":1700000000000}}}}
+{{"protocol":{{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["catalogManaged","vacuumProtocolCheck"],"writerFeatures":["catalogManaged","inCommitTimestamp","vacuumProtocolCheck"]}}}}
+{{"metaData":{{"id":"{id}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{schema}","partitionColumns":[],"configuration":{{"delta.feature.catalogManaged":"supported","delta.enableInCommitTimestamps":"true"}}}}}}
+{{"add":{{"path":"part-0.parquet","partitionValues":{{}},"size":4,"modificationTime":0,"dataChange":true}}}}
+"#
+    );
+    (path, contents)
+}
+
+/// A catalog-managed commit of `version` (> 0) with an `inCommitTimestamp`.
+fn catalog_managed_commit(version: i64) -> (Path, String) {
+    let path = Path::from(format!("d/_delta_log/{version:020}.json"));
+    let timestamp = 1_700_000_000_000 + version;
+    let contents = format!(
+        r#"{{"commitInfo":{{"timestamp":{timestamp},"inCommitTimestamp":{timestamp}}}}}
+{{"add":{{"path":"part-{version}.parquet","partitionValues":{{}},"size":4,"modificationTime":{version},"dataChange":true}}}}
+"#
+    );
+    (path, contents)
+}
+
 #[tokio::test]
 async fn test_catalog_managed_delta_reads_request_the_ratified_commits_once() -> TestResult {
-    let (fixture, store) = Fixture::try_new_with_delta_table().await?;
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(catalog_managed_initial_commit("first")).await?;
     fixture
         .catalog
         .ratifies_delta_commits
@@ -361,7 +388,8 @@ async fn test_catalog_managed_delta_reads_request_the_ratified_commits_once() ->
 #[tokio::test]
 async fn test_catalog_managed_delta_read_of_files_after_a_read_without_them_requests_no_commits()
 -> TestResult {
-    let (fixture, store) = Fixture::try_new_with_delta_table().await?;
+    let (fixture, store) =
+        Fixture::try_new_with_delta_commit(catalog_managed_initial_commit("first")).await?;
     fixture
         .catalog
         .ratifies_delta_commits
@@ -370,7 +398,7 @@ async fn test_catalog_managed_delta_read_of_files_after_a_read_without_them_requ
     // without them, with the commits that the catalog ratified for that snapshot. The
     // catalog has the commits after version 0 only.
     for version in 1..=2 {
-        put(&store, commit(version, "first")).await?;
+        put(&store, catalog_managed_commit(version)).await?;
     }
     fixture.catalog.ratified_version.store(2, Ordering::SeqCst);
     let plan = union_all(vec![

@@ -9,6 +9,24 @@ use datafusion_common::DataFusionError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[derive(Debug, Clone, Error, Serialize, Deserialize)]
+pub enum ReadPathError {
+    #[error("Path does not exist: {0}.")]
+    PathNotFound(String),
+    #[error("Delta table `{0}` doesn't exist. No commits found in _delta_log.")]
+    DeltaTableNotFound(String),
+    #[error("Iceberg table not found at `{0}`. No table metadata found.")]
+    IcebergTableNotFound(String),
+    #[error("Unable to infer schema for {format} at {locations}. It must be specified manually.")]
+    UnableToInferSchema { format: String, locations: String },
+}
+
+impl From<ReadPathError> for DataFusionError {
+    fn from(error: ReadPathError) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
 /// An error with a cause received from a remote worker.
 #[derive(Debug, Clone, Error)]
 #[error("remote error: {cause}")]
@@ -162,6 +180,7 @@ pub enum CommonErrorCause {
     DeltaTable(String),
     CommitStateUnknown(String),
     CommitRequiresReplanning(String),
+    ReadPath(ReadPathError),
     /// A producer task stream ended without committing (optionally carrying the producer's cause).
     StreamAborted(Option<Box<CommonErrorCause>>),
     /// Wraps an error cause whose operation cannot be safely retried by the scheduler.
@@ -198,6 +217,7 @@ impl fmt::Display for CommonErrorCause {
             | CommonErrorCause::DeltaTable(x)
             | CommonErrorCause::CommitStateUnknown(x)
             | CommonErrorCause::CommitRequiresReplanning(x) => write!(f, "{x}"),
+            CommonErrorCause::ReadPath(error) => error.fmt(f),
             CommonErrorCause::Python(PythonErrorCause { summary, .. }) => {
                 write!(f, "{summary}")
             }
@@ -297,6 +317,14 @@ impl CommonErrorCause {
             };
         }
 
+        if let Some(error) = error.downcast_ref::<ReadPathError>() {
+            return Self::ReadPath(error.clone());
+        }
+
+        if let Some(e) = error.downcast_ref::<object_store::Error>() {
+            return Self::Io(e.to_string());
+        }
+
         if let Some(cause) = Py::extract(error) {
             return Self::Python(cause);
         }
@@ -358,7 +386,7 @@ mod tests {
     struct NoPythonError;
 
     impl PythonErrorCauseExtractor for NoPythonError {
-        fn extract(_: &(dyn Error + 'static)) -> Option<PythonErrorCause> {
+        fn extract(_: &(dyn std::error::Error + 'static)) -> Option<PythonErrorCause> {
             None
         }
     }
@@ -528,6 +556,51 @@ mod tests {
             CommonErrorCause::new::<NoPythonError>(&with_cause),
             CommonErrorCause::StreamAborted(Some(inner))
                 if matches!(inner.as_ref(), CommonErrorCause::Execution(msg) if msg == "upstream failed")
+        ));
+    }
+
+    #[test]
+    fn object_store_error_downcasts_preserving_outer_message_and_source_chain() {
+        #[derive(Debug, Error)]
+        #[error("outer context ({0})")]
+        struct WrappedSource(#[source] io::Error);
+
+        let wrapped = WrappedSource(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "inner denied",
+        ));
+        assert!(wrapped.source().is_some());
+
+        let os_err = object_store::Error::Generic {
+            store: "S3",
+            source: Box::new(wrapped),
+        };
+        let expected = os_err.to_string();
+        assert!(expected.contains("outer context"));
+        assert!(expected.contains("inner denied"));
+
+        let df_external = DataFusionError::External(Box::new(os_err));
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&df_external),
+            CommonErrorCause::Io(ref msg) if msg == &expected
+        ));
+
+        let arrow_external = DataFusionError::ArrowError(
+            Box::new(ArrowError::ExternalError(Box::new(
+                object_store::Error::PermissionDenied {
+                    path: "bucket/key".to_string(),
+                    source: Box::new(WrappedSource(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "access denied",
+                    ))),
+                },
+            ))),
+            None,
+        );
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&arrow_external),
+            CommonErrorCause::Io(ref msg)
+                if msg.contains("outer context") && msg.contains("access denied")
         ));
     }
 }

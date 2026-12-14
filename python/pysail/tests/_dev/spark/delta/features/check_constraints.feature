@@ -417,3 +417,35 @@ Feature: Delta Lake CHECK Constraints
       Then query result
         | id |
         | -1 |
+
+  Rule: Reserved constraint names and NULL existing rows
+
+    Scenario: ADD CONSTRAINT rejects reserved __CHAR_VARCHAR_STRING_LENGTH_CHECK__ and existing NULL evaluations
+      Given variable location for temporary directory delta_check_reserved_and_null
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_check_reserved_and_null
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_check_reserved_and_null (
+          id INT,
+          amount INT
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        """
+      Given statement with error (?i)__CHAR_VARCHAR_STRING_LENGTH_CHECK__
+        """
+        ALTER TABLE delta_check_reserved_and_null
+        ADD CONSTRAINT __char_varchar_string_length_check__ CHECK (id > 0)
+        """
+      Given statement
+        """
+        INSERT INTO delta_check_reserved_and_null VALUES (1, NULL)
+        """
+      Given statement with error DELTA_NEW_CHECK_CONSTRAINT_VIOLATION
+        """
+        ALTER TABLE delta_check_reserved_and_null
+        ADD CONSTRAINT amount_positive CHECK (amount > 0)
+        """

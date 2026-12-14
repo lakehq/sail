@@ -349,7 +349,7 @@ fn extract_partition_columns(
         .collect()
 }
 
-fn get_schema_mode(
+pub(crate) fn get_schema_mode(
     options: &IcebergWriterExecOptions,
     sink_mode: &PhysicalSinkMode,
 ) -> Result<Option<SchemaMode>> {

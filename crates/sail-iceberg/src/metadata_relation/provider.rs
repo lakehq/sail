@@ -30,14 +30,7 @@ pub(crate) async fn metadata_relation_provider(
             relation_type.unsupported_reason(),
         ));
     }
-    let table = Arc::new(
-        Table::load_with_metadata_location(
-            session.runtime_env().as_ref(),
-            table_url,
-            metadata_location,
-        )
-        .await?,
-    );
+    let table = Arc::new(Table::load_with_session(session, table_url, metadata_location).await?);
     let schema = if relation_type == IcebergMetadataRelationType::Files {
         files::schema(table.metadata())?
     } else {

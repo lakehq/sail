@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,12 +11,25 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion_common::{Result, not_impl_err};
 
-use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
+use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
+use crate::catalog::{
+    CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext, TableColumnStatus,
+    TableKind, TableStatus,
+};
+use crate::column_features::ColumnFeatures;
 use crate::datasource::{
-    DataSource, DeleteInfo, MergeInfo, RowLevelTarget, SourceInfo, UpdateInfo,
+    DataSource, DeleteInfo, MergeInfo, OptionLayer, RowLevelTarget, SourceInfo, UpdateInfo,
 };
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
+
+/// Catalog information requested from the table format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableMetadataRequest {
+    Properties,
+    Schema { extended: bool },
+    ListColumns,
+}
 
 /// Metadata about an existing lake source needed during logical planning.
 #[derive(Debug, Clone)]
@@ -46,9 +60,34 @@ pub struct LakeSourceClone {
     pub post_commit: futures::future::BoxFuture<'static, ()>,
 }
 
+/// Information needed by a lake source to convert an existing Parquet table
+/// directory in-place into a lakehouse table (e.g. `CONVERT TO DELTA`).
+#[derive(Debug, Clone)]
+pub struct LakeSourceConvertToDeltaInfo {
+    pub path: String,
+    pub collect_stats: bool,
+    /// Declared partition columns (for path-based conversion with `PARTITIONED BY`,
+    /// or inherited from catalog metadata for catalog table conversion).
+    pub partition_columns: Vec<LakeSourceCreateTableColumn>,
+    /// Authoritative table columns when converting a catalog table.
+    pub table_columns: Option<Vec<LakeSourceCreateTableColumn>>,
+    pub comment: Option<String>,
+    pub properties: Vec<(String, String)>,
+}
+
+/// Prepared in-place Parquet-to-Delta conversion and its deferred storage publication.
+pub struct LakeSourceConvertToDelta {
+    /// True if the target directory was already a valid Delta table (no-op).
+    pub already_delta: bool,
+    pub metadata: LakeSourceMetadata,
+    pub publish: futures::future::BoxFuture<'static, Result<()>>,
+    /// Best-effort storage maintenance to run after successful publication.
+    pub post_commit: futures::future::BoxFuture<'static, ()>,
+}
+
 /// A column definition used when catalog DDL asks a lake source to create
 /// storage metadata before registering the catalog object.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct LakeSourceCreateTableColumn {
     pub metadata: std::collections::BTreeMap<String, String>,
     pub name: String,
@@ -60,17 +99,60 @@ pub struct LakeSourceCreateTableColumn {
     pub identity: Option<crate::catalog::CatalogTableColumnIdentity>,
 }
 
+impl From<&crate::catalog::TableColumnStatus> for LakeSourceCreateTableColumn {
+    fn from(column: &crate::catalog::TableColumnStatus) -> Self {
+        Self {
+            metadata: column.metadata.clone(),
+            name: column.name.clone(),
+            data_type: column.data_type.clone(),
+            nullable: column.nullable,
+            comment: column.comment.clone(),
+            default: column.default.clone(),
+            generated_always_as: column.generated_always_as.clone(),
+            identity: column.identity.clone(),
+        }
+    }
+}
+
+/// Delta-specific staging and in-place replacement metadata passed to
+/// [`LakeSource::create_table_metadata`] or [`crate::datasource::SinkMode::CreateStagedTable`].
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+pub struct DeltaCreateOptions {
+    /// The ID of the staging table allocated by the catalog, when creating a staged table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_table_id: Option<String>,
+    /// Opaque catalog-specific context identifying how the table was staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_context: Option<String>,
+    /// The Delta table properties that the catalog requires for the storage metadata of a
+    /// table it staged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub required_properties: BTreeMap<String, String>,
+    /// The Delta protocol that the catalog requires for the storage metadata of a table
+    /// it staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_protocol: Option<DeltaProtocolInfo>,
+    /// Catalog-reported columns and partition columns of an existing table being replaced
+    /// in place, used only as a fallback when no `_delta_log` snapshot exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_catalog_schema: Option<ExistingCatalogSchema>,
+}
+
 /// Information needed by a lake source to initialize storage metadata for a
-/// plain catalog `CREATE TABLE`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// plain catalog `CREATE TABLE` or staged table creation write.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 pub struct LakeSourceCreateTableInfo {
     pub path: String,
     pub columns: Vec<LakeSourceCreateTableColumn>,
     pub comment: Option<String>,
     pub partition_by: Vec<CatalogPartitionField>,
+    pub cluster_by: Option<Vec<Vec<String>>>,
     pub properties: Vec<(String, String)>,
     pub replace: bool,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub delta_create: Option<DeltaCreateOptions>,
 }
 
 impl LakeSourceCreateTableInfo {
@@ -84,10 +166,153 @@ impl LakeSourceCreateTableInfo {
 /// Storage metadata created by a lake source before catalog registration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LakeSourceCreateTableResult {
+    pub iceberg_display: Option<Box<crate::catalog::iceberg::IcebergTableDisplay>>,
     pub properties: Vec<(String, String)>,
     /// Authoritative schema and partitioning when registering an existing table.
     pub schema: Option<SchemaRef>,
     pub partition_by: Option<Vec<CatalogPartitionField>>,
+    /// The first version of the Delta log created for a table that the catalog staged.
+    pub created_metadata: Option<DeltaCreatedVersion>,
+}
+
+fn is_internal_storage_column_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "delta.columnMapping.id"
+            | "delta.columnMapping.physicalName"
+            | "delta.columnMapping.nested.ids"
+            | "parquet.field.id"
+            | "parquet.field.nested.ids"
+            | "PARQUET:field_id"
+    )
+}
+
+pub fn apply_lake_source_metadata_to_table_status(
+    status: &mut TableStatus,
+    metadata: LakeSourceMetadata,
+    refresh_properties: bool,
+    case_sensitive: bool,
+) {
+    let TableKind::Table {
+        columns,
+        partition_by,
+        properties,
+        ..
+    } = &mut status.kind
+    else {
+        return;
+    };
+
+    if let Some(inferred_partitions) = metadata.partition_by {
+        *partition_by = inferred_partitions;
+    }
+
+    let partition_exact: HashSet<&str> = partition_by.iter().map(|p| p.column.as_str()).collect();
+    let partition_ci: HashSet<String> = if case_sensitive {
+        HashSet::new()
+    } else {
+        partition_by
+            .iter()
+            .map(|p| p.column.to_ascii_lowercase())
+            .collect()
+    };
+    let old_columns = std::mem::take(columns);
+    let mut exact_old: HashMap<&str, Vec<usize>> = HashMap::with_capacity(old_columns.len());
+    let mut ci_old: HashMap<String, Vec<usize>> = if case_sensitive {
+        HashMap::new()
+    } else {
+        HashMap::with_capacity(old_columns.len())
+    };
+    for (idx, col) in old_columns.iter().enumerate() {
+        exact_old.entry(col.name.as_str()).or_default().push(idx);
+        if !case_sensitive {
+            ci_old
+                .entry(col.name.to_ascii_lowercase())
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut matched_old: HashSet<usize> = HashSet::with_capacity(old_columns.len());
+    let refreshed: Vec<TableColumnStatus> = metadata
+        .schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let matched_idx = exact_old
+                .get(field.name().as_str())
+                .and_then(|indices| {
+                    indices
+                        .iter()
+                        .copied()
+                        .find(|idx| !matched_old.contains(idx))
+                })
+                .or_else(|| {
+                    if case_sensitive {
+                        None
+                    } else {
+                        ci_old
+                            .get(&field.name().to_ascii_lowercase())
+                            .and_then(|indices| {
+                                indices
+                                    .iter()
+                                    .copied()
+                                    .find(|idx| !matched_old.contains(idx))
+                            })
+                    }
+                });
+            let existing = matched_idx.and_then(|idx| {
+                let col = old_columns.get(idx)?;
+                matched_old.insert(idx);
+                Some(col)
+            });
+            let features = ColumnFeatures::from_field(field.as_ref());
+            let filtered_metadata: BTreeMap<String, String> = field
+                .metadata()
+                .iter()
+                .filter(|(k, _)| !is_internal_storage_column_metadata_key(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let col_comment = features
+                .comment()
+                .or_else(|| field.metadata().get("doc").cloned())
+                .or_else(|| existing.and_then(|c| c.comment.clone()));
+            let is_partition = partition_exact.contains(field.name().as_str())
+                || (!case_sensitive && partition_ci.contains(&field.name().to_ascii_lowercase()));
+            TableColumnStatus {
+                metadata: filtered_metadata,
+                name: field.name().clone(),
+                data_type: field.data_type().clone(),
+                nullable: field.is_nullable(),
+                comment: col_comment,
+                default: features.current_default(),
+                generated_always_as: features.generation_expression(),
+                identity: features.identity(),
+                is_partition,
+                is_bucket: existing.is_some_and(|c| c.is_bucket),
+                is_cluster: existing.is_some_and(|c| c.is_cluster),
+            }
+        })
+        .collect();
+
+    *columns = refreshed;
+
+    if refresh_properties {
+        let authoritative_lower: HashSet<String> = metadata
+            .properties
+            .iter()
+            .map(|(k, _)| k.to_ascii_lowercase())
+            .collect();
+        let retained_options: Vec<(String, String)> = properties
+            .iter()
+            .filter(|(k, _)| {
+                k.starts_with("option.") && !authoritative_lower.contains(&k.to_ascii_lowercase())
+            })
+            .cloned()
+            .collect();
+        let mut updated_properties = metadata.properties;
+        updated_properties.extend(retained_options);
+        *properties = updated_properties;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -175,10 +400,16 @@ pub enum LakeSourceAlterTableOperation {
     AddCheckConstraint {
         name: String,
         expression: String,
+        validated_version: Option<i64>,
     },
     DropCheckConstraint {
         name: String,
         if_exists: bool,
+    },
+    /// Sets or clears Liquid Clustering columns (`ALTER TABLE ... CLUSTER BY (...)` / `NONE`).
+    ClusterBy {
+        columns: Vec<Vec<String>>,
+        case_sensitive: bool,
     },
 }
 
@@ -199,6 +430,12 @@ pub trait LakeSource: DataSource {
         !self.selects_table_version(options)
     }
 
+    /// Returns whether CTAS writes can be pre-staged in the catalog before physical planning
+    /// for the given session and write options.
+    fn supports_staged_ctas(&self, _ctx: &dyn Session, _options: &[OptionLayer]) -> Result<bool> {
+        Ok(false)
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         None
     }
@@ -216,7 +453,29 @@ pub trait LakeSource: DataSource {
         })
     }
 
+    /// Infers table metadata from storage during catalog command execution
+    /// (for example `DESCRIBE TABLE` and `LIST COLUMNS` when catalog column metadata is absent).
+    async fn infer_table_metadata(
+        &self,
+        _ctx: &TaskContext,
+        _path: &str,
+        _lakehouse_table: Option<LakehouseExecutionContext>,
+        _metadata_location: Option<String>,
+        _request: TableMetadataRequest,
+    ) -> Result<Option<LakeSourceMetadata>> {
+        Ok(None)
+    }
+
     /// Returns public table properties from the current storage metadata.
+    /// Returns the current pinned or latest table version for optimistic concurrency checks.
+    async fn current_table_version(
+        &self,
+        _ctx: &dyn Session,
+        _info: SourceInfo,
+    ) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
     async fn table_properties(
         &self,
         ctx: &dyn Session,
@@ -248,6 +507,16 @@ pub trait LakeSource: DataSource {
     ) -> Result<LakeSourceClone> {
         let _ = (ctx, source, destination, mode);
         not_impl_err!("SHALLOW CLONE is not supported for '{}'", self.name())
+    }
+
+    /// Prepares an in-place conversion of Parquet files into a lakehouse table.
+    async fn prepare_convert_to_delta(
+        &self,
+        ctx: &TaskContext,
+        info: LakeSourceConvertToDeltaInfo,
+    ) -> Result<LakeSourceConvertToDelta> {
+        let _ = (ctx, info);
+        not_impl_err!("CONVERT TO DELTA is not supported for '{}'", self.name())
     }
 
     /// Atomically creates or replaces an empty lakehouse table from a staged catalog replacement.
@@ -336,6 +605,12 @@ pub trait LakeSource: DataSource {
             | LakeSourceAlterTableOperation::DropCheckConstraint { .. } => {
                 not_impl_err!(
                     "CHECK constraint alteration not supported for lake source '{}'",
+                    self.name()
+                )
+            }
+            LakeSourceAlterTableOperation::ClusterBy { .. } => {
+                not_impl_err!(
+                    "CLUSTER BY alteration not supported for lake source '{}'",
                     self.name()
                 )
             }

@@ -28,43 +28,6 @@ pub enum ChangeDataFeedSupport {
 #[derive(Debug)]
 pub struct ChangeDataFeedToken;
 
-/// Row tracking state derived from a snapshot.
-#[derive(Debug)]
-pub enum RowTrackingToken {
-    Enabled(EnabledRowTrackingToken),
-    SupportedOnly(SupportedRowTrackingToken),
-    Suspended,
-    Unsupported,
-}
-
-/// Row tracking is enabled and new row ids can be allocated.
-#[derive(Debug)]
-pub struct EnabledRowTrackingToken {
-    pub next_row_id: i64,
-}
-
-impl EnabledRowTrackingToken {
-    pub fn assign_next_row_id(&mut self) -> i64 {
-        let id = self.next_row_id;
-        self.next_row_id = self.next_row_id.saturating_add(1);
-        id
-    }
-}
-
-/// Row tracking is supported but the table is not fully enabled yet.
-#[derive(Debug)]
-pub struct SupportedRowTrackingToken {
-    pub next_row_id: i64,
-}
-
-impl SupportedRowTrackingToken {
-    pub fn assign_next_row_id(&mut self) -> i64 {
-        let id = self.next_row_id;
-        self.next_row_id = self.next_row_id.saturating_add(1);
-        id
-    }
-}
-
 pub(crate) fn require_reader_writer_feature(
     snapshot: &DeltaSnapshot,
     feature: &TableFeature,

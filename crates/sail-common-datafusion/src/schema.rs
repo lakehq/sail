@@ -34,7 +34,7 @@ pub fn nullable_query_schema(schema: &Schema) -> Schema {
 /// must not be widened (Arrow extension types such as Variant/GeoArrow/UUID,
 /// marked Variant storage structs, and Spark UDTs matching
 /// `UserDefinedType.asNullable == this`).
-fn is_opaque_storage_field(field: &Field) -> bool {
+pub fn is_opaque_storage_field(field: &Field) -> bool {
     field.extension_type_name().is_some()
         || field.metadata().contains_key(SAIL_SPARK_UDT_METADATA_KEY)
         || crate::variant::is_variant_storage_field(field)

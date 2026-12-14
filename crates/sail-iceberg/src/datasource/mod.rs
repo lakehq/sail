@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub(crate) mod changelog;
 pub(crate) mod copy_on_write;
 pub mod expressions;
 pub mod imported_source;

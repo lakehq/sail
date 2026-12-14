@@ -4,8 +4,9 @@ import json
 
 import pytest
 from pyiceberg.table import StaticTable
-from pyspark.errors import PySparkException
+from pyspark.errors import AnalysisException, PySparkException
 
+from pysail.testing.spark.utils.common import pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.utils import pyiceberg_file_io_properties
 
@@ -61,6 +62,41 @@ def test_iceberg_load_identifier_matches_table_and_path(spark, read_table, ident
     for dataframe in [loaded, spark.table(identifier), spark.read.format("iceberg").load(str(path))]:
         _assert_table(dataframe, expected)
     assert [tuple(row) for row in loaded.where("id > 1").select("value").collect()] == [("two",)]
+
+
+@pytest.mark.parametrize(
+    ("case", "condition", "sql_state"),
+    [
+        ("missing", "PATH_NOT_FOUND", "42K03"),
+        ("empty", "TABLE_OR_VIEW_NOT_FOUND", "42P01"),
+        ("empty_metadata", "TABLE_OR_VIEW_NOT_FOUND", "42P01"),
+    ],
+)
+def test_iceberg_read_without_table_metadata(spark, tmp_path, case, condition, sql_state):
+    path = tmp_path / case
+    if case == "empty":
+        path.mkdir()
+    elif case == "empty_metadata":
+        (path / "metadata").mkdir(parents=True)
+
+    with pytest.raises(AnalysisException, match=rf"\[{condition}\]") as error:
+        spark.read.format("iceberg").load(str(path)).collect()
+    if pyspark_version() >= (4,):
+        assert error.value.getCondition() == condition
+        assert error.value.getSqlState() == sql_state
+    assert path.as_posix() in str(error.value)
+
+
+def test_iceberg_empty_object_store_root(spark):
+    with pytest.raises(AnalysisException, match=r"\[TABLE_OR_VIEW_NOT_FOUND\]") as error:
+        spark.read.format("iceberg").load("memory:///").collect()
+    assert "memory:///" in str(error.value)
+    assert "No table metadata found" in str(error.value)
+
+    missing = "memory:///missing-table"
+    with pytest.raises(AnalysisException, match=r"\[PATH_NOT_FOUND\]") as error:
+        spark.read.format("iceberg").load(missing).collect()
+    assert missing in str(error.value)
 
 
 @pytest.mark.parametrize("directory", ["ordinary", "literal#files"])

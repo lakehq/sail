@@ -54,7 +54,7 @@ server.start(background=False)
 ::: tip
 The Sail server runs in local mode by default. The server process uses a single Kerberos ticket from `kinit`.
 
-If running Sail in cluster mode (e.g. on Kubernetes), each worker instance requires its own Kerberos authentication via `kinit`.
+If you run Sail in cluster mode, such as on Kubernetes, each worker instance requires its own Kerberos authentication via `kinit`.
 :::
 
 ### Client Connection

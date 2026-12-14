@@ -13,6 +13,10 @@ use futures::{Stream, stream};
 use tokio_util::sync::CancellationToken;
 
 use crate::extension::SessionExtension;
+pub use crate::session::access_cleanup::{
+    AccessCleanupExec, AccessCleanupNode, AccessCleanupStream, extract_access_cleanups,
+    strip_access_cleanup_nodes,
+};
 
 #[tonic::async_trait]
 pub trait JobRunner: Send + Sync + 'static {

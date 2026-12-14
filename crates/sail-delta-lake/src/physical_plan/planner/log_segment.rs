@@ -77,7 +77,21 @@ pub async fn resolve_log_segment_files(
         });
     }
 
-    merge_catalog_managed_commits_for_planner(&mut files, catalog_managed_commits);
+    let mut start_version = latest_checkpoint_version
+        .map(|v| v.saturating_add(1))
+        .unwrap_or(0);
+    let mut end_version = max_version;
+    if let Some((start, end)) = options.commit_version_range {
+        start_version = start_version.max(start);
+        end_version = end_version.min(end);
+    }
+
+    merge_catalog_managed_commits_for_planner(
+        &mut files,
+        catalog_managed_commits,
+        start_version,
+        end_version,
+    );
 
     // Merge compaction files into commit files for the metadata-as-data scan path.
     // Both use the same ndjson format and can be read by the same JSON data source.
@@ -115,14 +129,6 @@ pub async fn resolve_log_segment_files(
         files.commit_files.sort();
     }
 
-    let mut start_version = latest_checkpoint_version
-        .map(|v| v.saturating_add(1))
-        .unwrap_or(0);
-    let mut end_version = max_version;
-    if let Some((start, end)) = options.commit_version_range {
-        start_version = start_version.max(start);
-        end_version = end_version.min(end);
-    }
     // Validate the selected replay inputs, not compaction candidates or replaced JSONs.
     let mut commits: Vec<_> = files
         .commit_files
@@ -145,31 +151,43 @@ pub async fn resolve_log_segment_files(
 fn merge_catalog_managed_commits_for_planner(
     files: &mut LogSegmentFiles,
     catalog_managed_commits: Option<&CatalogManagedCommitSet>,
+    start_version: i64,
+    end_version: i64,
 ) {
     let Some(catalog_managed_commits) = catalog_managed_commits else {
         return;
     };
 
-    let latest_table_version = catalog_managed_commits.latest_table_version;
-    if latest_table_version >= 0 {
+    let effective_end_version = if catalog_managed_commits.latest_table_version >= 0 {
+        end_version.min(catalog_managed_commits.latest_table_version)
+    } else {
+        end_version
+    };
+    if catalog_managed_commits.latest_table_version >= 0 {
         files.commit_files.retain(|file| {
             parse_log_file_version(file)
-                .map(|version| version <= latest_table_version)
+                .map(|version| version <= effective_end_version)
                 .unwrap_or(true)
         });
         files.compaction_files.retain(|file| {
             parse_compacted_json_versions(file)
-                .map(|(_, end)| end <= latest_table_version)
+                .map(|(_, end)| end <= effective_end_version)
                 .unwrap_or(true)
         });
     }
+
+    let in_range_commits: Vec<_> = catalog_managed_commits
+        .commits
+        .iter()
+        .filter(|commit| commit.version >= start_version && commit.version <= effective_end_version)
+        .collect();
 
     let mut by_version = files
         .commit_files
         .drain(..)
         .filter_map(|file| parse_log_file_version(&file).map(|version| (version, file)))
         .collect::<BTreeMap<_, _>>();
-    for commit in &catalog_managed_commits.commits {
+    for commit in &in_range_commits {
         by_version.insert(
             commit.version,
             catalog_managed_commit_file_name(&commit.file_name),
@@ -181,8 +199,7 @@ fn merge_catalog_managed_commits_for_planner(
         let Some((start, end)) = parse_compacted_json_versions(file) else {
             return true;
         };
-        !catalog_managed_commits
-            .commits
+        !in_range_commits
             .iter()
             .any(|commit| commit.version >= start && commit.version <= end)
     });

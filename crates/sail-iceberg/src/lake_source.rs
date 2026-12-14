@@ -15,7 +15,9 @@ use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
 use log::warn;
 use sail_common_datafusion::catalog::iceberg::is_iceberg_table_marker;
-use sail_common_datafusion::catalog::managed::metadata_location_value;
+use sail_common_datafusion::catalog::managed::{
+    METADATA_LOCATION_UNDERSCORE_KEY, metadata_location_value,
+};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, CommitAuthority, LakehouseExecutionContext, MetadataPointerAuthority,
     ScanAuthority,
@@ -34,6 +36,7 @@ use sail_common_datafusion::lakerelation::{
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
     LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
+    TableMetadataRequest,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
@@ -66,8 +69,9 @@ use crate::spec::{
     NullOrder, PartitionSpec, Schema, Snapshot, SortDirection, SortOrder, TableMetadata, Transform,
 };
 use crate::table::metadata_loader::{
-    load_metadata_file_bytes, metadata_file_version_from_path,
-    metadata_location_to_object_path_string, table_metadata_location,
+    ensure_new_table_location, is_missing_table_metadata, load_metadata_file_bytes,
+    metadata_file_version_from_path, metadata_location_to_object_path_string,
+    table_metadata_location,
 };
 use crate::table::{Table, find_latest_metadata_file};
 use crate::utils::metadata::metadata_files_for_version;
@@ -109,6 +113,34 @@ impl DataSource for IcebergLakeSource {
         Ok(self.create_source(ctx, info).await?.schema())
     }
 
+    fn validate_write_options(
+        &self,
+        ctx: &dyn Session,
+        options: &[OptionLayer],
+        is_replace: bool,
+    ) -> Result<()> {
+        let (clean_options, table_properties) =
+            split_iceberg_write_options_and_table_properties(options.to_vec())?;
+        let variant_shredding_option_presence =
+            IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
+        let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
+        validate_overwrite_mode(iceberg_options.overwrite_mode.as_deref())?;
+        let (_, properties) =
+            crate::properties::metadata_properties_from_table_properties(&table_properties)?;
+        let operation = if is_replace { "replacement" } else { "write" };
+        crate::operations::replacement::validate_write_file_format_properties(
+            &properties,
+            operation,
+        )?;
+        crate::table::metadata_loader::MetadataFileCodec::from_properties(&properties)?;
+        let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
+        writer_options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
+        writer_options.target_file_size(&properties)?;
+        writer_options.parquet_properties(&properties)?;
+        writer_options.variant_shredding_config(&properties)?;
+        Ok(())
+    }
+
     async fn create_writer(&self, _ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
         crate::options::snapshot_properties_from_options(&info.options)?;
         let Some(path) = find_path_in_options(&info.options) else {
@@ -122,12 +154,16 @@ impl DataSource for IcebergLakeSource {
             partition_by,
             bucket_by,
             sort_order,
+            cluster_by,
             options,
             lakehouse_table,
             snapshot_pins: _,
             overwrite_static_partition: _,
             catalog_commit: _,
         } = info;
+        if cluster_by.is_some() {
+            return not_impl_err!("CLUSTER BY for Iceberg format");
+        }
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Iceberg format");
         }
@@ -319,6 +355,20 @@ impl LakeSource for IcebergLakeSource {
         .is_ok_and(|resolved| !iceberg_options_select_table_version(&resolved))
     }
 
+    fn supports_staged_ctas(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<bool> {
+        let has_explicit_branch = options.iter().any(|layer| match layer {
+            OptionLayer::OptionList { items } => items
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
+            _ => false,
+        });
+        if has_explicit_branch {
+            return Ok(false);
+        }
+        let wap = crate::wap::SessionWapConfig::from_session(ctx)?;
+        Ok(wap.wap_branch.is_none() && wap.wap_id.is_none())
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         Some(self)
     }
@@ -343,63 +393,52 @@ impl LakeSource for IcebergLakeSource {
             metadata_location_from_options(&info.options),
             catalog_managed_iceberg_from_options(&info.options),
         )?;
-        let table = Table::load_with_metadata_location(
-            ctx.runtime_env().as_ref(),
-            table_url,
-            metadata_location,
-        )
-        .await?;
+        let table = Table::load_with_session(ctx, table_url, metadata_location).await?;
+        spark_table_properties(table.metadata())
+    }
+
+    async fn infer_table_metadata(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        path: &str,
+        lakehouse_table: Option<LakehouseExecutionContext>,
+        metadata_location: Option<String>,
+        request: TableMetadataRequest,
+    ) -> Result<Option<LakeSourceMetadata>> {
+        let Some(context) =
+            lakehouse_table.filter(|c| c.pointer == MetadataPointerAuthority::CatalogPropertyCas)
+        else {
+            return Ok(None);
+        };
+        let pointer = resolve_iceberg_metadata_location(Some(&context), metadata_location, true)?;
+        let url = Self::parse_table_url(vec![path.to_owned()]).await?;
+        let table = Table::load_with_task_context(ctx, url, pointer).await?;
         let metadata = table.metadata();
-        let mut properties = metadata.properties.clone();
-        let file_format = properties
-            .get("write.format.default")
-            .map(String::as_str)
-            .unwrap_or("parquet");
-        properties.insert("format".to_string(), format!("iceberg/{file_format}"));
-        properties.insert(
-            "format-version".to_string(),
-            (metadata.format_version as u8).to_string(),
-        );
-        properties.insert(
-            "current-snapshot-id".to_string(),
-            metadata
-                .current_snapshot()
-                .map(|snapshot| snapshot.snapshot_id().to_string())
-                .unwrap_or_else(|| "none".to_string()),
-        );
-        // These properties describe the schema and sort order, not user properties.
-        properties.remove("sort-order");
-        properties.remove("identifier-fields");
-        let schema = metadata.current_schema().ok_or_else(|| {
-            DataFusionError::Plan("Iceberg table has no current schema".to_string())
-        })?;
-        if let Some(order) = metadata
-            .sort_orders
-            .iter()
-            .find(|order| order.order_id == i64::from(metadata.default_sort_order_id.unwrap_or(0)))
-            && !order.is_unsorted()
-        {
-            properties.insert(
-                "sort-order".to_string(),
-                describe_sort_order(order, schema)?,
-            );
-        }
-        let mut identifiers = schema
-            .identifier_field_ids()
-            .map(|id| {
-                schema.name_by_field_id(id).ok_or_else(|| {
-                    DataFusionError::Plan(format!("Iceberg identifier field {id} does not exist"))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if !identifiers.is_empty() {
-            identifiers.sort_unstable();
-            properties.insert(
-                "identifier-fields".to_string(),
-                format!("[{}]", identifiers.join(",")),
-            );
-        }
-        Ok(properties.into_iter().collect())
+        let (schema, partition_by) = if request != TableMetadataRequest::Properties {
+            let schema = metadata
+                .current_schema()
+                .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
+            (
+                iceberg_schema_to_arrow(schema)?,
+                Some(catalog_partition_columns(metadata, Some(request))?),
+            )
+        } else {
+            (ArrowSchema::empty(), None)
+        };
+        Ok(Some(LakeSourceMetadata {
+            schema: Arc::new(schema),
+            properties: if matches!(request, TableMetadataRequest::Schema { extended: true }) {
+                spark_table_properties(metadata)?
+            } else {
+                metadata
+                    .properties
+                    .get("comment")
+                    .map(|comment| ("comment".to_owned(), comment.clone()))
+                    .into_iter()
+                    .collect()
+            },
+            partition_by,
+        }))
     }
 
     async fn infer_metadata(
@@ -461,12 +500,21 @@ impl LakeSource for IcebergLakeSource {
         let LakeSourceCreateTableInfo {
             path,
             columns,
-            comment: _,
+            comment,
             partition_by,
-            properties,
+            cluster_by,
+            mut properties,
             replace,
             lakehouse_table,
+            delta_create: _,
         } = info;
+        if let Some(comment) = comment {
+            properties.retain(|(key, _)| key != "comment");
+            properties.push(("comment".to_string(), comment));
+        }
+        if cluster_by.is_some() {
+            return not_impl_err!("CLUSTER BY for Iceberg format");
+        }
         let catalog_table = lakehouse_table
             .as_ref()
             .map(|context| context.catalog_table().to_vec());
@@ -487,15 +535,18 @@ impl LakeSource for IcebergLakeSource {
                     .current_schema()
                     .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".to_string()))?;
                 return Ok(LakeSourceCreateTableResult {
+                    iceberg_display: Some(Box::new(crate::catalog_support::table_display(
+                        &metadata,
+                    )?)),
                     schema: Some(Arc::new(
                         crate::datasource::type_converter::iceberg_schema_to_arrow(schema)?,
                     )),
                     partition_by: Some(partition_columns_from_table_metadata(&metadata)?),
                     properties: vec![(
-                        sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
-                            .to_string(),
+                        METADATA_LOCATION_UNDERSCORE_KEY.to_string(),
                         metadata_location,
                     )],
+                    ..Default::default()
                 });
             }
             Ok(metadata_file) => {
@@ -507,14 +558,10 @@ impl LakeSource for IcebergLakeSource {
                 }
                 Some((metadata_file, metadata))
             }
-            Err(err)
-                if err.to_string().contains("No metadata files found")
-                    && columns.is_empty()
-                    && !replace =>
-            {
+            Err(err) if is_missing_table_metadata(&err) && columns.is_empty() && !replace => {
                 return plan_err!("Iceberg CREATE TABLE requires at least one column");
             }
-            Err(err) if err.to_string().contains("No metadata files found") => None,
+            Err(err) if is_missing_table_metadata(&err) => None,
             Err(err) => return Err(err),
         };
 
@@ -573,9 +620,11 @@ impl LakeSource for IcebergLakeSource {
             .to_string();
 
         Ok(LakeSourceCreateTableResult {
+            iceberg_display: Some(Box::new(crate::catalog_support::table_display(
+                &bootstrap.table_metadata,
+            )?)),
             properties: vec![(
-                sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
-                    .to_string(),
+                METADATA_LOCATION_UNDERSCORE_KEY.to_string(),
                 metadata_location,
             )],
             ..Default::default()
@@ -734,6 +783,59 @@ impl UserDefinedLogicalNodeCore for IcebergWriteNode {
             schema: self.schema.clone(),
         })
     }
+}
+
+fn spark_table_properties(metadata: &TableMetadata) -> Result<Vec<(String, String)>> {
+    let mut properties = metadata.properties.clone();
+    let file_format = properties
+        .get("write.format.default")
+        .map(String::as_str)
+        .unwrap_or("parquet");
+    properties.insert("format".to_string(), format!("iceberg/{file_format}"));
+    properties.insert(
+        "format-version".to_string(),
+        (metadata.format_version as u8).to_string(),
+    );
+    properties.insert(
+        "current-snapshot-id".to_string(),
+        metadata
+            .current_snapshot()
+            .map(|snapshot| snapshot.snapshot_id().to_string())
+            .unwrap_or_else(|| "none".to_string()),
+    );
+    // These properties describe the schema and sort order, not user properties.
+    properties.remove("sort-order");
+    properties.remove("identifier-fields");
+    let schema = metadata
+        .current_schema()
+        .ok_or_else(|| DataFusionError::Plan("Iceberg table has no current schema".to_string()))?;
+    if let Some(order) = metadata
+        .sort_orders
+        .iter()
+        .find(|order| order.order_id == i64::from(metadata.default_sort_order_id.unwrap_or(0)))
+        && !order.is_unsorted()
+    {
+        properties.insert(
+            "sort-order".to_string(),
+            describe_sort_order(order, schema)?,
+        );
+    }
+    let mut identifiers = schema
+        .identifier_field_ids()
+        .map(|id| {
+            schema.name_by_field_id(id).ok_or_else(|| {
+                DataFusionError::Plan(format!("Iceberg identifier field {id} does not exist"))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !identifiers.is_empty() {
+        identifiers.sort_unstable();
+        properties.insert(
+            "identifier-fields".to_string(),
+            format!("[{}]", identifiers.join(",")),
+        );
+    }
+    Ok(properties.into_iter().collect())
 }
 
 fn describe_sort_order(order: &SortOrder, schema: &Schema) -> Result<String> {
@@ -954,11 +1056,22 @@ pub(crate) async fn plan_iceberg_write(
     } = node.options().clone();
 
     let replacement = match &mode {
-        SinkMode::ReplaceTable(replacement) => Some((**replacement).clone()),
+        SinkMode::ReplaceTable { replacement, .. } => Some((**replacement).clone()),
         _ => None,
     };
     let mut mode = match mode {
-        SinkMode::ReplaceTable(_) => PhysicalSinkMode::Overwrite,
+        SinkMode::ReplaceTable { mode, .. } => match mode {
+            sail_common::spec::SaveMode::Append => PhysicalSinkMode::Append,
+            sail_common::spec::SaveMode::Overwrite => PhysicalSinkMode::Overwrite,
+            sail_common::spec::SaveMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
+            sail_common::spec::SaveMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
+        },
+        SinkMode::CreateStagedTable { .. } => {
+            return not_impl_err!("staged table creation is not supported for Iceberg");
+        }
+        SinkMode::ReplaceTableDefinition(_) => {
+            return plan_err!("Iceberg table replacement requires staged table replacement");
+        }
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
         SinkMode::Append => PhysicalSinkMode::Append,
@@ -977,20 +1090,15 @@ pub(crate) async fn plan_iceberg_write(
     let variant_shredding_option_presence =
         IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
     let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
+    validate_overwrite_mode(iceberg_options.overwrite_mode.as_deref())?;
     if let Some(overwrite_mode) = iceberg_options.overwrite_mode.as_deref()
         && replacement.is_none()
+        && overwrite_mode.eq_ignore_ascii_case("dynamic")
+        && (matches!(mode, PhysicalSinkMode::Overwrite)
+            || matches!(&mode, PhysicalSinkMode::OverwriteIf { condition: Some(condition), .. }
+                if matches!(condition.expr, Expr::Literal(datafusion_common::ScalarValue::Boolean(Some(true)), _))))
     {
-        match overwrite_mode.to_ascii_lowercase().as_str() {
-            "dynamic"
-                if matches!(mode, PhysicalSinkMode::Overwrite)
-                    || matches!(&mode, PhysicalSinkMode::OverwriteIf { condition: Some(condition), .. }
-                    if matches!(condition.expr, Expr::Literal(datafusion_common::ScalarValue::Boolean(Some(true)), _))) =>
-            {
-                mode = PhysicalSinkMode::OverwritePartitions;
-            }
-            "dynamic" | "static" => {}
-            _ => return plan_err!("Invalid Iceberg overwrite-mode: {overwrite_mode}"),
-        }
+        mode = PhysicalSinkMode::OverwritePartitions;
     }
 
     let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
@@ -1033,11 +1141,13 @@ pub(crate) async fn plan_iceberg_write(
         // REST metadata is authoritative; no path discovery or metadata-file read is needed.
         None
     } else if is_replacement_cas {
-        // Catalog metadata_location is authoritative; never discover storage files for a
-        // staged create or override the captured catalog pointer on replacement.
+        // A replacement reads the captured catalog pointer. A new table needs an unused location.
         match replacement_cas_metadata_location.as_deref() {
             Some(location) => Some(metadata_location_to_object_path_string(location)?),
-            None => None,
+            None => {
+                ensure_new_table_location(&store, &table_url).await?;
+                None
+            }
         }
     } else {
         let resolved = match planned_metadata_location
@@ -1051,7 +1161,7 @@ pub(crate) async fn plan_iceberg_write(
         };
         match resolved {
             Ok(path) => Some(path),
-            Err(error) if error.to_string().contains("No metadata files found") => None,
+            Err(error) if is_missing_table_metadata(&error) => None,
             Err(error) => return plan_err!("cannot resolve Iceberg table metadata: {error}"),
         }
     };
@@ -1074,8 +1184,8 @@ pub(crate) async fn plan_iceberg_write(
 
     let table = if let Some(metadata_path) = &metadata_path {
         Some(
-            Table::load_with_metadata_location(
-                ctx.runtime_env().as_ref(),
+            Table::load_with_session(
+                ctx,
                 table_url.clone(),
                 Some(
                     replacement_cas_metadata_location
@@ -1099,7 +1209,19 @@ pub(crate) async fn plan_iceberg_write(
         .as_ref()
         .map(IcebergLakeSource::partition_columns_from_metadata)
         .transpose()?;
-    let resolved_write_target = if replacement.is_some() {
+    let resolved_write_target = if let Some(staged) = replacement.as_ref()
+        && staged.authority.execution().is_some_and(|execution| {
+            execution.operation == sail_common_datafusion::catalog::LakehouseOperation::Create
+        })
+        && staged.authority.is_metadata_location_cas()
+    {
+        crate::wap::resolve_write_target(
+            ctx,
+            None,
+            &staged.property_updates,
+            iceberg_options.branch.as_deref(),
+        )?
+    } else if replacement.is_some() {
         if iceberg_options.branch.is_some() {
             return plan_err!("Cannot replace a table with an explicit branch target");
         }
@@ -1272,7 +1394,11 @@ pub(crate) async fn plan_iceberg_write(
         })
         .transpose()?;
     if let Some(replacement) = &replacement {
-        // Replacement owns the definition irrespective of ordinary write schema options.
+        // A staged create still validates options against the requested save mode.
+        if !matches!(mode, PhysicalSinkMode::Overwrite) {
+            crate::physical_plan::write_context::get_schema_mode(&options, &mode)?;
+        }
+        // The staged table definition supplies the schema used by the writer.
         options.merge_schema = false;
         options.overwrite_schema = false;
         options.table_properties = replacement.catalog.properties.clone();
@@ -1508,6 +1634,7 @@ pub(crate) async fn load_iceberg_read_table(
     // so they neither hijack plain reads nor miss newly created tags/snapshots. A read with an
     // explicit metadata location pins by the exact store origin and object path that
     // `Table::load_with_metadata_location` reads.
+    let path_read = info.lakehouse_table.is_none();
     let pins = info.snapshot_pins.take();
     let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
     let pins = pins.filter(|_| !iceberg_options_select_table_version(&read.options));
@@ -1543,14 +1670,16 @@ pub(crate) async fn load_iceberg_read_table(
     {
         return Ok((table, read.options));
     }
-    let table = Arc::new(
-        Table::load_with_metadata_location(
-            ctx.runtime_env().as_ref(),
-            read.table_url,
-            read.metadata_location,
-        )
-        .await?,
-    );
+    let table = Table::load_with_session(ctx, read.table_url.clone(), read.metadata_location).await;
+    let table = match table {
+        Err(error) if path_read && is_missing_table_metadata(&error) => {
+            let url =
+                datafusion::datasource::listing::ListingTableUrl::try_new(read.table_url, None)?;
+            sail_data_source::ensure_read_path_exists(ctx, &url).await?;
+            return Err(error);
+        }
+        result => Arc::new(result?),
+    };
     if let (Some(pins), Some(pin_key)) = (&pins, pin_key) {
         pins.insert(pin_key, Arc::clone(&table))?;
     }
@@ -1605,7 +1734,7 @@ async fn resolve_iceberg_read(
     })
 }
 
-fn validate_iceberg_read_lakehouse_context(
+pub(crate) fn validate_iceberg_read_lakehouse_context(
     lakehouse_table: Option<&LakehouseExecutionContext>,
 ) -> Result<()> {
     let Some(context) = lakehouse_table else {
@@ -1637,17 +1766,6 @@ pub(crate) fn validate_iceberg_lakehouse_storage_access(
         // TODO: Wire REST remote signing into Iceberg FileIO/object-store access.
         warn!(
             "Iceberg REST catalog table {} advertises remote signing, which is not implemented yet",
-            context.catalog_table().join(".")
-        );
-    }
-    if context
-        .rest_session
-        .as_ref()
-        .is_some_and(|session| session.storage_credential_count > 0)
-    {
-        // TODO: Apply REST vended credentials to operation-scoped storage access.
-        warn!(
-            "Iceberg REST catalog table {} advertises vended storage credentials, which is not implemented yet",
             context.catalog_table().join(".")
         );
     }
@@ -1697,6 +1815,15 @@ impl IcebergLakeSource {
 pub(crate) fn partition_columns_from_table_metadata(
     metadata: &TableMetadata,
 ) -> Result<Vec<CatalogPartitionField>> {
+    catalog_partition_columns(metadata, None)
+}
+
+fn catalog_partition_columns(
+    metadata: &TableMetadata,
+    request: Option<TableMetadataRequest>,
+) -> Result<Vec<CatalogPartitionField>> {
+    use crate::spec::Transform;
+
     let spec = match metadata.default_partition_spec() {
         Some(spec) => spec,
         None => return Ok(vec![]),
@@ -1710,9 +1837,31 @@ pub(crate) fn partition_columns_from_table_metadata(
     })?;
 
     let mut columns = Vec::with_capacity(spec.fields().len());
+    let mut has_bucket = false;
     for field in spec.fields() {
-        if field.transform == crate::spec::Transform::Void {
-            continue;
+        match field.transform {
+            Transform::Void => continue,
+            Transform::Unknown if matches!(request, Some(TableMetadataRequest::Schema { .. })) => {
+                continue;
+            }
+            _ => {}
+        }
+        if request == Some(TableMetadataRequest::ListColumns) {
+            // Spark listColumns accepts top-level identities and one bucket transform.
+            match field.transform {
+                Transform::Identity
+                    if schema.as_struct().field_by_id(field.source_id).is_some() => {}
+                Transform::Bucket(_) if !has_bucket => has_bucket = true,
+                Transform::Bucket(_) => {
+                    return plan_err!("listColumns with multiple bucket transforms");
+                }
+                transform => {
+                    return plan_err!(
+                        "Unsupported partition transform {transform} on field '{}' in listColumns",
+                        field.name
+                    );
+                }
+            }
         }
         let col_name = schema
             .name_by_field_id(field.source_id)
@@ -1932,6 +2081,16 @@ fn alter_table_properties_conflict_error() -> DataFusionError {
     DataFusionError::Execution(format!(
         "Iceberg ALTER TABLE SET/UNSET TBLPROPERTIES failed after {MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES} retries due to concurrent metadata updates"
     ))
+}
+
+fn validate_overwrite_mode(overwrite_mode: Option<&str>) -> Result<()> {
+    if let Some(overwrite_mode) = overwrite_mode
+        && !overwrite_mode.eq_ignore_ascii_case("dynamic")
+        && !overwrite_mode.eq_ignore_ascii_case("static")
+    {
+        return plan_err!("Invalid Iceberg overwrite-mode: {overwrite_mode}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -158,6 +158,55 @@ pub(crate) struct StagedFile {
     pub(crate) publish: Publish,
 }
 
+/// How a multipart publisher resolves the [`MultipartStore`] for each file.
+#[derive(Clone)]
+pub enum MultipartTarget {
+    /// A single fixed multipart upload interface.
+    Fixed(Arc<dyn MultipartStore>),
+    /// Resolves the multipart upload interface per object path via the session's
+    /// [`MultipartStoreProvider`].
+    Resolved {
+        url: ObjectStoreUrl,
+        provider: Arc<MultipartStoreProvider>,
+    },
+}
+
+impl fmt::Debug for MultipartTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fixed(_) => f.debug_tuple("Fixed").field(&"<MultipartStore>").finish(),
+            Self::Resolved { url, .. } => f
+                .debug_struct("Resolved")
+                .field("url", url)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl MultipartTarget {
+    pub(crate) fn resolve(&self, location: &Path) -> Result<Option<Arc<dyn MultipartStore>>> {
+        match self {
+            Self::Fixed(store) => Ok(Some(Arc::clone(store))),
+            Self::Resolved { url, provider } => {
+                provider.multipart_store_for_path(url.as_ref(), location)
+            }
+        }
+    }
+}
+
+fn multipart_not_supported(location: &Path) -> object_store::Error {
+    object_store::Error::NotSupported {
+        source: format!("multipart upload is not supported for {location}").into(),
+    }
+}
+
+fn warn_multipart_not_aborted(upload_id: &str, location: &Path) {
+    log::warn!(
+        "the multipart upload {upload_id} of {location} is not aborted, since the session \
+        does not have the multipart upload interface of the object store"
+    );
+}
+
 /// Uploads the files of a write and makes them visible.
 ///
 /// The writer tasks and the commit of a write each create this for the same
@@ -169,7 +218,7 @@ pub enum Publisher {
     },
     Multipart {
         store: Arc<dyn ObjectStore>,
-        multipart: Arc<dyn MultipartStore>,
+        multipart: MultipartTarget,
         runtime: Option<RuntimeHandle>,
     },
 }
@@ -188,21 +237,36 @@ impl Publisher {
     /// The files are published with multipart uploads if the session
     /// gives the multipart upload interface of the object store.
     pub fn try_new(context: &TaskContext, url: &ObjectStoreUrl) -> Result<Self> {
+        Self::try_new_for_path(context, url, &Path::default())
+    }
+
+    /// Creates the publisher for an object store of the session at a target path prefix.
+    /// The files are published with multipart uploads if the session gives a
+    /// multipart upload interface for that URL and path.
+    pub fn try_new_for_path(
+        context: &TaskContext,
+        url: &ObjectStoreUrl,
+        path: &Path,
+    ) -> Result<Self> {
         let store = context.runtime_env().object_store(url)?;
-        let multipart = context
+        let provider = context
             .session_config()
-            .get_extension::<MultipartStoreProvider>()
-            .map(|provider| provider.multipart_store(url.as_ref()))
-            .transpose()?
-            .flatten();
-        Ok(match multipart {
-            Some(multipart) => Self::Multipart {
+            .get_extension::<MultipartStoreProvider>();
+        if let Some(provider) = provider
+            && provider
+                .multipart_store_for_path(url.as_ref(), path)?
+                .is_some()
+        {
+            return Ok(Self::Multipart {
                 store,
-                multipart,
+                multipart: MultipartTarget::Resolved {
+                    url: url.clone(),
+                    provider,
+                },
                 runtime: context.try_runtime_handle(),
-            },
-            None => Self::Rename { store },
-        })
+            });
+        }
+        Ok(Self::Rename { store })
     }
 
     pub(crate) fn store(&self) -> &Arc<dyn ObjectStore> {
@@ -222,7 +286,7 @@ impl Publisher {
         location: Path,
         part_size: usize,
         max_concurrency: usize,
-    ) -> StagedUpload {
+    ) -> Result<StagedUpload> {
         let buffered = Arc::new(AtomicUsize::new(0));
         let inner = match self {
             Self::Rename { store } => {
@@ -242,12 +306,14 @@ impl Publisher {
             Self::Multipart {
                 multipart, runtime, ..
             } => {
+                let multipart = multipart
+                    .resolve(&location)?
+                    .ok_or_else(|| multipart_not_supported(&location))?;
                 let parts = Arc::new(UploadedParts {
                     buffered: Arc::clone(&buffered),
                     ..Default::default()
                 });
-                let upload =
-                    DeferredUpload::new(Arc::clone(multipart), location, &parts, runtime.clone());
+                let upload = DeferredUpload::new(multipart, location, &parts, runtime.clone());
                 UploadState::Multipart {
                     writer: Box::new(WriteMultipart::new_with_chunk_size(
                         Box::new(upload),
@@ -258,7 +324,7 @@ impl Publisher {
                 }
             }
         };
-        StagedUpload { inner, buffered }
+        Ok(StagedUpload { inner, buffered })
     }
 
     /// Whether the files have a largest number of parts, which is the case
@@ -298,22 +364,63 @@ impl Publisher {
         write_id: &Uuid,
         file: &StagedFile,
     ) -> Result<()> {
-        let result = match (self, &file.publish) {
+        let result: Result<()> = match (self, &file.publish) {
             (Self::Rename { store }, Publish::Rename(id)) => {
                 let staged = staged_file_path(table_path, write_id, id);
-                store.rename(&staged, &file.location).await
+                match store.rename(&staged, &file.location).await {
+                    Ok(()) => Ok(()),
+                    Err(
+                        object_store::Error::NotSupported { .. }
+                        | object_store::Error::NotImplemented { .. },
+                    ) => {
+                        let copy_result = match store.copy(&staged, &file.location).await {
+                            Ok(()) => Ok(()),
+                            Err(
+                                object_store::Error::NotSupported { .. }
+                                | object_store::Error::NotImplemented { .. },
+                            ) => {
+                                crate::listing::catalog_commit::stream_copy_across_stores(
+                                    store,
+                                    &staged,
+                                    store,
+                                    &file.location,
+                                )
+                                .await
+                            }
+                            Err(err) => Err(DataFusionError::from(err)),
+                        };
+                        if copy_result.is_ok()
+                            && let Err(e) = store.delete(&staged).await
+                            && !matches!(e, object_store::Error::NotFound { .. })
+                        {
+                            log::warn!(
+                                "failed to remove the staged file for {}: {e}",
+                                file.location
+                            );
+                        }
+                        copy_result
+                    }
+                    Err(err) => Err(DataFusionError::from(err)),
+                }
             }
             (Self::Multipart { multipart, .. }, Publish::Multipart { upload_id, parts }) => {
-                let parts = parts
-                    .iter()
-                    .map(|part| PartId {
-                        content_id: part.clone(),
-                    })
-                    .collect();
-                multipart
-                    .complete_multipart(&file.location, upload_id, parts)
-                    .await
-                    .map(|_| ())
+                match multipart.resolve(&file.location) {
+                    Ok(Some(multipart)) => {
+                        let parts = parts
+                            .iter()
+                            .map(|part| PartId {
+                                content_id: part.clone(),
+                            })
+                            .collect();
+                        multipart
+                            .complete_multipart(&file.location, upload_id, parts)
+                            .await
+                            .map(|_| ())
+                            .map_err(DataFusionError::from)
+                    }
+                    Ok(None) => Err(multipart_not_supported(&file.location).into()),
+                    Err(error) => Err(error),
+                }
             }
             (Self::Rename { .. }, Publish::Multipart { .. })
             | (Self::Multipart { .. }, Publish::Rename(_)) => {
@@ -329,35 +436,40 @@ impl Publisher {
         if self.is_published(file).await {
             Ok(())
         } else {
-            Err(error.into())
+            Err(error)
         }
     }
 
     /// Removes what the file occupies before it is published.
     /// A failure is logged. The file is not visible in any case.
     pub(crate) async fn abort(&self, table_path: &Path, write_id: &Uuid, file: &StagedFile) {
-        let result = match (self, &file.publish) {
+        let result: Result<()> = match (self, &file.publish) {
             (_, Publish::Rename(id)) => {
                 let staged = staged_file_path(table_path, write_id, id);
                 match self.store().delete(&staged).await {
                     Err(object_store::Error::NotFound { .. }) => Ok(()),
-                    result => result,
+                    result => result.map_err(DataFusionError::from),
                 }
             }
             (Self::Multipart { multipart, .. }, Publish::Multipart { upload_id, .. }) => {
-                match multipart.abort_multipart(&file.location, upload_id).await {
-                    Err(object_store::Error::NotFound { .. }) => Ok(()),
-                    result => result,
+                match multipart.resolve(&file.location) {
+                    Ok(Some(multipart)) => {
+                        match multipart.abort_multipart(&file.location, upload_id).await {
+                            Err(object_store::Error::NotFound { .. }) => Ok(()),
+                            result => result.map_err(DataFusionError::from),
+                        }
+                    }
+                    Ok(None) => {
+                        warn_multipart_not_aborted(upload_id, &file.location);
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
                 }
             }
             (Self::Rename { .. }, Publish::Multipart { upload_id, .. }) => {
                 // The upload cannot be aborted without the multipart upload
                 // interface of the object store, so it stays open.
-                log::warn!(
-                    "the multipart upload {upload_id} of {} is not aborted, since the session \
-                    does not have the multipart upload interface of the object store",
-                    file.location
-                );
+                warn_multipart_not_aborted(upload_id, &file.location);
                 Ok(())
             }
         };
@@ -395,18 +507,34 @@ impl Publisher {
                 let file = files.get(i)?;
                 match (self, &file.publish) {
                     (Self::Multipart { multipart, .. }, Publish::Multipart { upload_id, .. }) => {
-                        let abort_res = multipart.abort_multipart(&file.location, upload_id).await;
-                        let published = self.is_published(file).await;
-                        if !published
-                            && let Err(e) = abort_res
-                            && !matches!(e, object_store::Error::NotFound { .. })
-                        {
-                            log::warn!(
-                                "failed to remove the staged file for {}: {e}",
-                                file.location
-                            );
+                        match multipart.resolve(&file.location) {
+                            Ok(Some(multipart)) => {
+                                let abort_res =
+                                    multipart.abort_multipart(&file.location, upload_id).await;
+                                let published = self.is_published(file).await;
+                                if !published
+                                    && let Err(e) = abort_res
+                                    && !matches!(e, object_store::Error::NotFound { .. })
+                                {
+                                    log::warn!(
+                                        "failed to remove the staged file for {}: {e}",
+                                        file.location
+                                    );
+                                }
+                                published.then(|| file.location.clone())
+                            }
+                            Ok(None) => {
+                                warn_multipart_not_aborted(upload_id, &file.location);
+                                self.is_published(file).await.then(|| file.location.clone())
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "failed to remove the staged file for {}: {e}",
+                                    file.location
+                                );
+                                self.is_published(file).await.then(|| file.location.clone())
+                            }
                         }
-                        published.then(|| file.location.clone())
                     }
                     _ => {
                         self.abort(table_path, write_id, file).await;
@@ -767,7 +895,7 @@ mod tests {
 
     const WRITE_ID: Uuid = Uuid::from_u128(7);
 
-    fn upload(store: &Arc<FaultStore>, mode: Mode, part_size: usize) -> StagedUpload {
+    fn upload(store: &Arc<FaultStore>, mode: Mode, part_size: usize) -> Result<StagedUpload> {
         store.publisher(mode).upload(
             &Path::from("table"),
             &WRITE_ID,
@@ -786,10 +914,27 @@ mod tests {
         }
     }
 
+    async fn stage_file(
+        publisher: &Publisher,
+        table: &Path,
+        path: &str,
+        data: &'static [u8],
+    ) -> Result<StagedFile> {
+        let location = Path::from(path);
+        let mut upload = publisher.upload(table, &WRITE_ID, location.clone(), 2, 4)?;
+        upload.put(Bytes::from_static(data)).await?;
+        Ok(StagedFile {
+            location,
+            size: data.len() as u64,
+            num_rows: 1,
+            publish: upload.finish().await?,
+        })
+    }
+
     #[tokio::test]
     async fn test_staged_object_is_hidden_from_readers() -> Result<()> {
         let store = FaultStore::new();
-        let mut upload = upload(&store, Mode::Rename, 2);
+        let mut upload = upload(&store, Mode::Rename, 2)?;
         let Publish::Rename(id) = upload.finish().await? else {
             return internal_err!("unexpected upload");
         };
@@ -816,7 +961,7 @@ mod tests {
         for mode in Mode::ALL {
             let store = FaultStore::new();
             let publisher = store.publisher(mode);
-            let mut upload = upload(&store, mode, 2);
+            let mut upload = upload(&store, mode, 2)?;
             upload.put(Bytes::from_static(b"abc")).await?;
             upload.put(Bytes::from_static(b"de")).await?;
             let buffered = upload.buffered();
@@ -871,7 +1016,7 @@ mod tests {
     async fn test_upload_counts_the_data_that_is_not_stored() -> Result<()> {
         for mode in Mode::ALL {
             let store = FaultStore::new();
-            let mut upload = upload(&store, mode, 4);
+            let mut upload = upload(&store, mode, 4)?;
             let buffered = upload.buffered();
             // The data of a part that is not full is in memory.
             upload.put(Bytes::from_static(b"abc")).await?;
@@ -899,7 +1044,7 @@ mod tests {
     async fn test_upload_without_a_full_part_sends_no_request_until_it_is_finished() -> Result<()> {
         for mode in Mode::ALL {
             let store = FaultStore::new();
-            let mut upload = upload(&store, mode, 4);
+            let mut upload = upload(&store, mode, 4)?;
             upload.put(Bytes::from_static(b"abc")).await?;
             assert_eq!(store.requests(), Vec::<String>::new());
             drop(upload);
@@ -908,7 +1053,7 @@ mod tests {
 
             // A small file takes one request to stage it with a rename,
             // and two requests with a multipart upload.
-            let mut upload = self::upload(&store, mode, 4);
+            let mut upload = self::upload(&store, mode, 4)?;
             upload.put(Bytes::from_static(b"abc")).await?;
             upload.finish().await?;
             let expected = match mode {
@@ -921,7 +1066,7 @@ mod tests {
             assert_eq!(store.requests(), expected);
 
             // A file without data cannot be a multipart upload.
-            let mut upload = self::upload(&store, mode, 4);
+            let mut upload = self::upload(&store, mode, 4)?;
             assert_eq!(upload.finish().await.is_ok(), mode == Mode::Rename);
         }
         Ok(())
@@ -933,7 +1078,7 @@ mod tests {
         for request in ["CREATE", "PART"] {
             let store = FaultStore::new();
             let gate = store.hold(request);
-            let mut upload = upload(&store, Mode::Multipart, 2);
+            let mut upload = upload(&store, Mode::Multipart, 2)?;
             upload.put(Bytes::from_static(b"abcd")).await?;
             gate.wait_for(1).await;
             // The data of the parts is in memory while it is uploaded.
@@ -956,7 +1101,7 @@ mod tests {
         for (request, aborts) in [("CREATE", 0), ("PART", 1)] {
             let store = FaultStore::new();
             store.fail(request, 0);
-            let mut upload = upload(&store, Mode::Multipart, 2);
+            let mut upload = upload(&store, Mode::Multipart, 2)?;
             upload.put(Bytes::from_static(b"abcd")).await?;
             let result = upload.finish().await;
             assert!(
@@ -976,7 +1121,7 @@ mod tests {
         for mode in Mode::ALL {
             let store = FaultStore::new();
             let publisher = store.publisher(mode);
-            let mut upload = upload(&store, mode, 2);
+            let mut upload = upload(&store, mode, 2)?;
             upload.put(Bytes::from_static(b"abc")).await?;
             let file = staged_file(upload.finish().await?, 3);
             drop(upload);
@@ -1053,14 +1198,14 @@ mod tests {
         let blocks = Arc::new(BlockStore::default());
         let publisher = Publisher::Multipart {
             store: Arc::new(object_store::memory::InMemory::new()),
-            multipart: Arc::clone(&blocks) as Arc<dyn MultipartStore>,
+            multipart: MultipartTarget::Fixed(Arc::clone(&blocks) as Arc<dyn MultipartStore>),
             runtime: RuntimeHandle::try_current().ok(),
         };
         let location = Path::from("table/p=1/file.parquet");
         let mut attempts = vec![];
         for data in [&b"first attempt"[..], &b"second"[..]] {
             let mut upload =
-                publisher.upload(&Path::from("table"), &WRITE_ID, location.clone(), 4, 4);
+                publisher.upload(&Path::from("table"), &WRITE_ID, location.clone(), 4, 4)?;
             upload.put(Bytes::from_static(data)).await?;
             attempts.push(upload.finish().await?);
         }
@@ -1115,6 +1260,35 @@ mod tests {
                 "{multipart:?}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_publisher_try_new_for_path_resolves_per_path_multipart() -> Result<()> {
+        let url = ObjectStoreUrl::parse("memory://")?;
+        let store = FaultStore::new();
+        let multipart_store = Arc::clone(&store);
+        let config = SessionConfig::new().with_extension(Arc::new(
+            MultipartStoreProvider::new_for_path(move |_, path| {
+                let enabled = path.as_ref() == "vended/multipart";
+                Ok(enabled.then(|| Arc::clone(&multipart_store) as Arc<dyn MultipartStore>))
+            }),
+        ));
+        let context = TaskContext::default().with_session_config(config);
+        context
+            .runtime_env()
+            .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+
+        let multipart_publisher =
+            Publisher::try_new_for_path(&context, &url, &Path::from("vended/multipart"))?;
+        assert!(matches!(multipart_publisher, Publisher::Multipart { .. }));
+
+        let rename_publisher =
+            Publisher::try_new_for_path(&context, &url, &Path::from("vended/rename"))?;
+        assert!(matches!(rename_publisher, Publisher::Rename { .. }));
+
+        let default_publisher = Publisher::try_new(&context, &url)?;
+        assert!(matches!(default_publisher, Publisher::Rename { .. }));
         Ok(())
     }
 
@@ -1193,7 +1367,7 @@ mod tests {
         });
         let publisher = Publisher::Multipart {
             store: Arc::new(object_store::memory::InMemory::new()),
-            multipart: store,
+            multipart: MultipartTarget::Fixed(store),
             runtime: Some(RuntimeHandle::new(
                 primary.handle().clone(),
                 compute.handle().clone(),
@@ -1207,7 +1381,7 @@ mod tests {
                 Path::from("table/p=1/file.parquet"),
                 4,
                 1,
-            );
+            )?;
             upload.put(Bytes::from_static(b"abcd")).await?;
             drop(upload);
             Ok::<_, DataFusionError>(())
@@ -1218,6 +1392,300 @@ mod tests {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         assert_eq!(abort_runtime_id, primary_id);
         assert_ne!(abort_runtime_id, compute_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_publisher_routes_descendant_multipart_per_file() -> Result<()> {
+        let url = ObjectStoreUrl::parse("memory://")?;
+        let table_store = FaultStore::new();
+        let partition_store = FaultStore::new();
+        let table_mp = Arc::clone(&table_store);
+        let partition_mp = Arc::clone(&partition_store);
+        let config = SessionConfig::new().with_extension(Arc::new(
+            MultipartStoreProvider::new_for_path(move |_, path| {
+                if path.prefix_matches(&Path::from("table/partition=x")) {
+                    Ok(Some(Arc::clone(&partition_mp) as Arc<dyn MultipartStore>))
+                } else if path.prefix_matches(&Path::from("table")) {
+                    Ok(Some(Arc::clone(&table_mp) as Arc<dyn MultipartStore>))
+                } else {
+                    Ok(None)
+                }
+            }),
+        ));
+        let context = TaskContext::default().with_session_config(config);
+        context.runtime_env().register_object_store(
+            url.as_ref(),
+            Arc::clone(&table_store) as Arc<dyn ObjectStore>,
+        );
+
+        let table = Path::from("table");
+        let publisher = Publisher::try_new_for_path(&context, &url, &table)?;
+
+        let part_file = stage_file(
+            &publisher,
+            &table,
+            "table/partition=x/part-0.parquet",
+            b"part",
+        )
+        .await?;
+        publisher.publish(&table, &WRITE_ID, &part_file).await?;
+        assert_eq!(
+            partition_store.objects().await?,
+            vec!["table/partition=x/part-0.parquet"]
+        );
+        assert!(table_store.objects().await?.is_empty());
+        assert_eq!(partition_store.count("CREATE"), 1);
+        assert_eq!(partition_store.count("COMPLETE"), 1);
+        assert_eq!(table_store.count("CREATE"), 0);
+
+        let abort_file = stage_file(
+            &publisher,
+            &table,
+            "table/partition=x/part-1.parquet",
+            b"drop",
+        )
+        .await?;
+        publisher.abort(&table, &WRITE_ID, &abort_file).await;
+        assert_eq!(partition_store.count("ABORT"), 1);
+        assert!(partition_store.open_uploads().is_empty());
+        assert_eq!(table_store.count("ABORT"), 0);
+
+        let root_file = stage_file(&publisher, &table, "table/part-0.parquet", b"root").await?;
+        publisher.publish(&table, &WRITE_ID, &root_file).await?;
+        assert_eq!(table_store.objects().await?, vec!["table/part-0.parquet"]);
+        assert_eq!(table_store.count("COMPLETE"), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_publisher_pins_backend_across_route_replacement() -> Result<()> {
+        let url = ObjectStoreUrl::parse("memory://")?;
+        let route_a = FaultStore::new();
+        let route_b = FaultStore::new();
+        let active = Arc::new(Mutex::new(Arc::clone(&route_a)));
+        let active_mp = Arc::clone(&active);
+        let config = SessionConfig::new().with_extension(Arc::new(
+            MultipartStoreProvider::new_for_path(move |_, _| {
+                let guard = active_mp.lock().unwrap_or_else(PoisonError::into_inner);
+                Ok(Some(Arc::clone(&guard) as Arc<dyn MultipartStore>))
+            }),
+        ));
+        let context = TaskContext::default().with_session_config(config);
+        context
+            .runtime_env()
+            .register_object_store(url.as_ref(), Arc::clone(&route_a) as Arc<dyn ObjectStore>);
+
+        let table = Path::from("table");
+        let publisher = Publisher::try_new_for_path(&context, &url, &table)?;
+
+        let gate = route_a.hold_at("PART", "aborted.parquet");
+        let mut upload_aborted = publisher.upload(
+            &table,
+            &WRITE_ID,
+            Path::from("table/p=1/aborted.parquet"),
+            2,
+            4,
+        )?;
+        upload_aborted.put(Bytes::from_static(b"abcd")).await?;
+        gate.wait_for(1).await;
+
+        let mut upload_finished = publisher.upload(
+            &table,
+            &WRITE_ID,
+            Path::from("table/p=1/finished.parquet"),
+            2,
+            4,
+        )?;
+
+        *active.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&route_b);
+
+        let next_file = stage_file(&publisher, &table, "table/p=1/next.parquet", b"next").await?;
+        publisher.publish(&table, &WRITE_ID, &next_file).await?;
+        assert_eq!(route_b.objects().await?, vec!["table/p=1/next.parquet"]);
+        assert!(route_b.open_uploads().is_empty());
+
+        drop(upload_aborted);
+        gate.open();
+        route_a.wait_for_requests("ABORT", 1).await?;
+        assert_eq!(route_a.count("ABORT"), 1);
+        assert_eq!(route_b.count("ABORT"), 0);
+
+        upload_finished.put(Bytes::from_static(b"wxyz")).await?;
+        let _ = upload_finished.finish().await?;
+        assert_eq!(route_a.open_uploads(), vec!["table/p=1/finished.parquet"]);
+        assert!(route_b.open_uploads().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_publisher_missing_route_fails_closed_and_retries_idempotently() -> Result<()> {
+        #[derive(Clone, Copy)]
+        enum RouteState {
+            Active,
+            Missing,
+            Error,
+        }
+
+        let url = ObjectStoreUrl::parse("memory://")?;
+        let store = FaultStore::new();
+        let state = Arc::new(Mutex::new(RouteState::Active));
+        let mp = Arc::clone(&store);
+        let state_mp = Arc::clone(&state);
+        let config = SessionConfig::new().with_extension(Arc::new(
+            MultipartStoreProvider::new_for_path(move |_, _| {
+                let current = *state_mp.lock().unwrap_or_else(PoisonError::into_inner);
+                match current {
+                    RouteState::Active => Ok(Some(Arc::clone(&mp) as Arc<dyn MultipartStore>)),
+                    RouteState::Missing => Ok(None),
+                    RouteState::Error => internal_err!("route lookup failed"),
+                }
+            }),
+        ));
+        let context = TaskContext::default().with_session_config(config);
+        context
+            .runtime_env()
+            .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+
+        let table = Path::from("table");
+        let publisher = Publisher::try_new_for_path(&context, &url, &table)?;
+        let file = stage_file(&publisher, &table, "table/p=1/file.parquet", b"abcde").await?;
+        let location = file.location.clone();
+
+        *state.lock().unwrap_or_else(PoisonError::into_inner) = RouteState::Missing;
+
+        let upload_err = publisher.upload(&table, &WRITE_ID, location.clone(), 2, 4);
+        assert!(matches!(
+            upload_err,
+            Err(DataFusionError::ObjectStore(e))
+                if matches!(e.as_ref(), object_store::Error::NotSupported { .. })
+        ));
+
+        let publish_err = publisher.publish(&table, &WRITE_ID, &file).await;
+        assert!(matches!(
+            publish_err,
+            Err(DataFusionError::ObjectStore(e))
+                if matches!(e.as_ref(), object_store::Error::NotSupported { .. })
+        ));
+        assert!(
+            publisher
+                .abort_unpublished(&table, &WRITE_ID, std::slice::from_ref(&file))
+                .await
+                .is_empty()
+        );
+
+        // Once the object is already materialized, publish and abort_unpublished
+        // still observe it via `is_published` even when multipart resolution returns
+        // `Ok(None)` or `Err(_)`.
+        store.inner().put(&location, "abcde".into()).await?;
+
+        publisher.publish(&table, &WRITE_ID, &file).await?;
+        assert_eq!(
+            publisher
+                .abort_unpublished(&table, &WRITE_ID, std::slice::from_ref(&file))
+                .await,
+            vec![location.clone()]
+        );
+
+        *state.lock().unwrap_or_else(PoisonError::into_inner) = RouteState::Error;
+        publisher.publish(&table, &WRITE_ID, &file).await?;
+        assert_eq!(
+            publisher
+                .abort_unpublished(&table, &WRITE_ID, std::slice::from_ref(&file))
+                .await,
+            vec![location]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_rename_falls_back_to_stream_copy_across_vended_routes() -> Result<()> {
+        use datafusion::execution::object_store::ObjectStoreRegistry;
+        use futures::TryStreamExt;
+        use object_store::memory::InMemory;
+        use sail_common_datafusion::catalog::{
+            StorageAccess, StorageCredential, TableStorageCredentials,
+        };
+        use sail_object_store::{
+            DynamicObjectStoreRegistry, ScopedRouteInstall, StorageCredentialFetch,
+            StorageRouteTarget, TableOwnerKey, VendedObjectStores, VendedRegistryTarget,
+            VendedStoreFactory,
+        };
+        use url::Url;
+
+        let handle = tokio::runtime::Handle::current();
+        let reg = Arc::new(DynamicObjectStoreRegistry::new(RuntimeHandle::new(
+            handle.clone(),
+            handle,
+        )));
+        let root_url =
+            Url::parse("s3://bucket").map_err(|e| internal_datafusion_err!("invalid url: {e}"))?;
+        let base_store = Arc::new(InMemory::new());
+        let sub_store = Arc::new(InMemory::new());
+        reg.register_store(&root_url, Arc::clone(&base_store) as Arc<dyn ObjectStore>);
+
+        let sub_for_factory = Arc::clone(&sub_store);
+        let factory: VendedStoreFactory =
+            Arc::new(move |_| Ok(Arc::clone(&sub_for_factory) as Arc<dyn ObjectStore>));
+        let vended = VendedObjectStores::with_factory(
+            VendedRegistryTarget::Dynamic(Arc::clone(&reg)),
+            factory,
+        );
+        let creds = TableStorageCredentials {
+            credential: StorageCredential::S3 {
+                access_key_id: "sub-key".to_string(),
+                secret_access_key: "secret".to_string(),
+                session_token: None,
+                endpoint: None,
+            },
+            expires_at_ms: None,
+            access: StorageAccess::ReadWrite,
+        };
+        let creds_for_fetch = creds.clone();
+        let fetch: StorageCredentialFetch =
+            Arc::new(move |_| Box::pin(futures::future::ready(Ok(creds_for_fetch.clone()))));
+        vended.install_all(
+            &TableOwnerKey::new("cat", ["db"], "tbl", false),
+            vec![ScopedRouteInstall::new(
+                StorageRouteTarget::new(root_url.clone(), Path::from("table/p=2")),
+                creds,
+                fetch,
+            )],
+        )?;
+
+        let routed_store = reg.get_store(&root_url)?;
+        let publisher = Publisher::Rename {
+            store: routed_store,
+        };
+        let table = Path::from("table");
+        let file = stage_file(
+            &publisher,
+            &table,
+            "table/p=2/file.parquet",
+            b"cross-route-bytes",
+        )
+        .await?;
+        assert_eq!(
+            base_store.list(None).try_collect::<Vec<_>>().await?.len(),
+            1
+        );
+
+        publisher.publish(&table, &WRITE_ID, &file).await?;
+
+        let published = sub_store
+            .get(&Path::from("table/p=2/file.parquet"))
+            .await?
+            .bytes()
+            .await?;
+        assert_eq!(published.as_ref(), b"cross-route-bytes");
+        assert!(
+            base_store
+                .list(None)
+                .try_collect::<Vec<_>>()
+                .await?
+                .is_empty(),
+            "staged source file on base route must be cleaned up after cross-route copy"
+        );
         Ok(())
     }
 }

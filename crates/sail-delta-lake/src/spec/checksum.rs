@@ -1,11 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/7d2762ec74bf7571e43123316722b343a70cb2fd/PROTOCOL.md
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::spec::actions::DomainMetadata;
 use crate::spec::{Add, Metadata, Protocol, Transaction};
+
+pub(crate) fn parse_checksum_domain_metadata(
+    domains: Vec<DomainMetadata>,
+) -> Option<HashMap<String, DomainMetadata>> {
+    let mut map = HashMap::with_capacity(domains.len());
+    for domain in domains {
+        if domain.removed || map.insert(domain.domain.clone(), domain).is_some() {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+pub(crate) fn format_checksum_domain_metadata<'a>(
+    protocol: &Protocol,
+    domains: impl IntoIterator<Item = &'a DomainMetadata>,
+) -> Option<Vec<DomainMetadata>> {
+    let mut domain_metadata: Vec<_> = domains
+        .into_iter()
+        .filter(|d| !d.removed)
+        .cloned()
+        .collect();
+    domain_metadata.sort_by(|left, right| left.domain.cmp(&right.domain));
+    (protocol.may_have_domain_metadata() || !domain_metadata.is_empty()).then_some(domain_metadata)
+}
 
 // Version checksum for a committed Delta log version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

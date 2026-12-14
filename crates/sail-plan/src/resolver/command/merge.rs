@@ -178,6 +178,7 @@ impl PlanResolver<'_> {
             .resolve_delta_row_level_check_constraints(
                 &target_metadata.format,
                 &target_metadata.options,
+                &target_metadata.partition_by,
                 target_schema,
                 state,
             )

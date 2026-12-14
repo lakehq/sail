@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod cache;
 pub(crate) mod files;
 pub mod metadata_loader;
 
+use std::sync::Arc;
+
+pub use cache::IcebergMetadataCache;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::TaskContext;
 pub use metadata_loader::find_latest_metadata_file;
 use url::Url;
 
@@ -15,6 +20,7 @@ use crate::operations::Transaction;
 use crate::options::r#gen::IcebergReadOptions;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{PartitionSpec, Schema, Snapshot, TableMetadata};
+use crate::table::cache::{CacheLookup, IcebergCacheContext};
 
 /// High-level representation of an Iceberg table backed by ObjectStore + metadata.
 pub struct Table {
@@ -27,7 +33,39 @@ pub struct Table {
 impl Table {
     /// Load table metadata and IO context using the provided execution session.
     pub async fn load(ctx: &dyn Session, table_url: Url) -> Result<Self> {
-        Self::load_with_metadata_location(ctx.runtime_env().as_ref(), table_url, None).await
+        Self::load_with_session(ctx, table_url, None).await
+    }
+
+    /// Load table metadata from an explicit metadata location using session-scoped caches.
+    pub async fn load_with_session(
+        ctx: &dyn Session,
+        table_url: Url,
+        metadata_location: Option<String>,
+    ) -> Result<Self> {
+        let cache_ctx = IcebergCacheContext::from_session(ctx, &table_url);
+        Self::load_internal(
+            ctx.runtime_env().as_ref(),
+            table_url,
+            metadata_location,
+            cache_ctx,
+        )
+        .await
+    }
+
+    /// Load table metadata from an explicit metadata location using task-scoped caches.
+    pub async fn load_with_task_context(
+        ctx: &TaskContext,
+        table_url: Url,
+        metadata_location: Option<String>,
+    ) -> Result<Self> {
+        let cache_ctx = IcebergCacheContext::from_task_context(ctx, &table_url);
+        Self::load_internal(
+            ctx.runtime_env().as_ref(),
+            table_url,
+            metadata_location,
+            cache_ctx,
+        )
+        .await
     }
 
     /// Load table metadata from an explicit metadata location when one is provided.
@@ -35,6 +73,15 @@ impl Table {
         runtime: &datafusion::execution::runtime_env::RuntimeEnv,
         table_url: Url,
         metadata_location: Option<String>,
+    ) -> Result<Self> {
+        Self::load_internal(runtime, table_url, metadata_location, None).await
+    }
+
+    async fn load_internal(
+        runtime: &datafusion::execution::runtime_env::RuntimeEnv,
+        table_url: Url,
+        metadata_location: Option<String>,
+        cache_ctx: Option<Arc<IcebergCacheContext>>,
     ) -> Result<Self> {
         log::trace!(
             "Loading Iceberg table: table_url={}, metadata_location={:?}",
@@ -45,38 +92,110 @@ impl Table {
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let store_ctx = StoreContext::new(object_store.clone(), &table_url)?;
-        let (metadata_file, metadata_location) = match metadata_location {
-            Some(location) => {
-                let metadata_file =
-                    metadata_loader::metadata_location_to_object_path_string(&location)?;
-                let metadata_location = if crate::utils::parse_absolute_url(&location).is_some() {
-                    location
-                } else {
-                    metadata_loader::table_metadata_location(&table_url, &metadata_file)?
-                };
-                (metadata_file, metadata_location)
-            }
+        let store_ctx =
+            StoreContext::new(object_store.clone(), &table_url)?.with_cache(cache_ctx.clone());
+        let (metadata_file, metadata_location, fingerprint, listing_cache_valid) =
+            match metadata_location {
+                Some(location) => {
+                    let metadata_file =
+                        metadata_loader::metadata_location_to_object_path_string(&location)?;
+                    let metadata_location = if crate::utils::parse_absolute_url(&location).is_some()
+                    {
+                        location
+                    } else {
+                        metadata_loader::table_metadata_location(&table_url, &metadata_file)?
+                    };
+                    (metadata_file, metadata_location, None, true)
+                }
+                None => {
+                    let metadata_prefix =
+                        crate::utils::url_to_object_path(&table_url)?.join("metadata");
+                    let pre_list_policy = cache_ctx
+                        .as_ref()
+                        .map(|ctx| ctx.sample_listing_policy(&metadata_prefix));
+                    let latest = metadata_loader::find_latest_metadata_file_with_fingerprint(
+                        &object_store,
+                        &table_url,
+                    )
+                    .await?;
+                    let listing_cache_valid = match (cache_ctx.as_ref(), pre_list_policy) {
+                        (Some(ctx), Some((pre_list_version, pre_list_policy))) => ctx
+                            .validate_listing_policy(
+                                &metadata_prefix,
+                                pre_list_version,
+                                &pre_list_policy,
+                            ),
+                        _ => true,
+                    };
+                    let metadata_location =
+                        metadata_loader::table_metadata_location(&table_url, &latest.path)?;
+                    (
+                        latest.path,
+                        metadata_location,
+                        Some(latest.fingerprint),
+                        listing_cache_valid,
+                    )
+                }
+            };
+        log::trace!("Found Iceberg metadata file at {}", metadata_location);
+
+        let metadata_cache_ctx = if listing_cache_valid {
+            cache_ctx.as_ref().and_then(|ctx| {
+                match crate::utils::parse_absolute_url(&metadata_location) {
+                    Some(url) => ctx.for_store_url(&url),
+                    None => Some(Arc::clone(ctx)),
+                }
+            })
+        } else {
+            None
+        };
+        let metadata_object_path =
+            metadata_loader::metadata_location_to_object_path(&metadata_file)?;
+
+        let metadata = match metadata_cache_ctx {
+            Some(ref meta_cache) => match meta_cache.lookup_table_metadata(
+                &metadata_location,
+                &metadata_object_path,
+                fingerprint.clone(),
+            ) {
+                CacheLookup::Hit(cached) => Arc::unwrap_or_clone(cached),
+                CacheLookup::Miss(guard) => {
+                    let (metadata_data, get_meta) =
+                        metadata_loader::load_registered_metadata_with_meta(
+                            runtime,
+                            &object_store,
+                            Some(&metadata_location),
+                            &metadata_file,
+                        )
+                        .await?;
+                    let parsed =
+                        Arc::new(TableMetadata::from_json(&metadata_data).map_err(|e| {
+                            log::trace!("Failed to parse table metadata: {:?}", e);
+                            DataFusionError::External(Box::new(e))
+                        })?);
+                    let fingerprint_matches = fingerprint
+                        .as_ref()
+                        .is_none_or(|listed| listed.matches_get_meta(&get_meta));
+                    if fingerprint_matches {
+                        meta_cache.store_table_metadata(guard, Arc::clone(&parsed));
+                    }
+                    Arc::unwrap_or_clone(parsed)
+                }
+            },
             None => {
-                let metadata_file =
-                    metadata_loader::find_latest_metadata_file(&object_store, &table_url).await?;
-                let metadata_location =
-                    metadata_loader::table_metadata_location(&table_url, &metadata_file)?;
-                (metadata_file, metadata_location)
+                let metadata_data = metadata_loader::load_registered_metadata(
+                    runtime,
+                    &object_store,
+                    Some(&metadata_location),
+                    &metadata_file,
+                )
+                .await?;
+                TableMetadata::from_json(&metadata_data).map_err(|e| {
+                    log::trace!("Failed to parse table metadata: {:?}", e);
+                    DataFusionError::External(Box::new(e))
+                })?
             }
         };
-        log::trace!("Found Iceberg metadata file at {}", metadata_location);
-        let metadata_data = metadata_loader::load_registered_metadata(
-            runtime,
-            &object_store,
-            Some(&metadata_location),
-            &metadata_file,
-        )
-        .await?;
-        let metadata = TableMetadata::from_json(&metadata_data).map_err(|e| {
-            log::trace!("Failed to parse table metadata: {:?}", e);
-            DataFusionError::External(Box::new(e))
-        })?;
 
         let (table_url, store_ctx) = match metadata_root_on_other_authority(
             &table_url,
@@ -92,7 +211,10 @@ impl Table {
                     .object_store_registry
                     .get_store(&metadata_url)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let store_ctx = StoreContext::new(store, &metadata_url)?;
+                let rebound_cache = cache_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.for_store_url(&metadata_url));
+                let store_ctx = StoreContext::new(store, &metadata_url)?.with_cache(rebound_cache);
                 (metadata_url, store_ctx)
             }
             None => (table_url, store_ctx),
@@ -443,6 +565,490 @@ mod tests {
         for location in ["s3a://other/db/t", "db/t"] {
             assert_eq!(metadata_root_on_other_authority(&table_url, location), None);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used)]
+    async fn load_with_session_caches_remote_metadata_and_detects_overwrites() -> Result<()> {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{ObjectStore, ObjectStoreExt};
+
+        use super::{IcebergMetadataCache, Table};
+        use crate::io::test_store::TestStore;
+
+        fn metadata_json(location: &str, last_sequence_number: i64, extra_prop: &str) -> Bytes {
+            let value = serde_json::json!({
+                "format-version": 2,
+                "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+                "location": location,
+                "last-sequence-number": last_sequence_number,
+                "last-updated-ms": 1700000000000i64,
+                "last-column-id": 1,
+                "current-schema-id": 0,
+                "schemas": [{
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [{"id": 1, "name": "id", "required": true, "type": "int"}]
+                }],
+                "default-spec-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}],
+                "last-partition-id": 999,
+                "default-sort-order-id": 0,
+                "sort-orders": [{"order-id": 0, "fields": []}],
+                "properties": {"marker": extra_prop}
+            });
+            Bytes::from(serde_json::to_vec(&value).expect("serialize metadata"))
+        }
+
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = Arc::new(TestStore::new(Arc::clone(&inner)));
+        let mut config = SessionConfig::new();
+        config.set_extension(Arc::new(IcebergMetadataCache::new(Some(60), Some(64))));
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_object_store(
+            &url("s3://bucket/")?,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let state = ctx.state();
+
+        // 1. Explicit UUID-named metadata_location caches and avoids repeated object-store GETs.
+        let uuid_table_url = url("s3://bucket/warehouse/db/t_uuid/")?;
+        let uuid_meta_obj =
+            "warehouse/db/t_uuid/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let uuid_meta_loc = format!("s3://bucket/{uuid_meta_obj}");
+        inner
+            .put(
+                &ObjectPath::from(uuid_meta_obj),
+                metadata_json("s3://bucket/warehouse/db/t_uuid", 1, "v1").into(),
+            )
+            .await?;
+
+        let t1 =
+            Table::load_with_session(&state, uuid_table_url.clone(), Some(uuid_meta_loc.clone()))
+                .await?;
+        let t2 = Table::load_with_session(&state, uuid_table_url, Some(uuid_meta_loc)).await?;
+        assert_eq!(t1.metadata().last_sequence_number, 1);
+        assert_eq!(t2.metadata().last_sequence_number, 1);
+        assert_eq!(
+            store
+                .gets
+                .lock()
+                .expect("gets lock")
+                .get(uuid_meta_obj)
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+
+        // 2. Listed Hadoop-style v1.metadata.json hits cache via fingerprint and invalidates on overwrite.
+        let listed_table_url = url("s3://bucket/warehouse/db/t_listed/")?;
+        let v1_meta_obj = "warehouse/db/t_listed/metadata/v1.metadata.json";
+        inner
+            .put(
+                &ObjectPath::from(v1_meta_obj),
+                metadata_json("s3://bucket/warehouse/db/t_listed", 1, "first").into(),
+            )
+            .await?;
+
+        let first = Table::load_with_session(&state, listed_table_url.clone(), None).await?;
+        let second = Table::load_with_session(&state, listed_table_url.clone(), None).await?;
+        assert_eq!(first.metadata().last_sequence_number, 1);
+        assert_eq!(second.metadata().last_sequence_number, 1);
+        assert_eq!(
+            store
+                .gets
+                .lock()
+                .expect("gets lock")
+                .get(v1_meta_obj)
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+
+        // Overwrite v1.metadata.json with a different size/etag/content and verify fresh load.
+        inner
+            .put(
+                &ObjectPath::from(v1_meta_obj),
+                metadata_json("s3://bucket/warehouse/db/t_listed", 2, "second-overwritten").into(),
+            )
+            .await?;
+        let third = Table::load_with_session(&state, listed_table_url, None).await?;
+        assert_eq!(third.metadata().last_sequence_number, 2);
+        assert_eq!(
+            third
+                .metadata()
+                .properties
+                .get("marker")
+                .map(String::as_str),
+            Some("second-overwritten")
+        );
+        assert_eq!(
+            store
+                .gets
+                .lock()
+                .expect("gets lock")
+                .get(v1_meta_obj)
+                .copied()
+                .unwrap_or(0),
+            2
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used)]
+    async fn load_with_session_skips_cache_store_when_get_fingerprint_differs_from_list()
+    -> Result<()> {
+        use std::fmt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use futures::stream::BoxStream;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{
+            GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+            ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+
+        use super::cache::{CacheLookup, FileFingerprint, IcebergCacheContext};
+        use super::{IcebergMetadataCache, Table};
+
+        fn metadata_json(location: &str, last_sequence_number: i64, marker: &str) -> Bytes {
+            let value = serde_json::json!({
+                "format-version": 2,
+                "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+                "location": location,
+                "last-sequence-number": last_sequence_number,
+                "last-updated-ms": 1700000000000i64,
+                "last-column-id": 1,
+                "current-schema-id": 0,
+                "schemas": [{
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [{"id": 1, "name": "id", "required": true, "type": "int"}]
+                }],
+                "default-spec-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}],
+                "last-partition-id": 999,
+                "default-sort-order-id": 0,
+                "sort-orders": [{"order-id": 0, "fields": []}],
+                "properties": {"marker": marker}
+            });
+            Bytes::from(serde_json::to_vec(&value).expect("serialize metadata"))
+        }
+
+        #[derive(Debug)]
+        struct OverwriteBeforeFirstGetStore {
+            inner: Arc<InMemory>,
+            target_path: ObjectPath,
+            replacement: Bytes,
+            overwritten: AtomicBool,
+        }
+
+        impl fmt::Display for OverwriteBeforeFirstGetStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "OverwriteBeforeFirstGetStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for OverwriteBeforeFirstGetStore {
+            async fn put_opts(
+                &self,
+                location: &ObjectPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjectPath,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjectPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                if location == &self.target_path && !self.overwritten.swap(true, Ordering::SeqCst) {
+                    self.inner
+                        .put(&self.target_path, self.replacement.clone().into())
+                        .await?;
+                }
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &ObjectPath,
+                to: &ObjectPath,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let table_url = url("s3://bucket/warehouse/db/t_toctou/")?;
+        let v1_path = ObjectPath::from("warehouse/db/t_toctou/metadata/v1.metadata.json");
+        let v1_loc = "s3://bucket/warehouse/db/t_toctou/metadata/v1.metadata.json";
+        let inner = Arc::new(InMemory::new());
+        inner
+            .put(
+                &v1_path,
+                metadata_json("s3://bucket/warehouse/db/t_toctou", 1, "listed-v1").into(),
+            )
+            .await?;
+        let listed_meta = inner.head(&v1_path).await?;
+        let listed_fp = FileFingerprint::from_meta(&listed_meta);
+
+        let store = Arc::new(OverwriteBeforeFirstGetStore {
+            inner: Arc::clone(&inner),
+            target_path: v1_path.clone(),
+            replacement: metadata_json(
+                "s3://bucket/warehouse/db/t_toctou",
+                2,
+                "overwritten-before-get",
+            ),
+            overwritten: AtomicBool::new(false),
+        });
+
+        let mut config = SessionConfig::new();
+        config.set_extension(Arc::new(IcebergMetadataCache::new(Some(60), Some(64))));
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_object_store(&url("s3://bucket/")?, store as Arc<dyn ObjectStore>);
+        let state = ctx.state();
+
+        let loaded = Table::load_with_session(&state, table_url.clone(), None).await?;
+        assert_eq!(loaded.metadata().last_sequence_number, 2);
+        assert_eq!(
+            loaded
+                .metadata()
+                .properties
+                .get("marker")
+                .map(String::as_str),
+            Some("overwritten-before-get")
+        );
+
+        // The mismatched GET result must NOT have been cached under the stale listed fingerprint.
+        let cache_ctx = IcebergCacheContext::from_session(&state, &table_url).expect("cache ctx");
+        assert!(matches!(
+            cache_ctx.lookup_table_metadata(v1_loc, &v1_path, Some(listed_fp)),
+            CacheLookup::Miss(_)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used)]
+    async fn load_with_session_caches_when_list_has_subsec_timestamp_and_get_has_whole_second()
+    -> Result<()> {
+        use std::fmt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use chrono::{TimeZone, Utc};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use futures::StreamExt;
+        use futures::stream::BoxStream;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{
+            GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+            ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+
+        use super::{IcebergMetadataCache, Table};
+
+        fn metadata_json(location: &str, last_sequence_number: i64) -> Bytes {
+            let value = serde_json::json!({
+                "format-version": 2,
+                "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+                "location": location,
+                "last-sequence-number": last_sequence_number,
+                "last-updated-ms": 1700000000000i64,
+                "last-column-id": 1,
+                "current-schema-id": 0,
+                "schemas": [{
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [{"id": 1, "name": "id", "required": true, "type": "int"}]
+                }],
+                "default-spec-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}],
+                "last-partition-id": 999,
+                "default-sort-order-id": 0,
+                "sort-orders": [{"order-id": 0, "fields": []}],
+                "properties": {}
+            });
+            Bytes::from(serde_json::to_vec(&value).expect("serialize metadata"))
+        }
+
+        #[derive(Debug)]
+        struct SubsecListWholeSecGetStore {
+            inner: Arc<InMemory>,
+            gets: AtomicUsize,
+        }
+
+        impl fmt::Display for SubsecListWholeSecGetStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "SubsecListWholeSecGetStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for SubsecListWholeSecGetStore {
+            async fn put_opts(
+                &self,
+                location: &ObjectPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjectPath,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjectPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                let mut res = self.inner.get_opts(location, options).await?;
+                res.meta.last_modified = Utc
+                    .timestamp_opt(res.meta.last_modified.timestamp(), 0)
+                    .single()
+                    .expect("whole-second timestamp");
+                Ok(res)
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner
+                    .list(prefix)
+                    .map(|item| {
+                        item.map(|mut meta| {
+                            meta.last_modified = Utc
+                                .timestamp_opt(meta.last_modified.timestamp(), 789_000_000)
+                                .single()
+                                .expect("sub-second timestamp");
+                            meta
+                        })
+                    })
+                    .boxed()
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> object_store::Result<ListResult> {
+                let mut res = self.inner.list_with_delimiter(prefix).await?;
+                for meta in &mut res.objects {
+                    meta.last_modified = Utc
+                        .timestamp_opt(meta.last_modified.timestamp(), 789_000_000)
+                        .single()
+                        .expect("sub-second timestamp");
+                }
+                Ok(res)
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &ObjectPath,
+                to: &ObjectPath,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let table_url = url("s3://bucket/warehouse/db/t_subsec/")?;
+        let v1_path = ObjectPath::from("warehouse/db/t_subsec/metadata/v1.metadata.json");
+        let inner = Arc::new(InMemory::new());
+        inner
+            .put(
+                &v1_path,
+                metadata_json("s3://bucket/warehouse/db/t_subsec", 7).into(),
+            )
+            .await?;
+
+        let store = Arc::new(SubsecListWholeSecGetStore {
+            inner: Arc::clone(&inner),
+            gets: AtomicUsize::new(0),
+        });
+
+        let mut config = SessionConfig::new();
+        config.set_extension(Arc::new(IcebergMetadataCache::new(Some(60), Some(64))));
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_object_store(
+            &url("s3://bucket/")?,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let state = ctx.state();
+
+        let first = Table::load_with_session(&state, table_url.clone(), None).await?;
+        let second = Table::load_with_session(&state, table_url, None).await?;
+        assert_eq!(first.metadata().last_sequence_number, 7);
+        assert_eq!(second.metadata().last_sequence_number, 7);
+        assert_eq!(
+            store.gets.load(Ordering::SeqCst),
+            1,
+            "second load must hit cache even when list() has sub-second timestamp and get() has whole-second timestamp"
+        );
         Ok(())
     }
 }

@@ -7,13 +7,11 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::prelude::SessionContext;
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan};
-use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, ResolveLakehouseTableRequest, TableAccessPurpose,
-};
+use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
@@ -334,6 +332,7 @@ impl PlanResolver<'_> {
                     canonical_table.extend(table_status.database.iter().cloned());
                     canonical_table.push(table_status.name.clone());
                     let planning = resolve_procedure_table_planning(
+                        self.ctx,
                         manager.as_ref(),
                         &canonical_table,
                         format,
@@ -697,6 +696,7 @@ struct ProcedureTablePlanning {
 }
 
 async fn resolve_procedure_table_planning(
+    ctx: &SessionContext,
     manager: &CatalogManager,
     table: &[String],
     format: &str,
@@ -713,23 +713,16 @@ async fn resolve_procedure_table_planning(
             },
         )
         .await?;
-    let binding = resolved.execution;
-    let access = match manager
-        .begin_table_access(
-            table,
-            BeginTableAccessRequest {
-                context: binding.clone(),
-                purpose: procedure_access_purpose(access),
-            },
-        )
-        .await
-    {
-        Ok(session) => session.context,
-        Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            binding.clone()
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let binding = resolved.execution.clone();
+    let access = sail_catalog::storage_credentials::begin_table_access_and_install_credentials(
+        ctx,
+        table,
+        None,
+        binding.clone(),
+        procedure_access_purpose(access),
+        resolved.initial_credentials,
+    )
+    .await?;
     Ok(ProcedureTablePlanning { binding, access })
 }
 

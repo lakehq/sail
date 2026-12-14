@@ -15,7 +15,7 @@ The `default` suite contains the remaining tests.
 
 ## Selecting Suites in CI
 
-The Build workflow enables all suites except `slow` and `integration-*` by default for pull requests and pushes to the `main` branch.
+The Build workflow enables all suites except `slow`, `tpch`, `tpcds`, and `integration-*` by default for pull requests and pushes to the `main` branch.
 Scheduled builds enable every suite.
 For a pull request, maintainers can change the selection to include integration tests or focus on particular suites.
 

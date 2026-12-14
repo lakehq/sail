@@ -14,7 +14,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::datasource::source_as_provider;
 use datafusion_common::tree_node::Transformed;
@@ -26,12 +25,12 @@ use datafusion_expr::{
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
-use sail_catalog::utils::quote_name_if_needed;
-use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
+use sail_catalog::utils::{quote_name_if_needed, split_fqn_table};
 use sail_common_datafusion::catalog::{TableKind, TableStatus};
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakerelation::LakeRelationResolution;
+use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
 use sail_common_datafusion::rename::table_provider::RenameTableProvider;
 use sail_common_datafusion::variant::VARIANT_METADATA_MARKER_KEY;
 use sail_function::scalar::r#struct::struct_rename::{
@@ -41,18 +40,8 @@ use sail_function::scalar::r#struct::struct_rename::{
 use super::read::{CatalogTableRead, not_format_table_error, rename_source};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::lakehouse::split_fqn_database_and_table;
 use crate::resolver::state::{CatalogTableLookup, PlanResolverState, ViewDefinitionReads, arc_id};
 use crate::shared_cte::{transform_cte_definitions_up, visit_scans};
-
-/// The logical metadata keys that distinguish distinct logical types sharing an Arrow type.
-const LOGICAL_TYPE_METADATA_KEYS: [&str; 5] = [
-    SAIL_SPARK_INTERVAL_METADATA_KEY,
-    SAIL_SPARK_UDT_METADATA_KEY,
-    EXTENSION_TYPE_NAME_KEY,
-    EXTENSION_TYPE_METADATA_KEY,
-    VARIANT_METADATA_MARKER_KEY,
-];
 
 /// What a live table scan inside a temporary view reads, reloaded on every view read.
 #[derive(Debug)]
@@ -606,7 +595,7 @@ impl PlanResolver<'_> {
         if let Some(lookup) = state.get_catalog_table_lookup(catalog_id, name) {
             return Ok(lookup);
         }
-        let (database, table) = split_fqn_database_and_table(name)?;
+        let (_, database, table) = split_fqn_table(name)?;
         let request = Self::catalog_table_lookup_request(name);
         let (status, resolved) = provider
             .get_lakehouse_table(&database, table, request)
@@ -746,7 +735,10 @@ fn validate_logical_metadata(
     path: &[String],
     changes: &mut Vec<String>,
 ) {
-    for key in LOGICAL_TYPE_METADATA_KEYS {
+    for key in TYPE_METADATA_KEYS
+        .into_iter()
+        .chain(std::iter::once(VARIANT_METADATA_MARKER_KEY))
+    {
         if stored.metadata().get(key) != current.metadata().get(key) {
             changes.push(format!(
                 "{} logical type metadata ({key}) has changed",
@@ -1039,6 +1031,7 @@ fn quote_names<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
     use arrow_schema::{IntervalUnit, TimeUnit, UnionFields, UnionMode};
     use sail_common::spec::SPARK_METADATA_JSON_KEY;
 
@@ -1088,6 +1081,7 @@ mod tests {
                 properties: vec![],
                 is_external: false,
             },
+            catalog_metadata: vec![],
         }
     }
 

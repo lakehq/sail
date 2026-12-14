@@ -19,7 +19,7 @@ from pysail.tests._dev.spark.delta.utils import (
 
 _NATIVE_REJECTION = (
     r"(?i)(not implemented|not supported|unsupported|FULL mode only|parse error|parser error|syntax error"
-    r"|^invalid argument: found (?:RESTORE|REORG|GENERATE|FEATURE|SHALLOW|CONVERT|USING) "
+    r"|^invalid argument: found (?:RESTORE|REORG|GENERATE|FEATURE|USING) "
     r"at \d+:\d+ expected [^\n]+$)"
 )
 
@@ -296,6 +296,23 @@ def test_historical_clone_protects_both_tables(spark, semantic_table, tmp_path, 
         assert spark.read.format(destination_kind).load(str(dest)).orderBy("id").collect() == [Row(id=10), Row(id=11)]
 
 
+def test_clone_missing_source_does_not_create_state(spark, semantic_table, tmp_path):
+    name, _path = semantic_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # noqa: S608
+    missing = tmp_path / "missing"
+    dest = tmp_path / "destination"
+    before = _tree(tmp_path)
+    with pytest.raises(
+        Exception,
+        match=r"(?i)(invalid table location|no commit files|not.*delta|not found|does not exist)",
+    ):
+        spark.sql(f"CREATE TABLE delta.`{dest}` SHALLOW CLONE delta.`{missing}`").collect()
+    assert _tree(tmp_path) == before
+    assert not missing.exists()
+    assert not dest.exists()
+    assert spark.table(name).collect() == [Row(id=1, part="a")]
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -303,21 +320,17 @@ def test_historical_clone_protects_both_tables(spark, semantic_table, tmp_path, 
         pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors", id="drop-feature"),
-        pytest.param("CREATE TABLE {dest} SHALLOW CLONE {target}", id="clone"),
-        pytest.param("CONVERT TO DELTA parquet.`{missing}`", id="convert"),
     ],
 )
 def test_unsupported_native_missing_target_does_not_create_state(spark, semantic_table, tmp_path, command):
     name, _path = semantic_table
     spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # noqa: S608
     missing = tmp_path / "missing"
-    dest = tmp_path / "destination"
     before = _tree(tmp_path)
     with pytest.raises(Exception, match=_NATIVE_REJECTION):
-        spark.sql(command.format(target=f"delta.`{missing}`", dest=f"delta.`{dest}`", missing=missing)).collect()
+        spark.sql(command.format(target=f"delta.`{missing}`")).collect()
     assert _tree(tmp_path) == before
     assert not missing.exists()
-    assert not dest.exists()
     assert spark.table(name).collect() == [Row(id=1, part="a")]
 
 
@@ -336,30 +349,6 @@ def test_delta_inspection_invalid_target_protects_source(spark, tmp_path, comman
     assert path.exists() == exists
     if kind == "parquet":
         assert spark.read.parquet(str(path)).orderBy("id").collect() == [Row(id=i) for i in range(3)]
-
-
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/ConvertToDeltaSQLSuite.scala#L25-L59
-@pytest.mark.parametrize("partitioned", [False, True])
-@pytest.mark.parametrize("statistics", ["", "NO STATISTICS"], ids=["statistics", "no-statistics"])
-def test_unsupported_convert_preserves_parquet(spark, tmp_path, partitioned, statistics):
-    path = tmp_path / "parquet"
-    data = spark.createDataFrame([(1, "a"), (2, None)], "id LONG, part STRING")
-    writer = data.coalesce(1).write
-    if partitioned:
-        writer = writer.partitionBy("part")
-    writer.parquet(str(path))
-    original = spark.read.parquet(str(path))
-    rows, schema = original.orderBy("id").collect(), original.schema
-    before = _tree(path)
-    with pytest.raises(Exception, match=_NATIVE_REJECTION):
-        spark.sql(
-            f"CONVERT TO DELTA parquet.`{path}` {statistics} {'PARTITIONED BY (part STRING)' if partitioned else ''}"
-        ).collect()
-    assert _tree(path) == before
-    assert not (path / "_delta_log").exists()
-    preserved = spark.read.parquet(str(path))
-    assert preserved.schema == schema
-    assert preserved.orderBy("id").collect() == rows
 
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/IdentityColumnSyncSuite.scala#L58-L82

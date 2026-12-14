@@ -56,7 +56,7 @@ SELECT 512S AS col;
 
 ## Fractional Number Syntax
 
-A decimal literals can be written in the following forms.
+A decimal literal can be written in the following forms.
 
 <SyntaxBlock>
   <SyntaxText raw="<decimal>" />
@@ -107,12 +107,11 @@ notation.
 
 <code><SyntaxText raw="<digit>" /></code> is any decimal digit (`0`-`9`).
 
-In summary, fractional numbers are represented by decimal numbers or whole numbers, with optional exponent the following postfixes to indicate the data type:
+A fractional literal can contain a decimal or whole number, an optional exponent, and a postfix that indicates the data type.
 
-- `D` (case-insensitive) indicates `DOUBLE`, an 8-byte double-precision floating point number.
-- `F` (case-insensitive) indicates `FLOAT`, a 4-byte single-precision floating point number.
-- `BD` (case-insensitive) indicates `DECIMAL`, with the total number of digits as precision and the number of digits to right of
-  decimal point as scale.
+- `D` (case-insensitive) indicates `DOUBLE`, an 8-byte double-precision floating-point number.
+- `F` (case-insensitive) indicates `FLOAT`, a 4-byte single-precision floating-point number.
+- `BD` (case-insensitive) indicates `DECIMAL`, where the precision is the total number of digits and the scale is the number of digits to the right of the decimal point.
 
 ## Fractional Number Examples
 

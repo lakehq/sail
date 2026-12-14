@@ -12,7 +12,8 @@ use sail_common_datafusion::datasource::PhysicalSinkMode;
 use super::context::PlannerContext;
 use super::utils::{LogReplayOptions, build_log_replay_pipeline_with_options};
 use crate::physical_plan::{
-    DeltaCommitContext, DeltaCommitExec, DeltaRemoveActionsExec, ExecCommitMeta, encode_actions,
+    DeltaCommitContext, DeltaCommitExec, DeltaRemoveActionsExec, DeltaWriteContext, ExecCommitMeta,
+    encode_actions,
 };
 use crate::spec::DeltaOperation;
 use crate::transaction::PROTOCOL;
@@ -26,9 +27,7 @@ pub(super) async fn build_truncate_plan(
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     // Validate even empty tables, for which the commit node intentionally skips a commit.
-    PROTOCOL
-        .can_write_to_protocol(snapshot.protocol())
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    DeltaWriteContext::validate_snapshot_write_target(snapshot, &DeltaOperation::Truncate {})?;
     PROTOCOL
         .check_append_only(snapshot)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;

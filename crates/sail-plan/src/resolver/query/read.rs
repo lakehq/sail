@@ -562,6 +562,7 @@ impl PlanResolver<'_> {
                 session_catalog,
                 resolved.execution.clone(),
                 access_purpose,
+                resolved.initial_credentials.clone(),
             )
             .await?;
         let info = SourceInfo {

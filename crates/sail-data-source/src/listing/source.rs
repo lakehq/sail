@@ -26,6 +26,7 @@ use sail_common_datafusion::datasource::{
     CatalogFileCommit, DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode,
     SourceInfo, find_path_in_options, get_partition_columns_and_file_schema,
 };
+use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use url::Url;
@@ -257,10 +258,11 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 sampling,
                 SchemaSampling::SingleParquet | SchemaSampling::MergeParquet { .. }
             );
+        let parquet_path_read = T::name() == "parquet" && lakehouse_table.is_none();
         let (urls, resolved_metas) = if lakehouse_table.is_some() {
             resolve_catalog_read_urls_with_metas(ctx, paths, hadoop_paths).await?
         } else {
-            resolve_read_urls_with_metas(ctx, paths, hadoop_paths).await?
+            resolve_read_urls_with_metas(ctx, paths, hadoop_paths, parquet_path_read).await?
         };
         let base_path = (hadoop_paths && !recursive)
             .then(|| resolve_base_path(ctx, read_case_sensitive, &options, &urls, path))
@@ -328,13 +330,26 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             }
             None => {
                 let format = T::name();
-                if hadoop_paths
+                if (hadoop_paths || parquet_path_read)
                     && matches!(format, "csv" | "json" | "parquet")
                     && !sampled_files.iter().any(|sample| {
                         !sample.objects.is_empty()
                             || (format != "parquet" && sample.has_listed_file)
                     })
                 {
+                    if parquet_path_read {
+                        let locations = urls
+                            .iter()
+                            .flatten()
+                            .map(|root| root.url.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(ReadPathError::UnableToInferSchema {
+                            format: "Parquet".into(),
+                            locations,
+                        }
+                        .into());
+                    }
                     return plan_err!(
                         "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for {format}. It must be specified manually."
                     );
@@ -390,7 +405,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             )
         };
         if !inferred_names.is_empty() && !partition_fields.is_empty() {
-            if base_path.is_none() && urls.iter().flatten().any(|url| !url.is_collection()) {
+            if base_path.is_none() && urls.iter().flatten().any(|root| !root.url.is_collection()) {
                 return plan_err!(
                     "Can't create a partitioned table backed by a single file, perhaps the URL is missing a trailing slash?"
                 );
@@ -492,7 +507,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                         "invalid catalog partition location: {location}"
                     )
                 })?;
-                Ok((ListingTableUrl::try_new(url, None)?, Some(p.values)))
+                Ok((ListingTableUrl::try_new(url, None)?.into(), Some(p.values)))
             })
             .collect::<Result<_>>()?;
         let source = ListingTableSource::try_new(ListingTableSourceConfig {
@@ -529,6 +544,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             partition_by,
             bucket_by,
             sort_order,
+            cluster_by: _,
             options,
             lakehouse_table,
             sql_insert: _,
@@ -562,7 +578,10 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     return LogicalPlanBuilder::empty(false).build();
                 }
             }
-            SinkMode::Append | SinkMode::Overwrite | SinkMode::OverwritePartitions => {}
+            SinkMode::Append
+            | SinkMode::Overwrite
+            | SinkMode::OverwritePartitions
+            | SinkMode::ReplaceTableDefinition(_) => {}
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         }
         let catalog_table_layers = catalog_commit.as_ref().map(|commit| {
@@ -612,6 +631,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     FileWriteOverwriteMode::Dynamic
                 }
             }
+            SinkMode::ReplaceTableDefinition(_) => FileWriteOverwriteMode::Full,
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
         let mut catalog_commit = catalog_commit;

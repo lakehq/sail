@@ -18,6 +18,7 @@ use sail_common_datafusion::lakeprocedure::{
 mod add_files;
 mod arguments;
 mod cherrypick;
+mod create_changelog_view;
 mod descriptor;
 mod expire_snapshots;
 mod import_schema;
@@ -29,6 +30,7 @@ mod remove_orphan_files;
 mod rewrite_data_files;
 mod rewrite_manifests;
 mod rewrite_position_delete_files;
+mod rewrite_table_path;
 pub(crate) mod snapshot;
 mod stats;
 pub(crate) mod table;
@@ -82,10 +84,14 @@ impl LakeProcedureProvider for IcebergLakeSource {
                 ))
             })?;
         if matches!(procedure_type, IcebergProcedureType::RewriteDataFiles) {
-            let LakeProcedurePlanningTarget::Table { info, .. } = target else {
+            let LakeProcedurePlanningTarget::Table {
+                info, predicates, ..
+            } = target
+            else {
                 return plan_err!("Iceberg system procedures require a table target");
             };
-            let (worker_plan, rewrite_plan) = plan_rewrite_data_files(session, *info, call).await?;
+            let (worker_plan, rewrite_plan) =
+                plan_rewrite_data_files(session, *info, predicates, call).await?;
             let implementation = LogicalPlan::Extension(Extension {
                 node: Arc::new(IcebergProcedureNode::try_new_with_input(
                     call.clone(),
@@ -160,9 +166,16 @@ impl LakeProcedureProvider for IcebergLakeSource {
         let implementation = LogicalPlan::Extension(Extension {
             node: Arc::new(IcebergProcedureNode::try_new(call.clone(), planned_table)?),
         });
-        Ok(match call.invocation.procedure.access {
-            LakeProcedureAccess::MetadataRead => LakeProcedurePlan::distributed(implementation),
-            LakeProcedureAccess::MetadataCommit => LakeProcedurePlan::coordinator(implementation),
+        Ok(match (procedure_type, call.invocation.procedure.access) {
+            (IcebergProcedureType::CreateChangelogView, _) => {
+                LakeProcedurePlan::coordinator(implementation)
+            }
+            (_, LakeProcedureAccess::MetadataRead) => {
+                LakeProcedurePlan::distributed(implementation)
+            }
+            (_, LakeProcedureAccess::MetadataCommit) => {
+                LakeProcedurePlan::coordinator(implementation)
+            }
         })
     }
 }
@@ -224,6 +237,9 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::CreateChangelogView => {
+            create_changelog_view::execute(ctx, &table, &table_url, &invocation).await
+        }
         IcebergProcedureType::AncestorsOf => {
             let metadata =
                 load_current_metadata(ctx, &table_url, table_properties, lakehouse_table.as_ref())
@@ -267,15 +283,15 @@ pub(crate) async fn execute_iceberg_procedure(
                     &invocation,
                     predicate,
                 )?;
-            commit_snapshot_operation(
-                ctx,
-                &table_url,
-                table_properties,
-                lakehouse_table.as_ref(),
-                operation,
-                invocation.procedure.schema(),
-            )
-            .await
+            operation
+                .execute(
+                    ctx,
+                    &table_url,
+                    table_properties,
+                    lakehouse_table.as_ref(),
+                    invocation.procedure.schema(),
+                )
+                .await
         }
         IcebergProcedureType::RewriteManifests => {
             let operation = rewrite_manifests::RewriteManifests::from_invocation(&invocation)?;
@@ -346,6 +362,9 @@ pub(crate) async fn execute_iceberg_procedure(
                 invocation.procedure.schema(),
             )
             .await
+        }
+        IcebergProcedureType::RewriteTablePath => {
+            rewrite_table_path::execute(ctx, &table, &table_url, &invocation).await
         }
         unsupported => not_impl_err!(
             "Iceberg system procedure '{}' is not implemented",
@@ -447,10 +466,12 @@ mod tests {
                 "ancestors_of",
                 "register_table",
                 "publish_changes",
+                "create_changelog_view",
                 "rewrite_position_delete_files",
                 "fast_forward",
                 "compute_table_stats",
                 "compute_partition_stats",
+                "rewrite_table_path",
             ]
         );
     }

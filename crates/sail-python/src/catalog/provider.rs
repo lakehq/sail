@@ -176,6 +176,7 @@ impl PyCatalogProvider {
                 columns,
                 num_buckets,
             }),
+            cluster_by: None,
             mode: if if_not_exists {
                 CreateTableMode::CreateIfNotExists
             } else {

@@ -204,7 +204,7 @@ changes = (
 changes.show()
 ```
 
-The output includes the table columns plus `_change_type`, `_commit_version`, and `_commit_timestamp`. This is a batch read, not a streaming source. Enabling CDF on an existing table records only subsequent changes; select a range with CDF enabled and retained log/data files.
+The output includes the table columns plus `_change_type`, `_commit_version`, and `_commit_timestamp`. This is a batch read. Enabling CDF on an existing table records only subsequent changes. Select a range for which CDF was enabled and the log and data files are still available.
 
 Read the same changes in SQL by passing the path and an inclusive version range:
 
@@ -227,7 +227,7 @@ OPTIMIZE users;
 VACUUM users DRY RUN;
 ```
 
-`VACUUM ... DRY RUN` lists eligible files without deleting them. Review the results and retention requirements before running `VACUUM users`; deleted historical files can no longer serve time travel or CDF reads. `OPTIMIZE` supports compaction, not `ZORDER` or `FULL`.
+`VACUUM ... DRY RUN` lists eligible files without deleting them. Review the results and retention requirements before running `VACUUM users`. Time travel and CDF reads can no longer use historical files after they are deleted. `OPTIMIZE` supports compaction. The `ZORDER` and `FULL` options are unsupported.
 
 ## Column Mapping
 

@@ -14,7 +14,7 @@ from pyspark.sql.types import Row
 
 from pysail.testing._dev.spark.utils.files import assert_file_lifecycle, get_data_files
 from pysail.testing._dev.spark.utils.jvm import classic_spark_mode
-from pysail.testing.spark.utils.common import is_jvm_spark
+from pysail.testing.spark.utils.common import is_jvm_spark, pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 
@@ -34,6 +34,51 @@ def expected_pandas_df():
     return pd.DataFrame({"id": [10, 11, 12], "event": ["A", "B", "A"], "score": [0.98, 0.54, 0.76]}).astype(
         {"id": "int32", "event": "string", "score": "float64"}
     )
+
+
+@pytest.mark.parametrize(
+    ("case", "condition"),
+    [("missing", "PATH_NOT_FOUND"), ("empty", "DELTA_TABLE_NOT_FOUND"), ("empty_log", "DELTA_TABLE_NOT_FOUND")],
+)
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"versionAsOf": "0"}, {"timestampAsOf": "2020-01-01T00:00:00Z"}],
+    ids=["latest", "version", "timestamp"],
+)
+def test_delta_read_without_commits(spark, tmp_path, case, condition, options):
+    path = tmp_path / case
+    if case == "empty":
+        path.mkdir()
+    elif case == "empty_log":
+        (path / "_delta_log").mkdir(parents=True)
+
+    with pytest.raises(AnalysisException, match=rf"\[{condition}\]") as error:
+        spark.read.format("delta").options(**options).load(str(path)).collect()
+    if pyspark_version() >= (4,):
+        assert error.value.getCondition() == condition
+        assert error.value.getSqlState() == ("42K03" if case == "missing" else "42P01")
+    assert path.as_posix() in str(error.value)
+
+
+def test_delta_empty_object_store_root(spark):
+    with pytest.raises(AnalysisException, match=r"\[DELTA_TABLE_NOT_FOUND\]") as error:
+        spark.read.format("delta").load("memory:///").collect()
+    assert "memory:///" in str(error.value)
+    assert "No commits found in _delta_log" in str(error.value)
+
+    missing = "memory:///missing-table"
+    with pytest.raises(AnalysisException, match=r"\[PATH_NOT_FOUND\]") as error:
+        spark.read.format("delta").load(missing).collect()
+    assert missing in str(error.value)
+
+
+def test_delta_time_travel_unavailable_history(spark, tmp_path):
+    path = str(tmp_path / "table")
+    spark.range(1).write.format("delta").save(path)
+    with pytest.raises(Exception, match="Missing commit file"):
+        spark.read.format("delta").option("versionAsOf", 1).load(path).collect()
+    with pytest.raises(Exception, match="No version of the Delta table exists at or before timestamp"):
+        spark.read.format("delta").option("timestampAsOf", "1970-01-01T00:00:00Z").load(path).collect()
 
 
 def test_delta_io_write_with_input_partitions(spark, tmp_path):
@@ -194,6 +239,100 @@ def test_delta_io_create_table_rejects_mismatched_existing_log_nullability(spark
             )
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_delta_io_create_table_if_not_exists_on_existing_location_with_map_columns(spark, tmp_path):
+    delta_path = tmp_path / "delta_existing_map_columns"
+    escaped_path = escape_sql_string_literal(str(delta_path))
+    table_name = "delta_existing_map_columns_test"
+    reregistered_name = "delta_existing_map_columns_reregistered_test"
+    mismatched_name = "delta_existing_map_columns_mismatch_test"
+    mismatched_struct_name = "delta_existing_map_columns_struct_mismatch_test"
+
+    for name in (table_name, reregistered_name, mismatched_name, mismatched_struct_name):
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+    try:
+        ddl_columns = """
+            m MAP<STRING, STRING>,
+            nested_m MAP<STRING, MAP<STRING, STRING>>,
+            arr_m ARRAY<MAP<STRING, STRING>>,
+            s STRUCT<k: STRING>,
+            a STRING
+        """
+        spark.sql(
+            f"""
+            CREATE TABLE IF NOT EXISTS {table_name} ({ddl_columns})
+            USING DELTA
+            LOCATION '{escaped_path}'
+            """
+        )
+        spark.sql(
+            f"""
+            INSERT INTO {table_name}
+            VALUES (
+              map('k', 'v'),
+              map('outer', map('inner', 'val')),
+              array(map('ak', 'av')),
+              named_struct('k', 'sv'),
+              'x'
+            )
+            """  # noqa: S608
+        )
+
+        # Re-register the existing Delta location under a table name not in the catalog.
+        spark.sql(
+            f"""
+            CREATE TABLE IF NOT EXISTS {reregistered_name} ({ddl_columns})
+            USING DELTA
+            LOCATION '{escaped_path}'
+            """
+        )
+        rows = spark.sql(f"SELECT m, nested_m, arr_m, s, a FROM {reregistered_name}").collect()  # noqa: S608
+        assert rows == [
+            Row(
+                m={"k": "v"},
+                nested_m={"outer": {"inner": "val"}},
+                arr_m=[{"ak": "av"}],
+                s=Row(k="sv"),
+                a="x",
+            )
+        ]
+
+        # A real map value type mismatch must still be rejected.
+        with pytest.raises(Exception, match="different schema"):
+            spark.sql(
+                f"""
+                CREATE TABLE IF NOT EXISTS {mismatched_name} (
+                  m MAP<STRING, INT>,
+                  nested_m MAP<STRING, MAP<STRING, STRING>>,
+                  arr_m ARRAY<MAP<STRING, STRING>>,
+                  s STRUCT<k: STRING>,
+                  a STRING
+                )
+                USING DELTA
+                LOCATION '{escaped_path}'
+                """
+            )
+
+        # A struct field name mismatch must still be rejected.
+        with pytest.raises(Exception, match="different schema"):
+            spark.sql(
+                f"""
+                CREATE TABLE IF NOT EXISTS {mismatched_struct_name} (
+                  m MAP<STRING, STRING>,
+                  nested_m MAP<STRING, MAP<STRING, STRING>>,
+                  arr_m ARRAY<MAP<STRING, STRING>>,
+                  s STRUCT<other: STRING>,
+                  a STRING
+                )
+                USING DELTA
+                LOCATION '{escaped_path}'
+                """
+            )
+    finally:
+        for name in (table_name, reregistered_name, mismatched_name, mismatched_struct_name):
+            spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
 def test_delta_io_create_or_replace_existing_table_with_same_schema_clears_rows(spark, tmp_path):

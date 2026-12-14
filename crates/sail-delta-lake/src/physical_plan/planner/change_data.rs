@@ -86,7 +86,6 @@ pub(super) fn build_change_data_writer(
         true,
         write_context.final_schema_ref()?,
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?))
 }
 

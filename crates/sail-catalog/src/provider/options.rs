@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_expr::LogicalPlan;
 pub use sail_common::spec::{ColumnChange, CreateTableMode};
+use sail_common_datafusion::catalog::delta::DeltaProtocolInfo;
 pub use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
@@ -38,11 +40,34 @@ pub struct CreateTableOptions {
     pub sort_by: Vec<CatalogTableSort>,
     pub bucket_by: Option<CatalogTableBucketBy>,
     #[serde(default)]
+    pub cluster_by: Option<Vec<Vec<String>>>,
+    #[serde(default)]
     pub mode: CreateTableMode,
     pub properties: Vec<(String, String)>,
     pub is_external: bool,
     #[serde(default)]
     pub is_write_precondition: bool,
+}
+
+/// The state of a table that the catalog stages before the table is created.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct StagedTableCreate {
+    /// The ID of the staging table allocated by the catalog, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_table_id: Option<String>,
+    /// Opaque catalog-specific context identifying how the table was staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_context: Option<String>,
+    /// The table properties for the storage metadata and the table in the catalog.
+    #[serde(default)]
+    pub properties: Vec<(String, String)>,
+    /// The Delta table properties that the catalog requires for the staged table,
+    /// enforced after Delta property canonicalization and option/table-property merging.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub required_properties: BTreeMap<String, String>,
+    /// The Delta protocol that the catalog requires for the storage metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_protocol: Option<DeltaProtocolInfo>,
 }
 
 pub enum StageTableOptions {
@@ -51,6 +76,10 @@ pub enum StageTableOptions {
         definition: CreateTableOptions,
         source: Box<sail_common_datafusion::catalog::TableKind>,
         backup: sail_common_datafusion::catalog::MigrationBackup,
+    },
+    DeltaConvert {
+        definition: CreateTableOptions,
+        source: Box<sail_common_datafusion::catalog::TableKind>,
     },
     ShallowClone {
         default_location: String,
@@ -129,6 +158,23 @@ impl From<&Field> for CreateTableColumnOptions {
             default: features.current_default(),
             generated_always_as: features.generation_expression(),
             identity: features.identity(),
+        }
+    }
+}
+
+impl From<&CreateTableColumnOptions>
+    for sail_common_datafusion::lakesource::LakeSourceCreateTableColumn
+{
+    fn from(column: &CreateTableColumnOptions) -> Self {
+        Self {
+            metadata: column.metadata.clone(),
+            name: column.name.clone(),
+            data_type: column.data_type.clone(),
+            nullable: column.nullable,
+            comment: column.comment.clone(),
+            default: column.default.clone(),
+            generated_always_as: column.generated_always_as.clone(),
+            identity: column.identity.clone(),
         }
     }
 }
@@ -246,6 +292,13 @@ pub enum AlterTableOptions {
     AddCheckConstraint {
         name: String,
         expression: String,
+        #[serde(default)]
+        validated_version: Option<i64>,
+    },
+    ClusterBy {
+        columns: Vec<Vec<String>>,
+        #[serde(default)]
+        case_sensitive: bool,
     },
 }
 
@@ -345,12 +398,22 @@ impl From<&AlterTableOptions>
                     if_exists: *if_exists,
                 }
             }
-            AlterTableOptions::AddCheckConstraint { name, expression } => {
-                LakeSourceAlterTableOperation::AddCheckConstraint {
-                    name: name.clone(),
-                    expression: expression.clone(),
-                }
-            }
+            AlterTableOptions::AddCheckConstraint {
+                name,
+                expression,
+                validated_version,
+            } => LakeSourceAlterTableOperation::AddCheckConstraint {
+                name: name.clone(),
+                expression: expression.clone(),
+                validated_version: *validated_version,
+            },
+            AlterTableOptions::ClusterBy {
+                columns,
+                case_sensitive,
+            } => LakeSourceAlterTableOperation::ClusterBy {
+                columns: columns.clone(),
+                case_sensitive: *case_sensitive,
+            },
         }
     }
 }

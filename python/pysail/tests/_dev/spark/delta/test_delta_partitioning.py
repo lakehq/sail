@@ -43,10 +43,10 @@ def test_delta_partitioning_by_single_column(spark, tmp_path):
         {
             "id": [1, 2, 3, 4],
             "event": ["A", "B", "A", "B"],
-            "score": [0.8, 0.9, 0.7, 0.6],
             "year": [2025, 2025, 2026, 2026],
+            "score": [0.8, 0.9, 0.7, 0.6],
         }
-    ).astype({"id": "int32", "event": "string", "score": "float64", "year": "int32"})
+    ).astype({"id": "int32", "event": "string", "year": "int32", "score": "float64"})
 
     assert_frame_equal(result_df.toPandas(), expected_data.sort_values("id").reset_index(drop=True), check_dtype=False)
 
@@ -91,8 +91,8 @@ def test_delta_partitioning_creates_correct_directory_structure(spark, delta_tes
 
     result_df = spark.read.format("delta").load(delta_table_path).sort("id")
 
-    expected_data = pd.DataFrame({"event": ["A", "B", "A"], "score": [0.98, 0.54, 0.76], "id": [10, 11, 12]}).astype(
-        {"event": "string", "score": "float64", "id": "int32"}
+    expected_data = pd.DataFrame({"id": [10, 11, 12], "event": ["A", "B", "A"], "score": [0.98, 0.54, 0.76]}).astype(
+        {"id": "int32", "event": "string", "score": "float64"}
     )
 
     result_pandas = result_df.toPandas()
@@ -158,8 +158,8 @@ def test_delta_partitioning_by_multiple_columns(spark, tmp_path):
     result_df = spark.read.format("delta").load(f"{delta_path}").sort("id")
 
     expected_data = pd.DataFrame(
-        {"id": [1, 2, 3, 4], "value": [100, 200, 300, 400], "region": [1, 1, 2, 2], "category": [1, 2, 1, 2]}
-    ).astype({"id": "int32", "value": "int32", "region": "int32", "category": "int32"})
+        {"id": [1, 2, 3, 4], "region": [1, 1, 2, 2], "category": [1, 2, 1, 2], "value": [100, 200, 300, 400]}
+    ).astype({"id": "int32", "region": "int32", "category": "int32", "value": "int32"})
 
     result_pandas = result_df.toPandas().sort_values("id").reset_index(drop=True)
     expected_data = expected_data.sort_values("id").reset_index(drop=True)

@@ -39,7 +39,7 @@
     "vitepress": "2.0.0-alpha.20",
     "vue": "^3.5.47",
     "vue-eslint-parser": "^10.5.1",
-    "vue-tsc": "^3.3.14"
+    "vue-tsc": "^3.4.0"
   },
   "prettier": {
     "plugins": [

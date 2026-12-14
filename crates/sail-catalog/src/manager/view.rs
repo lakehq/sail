@@ -30,6 +30,7 @@ impl CatalogManager {
                     properties: view.properties().to_vec(),
                     source: view.source().clone(),
                 },
+                catalog_metadata: vec![],
             })
             .collect();
         Ok(views)
@@ -54,6 +55,7 @@ impl CatalogManager {
                     properties: view.properties().to_vec(),
                     source: view.source().clone(),
                 },
+                catalog_metadata: vec![],
             })
             .collect();
         Ok(views)
@@ -179,6 +181,7 @@ impl CatalogManager {
                 properties: view.properties().to_vec(),
                 source: view.source().clone(),
             },
+            catalog_metadata: vec![],
         })
     }
 
@@ -195,6 +198,7 @@ impl CatalogManager {
                 properties: view.properties().to_vec(),
                 source: view.source().clone(),
             },
+            catalog_metadata: vec![],
         })
     }
 

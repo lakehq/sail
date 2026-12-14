@@ -22,9 +22,9 @@ use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
+use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
 use crate::extension::SessionExtension;
-use crate::lakesource::LakeSource;
+use crate::lakesource::{LakeSource, LakeSourceCreateTableColumn};
 use crate::logical_expr::ExprWithSource;
 
 /// File path metadata column for row-level modifications (MERGE, UPDATE, DELETE).
@@ -190,14 +190,40 @@ pub trait MergeCapableSource: Send + Sync {
     fn with_row_index_column(&self, name: &str) -> Result<Arc<dyn TableSource>>;
 }
 
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct TableDefinitionReplace {
+    pub columns: Vec<LakeSourceCreateTableColumn>,
+    pub comment: Option<String>,
+    pub properties: Vec<(String, String)>,
+    pub partition_by: Vec<CatalogPartitionField>,
+    pub replace_metadata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_catalog_schema: Option<ExistingCatalogSchema>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
-    ReplaceTable(Box<crate::catalog::TableReplacement>),
+    ReplaceTable {
+        replacement: Box<crate::catalog::TableReplacement>,
+        /// Preserve the requested write semantics while staging the initial snapshot.
+        mode: sail_common::spec::SaveMode,
+    },
+    /// Creates a catalog-staged table with the first commit of the write and registers
+    /// it in the catalog after the commit succeeds.
+    CreateStagedTable {
+        info: Box<crate::lakesource::LakeSourceCreateTableInfo>,
+        /// When true (e.g. `SaveMode::Ignore`), concurrent table creation before
+        /// registration is ignored rather than failing with `AlreadyExists`.
+        ignore_if_exists: bool,
+    },
+    ReplaceTableDefinition(Box<TableDefinitionReplace>),
     ErrorIfExists,
     IgnoreIfExists,
     Append,
     Overwrite,
-    OverwriteIf { condition: Box<ExprWithSource> },
+    OverwriteIf {
+        condition: Box<ExprWithSource>,
+    },
     OverwritePartitions,
 }
 
@@ -346,6 +372,9 @@ pub struct SinkInfo {
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
+    /// Liquid clustering columns: `None` = not specified, `Some(vec![])` = CLUSTER BY NONE,
+    /// `Some(cols)` = CLUSTER BY (cols).
+    pub cluster_by: Option<Vec<Vec<String>>>,
     /// The sets of options for the data sink.
     /// A later set of options can override earlier ones.
     /// The path for the sink is stored under the `"path"` key in options.
@@ -548,7 +577,7 @@ pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
 }
 
 /// The kind of row-level DML command being executed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RowLevelCommand {
     Truncate,
     Delete,
@@ -598,6 +627,16 @@ pub trait DataSource: Send + Sync {
     /// Infers the logical schema for planning without requiring callers to construct a read source.
     async fn infer_schema(&self, ctx: &dyn Session, info: SourceInfo) -> Result<SchemaRef> {
         Ok(self.create_source(ctx, info).await?.schema())
+    }
+
+    /// Validates write options before catalog table creation or replacement staging.
+    fn validate_write_options(
+        &self,
+        _ctx: &dyn Session,
+        _options: &[OptionLayer],
+        _is_replace: bool,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Creates a logical plan for write.

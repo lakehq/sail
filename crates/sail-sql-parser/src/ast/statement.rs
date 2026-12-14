@@ -18,18 +18,18 @@ use crate::ast::identifier::{Ident, ObjectName, table_ident};
 use crate::ast::keywords::{
     Add, After, All, Alter, Always, Analyze, And, As, Buckets, By, Cache, Call, Cascade, Catalog,
     Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collection, Column, Columns,
-    Comment, Compute, Constraint, Cost, Create, Data, Database, Databases, Dbproperties, Default,
-    Defined, Delete, Delimited, Desc, Describe, Detail, Directory, Distributed, Drop, Dry, Escaped,
-    Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First, For, Format,
-    Formatted, From, Full, Function, Functions, Generated, Global, History, Hours, Identity, If,
-    In, Increment, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like, Limit,
-    Lines, Lite, Load, Local, Location, Map, Matched, Merge, Name, Namespace, Namespaces, Noscan,
-    Not, Null, On, Optimize, Options, Or, Outputformat, Overwrite, Partition, Partitioned,
-    Partitions, Properties, Purge, Recover, Refresh, Rename, Replace, Reset, Restrict, Retain, Row,
-    Run, Schema, Schemas, Serde, Serdeproperties, Set, Shallow, Show, Sorted, Source, Start,
-    Statistics, Stored, System, Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated,
-    Then, Time, To, Truncate, Type, Uncache, Unset, Update, Use, User, Using, Vacuum, Values,
-    Verbose, View, Views, When, With, Zone, Zorder,
+    Comment, Compute, Constraint, Convert, Cost, Create, Data, Database, Databases, Dbproperties,
+    Default, Defined, Delete, Delimited, Delta, Desc, Describe, Detail, Directory, Distributed,
+    Drop, Dry, Escaped, Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First,
+    For, Format, Formatted, From, Full, Function, Functions, Generated, Global, History, Hours,
+    Identity, If, In, Increment, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys,
+    Lazy, Like, Limit, Lines, Lite, Load, Local, Location, Map, Matched, Merge, Name, Namespace,
+    Namespaces, No, Noscan, Not, Null, On, Optimize, Options, Or, Outputformat, Overwrite,
+    Partition, Partitioned, Partitions, Properties, Purge, Recover, Refresh, Rename, Replace,
+    Reset, Restrict, Retain, Row, Run, Schema, Schemas, Serde, Serdeproperties, Set, Shallow, Show,
+    Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target, Tblproperties, Temp,
+    Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset, Update, Use, User,
+    Using, Vacuum, Values, Verbose, View, Views, When, With, Zone, Zorder,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -81,6 +81,15 @@ pub enum Statement {
         vacuum: Vacuum,
         target: Either<StringLiteral, ObjectName>,
         clauses: Vec<VacuumClause>,
+    },
+    ConvertToDelta {
+        convert: Convert,
+        to: To,
+        delta: Delta,
+        target: ObjectName,
+        no_statistics: Option<(No, Statistics)>,
+        #[parser(function = |(_, _, _, d), o| compose(d, o))]
+        partition_by: Option<ConvertToDeltaPartitionByClause>,
     },
     SetCatalog {
         set: Set,
@@ -622,6 +631,17 @@ pub struct ColumnTypeDefinition {
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "DataType")]
+pub struct ConvertToDeltaPartitionByClause {
+    pub partitioned: Partitioned,
+    pub by: By,
+    pub left: LeftParenthesis,
+    #[parser(function = |d, o| sequence(compose(d, o), unit(o)))]
+    pub columns: Sequence<ColumnTypeDefinition, Comma>,
+    pub right: RightParenthesis,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "(Expr, Query, DataType)")]
 pub enum PartitionByItem {
     /// Hive-style typed partition column definition: `col_name <data_type>`
@@ -727,19 +747,23 @@ pub enum CreateTableClause {
         Buckets,
     ),
     /// The `CLUSTER BY ...` clause introduced in Spark 4.0.
-    ClusterBy(
-        Cluster,
-        By,
-        LeftParenthesis,
-        Sequence<ObjectName, Comma>,
-        RightParenthesis,
-    ),
+    ClusterBy(Cluster, By, ClusterBySpec),
     RowFormat(Row, Format, RowFormat),
     StoredAs(Stored, As, FileFormat),
     Location(Location, StringLiteral),
     Comment(Comment, StringLiteral),
     Options(Options, PropertyList),
     Properties(Tblproperties, PropertyList),
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum ClusterBySpec {
+    None(crate::ast::keywords::None),
+    Columns {
+        left: LeftParenthesis,
+        columns: Sequence<ObjectName, Comma>,
+        right: RightParenthesis,
+    },
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
@@ -1069,6 +1093,11 @@ pub enum AlterTableOperation {
     RecoverPartitions {
         recover: Recover,
         partitions: Partitions,
+    },
+    ClusterBy {
+        cluster: Cluster,
+        by: By,
+        spec: ClusterBySpec,
     },
 }
 

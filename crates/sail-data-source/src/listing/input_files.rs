@@ -53,21 +53,26 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
         let path_glob_filter = config.path_glob_filter.clone();
         let direct_only = config.direct_files_only();
         let partition_directories_only = config.partition_directories_only;
-        for (table_path, values) in &config.table_paths {
-            if !listed.insert((
-                table_path.as_str().to_string(),
-                path_glob_filter.as_ref().map(|filter| filter.as_str().to_string()),
-                direct_only,
-                partition_directories_only,
-                values.is_some(),
-            )) {
+        for (root, values) in &config.table_paths {
+            let table_path = &root.url;
+            if !root.has_alternatives()
+                && !listed.insert((
+                    table_path.as_str().to_string(),
+                    path_glob_filter
+                        .as_ref()
+                        .map(|filter| filter.as_str().to_string()),
+                    direct_only,
+                    partition_directories_only,
+                    values.is_some(),
+                ))
+            {
                 continue;
             }
             let store = ctx.runtime_env().object_store(table_path)?;
             let base = Url::parse(table_path.object_store().as_str())
                 .map_err(|e| DataFusionError::Internal(format!("invalid object store URL: {e}")))?;
             tasks.push((
-                table_path.clone(),
+                root.clone(),
                 values.is_some(),
                 store,
                 base,
@@ -93,7 +98,7 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
 #[expect(clippy::type_complexity)]
 async fn list_input_tasks(
     tasks: Vec<(
-        datafusion_datasource::ListingTableUrl,
+        crate::url::ListingReadPath,
         bool,
         std::sync::Arc<dyn object_store::ObjectStore>,
         Url,
@@ -109,7 +114,7 @@ async fn list_input_tasks(
         .into_iter()
         .map(
             |(
-                table_path,
+                root,
                 is_registered,
                 store,
                 base,
@@ -119,12 +124,13 @@ async fn list_input_tasks(
             )| {
                 let state = std::sync::Arc::clone(&state);
                 Box::pin(async move {
+                    let table_path = &root.url;
                     let metas = if is_registered {
-                        list_partition_files(&table_path, store.as_ref(), path_glob_filter.as_ref())
+                        list_partition_files(table_path, store.as_ref(), path_glob_filter.as_ref())
                             .await?
                     } else {
                         list_all_files(
-                            &table_path,
+                            &root,
                             state.as_ref(),
                             store.as_ref(),
                             path_glob_filter.as_ref(),
@@ -136,7 +142,7 @@ async fn list_input_tasks(
                     .await?;
                     let mut group_files = Vec::with_capacity(metas.len());
                     for meta in metas {
-                        if direct_only && !is_direct_input(&table_path, &meta.location) {
+                        if direct_only && !is_direct_input(table_path, &meta.location) {
                             continue;
                         }
                         // Percent-encode the path, as Spark returns encoded URIs.

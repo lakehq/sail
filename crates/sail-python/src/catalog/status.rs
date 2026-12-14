@@ -81,6 +81,7 @@ pub(super) struct PyTableStatus {
     bucket_by: Option<PyTableBucketStatus>,
     properties: Vec<(String, String)>,
     is_external: Option<bool>,
+    catalog_metadata: Vec<(String, String)>,
 }
 
 impl From<TableStatus> for PyTableStatus {
@@ -205,6 +206,7 @@ impl From<TableStatus> for PyTableStatus {
             bucket_by,
             properties,
             is_external,
+            catalog_metadata: status.catalog_metadata,
         }
     }
 }

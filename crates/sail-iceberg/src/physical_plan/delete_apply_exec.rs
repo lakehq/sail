@@ -177,6 +177,11 @@ pub struct IcebergDeleteApplyExec {
     positional_deletes: Vec<PositionDeleteFile>,
     /// Applicable equality-delete read descriptors.
     equality_deletes: Vec<EqualityDeleteFile>,
+    /// Optional position-delete descriptors that rows MUST match (used by changelog scans to
+    /// emit rows newly deleted in a snapshot while still excluding prior deletes).
+    include_positional_deletes: Vec<PositionDeleteFile>,
+    /// Optional equality-delete descriptors that rows MUST match (used by changelog scans).
+    include_equality_deletes: Vec<EqualityDeleteFile>,
     /// Table root URL for resolving delete-file paths via the object store.
     table_url: String,
     /// Iceberg schema used to map equality-delete `equality_ids` (field ids) to
@@ -227,6 +232,8 @@ impl IcebergDeleteApplyExec {
             data_file_path,
             positional_deletes,
             equality_deletes,
+            include_positional_deletes: Vec::new(),
+            include_equality_deletes: Vec::new(),
             table_url,
             iceberg_schema,
             output_schema,
@@ -247,6 +254,21 @@ impl IcebergDeleteApplyExec {
     }
     pub fn equality_deletes(&self) -> &[EqualityDeleteFile] {
         &self.equality_deletes
+    }
+    pub fn include_positional_deletes(&self) -> &[PositionDeleteFile] {
+        &self.include_positional_deletes
+    }
+    pub fn include_equality_deletes(&self) -> &[EqualityDeleteFile] {
+        &self.include_equality_deletes
+    }
+    pub fn with_include_deletes(
+        mut self,
+        include_positional_deletes: Vec<PositionDeleteFile>,
+        include_equality_deletes: Vec<EqualityDeleteFile>,
+    ) -> Self {
+        self.include_positional_deletes = include_positional_deletes;
+        self.include_equality_deletes = include_equality_deletes;
+        self
     }
     pub fn table_url(&self) -> &str {
         &self.table_url
@@ -364,7 +386,7 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
     fn maintains_input_order(&self) -> Vec<bool> {
         // Advertising order preservation allows sort pushdown, but positional
         // filtering may fall back to counting rows in physical file order.
-        vec![self.positional_deletes.is_empty()]
+        vec![self.positional_deletes.is_empty() && self.include_positional_deletes.is_empty()]
     }
 
     #[expect(deprecated)]
@@ -449,6 +471,8 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
         let data_file_path = self.data_file_path.clone();
         let positional_deletes = self.positional_deletes.clone();
         let equality_deletes = self.equality_deletes.clone();
+        let include_positional_deletes = self.include_positional_deletes.clone();
+        let include_equality_deletes = self.include_equality_deletes.clone();
         let table_url = self.table_url.clone();
         let iceberg_schema = self.iceberg_schema.clone();
         let schema_for_adapter = Arc::clone(&data_schema);
@@ -469,6 +493,9 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
                 .parquet
                 .metadata_size_hint;
 
+            let has_include_deletes =
+                !include_positional_deletes.is_empty() || !include_equality_deletes.is_empty();
+
             let mut deleted_positions = load_deleted_positions(
                 &store_ctx,
                 &positional_deletes,
@@ -477,8 +504,22 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
             )
             .await?;
 
+            let include_deleted_positions = if !include_positional_deletes.is_empty() {
+                load_deleted_positions(
+                    &store_ctx,
+                    &include_positional_deletes,
+                    &data_file_path,
+                    metadata_size_hint,
+                )
+                .await?
+            } else {
+                RoaringTreemap::new()
+            };
+
             // Materialize selections at the execution site, after worker decoding.
-            let input = if !deleted_positions.is_empty() {
+            // When include_deletes are present, keep raw physical row offsets intact so
+            // both prior and newly added position deletes evaluate against the same offsets.
+            let input = if !has_include_deletes && !deleted_positions.is_empty() {
                 if let Some(selected) = select_live_parquet_rows(&input, &deleted_positions)? {
                     selections.add(1);
                     deleted_positions.clear();
@@ -501,21 +542,54 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
                     metadata_size_hint,
                 )
                 .await?;
+            let loaded_include_equality_deletes = if !include_equality_deletes.is_empty() {
+                load_equality_deletes(
+                    &store_ctx,
+                    &include_equality_deletes,
+                    &iceberg_schema,
+                    metadata_size_hint,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
 
             let mut row_offset: u64 = 0;
             let mut stream = input.execute(0, Arc::clone(&context))?;
             while let Some(batch) = stream.try_next().await? {
-                if deleted_positions.is_empty() && loaded_equality_deletes.is_empty() {
+                if !has_include_deletes
+                    && deleted_positions.is_empty()
+                    && loaded_equality_deletes.is_empty()
+                {
                     yield batch;
                     continue;
                 }
                 let batch_row_count = batch.num_rows() as u64;
-                let mask = compute_delete_mask(
-                    &batch,
-                    row_offset,
-                    &deleted_positions,
-                    &loaded_equality_deletes,
-                )?;
+                let mask = if has_include_deletes {
+                    let live_in_parent = compute_delete_mask(
+                        &batch,
+                        row_offset,
+                        &deleted_positions,
+                        &loaded_equality_deletes,
+                    )?;
+                    let not_deleted_by_new = compute_delete_mask(
+                        &batch,
+                        row_offset,
+                        &include_deleted_positions,
+                        &loaded_include_equality_deletes,
+                    )?;
+                    let deleted_by_new = datafusion::arrow::compute::not(&not_deleted_by_new)
+                        .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+                    datafusion::arrow::compute::and(&live_in_parent, &deleted_by_new)
+                        .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?
+                } else {
+                    compute_delete_mask(
+                        &batch,
+                        row_offset,
+                        &deleted_positions,
+                        &loaded_equality_deletes,
+                    )?
+                };
                 row_offset += batch_row_count;
                 let filtered_batch = filter_record_batch(&batch, &mask)
                     .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;

@@ -4,21 +4,156 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
-use sail_catalog::manager::CatalogManager;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
-use crate::catalog_managed::catalog_managed_delta_table;
 use crate::delta_log::{LogStoreRef, StorageConfig};
-use crate::physical_plan::DeltaCommitExec;
 use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
 use crate::spec::{CommitAction, DeltaOperation};
 use crate::table::{
-    DeltaTable, catalog_managed_commit_context, create_logstore_with_object_store,
-    load_catalog_managed_commits_for_snapshot,
+    DeltaTable, create_logstore_with_object_store, is_catalog_managed_commit, open_catalog_table,
+    open_table_error, resolved_delta_catalog_context,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
+
+pub(crate) async fn alter_clustering(
+    ctx: &TaskContext,
+    path: &str,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    columns: Vec<Vec<String>>,
+    case_sensitive: bool,
+) -> Result<bool> {
+    use crate::clustering::{
+        ClusteringMetadata, extract_logical_clustering_columns, format_logical_column_path,
+        protocol_with_clustering, resolve_and_validate_clustering_columns,
+    };
+    use crate::lake_source::merge_protocol_for_upgrade;
+    use crate::spec::StructType;
+
+    let table = open_table_with_files(ctx, path, lakehouse, !columns.is_empty()).await?;
+    let snapshot = table
+        .snapshot()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .clone();
+    if resolved_delta_catalog_context(lakehouse).is_none() {
+        crate::lake_source::ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE CLUSTER BY")?;
+    }
+
+    let current_schema = StructType::try_from(snapshot.schema())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let effective_mode = snapshot.effective_column_mapping_mode();
+    let physical_cols = resolve_and_validate_clustering_columns(
+        &current_schema,
+        effective_mode,
+        snapshot.metadata().partition_columns(),
+        &columns,
+        case_sensitive,
+    )
+    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+
+    if columns.is_empty() && !crate::clustering::is_liquid_clustered(&snapshot) {
+        return Ok(false);
+    }
+
+    if !physical_cols.is_empty() {
+        validate_existing_file_stats_for_clustering(&snapshot, &columns, &physical_cols)?;
+    }
+
+    let old_clustering_columns = extract_logical_clustering_columns(&snapshot)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .iter()
+        .map(|p| format_logical_column_path(p))
+        .collect::<Vec<_>>();
+    let new_clustering_columns = columns
+        .iter()
+        .map(|p| format_logical_column_path(p))
+        .collect::<Vec<_>>();
+
+    let mut actions = Vec::new();
+    let desired_protocol = protocol_with_clustering(snapshot.protocol());
+    let (merged_protocol, protocol_upgraded) =
+        merge_protocol_for_upgrade(snapshot.protocol(), &desired_protocol);
+    if protocol_upgraded {
+        actions.push(CommitAction::Protocol(merged_protocol));
+    }
+    let domain_metadata = ClusteringMetadata::new(physical_cols)
+        .to_domain_metadata()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    actions.push(CommitAction::DomainMetadata(domain_metadata));
+
+    commit(
+        ctx,
+        lakehouse,
+        snapshot,
+        table.log_store(),
+        actions,
+        DeltaOperation::ClusterBy {
+            old_clustering_columns,
+            new_clustering_columns,
+        },
+    )
+    .await
+}
+
+fn validate_existing_file_stats_for_clustering(
+    snapshot: &DeltaSnapshot,
+    logical_cols: &[Vec<String>],
+    physical_cols: &[Vec<String>],
+) -> Result<()> {
+    use crate::clustering::format_logical_column_path;
+
+    for add in snapshot.adds() {
+        let stats = add
+            .get_stats()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let Some(stats) = stats else {
+            let first = logical_cols
+                .first()
+                .map(|p| format_logical_column_path(p))
+                .unwrap_or_default();
+            return plan_err!(
+                "Cannot cluster by column '{first}': existing file '{}' is missing statistics",
+                add.path
+            );
+        };
+        if stats.num_records == 0 {
+            continue;
+        }
+        for (logical_path, physical_path) in logical_cols.iter().zip(physical_cols.iter()) {
+            let Some((first_seg, rest)) = physical_path.split_first() else {
+                continue;
+            };
+            let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let has_min = stats
+                .min_values
+                .get(first_seg)
+                .and_then(|v| v.get_path(&rest_refs))
+                .and_then(|v| v.as_value())
+                .is_some();
+            let has_max = stats
+                .max_values
+                .get(first_seg)
+                .and_then(|v| v.get_path(&rest_refs))
+                .and_then(|v| v.as_value())
+                .is_some();
+            let all_null = stats
+                .null_count
+                .get(first_seg)
+                .and_then(|v| v.get_path(&rest_refs))
+                .and_then(|v| v.as_value())
+                == Some(stats.num_records);
+            if !(has_min && has_max) && !all_null {
+                return plan_err!(
+                    "Cannot cluster by column '{}': existing file '{}' is missing statistics for this column",
+                    format_logical_column_path(logical_path),
+                    add.path
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(crate) async fn drop_check_constraint(
     ctx: &TaskContext,
@@ -26,13 +161,13 @@ pub(crate) async fn drop_check_constraint(
     lakehouse: Option<&LakehouseExecutionContext>,
     name: String,
     if_exists: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let table = open_table(ctx, path, lakehouse).await?;
     let snapshot = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .clone();
-    if catalog_managed_commit_context(lakehouse).is_none() {
+    if resolved_delta_catalog_context(lakehouse).is_none() {
         crate::lake_source::ensure_not_catalog_managed_delta(
             &snapshot,
             "ALTER TABLE DROP CONSTRAINT",
@@ -126,7 +261,7 @@ pub(crate) async fn replace_columns(
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .clone();
-    if catalog_managed_commit_context(lakehouse).is_none() {
+    if resolved_delta_catalog_context(lakehouse).is_none() {
         crate::lake_source::ensure_not_catalog_managed_delta(
             &snapshot,
             "ALTER TABLE REPLACE COLUMNS",
@@ -181,6 +316,8 @@ pub(crate) async fn replace_columns(
     let updated = Schema::new(fields);
     let candidate =
         preserve_schema_metadata(&current, &StructType::try_from(&updated)?, updated.fields())?;
+    crate::clustering::validate_clustering_columns_present(&snapshot, &candidate)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
     let type_changes = collect_type_changes(&current, &candidate)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     if !type_changes.is_empty() {
@@ -243,20 +380,15 @@ pub(crate) async fn replace_columns(
         })
         .collect::<Result<Vec<_>>>()?;
     let schema = Arc::new(Schema::try_from(&candidate)?);
-    let desired = crate::schema::protocol_for_metadata(&metadata)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let desired = crate::lake_source::avoid_stable_type_widening_auto_upgrade_for_preview_tables(
-        snapshot.protocol(),
-        &desired,
-        metadata.configuration(),
-    );
-    let protocol = snapshot.protocol().merge_upgrade_requirements(&desired);
+    let (protocol, protocol_upgraded) =
+        crate::schema::manager::protocol_for_existing_table(snapshot.protocol(), &metadata)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let mut actions = Vec::new();
-    if &protocol != snapshot.protocol() {
+    if protocol_upgraded {
         actions.push(CommitAction::Protocol(protocol));
     }
     actions.push(CommitAction::Metadata(metadata));
-    commit(
+    let catalog_updated = commit(
         ctx,
         lakehouse,
         snapshot,
@@ -267,7 +399,7 @@ pub(crate) async fn replace_columns(
     .await?;
     Ok(
         sail_common_datafusion::lakesource::LakeSourceAlterTableResult {
-            catalog_updated: catalog_managed_commit_context(lakehouse).is_some(),
+            catalog_updated,
             schema: Some(schema),
             properties,
             partition_by: None,
@@ -421,7 +553,7 @@ pub(crate) async fn alter_columns(
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .clone();
-    if catalog_managed_commit_context(lakehouse).is_none() {
+    if resolved_delta_catalog_context(lakehouse).is_none() {
         crate::lake_source::ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE COLUMNS")?;
     }
     let current = StructType::try_from(snapshot.schema())?;
@@ -494,6 +626,8 @@ pub(crate) async fn alter_columns(
     .map_err(|e| DataFusionError::External(Box::new(e)))?;
     // Apply comment removals after column mapping has inherited existing metadata.
     let candidate = preserve_schema_metadata(&current, &candidate, updated.fields())?;
+    crate::clustering::validate_clustering_columns_present(&snapshot, &candidate)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
     let mut metadata = metadata
         .with_schema(&candidate)?
         .with_partition_columns(partitions);
@@ -568,20 +702,15 @@ pub(crate) async fn alter_columns(
         _ => return plan_err!("Invalid combination of column changes"),
     };
     let schema = Arc::new(Schema::try_from(&candidate)?);
-    let desired = crate::schema::protocol_for_metadata(&metadata)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let desired = crate::lake_source::avoid_stable_type_widening_auto_upgrade_for_preview_tables(
-        snapshot.protocol(),
-        &desired,
-        metadata.configuration(),
-    );
-    let protocol = snapshot.protocol().merge_upgrade_requirements(&desired);
+    let (protocol, protocol_upgraded) =
+        crate::schema::manager::protocol_for_existing_table(snapshot.protocol(), &metadata)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let mut actions = Vec::new();
-    if &protocol != snapshot.protocol() {
+    if protocol_upgraded {
         actions.push(CommitAction::Protocol(protocol));
     }
     actions.push(CommitAction::Metadata(metadata));
-    commit(
+    let catalog_updated = commit(
         ctx,
         lakehouse,
         snapshot,
@@ -592,7 +721,7 @@ pub(crate) async fn alter_columns(
     .await?;
     Ok(
         sail_common_datafusion::lakesource::LakeSourceAlterTableResult {
-            catalog_updated: catalog_managed_commit_context(lakehouse).is_some(),
+            catalog_updated,
             schema: Some(schema),
             properties,
             partition_by: None,
@@ -720,7 +849,7 @@ fn reject_nested_required_fields(ty: &datafusion::arrow::datatypes::DataType) ->
     Ok(())
 }
 
-fn validate_unmapped_names(fields: &datafusion::arrow::datatypes::Fields) -> Result<()> {
+pub(crate) fn validate_unmapped_names(fields: &datafusion::arrow::datatypes::Fields) -> Result<()> {
     use datafusion::arrow::datatypes::DataType;
     fn nested(ty: &DataType) -> Result<()> {
         match ty {
@@ -746,11 +875,26 @@ fn validate_unmapped_names(fields: &datafusion::arrow::datatypes::Fields) -> Res
     Ok(())
 }
 
-pub(crate) async fn open_table(
-    ctx: &TaskContext,
+pub(crate) async fn open_table<C>(
+    ctx: &C,
     path: &str,
     lakehouse: Option<&LakehouseExecutionContext>,
-) -> Result<DeltaTable> {
+) -> Result<DeltaTable>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    open_table_with_files(ctx, path, lakehouse, false).await
+}
+
+async fn open_table_with_files<C>(
+    ctx: &C,
+    path: &str,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    require_files: bool,
+) -> Result<DeltaTable>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
     let url = if lakehouse.is_some() {
         crate::lake_source::parse_location_to_url(path)?
     } else {
@@ -759,81 +903,58 @@ pub(crate) async fn open_table(
     let store = ctx.runtime_env().object_store_registry.get_store(&url)?;
     let log_store = create_logstore_with_object_store(store, url.clone(), StorageConfig)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let mut config = DeltaSnapshotConfig {
-        require_files: false,
+    let config = DeltaSnapshotConfig {
+        require_files,
         ..Default::default()
     };
-    if let Some(lakehouse) = catalog_managed_commit_context(lakehouse) {
-        config.catalog_managed_commits = load_catalog_managed_commits_for_snapshot(
-            ctx,
-            lakehouse,
-            &url,
-            log_store.clone(),
-            None,
-        )
-        .await?;
-    }
-    let mut table = DeltaTable::new(log_store, config);
-    table
-        .load()
+    open_catalog_table(ctx, lakehouse, log_store, config, None)
         .await
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    Ok(table)
+        .map_err(open_table_error)
 }
 
-pub(crate) async fn commit(
-    ctx: &TaskContext,
+/// Commits the actions to the table, and returns whether the commit went to the catalog.
+/// Only a commit that uses the catalog-managed protocol goes to the catalog. Any other
+/// commit goes to the file system, which refuses to write a catalog-managed table.
+pub(crate) async fn commit<C>(
+    ctx: &C,
     lakehouse: Option<&LakehouseExecutionContext>,
     snapshot: Arc<DeltaSnapshot>,
     log_store: LogStoreRef,
     actions: Vec<CommitAction>,
     operation: DeltaOperation,
-) -> Result<()> {
-    let commit_properties = CommitProperties::from_session_config(ctx.session_config())?;
-    let Some(lakehouse) = catalog_managed_commit_context(lakehouse) else {
+) -> Result<bool>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    crate::table::ensure_not_upgrading_to_catalog_managed(Some(snapshot.as_ref()), &actions)?;
+    let session_config = ctx.session_config();
+    let commit_properties = CommitProperties::from_session_config(&session_config)?;
+    let Some(lakehouse) = resolved_delta_catalog_context(lakehouse)
+        .filter(|_| is_catalog_managed_commit(Some(snapshot.as_ref()), &actions))
+    else {
         return CommitBuilder::from(commit_properties)
             .with_actions(actions)
             .build(Some(snapshot), log_store, operation)
             .await
-            .map(|_| ())
+            .map(|_| false)
             .map_err(|error| DataFusionError::External(Box::new(error)));
     };
-    let manager = ctx.extension::<CatalogManager>()?;
-    let status = manager
-        .get_table(lakehouse.catalog_table())
-        .await
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let Some(table) = catalog_managed_delta_table(status.kind) else {
-        return plan_err!("Missing Unity Catalog identity for managed Delta ALTER TABLE");
+    let Some(table) = DeltaCatalogManagedTable::from_context(lakehouse) else {
+        return plan_err!("Missing catalog table identity for catalog-managed Delta commit");
     };
-    let table = DeltaCatalogManagedTable {
-        table_id: table.table_id,
-        table_uri: table.location.ok_or_else(|| {
-            DataFusionError::Plan("Missing managed Delta table location".to_string())
-        })?,
-    };
-    let coordinator = DeltaCatalogCommitCoordinator::new(ctx, lakehouse.catalog_table());
-    let latest = coordinator.latest_table_version(lakehouse, &table).await?;
-    let staged = CommitBuilder::from(commit_properties)
-        .with_actions(actions.clone())
-        .build(Some(snapshot), log_store.clone(), operation)
-        .into_staged_commit_future_with_catalog_latest_version(latest)
-        .await
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let backfilled =
-        DeltaCommitExec::latest_published_backfilled_version(&log_store, staged.version - 1)
-            .await?;
-    // An uncertain catalog response must retain the staged file for reconciliation.
-    coordinator
-        .commit_staged(lakehouse, &table, &staged, &actions, backfilled)
+    // The coordinator deletes the staged file when the catalog rejects the commit. An
+    // uncertain catalog response must retain the staged file for reconciliation.
+    DeltaCatalogCommitCoordinator::new(ctx, lakehouse)
+        .commit_actions(
+            &table,
+            &log_store,
+            Some(snapshot),
+            &actions,
+            &operation,
+            commit_properties,
+        )
         .await?;
-    if let Err(error) = DeltaCommitExec::publish_staged_commit(&log_store, &staged).await {
-        log::warn!(
-            "Failed to publish ratified Delta ALTER commit {}: {error}",
-            staged.version
-        );
-    }
-    Ok(())
+    Ok(true)
 }
 
 fn column_position(position: &sail_common::spec::ColumnPosition) -> String {
@@ -922,4 +1043,106 @@ fn preserve_type_metadata(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used)]
+
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use datafusion::prelude::SessionContext;
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+    use url::Url;
+
+    use super::*;
+    use crate::spec::{DataType, Metadata, Protocol, SaveMode, StructField, StructType};
+
+    async fn create_memory_delta_table(
+        store: Arc<dyn ObjectStore>,
+        url: &Url,
+        partition_columns: Vec<String>,
+    ) -> Result<()> {
+        let log_store = create_logstore_with_object_store(store, url.clone(), Default::default())?;
+        let protocol = Protocol::new(1, 2, None, None);
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([
+                StructField::nullable("id", DataType::LONG),
+                StructField::nullable("p", DataType::STRING),
+            ])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            partition_columns,
+            0,
+            HashMap::new(),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store,
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_clustering_none_on_non_clustered_table_is_noop() -> Result<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url = Url::parse("memory:///unclustered/").unwrap();
+        create_memory_delta_table(store.clone(), &url, vec![]).await?;
+
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory:///").unwrap(), store.clone());
+        let task_ctx = session.task_ctx();
+
+        let changed = alter_clustering(&task_ctx, url.as_str(), None, vec![], false).await?;
+        assert!(!changed);
+
+        let log_store = create_logstore_with_object_store(store, url, Default::default())?;
+        let snapshot = DeltaSnapshot::try_new(
+            log_store.as_ref(),
+            DeltaSnapshotConfig::default(),
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert_eq!(snapshot.version(), 0);
+        assert_eq!(snapshot.protocol().min_writer_version(), 2);
+        assert!(!crate::clustering::is_liquid_clustered(&snapshot));
+        assert!(snapshot.domain_metadata().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_clustering_none_on_partitioned_table_fails() -> Result<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url = Url::parse("memory:///partitioned/").unwrap();
+        create_memory_delta_table(store.clone(), &url, vec!["p".to_string()]).await?;
+
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory:///").unwrap(), store);
+        let task_ctx = session.task_ctx();
+
+        let err = alter_clustering(&task_ctx, url.as_str(), None, vec![], false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("partitioned"));
+        Ok(())
+    }
 }

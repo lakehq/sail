@@ -533,3 +533,49 @@ def test_random_file_prefixes_follow_property_changes(spark, tmp_path, partition
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_save_as_table_overwrite_preserves_tblproperties_while_replace_resets(spark, tmp_path):
+    name = "delta_save_as_table_vs_replace_props"
+    path = tmp_path / "save_as_table_vs_replace"
+    location = escape_sql_string_literal(str(path))
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT) USING delta LOCATION '{location}' "
+        "TBLPROPERTIES ('custom.keep' = 'kept', 'custom.other' = 'v1')"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1)").collect()  # noqa: S608
+        assert _effective(path, "metaData")["configuration"] == {
+            "custom.keep": "kept",
+            "custom.other": "v1",
+        }
+
+        # Spark V1 saveAsTable(mode="overwrite") overwrites data only and preserves Delta TBLPROPERTIES.
+        spark.range(10, 12).write.format("delta").mode("overwrite").saveAsTable(name)
+        assert spark.table(name).orderBy("id").collect() == [Row(id=10), Row(id=11)]
+        assert _effective(path, "metaData")["configuration"] == {
+            "custom.keep": "kept",
+            "custom.other": "v1",
+        }
+
+        # DataFrameWriterV2 replace() with tableProperty("location", ...) resets TBLPROPERTIES
+        # without leaking "location" into _delta_log metaData.configuration.
+        (
+            spark.range(20, 21)
+            .writeTo(name)
+            .using("delta")
+            .tableProperty("location", str(path))
+            .tableProperty("custom.fresh", "v2")
+            .replace()
+        )
+        assert spark.table(name).orderBy("id").collect() == [Row(id=20)]
+        assert _effective(path, "metaData")["configuration"] == {"custom.fresh": "v2"}
+
+        # SQL REPLACE TABLE without TBLPROPERTIES resets prior properties to empty configuration.
+        spark.sql(
+            f"REPLACE TABLE {name} USING delta LOCATION '{location}' AS SELECT CAST(30 AS BIGINT) AS id"
+        ).collect()
+        assert spark.table(name).orderBy("id").collect() == [Row(id=30)]
+        assert _effective(path, "metaData")["configuration"] == {}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()

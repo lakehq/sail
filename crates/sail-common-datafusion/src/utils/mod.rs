@@ -2,4 +2,5 @@
 
 pub mod datetime;
 pub mod items;
+pub mod retry;
 pub mod scalar;

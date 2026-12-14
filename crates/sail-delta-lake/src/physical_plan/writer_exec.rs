@@ -37,8 +37,8 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::stream::{StreamExt, once};
 use object_store::ObjectStoreExt;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::array::record_batch::cast_array_recursively;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
 };
@@ -50,10 +50,11 @@ use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
     DeltaWriteContext, ExecCommitMeta, delta_action_schema, encode_actions,
 };
-use crate::schema::adapt_array_to_physical_field;
+use crate::schema::{adapt_array_to_physical_field, effective_column_mapping_mode};
 use crate::spec::{
-    Action, ColumnMappingMode, DataSkippingNumIndexedCols, DeltaOperation, Metadata, Protocol,
-    TableFeature, TableProperties, physical_data_skipping_columns,
+    Action, ColumnMappingMode, DeltaOperation, ExistingClusteringContext, Protocol, StructType,
+    TableFeature, TableProperties, effective_clustering_columns_for_write,
+    selected_stats_physical_paths,
 };
 use crate::transaction::OperationMetrics;
 use crate::writer::variant_shredding::{VariantShreddingConfig, variant_top_level_columns};
@@ -303,7 +304,6 @@ pub struct DeltaWriterExec {
     table_exists: bool,
     sink_schema: SchemaRef,
     write_context: DeltaWriteContext,
-    lakehouse_table: Option<LakehouseExecutionContext>,
     metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
 }
@@ -319,56 +319,6 @@ fn matching_nested_types(source: &DataType, target: &DataType) -> bool {
     )
 }
 
-fn validate_cast_safety_recursively(
-    source: &DataType,
-    target: &DataType,
-    path: &str,
-) -> Result<()> {
-    if source == target {
-        return Ok(());
-    }
-
-    match (source, target) {
-        (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
-            for target_field in target_fields {
-                if let Some(source_field) = source_fields
-                    .iter()
-                    .find(|field| field.name() == target_field.name())
-                {
-                    validate_cast_safety_recursively(
-                        source_field.data_type(),
-                        target_field.data_type(),
-                        &format!("{path}.{}", target_field.name()),
-                    )?;
-                }
-            }
-            Ok(())
-        }
-        (DataType::List(source), DataType::List(target))
-        | (DataType::LargeList(source), DataType::LargeList(target)) => {
-            validate_cast_safety_recursively(
-                source.data_type(),
-                target.data_type(),
-                &format!("{path}[]"),
-            )
-        }
-        (
-            DataType::FixedSizeList(source, source_len),
-            DataType::FixedSizeList(target, target_len),
-        ) if source_len == target_len => validate_cast_safety_recursively(
-            source.data_type(),
-            target.data_type(),
-            &format!("{path}[]"),
-        ),
-        (DataType::Map(source, _), DataType::Map(target, _)) => validate_cast_safety_recursively(
-            source.data_type(),
-            target.data_type(),
-            &format!("{path}{{}}"),
-        ),
-        _ => DeltaTypeConverter::validate_cast_safety(source, target, path),
-    }
-}
-
 impl DeltaWriterExec {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
@@ -381,7 +331,6 @@ impl DeltaWriterExec {
         table_exists: bool,
         sink_schema: SchemaRef,
         write_context: DeltaWriteContext,
-        lakehouse_table: Option<LakehouseExecutionContext>,
     ) -> Result<Self> {
         let schema = delta_action_schema()?;
         let output_partitions = input.output_partitioning().partition_count().max(1);
@@ -398,7 +347,6 @@ impl DeltaWriterExec {
             table_exists,
             sink_schema,
             write_context,
-            lakehouse_table,
             metrics: ExecutionPlanMetricsSet::new(),
             cache,
         })
@@ -449,56 +397,6 @@ impl DeltaWriterExec {
         &self.write_context
     }
 
-    pub fn catalog_table(&self) -> Option<&[String]> {
-        self.lakehouse_table
-            .as_ref()
-            .map(LakehouseExecutionContext::catalog_table)
-    }
-
-    pub fn lakehouse_table(&self) -> Option<&LakehouseExecutionContext> {
-        self.lakehouse_table.as_ref()
-    }
-
-    fn effective_protocol_and_metadata(
-        write_context: &DeltaWriteContext,
-    ) -> (Option<&Protocol>, Option<&Metadata>) {
-        let protocol = write_context
-            .schema_actions
-            .iter()
-            .rev()
-            .chain(write_context.initial_actions.iter().rev())
-            .find_map(|action| match action {
-                Action::Protocol(protocol) => Some(protocol),
-                _ => None,
-            })
-            .or_else(|| {
-                write_context
-                    .commit_context
-                    .base_snapshot
-                    .as_ref()
-                    .map(|snapshot| &snapshot.protocol)
-            });
-
-        let metadata = write_context
-            .schema_actions
-            .iter()
-            .rev()
-            .chain(write_context.initial_actions.iter().rev())
-            .find_map(|action| match action {
-                Action::Metadata(metadata) => Some(metadata),
-                _ => None,
-            })
-            .or_else(|| {
-                write_context
-                    .commit_context
-                    .base_snapshot
-                    .as_ref()
-                    .map(|snapshot| &snapshot.metadata)
-            });
-
-        (protocol, metadata)
-    }
-
     fn protocol_supports_variant_shredding(protocol: &Protocol) -> bool {
         protocol.min_reader_version() >= 3
             && protocol.min_writer_version() >= 7
@@ -522,7 +420,7 @@ impl DeltaWriterExec {
             return Ok(VariantShreddingConfig::default());
         }
 
-        let (protocol, metadata) = Self::effective_protocol_and_metadata(write_context);
+        let (protocol, metadata) = write_context.effective_protocol_and_metadata();
         let Some(metadata) = metadata else {
             return Ok(VariantShreddingConfig::default());
         };
@@ -593,10 +491,16 @@ impl ExecutionPlan for DeltaWriterExec {
         for name in &self.partition_columns {
             let idx = match self.input.schema().index_of(name) {
                 Ok(i) => i,
-                Err(_) => return vec![None],
+                Err(_) => match self.input.schema().fields().iter().position(|f| {
+                    sail_common::utils::string::spark_case_insensitive_name_eq(f.name(), name)
+                }) {
+                    Some(i) => i,
+                    None => return vec![None],
+                },
             };
+            let field_name = self.input.schema().field(idx).name().clone();
             sort_exprs.push(PhysicalSortExpr {
-                expr: Arc::new(Column::new(name, idx)),
+                expr: Arc::new(Column::new(&field_name, idx)),
                 options: SortOptions {
                     descending: false,
                     nulls_first: false,
@@ -647,12 +551,12 @@ impl ExecutionPlan for DeltaWriterExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if children.len() != 1 {
+        let [child] = children.as_slice() else {
             return internal_err!("DeltaWriterExec requires exactly one child");
-        }
+        };
 
         let mut writer = Self::new(
-            Arc::clone(&children[0]),
+            Arc::clone(child),
             self.table_url.clone(),
             self.options.clone(),
             self.metadata_configuration.clone(),
@@ -661,7 +565,6 @@ impl ExecutionPlan for DeltaWriterExec {
             self.table_exists,
             self.sink_schema.clone(),
             self.write_context.clone(),
-            self.lakehouse_table.clone(),
         )?;
         writer.input_ordering = self.input_ordering.clone();
         Ok(Arc::new(writer))
@@ -761,37 +664,94 @@ impl DeltaWriterExec {
                 Self::variant_shredding_config(&write_context, !stats_excluded_columns.is_empty())?;
             let physical_partition_columns = write_context.physical_partition_columns.clone();
             let logical_kernel_for_mapping = write_context.logical_kernel_for_mapping.clone();
-            let (_, effective_metadata) = Self::effective_protocol_and_metadata(&write_context);
+            let (effective_protocol, effective_metadata) =
+                write_context.effective_protocol_and_metadata();
             let table_properties = effective_metadata
                 .map(|metadata| TableProperties::from(metadata.configuration().iter()))
                 .unwrap_or_default();
             let logical_stats_schema = logical_kernel_for_mapping
                 .as_ref()
                 .unwrap_or(&write_context.final_schema);
-            let stats_columns =
-                table_properties
-                    .data_skipping_stats_columns
+            // The files of a clustered table have statistics for the effective clustering columns
+            // (clearing stale clustering columns on `REPLACE TABLE` or `overwriteSchema=true`).
+            let existing_schema = write_context
+                .commit_context
+                .base_snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    let schema = snapshot.metadata.parse_schema().ok()?;
+                    let mode = effective_column_mapping_mode(
+                        &schema,
+                        TableProperties::from(snapshot.metadata.configuration().iter())
+                            .column_mapping_mode,
+                    );
+                    Some((schema, mode))
+                });
+            let existing_clustering =
+                write_context
+                    .commit_context
+                    .base_snapshot
                     .as_ref()
-                    .map(|columns| {
-                        physical_data_skipping_columns(logical_stats_schema, columns, kernel_mode)
+                    .map(|snapshot| ExistingClusteringContext {
+                        protocol: &snapshot.protocol,
+                        domain_metadata: &snapshot.domain_metadata,
+                        schema: existing_schema
+                            .as_ref()
+                            .map(|(schema, mode)| (schema, *mode)),
                     });
-            let num_indexed_cols = if stats_columns.is_some() {
-                0
-            } else {
-                match table_properties
-                    .data_skipping_num_indexed_cols
-                    .unwrap_or(DataSkippingNumIndexedCols::NumColumns(32))
-                {
-                    DataSkippingNumIndexedCols::AllColumns => -1,
-                    DataSkippingNumIndexedCols::NumColumns(count) => {
-                        i32::try_from(count).map_err(|_| {
-                            DataFusionError::Plan(format!(
-                                "delta.dataSkippingNumIndexedCols exceeds i32: {count}"
-                            ))
-                        })?
-                    }
-                }
+            let schema_updated = schema_actions
+                .iter()
+                .any(|action| matches!(action, Action::Metadata(_)));
+            let explicit_clustering_columns = write_context
+                .commit_context
+                .domain_metadata_actions
+                .iter()
+                .rev()
+                .find(|dm| dm.domain == crate::clustering::CLUSTERING_DOMAIN_NAME)
+                .map(|dm| {
+                    crate::clustering::ClusteringMetadata::from_domain_metadata(dm)
+                        .map(|meta| {
+                            meta.clustering_columns
+                                .into_iter()
+                                .map(crate::spec::ColumnName::new)
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|e| DataFusionError::External(Box::new(e)))
+                })
+                .transpose()?;
+            let required_stats_columns = match explicit_clustering_columns {
+                Some(cols) => cols,
+                None => match (effective_protocol, operation.as_ref()) {
+                    (Some(protocol), Some(op)) => effective_clustering_columns_for_write(
+                        existing_clustering.as_ref(),
+                        protocol,
+                        logical_stats_schema,
+                        kernel_mode,
+                        op,
+                        schema_updated,
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    .into_columns(),
+                    _ => Vec::new(),
+                },
             };
+            let non_partition_fields = logical_stats_schema
+                .fields()
+                .filter(|field| {
+                    !partition_columns
+                        .iter()
+                        .any(|part| spark_case_insensitive_name_eq(field.name(), part))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let non_partition_kernel_schema = StructType::try_new(non_partition_fields)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let selected_stats_columns = selected_stats_physical_paths(
+                &non_partition_kernel_schema,
+                &table_properties,
+                kernel_mode,
+                &required_stats_columns,
+            );
 
             let writer_config = WriterConfig::new(
                 writer_schema.clone(),
@@ -800,11 +760,12 @@ impl DeltaWriterExec {
                 None,
                 *target_file_size,
                 write_batch_size.get(),
-                num_indexed_cols,
-                stats_columns,
+                table_properties.data_skipping_num_indexed_cols(),
+                None,
                 stats_excluded_columns,
                 variant_shredding,
-            );
+            )
+            .with_selected_stats_columns(selected_stats_columns);
 
             let writer_path = object_store::path::Path::from_url_path(table_url.path())?;
             let writer_path = if options.change_data {
@@ -899,6 +860,7 @@ impl DeltaWriterExec {
                             logical_cdc_schema.as_ref(),
                             kernel_mode,
                             timezone.as_ref().map(|tz| tz.as_str()),
+                            &partition_columns,
                         )?;
                         change_writer
                             .write(&change)
@@ -943,6 +905,7 @@ impl DeltaWriterExec {
                     logical_schema_for_mapping.as_ref(),
                     kernel_mode,
                     timezone.as_ref().map(|tz| tz.as_str()),
+                    &partition_columns,
                 )?;
 
                 writer
@@ -1135,7 +1098,7 @@ impl DeltaWriterExec {
             if partition == 0 {
                 for ia in &initial_actions {
                     match ia {
-                        Action::Protocol(_) | Action::Metadata(_) => {
+                        Action::Protocol(_) | Action::Metadata(_) | Action::DomainMetadata(_) => {
                             output_actions.push(ia.clone())
                         }
                         _ => {}
@@ -1144,7 +1107,7 @@ impl DeltaWriterExec {
 
                 for sa in &actions {
                     match sa {
-                        Action::Metadata(_) | Action::Protocol(_) => {
+                        Action::Metadata(_) | Action::Protocol(_) | Action::DomainMetadata(_) => {
                             output_actions.push(sa.clone())
                         }
                         _ => {}
@@ -1152,7 +1115,29 @@ impl DeltaWriterExec {
                 }
             }
 
-            for action in actions {
+            let zcube_id = options
+                .clustering_provider
+                .as_ref()
+                .map(|_| uuid::Uuid::new_v4().to_string());
+            for mut action in actions {
+                if let Action::Add(ref mut add) = action
+                    && let Some(provider) = &options.clustering_provider
+                {
+                    add.clustering_provider = Some(provider.clone());
+                    let tags = add.tags.get_or_insert_with(Default::default);
+                    if let Some(id) = &zcube_id {
+                        tags.insert(
+                            crate::clustering::ZCUBE_ID_TAG.to_string(),
+                            Some(id.clone()),
+                        );
+                    }
+                    if let Some(zorder_by) = &options.clustering_zorder_by {
+                        tags.insert(
+                            crate::clustering::ZCUBE_ZORDER_BY_TAG.to_string(),
+                            Some(zorder_by.clone()),
+                        );
+                    }
+                }
                 if matches!(action, Action::Add(_) | Action::Cdc(_)) {
                     output_actions.push(action);
                 }
@@ -1314,6 +1299,7 @@ impl DeltaWriterExec {
         logical_schema: Option<&SchemaRef>,
         column_mapping_mode: ColumnMappingMode,
         timezone: Option<&str>,
+        partition_columns: &[String],
     ) -> Result<RecordBatch> {
         let batch_schema = batch.schema();
         if column_mapping_mode != ColumnMappingMode::None {
@@ -1331,8 +1317,27 @@ impl DeltaWriterExec {
             }
         }
 
-        // If schemas are identical, no adaptation needed
-        if batch_schema.as_ref() == final_schema.as_ref()
+        let has_non_null_string_partition = !partition_columns.is_empty()
+            && final_schema.fields().iter().enumerate().any(|(i, field)| {
+                if field.is_nullable() {
+                    return false;
+                }
+                let name = logical_schema
+                    .and_then(|s| s.fields().get(i))
+                    .map(|f| f.name().as_str())
+                    .unwrap_or_else(|| field.name().as_str());
+                partition_columns
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(name))
+                    && matches!(
+                        field.data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    )
+            });
+
+        // If schemas are identical and no NOT NULL string partition check is needed, skip adaptation
+        if !has_non_null_string_partition
+            && batch_schema.as_ref() == final_schema.as_ref()
             && batch
                 .columns()
                 .iter()
@@ -1351,11 +1356,24 @@ impl DeltaWriterExec {
                 .map(|field| field.name().as_str())
                 .unwrap_or_else(|| final_field.name());
 
-            match batch_schema.column_with_name(lookup_name) {
+            let batch_column_match = batch_schema.column_with_name(lookup_name).or_else(|| {
+                batch_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, field)| {
+                        sail_common::utils::string::spark_case_insensitive_name_eq(
+                            field.name(),
+                            lookup_name,
+                        )
+                    })
+                    .map(|(index, field)| (index, field.as_ref()))
+            });
+            match batch_column_match {
                 Some((batch_index, _)) => {
                     let batch_column = batch.column(batch_index);
                     let validation_field = logical_field.unwrap_or(final_field);
-                    validate_cast_safety_recursively(
+                    DeltaTypeConverter::validate_cast_safety(
                         batch_column.data_type(),
                         validation_field.data_type(),
                         validation_field.name(),
@@ -1449,9 +1467,55 @@ impl DeltaWriterExec {
             }
         }
 
+        // Reject empty string partition values on NOT NULL string partition columns: Delta/Hive
+        // partition serialization normalizes `""` to `NULL` in `Add.partition_values`. Do not
+        // rewrite nullable partition arrays in-place here because upstream `SortExec` groups `""`
+        // and `NULL` separately before `DeltaWriterExec`.
+        if has_non_null_string_partition {
+            for (index, final_field) in final_schema.fields().iter().enumerate() {
+                if final_field.is_nullable() {
+                    continue;
+                }
+                let name = logical_schema
+                    .and_then(|s| s.fields().get(index))
+                    .map(|f| f.name().as_str())
+                    .unwrap_or_else(|| final_field.name().as_str());
+                if !partition_columns
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                if array_contains_empty_string(&adapted_columns[index]) {
+                    return Err(DataFusionError::Execution(format!(
+                        "[DELTA_NOT_NULL_CONSTRAINT_VIOLATED] NOT NULL constraint violated for column: {name}"
+                    )));
+                }
+            }
+        }
+
         // Create new RecordBatch with adapted columns
         RecordBatch::try_new(final_schema.clone(), adapted_columns)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    }
+}
+
+fn array_contains_empty_string(array: &ArrayRef) -> bool {
+    use datafusion::arrow::array::{LargeStringArray, StringArray, StringViewArray};
+    match array.data_type() {
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
+        DataType::LargeUtf8 => array
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
+        DataType::Utf8View => array
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
+        _ => false,
     }
 }
 
@@ -1653,6 +1717,7 @@ mod tests {
             Some(&logical_schema),
             ColumnMappingMode::Name,
             None,
+            &[],
         )?;
         let details = adapted
             .column(0)
@@ -1701,7 +1766,7 @@ mod tests {
                 .collect(),
         );
 
-        let error = validate_cast_safety_recursively(&source, &target, "details")
+        let error = DeltaTypeConverter::validate_cast_safety(&source, &target, "details")
             .expect_err("narrowing nested cast must fail");
 
         assert!(error.to_string().contains("details.value"));

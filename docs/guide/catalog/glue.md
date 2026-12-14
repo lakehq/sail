@@ -9,7 +9,7 @@ The AWS Glue catalog provider in Sail allows you to connect to an external [AWS 
 
 ## Options
 
-AWS Glue catalog can be configured using the following options.
+You can configure the AWS Glue catalog using the following options.
 
 - `type` (required): The catalog provider. Set this option to `glue`.
 - `name` (required): The catalog name.
@@ -17,7 +17,7 @@ AWS Glue catalog can be configured using the following options.
 - `region` (optional): The AWS region. Set this option to a region such as `us-east-1`. If it is not set, AWS uses the default region from the AWS credential provider chain.
 - `endpoint_url` (optional): The custom endpoint URL.
 
-See [Common Options](./index.md#common-options) for caching configuration.
+See [Common Options](./index.md#common-options) for caching and other common options.
 
 You can use any AWS credential provider supported by the AWS SDK to authenticate with AWS Glue.
 

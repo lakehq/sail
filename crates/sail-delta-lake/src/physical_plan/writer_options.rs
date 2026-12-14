@@ -23,7 +23,8 @@ pub struct DeltaWriterExecOptions {
     pub change_data_row_tags: bool,
     #[serde(default)]
     pub merge_on_read: bool,
-    pub overwrite_schema: bool,
+    #[serde(default)]
+    pub overwrite_schema: Option<bool>,
     pub replace_where: Option<String>,
     #[serde(default)]
     pub generation_expressions: HashMap<String, String>,
@@ -33,6 +34,14 @@ pub struct DeltaWriterExecOptions {
     pub target_nullability: HashMap<String, bool>,
     #[serde(default)]
     pub identity_columns: HashMap<String, CatalogTableColumnIdentity>,
+    #[serde(default)]
+    pub cluster_by: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    pub clustering_provider: Option<String>,
+    #[serde(default)]
+    pub clustering_zorder_by: Option<String>,
+    #[serde(default)]
+    pub enforce_v1_required_properties: bool,
 }
 
 impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
@@ -51,11 +60,19 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             default_expressions: HashMap::new(),
             target_nullability: HashMap::new(),
             identity_columns: HashMap::new(),
+            cluster_by: None,
+            clustering_provider: None,
+            clustering_zorder_by: None,
+            enforce_v1_required_properties: false,
         }
     }
 }
 
 impl DeltaWriterExecOptions {
+    pub fn overwrite_schema_enabled(&self) -> bool {
+        self.overwrite_schema.unwrap_or(false)
+    }
+
     /// Attach column-level generation expressions resolved from the write input's
     /// logical schema.
     pub fn with_generation_expressions(
@@ -86,6 +103,16 @@ impl DeltaWriterExecOptions {
         identity_columns: HashMap<String, CatalogTableColumnIdentity>,
     ) -> Self {
         self.identity_columns = identity_columns;
+        self
+    }
+
+    pub fn with_cluster_by(mut self, cluster_by: Option<Vec<Vec<String>>>) -> Self {
+        self.cluster_by = cluster_by;
+        self
+    }
+
+    pub fn with_clustering_provider(mut self, clustering_provider: Option<String>) -> Self {
+        self.clustering_provider = clustering_provider;
         self
     }
 }

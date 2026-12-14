@@ -17,19 +17,19 @@ use sail_sql_parser::ast::operator::{Minus, Plus};
 use sail_sql_parser::ast::query::{IdentList, WhereClause};
 use sail_sql_parser::ast::statement::{
     AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
-    AsQueryClause, Assignment, AssignmentList, ColumnAlteration, ColumnAlterationList,
-    ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList, ColumnDefinitionOption,
-    ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue, CreateDatabaseClause,
-    CreateTableClause, CreateViewClause, CreateViewDefinition, DeleteTableAlias,
-    DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertDirectoryDestination,
-    MergeMatchClause, MergeMatchedAction, MergeNotMatchedBySourceAction,
-    MergeNotMatchedByTargetAction, MergeSource, PartitionByItem, PartitionByList, PartitionClause,
-    PartitionValue, PartitionValueList, PropertyKey, PropertyKeyList, PropertyKeyValue,
-    PropertyList, PropertyValue, RowFormat, RowFormatDelimitedClause, SetClause,
-    SetPropertyKeyValue, ShowFunctionScope, ShowFunctionsClause, ShowFunctionsPattern, SortColumn,
-    SortColumnClause, SortColumnList, Statement, TableColumnIdentityOption,
-    TableColumnIdentityOptions, TimeZoneValue, UpdateTableAlias, ViewColumn, ViewColumnList,
-    ViewUsingClause,
+    AsQueryClause, Assignment, AssignmentList, ClusterBySpec, ColumnAlteration,
+    ColumnAlterationList, ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList,
+    ColumnDefinitionOption, ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue,
+    ConvertToDeltaPartitionByClause, CreateDatabaseClause, CreateTableClause, CreateViewClause,
+    CreateViewDefinition, DeleteTableAlias, DescribeFunctionName, DescribeItem, ExplainFormat,
+    FileFormat, InsertDirectoryDestination, MergeMatchClause, MergeMatchedAction,
+    MergeNotMatchedBySourceAction, MergeNotMatchedByTargetAction, MergeSource, PartitionByItem,
+    PartitionByList, PartitionClause, PartitionValue, PartitionValueList, PropertyKey,
+    PropertyKeyList, PropertyKeyValue, PropertyList, PropertyValue, RowFormat,
+    RowFormatDelimitedClause, SetClause, SetPropertyKeyValue, ShowFunctionScope,
+    ShowFunctionsClause, ShowFunctionsPattern, SortColumn, SortColumnClause, SortColumnList,
+    Statement, TableColumnIdentityOption, TableColumnIdentityOptions, TimeZoneValue,
+    UpdateTableAlias, ViewColumn, ViewColumnList, ViewUsingClause,
 };
 use sail_sql_parser::tree::TreeText;
 
@@ -188,6 +188,50 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 arguments.push((key.into(), value));
             }
             delta_table_procedure("vacuum", target, arguments)
+        }
+        Statement::ConvertToDelta {
+            convert: _,
+            to: _,
+            delta: _,
+            target,
+            no_statistics,
+            partition_by,
+        } => {
+            let table = from_ast_object_name(target)?;
+            let collect_stats = no_statistics.is_none();
+            let partition_by = match partition_by {
+                Some(ConvertToDeltaPartitionByClause { columns, .. }) => columns
+                    .into_items()
+                    .map(|column| {
+                        let ColumnTypeDefinition {
+                            name,
+                            data_type,
+                            not_null,
+                            comment,
+                            colon: _,
+                        } = column;
+                        let data_type = from_ast_data_type(data_type)?;
+                        let comment = comment.map(|(_, s)| from_ast_string(s)).transpose()?;
+                        Ok(spec::TableColumnDefinition {
+                            name: name.value,
+                            data_type,
+                            nullable: not_null.is_none(),
+                            comment,
+                            default: None,
+                            generated_always_as: None,
+                            identity: None,
+                        })
+                    })
+                    .collect::<SqlResult<Vec<_>>>()?,
+                None => vec![],
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(
+                spec::CommandNode::ConvertToDelta {
+                    table,
+                    collect_stats,
+                    partition_by,
+                },
+            )))
         }
         Statement::SetCatalog {
             set: _,
@@ -920,31 +964,67 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
 
             let target_alias = target_alias.map(|alias| alias.table.value.into());
             let source = match source {
-                MergeSource::Table { name, alias } => {
-                    if alias.as_ref().is_some_and(|alias| alias.columns.is_some()) {
-                        return Err(SqlError::invalid(
-                            "column aliases are not allowed for source table in MERGE",
-                        ));
+                MergeSource::Table { name, alias } => match alias {
+                    Some(alias) if alias.columns.is_some() => {
+                        let table_alias = spec::Identifier::from(alias.table.value);
+                        let columns = alias
+                            .columns
+                            .map(from_ast_identifier_list)
+                            .transpose()?
+                            .unwrap_or_default();
+                        let read = spec::QueryPlan::new(spec::QueryNode::Read {
+                            read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                                name: from_ast_object_name(name)?,
+                                temporal: None,
+                                sample: None,
+                                options: vec![],
+                            })),
+                            is_streaming: false,
+                        });
+                        let aliased = spec::QueryPlan::new(spec::QueryNode::TableAlias {
+                            input: Box::new(read),
+                            name: table_alias.clone(),
+                            columns,
+                        });
+                        spec::MergeSource::Query {
+                            input: Box::new(aliased),
+                            alias: Some(table_alias),
+                        }
                     }
-                    spec::MergeSource::Table {
+                    alias => spec::MergeSource::Table {
                         name: from_ast_object_name(name)?,
                         alias: alias.map(|alias| alias.table.value.into()),
-                    }
-                }
+                    },
+                },
                 MergeSource::Query {
                     query,
                     alias,
                     left: _,
                     right: _,
                 } => {
-                    if alias.as_ref().is_some_and(|alias| alias.columns.is_some()) {
-                        return Err(SqlError::invalid(
-                            "column aliases are not allowed for source table in MERGE",
-                        ));
-                    }
-                    spec::MergeSource::Query {
-                        input: Box::new(from_ast_query(query)?),
-                        alias: alias.map(|alias| alias.table.value.into()),
+                    let input = from_ast_query(query)?;
+                    match alias {
+                        Some(alias) if alias.columns.is_some() => {
+                            let table_alias = spec::Identifier::from(alias.table.value);
+                            let columns = alias
+                                .columns
+                                .map(from_ast_identifier_list)
+                                .transpose()?
+                                .unwrap_or_default();
+                            let aliased = spec::QueryPlan::new(spec::QueryNode::TableAlias {
+                                input: Box::new(input),
+                                name: table_alias.clone(),
+                                columns,
+                            });
+                            spec::MergeSource::Query {
+                                input: Box::new(aliased),
+                                alias: Some(table_alias),
+                            }
+                        }
+                        alias => spec::MergeSource::Query {
+                            input: Box::new(input),
+                            alias: alias.map(|alias| alias.table.value.into()),
+                        },
                     }
                 }
             };
@@ -1568,10 +1648,13 @@ fn from_ast_table_definition(
         (vec![], None)
     };
     let cluster_by = cluster_by
-        .into_iter()
-        .flatten()
-        .map(from_ast_object_name)
-        .collect::<SqlResult<Vec<_>>>()?;
+        .map(|columns| {
+            columns
+                .into_iter()
+                .map(from_ast_object_name)
+                .collect::<SqlResult<Vec<_>>>()
+        })
+        .transpose()?;
     let options = options.map(from_ast_property_list).transpose()?;
     let properties = properties.map(from_ast_property_list).transpose()?;
     let columns = from_ast_table_columns(columns)?;
@@ -2074,8 +2157,11 @@ impl TryFrom<Vec<CreateTableClause>> for CreateTableClauses {
                         return Err(SqlError::invalid("duplicate CLUSTERED BY clause"));
                     }
                 }
-                CreateTableClause::ClusterBy(_, _, _, cluster_by, _) => {
-                    let cluster_by = cluster_by.into_items().collect();
+                CreateTableClause::ClusterBy(_, _, spec) => {
+                    let cluster_by = match spec {
+                        ClusterBySpec::None(_) => vec![],
+                        ClusterBySpec::Columns { columns, .. } => columns.into_items().collect(),
+                    };
                     if output.cluster_by.replace(cluster_by).is_some() {
                         return Err(SqlError::invalid("duplicate CLUSTER BY clause"));
                     }
@@ -2775,6 +2861,16 @@ fn from_ast_alter_table_operation(
             Ok(spec::AlterTableOperation::RenameTable {
                 name: from_ast_object_name(name)?,
             })
+        }
+        AlterTableOperation::ClusterBy { spec, .. } => {
+            let columns = match spec {
+                ClusterBySpec::None(_) => vec![],
+                ClusterBySpec::Columns { columns, .. } => columns
+                    .into_items()
+                    .map(from_ast_object_name)
+                    .collect::<SqlResult<Vec<_>>>()?,
+            };
+            Ok(spec::AlterTableOperation::ClusterBy { columns })
         }
         AlterTableOperation::SetLocation {
             partition, value, ..

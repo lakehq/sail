@@ -2,7 +2,7 @@
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::LogicalPlan;
-use sail_catalog::command::{CatalogCommand, CloneTarget};
+use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
@@ -76,7 +76,7 @@ impl PlanResolver<'_> {
             || !definition.partition_by.is_empty()
             || !definition.sort_by.is_empty()
             || definition.bucket_by.is_some()
-            || !definition.cluster_by.is_empty()
+            || definition.cluster_by.is_some()
             || !definition.options.is_empty()
             || !definition.properties.is_empty()
         {
@@ -100,6 +100,71 @@ impl PlanResolver<'_> {
             location: definition.location,
             mode: definition.mode,
             is_external: definition.external,
+        })
+    }
+
+    pub(in super::super) async fn resolve_catalog_convert_to_delta(
+        &self,
+        table: spec::ObjectName,
+        collect_stats: bool,
+        partition_by: Vec<spec::TableColumnDefinition>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let target = if let Some(path) = manager.format_table_path(table.parts(), "parquet").await?
+        {
+            ConvertTarget::Path(path.into())
+        } else if let [format, _] = table.parts()
+            && matches!(
+                format.as_ref().to_ascii_lowercase().as_str(),
+                "csv" | "json" | "orc" | "avro" | "text" | "binaryfile" | "iceberg" | "delta"
+            )
+            && manager
+                .format_table_path(table.parts(), format.as_ref())
+                .await?
+                .is_some()
+        {
+            return Err(PlanError::unsupported(format!(
+                "CONVERT TO DELTA only supports Parquet tables, got '{}'",
+                format.as_ref()
+            )));
+        } else {
+            ConvertTarget::Table(table.into())
+        };
+
+        let partition_by = partition_by
+            .into_iter()
+            .map(|col| {
+                let field = self.resolve_field(
+                    &spec::Field {
+                        name: col.name.clone(),
+                        data_type: col.data_type,
+                        nullable: col.nullable,
+                        metadata: vec![],
+                    },
+                    state,
+                )?;
+                Ok(CreateTableColumnOptions {
+                    metadata: field
+                        .metadata()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    name: col.name,
+                    data_type: field.data_type().clone(),
+                    nullable: col.nullable,
+                    comment: col.comment,
+                    default: col.default,
+                    generated_always_as: col.generated_always_as,
+                    identity: None,
+                })
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+
+        self.resolve_catalog_command(CatalogCommand::ConvertToDelta {
+            target,
+            collect_stats,
+            partition_by,
         })
     }
 
@@ -130,11 +195,167 @@ impl PlanResolver<'_> {
         if row_format.is_some() {
             return Err(PlanError::todo("ROW FORMAT in CREATE TABLE statement"));
         }
-        if !cluster_by.is_empty() {
-            return Err(PlanError::todo("CLUSTER BY in CREATE TABLE statement"));
-        }
         let mut columns = self.resolve_table_columns(columns, state)?;
         let constraints = self.resolve_table_constraints(constraints)?;
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        if let Some(path) = manager.delta_table_path(table.parts()).await? {
+            if location.is_some() {
+                return Err(PlanError::invalid(
+                    "Cannot specify LOCATION when creating a path-based Delta table",
+                ));
+            }
+            if !constraints.is_empty() {
+                return Err(PlanError::todo(
+                    "CONSTRAINTS in path-based Delta CREATE TABLE statement",
+                ));
+            }
+            if !sort_by.is_empty() {
+                return Err(PlanError::todo(
+                    "SORT BY in path-based Delta CREATE TABLE statement",
+                ));
+            }
+            if bucket_by.is_some() {
+                return Err(PlanError::todo(
+                    "BUCKET BY in path-based Delta CREATE TABLE statement",
+                ));
+            }
+            let format = match file_format {
+                Some(spec::TableFileFormat::General { format }) => {
+                    if !format.eq_ignore_ascii_case("delta") {
+                        return Err(PlanError::invalid(format!(
+                            "Path-based Delta table requires USING DELTA, got `{format}`"
+                        )));
+                    }
+                    "delta".to_string()
+                }
+                Some(spec::TableFileFormat::Table { .. }) => {
+                    return Err(PlanError::invalid(
+                        "Path-based Delta table requires USING DELTA",
+                    ));
+                }
+                None => "delta".to_string(),
+            };
+            let partition_by =
+                self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
+            for partition in &partition_by {
+                if columns.iter().any(|column| {
+                    column.identity.is_some() && column.name.eq_ignore_ascii_case(&partition.column)
+                }) {
+                    return Err(PlanError::invalid(format!(
+                        "PARTITIONED BY IDENTITY column `{}` is not supported",
+                        partition.column
+                    )));
+                }
+            }
+            if columns.is_empty() {
+                if matches!(
+                    mode,
+                    spec::CreateTableMode::Create | spec::CreateTableMode::CreateIfNotExists
+                ) {
+                    let registry = self
+                        .ctx
+                        .extension::<sail_common_datafusion::datasource::DataSourceRegistry>(
+                    )?;
+                    let lake_source = registry.get_lake_source("delta")?;
+                    let exists = lake_source
+                        .infer_metadata(
+                            &self.ctx.state(),
+                            sail_common_datafusion::datasource::SourceInfo {
+                                paths: vec![path.to_string()],
+                                lakehouse_table: None,
+                                schema: None,
+                                constraints: Default::default(),
+                                partition_by: vec![],
+                                bucket_by: None,
+                                sort_order: vec![],
+                                options: vec![],
+                                read_case_sensitive: self.config.case_sensitive,
+                                snapshot_pins: state.existing_lake_snapshot_pins(),
+                            },
+                        )
+                        .await
+                        .is_ok();
+                    if exists {
+                        return if matches!(mode, spec::CreateTableMode::CreateIfNotExists) {
+                            Ok(datafusion_expr::LogicalPlanBuilder::empty(false).build()?)
+                        } else {
+                            Err(PlanError::analysis(format!(
+                                "Delta table already exists at path `{path}`"
+                            )))
+                        };
+                    }
+                }
+                return Err(PlanError::invalid(
+                    "CREATE TABLE for a Delta path requires column definitions or AS SELECT",
+                ));
+            }
+            let arrow_fields: Vec<datafusion::arrow::datatypes::Field> = columns
+                .iter()
+                .map(|col| {
+                    let mut metadata: std::collections::HashMap<String, String> = col
+                        .metadata
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    if let Some(default) = &col.default {
+                        metadata.insert("CURRENT_DEFAULT".to_string(), default.clone());
+                    }
+                    if let Some(gen_expr) = &col.generated_always_as {
+                        metadata.insert("delta.generationExpression".to_string(), gen_expr.clone());
+                    }
+                    if let Some(comment) = &col.comment {
+                        metadata.insert("comment".to_string(), comment.clone());
+                    }
+                    if let Some(identity) = &col.identity {
+                        let identity_meta =
+                            sail_common_datafusion::column_features::ColumnFeaturesBuilder::new()
+                                .with_identity(identity)
+                                .build();
+                        metadata.extend(identity_meta);
+                    }
+                    datafusion::arrow::datatypes::Field::new(
+                        col.name.clone(),
+                        col.data_type.clone(),
+                        col.nullable,
+                    )
+                    .with_metadata(metadata)
+                })
+                .collect();
+            let empty_schema = datafusion_common::DFSchema::try_from(
+                datafusion::arrow::datatypes::Schema::new(arrow_fields),
+            )?;
+            let empty_input = LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: std::sync::Arc::new(empty_schema),
+            });
+            let write_mode = match mode {
+                spec::CreateTableMode::Create => super::super::write::WriteMode::ErrorIfExists,
+                spec::CreateTableMode::CreateIfNotExists => {
+                    super::super::write::WriteMode::IgnoreIfExists
+                }
+                spec::CreateTableMode::CreateOrReplace => super::super::write::WriteMode::Replace {
+                    error_if_absent: false,
+                },
+                spec::CreateTableMode::Replace => super::super::write::WriteMode::Replace {
+                    error_if_absent: true,
+                },
+            };
+            let builder = super::super::write::WritePlanBuilder::new()
+                .with_target(super::super::write::WriteTarget::DeltaPath {
+                    path: path.to_string(),
+                    overwrite_predicate: None,
+                })
+                .with_mode(write_mode)
+                .with_format(format)
+                .with_partition_by(partition_by)
+                .with_table_properties(properties)
+                .with_table_comment(comment)
+                .with_table_is_external(true)
+                .with_options(options);
+            return self
+                .resolve_write_with_builder(empty_input, builder, state)
+                .await;
+        }
         let location = if let Some(location) = location {
             location
         } else {
@@ -155,6 +376,28 @@ impl PlanResolver<'_> {
         }
         let sort_by = self.resolve_catalog_table_sort(sort_by)?;
         let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by)?;
+        let cluster_by = cluster_by.map(|cols| {
+            cols.into_iter()
+                .map(Vec::<String>::from)
+                .collect::<Vec<_>>()
+        });
+        if cluster_by.is_some() {
+            if !partition_by.is_empty() {
+                return Err(PlanError::invalid(
+                    "Cannot specify both PARTITIONED BY and CLUSTER BY in CREATE TABLE",
+                ));
+            }
+            if bucket_by.is_some() {
+                return Err(PlanError::invalid(
+                    "Cannot specify both CLUSTERED BY and CLUSTER BY in CREATE TABLE",
+                ));
+            }
+            if !format.eq_ignore_ascii_case("delta") {
+                return Err(PlanError::unsupported(
+                    "CLUSTER BY is only supported for Delta Lake tables",
+                ));
+            }
+        }
         let properties = properties
             .into_iter()
             .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
@@ -171,6 +414,7 @@ impl PlanResolver<'_> {
                 partition_by,
                 sort_by,
                 bucket_by,
+                cluster_by,
                 mode,
                 properties,
                 is_external,
@@ -209,11 +453,6 @@ impl PlanResolver<'_> {
         if row_format.is_some() {
             return Err(PlanError::todo(
                 "ROW FORMAT in CREATE TABLE AS SELECT statement",
-            ));
-        }
-        if !cluster_by.is_empty() {
-            return Err(PlanError::todo(
-                "CLUSTER BY in CREATE TABLE AS SELECT statement",
             ));
         }
         if !sort_by.is_empty() {
@@ -255,7 +494,36 @@ impl PlanResolver<'_> {
         let input = self.resolve_query_plan(query, state).await?;
         let column_names = PlanResolver::get_field_names(input.schema(), state)?;
         let input = rename_logical_plan(input, &column_names)?;
-        let format = self.resolve_catalog_data_source_format(file_format)?;
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let delta_path = manager
+            .delta_table_path(table.parts())
+            .await?
+            .map(str::to_string);
+        if delta_path.is_some() && location.is_some() {
+            return Err(PlanError::invalid(
+                "Cannot specify LOCATION when creating a path-based Delta table",
+            ));
+        }
+        let format = if delta_path.is_some() {
+            match file_format {
+                Some(spec::TableFileFormat::General { format }) => {
+                    if !format.eq_ignore_ascii_case("delta") {
+                        return Err(PlanError::invalid(format!(
+                            "Path-based Delta table requires USING DELTA, got `{format}`"
+                        )));
+                    }
+                    "delta".to_string()
+                }
+                Some(spec::TableFileFormat::Table { .. }) => {
+                    return Err(PlanError::invalid(
+                        "Path-based Delta table requires USING DELTA",
+                    ));
+                }
+                None => "delta".to_string(),
+            }
+        } else {
+            self.resolve_catalog_data_source_format(file_format)?
+        };
         let mut write_options = options;
         if let Some(location) = location {
             write_options.push(("path".to_string(), location));
@@ -273,17 +541,27 @@ impl PlanResolver<'_> {
             },
         };
         let partition_by = self.resolve_write_partition_by_expressions(partition_by_exprs)?;
-        let builder = WritePlanBuilder::new()
-            .with_target(WriteTarget::Table {
+        let is_delta_path = delta_path.is_some();
+        let target = if let Some(path) = delta_path {
+            WriteTarget::DeltaPath {
+                path,
+                overwrite_predicate: None,
+            }
+        } else {
+            WriteTarget::Table {
                 table,
                 column_match: WriteColumnMatch::ByName,
-            })
+            }
+        };
+        let builder = WritePlanBuilder::new()
+            .with_target(target)
             .with_mode(write_mode)
             .with_format(format)
             .with_partition_by(partition_by)
+            .with_cluster_by(cluster_by)
             .with_table_properties(properties)
             .with_table_comment(comment)
-            .with_table_is_external(is_external)
+            .with_table_is_external(is_external || is_delta_path)
             .with_options(write_options);
 
         self.resolve_write_with_builder(input, builder, state).await
@@ -687,6 +965,10 @@ impl PlanResolver<'_> {
                     "ALTER TABLE ADD CONSTRAINT is only supported for Delta Lake tables",
                 ));
             }
+            spec::AlterTableOperation::ClusterBy { columns } => AlterTableOptions::ClusterBy {
+                columns: columns.into_iter().map(Vec::<String>::from).collect(),
+                case_sensitive: self.config.case_sensitive,
+            },
             spec::AlterTableOperation::Unknown => {
                 return Err(PlanError::todo("unsupported ALTER TABLE operation"));
             }

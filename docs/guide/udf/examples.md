@@ -17,8 +17,8 @@ For more information about the API, please refer to the Spark documentation and 
 
 ## Python UDFs
 
-You can define a Python scalar UDF by wrapping a Python lambda function with `udf()`,
-or using the `@udf` decorator.
+You can define a Python scalar UDF by wrapping a Python lambda function with `udf()`
+or by using the `@udf` decorator.
 
 <<< @/../python/pysail/tests/spark/udf/test_scalar_udf.txt{python-console}
 
@@ -31,8 +31,8 @@ The UDF can be registered and used in SQL queries.
 ### Pandas Scalar UDFs
 
 You can define a Pandas scalar UDF via the `@pandas_udf` decorator.
-The UDF takes a batch of data as a Pandas object, and must return a Pandas object of the same length as the input.
-The UDF can also take an iterator of Pandas objects and returns an iterator of Pandas objects, one for each input batch.
+The UDF takes a batch of data as a Pandas object and must return a Pandas object of the same length as the input.
+The UDF can also take an iterator of Pandas objects and return an iterator of Pandas objects, one for each input batch.
 
 <<< @/../python/pysail/tests/spark/udf/test_pandas_scalar_udf.txt{python-console}
 
@@ -63,8 +63,8 @@ You can define a Pandas UDF to transform grouped data or co-grouped data using `
 ### Arrow Scalar UDFs
 
 You can define an Arrow scalar UDF via the `@arrow_udf` decorator.
-The UDF takes a batch of data as a `pyarrow.Array` object, and must return a `pyarrow.Array` object of the same length as the input.
-The UDF can also take an iterator of `pyarrow.Array` objects and returns an iterator of `pyarrow.Array` objects, one for each input batch.
+The UDF takes a batch of data as a `pyarrow.Array` object and must return a `pyarrow.Array` object of the same length as the input.
+The UDF can also take an iterator of `pyarrow.Array` objects and return an iterator of `pyarrow.Array` objects, one for each input batch.
 
 <<< @/../python/pysail/tests/spark/udf/test_arrow_scalar_udf.txt{python-console}
 

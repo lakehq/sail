@@ -19,6 +19,7 @@ sail-common = { path = "../sail-common" }
 sail-common-datafusion = { path = "../sail-common-datafusion" }
 sail-common-spark = { path = "../sail-common-spark" }
 sail-function = { path = "../sail-function" }
+sail-object-store = { path = "../sail-object-store" }
 sail-physical-plan = { path = "../sail-physical-plan" }
 sail-sql-analyzer = { path = "../sail-sql-analyzer" }
 
