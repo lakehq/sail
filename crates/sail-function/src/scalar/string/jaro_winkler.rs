@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, Float64Array};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::as_string_array;
-use datafusion_common::{Result, exec_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_common::{Result, exec_err, internal_err};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use datafusion_functions::utils::make_scalar_function;
 
 /// Scaling factor applied to the common prefix length.
@@ -50,7 +52,13 @@ impl ScalarUDFImpl for JaroWinklerSimilarity {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Float64)
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(self.name(), DataType::Float64, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -170,15 +178,20 @@ mod tests {
     /// (`tests/gold_data/function/string.json`), run through the UDF itself.
     #[test]
     fn test_udf_matches_spark_gold_data() -> Result<()> {
-        use datafusion::arrow::datatypes::Field;
         use datafusion_common::ScalarValue;
         use datafusion_common::config::ConfigOptions;
 
         let udf = JaroWinklerSimilarity::new();
-        assert_eq!(
-            udf.return_type(&[DataType::Utf8, DataType::Utf8])?,
-            DataType::Float64
-        );
+        let arg_fields = vec![
+            Arc::new(Field::new("a", DataType::Utf8, true)),
+            Arc::new(Field::new("b", DataType::Utf8, true)),
+        ];
+        let return_field = udf.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &[None, None],
+        })?;
+        assert_eq!(return_field.data_type(), &DataType::Float64);
+        assert!(return_field.is_nullable());
         for (a, b, expected) in [
             ("ABC", "XYZ", 0.0),
             ("MARTHA", "MARHTA", 0.9611111111111111),
@@ -189,12 +202,9 @@ mod tests {
                     ColumnarValue::Scalar(ScalarValue::Utf8(Some(a.to_string()))),
                     ColumnarValue::Scalar(ScalarValue::Utf8(Some(b.to_string()))),
                 ],
-                arg_fields: vec![
-                    Arc::new(Field::new("a", DataType::Utf8, true)),
-                    Arc::new(Field::new("b", DataType::Utf8, true)),
-                ],
+                arg_fields: arg_fields.clone(),
                 number_rows: 1,
-                return_field: Arc::new(Field::new("r", DataType::Float64, true)),
+                return_field: Arc::clone(&return_field),
                 config_options: Arc::new(ConfigOptions::default()),
             })?;
             let ColumnarValue::Scalar(ScalarValue::Float64(Some(actual))) = result else {

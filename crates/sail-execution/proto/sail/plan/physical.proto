@@ -162,8 +162,13 @@ message ExtendedPhysicalExprNode {
     SchemaEvolutionDefaultExprNode schema_evolution_default = 6;
     Float16LiteralExprNode float16_literal = 7;
     HilbertKeyExprNode hilbert_key = 8;
-    ZOrderKeyExprNode zorder_key = 9;
+    ScalarUdfMetadataExprNode scalar_udf_metadata = 9;
+    ZOrderKeyExprNode zorder_key = 10;
   }
+}
+
+message ScalarUdfMetadataExprNode {
+  map<string, string> metadata = 1;
 }
 
 message HilbertKeyExprNode {
@@ -256,7 +261,9 @@ message HigherOrderUdf {
   }
 }
 
-message CoalesceLazyUdf {}
+message CoalesceLazyUdf {
+  map<string, string> return_metadata = 1;
+}
 
 message SparkMapZipWithUdf {
   bool ansi_mode = 1;
@@ -394,6 +401,8 @@ message ExtendedAggregateUdf {
     ArrayAggUdaf array_agg = 6;
     FirstValueUdaf first_value = 7;
     LastValueUdaf last_value = 8;
+    CountMinSketchUdaf count_min_sketch = 9;
+    HllSketchAggUdaf hll_sketch_agg = 10;
   }
 }
 
@@ -411,6 +420,16 @@ message FirstValueUdaf {
 
 message LastValueUdaf {
   bool is_input_pre_ordered = 1;
+}
+
+message CountMinSketchUdaf {
+  optional double eps = 1;
+  optional double confidence = 2;
+  optional int32 seed = 3;
+}
+
+message HllSketchAggUdaf {
+  optional uint32 lg_config_k = 1;
 }
 
 message StandardUdf {}
@@ -484,6 +503,7 @@ message SparkFloatToDecimalUdf {
 
 message SparkDateFormatUdf {
   string session_timezone = 1;
+  bool nullable = 2;
 }
 
 message SparkMapFromArraysUdf {

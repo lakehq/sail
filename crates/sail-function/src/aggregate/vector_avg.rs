@@ -342,12 +342,21 @@ impl AggregateUDFImpl for VectorAvg {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
         // Spark 4.2 only accepts `ARRAY<FLOAT>` and does not implicitly cast
         // other element types, so wider element types are rejected here as well.
-        match arg_types {
-            [vector] if is_float_vector(vector) => Ok(float_vector_type()),
-            _ => plan_err!("vector_avg expects an ARRAY<FLOAT> argument, got {arg_types:?}"),
+        match arg_fields {
+            [vector] if is_float_vector(vector.data_type()) => {
+                Ok(Arc::new(Field::new(self.name(), float_vector_type(), true)))
+            }
+            _ => {
+                let arg_types: Vec<&DataType> = arg_fields.iter().map(|f| f.data_type()).collect();
+                plan_err!("vector_avg expects an ARRAY<FLOAT> argument, got {arg_types:?}")
+            }
         }
     }
 
@@ -635,10 +644,16 @@ mod tests {
         let udaf = VectorAvg::new();
         let list =
             |element: DataType| DataType::List(Arc::new(Field::new_list_field(element, true)));
-        assert!(udaf.return_type(&[DataType::Float32]).is_err());
-        assert!(udaf.return_type(&[list(DataType::Float64)]).is_err());
+        let field = |dt: DataType| Arc::new(Field::new("v", dt, true));
+        assert!(udaf.return_field(&[field(DataType::Float32)]).is_err());
+        assert!(
+            udaf.return_field(&[field(list(DataType::Float64))])
+                .is_err()
+        );
         assert_eq!(
-            udaf.return_type(&[list(DataType::Float32)]).ok(),
+            udaf.return_field(&[field(list(DataType::Float32))])
+                .ok()
+                .map(|f| f.data_type().clone()),
             Some(float_vector_type())
         );
     }

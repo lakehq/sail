@@ -626,15 +626,10 @@ impl ScalarUDFImpl for HivePartitionValue {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let data_type = arg_types
-            .first()
-            .ok_or_else(|| internal_datafusion_err!("missing partition value"))?;
-        let field = Field::new("", data_type.clone(), true);
-        if !can_partition_on(&field) {
-            return plan_err!("{} does not support the data type {data_type}", self.name());
-        }
-        Ok(DataType::Utf8)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {

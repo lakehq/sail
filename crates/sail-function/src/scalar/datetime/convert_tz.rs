@@ -15,7 +15,7 @@ use datafusion::arrow::datatypes::{
     TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion_common::error::DataFusionError;
-use datafusion_common::{Result, ScalarValue, exec_err, plan_err};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::expr::Cast;
 use datafusion_expr::function::Hint;
 use datafusion_expr::interval_arithmetic::Interval;
@@ -114,6 +114,22 @@ impl ConvertTz {
 
     pub fn null_short_circuit(&self) -> bool {
         self.null_short_circuit
+    }
+
+    fn output_data_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        let [_, _, ts] = arg_types else {
+            return plan_err!("`convert_tz` takes 3 arguments: from, to, timestamp");
+        };
+        match ts {
+            DataType::Timestamp(unit, None) => {
+                Ok(DataType::Timestamp(*unit, self.output_timezone.clone()))
+            }
+            // The TIMESTAMP_NTZ values in a nested value are converted.
+            _ if has_timestamp_ntz(ts) => {
+                Ok(label_timestamp_ntz(ts, self.output_timezone.as_ref()))
+            }
+            _ => plan_err!("`convert_tz` expects NTZ timestamp but got {ts:?}"),
+        }
     }
 }
 
@@ -267,20 +283,10 @@ impl ScalarUDFImpl for ConvertTz {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [_, _, ts] = arg_types else {
-            return plan_err!("`convert_tz` takes 3 arguments: from, to, timestamp");
-        };
-        match ts {
-            DataType::Timestamp(unit, None) => {
-                Ok(DataType::Timestamp(*unit, self.output_timezone.clone()))
-            }
-            // The TIMESTAMP_NTZ values in a nested value are converted.
-            _ if has_timestamp_ntz(ts) => {
-                Ok(label_timestamp_ntz(ts, self.output_timezone.as_ref()))
-            }
-            _ => plan_err!("`convert_tz` expects NTZ timestamp but got {ts:?}"),
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
@@ -289,7 +295,7 @@ impl ScalarUDFImpl for ConvertTz {
             .iter()
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
-        let data_type = self.return_type(&arg_types)?;
+        let data_type = self.output_data_type(&arg_types)?;
         // TRY_CAST returns NULL for a value out of range, so its result is nullable even when its
         // input is not. This is an intentional divergence from Spark: Sail has the right answer and
         // Spark has the wrong answer. Spark declares this TRY_CAST nullable only when its input is
@@ -322,7 +328,7 @@ impl ScalarUDFImpl for ConvertTz {
                     .iter()
                     .map(|interval| interval.data_type())
                     .collect::<Vec<_>>();
-                self.return_type(&arg_types)?
+                self.output_data_type(&arg_types)?
             }
         };
         Interval::make_unbounded(&data_type)

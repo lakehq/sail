@@ -29,7 +29,6 @@ Feature: schema_of_csv infers a CSV schema from a literal row
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null literal input to schema_of_csv yields the schema Spark declares
       When query
         """

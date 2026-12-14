@@ -154,24 +154,25 @@ impl ScalarUDFImpl for Uniform {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        if !matches!(args.arg_fields.len(), 2 | 3) {
+        let ([min_field, max_field] | [min_field, max_field, _]) = args.arg_fields else {
             return Err(invalid_arg_count_exec_err(
                 "uniform",
                 (2, 3),
                 args.arg_fields.len(),
             ));
-        }
+        };
 
-        let t_min = args.arg_fields[0].data_type();
-        let t_max = args.arg_fields[1].data_type();
+        let t_min = min_field.data_type();
+        let t_max = max_field.data_type();
         let return_type = Self::calculate_output_type(t_min, t_max);
 
-        // The result is NULL whenever a bound is NULL, so the field must be
-        // nullable if either bound is a NULL literal or a nullable expression.
+        // The result is NULL whenever a bound is NULL (a NULL seed defaults to 0),
+        // so the field must be nullable if either bound is a NULL literal or a
+        // nullable expression.
         let nullable = matches!(t_min, DataType::Null)
             || matches!(t_max, DataType::Null)
-            || args.arg_fields[0].is_nullable()
-            || args.arg_fields[1].is_nullable();
+            || min_field.is_nullable()
+            || max_field.is_nullable();
 
         Ok(Arc::new(Field::new(self.name(), return_type, nullable)))
     }
