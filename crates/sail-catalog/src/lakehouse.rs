@@ -107,6 +107,9 @@ pub enum TableStorageCredentialsUpdate {
     /// Credentials were not returned inline; fetch them on demand via
     /// `get_table_storage_credentials` if not already installed or cached.
     FetchOnDemand,
+    /// Fetch on demand using the catalog identifier returned during resolution.
+    /// Keep it with the refresh request so a name lookup is not needed.
+    FetchById(String),
 }
 
 impl fmt::Debug for TableStorageCredentialsUpdate {
@@ -117,6 +120,7 @@ impl fmt::Debug for TableStorageCredentialsUpdate {
             Self::NoneIssued => f.write_str("NoneIssued"),
             Self::Provided(_) => f.write_str("Provided(<redacted>)"),
             Self::FetchOnDemand => f.write_str("FetchOnDemand"),
+            Self::FetchById(_) => f.write_str("FetchById"),
         }
     }
 }
@@ -148,7 +152,9 @@ impl TableStorageCredentialsUpdate {
         match newer {
             Self::NotLoaded | Self::Unchanged => self,
             Self::Provided(entries) if entries.is_empty() => self,
-            Self::NoneIssued | Self::Provided(_) | Self::FetchOnDemand => newer,
+            Self::NoneIssued | Self::Provided(_) | Self::FetchOnDemand | Self::FetchById(_) => {
+                newer
+            }
         }
     }
 }
@@ -256,6 +262,8 @@ pub struct TableStorageCredentialsRequest {
     /// The storage location of the table.
     pub location: String,
     pub access: StorageAccess,
+    /// The catalog identifier of an existing table, if provided during resolution.
+    pub table_id: Option<String>,
     /// The staging table ID allocated by the catalog, when the table has not been
     /// registered yet.
     pub staging_table_id: Option<String>,

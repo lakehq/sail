@@ -15,7 +15,8 @@ use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStora
 use sail_catalog::lakehouse::{
     LakehouseCapability, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
     PublishIcebergTableRequest, RegisteredFileTable, ResolveLakehouseTableRequest,
-    StagedTableReplacement, plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
+    StagedTableReplacement, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
@@ -27,12 +28,12 @@ use sail_catalog::provider::{
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableColumnStatus, TableKind,
-    TableReplacement, TableStatus, identity_partition_fields,
+    TableReplacement, TableStatus, TableStorageCredentials, identity_partition_fields,
 };
 use tokio::sync::OnceCell;
 
 use crate::data_type::{arrow_to_glue_type, glue_type_to_arrow};
-use crate::{hive, iceberg, managed_table};
+use crate::{hive, iceberg, lake_formation, managed_table};
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     s.get(..prefix.len())
@@ -85,6 +86,13 @@ pub struct GlueCatalogConfig {
     pub region: Option<String>,
     /// Custom endpoint URL (optional). Useful for VPC endpoints or local development.
     pub endpoint_url: Option<String>,
+    /// Request temporary S3 credentials for tables registered with Lake Formation.
+    pub vended_credentials: bool,
+}
+
+struct Clients {
+    glue: Client,
+    lake_formation: Option<aws_sdk_lakeformation::Client>,
 }
 
 /// An AWS Glue Data Catalog provider.
@@ -92,7 +100,7 @@ pub struct GlueCatalogProvider {
     name: String,
     config: GlueCatalogConfig,
     credentials: Option<Credentials>,
-    client: OnceCell<Client>,
+    clients: OnceCell<Clients>,
 }
 
 impl GlueCatalogProvider {
@@ -101,7 +109,7 @@ impl GlueCatalogProvider {
             name,
             config,
             credentials: None,
-            client: OnceCell::new(),
+            clients: OnceCell::new(),
         }
     }
 
@@ -123,13 +131,17 @@ impl GlueCatalogProvider {
                 None,
                 "sail-glue-catalog-config",
             )),
-            client: OnceCell::new(),
+            clients: OnceCell::new(),
         }
     }
 
     pub(super) async fn get_client(&self) -> CatalogResult<&Client> {
-        self.client
-            .get_or_try_init(|| async {
+        Ok(&self.clients().await.glue)
+    }
+
+    async fn clients(&self) -> &Clients {
+        self.clients
+            .get_or_init(|| async {
                 let mut config_loader = aws_config::defaults(BehaviorVersion::latest());
 
                 if let Some(region) = &self.config.region {
@@ -145,9 +157,35 @@ impl GlueCatalogProvider {
                 }
 
                 let sdk_config = config_loader.load().await;
-                Ok(Client::new(&sdk_config))
+                Clients {
+                    glue: Client::new(&sdk_config),
+                    lake_formation: self
+                        .config
+                        .vended_credentials
+                        .then(|| aws_sdk_lakeformation::Client::new(&sdk_config)),
+                }
             })
             .await
+    }
+
+    async fn credential_update(
+        &self,
+        status: &TableStatus,
+    ) -> CatalogResult<TableStorageCredentialsUpdate> {
+        if !self.config.vended_credentials {
+            return Ok(TableStorageCredentialsUpdate::NotLoaded);
+        }
+        let Some(catalog_id) = status.catalog_metadata_value(lake_formation::CATALOG_ID) else {
+            return Ok(TableStorageCredentialsUpdate::NoneIssued);
+        };
+        let region = self.get_client().await?.config().region().ok_or_else(|| {
+            CatalogError::InvalidArgument("Lake Formation requires an AWS region".into())
+        })?;
+        Ok(lake_formation::credential_update(
+            status,
+            catalog_id,
+            region.as_ref(),
+        ))
     }
 
     /// Returns the configured AWS Glue Data Catalog ID.
@@ -397,6 +435,16 @@ impl GlueCatalogProvider {
             }
         }
 
+        let mut catalog_metadata = vec![];
+        if self.config.vended_credentials
+            && table.is_registered_with_lake_formation()
+            && let Some(catalog_id) = table.catalog_id().or(self.config.catalog_id.as_deref())
+        {
+            catalog_metadata.push((
+                lake_formation::CATALOG_ID.to_string(),
+                catalog_id.to_string(),
+            ));
+        }
         Ok(TableStatus {
             catalog: Some(self.name.clone()),
             database: database.clone().into(),
@@ -413,7 +461,7 @@ impl GlueCatalogProvider {
                 properties,
                 is_external: true,
             },
-            catalog_metadata: vec![],
+            catalog_metadata,
         })
     }
 
@@ -1227,9 +1275,29 @@ impl CatalogProvider for GlueCatalogProvider {
         &self.name
     }
 
+    fn vended_credentials_enabled(&self) -> bool {
+        self.config.vended_credentials
+    }
+
+    async fn get_table_storage_credentials(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        if !self.config.vended_credentials {
+            return Ok(None);
+        }
+        let Some(client) = &self.clients().await.lake_formation else {
+            return Ok(None);
+        };
+        lake_formation::fetch(client, request).await
+    }
+
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         vec![
             LakehouseCapability::CatalogManagedCreate,
+            LakehouseCapability::CredentialVending,
             LakehouseCapability::IcebergTableDisplay,
             LakehouseCapability::IcebergPointerGarbageCollection,
         ]
@@ -1514,6 +1582,7 @@ impl CatalogProvider for GlueCatalogProvider {
             .send()
             .await;
 
+        let mut initial_credentials = TableStorageCredentialsUpdate::NotLoaded;
         let (existing, location, properties, metadata_location, execution) = match result {
             Ok(output) => {
                 let glue_table = output
@@ -1560,6 +1629,7 @@ impl CatalogProvider for GlueCatalogProvider {
                         )
                     })?;
                 let status = self.table_to_status(database, glue_table)?;
+                initial_credentials = self.credential_update(&status).await?;
                 let properties = match &status.kind {
                     TableKind::Table { properties, .. } => properties.clone(),
                     _ => vec![],
@@ -1623,7 +1693,7 @@ impl CatalogProvider for GlueCatalogProvider {
             property_updates.push(("comment".to_string(), comment));
         }
 
-        Ok(Some(StagedTableReplacement::without_credentials(
+        Ok(Some(StagedTableReplacement::new(
             TableReplacement {
                 migration_backup: None,
                 catalog_table,
@@ -1667,6 +1737,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 property_updates,
                 is_external: options.is_external,
             },
+            initial_credentials,
         )))
     }
 
@@ -2033,13 +2104,9 @@ impl CatalogProvider for GlueCatalogProvider {
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
         let table = self.fetch_table(database, table).await?;
         let status = self.table_to_status(database, &table)?;
-        let mut resolved = resolve_lakehouse_table_status(
-            self.get_name(),
-            request.catalog_table,
-            &status,
-            request.operation,
-            &self.lakehouse_capabilities(),
-        );
+        let mut resolved = self
+            .resolve_lakehouse_table(database, table.name(), &status, request)
+            .await?;
         if !table.partition_keys().is_empty() && !iceberg::is_iceberg_parameters(table.parameters())
         {
             let is_csv_table = matches!(
@@ -2057,6 +2124,24 @@ impl CatalogProvider for GlueCatalogProvider {
             });
         }
         Ok((status, resolved))
+    }
+
+    async fn resolve_lakehouse_table(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        status: &TableStatus,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<LakehouseResolvedTable> {
+        let mut resolved = resolve_lakehouse_table_status(
+            self.get_name(),
+            request.catalog_table,
+            status,
+            request.operation,
+            &self.lakehouse_capabilities(),
+        );
+        resolved.initial_credentials = self.credential_update(status).await?;
+        Ok(resolved)
     }
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {

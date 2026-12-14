@@ -315,6 +315,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         Provided(Vec<ScopedTableStorageCredentials>),
         Fetch,
     }
+    let mut table_id = None;
     let action = match update {
         TableStorageCredentialsUpdate::NotLoaded | TableStorageCredentialsUpdate::Unchanged => {
             return Ok(None);
@@ -323,6 +324,10 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         TableStorageCredentialsUpdate::Provided(entries) => Some(InstallAction::Provided(entries)),
         TableStorageCredentialsUpdate::NoneIssued => None,
         TableStorageCredentialsUpdate::FetchOnDemand => Some(InstallAction::Fetch),
+        TableStorageCredentialsUpdate::FetchById(id) => {
+            table_id = Some(id);
+            Some(InstallAction::Fetch)
+        }
     };
     let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
         return Ok(None);
@@ -376,10 +381,12 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         |entry_location: String, entry_staging_id: Option<String>| -> StorageCredentialFetch {
             let source = Arc::clone(&source);
             let name = name.clone();
+            let table_id = table_id.clone();
             Arc::new(move |access: StorageAccess| {
                 let source = Arc::clone(&source);
                 let name = name.clone();
                 let request = TableStorageCredentialsRequest {
+                    table_id: table_id.clone(),
                     location: entry_location.clone(),
                     access,
                     staging_table_id: entry_staging_id.clone(),
@@ -441,6 +448,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                 return Ok(None);
             }
             let request = TableStorageCredentialsRequest {
+                table_id: table_id.clone(),
                 location: location.to_string(),
                 access: requested_access,
                 staging_table_id: staging_table_id.clone(),
@@ -460,6 +468,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                     && !stores.is_not_issued(&owner, &target, StorageAccess::Read) =>
                 {
                     let read_request = TableStorageCredentialsRequest {
+                        table_id: table_id.clone(),
                         location: location.to_string(),
                         access: StorageAccess::Read,
                         staging_table_id: staging_table_id.clone(),
@@ -1053,6 +1062,7 @@ mod tests {
                 .get_table_storage_credentials(
                     &reference,
                     TableStorageCredentialsRequest {
+                        table_id: None,
                         location: LOCATION.to_string(),
                         access: StorageAccess::Read,
                         staging_table_id: None,

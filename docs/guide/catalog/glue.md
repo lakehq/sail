@@ -15,11 +15,29 @@ You can configure the AWS Glue catalog using the following options.
 - `name` (required): The catalog name.
 - `catalog_id` (optional): The AWS Glue Data Catalog ID. If this option is not set, AWS uses the account ID associated with the active credentials.
 - `region` (optional): The AWS region. Set this option to a region such as `us-east-1`. If it is not set, AWS uses the default region from the AWS credential provider chain.
-- `endpoint_url` (optional): The custom endpoint URL.
+- `endpoint_url` (optional): The custom endpoint URL for Glue and Lake Formation.
+- `vended_credentials` (optional): Set this option to `true` to request temporary S3 credentials from AWS Lake Formation. The default is `false`.
 
 See [Common Options](./index.md#common-options) for caching and other common options.
 
 You can use any AWS credential provider supported by the AWS SDK to authenticate with AWS Glue.
+
+## Lake Formation credentials
+
+Enable [full table access](https://docs.aws.amazon.com/lake-formation/latest/dg/full-table-credential-vending.html) in Lake Formation and grant the calling role `lakeformation:GetDataAccess`.
+Set `vended_credentials=true` on the Glue catalog.
+
+```bash
+export SAIL_CATALOG__LIST='[{type="glue", name="sail", region="us-west-2", vended_credentials=true}]'
+```
+
+For S3 tables that Glue reports as registered with Lake Formation, Sail calls [GetTemporaryGlueTableCredentials](https://docs.aws.amazon.com/lake-formation/latest/APIReference/API_GetTemporaryGlueTableCredentials.html) with `SELECT` for reads and `ALL` for writes.
+Sail caches and refreshes the temporary credentials for the table location within the session.
+Sail does not support Lake Formation row, column, or cell filters.
+
+Sail uses the configured or ambient storage credentials for unregistered tables and locations outside the table prefix.
+It can also fall back to those credentials if Lake Formation denies or fails to issue credentials.
+To enforce Lake Formation permissions, restrict direct S3 access for the role running Sail.
 
 ## Examples
 
