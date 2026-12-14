@@ -208,11 +208,16 @@ Time travel selects an Iceberg snapshot by ID, timestamp, or an existing branch 
 ```python
 df = spark.read.format("iceberg").option("snapshotId", "123").load(path)
 df = spark.read.format("iceberg").option("timestampAsOf", "2025-01-02T03:04:05.678").load(path)
+df = spark.read.format("iceberg").option("as-of-timestamp", 1735787045678).load(path)
 df = spark.read.format("iceberg").option("branch", "main").load(path)
 df = spark.read.format("iceberg").option("tag", "release_1").load(path)
 ```
 
-Use a snapshot ID, timestamp, or reference from the table history. For catalog-backed tables, read and write by table name so Sail follows the catalog metadata pointer. See [catalogs and maintenance](./features#catalogs-and-maintenance) for details.
+Choose one selector per read. The two timestamp examples select the same instant in UTC. Spark 4.1 uses `timestampAsOf`. Sail also accepts the Spark 3.5 Iceberg option `as-of-timestamp`, which takes milliseconds since the Unix epoch.
+
+Use `start-timestamp` and `end-timestamp` only in the `options` map for `system.create_changelog_view`. The changelog excludes the starting commit and includes the ending commit.
+
+For catalog-backed tables, read and write by table name so Sail follows the catalog metadata pointer. See [catalogs and maintenance](./features#catalogs-and-maintenance) for details.
 
 Create a tag for the current snapshot of the populated SQL `users` table and read it by name:
 
