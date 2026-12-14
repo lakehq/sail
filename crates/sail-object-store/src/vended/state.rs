@@ -199,6 +199,13 @@ impl SessionRoute {
 }
 
 #[derive(Default)]
+pub(super) struct TableBinding {
+    pub(super) resolution: u64,
+    pub(super) table_id: Option<String>,
+    pub(super) location: Option<String>,
+}
+
+#[derive(Default)]
 pub(super) struct SessionRoutes {
     /// The number of changes to the routes in the session, or for a worker, the version
     /// of the routes that it has from its session.
@@ -207,7 +214,7 @@ pub(super) struct SessionRoutes {
     next_generation: u64,
     /// Catalog IDs for owners that fetch credentials by ID. Serialize resolution and
     /// installation for the same owner so a late response cannot restore the old ID.
-    pub(super) table_ids: HashMap<TableOwnerKey, Arc<tokio::sync::Mutex<String>>>,
+    pub(super) table_ids: HashMap<TableOwnerKey, Arc<tokio::sync::Mutex<TableBinding>>>,
     /// The latest install generation recorded for each owner.
     pub(super) owner_generations: HashMap<TableOwnerKey, u64>,
     /// The routes by `(owner, canonical_place)`. A single owner may have multiple

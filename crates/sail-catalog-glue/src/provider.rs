@@ -172,9 +172,17 @@ impl GlueCatalogProvider {
         if !self.config.vended_credentials {
             return TableStorageCredentialsUpdate::NotLoaded;
         }
-        match status.catalog_metadata_value(lake_formation::TABLE_ARN) {
-            Some(arn) => TableStorageCredentialsUpdate::FetchById(arn.to_string()),
-            None => TableStorageCredentialsUpdate::NoneIssued,
+        let Some(resolution) = status
+            .catalog_metadata_value(lake_formation::RESOLUTION)
+            .and_then(|value| value.parse().ok())
+        else {
+            return TableStorageCredentialsUpdate::NoneIssued;
+        };
+        TableStorageCredentialsUpdate::ResolvedById {
+            table_id: status
+                .catalog_metadata_value(lake_formation::TABLE_ARN)
+                .map(str::to_string),
+            resolution,
         }
     }
 
@@ -305,10 +313,17 @@ impl GlueCatalogProvider {
         &self,
         database: &Namespace,
         table: &Table,
+        resolution: u64,
     ) -> CatalogResult<TableStatus> {
         let mut status = self.table_to_status(database, table)?;
-        if self.config.vended_credentials
-            && table.is_registered_with_lake_formation()
+        if !self.config.vended_credentials {
+            return Ok(status);
+        }
+        status.catalog_metadata.push((
+            lake_formation::RESOLUTION.to_string(),
+            resolution.to_string(),
+        ));
+        if table.is_registered_with_lake_formation()
             && let TableKind::Table {
                 location: Some(location),
                 format,
@@ -1617,6 +1632,7 @@ impl CatalogProvider for GlueCatalogProvider {
         catalog_table.extend(Vec::<String>::from(database.clone()));
         catalog_table.push(table.to_string());
 
+        let resolution = lake_formation::next_resolution();
         let result = client
             .get_table()
             .set_catalog_id(self.catalog_id())
@@ -1671,7 +1687,9 @@ impl CatalogProvider for GlueCatalogProvider {
                             "Existing Iceberg table has no metadata location".into(),
                         )
                     })?;
-                let status = self.resolved_table_status(database, glue_table).await?;
+                let status = self
+                    .resolved_table_status(database, glue_table, resolution)
+                    .await?;
                 initial_credentials = self.credential_update(&status);
                 let properties = match &status.kind {
                     TableKind::Table { properties, .. } => properties.clone(),
@@ -2136,8 +2154,13 @@ impl CatalogProvider for GlueCatalogProvider {
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
-        self.resolved_table_status(database, &self.fetch_table(database, table).await?)
-            .await
+        let resolution = lake_formation::next_resolution();
+        self.resolved_table_status(
+            database,
+            &self.fetch_table(database, table).await?,
+            resolution,
+        )
+        .await
     }
 
     async fn get_lakehouse_table(
@@ -2146,8 +2169,11 @@ impl CatalogProvider for GlueCatalogProvider {
         table: &str,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
+        let resolution = lake_formation::next_resolution();
         let table = self.fetch_table(database, table).await?;
-        let status = self.resolved_table_status(database, &table).await?;
+        let status = self
+            .resolved_table_status(database, &table, resolution)
+            .await?;
         let mut resolved = self
             .resolve_lakehouse_table(database, table.name(), &status, request)
             .await?;

@@ -329,7 +329,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         Provided(Vec<ScopedTableStorageCredentials>),
         Fetch,
     }
-    let mut table_id = None;
+    let mut binding = None;
     let action = match update {
         TableStorageCredentialsUpdate::NotLoaded | TableStorageCredentialsUpdate::Unchanged => {
             return Ok(None);
@@ -338,15 +338,18 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         TableStorageCredentialsUpdate::Provided(entries) => Some(InstallAction::Provided(entries)),
         TableStorageCredentialsUpdate::NoneIssued => None,
         TableStorageCredentialsUpdate::FetchOnDemand => Some(InstallAction::Fetch),
-        TableStorageCredentialsUpdate::FetchById(id) => {
-            table_id = Some(id);
+        TableStorageCredentialsUpdate::ResolvedById {
+            table_id,
+            resolution,
+        } => {
+            binding = Some((table_id, resolution));
             Some(InstallAction::Fetch)
         }
     };
     let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
         return Ok(None);
     };
-    if action.is_none() && stores.routes_version() == 0 && !stores.has_table_bindings() {
+    if action.is_none() && stores.routes_version() == 0 {
         return Ok(None);
     }
     let (owner, name, provider, source) = if let Some(provider) = session_catalog {
@@ -387,8 +390,23 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         return Ok(None);
     }
     let Some(action) = action else {
-        stores.clear_table_binding(&owner).await;
+        stores.remove(&owner);
         return Ok(None);
+    };
+    let location = location.or(execution.table_identity.table_uri.as_deref());
+    let (table_id, _binding) = if let Some((id, resolution)) = binding {
+        let guard = stores
+            .bind_table_id(&owner, id.as_deref(), location, resolution)
+            .await
+            .ok_or_else(|| {
+                CatalogError::StaleMetadata(format!("credential target changed for {name}"))
+            })?;
+        if id.is_none() {
+            return Ok(None);
+        }
+        (id, Some(guard))
+    } else {
+        (None, None)
     };
     let source = Arc::new(source);
     let make_fetch =
@@ -451,15 +469,11 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             }))
         }
         InstallAction::Fetch => {
-            let Some(location) = location.or(execution.table_identity.table_uri.as_deref()) else {
+            let Some(location) = location else {
                 return Ok(None);
             };
             let Some(target) = storage_route_target(location, &execution.format) else {
                 return Ok(None);
-            };
-            let _binding = match &table_id {
-                Some(id) => Some(stores.bind_table_id(&owner, id).await),
-                None => None,
             };
             let requested_access = required_storage_access(execution.operation, purpose);
             if stores.contains_access(&owner, &target, requested_access)
@@ -1048,12 +1062,18 @@ mod tests {
         let (_, owner, _) = table_owner(&manager, &reference).unwrap();
         let resolved = test_resolved_table();
         let target = storage_route_target(LOCATION, &LakehouseFormat::Iceberg).unwrap();
-        let binding = stores.bind_table_id(&owner, "original").await;
+        let binding = stores
+            .bind_table_id(&owner, Some("original"), Some(LOCATION), 1)
+            .await
+            .unwrap();
         let clear = install_table_storage_credentials(
             &ctx,
             &reference,
             &resolved,
-            TableStorageCredentialsUpdate::NoneIssued,
+            TableStorageCredentialsUpdate::ResolvedById {
+                table_id: None,
+                resolution: 2,
+            },
         );
         tokio::pin!(clear);
         tokio::select! {
@@ -1074,7 +1094,45 @@ mod tests {
         drop(binding);
         clear.await.unwrap();
         assert!(!stores.is_not_issued(&owner, &target, StorageAccess::Read));
-        assert!(!stores.has_table_bindings());
+        assert!(
+            stores
+                .bind_table_id(&owner, Some("original"), Some(LOCATION), 1)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn late_resolution_cannot_restore_a_previous_link_target() {
+        let provider = Arc::new(TtlCatalog {
+            response: || Ok(None),
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: true,
+        });
+        let (ctx, manager, stores) = test_session(Arc::clone(&provider));
+        let reference = vec!["default".to_string(), "items".to_string()];
+        let (_, owner, _) = table_owner(&manager, &reference).unwrap();
+        let resolved = test_resolved_table();
+        let target = storage_route_target(LOCATION, &LakehouseFormat::Iceberg).unwrap();
+        let install = |id: &str, resolution| {
+            install_table_storage_credentials(
+                &ctx,
+                &reference,
+                &resolved,
+                TableStorageCredentialsUpdate::ResolvedById {
+                    table_id: Some(id.to_string()),
+                    resolution,
+                },
+            )
+        };
+        install("new", 3).await.unwrap();
+        install("new", 1).await.unwrap();
+        assert!(matches!(
+            install("old", 2).await,
+            Err(CatalogError::StaleMetadata(_))
+        ));
+        assert!(stores.is_not_issued(&owner, &target, StorageAccess::Read));
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

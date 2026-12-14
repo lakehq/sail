@@ -107,9 +107,12 @@ pub enum TableStorageCredentialsUpdate {
     /// Credentials were not returned inline; fetch them on demand via
     /// `get_table_storage_credentials` if not already installed or cached.
     FetchOnDemand,
-    /// Fetch on demand using the catalog identifier returned during resolution.
-    /// Keep it with the refresh request so a name lookup is not needed.
-    FetchById(String),
+    /// Fetch by the resolved catalog identifier, or clear the binding if absent.
+    /// Order updates by lookup start so a slow response cannot restore an old target.
+    ResolvedById {
+        table_id: Option<String>,
+        resolution: u64,
+    },
 }
 
 impl fmt::Debug for TableStorageCredentialsUpdate {
@@ -120,7 +123,7 @@ impl fmt::Debug for TableStorageCredentialsUpdate {
             Self::NoneIssued => f.write_str("NoneIssued"),
             Self::Provided(_) => f.write_str("Provided(<redacted>)"),
             Self::FetchOnDemand => f.write_str("FetchOnDemand"),
-            Self::FetchById(_) => f.write_str("FetchById"),
+            Self::ResolvedById { .. } => f.write_str("ResolvedById"),
         }
     }
 }
@@ -152,9 +155,10 @@ impl TableStorageCredentialsUpdate {
         match newer {
             Self::NotLoaded | Self::Unchanged => self,
             Self::Provided(entries) if entries.is_empty() => self,
-            Self::NoneIssued | Self::Provided(_) | Self::FetchOnDemand | Self::FetchById(_) => {
-                newer
-            }
+            Self::NoneIssued
+            | Self::Provided(_)
+            | Self::FetchOnDemand
+            | Self::ResolvedById { .. } => newer,
         }
     }
 }

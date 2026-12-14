@@ -359,39 +359,33 @@ impl VendedObjectStores {
     /// Bind the local owner to the catalog table for an on-demand credential fetch.
     /// A resource link can change targets without changing the storage location.
     /// Hold the guard through cache lookup and installation, including refusals.
-    pub async fn bind_table_id(&self, owner: &TableOwnerKey, table_id: &str) -> impl Drop + use<> {
+    /// Return None if a newer lookup has already bound a different table or location.
+    pub async fn bind_table_id(
+        &self,
+        owner: &TableOwnerKey,
+        table_id: Option<&str>,
+        location: Option<&str>,
+        resolution: u64,
+    ) -> Option<impl Drop + use<>> {
         let binding = self
             .session()
             .table_ids
             .entry(owner.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(table_id.to_string())))
+            .or_default()
             .clone();
         let mut current = binding.lock_owned().await;
-        if *current != table_id {
-            self.remove_owner_locked(&mut self.session(), owner);
-            table_id.clone_into(&mut current);
+        if current.table_id.as_deref() != table_id || current.location.as_deref() != location {
+            if current.resolution > resolution {
+                return None;
+            }
+            if current.table_id.is_some() {
+                self.remove_owner_locked(&mut self.session(), owner);
+            }
+            current.table_id = table_id.map(str::to_string);
+            current.location = location.map(str::to_string);
         }
-        current
-    }
-
-    /// A first fetch by table ID can be pending before the first route is installed.
-    pub fn has_table_bindings(&self) -> bool {
-        !self.session().table_ids.is_empty()
-    }
-
-    /// Clear a catalog binding after any earlier fetch for this owner finishes.
-    pub async fn clear_table_binding(&self, owner: &TableOwnerKey) {
-        let binding = self.session().table_ids.get(owner).cloned();
-        let Some(binding) = binding else {
-            self.remove(owner);
-            return;
-        };
-        let guard = binding.lock_owned().await;
-        let mut session = self.session();
-        // Release our reference under the session lock so the binding can be
-        // discarded if there are no other fetches waiting for it.
-        drop(guard);
-        self.remove_owner_locked(&mut session, owner);
+        current.resolution = current.resolution.max(resolution);
+        Some(current)
     }
 
     /// Returns the current install generation for `owner`, if any routes are installed.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use aws_sdk_glue::types::{DatabaseIdentifier, Table};
@@ -23,7 +24,14 @@ use tracing::level_filters::LevelFilter;
 
 /// Only set on registered tables. Keep this separate from user-defined table properties.
 pub(super) const TABLE_ARN: &str = "lake_formation_table_arn";
+pub(super) const RESOLUTION: &str = "lake_formation_resolution";
 pub(super) const REGISTRATION_UNKNOWN: &str = "lake_formation_registration_unknown";
+
+// Catalog metadata can be shared across provider instances by the table cache.
+pub(super) fn next_resolution() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 // Identify the scheme independently of path validation. An invalid S3 path must
 // still trigger an authoritative registration lookup when hydrating a listing.
