@@ -66,16 +66,18 @@ fn storage_route_target(location: &str, format: &LakehouseFormat) -> Option<Stor
     }
 }
 
-impl TableStorageCredentialsRequest {
-    /// Checks that the object-store route matches the exact prefix validated by the catalog.
-    pub fn matches_storage_prefix(&self, prefix: &StorageLocationPrefix) -> bool {
-        storage_route_target(&self.location, &self.format).is_some_and(|target| {
-            let place = target.canonical_place();
-            place.scheme == prefix.scheme()
-                && place.authority == prefix.authority()
-                && place.prefix.as_ref() == prefix.decoded_segments().join("/")
-        })
-    }
+/// Checks that the object-store route matches the exact prefix validated by the catalog.
+pub fn storage_route_matches_prefix(
+    location: &str,
+    format: &LakehouseFormat,
+    prefix: &StorageLocationPrefix,
+) -> bool {
+    storage_route_target(location, format).is_some_and(|target| {
+        let place = target.canonical_place();
+        place.scheme == prefix.scheme()
+            && place.authority == prefix.authority()
+            && place.prefix.as_ref() == prefix.decoded_segments().join("/")
+    })
 }
 
 /// Builds the canonical qualified table parts and structured session owner key

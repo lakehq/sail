@@ -252,6 +252,11 @@ def test_lake_formation_vending(storage, mode, capfd):
             assert requests[-1]["TableArn"].endswith("/listed")
             assert ("GET", "SELECT", "token-SELECT") in signatures
 
+            # The URL parser would strip the fragment and hit the cached route for the old key.
+            listed["StorageDescriptor"]["Location"] += "#v1"
+            with pytest.raises(Exception, match="does not match the storage route"):
+                spark.table("sail.test_db.listed").collect()
+
             signatures.clear()
             spark.sql(
                 f"CREATE TABLE sail.test_db.created USING parquet LOCATION 's3://{BUCKET}/{mode}/created' AS SELECT 1L AS id"

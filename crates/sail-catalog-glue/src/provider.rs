@@ -27,8 +27,8 @@ use sail_catalog::provider::{
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
-    DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableColumnStatus, TableKind,
-    TableReplacement, TableStatus, TableStorageCredentials, identity_partition_fields,
+    DatabaseStatus, LakehouseFormat, LakehouseOperation, ReplacementAuthority, TableColumnStatus,
+    TableKind, TableReplacement, TableStatus, TableStorageCredentials, identity_partition_fields,
 };
 use tokio::sync::OnceCell;
 
@@ -309,9 +309,16 @@ impl GlueCatalogProvider {
         let mut status = self.table_to_status(database, table)?;
         if self.config.vended_credentials
             && table.is_registered_with_lake_formation()
-            && raw_table_location(table)
-                .and_then(lake_formation::raw_s3_location)
-                .is_some()
+            && let TableKind::Table {
+                location: Some(location),
+                format,
+                ..
+            } = &status.kind
+            && lake_formation::validated_location(
+                location,
+                &LakehouseFormat::from_format_name(format),
+            )?
+            .is_some()
         {
             // A database link can have the same name as its target, even across regions.
             let target_database = if table.target_table().and_then(|t| t.region()).is_none() {

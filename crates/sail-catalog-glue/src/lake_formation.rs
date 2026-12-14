@@ -11,6 +11,7 @@ use aws_sdk_lakeformation::types::Permission;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::hive_format::file_source_location;
 use sail_catalog::lakehouse::TableStorageCredentialsRequest;
+use sail_catalog::storage_credentials::storage_route_matches_prefix;
 use sail_common::telemetry::SENSITIVE_CREDENTIAL_REQUEST;
 use sail_common_datafusion::catalog::{
     LakehouseFormat, StorageAccess, StorageCredential, StorageLocationPrefix,
@@ -95,24 +96,36 @@ pub(super) fn table_arn(
     ))
 }
 
-pub(super) async fn fetch(
-    client: &Client,
-    request: TableStorageCredentialsRequest,
-) -> CatalogResult<Option<TableStorageCredentials>> {
-    let location = match request.format {
-        LakehouseFormat::Iceberg => raw_s3_location(&request.location),
-        _ => s3_location(&request.location),
+// URL parsing can collapse encoded dots or truncate an Iceberg key at '?' or '#'.
+// Check before cache lookup and when fetching credentials for a storage request.
+pub(super) fn validated_location(
+    location: &str,
+    format: &LakehouseFormat,
+) -> CatalogResult<Option<StorageLocationPrefix>> {
+    let prefix = match format {
+        LakehouseFormat::Iceberg => raw_s3_location(location),
+        _ => s3_location(location),
     };
-    let (Some(arn), Some(location)) = (request.table_id.as_deref(), location) else {
-        return Ok(None);
-    };
-    // URL parsing can collapse encoded dots or truncate an Iceberg key at '?' or '#'.
-    // Never install credentials on a different path, even if VendedS3Path is absent.
-    if !request.matches_storage_prefix(&location) {
+    if let Some(prefix) = &prefix
+        && !storage_route_matches_prefix(location, format, prefix)
+    {
         return Err(CatalogError::RemoteProtocol(
             "Glue table location does not match the storage route".into(),
         ));
     }
+    Ok(prefix)
+}
+
+pub(super) async fn fetch(
+    client: &Client,
+    request: TableStorageCredentialsRequest,
+) -> CatalogResult<Option<TableStorageCredentials>> {
+    let (Some(arn), Some(location)) = (
+        request.table_id,
+        validated_location(&request.location, &request.format)?,
+    ) else {
+        return Ok(None);
+    };
     // Sail supports full table access only. Do not advertise support for filters.
     let permission = match request.access {
         StorageAccess::Read => Permission::Select,
@@ -211,7 +224,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn iceberg_routes_must_preserve_literal_s3_keys() -> Result<(), String> {
+    fn iceberg_routes_must_preserve_literal_s3_keys() {
         for (key, matches) in [
             ("warehouse/tenant/%2e%2e/", false),
             ("warehouse/tenant/.%2E/", false),
@@ -219,16 +232,9 @@ mod tests {
             ("warehouse?version", false),
             ("warehouse/tenant%2F/", true),
         ] {
-            let request = TableStorageCredentialsRequest {
-                location: format!("s3://bucket/{key}"),
-                access: StorageAccess::Read,
-                format: LakehouseFormat::Iceberg,
-                table_id: None,
-                staging_table_id: None,
-            };
-            let prefix = raw_s3_location(&request.location).ok_or("invalid literal S3 key")?;
-            assert_eq!(request.matches_storage_prefix(&prefix), matches, "{key}");
+            let result =
+                validated_location(&format!("s3://bucket/{key}"), &LakehouseFormat::Iceberg);
+            assert_eq!(matches!(result, Ok(Some(_))), matches, "{key}");
         }
-        Ok(())
     }
 }
