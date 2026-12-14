@@ -535,8 +535,8 @@ pub(super) async fn execute(
                     }
                     if rewritten_manifest_paths.contains(path.as_str()) {
                         copy_plan.insert((
-                            metadata_copy_path(path, &args.source_prefix, &staging_dir)?,
-                            metadata_copy_path(path, &args.source_prefix, &args.target_prefix)?,
+                            copy_plan_path(path, &args.source_prefix, &staging_dir)?,
+                            copy_plan_path(path, &args.source_prefix, &args.target_prefix)?,
                         ));
                     }
                 }
@@ -1002,7 +1002,7 @@ async fn rewrite_version_file(
     staging_dir: &str,
     copy_plan: &mut BTreeSet<(String, String)>,
 ) -> Result<()> {
-    let staged = metadata_copy_path(version_file_path, source_prefix, staging_dir)?;
+    let staged = copy_plan_path(version_file_path, source_prefix, staging_dir)?;
     let rewritten = replace_metadata_paths(metadata, source_prefix, target_prefix)?;
     let json = rewritten
         .to_json()
@@ -1021,7 +1021,7 @@ async fn rewrite_version_file(
     .await?;
     copy_plan.insert((
         staged,
-        metadata_copy_path(version_file_path, source_prefix, target_prefix)?,
+        copy_plan_path(version_file_path, source_prefix, target_prefix)?,
     ));
     Ok(())
 }
@@ -1041,6 +1041,9 @@ fn replace_metadata_paths(
         WRITE_METADATA_LOCATION_PROPERTY,
     ] {
         if let Some(value) = updated.properties.get(key).cloned() {
+            if is_relative_table_location_property(key, &value) {
+                continue;
+            }
             updated.properties.insert(
                 key.to_string(),
                 new_path(&value, source_prefix, target_prefix)?,
@@ -1190,7 +1193,10 @@ async fn rewrite_manifest_file(
         match entry.data_file.content {
             DataContentType::Data => {
                 if in_copy_plan {
-                    copy_plan.insert((source_file_path, target_file_path));
+                    copy_plan.insert((
+                        copy_plan_path(&source_file_path, source_prefix, source_prefix)?,
+                        copy_plan_path(&source_file_path, source_prefix, target_prefix)?,
+                    ));
                 }
             }
             DataContentType::PositionDeletes => {
@@ -1207,14 +1213,17 @@ async fn rewrite_manifest_file(
                 }
                 if in_copy_plan {
                     copy_plan.insert((
-                        new_path(&source_file_path, source_prefix, staging_dir)?,
-                        target_file_path,
+                        copy_plan_path(&source_file_path, source_prefix, staging_dir)?,
+                        copy_plan_path(&source_file_path, source_prefix, target_prefix)?,
                     ));
                 }
             }
             DataContentType::EqualityDeletes => {
                 if in_copy_plan {
-                    copy_plan.insert((source_file_path, target_file_path));
+                    copy_plan.insert((
+                        copy_plan_path(&source_file_path, source_prefix, source_prefix)?,
+                        copy_plan_path(&source_file_path, source_prefix, target_prefix)?,
+                    ));
                 }
             }
         }
@@ -1305,8 +1314,8 @@ async fn rewrite_manifest_list_file(
         }
         if rewritten_manifest_paths.contains(mf.manifest_path.as_str()) {
             copy_plan.insert((
-                metadata_copy_path(&mf.manifest_path, source_prefix, staging_dir)?,
-                metadata_copy_path(&mf.manifest_path, source_prefix, target_prefix)?,
+                copy_plan_path(&mf.manifest_path, source_prefix, staging_dir)?,
+                copy_plan_path(&mf.manifest_path, source_prefix, target_prefix)?,
             ));
         }
         writer.append(new_mf);
@@ -1325,7 +1334,7 @@ async fn rewrite_manifest_list_file(
         )
         .map_err(DataFusionError::Execution)?;
 
-    let staged_ml_path = metadata_copy_path(&snapshot.manifest_list, source_prefix, staging_dir)?;
+    let staged_ml_path = copy_plan_path(&snapshot.manifest_list, source_prefix, staging_dir)?;
     write_staged_object_bytes(
         ctx,
         store,
@@ -1338,7 +1347,7 @@ async fn rewrite_manifest_list_file(
     .await?;
     copy_plan.insert((
         staged_ml_path,
-        metadata_copy_path(&snapshot.manifest_list, source_prefix, target_prefix)?,
+        copy_plan_path(&snapshot.manifest_list, source_prefix, target_prefix)?,
     ));
     Ok(())
 }
@@ -1721,13 +1730,28 @@ pub(super) fn new_path(path: &str, source_prefix: &str, target_prefix: &str) -> 
     ))
 }
 
-/// The file list uses URIs. Only the relative metadata key is literal.
-/// The caller already supplied an encoded staging or target prefix.
-fn metadata_copy_path(
-    original_path: &str,
-    source_prefix: &str,
-    destination: &str,
-) -> Result<String> {
+/// Relative `write.data.path` and `write.metadata.path` values stay relative to
+/// `metadata.location` and move with the table without prefix rewriting.
+fn is_relative_table_location_property(key: &str, value: &str) -> bool {
+    if key != WRITE_DATA_LOCATION_PROPERTY && key != WRITE_METADATA_LOCATION_PROPERTY {
+        return false;
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized = if key == WRITE_METADATA_LOCATION_PROPERTY && cfg!(unix) {
+        trimmed.to_owned()
+    } else {
+        trimmed.replace('\\', "/")
+    };
+    crate::utils::parse_absolute_url(trimmed).is_none()
+        && crate::utils::file_url_from_absolute_path(&normalized).is_none()
+}
+
+/// The file list uses URIs. Only the relative Iceberg object key is literal.
+/// The caller already supplied an encoded staging, source, or target prefix.
+fn copy_plan_path(original_path: &str, source_prefix: &str, destination: &str) -> Result<String> {
     let relative = relativize(original_path, source_prefix)?;
     if let Some(mut url) = crate::utils::parse_absolute_url(destination)
         && url.scheme() == "file"
@@ -1776,7 +1800,7 @@ mod tests {
         );
         assert!(new_path("s3://other/tbl/a.parquet", "s3://src/tbl", "s3://dst/tbl").is_err());
         assert_eq!(
-            metadata_copy_path(
+            copy_plan_path(
                 "s3://src/tbl/metadata/v1.metadata.json",
                 "s3://src/tbl",
                 "s3://stage/run1/"
@@ -1792,16 +1816,58 @@ mod tests {
     }
 
     #[test]
-    fn default_staging_escapes_literal_local_metadata_keys() -> Result<()> {
+    fn default_staging_escapes_literal_local_keys() -> Result<()> {
         let dir = metadata_directory("file:///tmp/src/meta%20files/v1.metadata.json")?;
         assert_eq!(dir, "file:///tmp/src/meta%2520files/");
         assert_eq!(
-            metadata_copy_path(
+            copy_plan_path(
                 "file:///tmp/src/meta%20files/m.avro",
                 "file:///tmp/src",
                 &dir
             )?,
             "file:///tmp/src/meta%2520files/meta%2520files/m.avro"
+        );
+        assert_eq!(
+            copy_plan_path(
+                "file:///tmp/src/data/p=a%20b/delete.parquet",
+                "file:///tmp/src",
+                &dir
+            )?,
+            "file:///tmp/src/meta%2520files/data/p=a%2520b/delete.parquet"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replace_metadata_paths_preserves_relative_table_location_properties()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "location": "s3://src/tbl",
+            "last-updated-ms": 1,
+            "last-column-id": 0,
+            "current-schema-id": 0,
+            "schemas": [{"schema-id": 0, "type": "struct", "fields": []}],
+            "properties": {
+                "write.metadata.path": "custom_meta",
+                "write.data.path": "custom_data"
+            }
+        }))?;
+        let rewritten = replace_metadata_paths(&metadata, "s3://src/tbl", "s3://dst/tbl")?;
+        assert_eq!(rewritten.location, "s3://dst/tbl");
+        assert_eq!(
+            rewritten
+                .properties
+                .get("write.metadata.path")
+                .map(String::as_str),
+            Some("custom_meta")
+        );
+        assert_eq!(
+            rewritten
+                .properties
+                .get("write.data.path")
+                .map(String::as_str),
+            Some("custom_data")
         );
         Ok(())
     }

@@ -195,11 +195,7 @@ impl GlueCatalogProvider {
     }
 
     async fn fetch_table(&self, database: &Namespace, table: &str) -> CatalogResult<Table> {
-        // A qualified lake relation can look like a table in an unsupported nested namespace.
-        let database_name = Self::database_name(database).map_err(|error| match error {
-            CatalogError::InvalidArgument(message) => CatalogError::NotSupported(message),
-            other => other,
-        })?;
+        let database_name = Self::database_name(database)?;
 
         let result = self
             .get_client()

@@ -310,6 +310,63 @@ def test_rewrite_table_path_with_position_deletes(spark, tmp_path, format_versio
         spark.sql(f"DROP TABLE IF EXISTS {src_name}")
 
 
+def test_rewrite_table_path_relative_metadata_and_escaped_partition_deletes(spark, tmp_path):
+    src_name = "rtp_src_rel_del"
+    dst_name = "rtp_dst_rel_del"
+    src_path = tmp_path / "src_rel_del" / src_name
+    dst_path = tmp_path / "dst_rel_del" / dst_name
+    src_uri = src_path.as_uri()
+    dst_uri = dst_path.as_uri()
+
+    spark.sql(
+        f"""
+        CREATE TABLE {src_name} (id BIGINT, p STRING)
+        USING iceberg
+        PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(src_uri)}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'merge-on-read',
+            'write.metadata.path' = 'meta%20files'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {src_name} VALUES (1, 'a b'), (2, 'a b'), (3, 'c d')")
+        spark.sql(f"DELETE FROM {src_name} WHERE id = 2")
+
+        row = spark.sql(
+            f"""
+            CALL system.rewrite_table_path(
+                table => '{src_name}',
+                source_prefix => '{escape_sql_string_literal(src_uri)}',
+                target_prefix => '{escape_sql_string_literal(dst_uri)}'
+            )
+            """
+        ).first()
+        assert row is not None
+        assert row.rewritten_delete_file_paths_count == 1
+
+        _execute_copy_plan(row.file_list_location)
+        target_meta = dst_path / "metadata" / row.latest_version
+        target_meta_json = json.loads(target_meta.read_text(encoding="utf-8"))
+        assert target_meta_json["properties"]["write.metadata.path"] == "meta%20files"
+
+        spark.sql(
+            f"""
+            CALL system.register_table(
+                table => '{dst_name}',
+                metadata_file => '{escape_sql_string_literal(target_meta.as_uri())}'
+            )
+            """
+        )
+        rows = sorted((r.id, r.p) for r in spark.sql(f"SELECT id, p FROM {dst_name}").collect())
+        assert rows == [(1, "a b"), (3, "c d")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dst_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_name}")
+
+
 def test_rewrite_table_path_with_statistics(spark, tmp_path):
     name = "rtp_stats"
     src_path = tmp_path / "src_stats" / name
