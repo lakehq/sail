@@ -465,6 +465,9 @@ async fn prepare_import(
     Ok((store, prepared))
 }
 
+// TODO: Protect retained backups on later changes to write.metadata.path and
+// subsequent writes. The migrated table does not record the backup location
+// or its external partitions, so this check currently only runs during import.
 pub(super) fn check_metadata_location(
     output: &ImportOutput,
     source_url: &url::Url,

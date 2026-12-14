@@ -45,7 +45,7 @@ use crate::operations::conflict::{
 use crate::operations::helpers::format_version_for_schema;
 use crate::operations::metadata_commit::{
     BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
-    PreviousMetadataFile, apply_snapshot_updates,
+    PreviousMetadataFile, apply_snapshot_updates, validate_catalog_write_location,
 };
 use crate::operations::{SnapshotProducer, SnapshotUpdateKind, Transaction};
 use crate::physical_plan::action_schema::{CommitMeta, decode_actions_and_meta_from_batch};
@@ -1097,6 +1097,9 @@ impl ExecutionPlan for IcebergCommitExec {
                 .await?;
                 let mut table_meta = TableMetadata::from_json(&bytes)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if catalog_commit_mode.uses_catalog_metadata() {
+                    validate_catalog_write_location(&table_url, &table_meta)?;
+                }
                 let retry_policy = CommitRetryPolicy::from_properties(&table_meta.properties);
                 let base_codec = BaseMetadataCodec::capture(Some(&table_meta))?;
                 Self::validate_requirements(Some(&table_meta), &commit_info.requirements)?;

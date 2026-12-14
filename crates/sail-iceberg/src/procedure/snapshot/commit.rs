@@ -18,7 +18,7 @@ use crate::lake_source::{
 };
 use crate::operations::metadata_commit::{
     BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
-    PreviousMetadataFile, apply_snapshot_updates,
+    PreviousMetadataFile, apply_snapshot_updates, validate_catalog_write_location,
 };
 use crate::operations::snapshot::CreatedPathCleanup;
 use crate::procedure::cherrypick::CherryPick;
@@ -259,6 +259,9 @@ pub(crate) async fn commit_snapshot_operation(
         .await?;
         let mut metadata = TableMetadata::from_json(&bytes)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if !is_expiration && commit_mode.uses_catalog_metadata() {
+            validate_catalog_write_location(table_url, &metadata)?;
+        }
         if is_expiration || matches!(operation, ProcedureCommitOperation::Stats(_)) {
             if let Some(uuid) = initial_uuid {
                 if metadata.table_uuid != uuid {

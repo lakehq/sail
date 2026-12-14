@@ -27,6 +27,7 @@ use crate::procedure::rewrite_manifests::tests::{operation, output_schema};
 enum CasFault {
     None,
     Conflicts(usize),
+    Move(&'static str),
     Reject,
     LostAck,
     Pause,
@@ -94,6 +95,12 @@ impl CatalogProvider for PointerCatalog {
             return unsupported();
         };
         let properties = properties.into_iter().collect::<HashMap<_, _>>();
+        if let CasFault::Move(location) = self.fault
+            && attempt == 1
+        {
+            *self.pointer.lock().expect("pointer") = location.into();
+            return Err(CatalogError::Conflict("concurrent table move".into()));
+        }
         if matches!(self.fault, CasFault::Conflicts(count) if attempt <= count) {
             return Err(CatalogError::Conflict("injected pointer conflict".into()));
         }
@@ -339,6 +346,61 @@ async fn assert_pointer_is_readable(store: &TestStore, catalog: &PointerCatalog,
     .await
     .expect("read files");
     assert_eq!(files.len(), 2);
+}
+
+#[tokio::test]
+async fn procedure_retry_rejects_a_moved_metadata_root() {
+    const MOVED: &str = "memory://bucket/moved/custom/v2.metadata.json";
+    let (store, _, url, mut metadata) = super::tests::commit_fixture(None, false, false).await;
+    metadata
+        .properties
+        .insert("write.metadata.path".into(), "custom".into());
+    let original = url.join("metadata/v1.metadata.json").expect("original URL");
+    for pointer in [original.as_str(), MOVED] {
+        if pointer == MOVED {
+            metadata.location = "memory://bucket/moved".into();
+        }
+        let path =
+            crate::table::metadata_loader::metadata_location_to_object_path(pointer).expect("path");
+        store
+            .inner
+            .put(&path, metadata.to_json().expect("json").into())
+            .await
+            .expect("metadata");
+    }
+    let (store, catalog, ctx, url, context) =
+        pointer_fixture(CasFault::Move(MOVED), store, url, original.to_string());
+    let before = store
+        .inner
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("inventory");
+    let error = commit_snapshot_operation(
+        &ctx,
+        &url,
+        &[],
+        Some(&context),
+        operation(),
+        output_schema(),
+    )
+    .await
+    .expect_err("stale root");
+    assert!(
+        error.to_string().contains("table location changed"),
+        "{error}"
+    );
+    assert_eq!(catalog.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(*catalog.pointer.lock().expect("pointer"), MOVED);
+    assert_eq!(
+        store
+            .inner
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("inventory"),
+        before
+    );
 }
 
 #[tokio::test]

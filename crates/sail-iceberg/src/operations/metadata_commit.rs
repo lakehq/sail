@@ -19,6 +19,29 @@ use crate::table::metadata_loader::{
 };
 use crate::utils::metadata::metadata_files_for_version;
 
+/// A catalog refresh can pick up a concurrent SET LOCATION without changing
+/// the snapshot ID. Do not stage files against the root from the old plan.
+pub(crate) fn validate_catalog_write_location(
+    table_url: &Url,
+    metadata: &TableMetadata,
+) -> Result<()> {
+    if !metadata.properties.contains_key("write.metadata.path") {
+        return Ok(());
+    }
+    let matches =
+        sail_data_source::parse_absolute_directory_url(&metadata.location).is_some_and(|current| {
+            crate::physical_plan::write_location::same_store(&current, table_url)
+                && current.path().trim_end_matches('/') == table_url.path().trim_end_matches('/')
+        });
+    if !matches {
+        return datafusion_common::plan_err!(
+            "Iceberg table location changed from {table_url} to {}. Replan the operation",
+            metadata.location
+        );
+    }
+    Ok(())
+}
+
 /// Captured before changing candidate properties; never recomputed from a newer current version.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) struct BaseMetadataCodec(MetadataFileCodec);

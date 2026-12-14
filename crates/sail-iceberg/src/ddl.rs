@@ -19,7 +19,7 @@ use crate::io::StoreContext;
 use crate::lake_source::{IcebergLakeSource, metadata_location_from_properties};
 use crate::operations::metadata_commit::{
     MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
-    previous_metadata_log_entry,
+    previous_metadata_log_entry, validate_catalog_write_location,
 };
 use crate::spec::{
     FormatVersion, Literal, NestedField, PrimitiveType, Schema, TableMetadata, Type,
@@ -96,6 +96,7 @@ pub(crate) async fn alter_catalog_table(
         }
         destination
     } else {
+        validate_catalog_write_location(&table_url, &metadata)?;
         table_url
     };
     let store_ctx = StoreContext::new(store, &table_url)?;
