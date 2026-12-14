@@ -85,7 +85,7 @@ impl PlanResolver<'_> {
         let project_metadata = !state.metadata_references.is_empty();
         let mut identifiers = vec![];
         let mut references =
-            self.metadata_references(&plan, &state.metadata_references, &mut identifiers);
+            self.metadata_references(&plan, &state.metadata_references, state, &mut identifiers);
         // Use the same parameter binding and folding as attribute resolution.
         // Invalid expressions are diagnosed in their normal resolution scope.
         for identifier in identifiers {

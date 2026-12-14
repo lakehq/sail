@@ -47,7 +47,20 @@ impl PlanResolver<'_> {
         &self,
         plan: &spec::QueryPlan,
         inherited: &[spec::ObjectName],
+        state: &PlanResolverState,
         identifiers: &mut Vec<spec::Expr>,
+    ) -> Vec<spec::ObjectName> {
+        let mut visited_subqueries = HashSet::new();
+        self.metadata_references_inner(plan, inherited, state, identifiers, &mut visited_subqueries)
+    }
+
+    fn metadata_references_inner(
+        &self,
+        plan: &spec::QueryPlan,
+        inherited: &[spec::ObjectName],
+        state: &PlanResolverState,
+        identifiers: &mut Vec<spec::Expr>,
+        visited_subqueries: &mut HashSet<i64>,
     ) -> Vec<spec::ObjectName> {
         use spec::QueryNode;
         let mut paths = inherited.to_vec();
@@ -65,7 +78,26 @@ impl PlanResolver<'_> {
                 spec::Expr::ScalarSubquery { subquery }
                 | spec::Expr::Exists { subquery, .. }
                 | spec::Expr::InSubquery { subquery, .. } => {
-                    self.collect_outer_metadata(subquery, &mut paths, identifiers);
+                    self.collect_outer_metadata(
+                        subquery,
+                        state,
+                        &mut paths,
+                        identifiers,
+                        visited_subqueries,
+                    );
+                }
+                spec::Expr::Subquery { plan_id, .. } => {
+                    if visited_subqueries.insert(*plan_id)
+                        && let Some(subquery) = state.subquery_reference(*plan_id)
+                    {
+                        self.collect_outer_metadata(
+                            subquery,
+                            state,
+                            &mut paths,
+                            identifiers,
+                            visited_subqueries,
+                        );
+                    }
                 }
                 _ => {}
             })
@@ -98,7 +130,13 @@ impl PlanResolver<'_> {
                 if let Some(condition) = join_condition {
                     collect(condition);
                 }
-                self.collect_outer_metadata(right, &mut paths, identifiers);
+                self.collect_outer_metadata(
+                    right,
+                    state,
+                    &mut paths,
+                    identifiers,
+                    visited_subqueries,
+                );
             }
             QueryNode::Deduplicate(dedup)
                 if plan.plan_id.is_none()
@@ -163,14 +201,22 @@ impl PlanResolver<'_> {
     fn collect_outer_metadata(
         &self,
         query: &spec::QueryPlan,
+        state: &PlanResolverState,
         paths: &mut Vec<spec::ObjectName>,
         identifiers: &mut Vec<spec::Expr>,
+        visited_subqueries: &mut HashSet<i64>,
     ) {
         use spec::QueryNode;
         let mut pending = vec![query];
         while let Some(plan) = pending.pop() {
             let node = &plan.node;
-            paths.extend(self.metadata_references(plan, &[], identifiers));
+            paths.extend(self.metadata_references_inner(
+                plan,
+                &[],
+                state,
+                identifiers,
+                visited_subqueries,
+            ));
             match node {
                 QueryNode::Project {
                     input: Some(input), ..
@@ -184,10 +230,26 @@ impl PlanResolver<'_> {
                 | QueryNode::Sort { input, .. }
                 | QueryNode::Limit { input, .. }
                 | QueryNode::NamedWindows { input, .. }
-                | QueryNode::WithCtes { input, .. }
+                | QueryNode::WithColumns { input, .. }
+                | QueryNode::WithColumnsRenamed { input, .. }
+                | QueryNode::Drop { input, .. }
+                | QueryNode::ToDf { input, .. }
+                | QueryNode::Repartition { input, .. }
+                | QueryNode::RepartitionByExpression { input, .. }
                 | QueryNode::Deduplicate(spec::Deduplicate { input, .. }) => pending.push(input),
+                QueryNode::WithCtes { input, ctes, .. } => {
+                    pending.push(input);
+                    pending.extend(ctes.iter().map(|(_, cte)| cte));
+                }
+                QueryNode::WithRelations { root, references } => {
+                    pending.push(root);
+                    pending.extend(references.iter());
+                }
                 QueryNode::Aggregate(a) => pending.push(&a.input),
                 QueryNode::Join(join) => pending.extend([join.left.as_ref(), join.right.as_ref()]),
+                QueryNode::LateralJoin { left, right, .. } => {
+                    pending.extend([left.as_ref(), right.as_ref()])
+                }
                 QueryNode::SetOperation(set) => {
                     pending.extend([set.left.as_ref(), set.right.as_ref()])
                 }

@@ -185,5 +185,14 @@ def test_metadata_after_partition_evolution(spark, tmp_path):
             (8, 2, current),
         ]
         assert frame.filter("p = 1 AND _pos = 2").select("id").orderBy("id").collect() == [(2,), (5,)]
+        # Partition pruning still prunes files when metadata columns are selected.
+        p1_files = {r["_file"] for r in frame.filter("p = 1").select("_file").collect()}
+        p2_files = {r["_file"] for r in frame.filter("p = 2").select("_file").collect()}
+        assert len(p1_files) == 2
+        assert len(p2_files) == 1
+        assert p1_files.isdisjoint(p2_files)
+        p1_plan = frame.filter("p = 1").select("_file")._explain_string(mode="extended").split("== Physical Plan ==")[1]  # noqa: SLF001
+        p2_filename = next(iter(p2_files)).rsplit("/", 1)[-1]
+        assert p2_filename not in p1_plan
     finally:
         catalog.drop_table(name)

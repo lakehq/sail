@@ -6,8 +6,14 @@ from urllib.request import url2pathname
 
 import pyarrow.parquet as pq
 import pytest
+from pyiceberg.avro.file import AvroOutputFile
+from pyiceberg.io.pyarrow import PyArrowFileIO
+from pyiceberg.schema import Schema as IcebergSchema
+from pyiceberg.typedef import Record
+from pyiceberg.types import IntegerType, NestedField
 from pyspark.sql import Row
 from pyspark.sql import functions as f
+from pyspark.sql.functions import udtf
 
 from pysail.testing.spark.utils.plan import normalize_plan_text
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
@@ -418,3 +424,90 @@ def test_delta_metadata_window_and_union(spark, lake_table):
         ) x
     """
     assert sorted(row.file_size for row in spark.sql(mixed).collect()) == sorted([*sizes, 88])
+
+
+def test_metadata_python_udtf_lateral_view(spark, lake_table):
+    fmt, _ = lake_table
+    field = "_pos" if fmt == "iceberg" else "_metadata.file_size"
+    expected = spark.sql(f"SELECT id, {field} FROM hidden_columns ORDER BY id").collect()  # noqa: S608
+
+    @udtf(returnType="p: bigint")
+    class EchoUdtf:
+        def eval(self, value):
+            yield (value,)
+
+    spark.udtf.register("echo_metadata_udtf", EchoUdtf)
+    result = spark.sql(
+        f"SELECT * FROM hidden_columns LATERAL VIEW echo_metadata_udtf({field}) AS p ORDER BY id"  # noqa: S608
+    )
+    assert result.columns == ["id", "p"]
+    assert result.collect() == expected
+    explicit = spark.sql(
+        f"SELECT id, {field} AS m, p FROM hidden_columns LATERAL VIEW echo_metadata_udtf({field}) AS p ORDER BY id"  # noqa: S608
+    )
+    assert explicit.columns == ["id", "m", "p"]
+    assert explicit.collect() == [(row[0], row[1], row[1]) for row in expected]
+
+
+def test_metadata_correlated_subquery_cte_and_dataframe(spark, lake_table):
+    fmt, _ = lake_table
+    if fmt == "iceberg":
+        expected = spark.sql("SELECT id, _pos FROM hidden_columns ORDER BY id").collect()
+        assert spark.sql("""
+            SELECT id FROM hidden_columns a
+            WHERE EXISTS (
+                WITH c AS (SELECT 1 FROM hidden_columns b WHERE b._pos = a._pos)
+                SELECT 1 FROM c
+            )
+            ORDER BY id
+        """).collect() == [(10,), (20,)]
+        frame = spark.table("hidden_columns").alias("a")
+        if hasattr(frame, "exists") and hasattr(f.col("a._pos"), "outer"):
+            assert frame.where(spark.range(1).where(f.col("a._pos").outer() >= 0).exists()).orderBy("id").collect() == [
+                (10,),
+                (20,),
+            ]
+            assert (
+                frame.select(
+                    "id",
+                    spark.table("hidden_columns")
+                    .where(f.col("_pos") == f.col("a._pos").outer())
+                    .agg(f.max("_pos"))
+                    .scalar()
+                    .alias("p"),
+                )
+                .orderBy("id")
+                .collect()
+                == expected
+            )
+    else:
+        assert spark.sql("""
+            SELECT id FROM (SELECT id FROM hidden_columns WHERE _metadata.file_size > 0) a
+            WHERE EXISTS (
+                WITH c AS (SELECT 1 FROM hidden_columns b WHERE b._metadata.file_size = a._metadata.file_size)
+                SELECT 1 FROM c
+            )
+            ORDER BY id
+        """).collect() == [(10,), (20,)]
+
+
+def test_iceberg_avro_ignores_unused_metadata_hint(spark, tmp_path):
+    source_dir = tmp_path / "avro_source"
+    source_dir.mkdir(parents=True, exist_ok=True)
+    avro_schema = IcebergSchema(NestedField(1, "id", IntegerType(), required=False))
+    with AvroOutputFile(PyArrowFileIO().new_output(str(source_dir / "part.avro")), avro_schema, "row") as writer:
+        writer.write_block([Record(10), Record(20)])
+
+    table_dir = tmp_path / "iceberg_avro_meta"
+    table_loc = escape_sql_string_literal(str(table_dir))
+    src_loc = escape_sql_identifier(str(source_dir))
+    spark.sql(f"CREATE TABLE iceberg_avro_meta (id INT) USING iceberg LOCATION '{table_loc}'").collect()
+    try:
+        spark.sql(f"CALL system.add_files(table => 'iceberg_avro_meta', source_table => 'avro.`{src_loc}`')").collect()
+        assert spark.sql(
+            "SELECT id, _pos FROM iceberg_avro_meta CROSS JOIN (SELECT 123 AS _pos) b ORDER BY id"
+        ).collect() == [(10, 123), (20, 123)]
+        with pytest.raises(Exception, match="Avro"):
+            spark.sql("SELECT id, _pos FROM iceberg_avro_meta").collect()
+    finally:
+        spark.sql("DROP TABLE IF EXISTS iceberg_avro_meta").collect()

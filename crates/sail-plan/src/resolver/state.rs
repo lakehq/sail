@@ -870,6 +870,11 @@ impl PlanResolverState {
         Ok(self.register_field_with_origin(name, false, origin, plan_ids))
     }
 
+    /// Returns a reference to a subquery reference plan from state by plan_id.
+    pub fn subquery_reference(&self, plan_id: i64) -> Option<&spec::QueryPlan> {
+        self.subquery_references.get(&plan_id)
+    }
+
     /// Returns a subquery reference plan from state by plan_id.
     pub fn get_subquery_reference(&self, plan_id: i64) -> Option<spec::QueryPlan> {
         self.subquery_references.get(&plan_id).cloned()

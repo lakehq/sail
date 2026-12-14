@@ -197,6 +197,7 @@ impl PlanResolver<'_> {
         let input = self
             .resolve_query_plan_with_hidden_fields(input, state)
             .await?;
+        let input = self.remove_hidden_fields(input, state, true)?;
         let schema = Arc::clone(input.schema());
         if aliases
             .iter()

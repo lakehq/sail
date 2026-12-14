@@ -68,7 +68,7 @@ pub fn iceberg_schema_evolution_adapter() -> Arc<dyn PhysicalExprAdapterFactory>
     ))
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ReadMetadata {
     file: bool,
     spec_id: bool,
@@ -300,6 +300,46 @@ impl IcebergScan {
             self.output_schema = self.arrow_schema.clone();
         }
         Ok(())
+    }
+
+    fn prune_read_metadata(
+        &self,
+        projection: Option<&Vec<usize>>,
+    ) -> Result<Option<(Self, Vec<usize>)>> {
+        if self.read_metadata.is_empty() {
+            return Ok(None);
+        }
+        let Some(proj) = projection else {
+            return Ok(None);
+        };
+        let data_len = self.arrow_schema.fields().len();
+        let mut pruned = ReadMetadata::default();
+        for &idx in proj {
+            if idx >= data_len {
+                match self.output_schema.field(idx).name().as_str() {
+                    "_file" => pruned.file = true,
+                    "_spec_id" => pruned.spec_id = true,
+                    "_pos" => pruned.pos = true,
+                    _ => {}
+                }
+            }
+        }
+        if pruned == self.read_metadata {
+            return Ok(None);
+        }
+        let mut scan = self.clone();
+        scan.read_metadata = pruned;
+        scan.rebuild_output_schema()?;
+        let mut remapped = Vec::with_capacity(proj.len());
+        for &idx in proj {
+            if idx < data_len {
+                remapped.push(idx);
+            } else {
+                let name = self.output_schema.field(idx).name();
+                remapped.push(scan.output_schema.index_of(name)?);
+            }
+        }
+        Ok(Some((scan, remapped)))
     }
 
     pub(crate) fn with_read_metadata(
@@ -1175,6 +1215,17 @@ impl IcebergScan {
                 .await;
         }
 
+        if let Some((pruned_scan, remapped_projection)) = self.prune_read_metadata(projection)? {
+            return Box::pin(pruned_scan.create_physical_plan(
+                session,
+                Some(&remapped_projection),
+                filters,
+                limit,
+                prepared,
+            ))
+            .await;
+        }
+
         // The streaming manifest path does not carry partition tuples. Use the
         // manifest-aware scan when missing columns may need identity constants.
         if self.metadata_as_data_read
@@ -1425,11 +1476,23 @@ impl IcebergScan {
         &self,
         filter: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        if !self.read_metadata.is_empty()
-            || self.file_column_name.is_some()
-            || self.row_index_column_name.is_some()
-        {
+        if self.file_column_name.is_some() || self.row_index_column_name.is_some() {
             return Ok(vec![TableProviderFilterPushDown::Unsupported; filter.len()]);
+        }
+        if !self.read_metadata.is_empty() {
+            return Ok(filter
+                .iter()
+                .map(|e| {
+                    if e.column_refs()
+                        .iter()
+                        .any(|col| self.arrow_schema.index_of(col.name.as_str()).is_err())
+                    {
+                        TableProviderFilterPushDown::Unsupported
+                    } else {
+                        self.classify_pushdown_for_expr(e)
+                    }
+                })
+                .collect());
         }
         if self.metadata_as_data_read
             && !self.partition_specs.iter().any(|spec| {
