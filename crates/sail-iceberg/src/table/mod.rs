@@ -272,7 +272,10 @@ impl Table {
 
     /// Build an Iceberg table scan that reflects the requested snapshot options.
     pub fn new_scan(&self, options: &IcebergReadOptions) -> Result<IcebergScan> {
-        if self.metadata.current_snapshot().is_none() && !options.has_snapshot_selector() {
+        if options.start_snapshot_id.is_none()
+            && self.metadata.current_snapshot().is_none()
+            && !options.has_snapshot_selector()
+        {
             let schema = self.metadata.current_schema().cloned().ok_or_else(|| {
                 DataFusionError::Plan("No current schema found in table metadata".to_string())
             })?;
@@ -294,6 +297,10 @@ impl Table {
             self.metadata.default_spec_id,
         )?;
         read_scan.set_table_metadata(&self.metadata)?;
+        if let Some(start) = options.start_snapshot_id {
+            // The lazy manifest reader can only scan one snapshot.
+            return read_scan.with_incremental_appends(start, &self.metadata);
+        }
         Ok(read_scan.with_metadata_as_data_read(options.metadata_as_data_read))
     }
 
@@ -315,7 +322,24 @@ impl Table {
                 .as_deref()
                 .and_then(|version| version.parse::<i64>().ok())
         });
-        let (chosen_snapshot, use_snapshot_schema) = if let Some(id) = snapshot_id {
+        let (chosen_snapshot, use_snapshot_schema) = if options.start_snapshot_id.is_some() {
+            let end = match options.end_snapshot_id {
+                Some(id) => self
+                    .metadata
+                    .snapshots
+                    .iter()
+                    .find(|s| s.snapshot_id() == id)
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(format!("Cannot find the end snapshot: {id}"))
+                    })?,
+                None => self.metadata.current_snapshot().ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "End snapshot is not set and table has no current snapshot".to_string(),
+                    )
+                })?,
+            };
+            (end.clone(), false)
+        } else if let Some(id) = snapshot_id {
             (
                 self.metadata
                     .snapshots

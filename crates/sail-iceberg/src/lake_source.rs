@@ -1655,6 +1655,7 @@ pub(crate) enum IcebergReadPurpose {
 
 fn iceberg_options_select_table_version(options: &IcebergReadOptions) -> bool {
     options.version_as_of.is_some()
+        || options.end_snapshot_id.is_some()
         || options.timestamp_as_of.is_some()
         || options.snapshot_id.is_some()
         || options.tag.is_some()
@@ -2545,6 +2546,10 @@ mod tests {
         };
         assert!(source.pins_snapshot(&opts(&[])));
         assert!(source.pins_snapshot(&opts(&[("branch", "main")])));
+        assert!(source.pins_snapshot(&opts(&[("start-snapshot-id", "101")])));
+        let bounded = opts(&[("start-snapshot-id", "101"), ("end-snapshot-id", "102")]);
+        assert!(!source.pins_snapshot(&bounded));
+        assert!(source.selects_table_version(&bounded));
         assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "t1")])));
         assert!(!source.pins_snapshot(&opts(&[("ref", "t1")])));

@@ -119,6 +119,8 @@ pub(crate) fn snapshot_selector(lowercase_key: &str) -> Option<&'static str> {
 // Validate before merging so that contradictory aliases cannot overwrite one another.
 fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> {
     let mut selected: Option<(&str, &str)> = None;
+    let mut start = None;
+    let mut end = None;
     for layer in options {
         let OptionLayer::OptionList { items } = layer else {
             continue;
@@ -136,8 +138,13 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
                     ),
                 });
             }
-            let Some(selector) = snapshot_selector(&lowercase_key) else {
-                continue;
+            let (slot, selector) = match lowercase_key.as_str() {
+                "start-snapshot-id" => (&mut start, "start-snapshot-id"),
+                "end-snapshot-id" => (&mut end, "end-snapshot-id"),
+                _ => match snapshot_selector(&lowercase_key) {
+                    Some(selector) => (&mut selected, selector),
+                    None => continue,
+                },
             };
             if value.trim().is_empty() {
                 return Err(DataSourceError::InvalidOption {
@@ -146,7 +153,7 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
                     cause: Some("Iceberg snapshot selector must not be empty".to_string()),
                 });
             }
-            if let Some((previous, previous_value)) = selected
+            if let Some((previous, previous_value)) = *slot
                 && (previous != selector || previous_value != value)
             {
                 return Err(DataSourceError::InvalidOption {
@@ -158,8 +165,22 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
                     )),
                 });
             }
-            selected = Some((selector, value));
+            *slot = Some((selector, value));
         }
+    }
+    if let Some((key, value)) = start.or(end) {
+        let cause = if selected.is_some_and(|(selector, _)| selector != "branch") {
+            "Cannot use time travel in incremental scan"
+        } else if start.is_none() {
+            "Cannot set only `end-snapshot-id` for incremental scans. Please, set `start-snapshot-id` too."
+        } else {
+            return Ok(());
+        };
+        return Err(DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(cause.to_string()),
+        });
     }
     Ok(())
 }
