@@ -488,6 +488,19 @@ impl PlanResolver<'_> {
                     spec::Expr::UnresolvedAttribute { name, .. } => Some(name.parts()),
                     _ => None,
                 };
+                let target_exists = target_schema
+                    .fields()
+                    .iter()
+                    .find(|field| {
+                        state
+                            .get_field_info(field.name())
+                            .is_ok_and(|info| info.name() == column)
+                    })
+                    .and_then(|field| merge_nested_type(field, &path))
+                    .is_some();
+                if target_exists && !is_merge_schema_proposal_expr(reference) {
+                    continue;
+                }
                 let value = merge_disambiguate_unqualified_plan_ids(
                     value.clone(),
                     state,
@@ -496,9 +509,14 @@ impl PlanResolver<'_> {
                     self.config.case_sensitive,
                     true,
                 );
-                let value = self
+                let value = match self
                     .resolve_merge_assignment_value(value, scope, state)
-                    .await?;
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(_) if target_exists => continue,
+                    Err(err) => return Err(err),
+                };
                 self.evolve_merge_assignment(
                     fields,
                     &column,
@@ -1012,13 +1030,18 @@ impl PlanResolver<'_> {
         });
         let root = requested_key.next().map_or(column, |part| part.as_ref());
         exact_target &= root == column;
-        let direct = matches!(source, Some(Expr::Column(source))
-        if source_schema.index_of_column(source).is_ok()
-            && state.get_field_info(&source.name).is_ok_and(|info| {
-                self.merge_names_equal(info.name(), column)
-                    && requested.next().map_or(info.name(), |part| part.as_ref()) == root
-            }));
-        if !direct {
+        let source_index = match source {
+            Some(Expr::Column(source))
+                if state.get_field_info(&source.name).is_ok_and(|info| {
+                    self.merge_names_equal(info.name(), column)
+                        && requested.next().map_or(info.name(), |part| part.as_ref()) == root
+                }) =>
+            {
+                source_schema.index_of_column(source).ok()
+            }
+            _ => None,
+        };
+        let Some(source_index) = source_index else {
             if target_type.is_none() {
                 let name = std::iter::once(column)
                     .chain(path.iter().map(String::as_str))
@@ -1029,18 +1052,37 @@ impl PlanResolver<'_> {
                 )));
             }
             return Ok(());
-        }
-        let mut data_type = value.get_type(source_schema)?;
+        };
+        let data_type = value.get_type(source_schema)?;
         self.validate_merge_field_paths(
             &data_type,
             column,
             &mut HashSet::new(),
             MergePathIndex::Source,
         )?;
-        for part in path.iter().rev() {
-            data_type = DataType::Struct(vec![Field::new(part, data_type, true)].into());
-        }
-        let candidate = Field::new(column, data_type, true);
+        let source_leaf =
+            path.iter()
+                .try_fold(source_schema.field(source_index).as_ref(), |field, part| {
+                    let DataType::Struct(children) = field.data_type() else {
+                        return None;
+                    };
+                    children
+                        .iter()
+                        .find(|child| self.merge_names_equal(child.name(), part))
+                        .map(Arc::as_ref)
+                });
+        let leaf_metadata = source_leaf
+            .map(preserve_logical_type_metadata)
+            .unwrap_or_default();
+        let candidate = if let Some((last, parents)) = path.split_last() {
+            let mut field = Field::new(last, data_type, true).with_metadata(leaf_metadata);
+            for part in parents.iter().rev() {
+                field = Field::new(part, DataType::Struct(vec![field].into()), true);
+            }
+            Field::new(column, DataType::Struct(vec![field].into()), true)
+        } else {
+            Field::new(column, data_type, true).with_metadata(leaf_metadata)
+        };
         if let Some(field) = fields
             .iter_mut()
             .find(|field| self.merge_names_equal(field.name(), column))
@@ -1918,6 +1960,30 @@ impl PlanResolver<'_> {
             )))
         }
     }
+}
+
+fn is_merge_schema_proposal_expr(expr: &spec::Expr) -> bool {
+    match expr {
+        spec::Expr::UnresolvedAttribute { .. } => true,
+        spec::Expr::UnresolvedExtractValue { child, .. } => is_merge_schema_proposal_expr(child),
+        _ => false,
+    }
+}
+
+fn preserve_logical_type_metadata(source: &Field) -> HashMap<String, String> {
+    source
+        .metadata()
+        .iter()
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "ARROW:extension:name"
+                    | "ARROW:extension:metadata"
+                    | spec::SAIL_SPARK_UDT_METADATA_KEY
+            )
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 fn merge_nested_type<'a>(field: &'a Field, path: &[String]) -> Option<&'a DataType> {

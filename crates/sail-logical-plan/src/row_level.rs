@@ -345,6 +345,7 @@ fn valid_evolved_type(evolved: &DataType, source: &DataType) -> bool {
         }
         _ => {
             evolved == source
+                || widen_row_level_primitive_type(source, evolved).is_some()
                 || (evolved.is_string() && source.is_string())
                 || (evolved.is_binary()
                     && source.is_binary()

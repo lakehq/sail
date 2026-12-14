@@ -7,20 +7,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, Decimal128Array, Float64Array, Int32Array, Int64Array, StringArray, StructArray,
+    Array, Decimal128Array, FixedSizeBinaryArray, Float64Array, Int32Array, Int64Array,
+    StringArray, StructArray,
 };
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::logical_expr::LogicalPlanBuilder;
 use datafusion::physical_plan::collect;
 use datafusion::prelude::SessionContext;
 use object_store::local::LocalFileSystem;
 use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
-use sail_catalog::provider::CatalogProvider;
+use sail_catalog::provider::{CatalogProvider, CreateTemporaryViewOptions};
 use sail_catalog_memory::MemoryCatalogProvider;
 use sail_common_datafusion::catalog::display::DefaultCatalogDisplay;
 use sail_common_datafusion::datasource::DataSourceRegistry;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_iceberg::IcebergLakeSource;
 use sail_iceberg::spec::TableMetadata;
@@ -1008,5 +1012,258 @@ async fn test_iceberg_merge_with_schema_evolution_disabled_by_table_property() -
     assert_eq!(meta.schemas.len(), 1);
     assert_eq!(meta.current_schema_id, 0);
     assert_eq!(meta.last_column_id, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_merge_with_schema_evolution_nested_uuid_addition() -> TestResult {
+    let ctx = create_test_session()?;
+    let tmp = TempDir::new()?;
+    let table_dir = tmp.path().join("tbl_nested_uuid");
+    let location = format!("file://{}", table_dir.display());
+
+    execute_sql(
+        &ctx,
+        &format!(
+            "CREATE TABLE t (id INT, v STRUCT<a: INT>) USING iceberg \
+             LOCATION '{location}' \
+             TBLPROPERTIES ('format-version' = '2', 'write.merge.mode' = 'copy-on-write')"
+        ),
+    )
+    .await?;
+    execute_sql(&ctx, "INSERT INTO t VALUES (1, named_struct('a', 10))").await?;
+
+    let uuid_bytes: [u8; 16] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ];
+    let uuid_field = Field::new("u", DataType::FixedSizeBinary(16), true).with_metadata(
+        HashMap::from([
+            ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+            ("PARQUET:field_id".to_string(), "999".to_string()),
+        ]),
+    );
+    let a_field = Field::new("a", DataType::Int32, true);
+    let struct_fields: Fields = vec![a_field.clone(), uuid_field.clone()].into();
+    let src_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("v", DataType::Struct(struct_fields.clone()), true),
+    ]));
+    let src_batch = RecordBatch::try_new(
+        Arc::clone(&src_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StructArray::try_new(
+                struct_fields,
+                vec![
+                    Arc::new(Int32Array::from(vec![10])),
+                    Arc::new(FixedSizeBinaryArray::try_from_iter(std::iter::once(
+                        uuid_bytes.as_slice(),
+                    ))?),
+                ],
+                None,
+            )?),
+        ],
+    )?;
+    let mem_table = Arc::new(MemTable::try_new(src_schema, vec![vec![src_batch]])?);
+    let src_plan = LogicalPlanBuilder::scan("src", provider_as_source(mem_table), None)?.build()?;
+    ctx.extension::<CatalogManager>()?
+        .create_temporary_view(
+            "src",
+            CreateTemporaryViewOptions {
+                input: Arc::new(src_plan),
+                columns: vec![],
+                if_not_exists: false,
+                replace: true,
+                comment: None,
+                properties: vec![],
+                source: None,
+            },
+        )
+        .await?;
+
+    execute_sql(
+        &ctx,
+        "MERGE WITH SCHEMA EVOLUTION INTO t \
+         USING src AS s ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET v.u = s.v.u",
+    )
+    .await?;
+
+    let meta = latest_metadata(&table_dir)?;
+    let schema = meta.current_schema().expect("current schema");
+    let v_field = schema.field_by_name("v").expect("v field");
+    let Type::Struct(v_struct) = v_field.field_type.as_ref() else {
+        return Err(format!("expected struct type for v, got {:?}", v_field.field_type).into());
+    };
+    let u_field = v_struct
+        .fields()
+        .iter()
+        .find(|f| f.name == "u")
+        .expect("u field added to v");
+    assert_eq!(
+        u_field.field_type.as_ref(),
+        &Type::Primitive(PrimitiveType::Uuid),
+        "nested UUID addition must preserve Iceberg uuid logical type"
+    );
+    assert_ne!(
+        u_field.id, 999,
+        "source PARQUET:field_id must not be copied onto added Iceberg field"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_merge_with_schema_evolution_safe_source_to_target_promotions() -> TestResult {
+    let ctx = create_test_session()?;
+    let tmp = TempDir::new()?;
+    let table_dir = tmp.path().join("tbl_safe_promotions");
+    let location = format!("file://{}", table_dir.display());
+
+    execute_sql(
+        &ctx,
+        &format!(
+            "CREATE TABLE t (id BIGINT, score DOUBLE, price DECIMAL(18, 2)) USING iceberg \
+             LOCATION '{location}' \
+             TBLPROPERTIES ('format-version' = '2', 'write.merge.mode' = 'copy-on-write')"
+        ),
+    )
+    .await?;
+    execute_sql(
+        &ctx,
+        "INSERT INTO t VALUES \
+         (CAST(1 AS BIGINT), CAST(1.5 AS DOUBLE), CAST(12.34 AS DECIMAL(18, 2))), \
+         (CAST(2 AS BIGINT), CAST(2.5 AS DOUBLE), CAST(56.78 AS DECIMAL(18, 2)))",
+    )
+    .await?;
+
+    execute_sql(
+        &ctx,
+        "MERGE WITH SCHEMA EVOLUTION INTO t \
+         USING (SELECT * FROM VALUES \
+            (1, CAST(3.25 AS FLOAT), CAST(99.95 AS DECIMAL(10, 2)), 'updated'), \
+            (3, CAST(4.5 AS FLOAT), CAST(10.00 AS DECIMAL(10, 2)), 'inserted') \
+            AS s(id, score, price, extra)) AS s \
+         ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET * \
+         WHEN NOT MATCHED THEN INSERT *",
+    )
+    .await?;
+
+    let meta = latest_metadata(&table_dir)?;
+    let schema = meta.current_schema().expect("current schema");
+    assert_eq!(
+        schema.field_by_name("id").expect("id").field_type.as_ref(),
+        &Type::Primitive(PrimitiveType::Long)
+    );
+    assert_eq!(
+        schema
+            .field_by_name("score")
+            .expect("score")
+            .field_type
+            .as_ref(),
+        &Type::Primitive(PrimitiveType::Double)
+    );
+    assert_eq!(
+        schema
+            .field_by_name("price")
+            .expect("price")
+            .field_type
+            .as_ref(),
+        &Type::Primitive(PrimitiveType::Decimal {
+            precision: 18,
+            scale: 2
+        })
+    );
+    assert_eq!(
+        schema
+            .field_by_name("extra")
+            .expect("extra")
+            .field_type
+            .as_ref(),
+        &Type::Primitive(PrimitiveType::String)
+    );
+
+    let batches = execute_sql(&ctx, "SELECT id, score, price, extra FROM t ORDER BY id").await?;
+    let batch = concat_batches_or_empty(&batches)?;
+    assert_eq!(batch.num_rows(), 3);
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("id");
+    let scores = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("score");
+    let prices = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .expect("price");
+    let extras = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("extra");
+    assert_eq!(ids.values(), &[1, 2, 3]);
+    assert_eq!(scores.values(), &[3.25, 2.5, 4.5]);
+    assert_eq!(prices.values(), &[9995, 5678, 1000]);
+    assert_eq!(extras.value(0), "updated");
+    assert!(extras.is_null(1));
+    assert_eq!(extras.value(2), "inserted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_merge_with_schema_evolution_rhs_references_added_column() -> TestResult {
+    let ctx = create_test_session()?;
+    let tmp = TempDir::new()?;
+    let table_dir = tmp.path().join("tbl_rhs_added_col");
+    let location = format!("file://{}", table_dir.display());
+
+    execute_sql(
+        &ctx,
+        &format!(
+            "CREATE TABLE t (id INT, u INT) USING iceberg \
+             LOCATION '{location}' \
+             TBLPROPERTIES ('format-version' = '2', 'write.merge.mode' = 'copy-on-write')"
+        ),
+    )
+    .await?;
+    execute_sql(&ctx, "INSERT INTO t VALUES (1, 10), (2, 20)").await?;
+
+    execute_sql(
+        &ctx,
+        "MERGE WITH SCHEMA EVOLUTION INTO t \
+         USING (SELECT * FROM VALUES (1, 5) AS s(id, extra)) AS s \
+         ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET extra = s.extra, u = coalesce(t.extra, 27)",
+    )
+    .await?;
+
+    let batches = execute_sql(&ctx, "SELECT id, u, extra FROM t ORDER BY id").await?;
+    let batch = concat_batches_or_empty(&batches)?;
+    assert_eq!(batch.num_rows(), 2);
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("id");
+    let us = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("u");
+    let extras = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("extra");
+    assert_eq!(ids.values(), &[1, 2]);
+    assert_eq!(us.values(), &[27, 20]);
+    assert_eq!(extras.value(0), 5);
+    assert!(extras.is_null(1));
     Ok(())
 }
