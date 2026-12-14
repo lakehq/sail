@@ -228,6 +228,28 @@ impl PlanResolver<'_> {
         for (parameter, argument) in procedure.parameters.iter().zip(bound) {
             values.push(match argument {
                 Some(argument) => {
+                    if lake_source_name == "delta"
+                        && procedure.name == "restore"
+                        && parameter.data_type == LakeProcedureDataType::TimestampMicros
+                    {
+                        let expression = self
+                            .resolve_expression(argument.clone(), &schema, state)
+                            .await?;
+                        let source = expression.get_type(&schema)?;
+                        if !matches!(
+                            source,
+                            DataType::Utf8
+                                | DataType::LargeUtf8
+                                | DataType::Utf8View
+                                | DataType::Timestamp(..)
+                                | DataType::Date32
+                                | DataType::Date64
+                        ) {
+                            return Err(PlanError::invalid(
+                                "RESTORE TIMESTAMP AS OF requires a string or timestamp expression",
+                            ));
+                        }
+                    }
                     self.evaluate_procedure_argument(
                         argument,
                         parameter.data_type,

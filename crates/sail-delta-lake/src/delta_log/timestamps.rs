@@ -1,16 +1,72 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStoreExt};
 
-use crate::delta_log::{LogStore, get_actions};
+use crate::delta_log::{LogStore, LogStoreRef, get_actions, parse_commit_version_from_location};
 use crate::snapshot::{
-    CatalogManagedCommitFile, CatalogManagedCommitSet, catalog_managed_commit_path,
+    CatalogManagedCommitFile, CatalogManagedCommitSet, DeltaSnapshot, catalog_managed_commit_path,
 };
 use crate::spec::{
     Action, DeltaError, DeltaResult, Metadata, Protocol, TableProperties, VersionChecksum,
     checksum_path, commit_path,
 };
+
+pub(crate) async fn non_ict_timestamps(
+    snapshot: &DeltaSnapshot,
+    log_store: &LogStoreRef,
+    entries: Vec<ObjectMeta>,
+    versions: RangeInclusive<i64>,
+) -> DeltaResult<BTreeMap<i64, i64>> {
+    let store = log_store.object_store(None);
+    let mut timestamps = entries
+        .into_iter()
+        .filter_map(|meta| {
+            let version = parse_commit_version_from_location(&meta.location)?;
+            versions
+                .contains(&version)
+                .then_some((version, meta.last_modified.timestamp_millis()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if let Some(commits) = &snapshot.load_config().catalog_managed_commits {
+        for commit in &commits.commits {
+            if versions.contains(&commit.version) {
+                let timestamp = match commit.object_meta() {
+                    Some(meta) => meta.last_modified.timestamp_millis(),
+                    None => store
+                        .head(&catalog_managed_commit_path(&commit.file_name))
+                        .await?
+                        .last_modified
+                        .timestamp_millis(),
+                };
+                timestamps.insert(commit.version, timestamp);
+            }
+        }
+    }
+    monotonize_commit_timestamps(timestamps.values_mut())?;
+    Ok(timestamps)
+}
+
+// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaHistoryManager.scala#L682-L701
+pub(crate) fn monotonize_commit_timestamps<'a>(
+    timestamps: impl IntoIterator<Item = &'a mut i64>,
+) -> DeltaResult<()> {
+    let mut previous: Option<i64> = None;
+    for timestamp in timestamps {
+        if let Some(previous) = previous
+            && *timestamp <= previous
+        {
+            *timestamp = previous.checked_add(1).ok_or_else(|| {
+                DeltaError::generic("Delta commit timestamp exceeds millisecond range")
+            })?;
+        }
+        previous = Some(*timestamp);
+    }
+    Ok(())
+}
 
 pub(crate) fn in_commit_timestamp_from_actions(actions: &[Action]) -> Option<i64> {
     actions.iter().find_map(|action| match action {
@@ -219,6 +275,15 @@ mod tests {
     use super::*;
     use crate::delta_log::{LogStoreRef, StorageConfig, default_logstore};
     use crate::spec::{CommitInfo, DataType, Metadata, StructField, StructType, TableFeature};
+
+    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/DeltaTimeTravelSuite.scala#L150-L179
+    #[test]
+    fn file_timestamps_increase_in_version_order() -> DeltaResult<()> {
+        let mut timestamps = [100, 100, 80, 102, 120];
+        monotonize_commit_timestamps(&mut timestamps)?;
+        assert_eq!(timestamps, [100, 101, 102, 103, 120]);
+        Ok(())
+    }
 
     fn test_log_store(store: Arc<dyn ObjectStore>) -> LogStoreRef {
         default_logstore(

@@ -19,7 +19,7 @@ from pysail.tests._dev.spark.delta.utils import (
 
 _NATIVE_REJECTION = (
     r"(?i)(not implemented|not supported|unsupported|FULL mode only|parse error|parser error|syntax error"
-    r"|^invalid argument: found (?:RESTORE|REORG|GENERATE|FEATURE|USING) "
+    r"|^invalid argument: found (?:REORG|GENERATE|FEATURE|USING) "
     r"at \d+:\d+ expected [^\n]+$)"
 )
 
@@ -159,8 +159,6 @@ def test_history_invalid_limits_preserve_table(spark, semantic_table, limit, err
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param("RESTORE TABLE {target} TO VERSION AS OF 0", id="restore-version"),
-        pytest.param("RESTORE {target} TO TIMESTAMP AS OF '2020-01-01 00:00:00'", id="restore-time"),
         pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("REORG TABLE {target} WHERE part = 'a' APPLY (PURGE)", id="reorg-partition"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
@@ -199,7 +197,6 @@ def test_unsupported_native_maintenance_preserves_state(spark, semantic_table, c
     "command",
     [
         pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
-        pytest.param("RESTORE TABLE {target} TO VERSION AS OF 0", id="restore"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors TRUNCATE HISTORY", id="drop-feature"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
     ],
@@ -316,7 +313,6 @@ def test_clone_missing_source_does_not_create_state(spark, semantic_table, tmp_p
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param("RESTORE TABLE {target} TO VERSION AS OF 0", id="restore"),
         pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors", id="drop-feature"),

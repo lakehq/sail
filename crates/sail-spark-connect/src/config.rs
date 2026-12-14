@@ -260,6 +260,7 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
     fn try_from(config: &SparkRuntimeConfig) -> SparkResult<Self> {
         let mut output = PlanConfig::new()?;
         for key in [
+            SparkConfigKey::SPARK_SQL_FILES_IGNORE_MISSING_FILES,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_RETENTION_DURATION_CHECK_ENABLED,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_VACUUM_RETENTION_WINDOW_IGNORE_ENABLED,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_VACUUM_LOGGING_ENABLED,

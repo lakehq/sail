@@ -9,12 +9,14 @@ use sail_common::utils::datetime::{
     MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_SECOND,
     get_system_timezone,
 };
-use sail_sql_parser::ast::expression::{BooleanLiteral, Expr, IntervalExpr, OrderDirection};
+use sail_sql_parser::ast::expression::{
+    AtomExpr, BooleanLiteral, Expr, IntervalExpr, OrderDirection, UnaryOperator,
+};
 use sail_sql_parser::ast::identifier::{Ident, ObjectName};
 use sail_sql_parser::ast::keywords::{Cascade, Overwrite, Restrict};
 use sail_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use sail_sql_parser::ast::operator::{Minus, Plus};
-use sail_sql_parser::ast::query::{IdentList, WhereClause};
+use sail_sql_parser::ast::query::{IdentList, TemporalClause, WhereClause};
 use sail_sql_parser::ast::statement::{
     AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
     AsQueryClause, Assignment, AssignmentList, ClusterBySpec, ColumnAlteration,
@@ -188,6 +190,40 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 arguments.push((key.into(), value));
             }
             delta_table_procedure("vacuum", target, arguments)
+        }
+        Statement::Restore {
+            target, temporal, ..
+        } => {
+            let (key, value) = match temporal {
+                TemporalClause::Version { as_of: None, .. }
+                | TemporalClause::Timestamp { as_of: None, .. } => {
+                    return Err(SqlError::invalid(
+                        "RESTORE requires AS OF after VERSION or TIMESTAMP",
+                    ));
+                }
+                TemporalClause::Version { value, .. } => {
+                    // The procedure binder casts its arguments, which could truncate a fractional version.
+                    match &value {
+                        Expr::Atom(AtomExpr::NumberLiteral(number))
+                            if number.suffix.is_none() && number.value.parse::<i64>().is_ok() => {}
+                        Expr::UnaryOperator(UnaryOperator::Minus(_), _) => {
+                            return Err(SqlError::invalid(
+                                "Cannot restore table to negative version",
+                            ));
+                        }
+                        _ => {
+                            return Err(SqlError::invalid(
+                                "RESTORE VERSION AS OF requires an integer literal",
+                            ));
+                        }
+                    }
+                    ("version", from_ast_expression(value)?)
+                }
+                TemporalClause::Timestamp { value, .. } => {
+                    ("timestamp", from_ast_expression(value)?)
+                }
+            };
+            delta_table_procedure(RESTORE_PROCEDURE, target, vec![(key.into(), value)])
         }
         Statement::ConvertToDelta {
             convert: _,
@@ -3069,6 +3105,20 @@ fn lakehouse_string(value: String) -> spec::Expr {
     spec::Expr::Literal(spec::Literal::Utf8 { value: Some(value) })
 }
 
+const DELTA_FORMAT: &str = "delta";
+const RESTORE_PROCEDURE: &str = "restore";
+
+// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaAnalysis.scala#L527-L533
+pub fn omit_schema_on_empty_result(command: &spec::CommandPlan) -> bool {
+    match &command.node {
+        spec::CommandNode::WithRelations { root, .. } => omit_schema_on_empty_result(root),
+        spec::CommandNode::CallTableProcedure {
+            format, procedure, ..
+        } => format == DELTA_FORMAT && procedure == RESTORE_PROCEDURE,
+        _ => false,
+    }
+}
+
 fn delta_table_procedure(
     procedure: &str,
     target: Either<
@@ -3083,7 +3133,7 @@ fn delta_table_procedure(
     };
     Ok(spec::Plan::Command(spec::CommandPlan::new(
         spec::CommandNode::CallTableProcedure {
-            format: "delta".to_string(),
+            format: DELTA_FORMAT.to_string(),
             procedure: procedure.to_string(),
             target,
             arguments,

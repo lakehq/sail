@@ -8,8 +8,8 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
-    ArrayType, ColumnMappingMode, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField,
-    StructType,
+    ArrayType, ColumnMappingMode, ColumnMetadataKey, DataType, MapType, Metadata, MetadataValue,
+    StructField, StructType,
 };
 
 const COLUMN_MAPPING_METADATA_PREFIX: &str = "delta.columnMapping.";
@@ -184,6 +184,26 @@ impl ColumnMappingBase {
 
 const COLUMN_MAPPING_MODE_KEY: &str = "delta.columnMapping.mode";
 const MAX_COLUMN_ID_KEY: &str = "delta.columnMapping.maxColumnId";
+
+/// A restored or replaced schema must not reuse IDs allocated in newer table versions.
+pub(crate) fn retain_column_mapping_max_id(incoming: Metadata, current: &Metadata) -> Metadata {
+    let max_id = |metadata: &Metadata| {
+        metadata
+            .configuration()
+            .get(MAX_COLUMN_ID_KEY)
+            .and_then(|id| id.parse::<i64>().ok())
+            .unwrap_or_default()
+    };
+    let used = max_id(current);
+    if used <= max_id(&incoming)
+        || column_mapping_mode(incoming.configuration()) == ColumnMappingMode::None
+    {
+        return incoming;
+    }
+    let mut configuration = incoming.configuration().clone();
+    configuration.insert(MAX_COLUMN_ID_KEY.to_string(), used.to_string());
+    incoming.with_configuration(configuration)
+}
 
 /// Returns the column mapping mode of a table configuration, which is no column mapping
 /// if the configuration has no valid mode.

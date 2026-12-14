@@ -297,6 +297,94 @@ mod tests {
     }
 
     #[test]
+    fn test_restore_statement() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        for (sql, expected_target, expected_key, expected_value) in [
+            (
+                "RESTORE TABLE t TO VERSION AS OF 1",
+                LakehouseCommandTarget::Table(ObjectName::bare("t")),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(1) }),
+            ),
+            (
+                "RESTORE t TO VERSION AS OF 0",
+                LakehouseCommandTarget::Table(ObjectName::bare("t")),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(0) }),
+            ),
+            (
+                "RESTORE TABLE t VERSION AS OF 2",
+                LakehouseCommandTarget::Table(ObjectName::bare("t")),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(2) }),
+            ),
+            (
+                "RESTORE db.t VERSION AS OF 3",
+                LakehouseCommandTarget::Table(ObjectName::from(["db", "t"])),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(3) }),
+            ),
+            (
+                "RESTORE TABLE delta.`/tmp/delta_table` TO VERSION AS OF 0",
+                LakehouseCommandTarget::Table(ObjectName::from(["delta", "/tmp/delta_table"])),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(0) }),
+            ),
+            (
+                "RESTORE '/tmp/delta_table' TO TIMESTAMP AS OF '2024-01-01 00:00:00'",
+                LakehouseCommandTarget::Path("/tmp/delta_table".to_string()),
+                "timestamp",
+                Expr::Literal(Literal::Utf8 {
+                    value: Some("2024-01-01 00:00:00".to_string()),
+                }),
+            ),
+            (
+                "RESTORE TABLE cat.db.t TO TIMESTAMP AS OF '2024-01-01'",
+                LakehouseCommandTarget::Table(ObjectName::from(["cat", "db", "t"])),
+                "timestamp",
+                Expr::Literal(Literal::Utf8 {
+                    value: Some("2024-01-01".to_string()),
+                }),
+            ),
+        ] {
+            let plan = from_ast_statement(parse_one_statement(sql)?)?;
+            assert_eq!(
+                plan,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".to_string(),
+                    procedure: "restore".to_string(),
+                    target: expected_target,
+                    arguments: vec![(expected_key.into(), expected_value)],
+                })),
+                "{sql}"
+            );
+        }
+
+        // Verify RESTORE remains a non-reserved keyword usable as an identifier.
+        let select = from_ast_statement(parse_one_statement("SELECT restore FROM restore")?)?;
+        assert!(matches!(select, Plan::Query(_)));
+
+        // Verify timestamp expression (e.g. current_timestamp() - INTERVAL 1 DAY) parses.
+        let expr_restore = from_ast_statement(parse_one_statement(
+            "RESTORE TABLE t TO TIMESTAMP AS OF current_timestamp() - INTERVAL 1 DAY",
+        )?)?;
+        assert!(matches!(
+            expr_restore,
+            Plan::Command(CommandPlan {
+                node: CommandNode::CallTableProcedure { ref procedure, ref arguments, .. },
+                ..
+            }) if procedure == "restore" && arguments.len() == 1 && arguments[0].0.as_ref() == "timestamp"
+        ));
+
+        Ok(())
+    }
+
+    #[test]
     fn test_optimize_predicate_preserves_semantics() -> SqlResult<()> {
         use sail_common::spec;
 

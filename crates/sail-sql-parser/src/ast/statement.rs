@@ -26,10 +26,10 @@ use crate::ast::keywords::{
     Lazy, Like, Limit, Lines, Lite, Load, Local, Location, Map, Matched, Merge, Name, Namespace,
     Namespaces, No, Noscan, Not, Null, On, Optimize, Options, Or, Outputformat, Overwrite,
     Partition, Partitioned, Partitions, Properties, Purge, Recover, Refresh, Rename, Replace,
-    Reset, Restrict, Retain, Row, Run, Schema, Schemas, Serde, Serdeproperties, Set, Shallow, Show,
-    Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target, Tblproperties, Temp,
-    Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset, Update, Use, User,
-    Using, Vacuum, Values, Verbose, View, Views, When, With, Zone, Zorder,
+    Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas, Serde, Serdeproperties, Set,
+    Shallow, Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target,
+    Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset,
+    Update, Use, User, Using, Vacuum, Values, Verbose, View, Views, When, With, Zone, Zorder,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -38,7 +38,7 @@ use crate::ast::operator::{
     LessThan, LessThanEquals, LessThanGreaterThan, Minus, NotEquals, Percent, Plus,
     RightParenthesis, Semicolon, Slash, Spaceship, Tilde, TripleGreaterThan, VerticalBar,
 };
-use crate::ast::query::{AliasClause, IdentList, Query, WhereClause, WithClause};
+use crate::ast::query::{AliasClause, IdentList, Query, TemporalClause, WhereClause, WithClause};
 use crate::combinator::{boxed, compose, sequence, unit};
 use crate::common::Sequence;
 use crate::options::ParserOptions;
@@ -81,6 +81,14 @@ pub enum Statement {
         vacuum: Vacuum,
         target: Either<StringLiteral, ObjectName>,
         clauses: Vec<VacuumClause>,
+    },
+    Restore {
+        restore: Restore,
+        table: Option<Table>,
+        target: Either<StringLiteral, ObjectName>,
+        to: Option<To>,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        temporal: TemporalClause,
     },
     ConvertToDelta {
         convert: Convert,
