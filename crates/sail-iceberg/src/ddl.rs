@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
-use object_store::{PutMode, PutOptions};
 use sail_catalog::lakehouse::{
     LakehouseCapability, PublishIcebergTableMode, PublishIcebergTableRequest,
 };
@@ -16,14 +15,18 @@ use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
 
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::datasource::type_converter::arrow_field_to_iceberg;
+use crate::io::StoreContext;
 use crate::lake_source::{IcebergLakeSource, metadata_location_from_properties};
-use crate::operations::metadata_commit::{PreviousMetadataFile, previous_metadata_log_entry};
+use crate::operations::metadata_commit::{
+    MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
+    previous_metadata_log_entry,
+};
 use crate::spec::{
     FormatVersion, Literal, NestedField, PrimitiveType, Schema, TableMetadata, Type,
 };
 use crate::table::metadata_loader::{
-    encode_metadata_file, load_metadata_file_bytes, metadata_file_extension_from_properties,
-    metadata_file_version_from_path, metadata_location_to_object_path_string,
+    load_metadata_file_bytes, metadata_file_version_from_path,
+    metadata_location_to_object_path_string,
 };
 
 pub(crate) async fn alter_catalog_table(
@@ -79,29 +82,21 @@ pub(crate) async fn alter_catalog_table(
     metadata.metadata_log.push(previous_entry);
     metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     let version = metadata_file_version_from_path(&previous).unwrap_or(0) + 1;
-    let extension = metadata_file_extension_from_properties(&metadata.properties)?;
-    let next = table_url
-        .join(&format!(
-            "metadata/{version:05}-{}{extension}",
-            uuid::Uuid::new_v4()
-        ))
-        .map_err(|error| DataFusionError::External(Box::new(error)))?
-        .to_string();
-    let json = metadata
-        .to_json()
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let bytes = encode_metadata_file(&next, &json)
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    store
-        .put_opts(
-            &object_store::path::Path::from(metadata_location_to_object_path_string(&next)?),
-            bytes.into(),
-            PutOptions {
-                mode: PutMode::Create,
-                ..Default::default()
+    let store_ctx = StoreContext::new(store, &table_url)?.with_runtime(ctx.try_runtime_handle());
+    let publication =
+        MetadataFileCommit::prepare(&table_url, &metadata, version, MetadataFileStyle::Unique)?;
+    if publication.write(&store_ctx).await? != MetadataWriteOutcome::Written {
+        return Err(DataFusionError::External(Box::new(
+            object_store::Error::AlreadyExists {
+                path: publication.path().to_string(),
+                source: std::io::Error::other(
+                    "generated metadata path already exists with different bytes",
+                )
+                .into(),
             },
-        )
-        .await?;
+        )));
+    }
+    let next = publication.location().to_string();
     // Leave the file on an ambiguous failure: the catalog may already have published it.
     if let Some(display) = display {
         manager
@@ -1115,6 +1110,241 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn setup_catalog_alter_fixture(
+        fault: crate::io::test_store::PutFault,
+    ) -> std::result::Result<
+        (
+            url::Url,
+            String,
+            Arc<crate::io::test_store::TestStore>,
+            Arc<CatalogManager>,
+            Arc<TaskContext>,
+            LakehouseExecutionContext,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        use std::collections::HashMap;
+
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::ObjectStoreExt;
+        use sail_catalog::manager::CatalogManagerOptions;
+        use sail_catalog::provider::{
+            CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+            Namespace,
+        };
+        use sail_catalog_memory::MemoryCatalogProvider;
+        use sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY;
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, LakehouseAuthority, LakehouseFormat,
+            LakehouseOperation, ScanAuthority,
+        };
+
+        let url = url::Url::parse("memory:///ddl-412-test/")?;
+        let mut test_store =
+            crate::io::test_store::TestStore::new(Arc::new(object_store::memory::InMemory::new()));
+        test_store.fault = Some(("00002-".into(), fault));
+        let test_store = Arc::new(test_store);
+        let store_ctx = StoreContext::new(test_store.inner.clone(), &url)?;
+        let initial_file = "metadata/00001-initial.metadata.json";
+        let initial_location = url.join(initial_file)?.to_string();
+        let initial_metadata = TableMetadata {
+            format_version: FormatVersion::V2,
+            table_uuid: Some(uuid::Uuid::new_v4()),
+            location: url.as_str().trim_end_matches('/').to_string(),
+            last_sequence_number: 0,
+            last_updated_ms: 1,
+            last_column_id: 1,
+            schemas: vec![
+                Schema::builder()
+                    .with_fields([Arc::new(NestedField::required(
+                        1,
+                        "id",
+                        Type::Primitive(PrimitiveType::Long),
+                    ))])
+                    .build()?,
+            ],
+            current_schema_id: 0,
+            partition_specs: vec![crate::spec::PartitionSpec::unpartitioned_spec()],
+            default_spec_id: 0,
+            last_partition_id: crate::spec::PartitionSpec::unpartitioned_spec()
+                .last_assigned_field_id(),
+            properties: HashMap::new(),
+            current_snapshot_id: None,
+            next_row_id: None,
+            encryption_keys: vec![],
+            snapshots: vec![],
+            snapshot_log: vec![],
+            metadata_log: vec![],
+            sort_orders: vec![],
+            default_sort_order_id: None,
+            refs: HashMap::new(),
+            statistics: vec![],
+            partition_statistics: vec![],
+        };
+        store_ctx
+            .prefixed
+            .put(
+                &object_store::path::Path::from(initial_file),
+                bytes::Bytes::from(initial_metadata.to_json()?).into(),
+            )
+            .await?;
+
+        let namespace = Namespace::try_from(vec!["default".to_string()])?;
+        let provider = Arc::new(MemoryCatalogProvider::new(
+            "memory".into(),
+            namespace.clone(),
+            None,
+        ));
+        provider
+            .create_table(
+                &namespace,
+                "items",
+                CreateTableOptions {
+                    columns: vec![CreateTableColumnOptions {
+                        metadata: Default::default(),
+                        name: "id".into(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                    }],
+                    comment: None,
+                    constraints: vec![],
+                    location: Some(url.to_string()),
+                    format: "iceberg".into(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: CreateTableMode::Create,
+                    properties: vec![
+                        ("table_type".into(), "ICEBERG".into()),
+                        (
+                            METADATA_LOCATION_UNDERSCORE_KEY.into(),
+                            initial_location.clone(),
+                        ),
+                    ],
+                    is_external: true,
+                    is_write_precondition: false,
+                },
+            )
+            .await?;
+        let manager = Arc::new(CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([("memory".into(), provider as Arc<dyn CatalogProvider>)]),
+            default_catalog: "memory".into(),
+            default_database: vec!["default".into()],
+            global_temporary_database: vec!["global_temp".into()],
+        })?);
+        let session = SessionContext::new_with_config(
+            SessionConfig::new().with_extension(Arc::clone(&manager)),
+        );
+        session
+            .runtime_env()
+            .register_object_store(&url, test_store.clone());
+        let mut context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("memory".into()),
+            vec!["memory".into(), "default".into(), "items".into()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(url.to_string()),
+            },
+            LakehouseOperation::Alter,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::PathManaged,
+            ScanAuthority::ClientLakeSource,
+        );
+        context.commit = CommitAuthority::IcebergMetadataLocationCas;
+        Ok((
+            url,
+            initial_location,
+            test_store,
+            manager,
+            session.task_ctx(),
+            context,
+        ))
+    }
+
+    #[tokio::test]
+    async fn alter_catalog_table_reconciles_put_then_already_exists_without_deleting()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (url, initial_location, test_store, manager, task_ctx, context) =
+            setup_catalog_alter_fixture(crate::io::test_store::PutFault::PutThenAlreadyExists)
+                .await?;
+
+        alter_catalog_table(
+            &task_ctx,
+            url.as_str(),
+            &LakeSourceAlterTableOperation::SetTableProperties {
+                changes: vec![("custom.prop".into(), Some("updated".into()))],
+                if_exists: false,
+            },
+            &context,
+        )
+        .await?;
+
+        assert!(
+            test_store
+                .deletes
+                .lock()
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        let status = manager.get_table(context.catalog_table()).await?;
+        let TableKind::Table { properties, .. } = status.kind else {
+            return Err("expected catalog table".into());
+        };
+        let next_location = metadata_location_from_properties(&properties)
+            .ok_or("missing updated metadata location")?;
+        assert_ne!(next_location, initial_location);
+        assert!(next_location.contains("metadata/00002-"));
+
+        let next_path = metadata_location_to_object_path_string(&next_location)?;
+        let bytes = load_metadata_file_bytes(&test_store.inner, &next_path).await?;
+        let updated = TableMetadata::from_json(&bytes)?;
+        assert_eq!(
+            updated.properties.get("custom.prop").map(String::as_str),
+            Some("updated")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_catalog_table_unreadable_put_does_not_delete_or_advance_catalog()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (url, initial_location, test_store, manager, task_ctx, context) =
+            setup_catalog_alter_fixture(crate::io::test_store::PutFault::LostAckUnreadable).await?;
+
+        let result = alter_catalog_table(
+            &task_ctx,
+            url.as_str(),
+            &LakeSourceAlterTableOperation::SetTableProperties {
+                changes: vec![("custom.prop".into(), Some("updated".into()))],
+                if_exists: false,
+            },
+            &context,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(
+            test_store
+                .deletes
+                .lock()
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        let status = manager.get_table(context.catalog_table()).await?;
+        let TableKind::Table { properties, .. } = status.kind else {
+            return Err("expected catalog table".into());
+        };
+        assert_eq!(
+            metadata_location_from_properties(&properties),
+            Some(initial_location)
+        );
         Ok(())
     }
 }

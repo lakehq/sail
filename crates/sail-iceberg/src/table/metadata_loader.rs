@@ -177,12 +177,6 @@ pub(crate) fn encode_metadata_file(path: &str, data: &[u8]) -> io::Result<Vec<u8
     }
 }
 
-pub(crate) fn metadata_file_extension_from_properties(
-    properties: &HashMap<String, String>,
-) -> Result<&'static str> {
-    Ok(MetadataFileCodec::from_properties(properties)?.file_extension())
-}
-
 /// Writes the non-authoritative Iceberg metadata version hint.
 ///
 /// This is best-effort: failures are logged because the hint is only an optional
@@ -393,8 +387,8 @@ mod tests {
 
     use super::{
         MetadataFileCodec, MetadataFileName, decode_metadata_file, encode_metadata_file,
-        find_latest_metadata_file, metadata_file_extension_from_properties,
-        metadata_location_to_object_path, parse_metadata_file_name, table_metadata_location,
+        find_latest_metadata_file, metadata_location_to_object_path, parse_metadata_file_name,
+        table_metadata_location,
     };
 
     #[test]
@@ -529,7 +523,9 @@ mod tests {
     #[expect(clippy::unwrap_used)]
     fn chooses_metadata_file_extension_from_properties() {
         assert_eq!(
-            metadata_file_extension_from_properties(&HashMap::new()).unwrap(),
+            MetadataFileCodec::from_properties(&HashMap::new())
+                .unwrap()
+                .file_extension(),
             ".metadata.json"
         );
 
@@ -539,7 +535,9 @@ mod tests {
             "gzip".to_string(),
         );
         assert_eq!(
-            metadata_file_extension_from_properties(&properties).unwrap(),
+            MetadataFileCodec::from_properties(&properties)
+                .unwrap()
+                .file_extension(),
             ".gz.metadata.json"
         );
 
@@ -547,7 +545,7 @@ mod tests {
             "write.metadata.compression-codec".to_string(),
             "zstd".to_string(),
         );
-        assert!(metadata_file_extension_from_properties(&properties).is_err());
+        assert!(MetadataFileCodec::from_properties(&properties).is_err());
     }
 
     #[tokio::test]

@@ -56,6 +56,7 @@ pub(crate) enum PutFault {
     LostAckUnreadable,
     Pause,
     PauseAfterWrite,
+    PutThenAlreadyExists,
 }
 
 #[derive(Debug)]
@@ -150,15 +151,23 @@ impl ObjectStore for TestStore {
             }
             _ => {}
         }
-        let result = self.inner.put_opts(location, payload, opts).await?;
+        let result = self
+            .inner
+            .put_opts(location, payload.clone(), opts.clone())
+            .await?;
         if matches!(fault, Some(PutFault::PauseAfterWrite)) {
             self.paused.notify_one();
             self.resume.notified().await;
         }
-        if matches!(fault, Some(PutFault::LostAck | PutFault::LostAckUnreadable)) {
-            return Err(injected_error("injected lost acknowledgement"));
+        match fault {
+            Some(PutFault::LostAck | PutFault::LostAckUnreadable) => {
+                Err(injected_error("injected lost acknowledgement"))
+            }
+            Some(PutFault::PutThenAlreadyExists) => {
+                self.inner.put_opts(location, payload, opts).await
+            }
+            _ => Ok(result),
         }
-        Ok(result)
     }
 
     async fn put_multipart_opts(

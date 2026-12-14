@@ -2929,4 +2929,1109 @@ mod tests {
                 .expect("successfully committed task file");
         });
     }
+
+    #[derive(Clone, Copy)]
+    enum UnreadableGetKind {
+        IoError,
+        NotFound,
+    }
+
+    enum CommitFaultKind {
+        PutThenAlreadyExists,
+        CompeteWith(Vec<(Path, Bytes)>),
+        AlreadyExistsUnreadable {
+            write_first: bool,
+            read_kind: UnreadableGetKind,
+        },
+    }
+
+    struct CommitFaultStore {
+        memory_store: Arc<object_store::memory::InMemory>,
+        target_suffix: String,
+        fault: Mutex<Option<CommitFaultKind>>,
+        deletes: Arc<Mutex<Vec<Path>>>,
+        puts: Mutex<Vec<Path>>,
+        gets: Mutex<Vec<Path>>,
+    }
+
+    impl CommitFaultStore {
+        fn new(
+            memory_store: Arc<object_store::memory::InMemory>,
+            target_suffix: impl Into<String>,
+            fault: CommitFaultKind,
+        ) -> Self {
+            Self {
+                memory_store,
+                target_suffix: target_suffix.into(),
+                fault: Mutex::new(Some(fault)),
+                deletes: Arc::new(Mutex::new(Vec::new())),
+                puts: Mutex::new(Vec::new()),
+                gets: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn deletes(&self) -> Vec<Path> {
+            self.deletes.lock().expect("deletes lock").clone()
+        }
+
+        fn gets(&self) -> Vec<Path> {
+            self.gets.lock().expect("gets lock").clone()
+        }
+
+        fn puts(&self) -> Vec<Path> {
+            self.puts.lock().expect("puts lock").clone()
+        }
+    }
+
+    impl std::fmt::Debug for CommitFaultStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CommitFaultStore({})", self.target_suffix)
+        }
+    }
+
+    impl std::fmt::Display for CommitFaultStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CommitFaultStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CommitFaultStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.puts.lock().expect("puts lock").push(location.clone());
+            let fault = if location.as_ref().ends_with(&self.target_suffix) {
+                self.fault.lock().expect("fault lock").take()
+            } else {
+                None
+            };
+            if let Some(fault) = fault {
+                match fault {
+                    CommitFaultKind::PutThenAlreadyExists => {
+                        self.memory_store
+                            .put_opts(location, payload.clone(), opts.clone())
+                            .await?;
+                        // Simulate object_store retry after 503 seeing 412 / AlreadyExists.
+                        return self.memory_store.put_opts(location, payload, opts).await;
+                    }
+                    CommitFaultKind::CompeteWith(competitor_objects) => {
+                        for (path, bytes) in competitor_objects {
+                            self.memory_store
+                                .put(&path, PutPayload::from(bytes))
+                                .await?;
+                        }
+                        return self.memory_store.put_opts(location, payload, opts).await;
+                    }
+                    CommitFaultKind::AlreadyExistsUnreadable {
+                        write_first,
+                        read_kind,
+                    } => {
+                        if write_first {
+                            self.memory_store.put_opts(location, payload, opts).await?;
+                        }
+                        *self.fault.lock().expect("fault lock") =
+                            Some(CommitFaultKind::AlreadyExistsUnreadable {
+                                write_first: false,
+                                read_kind,
+                            });
+                        return Err(object_store::Error::AlreadyExists {
+                            path: location.to_string(),
+                            source: Box::new(std::io::Error::other(
+                                "injected 412 AlreadyExists on retry",
+                            )),
+                        });
+                    }
+                }
+            }
+            self.memory_store.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.memory_store.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.gets.lock().expect("gets lock").push(location.clone());
+            let unreadable = if location.as_ref().ends_with(&self.target_suffix) {
+                match &*self.fault.lock().expect("fault lock") {
+                    Some(CommitFaultKind::AlreadyExistsUnreadable { read_kind, .. }) => {
+                        Some(*read_kind)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(read_kind) = unreadable {
+                return match read_kind {
+                    UnreadableGetKind::IoError => Err(object_store::Error::Generic {
+                        store: "CommitFaultStore",
+                        source: Box::new(std::io::Error::other("503 while reading back metadata")),
+                    }),
+                    UnreadableGetKind::NotFound => Err(object_store::Error::NotFound {
+                        path: location.to_string(),
+                        source: Box::new(std::io::Error::other("404 while reading back metadata")),
+                    }),
+                };
+            }
+            self.memory_store.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.memory_store.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            let inner = Arc::clone(&self.memory_store);
+            let deletes = Arc::clone(&self.deletes);
+            let tracked = locations.map(move |res| {
+                if let Ok(path) = &res {
+                    deletes.lock().expect("deletes lock").push(path.clone());
+                }
+                res
+            });
+            inner.delete_stream(Box::pin(tracked))
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.memory_store.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.memory_store.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.memory_store.copy_opts(from, to, options).await
+        }
+    }
+
+    async fn write_test_parquet_file(
+        store_ctx: &StoreContext,
+        table_url: &Url,
+        rel_path: &str,
+        values: Vec<i64>,
+    ) -> DataFile {
+        use parquet::arrow::ArrowWriter;
+
+        let field = Field::new("id", DataType::Int64, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "1".into())]));
+        let arrow_schema = Arc::new(Schema::new(vec![field]));
+        let count = values.len() as u64;
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![Arc::new(Int64Array::from(values))],
+        )
+        .expect("record batch");
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), arrow_schema, None).expect("parquet writer");
+        writer.write(&batch).expect("write batch");
+        let parquet_bytes = writer.into_inner().expect("parquet bytes");
+        let file_size = parquet_bytes.len() as u64;
+        store_ctx
+            .prefixed
+            .put(&Path::from(rel_path), Bytes::from(parquet_bytes).into())
+            .await
+            .expect("put parquet file");
+        let mut file = partitioned_data_file(&format!("{table_url}{rel_path}"), 0, 0);
+        file.partition.clear();
+        file.record_count = count;
+        file.file_size_in_bytes = file_size;
+        file
+    }
+
+    fn make_fast_append_exec(
+        table_url: &Url,
+        data_file: DataFile,
+        expected_snapshot_id: Option<Option<i64>>,
+    ) -> IcebergCommitExec {
+        let action_schema = iceberg_action_schema().expect("action schema");
+        let actions = datafusion::arrow::compute::concat_batches(
+            &action_schema,
+            &[
+                encode_add_data_files(vec![data_file]).expect("add action"),
+                encode_commit_meta(CommitMeta {
+                    table_uri: table_url.to_string(),
+                    row_count: 1,
+                    table_properties: vec![("format-version".to_string(), "2".to_string())],
+                    ..Default::default()
+                })
+                .expect("commit meta"),
+            ],
+        )
+        .expect("concat batches");
+        let input = MemorySourceConfig::try_new_exec(&[vec![actions]], action_schema, None)
+            .expect("memory source");
+        IcebergCommitExec::new(
+            input,
+            table_url.clone(),
+            None,
+            SnapshotUpdateKind::FastAppend,
+        )
+        .with_expected_snapshot_id(expected_snapshot_id)
+    }
+
+    async fn setup_two_version_table(
+        table_url: &Url,
+        memory: &Arc<object_store::memory::InMemory>,
+    ) -> (StoreContext, i64) {
+        let store: Arc<dyn ObjectStore> = memory.clone();
+        let store_ctx = StoreContext::new(store.clone(), table_url).expect("store context");
+        let iceberg_schema = IcebergSchema::builder()
+            .with_fields([Arc::new(NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Long),
+            ))])
+            .build()
+            .expect("schema");
+        crate::operations::bootstrap::bootstrap_empty_table_metadata(
+            table_url,
+            &store_ctx,
+            iceberg_schema,
+            PartitionSpec::unpartitioned_spec(),
+            &[("format-version".to_string(), "2".to_string())],
+            NewTableMetadataStyle::Hadoop,
+        )
+        .await
+        .expect("bootstrap empty table");
+        let file1 =
+            write_test_parquet_file(&store_ctx, table_url, "data/file1.parquet", vec![1]).await;
+        let ctx = SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(table_url, memory.clone());
+        make_fast_append_exec(table_url, file1, Some(None))
+            .execute(0, ctx.task_ctx())
+            .expect("v2 commit stream")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("v2 commit");
+        let location = crate::table::find_latest_metadata_file(&store, table_url)
+            .await
+            .expect("v2 metadata path");
+        assert!(location.ends_with("metadata/v2.metadata.json"));
+        let bytes = load_metadata_file_bytes(&store, &location)
+            .await
+            .expect("v2 bytes");
+        let meta = TableMetadata::from_json(&bytes).expect("v2 metadata");
+        let snap1 = meta.current_snapshot().expect("v2 snapshot").snapshot_id();
+        (store_ctx, snap1)
+    }
+
+    #[tokio::test]
+    async fn retried_already_exists_with_own_metadata_succeeds_without_deleting_snapshot_files() {
+        let table_url = Url::parse("file:///tmp/issue-2735-self-412/").expect("table URL");
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        let (store_ctx, snap1) = setup_two_version_table(&table_url, &memory).await;
+        let file2 =
+            write_test_parquet_file(&store_ctx, &table_url, "data/file2.parquet", vec![2]).await;
+
+        let fault_store = Arc::new(CommitFaultStore::new(
+            Arc::clone(&memory),
+            "metadata/v3.metadata.json",
+            CommitFaultKind::PutThenAlreadyExists,
+        ));
+        let context = SessionContext::new();
+        context.runtime_env().register_object_store(
+            &Url::parse("file:///").expect("root URL"),
+            fault_store.clone(),
+        );
+
+        let batches = make_fast_append_exec(&table_url, file2, Some(Some(snap1)))
+            .execute(0, context.task_ctx())
+            .expect("v3 commit stream")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("v3 commit should reconcile AlreadyExists via exact readback");
+        assert_eq!(batches[0].num_rows(), 1);
+        assert!(
+            fault_store.deletes().is_empty(),
+            "reconciled self-write must not delete manifest list, manifests, metadata, or data files"
+        );
+        assert!(
+            fault_store
+                .gets()
+                .iter()
+                .any(|path| path.as_ref().ends_with("metadata/v3.metadata.json")),
+            "AlreadyExists must trigger metadata readback"
+        );
+        assert_eq!(
+            fault_store
+                .puts()
+                .iter()
+                .filter(|path| path.as_ref().ends_with("metadata/v3.metadata.json"))
+                .count(),
+            1
+        );
+
+        let reader: Arc<dyn ObjectStore> = memory;
+        let latest = crate::table::find_latest_metadata_file(&reader, &table_url)
+            .await
+            .expect("latest metadata");
+        assert!(latest.ends_with("metadata/v3.metadata.json"));
+        let v3_bytes = load_metadata_file_bytes(&reader, &latest)
+            .await
+            .expect("load v3");
+        let v3_meta = TableMetadata::from_json(&v3_bytes).expect("parse v3");
+        assert_eq!(v3_meta.snapshots.len(), 2);
+
+        let current_snap = v3_meta.current_snapshot().expect("v3 current snapshot");
+        let list = load_manifest_list(&store_ctx, current_snap.manifest_list())
+            .await
+            .expect("v3 manifest list must remain intact");
+        assert_eq!(list.entries().len(), 2);
+        for entry in list.entries() {
+            load_manifest(&store_ctx, &entry.manifest_path)
+                .await
+                .expect("manifest must remain intact");
+        }
+        let live_entries =
+            crate::table::files::collect_live_entries(&store_ctx, &v3_meta, 1, |e| Ok(Some(e)))
+                .await
+                .expect("live entries across snapshots");
+        let mut live_paths = live_entries
+            .into_iter()
+            .map(|e| e.data_file.file_path)
+            .collect::<Vec<_>>();
+        live_paths.sort();
+        assert_eq!(
+            live_paths,
+            vec![
+                format!("{table_url}data/file1.parquet"),
+                format!("{table_url}data/file2.parquet"),
+            ]
+        );
+        store_ctx
+            .prefixed
+            .head(&Path::from("data/file1.parquet"))
+            .await
+            .expect("file1 intact");
+        store_ctx
+            .prefixed
+            .head(&Path::from("data/file2.parquet"))
+            .await
+            .expect("file2 intact");
+    }
+
+    #[tokio::test]
+    async fn real_already_exists_conflict_cleans_only_own_manifests_and_retries() {
+        let table_url = Url::parse("file:///tmp/issue-2735-other-writer-412/").expect("table URL");
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        let (store_ctx, snap1) = setup_two_version_table(&table_url, &memory).await;
+
+        // Prepare a genuine competing v3.metadata.json commit (with its own manifest, manifest list, and data file)
+        // in memory without placing it in `memory` yet, then inject it when our writer attempts v3 PUT.
+        let staging_mem = Arc::new(object_store::memory::InMemory::new());
+        let (staging_ctx, _) = {
+            for obj in memory
+                .list(None)
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list")
+            {
+                let bytes = memory
+                    .get(&obj.location)
+                    .await
+                    .expect("get")
+                    .bytes()
+                    .await
+                    .expect("bytes");
+                staging_mem
+                    .put(&obj.location, PutPayload::from(bytes))
+                    .await
+                    .expect("seed staging");
+            }
+            let staging_ctx =
+                StoreContext::new(staging_mem.clone(), &table_url).expect("staging ctx");
+            let comp_file = write_test_parquet_file(
+                &staging_ctx,
+                &table_url,
+                "data/competitor.parquet",
+                vec![99],
+            )
+            .await;
+            let comp_session = SessionContext::new();
+            comp_session.runtime_env().register_object_store(
+                &Url::parse("file:///").expect("root URL"),
+                staging_mem.clone(),
+            );
+            make_fast_append_exec(&table_url, comp_file, Some(Some(snap1)))
+                .execute(0, comp_session.task_ctx())
+                .expect("competitor v3 stream")
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("competitor v3 commit");
+            (staging_ctx, ())
+        };
+        let _ = staging_ctx;
+        let existing_keys: HashSet<Path> = memory
+            .list(None)
+            .map_ok(|m| m.location)
+            .try_collect()
+            .await
+            .expect("existing keys");
+        let mut competitor_objects = Vec::new();
+        for obj in staging_mem
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list staging")
+        {
+            if !existing_keys.contains(&obj.location) {
+                let bytes = staging_mem
+                    .get(&obj.location)
+                    .await
+                    .expect("get comp obj")
+                    .bytes()
+                    .await
+                    .expect("comp bytes");
+                competitor_objects.push((obj.location, bytes));
+            }
+        }
+        assert!(
+            competitor_objects
+                .iter()
+                .any(|(p, _)| p.as_ref().ends_with("metadata/v3.metadata.json"))
+        );
+
+        let our_file =
+            write_test_parquet_file(&store_ctx, &table_url, "data/ours.parquet", vec![42]).await;
+        let fault_store = Arc::new(CommitFaultStore::new(
+            Arc::clone(&memory),
+            "metadata/v3.metadata.json",
+            CommitFaultKind::CompeteWith(competitor_objects),
+        ));
+        let context = SessionContext::new();
+        context.runtime_env().register_object_store(
+            &Url::parse("file:///").expect("root URL"),
+            fault_store.clone(),
+        );
+
+        let batches = make_fast_append_exec(&table_url, our_file, None)
+            .execute(0, context.task_ctx())
+            .expect("writer retry stream")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("real conflict should clean own uncommitted manifests and commit v4");
+        assert_eq!(batches[0].num_rows(), 1);
+
+        let deletes = fault_store.deletes();
+        assert!(
+            !deletes.is_empty(),
+            "conflicted attempt must clean up its own uncommitted manifest/manifest-list"
+        );
+        assert!(
+            deletes.iter().all(|path| path.as_ref().ends_with(".avro")),
+            "conflict cleanup may only delete this attempt's .avro artifacts, got {deletes:?}"
+        );
+
+        let reader: Arc<dyn ObjectStore> = memory;
+        let latest = crate::table::find_latest_metadata_file(&reader, &table_url)
+            .await
+            .expect("latest metadata");
+        assert!(latest.ends_with("metadata/v4.metadata.json"));
+        let v4_bytes = load_metadata_file_bytes(&reader, &latest)
+            .await
+            .expect("load v4");
+        let v4_meta = TableMetadata::from_json(&v4_bytes).expect("parse v4");
+        assert_eq!(v4_meta.snapshots.len(), 3);
+
+        let live_entries =
+            crate::table::files::collect_live_entries(&store_ctx, &v4_meta, 1, |e| Ok(Some(e)))
+                .await
+                .expect("live entries after retry");
+        let mut live_paths = live_entries
+            .into_iter()
+            .map(|e| e.data_file.file_path)
+            .collect::<Vec<_>>();
+        live_paths.sort();
+        assert_eq!(
+            live_paths,
+            vec![
+                format!("{table_url}data/competitor.parquet"),
+                format!("{table_url}data/file1.parquet"),
+                format!("{table_url}data/ours.parquet"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn already_exists_with_unreadable_metadata_fails_cleanly_without_deleting_files() {
+        for (write_first, read_kind) in [
+            (true, UnreadableGetKind::IoError),
+            (false, UnreadableGetKind::NotFound),
+        ] {
+            let table_url =
+                Url::parse("file:///tmp/issue-2735-unreadable-412/").expect("table URL");
+            let memory = Arc::new(object_store::memory::InMemory::new());
+            let (store_ctx, snap1) = setup_two_version_table(&table_url, &memory).await;
+            let file2 =
+                write_test_parquet_file(&store_ctx, &table_url, "data/file2.parquet", vec![2])
+                    .await;
+
+            let fault_store = Arc::new(CommitFaultStore::new(
+                Arc::clone(&memory),
+                "metadata/v3.metadata.json",
+                CommitFaultKind::AlreadyExistsUnreadable {
+                    write_first,
+                    read_kind,
+                },
+            ));
+            let context = SessionContext::new();
+            context.runtime_env().register_object_store(
+                &Url::parse("file:///").expect("root URL"),
+                fault_store.clone(),
+            );
+
+            let error = make_fast_append_exec(&table_url, file2, Some(Some(snap1)))
+                .execute(0, context.task_ctx())
+                .expect("stream")
+                .try_collect::<Vec<_>>()
+                .await
+                .expect_err(
+                    "unreadable metadata on AlreadyExists must fail with unknown commit state",
+                );
+            crate::io::test_store::assert_commit_retryability(&error, true);
+
+            tokio::task::yield_now().await;
+            assert!(
+                fault_store.deletes().is_empty(),
+                "unknown commit state must never delete manifest list, manifests, metadata, or data files"
+            );
+
+            // Both v2 metadata and the new snapshot/data artifacts remain intact on storage.
+            let reader: Arc<dyn ObjectStore> = memory.clone();
+            let v2_bytes =
+                load_metadata_file_bytes(&reader, &format!("{table_url}metadata/v2.metadata.json"))
+                    .await
+                    .expect("v2 metadata remains readable");
+            let v2_meta = TableMetadata::from_json(&v2_bytes).expect("parse v2");
+            let v2_live =
+                crate::table::files::collect_live_entries(&store_ctx, &v2_meta, 1, |e| Ok(Some(e)))
+                    .await
+                    .expect("v2 table remains readable");
+            assert_eq!(v2_live.len(), 1);
+            assert_eq!(
+                v2_live[0].data_file.file_path,
+                format!("{table_url}data/file1.parquet")
+            );
+            store_ctx
+                .prefixed
+                .head(&Path::from("data/file2.parquet"))
+                .await
+                .expect("file2 remains intact");
+            if write_first {
+                let v3_bytes = load_metadata_file_bytes(
+                    &reader,
+                    &format!("{table_url}metadata/v3.metadata.json"),
+                )
+                .await
+                .expect("persisted v3 remains intact");
+                let v3_meta = TableMetadata::from_json(&v3_bytes).expect("parse v3");
+                let v3_snap = v3_meta.current_snapshot().expect("v3 snapshot");
+                load_manifest_list(&store_ctx, v3_snap.manifest_list())
+                    .await
+                    .expect("v3 manifest list must remain intact");
+            }
+        }
+    }
+
+    struct MockHttpS3State {
+        objects: Mutex<HashMap<String, Bytes>>,
+        puts: Mutex<HashMap<String, usize>>,
+        gets: Mutex<HashMap<String, usize>>,
+        deletes: Mutex<Vec<String>>,
+        fault_injected: AtomicBool,
+    }
+
+    struct MockHttpS3Server {
+        state: Arc<MockHttpS3State>,
+        port: u16,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockHttpS3Server {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn percent_decode_str(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(byte) = u8::from_str_radix(&input[i + 1..i + 3], 16)
+            {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> std::io::Result<Option<(String, String, HashMap<String, String>, Bytes)>> {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = header_text.split("\r\n");
+        let request_line = lines.next().unwrap_or("");
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        let content_length = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_length {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = Bytes::copy_from_slice(&buf[body_start..body_start + content_length]);
+        Ok(Some((method, target, headers, body)))
+    }
+
+    async fn write_http_response(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        extra_headers: &[(&str, String)],
+        body: &[u8],
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let mut head = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in extra_headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes()).await;
+        if !body.is_empty() {
+            let _ = stream.write_all(body).await;
+        }
+        let _ = stream.flush().await;
+    }
+
+    async fn handle_mock_s3_connection(
+        mut stream: tokio::net::TcpStream,
+        state: Arc<MockHttpS3State>,
+    ) {
+        let Ok(Some((method, target, headers, body))) = read_http_request(&mut stream).await else {
+            return;
+        };
+        let (raw_path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
+        let decoded_path = percent_decode_str(raw_path);
+        let key = decoded_path
+            .strip_prefix("/test-bucket/")
+            .or_else(|| decoded_path.strip_prefix("/test-bucket"))
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_string();
+
+        if method == "GET" && raw_query.contains("list-type=2") {
+            let prefix = raw_query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("prefix="))
+                .map(percent_decode_str)
+                .unwrap_or_default();
+            let mut keys = {
+                let objects = state.objects.lock().expect("objects");
+                objects
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .map(|(k, v)| (k.clone(), v.len()))
+                    .collect::<Vec<_>>()
+            };
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut xml = String::from(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                 <Name>test-bucket</Name><IsTruncated>false</IsTruncated>",
+            );
+            for (k, size) in keys {
+                xml.push_str(&format!(
+                    "<Contents><Key>{k}</Key><LastModified>2025-01-01T00:00:00Z</LastModified>\
+                     <ETag>\"etag-{size}\"</ETag><Size>{size}</Size></Contents>"
+                ));
+            }
+            xml.push_str("</ListBucketResult>");
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                &[("Content-Type", "application/xml".into())],
+                xml.as_bytes(),
+            )
+            .await;
+            return;
+        }
+
+        if method == "POST" && raw_query.contains("delete") {
+            let body_str = String::from_utf8_lossy(&body);
+            let xml = {
+                let mut objects = state.objects.lock().expect("objects");
+                let mut deletes = state.deletes.lock().expect("deletes");
+                let mut deleted_xml = String::new();
+                let mut rest = body_str.as_ref();
+                while let Some(start) = rest.find("<Key>") {
+                    let after = &rest[start + 5..];
+                    if let Some(end) = after.find("</Key>") {
+                        let deleted_key = &after[..end];
+                        deletes.push(deleted_key.to_string());
+                        objects.remove(deleted_key);
+                        deleted_xml
+                            .push_str(&format!("<Deleted><Key>{deleted_key}</Key></Deleted>"));
+                        rest = &after[end + 6..];
+                    } else {
+                        break;
+                    }
+                }
+                format!(
+                    "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{deleted_xml}</DeleteResult>"
+                )
+            };
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                &[("Content-Type", "application/xml".into())],
+                xml.as_bytes(),
+            )
+            .await;
+            return;
+        }
+
+        if method == "DELETE" {
+            state.deletes.lock().expect("deletes").push(key.clone());
+            state.objects.lock().expect("objects").remove(&key);
+            write_http_response(&mut stream, "204 No Content", &[], b"").await;
+            return;
+        }
+
+        if method == "PUT" {
+            *state
+                .puts
+                .lock()
+                .expect("puts")
+                .entry(key.clone())
+                .or_default() += 1;
+            let if_none_match = headers.get("if-none-match").map(String::as_str);
+            let conflict = {
+                let mut objects = state.objects.lock().expect("objects");
+                if if_none_match == Some("*") && objects.contains_key(&key) {
+                    true
+                } else {
+                    objects.insert(key.clone(), body.clone());
+                    false
+                }
+            };
+            if conflict {
+                let err_xml = b"<Error><Code>PreconditionFailed</Code>\
+                                <Message>At least one pre-condition you specified did not hold</Message></Error>";
+                write_http_response(
+                    &mut stream,
+                    "412 Precondition Failed",
+                    &[("Content-Type", "application/xml".into())],
+                    err_xml,
+                )
+                .await;
+                return;
+            }
+            if key.ends_with("metadata/v3.metadata.json")
+                && !state.fault_injected.swap(true, Ordering::SeqCst)
+            {
+                let err_xml = b"<Error><Code>SlowDown</Code>\
+                                <Message>Please reduce your request rate.</Message></Error>";
+                write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    &[("Content-Type", "application/xml".into())],
+                    err_xml,
+                )
+                .await;
+                return;
+            }
+            let etag = format!("\"etag-{}\"", body.len());
+            write_http_response(&mut stream, "200 OK", &[("ETag", etag)], b"").await;
+            return;
+        }
+
+        if method == "GET" || method == "HEAD" {
+            if method == "GET" {
+                *state
+                    .gets
+                    .lock()
+                    .expect("gets")
+                    .entry(key.clone())
+                    .or_default() += 1;
+            }
+            let stored = state.objects.lock().expect("objects").get(&key).cloned();
+            let Some(data) = stored else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    &[("Content-Type", "application/xml".into())],
+                    b"<Error><Code>NoSuchKey</Code></Error>",
+                )
+                .await;
+                return;
+            };
+            let etag = format!("\"etag-{}\"", data.len());
+            if let Some(range_hdr) = headers.get("range").and_then(|v| v.strip_prefix("bytes="))
+                && let Some((start_s, end_s)) = range_hdr.split_once('-')
+                && let (Ok(start), Ok(end)) = (start_s.parse::<usize>(), end_s.parse::<usize>())
+                && start <= end
+                && end < data.len()
+            {
+                let slice = &data[start..=end];
+                let content_range = format!("bytes {start}-{end}/{}", data.len());
+                write_http_response(
+                    &mut stream,
+                    "206 Partial Content",
+                    &[
+                        ("ETag", etag),
+                        ("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT".into()),
+                        ("Content-Range", content_range),
+                    ],
+                    if method == "HEAD" { b"" } else { slice },
+                )
+                .await;
+                return;
+            }
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                &[
+                    ("ETag", etag),
+                    ("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT".into()),
+                ],
+                if method == "HEAD" { b"" } else { &data },
+            )
+            .await;
+            return;
+        }
+
+        write_http_response(&mut stream, "405 Method Not Allowed", &[], b"").await;
+    }
+
+    async fn start_mock_s3_server() -> MockHttpS3Server {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock S3 listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let state = Arc::new(MockHttpS3State {
+            objects: Mutex::new(HashMap::new()),
+            puts: Mutex::new(HashMap::new()),
+            gets: Mutex::new(HashMap::new()),
+            deletes: Mutex::new(Vec::new()),
+            fault_injected: AtomicBool::new(false),
+        });
+        let accept_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(handle_mock_s3_connection(stream, conn_state));
+            }
+        });
+        MockHttpS3Server { state, port, task }
+    }
+
+    #[tokio::test]
+    async fn s3_http_503_after_put_then_412_succeeds_without_deleting_snapshot_files() {
+        use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+        use object_store::{BackoffConfig, RetryConfig};
+
+        let server = start_mock_s3_server().await;
+        let s3 = Arc::new(
+            AmazonS3Builder::new()
+                .with_endpoint(format!("http://127.0.0.1:{}", server.port))
+                .with_bucket_name("test-bucket")
+                .with_region("us-east-1")
+                .with_allow_http(true)
+                .with_skip_signature(true)
+                .with_virtual_hosted_style_request(false)
+                .with_conditional_put(S3ConditionalPut::ETagMatch)
+                .with_retry(RetryConfig {
+                    backoff: BackoffConfig {
+                        init_backoff: std::time::Duration::from_millis(1),
+                        max_backoff: std::time::Duration::from_millis(5),
+                        base: 2.0,
+                    },
+                    max_retries: 3,
+                    retry_timeout: std::time::Duration::from_secs(10),
+                })
+                .build()
+                .expect("build AmazonS3 store"),
+        );
+        let s3_store: Arc<dyn ObjectStore> = s3;
+        let table_url = Url::parse("s3://test-bucket/warehouse/issue2735/").expect("table URL");
+        let store_ctx = StoreContext::new(s3_store.clone(), &table_url).expect("store context");
+
+        let iceberg_schema = IcebergSchema::builder()
+            .with_fields([Arc::new(NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Long),
+            ))])
+            .build()
+            .expect("schema");
+        crate::operations::bootstrap::bootstrap_empty_table_metadata(
+            &table_url,
+            &store_ctx,
+            iceberg_schema,
+            PartitionSpec::unpartitioned_spec(),
+            &[("format-version".to_string(), "2".to_string())],
+            NewTableMetadataStyle::Hadoop,
+        )
+        .await
+        .expect("bootstrap v1 over mock S3");
+
+        let context = SessionContext::new();
+        context
+            .runtime_env()
+            .register_object_store(&table_url, s3_store.clone());
+
+        let file1 =
+            write_test_parquet_file(&store_ctx, &table_url, "data/file1.parquet", vec![10]).await;
+        make_fast_append_exec(&table_url, file1, Some(None))
+            .execute(0, context.task_ctx())
+            .expect("v2 commit stream")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("v2 commit over mock S3");
+        let v2_bytes =
+            load_metadata_file_bytes(&s3_store, &format!("{table_url}metadata/v2.metadata.json"))
+                .await
+                .expect("v2 bytes");
+        let snap1 = TableMetadata::from_json(&v2_bytes)
+            .expect("v2 meta")
+            .current_snapshot()
+            .expect("v2 snap")
+            .snapshot_id();
+
+        let file2 =
+            write_test_parquet_file(&store_ctx, &table_url, "data/file2.parquet", vec![20]).await;
+        let batches = make_fast_append_exec(&table_url, file2, Some(Some(snap1)))
+            .execute(0, context.task_ctx())
+            .expect("v3 commit stream")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("503 after v3 PUT -> 412 retry -> GET verification must succeed");
+        assert_eq!(batches[0].num_rows(), 1);
+        assert!(server.state.fault_injected.load(Ordering::SeqCst));
+        assert_eq!(
+            server
+                .state
+                .puts
+                .lock()
+                .expect("puts")
+                .get("warehouse/issue2735/metadata/v3.metadata.json")
+                .copied(),
+            Some(2),
+            "object_store must retry v3 PUT once after 503 and hit 412"
+        );
+        assert!(
+            server
+                .state
+                .gets
+                .lock()
+                .expect("gets")
+                .get("warehouse/issue2735/metadata/v3.metadata.json")
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+            "MetadataFileCommit must read back v3 after 412 AlreadyExists"
+        );
+        assert!(
+            server.state.deletes.lock().expect("deletes").is_empty(),
+            "zero S3 DELETE requests may be issued"
+        );
+
+        let latest = crate::table::find_latest_metadata_file(&s3_store, &table_url)
+            .await
+            .expect("latest metadata over S3");
+        assert!(latest.ends_with("metadata/v3.metadata.json"));
+        let v3_bytes = load_metadata_file_bytes(&s3_store, &latest)
+            .await
+            .expect("load v3 over S3");
+        let v3_meta = TableMetadata::from_json(&v3_bytes).expect("parse v3");
+        let live =
+            crate::table::files::collect_live_entries(&store_ctx, &v3_meta, 1, |e| Ok(Some(e)))
+                .await
+                .expect("read live entries over S3 after v3 recovery");
+        let mut live_paths = live
+            .into_iter()
+            .map(|e| e.data_file.file_path)
+            .collect::<Vec<_>>();
+        live_paths.sort();
+        assert_eq!(
+            live_paths,
+            vec![
+                format!("{table_url}data/file1.parquet"),
+                format!("{table_url}data/file2.parquet"),
+            ]
+        );
+    }
 }
