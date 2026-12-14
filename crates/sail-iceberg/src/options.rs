@@ -103,6 +103,19 @@ impl ResolveOptions for r#gen::IcebergReadOptions {
     }
 }
 
+pub(crate) fn snapshot_selector(lowercase_key: &str) -> Option<&'static str> {
+    match lowercase_key {
+        "versionasof" | "version_as_of" => Some("versionAsOf"),
+        "snapshotid" | "snapshot_id" | "snapshot-id" => Some("snapshotId"),
+        "timestampasof" | "timestamp_as_of" => Some("timestampAsOf"),
+        "as-of-timestamp" => Some("as-of-timestamp"),
+        "ref" | "use_ref" | "iceberg.ref" => Some("ref"),
+        "branch" => Some("branch"),
+        "tag" => Some("tag"),
+        _ => None,
+    }
+}
+
 // Validate before merging so that contradictory aliases cannot overwrite one another.
 fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> {
     let mut selected: Option<(&str, &str)> = None;
@@ -111,14 +124,20 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
             continue;
         };
         for (key, value) in items {
-            let selector = match key.to_ascii_lowercase().as_str() {
-                "versionasof" | "version_as_of" => "versionAsOf",
-                "snapshotid" | "snapshot_id" | "snapshot-id" => "snapshotId",
-                "timestampasof" | "timestamp_as_of" => "timestampAsOf",
-                "ref" | "use_ref" | "iceberg.ref" => "ref",
-                "branch" => "branch",
-                "tag" => "tag",
-                _ => continue,
+            let lowercase_key = key.to_ascii_lowercase();
+            if matches!(lowercase_key.as_str(), "start-timestamp" | "end-timestamp") {
+                return Err(DataSourceError::InvalidOption {
+                    key: key.clone(),
+                    value: value.clone(),
+                    cause: Some(
+                        "Only changelog scans support 'start-timestamp' and 'end-timestamp'. \
+                         Use 'start-snapshot-id' and 'end-snapshot-id' for incremental scans"
+                            .to_string(),
+                    ),
+                });
+            }
+            let Some(selector) = snapshot_selector(&lowercase_key) else {
+                continue;
             };
             if value.trim().is_empty() {
                 return Err(DataSourceError::InvalidOption {
