@@ -54,12 +54,14 @@ impl ImportOutput {
     ) -> SourceScan {
         match self {
             Self::Snapshot(_) => SourceScan::Snapshot,
-            Self::Migrate {
-                drop_backup: true, ..
-            } => SourceScan::None,
             // HMS also returns a synthetic partition for unpartitioned tables.
             // Only tables with partition columns use the direct-file reader.
             _ if registered && columns.is_some_and(|names| !names.is_empty()) => SourceScan::Direct,
+            // A requested backup drop can fail after publication, leaving the
+            // original file reader active without the migration backup marker.
+            Self::Migrate {
+                drop_backup: true, ..
+            } => SourceScan::Recursive,
             Self::AddFiles(_) if columns.is_some() && !backup => SourceScan::Recursive,
             _ => SourceScan::HivePartitions,
         }
@@ -310,6 +312,9 @@ impl AddFiles {
                 let mut directories = vec![(prefix.clone(), true)];
                 let mut files = Vec::new();
                 while let Some((directory, selected)) = directories.pop() {
+                    // TODO: Check for dangling local symlinks that this listing skips.
+                    // Creating the metadata directory can make new manifests visible
+                    // through those links to readers of the source table.
                     let listing = source_store.list_with_delimiter(Some(&directory)).await?;
                     if selected {
                         // S3 can list a zero-byte directory marker as the prefix itself.
@@ -348,7 +353,7 @@ impl AddFiles {
                             && match scan {
                                 SourceScan::Snapshot | SourceScan::Recursive => true,
                                 SourceScan::HivePartitions => partition.is_some(),
-                                SourceScan::Direct | SourceScan::None => false,
+                                SourceScan::Direct => false,
                             }
                         {
                             let mut child_url = source_url.clone();

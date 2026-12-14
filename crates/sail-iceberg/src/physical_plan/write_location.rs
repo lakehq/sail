@@ -107,6 +107,14 @@ pub(crate) fn resolve_metadata_directory(
             "Iceberg write.metadata.path cannot contain a query or fragment".into(),
         ));
     }
+    // Joining the first manifest must yield a valid key even when the table
+    // itself is published in the default filesystem metadata directory.
+    if directory.scheme() != "file" {
+        let file = directory.join("manifest.avro").map_err(|error| {
+            DataFusionError::Plan(format!("Invalid Iceberg metadata directory: {error}"))
+        })?;
+        object_store::path::Path::parse(file.path())?;
+    }
     Ok(Some(directory))
 }
 
@@ -381,6 +389,24 @@ mod tests {
             assert_eq!(
                 resolve_metadata_directory(&properties, &table)?,
                 Some(Url::parse(expected)?)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remote_metadata_directory_rejects_empty_internal_segments()
+    -> std::result::Result<(), url::ParseError> {
+        let table = Url::parse("s3://bucket/table/")?;
+        for raw in [
+            "custom//meta",
+            "s3://bucket/custom//meta/",
+            "s3://bucket//meta/",
+        ] {
+            let properties = HashMap::from([("write.metadata.path".into(), raw.into())]);
+            assert!(
+                resolve_metadata_directory(&properties, &table).is_err(),
+                "{raw}"
             );
         }
         Ok(())

@@ -471,7 +471,6 @@ pub(super) enum SourceScan {
     Direct,
     Recursive,
     HivePartitions,
-    None,
 }
 
 // TODO: Protect retained backups on later changes to write.metadata.path and
@@ -513,7 +512,6 @@ pub(super) fn check_metadata_location(
                 })
             })
         }
-        SourceScan::None => false,
     };
     if overlaps {
         return plan_err!("Iceberg metadata directory overlaps files read from the source table");
