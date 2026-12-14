@@ -50,7 +50,9 @@ pub(super) fn to_py_error(error: CatalogError) -> PyErr {
         ) => DatabaseNotFoundError::new_err(name),
         CatalogError::NotFound(CatalogObject::Table, name) => TableNotFoundError::new_err(name),
         CatalogError::NotFound(CatalogObject::View, name) => ViewNotFoundError::new_err(name),
-        CatalogError::InvalidArgument(message) => PyValueError::new_err(message),
+        CatalogError::InvalidArgument(message) | CatalogError::InvalidNamespace(message) => {
+            PyValueError::new_err(message)
+        }
         error => PyRuntimeError::new_err(error.to_string()),
     }
 }

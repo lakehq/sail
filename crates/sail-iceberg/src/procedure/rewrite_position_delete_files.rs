@@ -63,7 +63,6 @@ use crate::spec::{
 use crate::table::files::{
     EntrySelection, ManifestScope, SnapshotScope, scan_manifests_with_budget,
 };
-use crate::table::metadata_loader::table_metadata_location;
 
 const TARGET_FILE_SIZE_PROPERTY: &str = "write.delete.target-file-size-bytes";
 const DELETE_FORMAT_PROPERTY: &str = "write.delete.format.default";
@@ -1860,13 +1859,15 @@ impl RewritePositionDeleteFiles {
                 .to_avro_bytes_with_limit(staged_budget.remaining())
                 .map_err(DataFusionError::Execution)?;
             let guard = staged_budget.try_reserve(bytes.len())?;
-            let path = format!("metadata/delete-m-{}.avro", uuid::Uuid::new_v4());
+            let filename = format!("delete-m-{}.avro", uuid::Uuid::new_v4());
+            let (path, manifest_uri) =
+                crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                    &metadata.properties,
+                    table_url,
+                    &filename,
+                )?;
             let mut new_descriptor = writer
-                .into_manifest_file(
-                    table_metadata_location(table_url, &path)?,
-                    sequence_number,
-                    snapshot_id,
-                )
+                .into_manifest_file(manifest_uri, sequence_number, snapshot_id)
                 .map_err(DataFusionError::Execution)?;
             manifests_guard.shrink_by(manifest_entries_bytes);
             new_descriptor.manifest_length = bytes.len() as i64;
@@ -1929,13 +1930,15 @@ impl RewritePositionDeleteFiles {
                 .to_avro_bytes_with_limit(staged_budget.remaining())
                 .map_err(DataFusionError::Execution)?;
             let guard = staged_budget.try_reserve(bytes.len())?;
-            let path = format!("metadata/delete-m-{}.avro", uuid::Uuid::new_v4());
+            let filename = format!("delete-m-{}.avro", uuid::Uuid::new_v4());
+            let (path, manifest_uri) =
+                crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                    &metadata.properties,
+                    table_url,
+                    &filename,
+                )?;
             let mut new_descriptor = writer
-                .into_manifest_file(
-                    table_metadata_location(table_url, &path)?,
-                    sequence_number,
-                    snapshot_id,
-                )
+                .into_manifest_file(manifest_uri, sequence_number, snapshot_id)
                 .map_err(DataFusionError::Execution)?;
             added_entries_guard.shrink_by(spec_entries_bytes);
             new_descriptor.manifest_length = bytes.len() as i64;
@@ -1983,7 +1986,13 @@ impl RewritePositionDeleteFiles {
         for manifest in all_manifests {
             list.append(manifest);
         }
-        let list_path = format!("metadata/snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+        let list_filename = format!("snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+        let (list_path, manifest_list_uri) =
+            crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                &metadata.properties,
+                table_url,
+                &list_filename,
+            )?;
         let list_bytes = list
             .to_bytes_with_context_and_limit(
                 ManifestListWriteContext {
@@ -2004,7 +2013,7 @@ impl RewritePositionDeleteFiles {
             .with_parent_snapshot_id(parent.snapshot_id())
             .with_sequence_number(sequence_number)
             .with_schema_id(metadata.current_schema_id)
-            .with_manifest_list(table_metadata_location(table_url, &list_path)?)
+            .with_manifest_list(manifest_list_uri)
             .with_summary(summary);
         if let Some(first_row_id) = first_row_id {
             snapshot = snapshot

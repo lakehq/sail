@@ -20,7 +20,6 @@ use datafusion::physical_plan::{
 use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
-use object_store::ObjectStoreExt;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -46,7 +45,8 @@ use crate::operations::conflict::{
 use crate::operations::helpers::format_version_for_schema;
 use crate::operations::metadata_commit::{
     BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
-    PreviousMetadataFile, apply_snapshot_updates,
+    PreviousMetadataFile, apply_snapshot_updates, validate_catalog_write_location,
+    validate_rest_table_uuid,
 };
 use crate::operations::{SnapshotProducer, SnapshotUpdateKind, Transaction};
 use crate::physical_plan::action_schema::{CommitMeta, decode_actions_and_meta_from_batch};
@@ -60,7 +60,7 @@ use crate::spec::{
 };
 use crate::table::metadata_loader::{
     is_missing_table_metadata, metadata_file_version_from_path,
-    metadata_location_to_object_path_string, table_metadata_location,
+    metadata_location_to_object_path_string,
 };
 use crate::utils::get_object_store_from_context;
 use crate::utils::metadata::metadata_files_for_version;
@@ -587,10 +587,6 @@ impl IcebergCommitExec {
             .await
     }
 
-    fn table_metadata_location(table_url: &Url, metadata_file: &str) -> Result<String> {
-        table_metadata_location(table_url, metadata_file)
-    }
-
     async fn current_live_data_files(
         store_ctx: &StoreContext,
         table_metadata: &TableMetadata,
@@ -1025,8 +1021,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         NewTableMetadataStyle::Uuid,
                     )
                     .await?;
-                    let new_metadata_location =
-                        Self::table_metadata_location(&table_url, &bootstrap_result.metadata_file)?;
+                    let new_metadata_location = bootstrap_result.metadata_location;
                     Self::update_catalog_metadata_location(
                         &context,
                         catalog_table,
@@ -1051,10 +1046,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     )
                     .await?;
                     if let Some(catalog_table) = catalog_registered_metadata_table {
-                        let new_metadata_location = Self::table_metadata_location(
-                            &table_url,
-                            &bootstrap_result.metadata_file,
-                        )?;
+                        let new_metadata_location = bootstrap_result.metadata_location;
                         Self::publish_filesystem_metadata_location(
                             &context,
                             catalog_table,
@@ -1106,6 +1098,10 @@ impl ExecutionPlan for IcebergCommitExec {
                 .await?;
                 let mut table_meta = TableMetadata::from_json(&bytes)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if catalog_commit_mode.uses_catalog_metadata() {
+                    validate_rest_table_uuid(commit_info.lakehouse_table.as_ref(), &table_meta)?;
+                    validate_catalog_write_location(&table_url, &table_meta)?;
+                }
                 let retry_policy = CommitRetryPolicy::from_properties(&table_meta.properties);
                 let base_codec = BaseMetadataCodec::capture(Some(&table_meta))?;
                 Self::validate_requirements(Some(&table_meta), &commit_info.requirements)?;
@@ -1286,12 +1282,18 @@ impl ExecutionPlan for IcebergCommitExec {
                         &partition_spec_for_commit,
                         table_meta.format_version,
                     );
+                    let metadata_location =
+                        crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties(
+                            &table_meta.properties,
+                            &table_url,
+                        )?;
                     SnapshotProducer::new(
                         &tx,
                         commit_info.data_files.clone(),
                         Some(store_ctx.clone()),
                         Some(manifest_meta),
                     )
+                    .with_metadata_location(metadata_location)
                     .with_snapshot_properties(commit_info.snapshot_properties.clone())
                     .with_action_summary_properties(
                         commit_info
@@ -1496,9 +1498,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         Err(error) if is_catalog_conflict(&error) => {
                             prepared_snapshot.publication_did_not_happen();
                             prepared_snapshot.cleanup().await;
-                            if let Err(delete_err) =
-                                store_ctx.prefixed.delete(prepared_metadata.path()).await
-                            {
+                            if let Err(delete_err) = prepared_metadata.delete(&store_ctx).await {
                                 log::warn!(
                                     "Failed to clean up uncommitted Iceberg metadata {}: {delete_err}",
                                     prepared_metadata.path()

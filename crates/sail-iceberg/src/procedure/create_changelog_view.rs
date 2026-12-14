@@ -185,7 +185,12 @@ pub(super) async fn execute(
     }
 
     let snapshots = resolve_changelog_snapshots(&metadata, &options)?;
-    let scan = IcebergChangelogScan::try_new(table_url.as_str(), &metadata, snapshots)?;
+    let root = crate::table::metadata_root_on_other_authority(table_url, &metadata.location);
+    let scan = IcebergChangelogScan::try_new(
+        root.as_ref().unwrap_or(table_url).as_str(),
+        &metadata,
+        snapshots,
+    )?;
     let data_column_names: Vec<String> = current_schema
         .fields()
         .iter()

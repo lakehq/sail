@@ -44,6 +44,10 @@ pub enum CatalogError {
     DataFusionError(#[from] DataFusionError),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    /// The namespace cannot be represented by this catalog. A relation suffix
+    /// may have been interpreted as part of the qualified table name.
+    #[error("invalid argument: {0}")]
+    InvalidNamespace(String),
     #[error("{0} not found: {1}")]
     NotFound(CatalogObject, String),
     #[error("{0} already exists: {1}")]

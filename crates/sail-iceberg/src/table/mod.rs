@@ -149,8 +149,7 @@ impl Table {
         } else {
             None
         };
-        let metadata_object_path =
-            metadata_loader::metadata_location_to_object_path(&metadata_file)?;
+        let metadata_object_path = object_store::path::Path::parse(&metadata_file)?;
 
         let metadata = match metadata_cache_ctx {
             Some(ref meta_cache) => match meta_cache.lookup_table_metadata(
@@ -513,7 +512,10 @@ fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Option<&Snapshot> {
 /// OneLake does this: a table written through the GUID address
 /// (`abfss://<workspace-id>@onelake.../<item-id>/Tables/...`) is reported by the catalog under
 /// its friendly name (`abfss://<workspace>@onelake.../<item>.Lakehouse/Tables/...`).
-fn metadata_root_on_other_authority(table_url: &Url, metadata_location: &str) -> Option<Url> {
+pub(crate) fn metadata_root_on_other_authority(
+    table_url: &Url,
+    metadata_location: &str,
+) -> Option<Url> {
     let metadata_url = sail_data_source::parse_absolute_directory_url(metadata_location)?;
     (metadata_url.scheme() == table_url.scheme()
         && metadata_url.authority() != table_url.authority())
@@ -617,8 +619,8 @@ mod tests {
 
         // 1. Explicit UUID-named metadata_location caches and avoids repeated object-store GETs.
         let uuid_table_url = url("s3://bucket/warehouse/db/t_uuid/")?;
-        let uuid_meta_obj =
-            "warehouse/db/t_uuid/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        // A custom directory can start with a key segment resembling a URL scheme.
+        let uuid_meta_obj = "team:archive/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
         let uuid_meta_loc = format!("s3://bucket/{uuid_meta_obj}");
         inner
             .put(
