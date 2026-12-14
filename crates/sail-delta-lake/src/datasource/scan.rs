@@ -761,7 +761,7 @@ fn bounds_have_mismatched_types(a: &Precision<ScalarValue>, b: &Precision<Scalar
     }
 }
 
-fn rewrite_data_file_location(table_root: &url::Url, location: &str) -> Result<Path> {
+pub(crate) fn rewrite_data_file_location(table_root: &url::Url, location: &str) -> Result<Path> {
     let mut root = table_root.clone();
     if !root.path().ends_with('/') {
         root.set_path(&format!("{}/", root.path()));

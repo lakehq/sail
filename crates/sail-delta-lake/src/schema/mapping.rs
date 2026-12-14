@@ -316,6 +316,24 @@ pub(crate) fn validate_mapped_schema(schema: &StructType) -> crate::spec::DeltaR
     error.map_or(Ok(()), Err)
 }
 
+/// A gap in the assigned IDs means files may still contain a dropped field.
+/// A clone can start with such a gap even in its first metadata action.
+pub(crate) fn may_have_dropped_columns(metadata: &Metadata) -> crate::spec::DeltaResult<bool> {
+    if column_mapping_mode(metadata.configuration()) == ColumnMappingMode::None {
+        return Ok(false);
+    }
+    let Some(used) = metadata
+        .configuration()
+        .get(MAX_COLUMN_ID_KEY)
+        .and_then(|id| id.parse::<i64>().ok())
+    else {
+        return Ok(true);
+    };
+    let mut active = 0;
+    visit_fields(&metadata.parse_schema()?, &mut |_| active += 1);
+    Ok(active != used)
+}
+
 /// Compute the maximum `delta.columnMapping.id` present in a logical kernel schema.
 pub fn compute_max_column_id(schema: &StructType) -> i64 {
     let mut max_id = 0;

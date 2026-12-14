@@ -72,18 +72,18 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
-    /// Check whether the namespace already has a table or active reservation at
-    /// this location. An empty local directory may also have an alias in another
-    /// namespace. Returns `Ok(None)` when the location is already taken (so the
-    /// caller should allocate a distinct location), or `Ok(Some(reservation))`
-    /// when available; when `reserve` is true, the returned handle owns the
+    /// Check whether any table or active reservation already uses this location.
+    /// A local directory may also match via a normalized or symlinked path.
+    /// Returns `Ok(None)` when the location is already taken (so the caller
+    /// should allocate a distinct location), or `Ok(Some(reservation))` when
+    /// available; when `reserve` is true, the returned handle owns the
     /// reservation until publication or drop.
     async fn reserve_managed_table_location(
         &self,
         _database: &Namespace,
         _table: &str,
         _location: &str,
-        _empty_dir: Option<&std::path::Path>,
+        _local_dir: Option<&std::path::Path>,
         _reserve: bool,
     ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
         Ok(Some(

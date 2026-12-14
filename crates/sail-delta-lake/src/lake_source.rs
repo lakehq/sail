@@ -333,8 +333,9 @@ impl LakeSource for DeltaLakeSource {
         source: futures::future::BoxFuture<'_, Result<String>>,
         destination: &str,
         mode: sail_common::spec::CreateTableMode,
+        options: sail_common_datafusion::lakesource::LakeSourceCloneOptions,
     ) -> Result<sail_common_datafusion::lakesource::LakeSourceClone> {
-        crate::clone::prepare(ctx, source, destination, mode).await
+        crate::clone::prepare(ctx, source, destination, mode, options).await
     }
 
     async fn prepare_convert_to_delta(
@@ -1923,26 +1924,8 @@ impl DeltaLakeSource {
             .iter()
             .filter_map(|(k, v)| v.as_deref().map(|val| (k.as_str(), val)))
             .collect();
-        let allow_arbitrary_key = "spark.databricks.delta.allowArbitraryProperties.enabled";
-        let allow_arbitrary = ctx
-            .session_config()
-            .get_extension::<SessionConfigService>()
-            .map(|service| service.get_option(allow_arbitrary_key))
-            .transpose()?
-            .flatten()
-            .map(|value| {
-                value.to_ascii_lowercase().parse::<bool>().map_err(|_| {
-                    DataFusionError::Plan(format!("{allow_arbitrary_key} must be a boolean"))
-                })
-            })
-            .transpose()?
-            .unwrap_or(false);
         let mut validated_sets =
-            crate::spec::properties::canonicalize_and_validate_alter_table_properties(
-                &set_pairs,
-                allow_arbitrary,
-            )
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            validate_delta_property_overrides(ctx.session_config(), &set_pairs)?;
         let canonical_unsets: Vec<String> = unset_changes
             .iter()
             .map(|(key, _)| crate::spec::properties::canonicalize_alter_table_property_key(key))
@@ -1953,7 +1936,6 @@ impl DeltaLakeSource {
         {
             return plan_err!("Cannot unset table property '{key}'");
         }
-        validate_delta_retention_properties(ctx.session_config(), &validated_sets)?;
 
         let existing_config = snapshot.metadata().configuration().clone();
         if is_catalog_managed
@@ -2609,6 +2591,32 @@ fn delta_create_table_identity_columns(
                 .map(|identity| (column.name.clone(), identity.clone()))
         })
         .collect()
+}
+
+pub(crate) fn validate_delta_property_overrides(
+    config: &SessionConfig,
+    set_pairs: &[(&str, &str)],
+) -> Result<HashMap<String, String>> {
+    let allow_arbitrary_key = "spark.databricks.delta.allowArbitraryProperties.enabled";
+    let allow_arbitrary = config
+        .get_extension::<SessionConfigService>()
+        .map(|service| service.get_option(allow_arbitrary_key))
+        .transpose()?
+        .flatten()
+        .map(|value| {
+            value.to_ascii_lowercase().parse::<bool>().map_err(|_| {
+                DataFusionError::Plan(format!("{allow_arbitrary_key} must be a boolean"))
+            })
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let validated_sets = crate::spec::properties::canonicalize_and_validate_alter_table_properties(
+        set_pairs,
+        allow_arbitrary,
+    )
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    validate_delta_retention_properties(config, &validated_sets)?;
+    Ok(validated_sets)
 }
 
 fn validate_delta_retention_properties(

@@ -1280,6 +1280,13 @@ fn validate_final_actions(
     if !matches!(operation, DeltaOperation::Restore { .. })
         && !table_property_enabled(metadata.configuration(), "delta.enableDeletionVectors")
         && has_add_deletion_vector
+        && !matches!(
+            operation,
+            DeltaOperation::Clone {
+                is_shallow: true,
+                ..
+            }
+        )
     {
         let existing_deletion_vectors: HashSet<_> = read_snapshot
             .into_iter()

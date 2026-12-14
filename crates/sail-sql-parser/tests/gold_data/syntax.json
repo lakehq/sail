@@ -1507,6 +1507,25 @@
               }
             },
             {
+              "name": "CloneTableClause",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Shallow)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Clone)"
+                  },
+                  {
+                    "nonTerminal": "ObjectName"
+                  },
+                  {
+                    "nonTerminal": "Option(Box(TemporalClause))"
+                  }
+                ]
+              }
+            },
+            {
               "name": "ClusterByClause",
               "node": {
                 "sequence": [
@@ -7946,6 +7965,14 @@
               }
             },
             {
+              "name": "Option(CloneTableClause)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "CloneTableClause"
+                }
+              }
+            },
+            {
               "name": "Option(ColumnDefinitionList)",
               "node": {
                 "optional": {
@@ -8670,14 +8697,6 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Keyword(Retain), ReferenceDuration)"
-                }
-              }
-            },
-            {
-              "name": "Option(Tuple(Keyword(Shallow), Keyword(Clone), ObjectName))",
-              "node": {
-                "optional": {
-                  "nonTerminal": "Tuple(Keyword(Shallow), Keyword(Clone), ObjectName)"
                 }
               }
             },
@@ -10771,7 +10790,7 @@
                         "nonTerminal": "Option(Tuple(Keyword(Like), ObjectName))"
                       },
                       {
-                        "nonTerminal": "Option(Tuple(Keyword(Shallow), Keyword(Clone), ObjectName))"
+                        "nonTerminal": "Option(CloneTableClause)"
                       },
                       {
                         "nonTerminal": "Option(Tuple(Keyword(Using), Identifier))"
@@ -10799,7 +10818,7 @@
                         "nonTerminal": "ObjectName"
                       },
                       {
-                        "nonTerminal": "Option(Tuple(Keyword(Shallow), Keyword(Clone), ObjectName))"
+                        "nonTerminal": "Option(CloneTableClause)"
                       },
                       {
                         "nonTerminal": "Option(ColumnDefinitionList)"
@@ -12791,22 +12810,6 @@
                   },
                   {
                     "nonTerminal": "Keyword(Zone)"
-                  }
-                ]
-              }
-            },
-            {
-              "name": "Tuple(Keyword(Shallow), Keyword(Clone), ObjectName)",
-              "node": {
-                "sequence": [
-                  {
-                    "nonTerminal": "Keyword(Shallow)"
-                  },
-                  {
-                    "nonTerminal": "Keyword(Clone)"
-                  },
-                  {
-                    "nonTerminal": "ObjectName"
                   }
                 ]
               }

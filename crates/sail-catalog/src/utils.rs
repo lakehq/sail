@@ -183,6 +183,44 @@ pub fn normalize_local_table_dir(path: std::path::PathBuf) -> std::path::PathBuf
     normalized
 }
 
+/// Normalize a remote table or warehouse URL (decoding percent escapes,
+/// collapsing `.` / `..` segments, repeated slashes, trailing slashes, and
+/// storage scheme aliases) so equivalent remote prefixes compare equal.
+/// Returns `None` for local paths or `file:` URLs.
+pub fn normalize_remote_table_location(location: &str) -> Option<String> {
+    let url = url::Url::parse(location).ok()?;
+    if url.scheme().eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let (scheme, authority) = sail_common_datafusion::catalog::canonical_storage_key(&url);
+    let mut segments: Vec<String> = Vec::new();
+    for raw in url.path().split('/') {
+        let decoded = percent_encoding::percent_decode_str(raw)
+            .decode_utf8()
+            .ok()?;
+        for segment in decoded.split('/') {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            if segment == ".." {
+                segments.pop();
+            } else {
+                segments.push(segment.to_string());
+            }
+        }
+    }
+    let mut normalized = format!("{scheme}://{authority}");
+    if !segments.is_empty() {
+        normalized.push('/');
+        normalized.push_str(&segments.join("/"));
+    }
+    if let Some(query) = url.query() {
+        normalized.push('?');
+        normalized.push_str(query);
+    }
+    Some(normalized)
+}
+
 pub struct LocalIcebergMetadata {
     pub location: Option<String>,
     pub properties: std::collections::HashMap<String, String>,

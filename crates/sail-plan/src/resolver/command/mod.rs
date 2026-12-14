@@ -194,10 +194,17 @@ impl PlanResolver<'_> {
             CommandNode::CloneTable {
                 table,
                 source,
+                temporal,
                 definition,
             } => {
-                self.resolve_catalog_clone_table(table, source, definition)
-                    .await
+                self.resolve_catalog_clone_table(
+                    table,
+                    source,
+                    temporal.map(|t| *t),
+                    definition,
+                    state,
+                )
+                .await
             }
             CommandNode::ConvertToDelta {
                 table,

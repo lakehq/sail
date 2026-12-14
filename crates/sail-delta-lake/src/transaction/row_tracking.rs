@@ -311,8 +311,9 @@ pub(crate) fn validate_row_tracking(
     }
     // The files of an existing table need row IDs before the table can track rows. A table
     // that is replaced, or overwritten as a whole, removes all of its files.
-    let replaces_or_overwrites_table =
-        operation.is_table_replace() || operation.is_unconditional_overwrite();
+    let replaces_or_overwrites_table = operation.is_table_replace()
+        || operation.is_unconditional_overwrite()
+        || matches!(operation, DeltaOperation::Clone { .. });
     if let Some(snapshot) = read_snapshot
         && !replaces_or_overwrites_table
         // RESTORE can re-enable tracking. validate_untracked_files_removed still

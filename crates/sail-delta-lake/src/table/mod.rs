@@ -45,7 +45,7 @@ use crate::delta_log::{
     LogStoreRef, StorageConfig, complete_checkpoint_file_sets, default_logstore,
     list_delta_log_entries_from, non_ict_timestamps, parse_checkpoint_version_from_location,
     parse_commit_version_from_location, parse_compacted_json_versions_from_location,
-    read_last_checkpoint_hint_from_store, resolve_version_timestamp,
+    read_last_checkpoint_hint_from_store, resolve_historical_timestamps, resolve_version_timestamp,
     version_uses_in_commit_timestamps,
 };
 use crate::logical::table_source::DeltaTableSource;
@@ -1796,8 +1796,16 @@ pub(crate) async fn find_commit_for_timestamp(
         return Err(DeltaError::MissingVersion);
     }
     if !version_uses_in_commit_timestamps(max_version, snapshot.protocol(), snapshot.metadata()) {
-        return non_ict_timestamps(snapshot, &log_store, entries, min_version..=max_version)
-            .await?
+        let timestamps = if snapshot
+            .protocol()
+            .supports_writer_feature(&crate::spec::TableFeature::InCommitTimestamp)
+        {
+            resolve_historical_timestamps(snapshot, &log_store, entries, min_version..=max_version)
+                .await?
+        } else {
+            non_ict_timestamps(snapshot, &log_store, entries, min_version..=max_version).await?
+        };
+        return timestamps
             .into_iter()
             .rev()
             .find(|(_, timestamp)| *timestamp <= target_ts)

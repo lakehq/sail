@@ -287,8 +287,8 @@ where
         } else {
             raw_key.to_string()
         };
-        validate_table_property(&key, value.as_ref())?;
-        canonicalized.insert(key, value.as_ref().to_string());
+        let value = canonicalize_and_validate_table_property_value(&key, value.as_ref())?;
+        canonicalized.insert(key, value);
     }
     Ok(canonicalized)
 }
@@ -337,10 +337,8 @@ pub(crate) fn canonicalize_and_validate_alter_table_properties(
         } else {
             key.to_string()
         };
-        if is_delta_key {
-            validate_table_property(&key, value)?;
-        }
-        canonicalized.insert(key, value.to_string());
+        let value = canonicalize_and_validate_table_property_value(&key, value)?;
+        canonicalized.insert(key, value);
     }
     if canonicalized
         .get("delta.randomizeFilePrefixes")
@@ -486,12 +484,12 @@ pub fn route_table_property_key(key: &str) -> Option<String> {
     None
 }
 
-/// Validate modeled Delta table property values while allowing unknown properties through.
+/// Produce the value to persist for a modeled Delta property, preserving unknown values verbatim.
 ///
 /// Known properties are parsed using the same type-specific rules Delta snapshots rely on
 /// (boolean, positive integer, interval, column mapping mode, etc.). Unknown properties are
 /// accepted so they can still be persisted in `metaData.configuration`.
-fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
+fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> DeltaResult<String> {
     match key {
         "delta.appendOnly"
         | "delta.checkpoint.writeStatsAsJson"
@@ -517,13 +515,37 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
                 "invalid boolean value for {key}: {value}"
             ))),
         },
-        "delta.checkpointInterval" | "delta.logCompactionInterval" => {
-            parse_positive_int(value).map(|_| ()).ok_or_else(|| {
-                DeltaTableError::generic(format!(
-                    "invalid value for {key}: expected positive integer"
-                ))
-            })
+        // Java's String.split drops trailing empty fields. Preserve the original property value.
+        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L859-L870
+        "delta.universalFormat.enabledFormats" => match value.trim_end_matches(',') {
+            "" | "hudi" | "iceberg" | "hudi,iceberg" | "iceberg,hudi" => Ok(()),
+            _ => Err(DeltaTableError::generic(format!(
+                "{key} Must be a comma-separated list of formats from the list: {{hudi,iceberg}}."
+            ))),
+        },
+        // Delta Spark parses these settings as signed 32-bit integers, including
+        // during post-commit checkpointing. Keep snapshot parsing permissive for
+        // existing tables, but do not publish values that Spark cannot consume.
+        "delta.checkpointInterval" | "delta.dataSkippingNumIndexedCols" => {
+            let minimum = if key == "delta.checkpointInterval" {
+                1
+            } else {
+                -1
+            };
+            if value.parse::<i32>().is_ok_and(|n| n >= minimum) {
+                Ok(())
+            } else {
+                Err(DeltaTableError::generic(format!(
+                    "invalid value for {key}: expected integer from {minimum} to {}",
+                    i32::MAX
+                )))
+            }
         }
+        "delta.logCompactionInterval" => parse_positive_int(value).map(|_| ()).ok_or_else(|| {
+            DeltaTableError::generic(format!(
+                "invalid value for {key}: expected positive integer"
+            ))
+        }),
         "delta.minReaderVersion" | "delta.minWriterVersion" => {
             let maximum = if key == "delta.minReaderVersion" {
                 3
@@ -563,9 +585,6 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
             })
         }
         "delta.columnMapping.mode" => ColumnMappingMode::try_from(value).map(|_| ()),
-        "delta.dataSkippingNumIndexedCols" => {
-            DataSkippingNumIndexedCols::try_from(value).map(|_| ())
-        }
         "delta.dataSkippingStatsColumns" => ColumnName::parse_column_name_list(value).map(|_| ()),
         "delta.deletedFileRetentionDuration"
         | "delta.logRetentionDuration"
@@ -576,9 +595,11 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
                 ))
             })
         }
-        "delta.isolationLevel" => IsolationLevel::from_str(value).map(|_| ()),
+        // Spark reads this value when writing and does not recognize Sail's snake_case aliases.
+        "delta.isolationLevel" => return Ok(IsolationLevel::from_str(value)?.as_ref().to_string()),
         _ => Ok(()),
-    }
+    }?;
+    Ok(value.to_string())
 }
 
 // SPDX-SnippetBegin
@@ -800,6 +821,102 @@ mod tests {
             Some(&"true".to_string())
         );
         assert_eq!(props.get("custom.key"), Some(&"value".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_aliases_are_readable_and_written_canonically() -> DeltaResult<()> {
+        let key = "delta.isolationLevel";
+        for (value, expected) in [
+            ("serialIZABLE", IsolationLevel::Serializable),
+            ("WriteSerializable", IsolationLevel::WriteSerializable),
+            ("WRITE_SERIALIZABLE", IsolationLevel::WriteSerializable),
+            ("snapshotisolation", IsolationLevel::SnapshotIsolation),
+            ("snapshot_isolation", IsolationLevel::SnapshotIsolation),
+        ] {
+            let existing = TableProperties::from([(key, value)]);
+            assert_eq!(existing.isolation_level(), expected);
+            let create = canonicalize_and_validate_table_properties([("isolation_level", value)])?;
+            let alter = canonicalize_and_validate_alter_table_properties(
+                &[("DELTA.ISOLATIONLEVEL", value), ("isolation_level", value)],
+                false,
+            )?;
+            assert_eq!(create.get(key).map(String::as_str), Some(expected.as_ref()));
+            assert_eq!(alter.get(key).map(String::as_str), Some(expected.as_ref()));
+            assert_eq!(
+                alter.get("isolation_level").map(String::as_str),
+                Some(value)
+            );
+        }
+        Ok(())
+    }
+
+    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/UniversalFormatSuiteBase.scala#L545-L560
+    #[test]
+    fn uniform_formats_are_distinct_case_sensitive_names() -> DeltaResult<()> {
+        let key = "delta.universalFormat.enabledFormats";
+        for valid in [
+            "",
+            ",",
+            "iceberg",
+            "hudi",
+            "iceberg,hudi",
+            "hudi,iceberg",
+            "iceberg,,",
+        ] {
+            let create = canonicalize_and_validate_table_properties([(key, valid)])?;
+            let alter = canonicalize_and_validate_alter_table_properties(&[(key, valid)], false)?;
+            assert_eq!(create.get(key).map(String::as_str), Some(valid));
+            assert_eq!(alter, create);
+        }
+        for invalid in [
+            "ICEBERG",
+            "iceberg,iceberg",
+            "iceber",
+            "paimon",
+            "hudi,hudi",
+            "hudi,,iceberg",
+            ",iceberg",
+            " ",
+            " hudi",
+            "iceberg ",
+            "iceberg, hudi",
+        ] {
+            assert!(
+                canonicalize_and_validate_table_properties([(key, invalid)]).is_err(),
+                "{invalid:?}"
+            );
+            assert!(
+                canonicalize_and_validate_alter_table_properties(&[(key, invalid)], true).is_err(),
+                "{invalid:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_integer_bounds_apply_to_new_properties_only() -> DeltaResult<()> {
+        let checkpoint = "delta.checkpointInterval";
+        let indexed = "delta.dataSkippingNumIndexedCols";
+        for (key, lower) in [(checkpoint, "1"), (indexed, "-1")] {
+            for valid in [lower, "2147483647"] {
+                canonicalize_and_validate_table_properties([(key, valid)])?;
+                canonicalize_and_validate_alter_table_properties(&[(key, valid)], false)?;
+            }
+            for invalid in ["-2", "2147483648"] {
+                assert!(canonicalize_and_validate_table_properties([(key, invalid)]).is_err());
+                assert!(
+                    canonicalize_and_validate_alter_table_properties(&[(key, invalid)], true)
+                        .is_err()
+                );
+            }
+        }
+        let existing = TableProperties::from([(checkpoint, "2147483648"), (indexed, "2147483648")]);
+        assert_eq!(existing.checkpoint_interval().get(), 2_147_483_648);
+        assert_eq!(
+            existing.data_skipping_num_indexed_cols(),
+            DataSkippingNumIndexedCols::NumColumns(2_147_483_648)
+        );
         Ok(())
     }
 

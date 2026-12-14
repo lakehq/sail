@@ -162,7 +162,8 @@ pub enum Statement {
         #[parser(function = |(_, _, e, d), o| compose((e, d), o))]
         columns: Option<ColumnDefinitionList>,
         like: Option<(Like, ObjectName)>,
-        clone: Option<(Shallow, crate::ast::keywords::Clone, ObjectName)>,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        clone: Option<CloneTableClause>,
         using: Option<(Using, Ident)>,
         #[parser(function = |(_, q, e, d), o| compose((e, q, d), o))]
         clauses: Vec<CreateTableClause>,
@@ -174,7 +175,8 @@ pub enum Statement {
         external: Option<External>,
         table: Table,
         name: ObjectName,
-        clone: Option<(Shallow, crate::ast::keywords::Clone, ObjectName)>,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        clone: Option<CloneTableClause>,
         #[parser(function = |(_, _, e, d), o| compose((e, d), o))]
         columns: Option<ColumnDefinitionList>,
         using: Option<(Using, Ident)>,
@@ -1466,4 +1468,14 @@ pub struct ZOrderClause {
         ),
         Sequence<ObjectName, Comma>,
     >,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "Expr")]
+pub struct CloneTableClause {
+    pub shallow: Shallow,
+    pub clone: crate::ast::keywords::Clone,
+    pub source: ObjectName,
+    #[parser(function = |e, o| boxed(compose(e, o)).or_not())]
+    pub temporal: Option<Box<TemporalClause>>,
 }

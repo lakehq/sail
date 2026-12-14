@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
+
 use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::LogicalPlan;
 use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
@@ -315,7 +317,9 @@ impl PlanResolver<'_> {
         &self,
         table: spec::ObjectName,
         source: spec::ObjectName,
+        temporal: Option<spec::TableTemporal>,
         definition: spec::TableDefinition,
+        state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         if !definition.columns.is_empty()
             || definition.comment.is_some()
@@ -327,12 +331,24 @@ impl PlanResolver<'_> {
             || definition.bucket_by.is_some()
             || definition.cluster_by.is_some()
             || !definition.options.is_empty()
-            || !definition.properties.is_empty()
         {
             return Err(PlanError::unsupported(
-                "SHALLOW CLONE supports only LOCATION; schema, properties and layout are inherited from the source",
+                "SHALLOW CLONE supports only LOCATION and TBLPROPERTIES; schema and layout are inherited from the source",
             ));
         }
+        // Delta checks exact property names before resolving the target or normalizing Delta keys.
+        let mut keys = HashSet::new();
+        for (key, _) in &definition.properties {
+            if !keys.insert(key) {
+                let key = key.replace('`', "``").replace('.', "`.`");
+                return Err(PlanError::invalid(format!(
+                    "[DUPLICATE_KEY] Found duplicate keys `{key}`."
+                )));
+            }
+        }
+        let (version_as_of, timestamp_as_of) = self
+            .resolve_delta_time_travel_target(temporal, state)
+            .await?;
         let manager = self.ctx.extension::<CatalogManager>()?;
         let (target, location_reservation) =
             if let Some(path) = manager.delta_table_path(table.parts()).await? {
@@ -354,6 +370,9 @@ impl PlanResolver<'_> {
             CatalogCommand::CloneTable {
                 target,
                 source: source.into(),
+                version_as_of,
+                timestamp_as_of,
+                properties: definition.properties,
                 location: definition.location,
                 mode: definition.mode,
                 is_external: definition.external,

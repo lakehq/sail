@@ -60,7 +60,15 @@ pub struct CloneMetrics {
     pub copied_files_size: i64,
 }
 
-/// A validated zero-copy snapshot and its deferred storage publication.
+/// Options for selecting a source snapshot and overriding its table properties.
+#[derive(Debug, Clone, Default)]
+pub struct LakeSourceCloneOptions {
+    pub version_as_of: Option<i64>,
+    pub timestamp_as_of: Option<String>,
+    pub properties: Vec<(String, String)>,
+}
+
+/// A validated clone snapshot and its deferred storage publication.
 /// Preparation must not mutate storage. Publication must never delete shared data.
 pub struct LakeSourceClone {
     pub metrics: Option<CloneMetrics>,
@@ -515,8 +523,9 @@ pub trait LakeSource: DataSource {
         source: futures::future::BoxFuture<'_, Result<String>>,
         destination: &str,
         mode: sail_common::spec::CreateTableMode,
+        options: LakeSourceCloneOptions,
     ) -> Result<LakeSourceClone> {
-        let _ = (ctx, source, destination, mode);
+        let _ = (ctx, source, destination, mode, options);
         not_impl_err!("SHALLOW CLONE is not supported for '{}'", self.name())
     }
 

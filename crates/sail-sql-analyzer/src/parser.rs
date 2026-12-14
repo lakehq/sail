@@ -706,6 +706,73 @@ mod tests {
     }
 
     #[test]
+    fn test_clone_table_syntax() -> SqlResult<()> {
+        use sail_common::spec;
+
+        use crate::statement::from_ast_statement;
+
+        // Explicit SHALLOW CLONE with VERSION AS OF, TBLPROPERTIES, and LOCATION.
+        let plan = from_ast_statement(parse_one_statement(
+            "CREATE OR REPLACE TABLE dst SHALLOW CLONE src VERSION AS OF 2 TBLPROPERTIES ('k' = 'v') LOCATION '/tmp/dst'",
+        )?)?;
+        assert!(matches!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan {
+                node: spec::CommandNode::CloneTable {
+                    temporal: Some(temporal),
+                    definition: spec::TableDefinition {
+                        mode: spec::CreateTableMode::CreateOrReplace,
+                        location: Some(_),
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }) if matches!(temporal.as_ref(), spec::TableTemporal::Version { .. })
+        ));
+
+        // Explicit SHALLOW CLONE with TIMESTAMP AS OF and IF NOT EXISTS.
+        let plan = from_ast_statement(parse_one_statement(
+            "CREATE TABLE IF NOT EXISTS dst SHALLOW CLONE delta.`/tmp/src` TIMESTAMP AS OF '2024-01-01 00:00:00'",
+        )?)?;
+        assert!(matches!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan {
+                node: spec::CommandNode::CloneTable {
+                    temporal: Some(temporal),
+                    definition: spec::TableDefinition {
+                        mode: spec::CreateTableMode::CreateIfNotExists,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }) if matches!(temporal.as_ref(), spec::TableTemporal::Timestamp { .. })
+        ));
+
+        // REPLACE TABLE with SHALLOW CLONE.
+        let plan = from_ast_statement(parse_one_statement(
+            "REPLACE TABLE dst SHALLOW CLONE src VERSION AS OF 0",
+        )?)?;
+        assert!(matches!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan {
+                node: spec::CommandNode::CloneTable {
+                    temporal: Some(temporal),
+                    definition: spec::TableDefinition {
+                        mode: spec::CreateTableMode::Replace,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }) if matches!(temporal.as_ref(), spec::TableTemporal::Version { .. })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
     fn test_convert_to_delta() -> SqlResult<()> {
         use sail_common::spec;
 

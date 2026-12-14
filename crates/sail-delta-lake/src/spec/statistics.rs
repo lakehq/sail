@@ -23,7 +23,7 @@ use crate::spec::fields::{
     STATS_FIELD_NUM_RECORDS, STATS_FIELD_TIGHT_BOUNDS,
 };
 use crate::spec::{
-    ColumnMappingMode, ColumnName, DataSkippingNumIndexedCols, DataType, DeltaResult,
+    ColumnMappingMode, ColumnName, DataSkippingNumIndexedCols, DataType, DeltaResult, Metadata,
     PrimitiveType, Schema, StructField, StructType, TableProperties,
 };
 
@@ -597,6 +597,116 @@ impl<'s> BaseStatsSelector<'_, 's> {
     }
 }
 
+// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/stats/StatisticsCollection.scala#L514-L623
+pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
+    let Some(value) = metadata
+        .configuration()
+        .get("delta.dataSkippingStatsColumns")
+    else {
+        return Ok(());
+    };
+    let schema = DataType::from(metadata.parse_schema()?);
+    let columns = ColumnName::parse_column_name_list(value)?;
+    let mut visited = Vec::new();
+    for column in &columns {
+        if let [name] = column.path()
+            && metadata
+                .partition_columns()
+                .iter()
+                .any(|p| spark_case_insensitive_name_eq(p, name))
+        {
+            return Err(DeltaTableError::generic(format!(
+                "[DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_PARTITIONED_COLUMN] Data skipping is not supported for partition column '{name}'"
+            )));
+        }
+        let mut ty = &schema;
+        if column.is_empty() {
+            return Err(DeltaTableError::generic(
+                "Empty column in delta.dataSkippingStatsColumns",
+            ));
+        }
+        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L840-L909
+        // Only struct fields use the case-insensitive resolver. Collection
+        // accessors are literal path components, even when backtick quoted.
+        let mut after_collection = 0;
+        let mut exact = true;
+        for (index, part) in column.path().iter().enumerate() {
+            ty = match ty {
+                DataType::Struct(fields) => {
+                    let Some(field) = fields
+                        .fields()
+                        .find(|f| spark_case_insensitive_name_eq(f.name(), part))
+                    else {
+                        return Err(DeltaTableError::generic(format!(
+                            "[DELTA_COLUMN_NOT_FOUND_IN_SCHEMA] Couldn't find column '{}' in the table schema",
+                            column.join(".")
+                        )));
+                    };
+                    exact &= field.name() == part;
+                    field.data_type()
+                }
+                DataType::Array(array) => {
+                    if part != "element" {
+                        return Err(DeltaTableError::generic(format!(
+                            "[DELTA_INCORRECT_ARRAY_ACCESS_BY_NAME] Expected 'element' while resolving '{}'",
+                            column.join(".")
+                        )));
+                    }
+                    after_collection = index + 1;
+                    array.element_type()
+                }
+                DataType::Map(map) => {
+                    after_collection = index + 1;
+                    match part.as_str() {
+                        "key" => map.key_type(),
+                        "value" => map.value_type(),
+                        _ => {
+                            return Err(DeltaTableError::generic(format!(
+                                "[DELTA_FOUND_MAP_TYPE_COLUMN] Expected 'key' or 'value' while resolving '{}'",
+                                column.join(".")
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(DeltaTableError::generic(format!(
+                        "[DELTA_COLUMN_PATH_NOT_NESTED] Expected a nested field while resolving '{}'",
+                        column.join(".")
+                    )));
+                }
+            };
+        }
+        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L1273-L1311
+        // After case-insensitive resolution, Delta's transformSchema visits
+        // only exact struct field paths for both type and duplicate checks.
+        if !exact || after_collection == column.len() {
+            continue;
+        }
+        visited.push((after_collection, column));
+        // Struct children can contribute null counts even when they have no min/max.
+        if column.len() == 1
+            && !matches!(ty, DataType::Struct(_))
+            && !is_skipping_eligible_datatype(ty, true)
+        {
+            return Err(DeltaTableError::generic(format!(
+                "[DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE] Data skipping is not supported for column '{}' of type {ty}",
+                column.join(".")
+            )));
+        }
+    }
+    // A selected struct includes its children up to each collection boundary.
+    visited.sort_unstable();
+    for [(parent_start, parent), (child_start, child)] in visited.array_windows() {
+        if parent_start == child_start && child.starts_with(parent) {
+            return Err(DeltaTableError::generic(format!(
+                "[DELTA_DUPLICATE_DATA_SKIPPING_COLUMNS] Duplicate data skipping column '{}'",
+                child.join(".")
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn base_stats_schema(
     schema: &StructType,
     props: &TableProperties,
@@ -664,10 +774,20 @@ fn physical_path_eq_ref(left: &[&str], right: &[String]) -> bool {
             .all(|(a, b)| spark_case_insensitive_name_eq(a, b))
 }
 
+// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/stats/StatisticsCollection.scala#L719-L761
 fn should_include_column(column_path: &[&str], column_names: &[ColumnName]) -> bool {
-    column_names
+    let Some(selected) = column_names
         .iter()
-        .any(|name| column_path_starts_with(column_path, name.path(), true))
+        .filter(|name| column_path_starts_with(column_path, name.path(), true))
+        .max_by_key(|name| name.len())
+    else {
+        return false;
+    };
+    // A more specific request replaces the whole-field selection. Statistics
+    // collection stops at arrays and maps, even for valid paths within them.
+    !column_names.iter().any(|name| {
+        name.len() > selected.len() && column_path_starts_with(name.path(), selected.path(), true)
+    })
 }
 
 pub fn column_path_starts_with<A: AsRef<str>>(

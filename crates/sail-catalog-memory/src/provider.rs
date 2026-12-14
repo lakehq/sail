@@ -14,7 +14,9 @@ use sail_catalog::provider::{
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
     StageTableOptions, plain_lakehouse_create_table_metadata_requirement,
 };
-use sail_catalog::utils::{quote_namespace_if_needed, resolve_local_table_dir};
+use sail_catalog::utils::{
+    normalize_remote_table_location, quote_namespace_if_needed, resolve_local_table_dir,
+};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, ManagedLocationReservation, TableColumnStatus,
     TableKind, TableReplacement, TableStatus, alter_column_default, alter_column_type,
@@ -33,6 +35,20 @@ fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
+fn same_remote_location(left: &str, right: &str) -> bool {
+    if left == right
+        || (!left.is_empty() && left.trim_end_matches('/') == right.trim_end_matches('/'))
+    {
+        return true;
+    }
+    match (
+        normalize_remote_table_location(left),
+        normalize_remote_table_location(right),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
 /// Empty tables can be registered before their directories exist. Resolve
 /// symlinks in the existing prefix and preserve the missing path components.
 fn physical_table_directory(mut path: std::path::PathBuf) -> Option<std::path::PathBuf> {
@@ -541,7 +557,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 let Some(location) = status.kind.location() else {
                     continue;
                 };
-                if (reserve || db.key() == database) && location == candidate {
+                if (reserve || db.key() == database) && same_remote_location(location, candidate) {
                     return Ok(None);
                 }
                 let Some(dir) = empty_dir else {
@@ -563,7 +579,9 @@ impl CatalogProvider for MemoryCatalogProvider {
         }
         for entry in self.reserved_locations.iter() {
             let reserved = entry.value();
-            if (reserve || &reserved.database == database) && reserved.location == candidate {
+            if (reserve || &reserved.database == database)
+                && same_remote_location(&reserved.location, candidate)
+            {
                 return Ok(None);
             }
             let Some(dir) = empty_dir else {
@@ -1536,18 +1554,29 @@ mod tests {
                 .is_none()
         );
 
-        // Remote warehouses (empty_dir = None) also prevent cross-namespace collisions.
+        // Remote warehouses (local_dir = None) also prevent cross-namespace collisions,
+        // including normalized URL aliases (trailing slashes, dot segments, scheme aliases,
+        // and percent-encoded paths).
         let remote_loc = "s3://bucket/shared/t";
         let remote_res = provider
             .reserve_managed_table_location(&db1, "t_remote", remote_loc, None, true)
             .await?;
         assert!(remote_res.is_some());
-        assert!(
-            provider
-                .reserve_managed_table_location(&db2, "t_remote", remote_loc, None, true)
-                .await?
-                .is_none()
-        );
+        for alias in [
+            "s3://bucket/shared/t",
+            "s3://bucket/shared/t/",
+            "s3://bucket/unused/../shared/t",
+            "s3a://bucket/./shared/t",
+            "s3://bucket/shared/%74",
+        ] {
+            assert!(
+                provider
+                    .reserve_managed_table_location(&db2, "t_remote", alias, None, true)
+                    .await?
+                    .is_none(),
+                "expected remote alias {alias} to conflict with reservation"
+            );
+        }
         drop(remote_res);
 
         let _ = std::fs::remove_dir_all(&base);

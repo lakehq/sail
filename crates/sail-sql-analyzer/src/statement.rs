@@ -466,13 +466,22 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
 
             let table = from_ast_object_name(name)?;
             let (definition, query) = from_ast_table_definition(definition)?;
-            let node = if let Some((_, _, source)) = clone {
+            let node = if let Some(sail_sql_parser::ast::statement::CloneTableClause {
+                source,
+                temporal,
+                ..
+            }) = clone
+            {
                 if query.is_some() {
                     return Err(SqlError::invalid("SHALLOW CLONE cannot have AS SELECT"));
                 }
+                let temporal = temporal
+                    .map(|temporal| crate::query::from_ast_temporal(*temporal).map(Box::new))
+                    .transpose()?;
                 spec::CommandNode::CloneTable {
                     table,
                     source: from_ast_object_name(source)?,
+                    temporal,
                     definition,
                 }
             } else if let Some(query) = query {
@@ -509,13 +518,22 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             let table = from_ast_object_name(name)?;
             let (definition, query) = from_ast_table_definition(definition)?;
-            let node = if let Some((_, _, source)) = clone {
+            let node = if let Some(sail_sql_parser::ast::statement::CloneTableClause {
+                source,
+                temporal,
+                ..
+            }) = clone
+            {
                 if query.is_some() {
                     return Err(SqlError::invalid("SHALLOW CLONE cannot have AS SELECT"));
                 }
+                let temporal = temporal
+                    .map(|temporal| crate::query::from_ast_temporal(*temporal).map(Box::new))
+                    .transpose()?;
                 spec::CommandNode::CloneTable {
                     table,
                     source: from_ast_object_name(source)?,
+                    temporal,
                     definition,
                 }
             } else if let Some(query) = query {

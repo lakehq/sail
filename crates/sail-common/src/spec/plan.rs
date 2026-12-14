@@ -403,6 +403,7 @@ pub enum CommandNode {
     CloneTable {
         table: ObjectName,
         source: ObjectName,
+        temporal: Option<Box<TableTemporal>>,
         #[serde(flatten)]
         definition: TableDefinition,
     },

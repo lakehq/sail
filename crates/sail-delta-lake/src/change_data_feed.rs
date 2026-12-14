@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit,
+};
 use datafusion::catalog::Session;
 use datafusion::common::{JoinType, NullEquality, Result, ScalarValue, plan_err};
 use datafusion::datasource::source::DataSourceExec;
@@ -16,6 +18,7 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use sail_common_datafusion::schema_evolution::FIELD_ALIASES_METADATA_KEY;
 
@@ -44,6 +47,112 @@ pub(crate) fn enabled(metadata: &Metadata) -> bool {
         .configuration()
         .get("delta.enableChangeDataFeed")
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+fn contains_changes(actions: &[Action]) -> bool {
+    actions.iter().any(|action| match action {
+        Action::Cdc(_) => true,
+        Action::Add(add) => add.data_change,
+        Action::Remove(remove) => remove.data_change,
+        _ => false,
+    })
+}
+
+/// A layout change can affect older CDF reads even when the destination is
+/// now empty. Only inspect history for a potentially incompatible change.
+/// Returns `(size, required)` where `required` is `true` for active files
+/// (including files being removed by the current refresh) and `false` for
+/// historical removed or CDC files that may already have been vacuumed.
+pub(crate) async fn files_with_dropped_columns<'a>(
+    table: &DeltaTable,
+    deletes: Option<impl Iterator<Item = &'a Add>>,
+    validate_layout: impl Fn() -> Result<()>,
+) -> Result<HashMap<String, (Option<i64>, bool)>> {
+    if deletes.is_some() {
+        validate_layout()?;
+    }
+    let mut files = HashMap::new();
+    let mut dropped = false;
+    let snapshot = table.snapshot()?;
+    let active_paths: HashSet<&str> = snapshot
+        .adds()
+        .iter()
+        .map(|add| add.path.as_str())
+        .collect();
+    let log_store = table.log_store();
+    let mut versions = list_delta_log_entries_from(log_store.object_store(None), 0)
+        .await?
+        .iter()
+        .filter_map(|entry| crate::delta_log::parse_commit_version_from_location(&entry.location))
+        .filter(|version| *version <= snapshot.version())
+        .collect::<Vec<_>>();
+    versions.sort_unstable();
+    // If cleanup removed the metadata that governed the earliest retained
+    // files, conservatively protect those changes as well.
+    let mut active = true;
+    let mut previous = None;
+    let buffer_size = snapshot.load_config().log_buffer_size.max(1);
+    let mut commits = futures::stream::iter(versions)
+        .map(|version| {
+            let log_store = log_store.clone();
+            async move {
+                let bytes = log_store.read_commit_entry(version).await?;
+                Ok::<_, datafusion_common::DataFusionError>((version, bytes))
+            }
+        })
+        .buffered(buffer_size);
+    while let Some((version, bytes)) = commits.try_next().await? {
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        if version != 0 && previous != Some(version - 1) {
+            active = true;
+            dropped = true;
+        }
+        previous = Some(version);
+        let actions = get_actions(version, &bytes)?;
+        for action in &actions {
+            if let Action::Metadata(metadata) = action {
+                active = enabled(metadata);
+                // A later clone can fill a gap with a different physical name.
+                // That does not make the earlier files safe to reinterpret.
+                if !dropped {
+                    dropped = crate::schema::mapping::may_have_dropped_columns(metadata)?;
+                }
+            }
+        }
+        if !active || !contains_changes(&actions) {
+            continue;
+        }
+        validate_layout()?;
+        if dropped {
+            // As in a CDF scan, explicit CDC files supersede inferred changes.
+            let cdc = actions
+                .iter()
+                .any(|action| matches!(action, Action::Cdc(_)));
+            for action in actions {
+                let (path, size) = match action {
+                    Action::Cdc(file) => (file.path, Some(file.size)),
+                    Action::Add(add) if !cdc && add.data_change => (add.path, Some(add.size)),
+                    Action::Remove(remove) if !cdc && remove.data_change => {
+                        (remove.path, remove.size)
+                    }
+                    _ => continue,
+                };
+                let required = active_paths.contains(path.as_str());
+                files
+                    .entry(path)
+                    .and_modify(|(_, req)| *req |= required)
+                    .or_insert((size, required));
+            }
+        }
+    }
+    if let Some(deletes) = deletes
+        && (dropped || crate::schema::mapping::may_have_dropped_columns(snapshot.metadata())?)
+    {
+        files.extend(deletes.map(|add| (add.path.clone(), (Some(add.size), true))));
+    }
+    Ok(files)
 }
 
 pub(crate) fn validate_schema(schema: &Schema) -> Result<()> {
@@ -298,6 +407,11 @@ impl ChangeDataFeedSource {
             }
             current.verify_change_data_feed()?;
             current.ensure_data_read_supported()?;
+            // A metadata-only version has no rows to project into the read schema.
+            // In particular, an empty clone can acquire required fields on refresh.
+            if !contains_changes(&actions) {
+                continue;
+            }
             validate_read_schema(current.schema(), snapshot.schema(), version)?;
             let cdc = actions
                 .iter()
@@ -620,19 +734,28 @@ impl ChangeDataFeedSource {
     }
 }
 
-fn validate_read_schema(historical: &Schema, read: &Schema, version: i64) -> Result<()> {
-    for field in historical.fields() {
-        let compatible = read
-            .field_with_name(field.name())
-            .is_ok_and(|target| read_compatible_field(field, target));
-        if !compatible {
-            return plan_err!(
-                "Change data feed cannot read incompatible schema at version {version}: column {}",
-                field.name()
-            );
-        }
+pub(crate) fn validate_read_schema(historical: &Schema, read: &Schema, version: i64) -> Result<()> {
+    if let Some(field) = incompatible_read_field(historical.fields(), read.fields()) {
+        return plan_err!(
+            "Change data feed cannot read incompatible schema at version {version}: column {}",
+            field.name()
+        );
     }
     Ok(())
+}
+
+fn incompatible_read_field<'a>(historical: &'a Fields, read: &'a Fields) -> Option<&'a FieldRef> {
+    // Older files can supply a null for a newly added field only if it is nullable.
+    historical
+        .iter()
+        .find(|field| {
+            read.find(field.name())
+                .is_none_or(|(_, target)| !read_compatible_field(field, target))
+        })
+        .or_else(|| {
+            read.iter()
+                .find(|field| !field.is_nullable() && historical.find(field.name()).is_none())
+        })
 }
 
 fn read_compatible_field(historical: &Field, read: &Field) -> bool {
@@ -644,11 +767,9 @@ fn read_compatible_field(historical: &Field, read: &Field) -> bool {
         return false;
     }
     match (historical.data_type(), read.data_type()) {
-        (DataType::Struct(historical), DataType::Struct(read)) => historical.iter().all(|field| {
-            read.iter()
-                .find(|target| target.name() == field.name())
-                .is_some_and(|target| read_compatible_field(field, target))
-        }),
+        (DataType::Struct(historical), DataType::Struct(read)) => {
+            incompatible_read_field(historical, read).is_none()
+        }
         (DataType::List(historical), DataType::List(read))
         | (DataType::LargeList(historical), DataType::LargeList(read)) => {
             read_compatible_field(historical, read)
