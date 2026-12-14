@@ -10,7 +10,7 @@ use datafusion::functions_aggregate::{
 use datafusion::functions_nested::string::array_to_string;
 use datafusion::functions_window::cume_dist::cume_dist_udwf;
 use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
-use datafusion::functions_window::nth_value::{first_value_udwf, last_value_udwf, nth_value_udwf};
+use datafusion::functions_window::nth_value::nth_value_udwf;
 use datafusion::functions_window::rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_common::ScalarValue;
@@ -50,9 +50,10 @@ use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::coerce_string_sum_arguments;
 use crate::function::common::{
-    WinFunction, WinFunctionInput, count_min_sketch_args, get_arguments_and_null_treatment,
-    get_null_treatment, hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
-    normalize_distinct_floats, theta_args_with_default_lg,
+    WinFunction, WinFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
+    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
+    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
+    theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -190,13 +191,10 @@ fn first_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         function_context: _,
     } = input;
     let (args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
-    // DataFusion physical proto drops IGNORE NULLS for WindowUDFExpr, so use a
-    // Sail UDWF with the null treatment encoded in the function state.
-    let fun = if matches!(null_treatment, Some(NullTreatment::IgnoreNulls)) {
-        WindowFunctionDefinition::WindowUDF(spark_first_value_udwf(true))
-    } else {
-        WindowFunctionDefinition::WindowUDF(first_value_udwf())
-    };
+    // Always use Sail's UDWF so IGNORE NULLS survives physical proto encoding
+    // and output field derivation strips column metadata while keeping type metadata.
+    let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
+    let fun = WindowFunctionDefinition::WindowUDF(spark_first_value_udwf(ignore_nulls));
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun,
         params: WindowFunctionParams {
@@ -222,11 +220,8 @@ fn last_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         function_context: _,
     } = input;
     let (args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
-    let fun = if matches!(null_treatment, Some(NullTreatment::IgnoreNulls)) {
-        WindowFunctionDefinition::WindowUDF(spark_last_value_udwf(true))
-    } else {
-        WindowFunctionDefinition::WindowUDF(last_value_udwf())
-    };
+    let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
+    let fun = WindowFunctionDefinition::WindowUDF(spark_last_value_udwf(ignore_nulls));
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun,
         params: WindowFunctionParams {
@@ -529,8 +524,8 @@ fn collect_set(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let arg = arguments.one()?;
-    let element_type = arg.get_type(function_context.schema)?;
-    let arg = normalize_distinct_floats(arg, &element_type);
+    let (_, element_field) = arg.to_field(function_context.schema)?;
+    let arg = normalize_distinct_floats(arg, element_field.data_type());
     let null_treatment = get_null_treatment(Some(ignore_nulls.unwrap_or(true)));
     let agg = expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
@@ -546,7 +541,7 @@ fn collect_set(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             distinct: true,
         },
     }));
-    Ok(coalesce_to_empty_array(agg, &element_type))
+    coalesce_to_empty_array(agg, element_field.as_ref())
 }
 
 fn array_agg_compacted(input: WinFunctionInput) -> PlanResult<expr::Expr> {
@@ -560,9 +555,9 @@ fn array_agg_compacted(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let arg = arguments.one()?;
-    let element_type = arg.get_type(function_context.schema)?;
+    let (_, element_field) = arg.to_field(function_context.schema)?;
     let arg = if distinct {
-        normalize_distinct_floats(arg, &element_type)
+        normalize_distinct_floats(arg, element_field.data_type())
     } else {
         arg
     };
@@ -582,14 +577,7 @@ fn array_agg_compacted(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             distinct,
         },
     }));
-    Ok(coalesce_to_empty_array(agg, &element_type))
-}
-
-/// Spark's `collect_list`/`collect_set` return an empty array for an empty window frame, but
-/// DataFusion's `array_agg` returns NULL over zero rows.
-fn coalesce_to_empty_array(agg: expr::Expr, element_type: &DataType) -> expr::Expr {
-    let empty = ScalarValue::List(ScalarValue::new_list_nullable(&[], element_type));
-    ScalarUDF::from(CoalesceFunc::new()).call(vec![agg, lit(empty)])
+    coalesce_to_empty_array(agg, element_field.as_ref())
 }
 
 fn listagg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
@@ -747,11 +735,7 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ("counter_diff", F::unknown("counter_diff")),
         ("cume_dist", F::window(cume_dist_udwf)),
         ("dense_rank", F::window(dense_rank_udwf)),
-        ("first", F::window(first_value_udwf)),
-        ("first_value", F::window(first_value_udwf)),
         ("lag", F::window(lag_udwf)),
-        ("last", F::window(last_value_udwf)),
-        ("last_value", F::window(last_value_udwf)),
         ("lead", F::window(lead_udwf)),
         ("nth_value", F::custom(nth_value)),
         ("ntile", F::window(spark_ntile_udwf)),

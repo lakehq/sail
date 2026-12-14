@@ -5,10 +5,11 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, GenericListArray, OffsetSizeTrait, as_large_list_array, as_list_array,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Float32Type};
-use datafusion_common::{Result, exec_err, plan_err};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type};
+use datafusion_common::{Result, exec_err, internal_err, plan_err};
 use datafusion_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 
 use super::norm::vector_norm_spark;
@@ -46,24 +47,37 @@ impl ScalarUDFImpl for VectorNormalize {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         // Spark 4.2 only accepts `ARRAY<FLOAT>` with an optional `FLOAT` degree and does not
         // implicitly cast other numeric types, so wider element types are rejected here as well.
-        let valid = match arg_types {
-            [vector] => is_float_vector(vector),
-            [vector, degree] => is_float_vector(vector) && degree == &DataType::Float32,
-            _ => false,
+        let vector = match args.arg_fields {
+            [vector] if is_float_vector(vector.data_type()) => vector,
+            [vector, degree]
+                if is_float_vector(vector.data_type())
+                    && degree.data_type() == &DataType::Float32 =>
+            {
+                vector
+            }
+            _ => {
+                let arg_types: Vec<&DataType> =
+                    args.arg_fields.iter().map(|f| f.data_type()).collect();
+                return plan_err!(
+                    "vector_normalize expects an ARRAY<FLOAT> argument and an optional FLOAT degree, got {arg_types:?}"
+                );
+            }
         };
-        if !valid {
-            return plan_err!(
-                "vector_normalize expects an ARRAY<FLOAT> argument and an optional FLOAT degree, got {arg_types:?}"
-            );
-        }
         let field = Arc::new(Field::new_list_field(DataType::Float32, true));
-        match &arg_types[0] {
-            DataType::LargeList(_) => Ok(DataType::LargeList(field)),
-            _ => Ok(DataType::List(field)),
-        }
+        let data_type = match vector.data_type() {
+            DataType::LargeList(_) => DataType::LargeList(field),
+            _ => DataType::List(field),
+        };
+        Ok(Arc::new(Field::new(self.name(), data_type, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

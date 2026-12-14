@@ -667,13 +667,13 @@ def test_parquet_sail_interval_round_trip(spark, tmp_path, skip_metadata):
     reader = spark.read.option("skipMetadata", skip_metadata)
 
     inferred = reader.parquet(path)
-    assert inferred.schema.simpleString() == "struct<v:interval hour,s:struct<x:interval day to second>>"
+    assert inferred.schema.simpleString() == "struct<v:interval hour,s:struct<x:interval minute>>"
     assert inferred.collect() == [Row(v=timedelta(hours=2), s=Row(x=timedelta(minutes=-3)))]
 
     for option, value in [("basePath", path), ("mergeSchema", True)]:
         inferred = spark.read.option("skipMetadata", skip_metadata).option(option, value).parquet(path)
-        assert inferred.schema.simpleString() == "struct<v:interval hour,s:struct<x:bigint>>"
-        assert inferred.collect() == [Row(v=timedelta(hours=2), s=Row(x=-180_000_000))]
+        assert inferred.schema.simpleString() == "struct<v:interval hour,s:struct<x:interval minute>>"
+        assert inferred.collect() == [Row(v=timedelta(hours=2), s=Row(x=timedelta(minutes=-3)))]
 
     raw = reader.schema("v BIGINT, s STRUCT<x: BIGINT>").parquet(path)
     assert raw.collect() == [Row(v=7_200_000_000, s=Row(x=-180_000_000))]

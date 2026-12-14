@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, GenericStringBuilder, OffsetSizeTrait};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::{as_generic_string_array, as_string_view_array};
 use datafusion_common::types::logical_string;
-use datafusion_common::{Result, ScalarValue, exec_err};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
-    Coercion, ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignatureClass,
-    Volatility,
+    Coercion, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
+    TypeSignatureClass, Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
 
@@ -59,12 +59,33 @@ impl ScalarUDFImpl for RewriteLikePatternFunc {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match &arg_types[0] {
-            DataType::LargeUtf8 => Ok(DataType::LargeUtf8),
-            DataType::Utf8 | DataType::Utf8View => Ok(DataType::Utf8),
-            other => exec_err!("Unsupported data type {other:?} for function rewrite_like_pattern"),
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [pattern, _escape] = args.arg_fields else {
+            return exec_err!(
+                "rewrite_like_pattern expects 2 arguments, got {}",
+                args.arg_fields.len()
+            );
+        };
+        let data_type = match pattern.data_type() {
+            DataType::LargeUtf8 => DataType::LargeUtf8,
+            DataType::Utf8 | DataType::Utf8View => DataType::Utf8,
+            other => {
+                return exec_err!(
+                    "Unsupported data type {other:?} for function rewrite_like_pattern"
+                );
+            }
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            data_type,
+            pattern.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -208,10 +229,9 @@ fn rewrite_like_into_string(buffer: &mut String, pattern: &str, escape: char) {
 #[cfg(test)]
 mod tests {
     use arrow::array::{Array, LargeStringArray, StringArray, StringViewArray};
-    use arrow::datatypes::Field;
     use datafusion_common::cast::{as_large_string_array, as_string_array};
     use datafusion_common::config::ConfigOptions;
-    use datafusion_common::{exec_datafusion_err, internal_err};
+    use datafusion_common::exec_datafusion_err;
 
     use super::*;
 
