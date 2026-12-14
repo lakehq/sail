@@ -66,7 +66,7 @@ def test_lake_formation_vending(storage, mode, capfd):
                 if name == "alias":
                     table["StorageDescriptor"]["Location"] = f"s3://{BUCKET}/{mode}/refresh"
                     table["TargetTable"] = {
-                        "CatalogId": "999999999999",
+                        "CatalogId": "999999999999:ns/child",
                         "DatabaseName": "producer",
                         "Name": alias_target,
                         "Region": "us-west-2",
@@ -172,7 +172,7 @@ def test_lake_formation_vending(storage, mode, capfd):
             signatures.clear()
             assert spark.table("sail.test_db.alias").first().id == 1
             assert ("GET", "temporary-1", "token-temporary-1") in signatures
-            assert requests[-1]["TableArn"] == "arn:aws:glue:us-west-2:999999999999:table/producer/refresh"
+            assert requests[-1]["TableArn"] == "arn:aws:glue:us-west-2:999999999999:table/ns/child/producer/refresh"
             assert signing_regions[-1] == "us-west-2"
 
             # Retarget the link twice without moving the data. Neither the old credentials

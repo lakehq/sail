@@ -332,7 +332,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
     let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
         return Ok(None);
     };
-    if action.is_none() && stores.routes_version() == 0 {
+    if action.is_none() && stores.routes_version() == 0 && !stores.has_table_bindings() {
         return Ok(None);
     }
     let (owner, name, provider, source) = if let Some(provider) = session_catalog {
@@ -373,7 +373,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         return Ok(None);
     }
     let Some(action) = action else {
-        stores.remove(&owner);
+        stores.clear_table_binding(&owner).await;
         return Ok(None);
     };
     let source = Arc::new(source);
@@ -1013,6 +1013,47 @@ mod tests {
                 "{ttl:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unregister_waits_for_first_credential_fetch_by_id() {
+        let provider = Arc::new(TtlCatalog {
+            response: || Ok(None),
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: true,
+        });
+        let (ctx, manager, stores) = test_session(provider);
+        let reference = vec!["default".to_string(), "items".to_string()];
+        let (_, owner, _) = table_owner(&manager, &reference).unwrap();
+        let resolved = test_resolved_table();
+        let target = storage_route_target(LOCATION, &LakehouseFormat::Iceberg).unwrap();
+        let binding = stores.bind_table_id(&owner, "original").await;
+        let clear = install_table_storage_credentials(
+            &ctx,
+            &reference,
+            &resolved,
+            TableStorageCredentialsUpdate::NoneIssued,
+        );
+        tokio::pin!(clear);
+        tokio::select! {
+            biased;
+            _ = &mut clear => panic!("unregistration skipped the pending credential fetch"),
+            _ = std::future::ready(()) => {}
+        }
+
+        stores
+            .install_not_issued(
+                &owner,
+                target.clone(),
+                StorageAccess::Read,
+                "denied".into(),
+                None,
+            )
+            .unwrap();
+        drop(binding);
+        clear.await.unwrap();
+        assert!(!stores.is_not_issued(&owner, &target, StorageAccess::Read));
+        assert!(!stores.has_table_bindings());
     }
 
     #[tokio::test]

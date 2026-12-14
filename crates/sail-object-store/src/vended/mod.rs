@@ -374,6 +374,26 @@ impl VendedObjectStores {
         current
     }
 
+    /// A first fetch by table ID can be pending before the first route is installed.
+    pub fn has_table_bindings(&self) -> bool {
+        !self.session().table_ids.is_empty()
+    }
+
+    /// Clear a catalog binding after any earlier fetch for this owner finishes.
+    pub async fn clear_table_binding(&self, owner: &TableOwnerKey) {
+        let binding = self.session().table_ids.get(owner).cloned();
+        let Some(binding) = binding else {
+            self.remove(owner);
+            return;
+        };
+        let guard = binding.lock_owned().await;
+        let mut session = self.session();
+        // Release our reference under the session lock so the binding can be
+        // discarded if there are no other fetches waiting for it.
+        drop(guard);
+        self.remove_owner_locked(&mut session, owner);
+    }
+
     /// Returns the current install generation for `owner`, if any routes are installed.
     pub fn owner_generation(&self, owner: &TableOwnerKey) -> Option<u64> {
         self.session().owner_generations.get(owner).copied()

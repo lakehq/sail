@@ -508,14 +508,6 @@ impl VendedObjectStores {
         {
             return false;
         }
-        // Keep the serialization point alive for an in-flight credential request.
-        if session_guard
-            .table_ids
-            .get(owner)
-            .is_some_and(|id| Arc::strong_count(id) == 1)
-        {
-            session_guard.table_ids.remove(owner);
-        }
         self.remove_owner_locked(&mut session_guard, owner);
         true
     }
@@ -525,6 +517,14 @@ impl VendedObjectStores {
         session_guard: &mut SessionRoutes,
         owner: &TableOwnerKey,
     ) {
+        // Keep the serialization point alive for an in-flight credential request.
+        if session_guard
+            .table_ids
+            .get(owner)
+            .is_some_and(|id| Arc::strong_count(id) == 1)
+        {
+            session_guard.table_ids.remove(owner);
+        }
         let mut session = PolicyTransitionGuard::enter(&self.policy_version, session_guard);
         session.owner_generations.remove(owner);
         let stores = read_unpoisoned(&self.stores);

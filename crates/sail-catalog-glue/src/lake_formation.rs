@@ -65,8 +65,14 @@ pub(super) fn table_arn(
         r if r.starts_with("eusc-") => "aws-eusc",
         _ => "aws",
     };
+    // Child catalogs qualify the account ID with a colon in Glue API calls,
+    // but their path is part of the resource in the table ARN.
+    let (account, path) = match catalog_id.split_once(':') {
+        Some((account, path)) => (account, format!("{path}/")),
+        None => (catalog_id, String::new()),
+    };
     Ok(format!(
-        "arn:{partition}:glue:{region}:{catalog_id}:table/{database}/{name}"
+        "arn:{partition}:glue:{region}:{account}:table/{path}{database}/{name}"
     ))
 }
 
