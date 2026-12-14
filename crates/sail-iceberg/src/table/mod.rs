@@ -315,6 +315,11 @@ impl Table {
                 .and_then(|version| version.parse::<i64>().ok())
         });
         let (chosen_snapshot, use_snapshot_schema) = if let Some(id) = snapshot_id {
+            if options.has_incremental_bounds {
+                return Err(DataFusionError::Plan(
+                    "Cannot use time travel in incremental scan".to_string(),
+                ));
+            }
             (
                 self.metadata
                     .snapshots
@@ -361,6 +366,11 @@ impl Table {
                         "Iceberg ref {ref_name} is not a tag"
                     )));
                 }
+                if options.has_incremental_bounds && !reference.is_branch() {
+                    return Err(DataFusionError::Plan(
+                        "Cannot use time travel in incremental scan".to_string(),
+                    ));
+                }
                 (reference.snapshot_id, !reference.is_branch())
             };
             (
@@ -378,6 +388,11 @@ impl Table {
                 use_snapshot_schema,
             )
         } else if let Some(ts_ms) = options.timestamp_as_of {
+            if options.has_incremental_bounds {
+                return Err(DataFusionError::Plan(
+                    "Cannot use time travel in incremental scan".to_string(),
+                ));
+            }
             (find_snapshot_by_ts(&self.metadata, ts_ms)?.clone(), true)
         } else {
             (

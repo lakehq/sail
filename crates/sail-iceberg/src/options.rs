@@ -111,8 +111,9 @@ impl r#gen::IcebergReadOptions {
     }
 
     pub(crate) fn resolve_option_layers(options: Vec<OptionLayer>) -> DataSourceResult<Self> {
-        validate_snapshot_selectors(&options)?;
+        let has_incremental_bounds = validate_snapshot_selectors(&options)?;
         let mut partial = r#gen::IcebergReadPartialOptions::initialize();
+        partial.has_incremental_bounds = Some(has_incremental_bounds);
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
@@ -140,7 +141,7 @@ pub(crate) fn snapshot_selector(lowercase_key: &str) -> Option<&'static str> {
 }
 
 // Validate before merging so that contradictory aliases cannot overwrite one another.
-fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> {
+fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<bool> {
     let mut selected: Option<(&str, &str)> = None;
     let mut start = None;
     let mut end = None;
@@ -191,15 +192,19 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
         }
     }
     if let Some((key, value)) = start.or(end) {
-        // A version may name a branch. Resolve it against the table before rejecting time travel.
-        let cause = if selected
-            .is_some_and(|(selector, _)| !matches!(selector, "branch" | "versionAsOf"))
-        {
+        // A non-numeric versionAsOf may name a branch. Preserve the incremental-bound flag so
+        // table reference resolution rejects tags while allowing branches.
+        let is_time_travel = selected.is_some_and(|(selector, selected_value)| match selector {
+            "branch" => false,
+            "versionAsOf" => selected_value.parse::<i64>().is_ok(),
+            _ => true,
+        });
+        let cause = if is_time_travel {
             "Cannot use time travel in incremental scan"
         } else if start.is_none() {
             "Cannot set only `end-snapshot-id` for incremental scans. Please, set `start-snapshot-id` too."
         } else {
-            return Ok(());
+            return Ok(true);
         };
         return Err(DataSourceError::InvalidOption {
             key: key.to_string(),
@@ -207,7 +212,7 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
             cause: Some(cause.to_string()),
         });
     }
-    Ok(())
+    Ok(false)
 }
 
 impl ResolveOptions for r#gen::IcebergWriteOptions {
@@ -415,5 +420,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn incremental_bounds_reject_numeric_version_as_of_and_track_named_refs() -> DataSourceResult<()>
+    {
+        for items in [
+            vec![
+                ("start-snapshot-id".into(), "1".into()),
+                ("versionAsOf".into(), "2".into()),
+            ],
+            vec![
+                ("end-snapshot-id".into(), "2".into()),
+                ("version_as_of".into(), "-10".into()),
+            ],
+            vec![
+                ("start-snapshot-id".into(), "1".into()),
+                ("tag".into(), "frozen".into()),
+            ],
+        ] {
+            let result = r#gen::IcebergReadOptions::resolve_option_layers(vec![
+                OptionLayer::OptionList { items },
+            ]);
+            assert!(
+                matches!(
+                    &result,
+                    Err(DataSourceError::InvalidOption { cause: Some(cause), .. })
+                        if cause == "Cannot use time travel in incremental scan"
+                ),
+                "unexpected result: {result:?}"
+            );
+        }
+
+        let named = r#gen::IcebergReadOptions::resolve_option_layers(vec![
+            OptionLayer::OptionList {
+                items: vec![
+                    ("start-snapshot-id".into(), "1".into()),
+                    ("versionAsOf".into(), "audit".into()),
+                ],
+            },
+        ])?;
+        assert!(named.has_incremental_bounds);
+        assert_eq!(named.version_as_of.as_deref(), Some("audit"));
+
+        let plain = r#gen::IcebergReadOptions::resolve_option_layers(vec![
+            OptionLayer::OptionList {
+                items: vec![("versionAsOf".into(), "audit".into())],
+            },
+        ])?;
+        assert!(!plain.has_incremental_bounds);
+        Ok(())
     }
 }

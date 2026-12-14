@@ -195,9 +195,34 @@ def test_time_travel_rejects_incremental_bounds(spark, iceberg_snapshot_history,
     start = {"start-snapshot-id": snapshots[0]["snapshot-id"]}
     end = {"end-snapshot-id": snapshots[1]["snapshot-id"]}
     for bounds in [start, end, start | end]:
-        for selector in [{"as-of-timestamp": millis}, {"timestampAsOf": stamp}, {"timestamp_as_of": stamp}]:
+        for selector in [
+            {"as-of-timestamp": millis},
+            {"timestampAsOf": stamp},
+            {"timestamp_as_of": stamp},
+            {"snapshot-id": snapshots[1]["snapshot-id"]},
+            {"versionAsOf": snapshots[1]["snapshot-id"]},
+            {"version_as_of": snapshots[1]["snapshot-id"]},
+        ]:
             with pytest.raises(Exception, match="Cannot use time travel in incremental scan"):
                 _read_with_selector(spark, table, path, entry, bounds | selector).collect()
+
+
+@pytest.mark.parametrize("entry", ["path", "table", "identifier"])
+def test_version_as_of_tag_rejects_incremental_bounds(spark, selector_table, entry):
+    table, table_path, snapshot_id, _ = selector_table
+    start = {"start-snapshot-id": snapshot_id}
+    end = {"end-snapshot-id": snapshot_id}
+    for selector in [{"versionAsOf": "frozen"}, {"version_as_of": "frozen"}, {"tag": "frozen"}]:
+        for bounds in [start, start | end]:
+            with pytest.raises(Exception, match="Cannot use time travel in incremental scan"):
+                _read_with_selector(spark, table, table_path, entry, bounds | selector).collect()
+
+    with pytest.raises(Exception, match="Cannot set only `end-snapshot-id`"):
+        _read_with_selector(spark, table, table_path, entry, end | {"versionAsOf": "frozen"}).collect()
+
+    for selector in [{"versionAsOf": "audit"}, {"branch": "audit"}, {"versionAsOf": "main"}]:
+        # Named branches are allowed alongside start-snapshot-id (not rejected as time travel).
+        _read_with_selector(spark, table, table_path, entry, start | selector).collect()
 
 
 @pytest.mark.parametrize("history", ["missing", "empty", "missing-snapshot"])

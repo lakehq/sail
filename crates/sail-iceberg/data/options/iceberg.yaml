@@ -131,6 +131,19 @@
         - option.metadataAsDataRead
       parser: crate::options::parsers::parse_bool
 
+- key: has_incremental_bounds
+  description: |
+    Internal flag set by the Iceberg read option resolver when incremental scan
+    bounds such as start-snapshot-id are present.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  supported: true
+  rust_type: bool
+  scopes: [read]
+  # Populated by the Iceberg resolver after validating selector combinations.
+  origins: []
+
 ### Write-Only Options ###
 
 - key: snapshot_properties
