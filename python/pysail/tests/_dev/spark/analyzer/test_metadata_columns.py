@@ -365,3 +365,56 @@ def test_delta_outer_metadata_after_child_binding(spark, lake_table):
         ).collect()
         == spark.sql("SELECT id, _metadata.file_size FROM hidden_columns ORDER BY id").collect()
     )
+
+
+@pytest.mark.parametrize("lake_table", ["delta"], indirect=True)
+def test_delta_metadata_window_and_union(spark, lake_table):
+    _, path = lake_table
+    spark.sql("INSERT INTO hidden_columns VALUES (30)").collect()
+    files = list(path.glob("*.parquet"))
+    sizes = sorted(file.stat().st_size for file in files for _ in range(pq.ParquetFile(file).metadata.num_rows))
+
+    def physical(query):
+        return spark.sql(f"EXPLAIN EXTENDED {query}").first()[0].split("== Physical Plan ==")[1]
+
+    window = """
+        SELECT m.file_size, row_number() OVER (ORDER BY m.file_name, id) AS rn
+        FROM (SELECT _metadata AS m, id FROM hidden_columns) q
+    """
+    rows = spark.sql(window).collect()
+    assert sorted(row.file_size for row in rows) == sizes
+    assert sorted(row.rn for row in rows) == [1, 2, 3]
+    plan = physical(window)
+    assert "file_name" in plan
+    assert "file_size" in plan
+    assert "file_block_start" not in plan
+
+    union = """
+        SELECT x.m.file_size FROM (
+            SELECT _metadata AS m FROM hidden_columns
+            UNION ALL SELECT _metadata AS other FROM hidden_columns
+        ) x
+    """
+    assert sorted(row.file_size for row in spark.sql(union).collect()) == sorted(sizes * 2)
+    plan = physical(union)
+    assert "file_size" in plan
+    assert "file_name" not in plan
+    assert "file_block_start" not in plan
+
+    # UNION DISTINCT compares entire structs, including the distinct file paths.
+    distinct = union.replace("UNION ALL", "UNION").replace("file_size", "file_block_start")
+    assert spark.sql(distinct).collect() == [(0,)] * len(files)
+    assert "file_path" in physical(distinct)
+
+    # The second branch produces a user struct that cannot be pruned in place.
+    mixed = """
+        SELECT x.m.file_size FROM (
+            SELECT _metadata AS m FROM hidden_columns
+            UNION ALL SELECT named_struct(
+                'file_path','user.path', 'file_name','user', 'file_size',88L,
+                'file_block_start',0L, 'file_block_length',88L,
+                'file_modification_time',TIMESTAMP'2020-01-01 00:00:00'
+            )
+        ) x
+    """
+    assert sorted(row.file_size for row in spark.sql(mixed).collect()) == sorted([*sizes, 88])

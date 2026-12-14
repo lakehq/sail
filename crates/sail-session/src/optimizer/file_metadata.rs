@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
-use datafusion::logical_expr::{Expr, LogicalPlan, TableScanBuilder};
+use datafusion::logical_expr::{Expr, LogicalPlan, TableScanBuilder, Union};
 use sail_delta_lake::logical::table_source::DeltaTableSource;
 
 /// Use bound expressions, including attributes recovered for ORDER BY, to
@@ -112,11 +112,36 @@ fn prune_inputs(plan: LogicalPlan, output: &RequiredFields) -> Result<Transforme
             }
             return Ok(Transformed::no(plan));
         }
+        LogicalPlan::Union(union) => {
+            // UNION ALL aligns the inputs by position. The internal column IDs
+            // of subsequent inputs usually differ from the output IDs.
+            let mut inputs = Vec::with_capacity(union.inputs.len());
+            let mut changed = false;
+            for input in &union.inputs {
+                let mut fields = RequiredFields::default();
+                for (field, source) in union.schema.fields().iter().zip(input.schema().fields()) {
+                    if let Some(usage) = output.0.get(field.name()) {
+                        fields.add(source.name(), usage);
+                    }
+                }
+                let child = prune_inputs(input.as_ref().clone(), &fields)?;
+                changed |= child.transformed;
+                inputs.push(Arc::new(child.data));
+            }
+            // recompute_schema retains the old Union schema when only nested
+            // fields change. Rebuild it strictly and keep the original plan if
+            // the branches need different fields or include a user struct.
+            if changed && let Ok(union) = Union::try_new(inputs) {
+                return Ok(Transformed::yes(LogicalPlan::Union(union)));
+            }
+            return Ok(Transformed::no(plan));
+        }
         LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
         | LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Join(_)
+        | LogicalPlan::Window(_)
         | LogicalPlan::Aggregate(_) => {
             required = output.clone();
             for input in plan.inputs() {
@@ -130,7 +155,7 @@ fn prune_inputs(plan: LogicalPlan, output: &RequiredFields) -> Result<Transforme
                 required.visit(&expr)?;
             }
         }
-        // Preserve the complete type across set operations, DISTINCT and
+        // Preserve full values for DISTINCT (including UNION DISTINCT) and
         // operators with their own schema or projection rules.
         _ => return Ok(Transformed::no(plan)),
     }
