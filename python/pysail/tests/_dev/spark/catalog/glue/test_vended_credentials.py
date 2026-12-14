@@ -24,7 +24,7 @@ from pysail.testing.spark.session import spark_session_factory
 
 BUCKET = "glue-vending"
 ACCOUNT = "123456789012"
-TABLE_ARN = f"arn:aws:glue:us-east-1:{ACCOUNT}:table/test_db/items"
+TABLE_ARN = "arn:aws:glue:eu-west-1:888888888888:table/producer_db/items"
 
 
 @pytest.fixture(scope="module")
@@ -55,6 +55,7 @@ def test_lake_formation_vending(storage, mode, capfd):
     signatures = []
     signing_regions = []
     lookups = []
+    database_lookups = []
     refresh_keys = []
     alias_target = "refresh"
 
@@ -78,7 +79,15 @@ def test_lake_formation_vending(storage, mode, capfd):
             body = json.loads(read_request_body(self))
             target = self.headers.get("X-Amz-Target")
             if target == "AWSGlue.GetDatabase":
-                self.respond({"Database": {"Name": "test_db"}})
+                database_lookups.append(body["Name"])
+                database = {"Name": body["Name"]}
+                if body["Name"] == "shared_db":
+                    database["TargetDatabase"] = {
+                        "CatalogId": "888888888888",
+                        "DatabaseName": "producer_db",
+                        "Region": "eu-west-1",
+                    }
+                self.respond({"Database": database})
             elif target == "AWSGlue.GetTables":
                 self.respond({"TableList": [{**listed, "IsRegisteredWithLakeFormation": False}]})
             elif target == "AWSGlue.CreateTable":
@@ -177,11 +186,13 @@ def test_lake_formation_vending(storage, mode, capfd):
             spark_session_factory(server.remote) as sessions,
         ):
             spark = sessions.create()
-            # A database resource link resolves shared_db to test_db in the Glue response.
+            # Only GetDatabase identifies the cross-region target of the database link.
             for _ in range(2):
                 assert spark.table("sail.shared_db.items").first().id == 1
             assert lookups == ["items", "items"]
+            assert "shared_db" in database_lookups
             assert requests == [{"TableArn": TABLE_ARN, "Permissions": ["SELECT"]}]
+            assert signing_regions == ["eu-west-1"]
             assert ("GET", "SELECT", "token-SELECT") in signatures
             logs = capfd.readouterr().err
             assert "aws_smithy_runtime" in logs
@@ -190,6 +201,7 @@ def test_lake_formation_vending(storage, mode, capfd):
 
             spark.sql("INSERT INTO sail.shared_db.items VALUES (2)")
             assert requests[-1] == {"TableArn": TABLE_ARN, "Permissions": ["ALL"]}
+            assert signing_regions[-1] == "eu-west-1"
             assert ("PUT", "ALL", "token-ALL") in signatures
 
             signatures.clear()
@@ -198,6 +210,7 @@ def test_lake_formation_vending(storage, mode, capfd):
             assert len(requests) == 2
             assert spark.table("sail.test_db.denied").first().id == 1
             assert requests[-1]["TableArn"].endswith("/denied")
+            assert signing_regions[-1] == "us-east-1"
             assert signatures
             assert all(s[1:] == ("ambient", None) for s in signatures)
 

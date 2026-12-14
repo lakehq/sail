@@ -222,6 +222,40 @@ impl GlueCatalogProvider {
         }
     }
 
+    async fn fetch_database(
+        &self,
+        database: &Namespace,
+    ) -> CatalogResult<aws_sdk_glue::types::Database> {
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+
+        let result = client
+            .get_database()
+            .set_catalog_id(self.catalog_id())
+            .name(&database_name)
+            .send()
+            .await;
+
+        match result {
+            Ok(output) => output
+                .database
+                .ok_or_else(|| CatalogError::External("Database response is empty".to_string())),
+            Err(sdk_err) => {
+                let service_err = sdk_err.into_service_error();
+                if service_err.is_entity_not_found_exception() {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::Database,
+                        database_name,
+                    ))
+                } else {
+                    Err(CatalogError::External(format!(
+                        "Failed to get database: {service_err}"
+                    )))
+                }
+            }
+        }
+    }
+
     async fn fetch_table(&self, database: &Namespace, table: &str) -> CatalogResult<Table> {
         let database_name = Self::database_name(database)?;
 
@@ -265,6 +299,42 @@ impl GlueCatalogProvider {
                 }
             }
         }
+    }
+
+    async fn resolved_table_status(
+        &self,
+        database: &Namespace,
+        table: &Table,
+    ) -> CatalogResult<TableStatus> {
+        let mut status = self.table_to_status(database, table)?;
+        if self.config.vended_credentials
+            && table.is_registered_with_lake_formation()
+            && raw_table_location(table)
+                .and_then(lake_formation::raw_s3_location)
+                .is_some()
+        {
+            // A database link can have the same name as its target, even across regions.
+            let target_database = if table.target_table().and_then(|t| t.region()).is_none() {
+                self.fetch_database(database).await?.target_database
+            } else {
+                None
+            };
+            let arn = lake_formation::table_arn(
+                table,
+                target_database.as_ref(),
+                &database.head,
+                self.config.catalog_id.as_deref(),
+                self.get_client()
+                    .await?
+                    .config()
+                    .region()
+                    .map(Region::as_ref),
+            )?;
+            status
+                .catalog_metadata
+                .push((lake_formation::TABLE_ARN.to_string(), arn));
+        }
+        Ok(status)
     }
 
     fn table_to_status(
@@ -425,28 +495,6 @@ impl GlueCatalogProvider {
             }
         }
 
-        let mut catalog_metadata = vec![];
-        if self.config.vended_credentials
-            && table.is_registered_with_lake_formation()
-            && raw_table_location(table)
-                .and_then(lake_formation::raw_s3_location)
-                .is_some()
-        {
-            let region = self
-                .clients
-                .get()
-                .and_then(|clients| clients.glue.config().region())
-                .map(Region::as_ref)
-                .or(self.config.region.as_deref());
-            let arn = lake_formation::table_arn(
-                table,
-                &database.head,
-                self.config.catalog_id.as_deref(),
-                region,
-            )?;
-            catalog_metadata.push((lake_formation::TABLE_ARN.to_string(), arn));
-        }
-
         Ok(TableStatus {
             catalog: Some(self.name.clone()),
             database: database.clone().into(),
@@ -463,7 +511,7 @@ impl GlueCatalogProvider {
                 properties,
                 is_external: true,
             },
-            catalog_metadata,
+            catalog_metadata: vec![],
         })
     }
 
@@ -1372,37 +1420,7 @@ impl CatalogProvider for GlueCatalogProvider {
     }
 
     async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
-        let client = self.get_client().await?;
-        let database_name = Self::database_name(database)?;
-
-        let result = client
-            .get_database()
-            .set_catalog_id(self.catalog_id())
-            .name(&database_name)
-            .send()
-            .await;
-
-        match result {
-            Ok(output) => {
-                let db = output.database().ok_or_else(|| {
-                    CatalogError::External("Database response is empty".to_string())
-                })?;
-                self.database_to_status(db)
-            }
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Database,
-                        database_name,
-                    ))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to get database: {service_err}"
-                    )))
-                }
-            }
-        }
+        self.database_to_status(&self.fetch_database(database).await?)
     }
 
     async fn list_databases(
@@ -1646,7 +1664,7 @@ impl CatalogProvider for GlueCatalogProvider {
                             "Existing Iceberg table has no metadata location".into(),
                         )
                     })?;
-                let status = self.table_to_status(database, glue_table)?;
+                let status = self.resolved_table_status(database, glue_table).await?;
                 initial_credentials = self.credential_update(&status);
                 let properties = match &status.kind {
                     TableKind::Table { properties, .. } => properties.clone(),
@@ -2111,7 +2129,8 @@ impl CatalogProvider for GlueCatalogProvider {
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
-        self.table_to_status(database, &self.fetch_table(database, table).await?)
+        self.resolved_table_status(database, &self.fetch_table(database, table).await?)
+            .await
     }
 
     async fn get_lakehouse_table(
@@ -2121,7 +2140,7 @@ impl CatalogProvider for GlueCatalogProvider {
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
         let table = self.fetch_table(database, table).await?;
-        let status = self.table_to_status(database, &table)?;
+        let status = self.resolved_table_status(database, &table).await?;
         let mut resolved = self
             .resolve_lakehouse_table(database, table.name(), &status, request)
             .await?;

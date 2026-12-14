@@ -6,8 +6,8 @@ use std::time::Duration;
 use object_store::path::Path;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ReplacementAuthority,
-    ScopedStorageCredentials, ScopedTableStorageCredentials, StorageAccess, TableAccessCleanup,
-    TableStorageCredentials,
+    ScopedStorageCredentials, ScopedTableStorageCredentials, StorageAccess, StorageLocationPrefix,
+    TableAccessCleanup, TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_object_store::{
@@ -63,6 +63,18 @@ fn storage_route_target(location: &str, format: &LakehouseFormat) -> Option<Stor
             StorageRouteTarget::from_url_and_prefix(&url, prefix).ok()
         }
         _ => StorageRouteTarget::from_url(&url).ok(),
+    }
+}
+
+impl TableStorageCredentialsRequest {
+    /// Checks that the object-store route matches the exact prefix validated by the catalog.
+    pub fn matches_storage_prefix(&self, prefix: &StorageLocationPrefix) -> bool {
+        storage_route_target(&self.location, &self.format).is_some_and(|target| {
+            let place = target.canonical_place();
+            place.scheme == prefix.scheme()
+                && place.authority == prefix.authority()
+                && place.prefix.as_ref() == prefix.decoded_segments().join("/")
+        })
     }
 }
 
@@ -678,6 +690,9 @@ impl PreparedCredentialEviction {
         (self.0)();
     }
 }
+
+// TODO: Invalidate pending credential fetches on table and database eviction, even
+// before the first route is installed. A late response can restore a dropped route.
 
 /// Captures a `'static` eviction handle that stops accessing the table's storage
 /// location with vended credentials once a drop completes or becomes indeterminate.

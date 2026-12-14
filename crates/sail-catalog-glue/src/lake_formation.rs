@@ -2,7 +2,7 @@
 
 use std::time::SystemTime;
 
-use aws_sdk_glue::types::Table;
+use aws_sdk_glue::types::{DatabaseIdentifier, Table};
 use aws_sdk_lakeformation::Client;
 use aws_sdk_lakeformation::config::{Builder, Region};
 use aws_sdk_lakeformation::operation::get_temporary_glue_table_credentials::GetTemporaryGlueTableCredentialsOutput;
@@ -31,6 +31,9 @@ pub(super) fn raw_s3_location(location: &str) -> Option<StorageLocationPrefix> {
 }
 
 fn s3_location(location: &str) -> Option<StorageLocationPrefix> {
+    if location.trim() != location {
+        return None;
+    }
     StorageLocationPrefix::parse_credential_prefix(location)
         .ok()
         .filter(|prefix| prefix.scheme() == "s3")
@@ -40,16 +43,22 @@ fn s3_location(location: &str) -> Option<StorageLocationPrefix> {
 /// while keeping the local namespace and name for session routing.
 pub(super) fn table_arn(
     table: &Table,
+    target_database: Option<&DatabaseIdentifier>,
     database: &str,
     catalog_id: Option<&str>,
     region: Option<&str>,
 ) -> CatalogResult<String> {
     let target = table.target_table();
-    let region = target.and_then(|t| t.region()).or(region).ok_or_else(|| {
-        CatalogError::InvalidArgument("Lake Formation requires an AWS region".into())
-    })?;
+    let region = target
+        .and_then(|t| t.region())
+        .or_else(|| target_database.and_then(|d| d.region()))
+        .or(region)
+        .ok_or_else(|| {
+            CatalogError::InvalidArgument("Lake Formation requires an AWS region".into())
+        })?;
     let catalog_id = target
         .and_then(|t| t.catalog_id())
+        .or_else(|| target_database.and_then(|d| d.catalog_id()))
         .or(table.catalog_id())
         .or(catalog_id)
         .ok_or_else(|| {
@@ -59,6 +68,7 @@ pub(super) fn table_arn(
         })?;
     let database = target
         .and_then(|t| t.database_name())
+        .or_else(|| target_database.and_then(|d| d.database_name()))
         .or(table.database_name())
         .unwrap_or(database);
     let name = target
@@ -93,9 +103,16 @@ pub(super) async fn fetch(
         LakehouseFormat::Iceberg => raw_s3_location(&request.location),
         _ => s3_location(&request.location),
     };
-    let (Some(arn), Some(location)) = (request.table_id, location) else {
+    let (Some(arn), Some(location)) = (request.table_id.as_deref(), location) else {
         return Ok(None);
     };
+    // URL parsing can collapse encoded dots or truncate an Iceberg key at '?' or '#'.
+    // Never install credentials on a different path, even if VendedS3Path is absent.
+    if !request.matches_storage_prefix(&location) {
+        return Err(CatalogError::RemoteProtocol(
+            "Glue table location does not match the storage route".into(),
+        ));
+    }
     // Sail supports full table access only. Do not advertise support for filters.
     let permission = match request.access {
         StorageAccess::Read => Permission::Select,
@@ -187,4 +204,31 @@ fn credentials(
         expires_at_ms: Some(expiration),
         access,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iceberg_routes_must_preserve_literal_s3_keys() -> Result<(), String> {
+        for (key, matches) in [
+            ("warehouse/tenant/%2e%2e/", false),
+            ("warehouse/tenant/.%2E/", false),
+            ("warehouse#v1", false),
+            ("warehouse?version", false),
+            ("warehouse/tenant%2F/", true),
+        ] {
+            let request = TableStorageCredentialsRequest {
+                location: format!("s3://bucket/{key}"),
+                access: StorageAccess::Read,
+                format: LakehouseFormat::Iceberg,
+                table_id: None,
+                staging_table_id: None,
+            };
+            let prefix = raw_s3_location(&request.location).ok_or("invalid literal S3 key")?;
+            assert_eq!(request.matches_storage_prefix(&prefix), matches, "{key}");
+        }
+        Ok(())
+    }
 }
