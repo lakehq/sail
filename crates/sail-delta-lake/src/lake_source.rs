@@ -34,9 +34,8 @@ use sail_common_datafusion::column_features::{
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaCheckConstraintExpr, DeltaConstraintViolation,
-    LakeSnapshotPins, MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, OptionLayer, PhysicalSinkMode,
-    SinkInfo, SinkMode, SourceInfo, TableDefinitionReplace, create_sort_order,
-    find_path_in_options,
+    LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
+    TableDefinitionReplace, create_sort_order, find_path_in_options,
 };
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::lakesource::{
@@ -3723,9 +3722,6 @@ fn build_effective_write_schema(
     let fields = base_schema
         .fields()
         .iter()
-        .filter(|field| {
-            field.name() != OPERATION_COLUMN && field.name() != MERGE_SOURCE_METRIC_COLUMN
-        })
         .map(|field| {
             let base_field = if make_query_nullable {
                 nullable_query_field(field)

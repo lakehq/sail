@@ -267,6 +267,8 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MIN_FILE_SIZE,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MAX_FILE_SIZE,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MAX_DELETED_ROWS_RATIO,
+            SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_ZORDER_CHECK_STATS_COLLECTION_ENABLED,
+            SparkConfigKey::SPARK_SQL_CASE_SENSITIVE,
         ] {
             if let Some(value) = config.get_option(key) {
                 output

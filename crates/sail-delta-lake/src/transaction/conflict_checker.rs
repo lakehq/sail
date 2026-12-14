@@ -816,6 +816,7 @@ mod tests {
     fn downgrade_to_snapshot_isolation_ignores_commit_info_and_handles_optimize() {
         let optimize_op = DeltaOperation::Optimize {
             predicate: None,
+            z_order_by: vec![],
             cluster_by: vec![],
         };
         let actions = vec![

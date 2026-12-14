@@ -3,6 +3,9 @@
 use std::collections::HashMap;
 
 use sail_common_datafusion::catalog::CatalogTableColumnIdentity;
+use sail_common_datafusion::datasource::{
+    MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, RowLevelCommand,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::options::r#gen::DeltaWriteOptions;
@@ -17,6 +20,10 @@ pub struct DeltaWriterExecOptions {
     pub write_batch_size: std::num::NonZeroUsize,
     pub merge_schema: bool,
     pub change_data: bool,
+    /// The planner added row-level operation tags or source counts to the input.
+    /// The same names are valid user and materialized row tracking columns in other plans.
+    #[serde(default)]
+    pub row_level_command: Option<RowLevelCommand>,
     #[serde(default)]
     pub merge_change_data_preimage: Option<String>,
     #[serde(default)]
@@ -42,6 +49,10 @@ pub struct DeltaWriterExecOptions {
     pub clustering_zorder_by: Option<String>,
     #[serde(default)]
     pub enforce_v1_required_properties: bool,
+    /// Materialized row tracking column names `(row_id_col, row_commit_version_col)` to write
+    /// into output Parquet files (excluded from Delta data-skipping stats).
+    #[serde(default)]
+    pub materialized_row_tracking_columns: Option<(String, String)>,
 }
 
 impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
@@ -51,6 +62,7 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             write_batch_size: options.write_batch_size,
             merge_schema: options.merge_schema,
             change_data: false,
+            row_level_command: None,
             merge_change_data_preimage: None,
             change_data_row_tags: false,
             merge_on_read: false,
@@ -64,11 +76,20 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             clustering_provider: None,
             clustering_zorder_by: None,
             enforce_v1_required_properties: false,
+            materialized_row_tracking_columns: None,
         }
     }
 }
 
 impl DeltaWriterExecOptions {
+    pub(super) fn is_metric_column(&self, name: &str) -> bool {
+        match name {
+            OPERATION_COLUMN => self.row_level_command.is_some() || self.change_data_row_tags,
+            MERGE_SOURCE_METRIC_COLUMN => self.row_level_command == Some(RowLevelCommand::Merge),
+            _ => false,
+        }
+    }
+
     pub fn overwrite_schema_enabled(&self) -> bool {
         self.overwrite_schema.unwrap_or(false)
     }

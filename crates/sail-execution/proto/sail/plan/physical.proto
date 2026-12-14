@@ -163,6 +163,7 @@ message ExtendedPhysicalExprNode {
     Float16LiteralExprNode float16_literal = 7;
     HilbertKeyExprNode hilbert_key = 8;
     ScalarUdfMetadataExprNode scalar_udf_metadata = 9;
+    ZOrderKeyExprNode zorder_key = 10;
   }
 }
 
@@ -177,6 +178,20 @@ message HilbertKeyExprNode {
 message HilbertColumnPath {
   repeated string segments = 1;
   repeated string string_boundaries = 2;
+}
+
+message ZOrderKeyExprNode {
+  repeated ZOrderColumnPath column_paths = 1;
+}
+
+message ZOrderColumnPath {
+  repeated string segments = 1;
+  repeated string string_boundaries = 2;
+  optional uint64 min_bound = 3;
+  optional uint64 max_bound = 4;
+  // Signed upper halves for unscaled decimal bounds, zero for u64 coordinates.
+  sint64 min_bound_high = 5;
+  sint64 max_bound_high = 6;
 }
 
 message Float16LiteralExprNode {

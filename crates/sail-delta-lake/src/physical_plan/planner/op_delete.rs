@@ -11,7 +11,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use sail_common_datafusion::datasource::{
-    MERGE_ROW_INDEX_COLUMN, OPERATION_COLUMN, RowLevelOperationType,
+    MERGE_ROW_INDEX_COLUMN, OPERATION_COLUMN, RowLevelCommand, RowLevelOperationType,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
@@ -207,7 +207,8 @@ pub async fn build_delete_plan(
     let operation = Some(DeltaOperation::Delete {
         predicate: condition.source,
     });
-    let writer_options = DeltaWriterExecOptions::from(ctx.options().clone());
+    let mut writer_options = DeltaWriterExecOptions::from(ctx.options().clone());
+    writer_options.row_level_command = (!partition_only).then_some(RowLevelCommand::Delete);
     let write_context = prepare_delta_write_context(
         ctx.table_url(),
         Some(snapshot_state),
