@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pytest
 from pyspark.errors import PySparkException
 
@@ -92,6 +94,19 @@ def test_incremental_append_reference_validation(spark, iceberg_snapshot_history
     ]:
         with pytest.raises(PySparkException, match=error):
             _appends(spark, location, first, end, **options).collect()
+
+
+def test_incremental_append_implicit_main(spark, iceberg_snapshot_history, tmp_path):
+    _, path, snapshots = iceberg_snapshot_history
+    metadata = _find_latest_metadata(path)
+    metadata.pop("refs", None)
+    legacy = tmp_path / "legacy"
+    (legacy / "metadata").mkdir(parents=True)
+    (legacy / "metadata" / "v1.metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    (legacy / "metadata" / "version-hint.text").write_text("1", encoding="utf-8")
+
+    appends = _appends(spark, legacy, snapshots[0]["snapshot-id"], versionAsOf="main")
+    assert appends.orderBy("id").collect() == [(2,), (3,)]
 
 
 def test_incremental_append_expired_parent(spark, iceberg_snapshot_history):

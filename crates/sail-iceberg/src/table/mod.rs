@@ -345,6 +345,9 @@ impl Table {
                     return plan_err!("Cannot find snapshot with ID {id}");
                 }
                 true
+            } else if version == MAIN_BRANCH && self.metadata.current_snapshot().is_some() {
+                // Older metadata can represent main with just current-snapshot-id.
+                false
             } else {
                 let reference = self.metadata.refs.get(version).ok_or_else(|| {
                     plan_datafusion_err!(
