@@ -6,7 +6,7 @@ use bytes::Bytes;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::{LakehouseExecutionContext, MetadataPointerAuthority};
 use sail_common_datafusion::error::CommitStateUnknownError;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -22,11 +22,14 @@ use crate::utils::metadata::metadata_files_for_version;
 
 /// A refreshed pointer may refer to a different table created under the same name.
 /// Check the bound identity before following an alias or preparing a new commit.
-pub(crate) fn validate_catalog_table_uuid(
+pub(crate) fn validate_rest_table_uuid(
     context: Option<&LakehouseExecutionContext>,
     metadata: &TableMetadata,
 ) -> Result<()> {
-    if let Some(id) = context.and_then(|context| context.table_identity.table_id.as_deref())
+    // Property-based catalogs may expose arbitrary user properties as table IDs.
+    if let Some(context) = context
+        && context.pointer == MetadataPointerAuthority::IcebergRest
+        && let Some(id) = context.table_identity.table_id.as_deref()
         && !metadata
             .table_uuid
             .is_some_and(|uuid| uuid::Uuid::parse_str(id).ok() == Some(uuid))

@@ -110,6 +110,21 @@ pub(crate) fn resolve_metadata_directory(
     // Joining the first manifest must yield a valid key even when the table
     // itself is published in the default filesystem metadata directory.
     if directory.scheme() != "file" {
+        // URL parsing silently collapses encoded dot segments and strips tabs
+        // and newlines. Inspect the original key before using the resolved URL.
+        if raw.trim().bytes().any(|byte| byte.is_ascii_control())
+            || raw.trim().split('/').any(|segment| {
+                segment.contains('%')
+                    && matches!(
+                        segment.to_ascii_lowercase().as_str(),
+                        "%2e" | "%2e%2e" | ".%2e" | "%2e."
+                    )
+            })
+        {
+            return Err(DataFusionError::Plan(
+                "Remote Iceberg write.metadata.path cannot contain control characters or encoded dot segments".into(),
+            ));
+        }
         let file = directory.join("manifest.avro").map_err(|error| {
             DataFusionError::Plan(format!("Invalid Iceberg metadata directory: {error}"))
         })?;
@@ -409,6 +424,32 @@ mod tests {
                 "{raw}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn remote_metadata_directory_rejects_encoded_dot_segments()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let table = Url::parse("s3://bucket/db/table/")?;
+        for raw in [
+            "%2E%2e/meta",
+            "s3://bucket/safe/%2e%2e/meta",
+            "dir/%2e/meta",
+            "dir/%2E./meta",
+            "dir/.%2e/meta",
+            "dir/.%2\ne/meta",
+        ] {
+            let properties = HashMap::from([("write.metadata.path".into(), raw.into())]);
+            assert!(
+                resolve_metadata_directory(&properties, &table).is_err(),
+                "{raw}"
+            );
+        }
+        let properties = HashMap::from([("write.metadata.path".into(), "../meta%2Edata".into())]);
+        assert_eq!(
+            resolve_metadata_directory(&properties, &table)?,
+            Some(Url::parse("s3://bucket/db/meta%2Edata/")?)
+        );
         Ok(())
     }
 

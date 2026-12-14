@@ -459,8 +459,10 @@ async fn procedure_retry_rejects_a_moved_metadata_root() {
 #[tokio::test]
 async fn unique_metadata_and_manifests_follow_definite_cas_outcomes() {
     for conflicts in [0, 1, MAX_PROCEDURE_COMMIT_RETRIES] {
-        let (store, catalog, ctx, url, context) =
+        let (store, catalog, ctx, url, mut context) =
             fixture(CasFault::Conflicts(conflicts), None).await;
+        // Property-based catalogs do not guarantee an Iceberg UUID here.
+        context.table_identity.table_id = Some("legacy-id".into());
         let before = store
             .inner
             .list(None)

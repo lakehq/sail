@@ -18,8 +18,8 @@ use crate::lake_source::{
 };
 use crate::operations::metadata_commit::{
     BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
-    PreviousMetadataFile, apply_snapshot_updates, validate_catalog_table_uuid,
-    validate_catalog_write_location,
+    PreviousMetadataFile, apply_snapshot_updates, validate_catalog_write_location,
+    validate_rest_table_uuid,
 };
 use crate::operations::snapshot::CreatedPathCleanup;
 use crate::procedure::cherrypick::CherryPick;
@@ -134,9 +134,7 @@ pub(crate) async fn load_commit_metadata(
     .await?;
     let metadata = TableMetadata::from_json(&bytes)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    if commit_mode.uses_catalog_metadata() {
-        validate_catalog_table_uuid(lakehouse_table, &metadata)?;
-    }
+    validate_rest_table_uuid(lakehouse_table, &metadata)?;
     if commit_mode == IcebergCatalogCommitMode::CatalogCommit
         && let Some((_, store)) = procedure_metadata_root(ctx, table_url, &metadata)?
     {
@@ -283,8 +281,8 @@ pub(crate) async fn commit_snapshot_operation(
         .await?;
         let mut metadata = TableMetadata::from_json(&bytes)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        if is_expiration || commit_mode.uses_catalog_metadata() {
-            validate_catalog_table_uuid(active_context, &metadata)?;
+        if !is_expiration {
+            validate_rest_table_uuid(active_context, &metadata)?;
         }
         if let Some(uuid) = initial_uuid {
             if metadata.table_uuid != uuid {
@@ -319,6 +317,12 @@ pub(crate) async fn commit_snapshot_operation(
             }
             if commit_mode.uses_catalog_metadata() && metadata.table_uuid.is_none() {
                 return plan_err!("Catalog expiration requires a table UUID");
+            }
+            if let Some(id) =
+                active_context.and_then(|context| context.table_identity.table_id.as_deref())
+                && metadata.table_uuid.map(|uuid| uuid.to_string()).as_deref() != Some(id)
+            {
+                return plan_err!("Catalog UUID does not match expiration metadata");
             }
             // Legacy filesystem metadata may lack a UUID. Capture the identity that will
             // actually be published, rather than letting serialization initialize a clone.

@@ -152,11 +152,6 @@ pub(super) async fn load_current_metadata(
     .await?;
     let metadata = TableMetadata::from_json(&bytes)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    if metadata_location.is_some() {
-        crate::operations::metadata_commit::validate_catalog_table_uuid(
-            lakehouse_table,
-            &metadata,
-        )?;
-    }
+    crate::operations::metadata_commit::validate_rest_table_uuid(lakehouse_table, &metadata)?;
     Ok(metadata)
 }
