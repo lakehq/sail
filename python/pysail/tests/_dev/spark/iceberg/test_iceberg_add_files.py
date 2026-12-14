@@ -84,6 +84,32 @@ def test_add_files_protects_source_directory(spark, tmp_path):
         spark.sql("DROP TABLE IF EXISTS add_files_guard")
 
 
+def test_add_files_protects_filtered_nested_symlink(spark, tmp_path):
+    source = tmp_path / "source"
+    partition = tmp_path / "external"
+    partition.mkdir()
+    (source / "p=a").mkdir(parents=True)
+    (source / "p=a" / "q=x").symlink_to(partition, target_is_directory=True)
+    selected = source / "p=b" / "q=y"
+    selected.mkdir(parents=True)
+    for path in [selected, partition]:
+        pq.write_table(pa.table({"id": [1]}), path / "part.parquet")
+    spark.sql(
+        "CREATE TABLE add_files_guard (id BIGINT, p STRING, q STRING) USING iceberg PARTITIONED BY (p, q) "
+        f"LOCATION '{(tmp_path / 'target').as_uri()}' TBLPROPERTIES ('write.metadata.path'='{partition.as_uri()}')"
+    )
+    try:
+        args = ", partition_filter => map('p', 'b')"
+        with pytest.raises(Exception, match="overlap"):
+            _add(spark, "add_files_guard", f"parquet.`{source}`", args)
+        assert not list(partition.glob("*.avro"))
+        spark.sql(f"ALTER TABLE add_files_guard SET TBLPROPERTIES ('write.metadata.path'='{tmp_path.as_uri()}/meta')")
+        assert _add(spark, "add_files_guard", f"parquet.`{source}`", args)[0] == 1
+        assert spark.table("add_files_guard").collect() == [(1, "b", "y")]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS add_files_guard")
+
+
 def test_add_files_empty_and_invalid_parallelism(spark, tmp_path):
     source = tmp_path / "source"
     source.mkdir()

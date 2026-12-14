@@ -116,7 +116,8 @@ fn registration_location(metadata_file: String) -> Result<(url::Url, String)> {
     // reader uses the URL-encoded key, so publish that same URL.
     let (url, location) = if let Some(url) = parse_absolute_url(&metadata_file) {
         let location = if url.scheme() == "file" {
-            metadata_file
+            let path = crate::io::literal_uri_path(&url, &metadata_file)?;
+            format!("file://{}/{path}", url.authority())
         } else {
             if metadata_file.contains('\\') {
                 return plan_err!(
@@ -228,6 +229,10 @@ mod tests {
             (
                 "file:///C:/old%20data/v1.metadata.json",
                 "file:///C:/old%20data/v1.metadata.json",
+            ),
+            (
+                "file:///C:/old%20data/./tmp/../meta files/v1.metadata.json",
+                "file:///C:/old%20data/meta files/v1.metadata.json",
             ),
         ] {
             let (url, location) = registration_location(input.into())?;

@@ -292,17 +292,21 @@ impl AddFiles {
             let objects = if let Some(file) = single_file {
                 vec![file]
             } else {
-                let mut directories = vec![prefix.clone()];
+                let check_local_partitions =
+                    source_url.scheme() == "file" && metadata_dir.is_some();
+                let mut directories = vec![(prefix.clone(), true)];
                 let mut files = Vec::new();
-                while let Some(directory) = directories.pop() {
+                while let Some((directory, selected)) = directories.pop() {
                     let listing = source_store.list_with_delimiter(Some(&directory)).await?;
-                    // S3 can list a zero-byte directory marker as the prefix itself.
-                    files.extend(
-                        listing
-                            .objects
-                            .into_iter()
-                            .filter(|object| object.location != directory),
-                    );
+                    if selected {
+                        // S3 can list a zero-byte directory marker as the prefix itself.
+                        files.extend(
+                            listing
+                                .objects
+                                .into_iter()
+                                .filter(|object| object.location != directory),
+                        );
+                    }
                     for child in listing.common_prefixes {
                         let Some(segment) = child.filename().filter(|s| !is_hidden_path_name(s))
                         else {
@@ -325,18 +329,25 @@ impl AddFiles {
                                     target,
                                 )?;
                             }
-                            if prune_directories
+                            if selected
+                                && prune_directories
                                 && let Some(expected) =
                                     filter.get(&decode_partition(name)?.to_lowercase())
                                 && **expected != decode_partition(value)?
                             {
                                 pruned_directory = true;
+                                // A deeper partition can still be a symlink to the
+                                // manifest directory. Inspect its children without
+                                // importing files from the filtered subtree.
+                                if check_local_partitions {
+                                    directories.push((child, false));
+                                }
                                 continue;
                             }
                         } else if !migration || backup_source {
                             continue;
                         }
-                        directories.push(child);
+                        directories.push((child, selected));
                     }
                 }
                 files

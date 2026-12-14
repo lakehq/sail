@@ -144,6 +144,12 @@ impl StoreContext {
     }
 }
 
+/// Normalize local dot segments without interpreting literal Hive percent escapes.
+fn literal_file_url(raw_path: &str) -> Result<Url, DataFusionError> {
+    Url::parse(&raw_path.replace('%', "%25"))
+        .map_err(|error| DataFusionError::Plan(error.to_string()))
+}
+
 pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
     // Hadoop Path strings in manifests contain literal object keys, including
     // spaces and Hive percent escapes. URL parsing would re-encode them.
@@ -155,21 +161,21 @@ pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, 
         if let Some(path) = path {
             #[cfg(windows)]
             if url.scheme() == "file" {
-                let path = url::Url::parse(&raw_path.replace('%', "%25"))
-                    .map_err(|e| DataFusionError::Plan(e.to_string()))?
+                let path = literal_file_url(raw_path)?
                     .to_file_path()
                     .map_err(|_| DataFusionError::Plan(format!("Invalid file path: {raw_path}")))?;
                 return Ok(ObjectPath::from_absolute_path(path)?);
             }
-            // Local filesystems treat repeated separators as one. Preserve literal
-            // percent escapes and let ObjectPath validate the remaining segments.
-            if url.scheme() == "file" && path.contains("//") {
-                let path = path
+            if url.scheme() == "file"
+                && (path.contains("//") || path.split('/').any(|part| matches!(part, "." | "..")))
+            {
+                let path = literal_file_url(raw_path)?
+                    .path()
                     .split('/')
                     .filter(|segment| !segment.is_empty())
                     .collect::<Vec<_>>()
                     .join("/");
-                return Ok(ObjectPath::parse(path)?);
+                return Ok(ObjectPath::from_url_path(path)?);
             }
             return Ok(ObjectPath::parse(path)?);
         }
