@@ -22,9 +22,38 @@ impl PlanResolver<'_> {
         qualifier: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        // Connector metadata survives a chain of DataFrame projections,
+        // but an alias on such a projection starts a new relation (SPARK-34923).
+        let projected = matches!(
+            input.node,
+            spec::QueryNode::Project { .. }
+                | spec::QueryNode::WithColumns { .. }
+                | spec::QueryNode::WithColumnsRenamed { .. }
+                | spec::QueryNode::ToDf { .. }
+                | spec::QueryNode::Drop { .. }
+        );
         let input = self
             .resolve_query_plan_with_hidden_fields(input, state)
             .await?;
+        let input = if projected {
+            let columns = input.schema().columns();
+            let fields: Vec<_> = columns
+                .into_iter()
+                .filter(|column| {
+                    !state
+                        .get_field_info(column.name())
+                        .is_ok_and(|info| info.is_metadata() && !info.projects_metadata())
+                })
+                .map(Expr::Column)
+                .collect();
+            if fields.len() == input.schema().fields().len() {
+                input
+            } else {
+                Self::projection_reusing_input_fields(fields, input)?
+            }
+        } else {
+            input
+        };
         let hidden = input
             .schema()
             .iter()
@@ -75,7 +104,7 @@ impl PlanResolver<'_> {
         let input = if columns.is_empty() {
             input
         } else {
-            Self::rename_query_output(input, columns, state)?
+            Self::rename_query_output(input, columns, false, state)?
         };
         let alias = TableReference::Bare {
             table: Arc::from(String::from(name)),
@@ -177,6 +206,7 @@ impl PlanResolver<'_> {
     pub(super) fn rename_query_output(
         input: LogicalPlan,
         columns: Vec<spec::Identifier>,
+        dataframe: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let mut visible = Vec::new();
@@ -185,7 +215,7 @@ impl PlanResolver<'_> {
             let info = state.get_field_info(column.name())?;
             if !info.is_metadata() {
                 visible.push(column);
-            } else if info.projects_metadata() {
+            } else if dataframe || info.projects_metadata() {
                 metadata.push(Expr::Column(column));
             }
         }

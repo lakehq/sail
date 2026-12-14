@@ -135,6 +135,24 @@ def test_metadata_projection(spark, lake_table, snapshot):
         ).first()[0]
         assert "file_size" in nested
         assert "file_block_start" not in nested
+        # The outer sort recovers a column missing from the projection.
+        query = """
+            SELECT q.m.file_size FROM (SELECT _metadata AS m FROM hidden_columns) q
+            WHERE q.m.file_size > 0 ORDER BY q.m.file_name
+        """
+        assert (
+            spark.sql(query).collect()
+            == spark.sql("SELECT _metadata.file_size FROM hidden_columns ORDER BY _metadata.file_name").collect()
+        )
+        physical = spark.sql(f"EXPLAIN EXTENDED {query}").first()[0].split("== Physical Plan ==")[1]
+        assert "file_name" in physical
+        assert "file_size" in physical
+        assert "file_block_start" not in physical
+        correlated = spark.sql("""
+            SELECT a.m.file_size FROM (SELECT _metadata AS m FROM hidden_columns) a
+            WHERE EXISTS (SELECT 1 FROM hidden_columns b WHERE b._metadata.file_name = a.m.file_name)
+        """)
+        assert sorted(correlated.collect()) == sorted(spark.sql(query).collect())
         shadowed = spark.sql(
             "EXPLAIN EXTENDED SELECT _metadata FROM hidden_columns a CROSS JOIN (SELECT 1 AS _metadata) b"
         ).first()[0]
@@ -223,3 +241,42 @@ def test_metadata_expression_inputs(spark, lake_table):
     assert frame.withColumn("my", f.col(field)).orderBy("id").collect() == expected
     assert frame.select("id").select("id", field).orderBy("id").collect() == expected
     assert frame.repartition(2, field).orderBy("id").collect() == [(10,), (20,)]
+
+
+def test_computed_metadata_and_outer_references(spark, lake_table):
+    fmt, _ = lake_table
+    field = "_pos" if fmt == "iceberg" else "_metadata.file_size"
+    expected = spark.sql(f"SELECT id, {field} FROM hidden_columns ORDER BY id").collect()  # noqa: S608
+    assert spark.sql(f"SELECT id, IDENTIFIER('' || '{field}') FROM hidden_columns ORDER BY id").collect() == expected  # noqa: S608
+    assert (
+        spark.sql("SELECT id, IDENTIFIER(:field) FROM hidden_columns ORDER BY id", args={"field": field}).collect()
+        == expected
+    )
+    assert spark.sql(
+        f"SELECT id FROM hidden_columns WHERE EXISTS (SELECT 1 FROM (SELECT 1) b WHERE {field} > 0) ORDER BY id"  # noqa: S608
+    ).collect() == [(row.id,) for row in expected if row[1] > 0]
+    if fmt == "iceberg":
+        assert spark.sql("SELECT id, (SELECT _pos) FROM hidden_columns ORDER BY id").collect() == expected
+        assert (
+            spark.sql("SELECT x.*, p FROM hidden_columns x, LATERAL (SELECT x._pos AS p) v ORDER BY id").collect()
+            == expected
+        )
+
+
+def test_metadata_across_dataframe_projections(spark, lake_table):
+    fmt, _ = lake_table
+    field = "_pos" if fmt == "iceberg" else "_metadata.file_size"
+    frame = spark.table("hidden_columns")
+    expected = frame.select("id", field).orderBy("id").collect()
+    assert frame.toDF("x").select("x", field).orderBy("x").collect() == expected
+    assert frame.withColumnRenamed("id", "x").select("x", field).orderBy("x").collect() == expected
+    assert frame.withColumn("y", f.lit(1)).drop("y").select("id", field).orderBy("id").collect() == expected
+    assert frame.drop("missing").select("id", field).orderBy("id").collect() == expected
+    assert frame.alias("q").select("q.id", f"q.{field}").orderBy("id").collect() == expected
+    projected = frame.select("id").alias("q")
+    if fmt == "iceberg":
+        # SPARK-34923. Connector metadata does not cross an alias of a projection.
+        with pytest.raises(Exception, match="cannot resolve attribute"):
+            projected.select("q._pos").collect()
+    else:
+        assert projected.select("q.id", "q._metadata.file_size").orderBy("id").collect() == expected

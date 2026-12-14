@@ -18,22 +18,12 @@ use crate::resolver::state::PlanResolverState;
 pub(super) struct MetadataScope<'a> {
     state: &'a mut PlanResolverState,
     previous: Vec<spec::ObjectName>,
-    previous_projection: Vec<spec::ObjectName>,
 }
 
 impl<'a> MetadataScope<'a> {
-    pub(super) fn new(
-        state: &'a mut PlanResolverState,
-        paths: Vec<spec::ObjectName>,
-        projection: Vec<spec::ObjectName>,
-    ) -> Self {
+    pub(super) fn new(state: &'a mut PlanResolverState, paths: Vec<spec::ObjectName>) -> Self {
         let previous = std::mem::replace(&mut state.metadata_references, paths);
-        let previous_projection = std::mem::replace(&mut state.metadata_projection, projection);
-        Self {
-            state,
-            previous,
-            previous_projection,
-        }
+        Self { state, previous }
     }
 
     pub(super) fn state(&mut self) -> &mut PlanResolverState {
@@ -44,7 +34,6 @@ impl<'a> MetadataScope<'a> {
 impl Drop for MetadataScope<'_> {
     fn drop(&mut self) {
         self.state.metadata_references = std::mem::take(&mut self.previous);
-        self.state.metadata_projection = std::mem::take(&mut self.previous_projection);
     }
 }
 
@@ -56,11 +45,10 @@ impl PlanResolver<'_> {
         &self,
         node: &spec::QueryNode,
         inherited: &[spec::ObjectName],
-        projected: &[spec::ObjectName],
-    ) -> (Vec<spec::ObjectName>, Vec<spec::ObjectName>) {
+        identifiers: &mut Vec<spec::Expr>,
+    ) -> Vec<spec::ObjectName> {
         use spec::QueryNode;
         let mut paths = inherited.to_vec();
-        let mut projection = Vec::new();
         let mut collect = |expr: &spec::Expr| {
             visit_expression(expr, &mut |expr| match expr {
                 spec::Expr::UnresolvedAttribute { name, .. }
@@ -71,73 +59,18 @@ impl PlanResolver<'_> {
                 {
                     paths.push(name.clone());
                 }
-                spec::Expr::IdentifierClause { expr } => {
-                    if let spec::Expr::Literal(
-                        spec::Literal::Utf8 { value: Some(value) }
-                        | spec::Literal::LargeUtf8 { value: Some(value) }
-                        | spec::Literal::Utf8View { value: Some(value) },
-                    ) = expr.as_ref()
-                        && let Ok(ast) = sail_sql_analyzer::parser::parse_object_name(value)
-                        && let Ok(name) = sail_sql_analyzer::expression::from_ast_object_name(ast)
-                    {
-                        paths.push(name);
-                    }
-                }
+                spec::Expr::IdentifierClause { expr } => identifiers.push(*expr.clone()),
                 spec::Expr::ScalarSubquery { subquery }
                 | spec::Expr::Exists { subquery, .. }
                 | spec::Expr::InSubquery { subquery, .. } => {
-                    self.collect_outer_metadata(subquery, &mut paths);
+                    self.collect_outer_metadata(subquery, &mut paths, identifiers);
                 }
                 _ => {}
             })
         };
         match node {
-            QueryNode::Project { expressions, .. } => {
-                // Only a plain attribute list proves the parent needs particular
-                // children. Stars and complex expressions may consume the struct.
-                let mut simple = true;
-                let mut selected = Vec::new();
-                for expression in expressions {
-                    let (expr, alias) = match expression {
-                        spec::Expr::Alias { expr, name, .. } if name.len() == 1 => {
-                            (expr.as_ref(), name.first())
-                        }
-                        expr => (expr, None),
-                    };
-                    if let spec::Expr::UnresolvedAttribute { name, .. } = expr
-                        && let Some(root) = name.parts().last()
-                    {
-                        projection.push(name.clone());
-                        if root.as_ref().starts_with('_') && !projected.is_empty() {
-                            let output = self.merge_name_key(alias.unwrap_or(root).as_ref());
-                            let children = projected
-                                .iter()
-                                .filter_map(|path| {
-                                    let (first, rest) = path.parts().split_first()?;
-                                    (self.merge_name_key(first.as_ref()) == output).then_some(rest)
-                                })
-                                .collect::<Vec<_>>();
-                            if !children.is_empty() && children.iter().all(|parts| parts.len() == 1)
-                            {
-                                selected.extend(
-                                    children
-                                        .into_iter()
-                                        .map(|parts| name.clone().child(parts[0].clone())),
-                                );
-                                continue;
-                            }
-                        }
-                    } else {
-                        simple = false;
-                    }
-                    collect(expression);
-                }
-                paths.extend(selected);
-                if !simple || projection.iter().all(|name| name.parts().len() == 1) {
-                    projection.clear();
-                }
-            }
-            QueryNode::WithColumns {
+            QueryNode::Project { expressions, .. }
+            | QueryNode::WithColumns {
                 aliases: expressions,
                 ..
             }
@@ -154,6 +87,16 @@ impl PlanResolver<'_> {
                 for (_, expr) in named_arguments {
                     collect(expr);
                 }
+            }
+            QueryNode::LateralJoin {
+                right,
+                join_condition,
+                ..
+            } => {
+                if let Some(condition) = join_condition {
+                    collect(condition);
+                }
+                self.collect_outer_metadata(right, &mut paths, identifiers);
             }
             QueryNode::Filter { condition, .. } => collect(condition),
             QueryNode::Sort { order, .. } => order.iter().for_each(|s| collect(&s.child)),
@@ -179,19 +122,6 @@ impl PlanResolver<'_> {
                 }
             }
             QueryNode::TableAlias { name, .. } | QueryNode::SubqueryAlias { alias: name, .. } => {
-                projection = projected
-                    .iter()
-                    .map(|path| {
-                        if let [first, rest @ ..] = path.parts()
-                            && !rest.is_empty()
-                            && self.merge_name_key(first.as_ref())
-                                == self.merge_name_key(name.as_ref())
-                        {
-                            return spec::ObjectName::from(rest.iter().cloned());
-                        }
-                        path.clone()
-                    })
-                    .collect();
                 // An alias may also be the name of the hidden struct. Keep
                 // both interpretations until the scan schema is available.
                 for path in inherited {
@@ -205,28 +135,23 @@ impl PlanResolver<'_> {
             }
             _ => {}
         }
-        (paths, projection)
+        paths
     }
 
     /// Correlated attributes must be available on the outer input before
-    /// the subquery enters its own resolution scope. Retain their qualifiers,
-    /// leaving local aliases to the subquery's own resolver.
-    fn collect_outer_metadata(&self, query: &spec::QueryPlan, paths: &mut Vec<spec::ObjectName>) {
+    /// the subquery enters its own resolution scope. Both qualified and
+    /// unqualified names may bind to the outer input. Local columns win.
+    fn collect_outer_metadata(
+        &self,
+        query: &spec::QueryPlan,
+        paths: &mut Vec<spec::ObjectName>,
+        identifiers: &mut Vec<spec::Expr>,
+    ) {
         use spec::QueryNode;
         let mut pending = vec![query];
         while let Some(plan) = pending.pop() {
             let node = &plan.node;
-            paths.extend(
-                self.metadata_references(node, &[], &[])
-                    .0
-                    .into_iter()
-                    .filter(|name| {
-                        name.parts()
-                            .iter()
-                            .skip(1)
-                            .any(|part| part.as_ref().starts_with('_'))
-                    }),
-            );
+            paths.extend(self.metadata_references(node, &[], identifiers));
             match node {
                 QueryNode::Project {
                     input: Some(input), ..
@@ -234,6 +159,8 @@ impl PlanResolver<'_> {
                 | QueryNode::LateralView {
                     input: Some(input), ..
                 }
+                | QueryNode::TableAlias { input, .. }
+                | QueryNode::SubqueryAlias { input, .. }
                 | QueryNode::Filter { input, .. }
                 | QueryNode::Sort { input, .. }
                 | QueryNode::Limit { input, .. }

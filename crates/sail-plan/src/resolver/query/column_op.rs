@@ -28,8 +28,11 @@ impl PlanResolver<'_> {
         columns: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
-        Self::rename_query_output(input, columns, state)
+        let input = self
+            .resolve_query_plan_with_hidden_fields(input, state)
+            .await?;
+        let input = self.remove_hidden_fields(input, state, true)?;
+        Self::rename_query_output(input, columns, true, state)
     }
 
     pub(super) async fn resolve_query_to_schema(
@@ -88,14 +91,21 @@ impl PlanResolver<'_> {
         rename_columns_map: Vec<(spec::Identifier, spec::Identifier)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_hidden_fields(input, state)
+            .await?;
+        let input = self.remove_hidden_fields(input, state, true)?;
 
         let schema = input.schema();
         let expr = schema
             .columns()
             .into_iter()
             .map(|column| {
-                let name = state.get_field_info(column.name())?.name().to_string();
+                let info = state.get_field_info(column.name())?;
+                if info.is_metadata() {
+                    return Ok(Expr::Column(column));
+                }
+                let name = info.name().to_string();
                 // Spark aliases each renamed column, even to its own name, so only
                 // the columns that are not renamed remain the same attributes.
                 let mut renamed = name.clone();
@@ -124,7 +134,10 @@ impl PlanResolver<'_> {
         column_names: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_hidden_fields(input, state)
+            .await?;
+        let input = self.remove_hidden_fields(input, state, true)?;
         let schema = input.schema();
         let excluded = columns
             .into_iter()

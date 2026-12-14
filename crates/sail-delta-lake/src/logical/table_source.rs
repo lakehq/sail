@@ -122,11 +122,35 @@ impl DeltaTableSource {
         let mut table = self.clone();
         let mut schema = table.schema.as_ref().clone();
         let mut fields = schema.fields.to_vec();
+        if !table.config.file_metadata.is_empty() {
+            fields.pop();
+        }
         fields.push(crate::datasource::file_metadata::metadata_field(&metadata));
         schema.fields = fields.into();
         table.schema = Arc::new(schema);
         table.config.file_metadata = metadata;
         table
+    }
+
+    /// Narrow the hidden struct on this query's scan after its expressions
+    /// have been bound. A declared user column is never eligible for pruning.
+    pub fn project_file_metadata(
+        &self,
+        children: &std::collections::HashSet<String>,
+    ) -> Option<Self> {
+        let selected = self
+            .config
+            .file_metadata
+            .iter()
+            .copied()
+            .filter(|field| children.contains(field.name()))
+            .collect::<Vec<_>>();
+        (!selected.is_empty() && selected.len() < self.config.file_metadata.len())
+            .then(|| self.with_file_metadata(selected))
+    }
+
+    pub fn has_file_metadata(&self) -> bool {
+        !self.config.file_metadata.is_empty()
     }
 
     pub fn snapshot(&self) -> &Arc<DeltaSnapshot> {

@@ -319,7 +319,6 @@ pub(super) struct PlanResolverState {
     next_id: usize,
     next_lateral_id: usize,
     pub metadata_references: Vec<spec::ObjectName>,
-    pub metadata_projection: Vec<spec::ObjectName>,
     next_origin: usize,
     /// Multipart relation names represented by opaque DataFusion qualifiers.
     relation_names: HashMap<TableReference, Vec<String>>,
@@ -394,7 +393,6 @@ impl PlanResolverState {
             next_id: 0,
             next_lateral_id: 0,
             metadata_references: vec![],
-            metadata_projection: vec![],
             next_origin: 0,
             relation_names: HashMap::new(),
             fields: HashMap::new(),

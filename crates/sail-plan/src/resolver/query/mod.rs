@@ -78,12 +78,21 @@ impl PlanResolver<'_> {
         use spec::QueryNode;
 
         let project_metadata = !state.metadata_references.is_empty();
-        let (references, projection) = self.metadata_references(
-            &plan.node,
-            &state.metadata_references,
-            &state.metadata_projection,
-        );
-        let mut scope = metadata::MetadataScope::new(state, references, projection);
+        let mut identifiers = vec![];
+        let mut references =
+            self.metadata_references(&plan.node, &state.metadata_references, &mut identifiers);
+        // Use the same parameter binding and folding as attribute resolution.
+        // Invalid expressions are diagnosed in their normal resolution scope.
+        for identifier in identifiers {
+            let schema = Arc::new(datafusion_common::DFSchema::empty());
+            if let Ok(name) = self
+                .resolve_identifier_name(identifier, &schema, state)
+                .await
+            {
+                references.push(name);
+            }
+        }
+        let mut scope = metadata::MetadataScope::new(state, references);
         let state = scope.state();
         let plan_id = plan.plan_id;
         let plan = match plan.node {
