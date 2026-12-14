@@ -718,7 +718,7 @@ pub(crate) fn prepare_table_storage_credentials_eviction<C: SessionExtensionAcce
     table: &[String],
 ) -> Option<PreparedCredentialEviction> {
     let stores = ctx.extension::<VendedObjectStores>().ok()?;
-    if stores.routes_version() == 0 {
+    if stores.routes_version() == 0 && !stores.has_table_bindings() {
         return None;
     }
     let (_, owner, _) = table_owner(manager, table).ok()?;
@@ -739,7 +739,7 @@ pub(crate) fn prepare_resolved_table_storage_credentials_eviction<
     provider: &dyn CatalogProvider,
 ) -> Option<PreparedCredentialEviction> {
     let stores = ctx.extension::<VendedObjectStores>().ok()?;
-    if stores.routes_version() == 0 {
+    if stores.routes_version() == 0 && !stores.has_table_bindings() {
         return None;
     }
     let (_, owner) = canonical_table_owner(catalog, database, table, provider);
@@ -758,7 +758,7 @@ pub(crate) fn prepare_database_storage_credentials_eviction<
     database: &[String],
 ) -> Option<PreparedCredentialEviction> {
     let stores = ctx.extension::<VendedObjectStores>().ok()?;
-    if stores.routes_version() == 0 {
+    if stores.routes_version() == 0 && !stores.has_table_bindings() {
         return None;
     }
     let resolved = manager.resolve_database_with_provider(database).ok()?;
@@ -1047,6 +1047,35 @@ mod tests {
                 vec![StorageAccess::Read, StorageAccess::Read],
                 "{ttl:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn eviction_releases_table_bindings_without_routes() {
+        let provider = Arc::new(TtlCatalog {
+            response: || Ok(None),
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: true,
+        });
+        let (ctx, manager, stores) = test_session(provider);
+        let reference = vec!["default".to_string(), "items".to_string()];
+        let (_, owner, _) = table_owner(&manager, &reference).unwrap();
+        for database in [false, true] {
+            drop(
+                stores
+                    .bind_table_id(&owner, None, Some(LOCATION), 1)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(stores.routes_version(), 0);
+            assert!(stores.has_table_bindings());
+            let eviction = if database {
+                prepare_database_storage_credentials_eviction(&ctx, &manager, &reference[..1])
+            } else {
+                prepare_table_storage_credentials_eviction(&ctx, &manager, &reference)
+            };
+            eviction.unwrap().evict();
+            assert!(!stores.has_table_bindings());
         }
     }
 

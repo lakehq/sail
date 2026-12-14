@@ -356,6 +356,11 @@ impl VendedObjectStores {
         self.is_not_issued_impl(owner, target, access)
     }
 
+    /// An unregistered table can have a binding without ever installing a route.
+    pub fn has_table_bindings(&self) -> bool {
+        !self.session().table_ids.is_empty()
+    }
+
     /// Bind the local owner to the catalog table for an on-demand credential fetch.
     /// A resource link can change targets without changing the storage location.
     /// Hold the guard through cache lookup and installation, including refusals.

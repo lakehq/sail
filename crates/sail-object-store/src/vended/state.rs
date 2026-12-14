@@ -550,14 +550,14 @@ impl VendedObjectStores {
         namespace: &[String],
         case_insensitive: bool,
     ) {
-        if self.routes_version.load(Ordering::Acquire) == 0 {
-            return;
-        }
         let mut session_guard = self.session();
         session_guard.table_ids.retain(|owner, id| {
             Arc::strong_count(id) > 1
                 || !owner.matches_namespace(catalog, namespace, case_insensitive)
         });
+        if session_guard.version == 0 {
+            return;
+        }
         let has_matching_owner = session_guard
             .routes
             .keys()
