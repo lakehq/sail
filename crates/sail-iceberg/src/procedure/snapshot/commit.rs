@@ -240,7 +240,7 @@ pub(crate) async fn commit_snapshot_operation(
         };
         let metadata_file = match metadata_location.as_deref() {
             Some(location) if is_expiration => {
-                crate::procedure::expire_snapshots::checked_metadata_path(
+                crate::procedure::expire_snapshots::checked_metadata_pointer(
                     &store_context,
                     table_url,
                     location,
@@ -551,7 +551,10 @@ pub(crate) async fn commit_snapshot_operation(
                 || matches!(commit_mode, IcebergCatalogCommitMode::Filesystem))
             && let Err(error) = IcebergCatalogCommitCoordinator::new(ctx, table)
                 .update_metadata_location(
-                    table_properties,
+                    strict_catalog
+                        .as_ref()
+                        .map(|table| table.status.display_properties.as_slice())
+                        .unwrap_or(table_properties),
                     recorded_metadata_location.as_deref(),
                     prepared_metadata.location(),
                     use_metadata_location_fallback.then_some(&metadata),
@@ -645,7 +648,7 @@ async fn finish_expiration(
                     None
                 };
                 let file = match pointer.as_deref() {
-                    Some(location) => crate::procedure::expire_snapshots::checked_metadata_path(
+                    Some(location) => crate::procedure::expire_snapshots::checked_metadata_pointer(
                         store, url, location,
                     )?
                     .to_string(),
@@ -714,7 +717,7 @@ fn validate_expiration_response(
             .ok_or_else(|| {
                 DataFusionError::Execution("Missing expiration commit pointer".into())
             })?;
-        crate::procedure::expire_snapshots::checked_metadata_path(store, url, pointer)?;
+        crate::procedure::expire_snapshots::checked_metadata_pointer(store, url, pointer)?;
         if Some(pointer) == previous {
             return plan_err!("Expiration response did not publish a new metadata pointer");
         }

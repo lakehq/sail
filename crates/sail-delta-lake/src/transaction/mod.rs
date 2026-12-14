@@ -454,10 +454,6 @@ impl OperationMetrics {
                 self.num_output_bytes = None;
                 self.num_output_files = None;
             }
-            // TODO: Restore should report numRestoredFiles / numRemovedFiles /
-            // restoredFilesSize / removedFilesSize / numOfFilesAfterRestore /
-            // tableSizeAfterRestore. Requires the restore exec to aggregate these
-            // counts from the snapshot diff it produces.
             DeltaOperation::Clone { .. }
             | DeltaOperation::Convert { .. }
             | DeltaOperation::Restore { .. }
@@ -986,6 +982,7 @@ async fn finalize_attempt(
         &finalized_actions,
         protocol.as_ref(),
         metadata.as_ref(),
+        operation,
     )?;
     Ok(finalized_actions)
 }
@@ -1228,6 +1225,7 @@ fn validate_final_actions(
     actions: &[CommitAction],
     protocol: &Protocol,
     metadata: &Metadata,
+    operation: &DeltaOperation,
 ) -> DeltaResult<()> {
     let mut seen_domains = HashSet::new();
     let mut has_cdc = false;
@@ -1279,7 +1277,8 @@ fn validate_final_actions(
     {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DeletionVectors).into());
     }
-    if !table_property_enabled(metadata.configuration(), "delta.enableDeletionVectors")
+    if !matches!(operation, DeltaOperation::Restore { .. })
+        && !table_property_enabled(metadata.configuration(), "delta.enableDeletionVectors")
         && has_add_deletion_vector
     {
         let existing_deletion_vectors: HashSet<_> = read_snapshot
@@ -1541,11 +1540,10 @@ impl CommitBuilder {
     //     self
     // }
 
-    // /// Maximum number of times to retry the transaction before failing to commit
-    // pub fn with_max_retries(mut self, max_retries: usize) -> Self {
-    //     self.max_retries = max_retries;
-    //     self
-    // }
+    pub(crate) fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
 
     // /// Specify all the post commit hook properties
     // pub fn with_post_commit_hook(mut self, post_commit_hook: PostCommitHookProperties) -> Self {
@@ -4187,7 +4185,13 @@ mod tests {
                         metadata,
                         &append_operation(),
                     )?;
-                    validate_final_actions(read_snapshot, actions, protocol, metadata)
+                    validate_final_actions(
+                        read_snapshot,
+                        actions,
+                        protocol,
+                        metadata,
+                        &append_operation(),
+                    )
                 });
         if let Some(expected) = expected_error {
             assert!(

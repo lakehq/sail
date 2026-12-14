@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::num::NonZeroU8;
 use std::sync::{Arc, LazyLock};
 
-use arrow::datatypes::{Date32Type, Decimal128Type, DecimalType};
+use arrow::datatypes::{Date32Type, Decimal128Type, Decimal256Type, DecimalType, i256};
 use arrow_schema::{DataType, Field, FieldRef, IntervalUnit, Schema, SchemaRef, TimeUnit};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
 use chrono::NaiveDate;
@@ -650,7 +650,12 @@ pub fn cast_catalog_partition_value(
                 "invalid boolean partition value: {value}"
             )),
         },
-        DataType::Decimal128(precision, scale) => catalog_decimal(&value, *precision, *scale),
+        DataType::Decimal32(precision, scale)
+        | DataType::Decimal64(precision, scale)
+        | DataType::Decimal128(precision, scale)
+        | DataType::Decimal256(precision, scale) => {
+            catalog_decimal(&value, *precision, *scale).and_then(|v| v.cast_to(ty))
+        }
         DataType::Float32 => java_float::<f32>(catalog_float_literal(&value))
             .map(|v| ScalarValue::Float32(Some(v)))
             .ok_or_else(|| plan_datafusion_err!("invalid float partition value: {value}")),
@@ -667,6 +672,86 @@ pub fn cast_catalog_partition_value(
         Err(_) if !ansi => ScalarValue::try_from(ty),
         result => result,
     }
+}
+
+fn interval_partition_qualifier(field: &Field) -> Result<spec::SparkIntervalMetadata> {
+    match field.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY) {
+        Some(metadata) => spec::SparkIntervalMetadata::from_json(metadata)
+            .map_err(|e| plan_datafusion_err!("{e}")),
+        None if matches!(field.data_type(), DataType::Duration(_)) => {
+            Ok(spec::SparkIntervalMetadata::DayTime {
+                start_field: spec::DayTimeIntervalField::Day,
+                end_field: spec::DayTimeIntervalField::Second,
+            })
+        }
+        None => Ok(spec::SparkIntervalMetadata::YearMonth {
+            start_field: spec::YearMonthIntervalField::Year,
+            end_field: spec::YearMonthIntervalField::Month,
+        }),
+    }
+}
+
+fn parse_interval_partition_value(
+    value: &str,
+    qualifier: spec::SparkIntervalMetadata,
+) -> Result<ScalarValue> {
+    match parse_interval_with_qualifier(value, qualifier) {
+        Ok(IntervalValue::YearMonth { months, .. }) => {
+            Ok(ScalarValue::IntervalYearMonth(Some(months)))
+        }
+        Ok(IntervalValue::Microsecond { microseconds, .. }) => {
+            Ok(ScalarValue::DurationMicrosecond(Some(microseconds)))
+        }
+        Err(e) => plan_err!("invalid interval partition value {value}: {e}"),
+        _ => plan_err!("unexpected interval partition value: {value}"),
+    }
+}
+
+/// Spark interval casts have stricter lexical rules than SQL literals and directory values.
+pub fn cast_interval_partition_value(value: &str, field: &Field) -> Result<ScalarValue> {
+    use spec::DayTimeIntervalField::{Day, Hour, Minute, Second};
+
+    #[expect(clippy::expect_used)]
+    static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i-u)^INTERVAL\s+[+-]?'([+0-9.: -]+)'\s+(?:YEAR|MONTH|DAY|HOUR|MINUTE|SECOND)",
+            r"(?:\s+TO\s+(?:MONTH|HOUR|MINUTE|SECOND))?$",
+        ))
+        .expect("valid interval literal pattern")
+    });
+    #[expect(clippy::expect_used)]
+    static YEAR_MONTH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[+-]?[0-9]+(?:-[0-9]+)?$").expect("valid year-month pattern")
+    });
+    #[expect(clippy::expect_used)]
+    static DAY_TIME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[+-]?([0-9]{1,13})(?: [0-9]{1,2})?(?::[0-9]{1,2}){0,2}(?:\.[0-9]{1,9})?$")
+            .expect("valid day-time pattern")
+    });
+
+    let qualifier = interval_partition_qualifier(field)?;
+    let value = value.trim_matches(|c: char| c == ' ' || c.is_ascii_control());
+    let body = LITERAL
+        .captures(value)
+        .and_then(|c| c.get(1))
+        .map_or(value, |m| m.as_str());
+    // The qualified parser below checks the exact units, field count and numeric ranges.
+    let valid = match qualifier {
+        spec::SparkIntervalMetadata::YearMonth { .. } => YEAR_MONTH.is_match(body),
+        spec::SparkIntervalMetadata::DayTime { start_field, .. } => {
+            let limit = match start_field {
+                Day => 9,
+                Hour => 10,
+                Minute => 12,
+                Second => 13,
+            };
+            DAY_TIME.captures(body).is_some_and(|c| c[1].len() <= limit)
+        }
+    };
+    if !valid {
+        return plan_err!("invalid interval partition value: {value}");
+    }
+    parse_interval_partition_value(value, qualifier)
 }
 
 // Spark also accepts case-insensitive special values in casts from strings.
@@ -701,7 +786,7 @@ fn catalog_decimal(value: &str, precision: u8, scale: i8) -> Result<ScalarValue>
         i128::from(decimal.digits()) - i128::from(decimal.fractional_digit_count());
     // Bound exponent expansion before rounding a scientific-notation value to the target scale.
     let unscaled = if decimal.is_zero() || digits_before_point < -i128::from(scale) {
-        0
+        Zero::zero()
     } else if digits_before_point > i128::from(precision) - i128::from(scale) {
         return Err(invalid());
     } else {
@@ -709,9 +794,16 @@ fn catalog_decimal(value: &str, precision: u8, scale: i8) -> Result<ScalarValue>
             .with_scale_round(i64::from(scale), RoundingMode::HalfUp)
             .into_bigint_and_exponent()
             .0
-            .to_i128()
-            .ok_or_else(invalid)?
     };
+    if precision > Decimal128Type::MAX_PRECISION {
+        let unscaled = unscaled
+            .to_string()
+            .parse::<i256>()
+            .map_err(|_| invalid())?;
+        Decimal256Type::validate_decimal_precision(unscaled, precision, scale)?;
+        return Ok(ScalarValue::Decimal256(Some(unscaled), precision, scale));
+    }
+    let unscaled = unscaled.to_i128().ok_or_else(invalid)?;
     Decimal128Type::validate_decimal_precision(unscaled, precision, scale)?;
     Ok(ScalarValue::Decimal128(Some(unscaled), precision, scale))
 }
@@ -927,30 +1019,7 @@ fn parse_text_partition_value(
             literal.cast_to(ty).or_else(|_| ScalarValue::try_from(ty))
         }
         DataType::Interval(IntervalUnit::YearMonth) | DataType::Duration(TimeUnit::Microsecond) => {
-            let qualifier = match field.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY) {
-                Some(metadata) => spec::SparkIntervalMetadata::from_json(metadata)
-                    .map_err(|e| plan_datafusion_err!("{e}"))?,
-                None if matches!(ty, DataType::Duration(_)) => {
-                    spec::SparkIntervalMetadata::DayTime {
-                        start_field: spec::DayTimeIntervalField::Day,
-                        end_field: spec::DayTimeIntervalField::Second,
-                    }
-                }
-                None => spec::SparkIntervalMetadata::YearMonth {
-                    start_field: spec::YearMonthIntervalField::Year,
-                    end_field: spec::YearMonthIntervalField::Month,
-                },
-            };
-            match parse_interval_with_qualifier(value, qualifier) {
-                Ok(IntervalValue::YearMonth { months, .. }) => {
-                    Ok(ScalarValue::IntervalYearMonth(Some(months)))
-                }
-                Ok(IntervalValue::Microsecond { microseconds, .. }) => {
-                    Ok(ScalarValue::DurationMicrosecond(Some(microseconds)))
-                }
-                Err(e) => plan_err!("invalid interval partition value {value}: {e}"),
-                _ => plan_err!("unexpected interval partition value: {value}"),
-            }
+            parse_interval_partition_value(value, interval_partition_qualifier(field)?)
         }
         DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) => {
             let qualifier = spec::SparkIntervalMetadata::DayTime {
@@ -1209,6 +1278,29 @@ mod tests {
             value,
             ScalarValue::TimestampMicrosecond(Some(0), Some("UTC".into()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_partition_casts_preserve_width_and_validate_the_exponent() -> Result<()> {
+        for expected in [
+            ScalarValue::Decimal32(Some(1235), 8, 2),
+            ScalarValue::Decimal64(Some(1235), 16, 2),
+            ScalarValue::Decimal128(Some(1235), 38, 2),
+            ScalarValue::Decimal256(Some(i256::from(1235)), 76, 2),
+        ] {
+            let ty = expected.data_type();
+            assert_eq!(
+                cast_catalog_partition_value("１２.３４５".into(), &ty, true, "UTC")?,
+                expected
+            );
+            let invalid = "0e999999999999";
+            assert!(cast_catalog_partition_value(invalid.into(), &ty, true, "UTC").is_err());
+            assert_eq!(
+                cast_catalog_partition_value(invalid.into(), &ty, false, "UTC")?,
+                ScalarValue::try_from(&ty)?
+            );
+        }
         Ok(())
     }
 

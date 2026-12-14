@@ -156,6 +156,14 @@ async fn read_entries_with_bounds(
                 raw.data_file.upper_bounds,
                 &mut entry.data_file.upper_bounds,
             )?;
+            // Rewrites now have exact bytes in the data file, including opaque
+            // bounds. Keep only the distinction between absent and empty maps.
+            if !entry.data_file.lower_bounds.is_empty() {
+                entry.metric_encoding.lower_bounds = None;
+            }
+            if !entry.data_file.upper_bounds.is_empty() {
+                entry.metric_encoding.upper_bounds = None;
+            }
         }
     }
     Ok((manifest_metadata, entries, needs_normalization))

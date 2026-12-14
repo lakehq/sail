@@ -12,10 +12,14 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::metadata_relation::{IcebergMetadataRelationType, files};
+use crate::io::{ManifestReadBudget, load_snapshot_manifest_list_with_budget};
+use crate::metadata_relation::{
+    IcebergMetadataRelationType, entries, files, manifests, position_deletes,
+};
 use crate::spec::ManifestFile;
 use crate::table::Table;
 use crate::table::files::{EntrySelection, manifest_entries};
@@ -46,6 +50,8 @@ pub(crate) struct MetadataRelationScan {
     pub source: MetadataScanSource,
     pub projection: Vec<usize>,
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub snapshot_id: Option<i64>,
 }
 
 /// Reads immutable metadata on the executing worker; the plan contains no result rows.
@@ -66,7 +72,7 @@ impl IcebergMetadataRelationExec {
             return plan_err!("Invalid Iceberg metadata relation scan");
         }
         if matches!(scan.source, MetadataScanSource::ManifestEntries { .. })
-            != (scan.relation == IcebergMetadataRelationType::Files)
+            != scan.relation.uses_manifest_entry_scan()
         {
             return plan_err!("Iceberg metadata relation does not match its scan source");
         }
@@ -162,21 +168,116 @@ impl ExecutionPlan for IcebergMetadataRelationExec {
                 .await?;
                 let mut remaining = scan.limit.unwrap_or(usize::MAX);
                 if let MetadataScanSource::ManifestEntries { groups, selection } = &scan.source {
-                    let projection = files::FilesProjection::try_new(table.metadata(), &scan.projection)?;
-                    'manifests: for manifest in &groups[partition] {
-                        let files = manifest_entries(table.store_context(), manifest).await?
-                            .into_iter().filter(|entry| selection.matches(entry))
-                            .map(|entry| entry.data_file).collect::<Vec<_>>();
-                        for chunk in files.chunks(batch_size) {
-                            let count = chunk.len().min(remaining);
-                            let batch = projection.batch(&chunk[..count])?;
-                            yield batch;
-                            remaining -= count;
-                            if remaining == 0 { break 'manifests; }
+                    match scan.relation {
+                        IcebergMetadataRelationType::Entries
+                        | IcebergMetadataRelationType::AllEntries => {
+                            let projection =
+                                entries::EntriesProjection::try_new(table.metadata(), &scan.projection)?;
+                            'manifests: for manifest in &groups[partition] {
+                                let matched = manifest_entries(table.store_context(), manifest)
+                                    .await?
+                                    .into_iter()
+                                    .filter(|entry| selection.matches(entry))
+                                    .collect::<Vec<_>>();
+                                for chunk in matched.chunks(batch_size) {
+                                    let count = chunk.len().min(remaining);
+                                    let batch = projection.batch(&chunk[..count])?;
+                                    yield batch;
+                                    remaining -= count;
+                                    if remaining == 0 {
+                                        break 'manifests;
+                                    }
+                                }
+                            }
+                        }
+                        IcebergMetadataRelationType::PositionDeletes => {
+                            let projection = position_deletes::PositionDeletesProjection::try_new(
+                                table.metadata(),
+                                &scan.projection,
+                            )?;
+                            'manifests: for manifest in &groups[partition] {
+                                let matched = manifest_entries(table.store_context(), manifest)
+                                    .await?
+                                    .into_iter()
+                                    .filter(|entry| selection.matches(entry))
+                                    .collect::<Vec<_>>();
+                                for entry in matched {
+                                    let mut batches = projection
+                                        .read_file(
+                                            table.store_context(),
+                                            &entry.data_file,
+                                            batch_size,
+                                            remaining,
+                                        )
+                                        .await?;
+                                    while let Some(batch) = batches.try_next().await? {
+                                        let count = batch.num_rows();
+                                        yield batch;
+                                        remaining = remaining.saturating_sub(count);
+                                        if remaining == 0 {
+                                            break 'manifests;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            let projection =
+                                files::FilesProjection::try_new(table.metadata(), &scan.projection)?;
+                            'manifests: for manifest in &groups[partition] {
+                                let matched = manifest_entries(table.store_context(), manifest)
+                                    .await?
+                                    .into_iter()
+                                    .filter(|entry| selection.matches(entry))
+                                    .collect::<Vec<_>>();
+                                for chunk in matched.chunks(batch_size) {
+                                    let count = chunk.len().min(remaining);
+                                    let batch = projection.batch(&chunk[..count])?;
+                                    yield batch;
+                                    remaining -= count;
+                                    if remaining == 0 {
+                                        break 'manifests;
+                                    }
+                                }
+                            }
                         }
                     }
+                } else if scan.relation == IcebergMetadataRelationType::AllManifests {
+                    let projection = manifests::AllManifestsProjection::try_new(
+                        table.metadata(),
+                        &scan.projection,
+                    )?;
+                    let mut input = ManifestReadBudget::new(u64::MAX, usize::MAX);
+                    let mut buffered = Vec::with_capacity(batch_size.min(remaining));
+                    'snapshots: for snapshot in &table.metadata().snapshots {
+                        let snapshot_id = snapshot.snapshot_id();
+                        let list = load_snapshot_manifest_list_with_budget(
+                            table.store_context(),
+                            snapshot,
+                            &mut input,
+                        )
+                        .await?;
+                        for manifest in list.into_entries() {
+                            buffered.push((snapshot_id, manifest));
+                            remaining -= 1;
+                            if buffered.len() >= batch_size || remaining == 0 {
+                                yield projection.batch(&buffered)?;
+                                buffered.clear();
+                                if remaining == 0 {
+                                    break 'snapshots;
+                                }
+                            }
+                        }
+                    }
+                    if !buffered.is_empty() {
+                        yield projection.batch(&buffered)?;
+                    }
                 } else {
-                    let batch = scan.relation.record_batch(&table).await?.project(&scan.projection)?;
+                    let batch = scan
+                        .relation
+                        .record_batch(&table, scan.snapshot_id)
+                        .await?
+                        .project(&scan.projection)?;
                     let count = batch.num_rows().min(remaining);
                     for offset in (0..count).step_by(batch_size) {
                         yield batch.slice(offset, batch_size.min(count - offset));

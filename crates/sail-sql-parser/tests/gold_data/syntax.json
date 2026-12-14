@@ -6305,6 +6305,14 @@
               }
             },
             {
+              "name": "Keyword(Restore)",
+              "node": {
+                "terminal": {
+                  "keyword": "RESTORE"
+                }
+              }
+            },
+            {
               "name": "Keyword(Restrict)",
               "node": {
                 "terminal": {
@@ -8270,6 +8278,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Keyword(Table)"
+                }
+              }
+            },
+            {
+              "name": "Option(Keyword(To))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Keyword(To)"
                 }
               }
             },
@@ -10555,6 +10571,25 @@
                   {
                     "sequence": [
                       {
+                        "nonTerminal": "Keyword(Restore)"
+                      },
+                      {
+                        "nonTerminal": "Option(Keyword(Table))"
+                      },
+                      {
+                        "nonTerminal": "Either(StringLiteral, ObjectName)"
+                      },
+                      {
+                        "nonTerminal": "Option(Keyword(To))"
+                      },
+                      {
+                        "nonTerminal": "TemporalClause"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "Keyword(Convert)"
                       },
                       {
@@ -10838,6 +10873,9 @@
                       },
                       {
                         "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "Option(PartitionClause)"
                       }
                     ]
                   },

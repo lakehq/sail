@@ -18,7 +18,7 @@ use url::Url;
 
 use super::arguments::{optional_bool, optional_i32, optional_string, optional_string_map};
 use super::expire_snapshots::{
-    MAX_DELETE_CONCURRENCY, MAX_PATHS, OrphanPrefixes, checked_metadata_path, checked_path,
+    MAX_DELETE_CONCURRENCY, MAX_PATHS, OrphanPrefixes, checked_metadata_pointer, checked_path,
     gc_enabled, referenced_table_paths,
 };
 use super::table::ProcedureTable;
@@ -195,16 +195,17 @@ async fn view_candidates(
 #[derive(PartialEq)]
 struct MetadataPointer {
     raw: Option<String>,
-    external_location: Option<String>,
     path: Path,
 }
 
 impl MetadataPointer {
     async fn read(&self, ctx: &TaskContext, store: &StoreContext) -> Result<Vec<u8>> {
+        // Prefix aliases govern comparisons only. Read the catalog URI through
+        // the same object-store registration as an ordinary table scan.
         load_registered_metadata(
             &ctx.runtime_env(),
             &store.base,
-            self.external_location.as_deref(),
+            self.raw.as_deref(),
             self.path.as_ref(),
         )
         .await
@@ -213,7 +214,6 @@ impl MetadataPointer {
 
 async fn current_pointer(
     ctx: &TaskContext,
-    prefixes: &Prefixes,
     table: &ProcedureTable,
     url: &Url,
     store: &StoreContext,
@@ -236,7 +236,6 @@ async fn current_pointer(
         let path = crate::table::find_latest_metadata_file(&store.base, url).await?;
         Ok(MetadataPointer {
             raw: None,
-            external_location: None,
             path: Path::parse(path)?,
         })
     } else {
@@ -244,19 +243,9 @@ async fn current_pointer(
             .ok_or_else(|| {
                 DataFusionError::Plan("Missing authoritative Iceberg metadata pointer".into())
             })?;
-        let (external_location, path) = match crate::utils::parse_absolute_url(&pointer) {
-            Some(location) if prefixes.same_store(url, &pointer, &location) => {
-                (None, checked_path(store, &location, &pointer)?)
-            }
-            Some(_) => (
-                Some(pointer.clone()),
-                checked_metadata_path(store, url, &pointer)?,
-            ),
-            None => (None, checked_path(store, url, &pointer)?),
-        };
+        let path = checked_metadata_pointer(store, url, &pointer)?;
         Ok(MetadataPointer {
             raw: Some(pointer),
-            external_location,
             path,
         })
     }
@@ -397,14 +386,14 @@ pub(super) async fn execute(
     if !prefix.prefix_matches(&store.prefix_path) || prefix.as_ref().is_empty() {
         return plan_err!("Orphan file scan location must be within the table directory");
     }
-    let pointer = current_pointer(ctx, &prefixes, table, url, &store).await?;
+    let pointer = current_pointer(ctx, table, url, &store).await?;
     let bytes = pointer.read(ctx, &store).await?;
     let metadata =
         TableMetadata::from_json(&bytes).map_err(|e| DataFusionError::External(Box::new(e)))?;
     if !gc_enabled(&metadata) {
         return plan_err!("Cannot delete orphan files: GC is disabled");
     }
-    if prefixes.store_path(&store, url, &metadata.location)? != store.prefix_path
+    if checked_path(&store, url, &metadata.location)? != store.prefix_path
         || table
             .lakehouse_table()
             .and_then(|t| t.table_identity.table_id.as_ref())
@@ -478,7 +467,7 @@ pub(super) async fn execute(
 
     if !candidates.is_empty() {
         // A filesystem table may be replaced at the same versioned metadata path.
-        if current_pointer(ctx, &prefixes, table, url, &store).await? != pointer
+        if current_pointer(ctx, table, url, &store).await? != pointer
             || pointer.read(ctx, &store).await? != bytes
         {
             return plan_err!(
@@ -991,5 +980,651 @@ mod tests {
         assert!(base.head(&orphan).await.is_err());
         assert!(base.head(&replaced).await.is_ok());
         assert!(base.head(&wrong_version).await.is_ok());
+    }
+
+    #[derive(Debug)]
+    struct AgedObjectStore {
+        inner: InMemory,
+        timestamps:
+            std::sync::Mutex<std::collections::HashMap<Path, chrono::DateTime<chrono::Utc>>>,
+    }
+
+    impl std::fmt::Display for AgedObjectStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "AgedObjectStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for AgedObjectStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let mut res = self.inner.get_opts(location, options).await?;
+            if let Some(ts) = self.timestamps.lock().expect("timestamps").get(location) {
+                res.meta.last_modified = *ts;
+            }
+            Ok(res)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let overrides = self.timestamps.lock().expect("timestamps").clone();
+            self.inner
+                .list(prefix)
+                .map(move |item| {
+                    let mut meta = item?;
+                    if let Some(ts) = overrides.get(&meta.location) {
+                        meta.last_modified = *ts;
+                    }
+                    Ok(meta)
+                })
+                .boxed()
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    struct PointerOrphanCatalog {
+        location: String,
+        pointer: std::sync::Mutex<String>,
+        marker: &'static str,
+        advance_on_get: std::sync::Mutex<Option<String>>,
+        get_count: std::sync::atomic::AtomicUsize,
+    }
+
+    fn orphan_unsupported<T>() -> sail_catalog::error::CatalogResult<T> {
+        Err(sail_catalog::error::CatalogError::NotSupported(
+            "unused test catalog operation".into(),
+        ))
+    }
+
+    #[async_trait::async_trait]
+    impl sail_catalog::provider::CatalogProvider for PointerOrphanCatalog {
+        fn lakehouse_capabilities(&self) -> Vec<sail_catalog::lakehouse::LakehouseCapability> {
+            vec![sail_catalog::lakehouse::LakehouseCapability::IcebergPointerGarbageCollection]
+        }
+
+        fn get_name(&self) -> &str {
+            "glue_or_hms"
+        }
+
+        async fn get_table(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
+            let count = self
+                .get_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut pointer = self.pointer.lock().expect("pointer");
+            // Advance pointer on the second get_table call (pre-delete re-check) if configured.
+            if count >= 2
+                && let Some(next) = self.advance_on_get.lock().expect("advance").take()
+            {
+                *pointer = next;
+            }
+            Ok(sail_common_datafusion::catalog::TableStatus {
+                catalog: Some("glue_or_hms".into()),
+                database: vec!["default".into()],
+                name: "items".into(),
+                kind: sail_common_datafusion::catalog::TableKind::Table {
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: Some(self.location.clone()),
+                    format: "iceberg".into(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    properties: vec![
+                        ("table_type".into(), "ICEBERG".into()),
+                        (
+                            sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
+                                .into(),
+                            pointer.clone(),
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(k, v)| {
+                        if k == "table_type" {
+                            (self.marker.into(), v)
+                        } else {
+                            (k, v)
+                        }
+                    })
+                    .collect(),
+                    is_external: true,
+                },
+                catalog_metadata: vec![],
+            })
+        }
+
+        async fn create_database(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: sail_catalog::provider::CreateDatabaseOptions,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::DatabaseStatus>
+        {
+            orphan_unsupported()
+        }
+        async fn get_database(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::DatabaseStatus>
+        {
+            orphan_unsupported()
+        }
+        async fn list_databases(
+            &self,
+            _: Option<&sail_catalog::provider::Namespace>,
+        ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::DatabaseStatus>>
+        {
+            orphan_unsupported()
+        }
+        async fn drop_database(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: sail_catalog::provider::DropDatabaseOptions,
+        ) -> sail_catalog::error::CatalogResult<()> {
+            orphan_unsupported()
+        }
+        async fn create_table(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+            _: sail_catalog::provider::CreateTableOptions,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
+            orphan_unsupported()
+        }
+        async fn list_tables(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+        ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::TableStatus>>
+        {
+            orphan_unsupported()
+        }
+        async fn drop_table(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+            _: sail_catalog::provider::DropTableOptions,
+        ) -> sail_catalog::error::CatalogResult<()> {
+            orphan_unsupported()
+        }
+        async fn alter_table(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+            _: sail_catalog::provider::AlterTableOptions,
+        ) -> sail_catalog::error::CatalogResult<()> {
+            orphan_unsupported()
+        }
+        async fn create_view(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+            _: sail_catalog::provider::CreateViewOptions,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
+            orphan_unsupported()
+        }
+        async fn get_view(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+        {
+            orphan_unsupported()
+        }
+        async fn list_views(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+        ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::TableStatus>>
+        {
+            orphan_unsupported()
+        }
+        async fn drop_view(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+            _: sail_catalog::provider::DropViewOptions,
+        ) -> sail_catalog::error::CatalogResult<()> {
+            orphan_unsupported()
+        }
+    }
+
+    async fn setup_pointer_orphan_fixture(
+        marker: &'static str,
+        advance_on_get: Option<String>,
+    ) -> (
+        Arc<AgedObjectStore>,
+        Arc<TaskContext>,
+        ProcedureTable,
+        Url,
+        i64,
+    ) {
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
+
+        let url = Url::parse("s3://bucket/table/").expect("url");
+        let table_location = "s3://bucket/table".to_string();
+        let now = chrono::Utc::now();
+        let old_ts = now - chrono::Duration::days(5);
+        let recent_ts = now - chrono::Duration::hours(2);
+        let cutoff_us = (now - chrono::Duration::days(2)).timestamp_micros();
+
+        let aged = Arc::new(AgedObjectStore {
+            inner: InMemory::new(),
+            timestamps: std::sync::Mutex::new(std::collections::HashMap::from([
+                (Path::from("table/data/live.parquet"), old_ts),
+                (Path::from("table/data/orphan.parquet"), old_ts),
+                (Path::from("table/data/recent-orphan.parquet"), recent_ts),
+                (Path::from("table/metadata/m1.avro"), old_ts),
+                (Path::from("table/metadata/list-1.avro"), old_ts),
+                (
+                    Path::from("table/metadata/00000-prev.metadata.json"),
+                    old_ts,
+                ),
+                (
+                    Path::from("table/metadata/00001-curr.metadata.json"),
+                    old_ts,
+                ),
+                (Path::from("table/metadata/orphan.metadata.json"), old_ts),
+            ])),
+        });
+        let base: Arc<dyn ObjectStore> = aged.clone();
+        let store = StoreContext::new(base.clone(), &url).expect("store");
+        let schema = IcebergSchema::builder().build().expect("schema");
+        let spec = PartitionSpec::unpartitioned_spec();
+
+        let mut writer = ManifestWriter::new(
+            Some(10),
+            None,
+            ManifestMetadata::new(
+                Arc::new(schema.clone()),
+                0,
+                spec.clone(),
+                FormatVersion::V2,
+                ManifestContentType::Data,
+            ),
+        );
+        let mut manifest_entry = entry(1, FormatVersion::V2);
+        manifest_entry.data_file.file_path = "s3://bucket/table/data/live.parquet".into();
+        writer.add_entry(manifest_entry);
+        let manifest_bytes = writer.to_avro_bytes_v2().expect("manifest");
+        let mut descriptor = writer
+            .into_manifest_file("s3://bucket/table/metadata/m1.avro".into(), 0, 10)
+            .expect("descriptor");
+        descriptor.manifest_length = manifest_bytes.len() as i64;
+        store
+            .prefixed
+            .put(&Path::from("metadata/m1.avro"), manifest_bytes.into())
+            .await
+            .expect("put manifest");
+
+        let mut list = ManifestListWriter::new();
+        list.append(descriptor);
+        let list_bytes = list
+            .to_bytes_with_context(ManifestListWriteContext {
+                version: FormatVersion::V2,
+                snapshot_id: 10,
+                parent_snapshot_id: None,
+                sequence_number: 1,
+                first_row_id: None,
+            })
+            .expect("list");
+        store
+            .prefixed
+            .put(&Path::from("metadata/list-1.avro"), list_bytes.into())
+            .await
+            .expect("put list");
+
+        for rel in [
+            "data/live.parquet",
+            "data/orphan.parquet",
+            "data/recent-orphan.parquet",
+            "metadata/00000-prev.metadata.json",
+            "metadata/orphan.metadata.json",
+        ] {
+            store
+                .prefixed
+                .put(&Path::from(rel), b"payload".to_vec().into())
+                .await
+                .expect("put file");
+        }
+
+        let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "00000000-0000-0000-0000-000000000099",
+            "location": "s3://bucket/table",
+            "last-sequence-number": 1,
+            "last-updated-ms": 1000,
+            "last-column-id": 0,
+            "current-schema-id": 0,
+            "schemas": [schema],
+            "default-spec-id": 0,
+            "partition-specs": [spec],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "current-snapshot-id": 10,
+            "snapshots": [{
+                "snapshot-id": 10,
+                "sequence-number": 1,
+                "timestamp-ms": 100,
+                "manifest-list": "s3://bucket/table/metadata/list-1.avro",
+                "summary": {"operation": "append"}
+            }],
+            "metadata-log": [{
+                "timestamp-ms": 500,
+                "metadata-file": "s3://bucket/table/metadata/00000-prev.metadata.json"
+            }]
+        }))
+        .expect("metadata");
+        let pointer = "s3://bucket/table/metadata/00001-curr.metadata.json".to_string();
+        store
+            .prefixed
+            .put(
+                &Path::from("metadata/00001-curr.metadata.json"),
+                metadata.to_json().expect("json").into(),
+            )
+            .await
+            .expect("put curr metadata");
+
+        let catalog = Arc::new(PointerOrphanCatalog {
+            location: table_location.clone(),
+            pointer: std::sync::Mutex::new(pointer.clone()),
+            marker,
+            advance_on_get: std::sync::Mutex::new(advance_on_get),
+            get_count: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let manager = Arc::new(
+            CatalogManager::try_new(CatalogManagerOptions {
+                catalogs: std::collections::HashMap::from([(
+                    "glue_or_hms".into(),
+                    catalog as Arc<dyn sail_catalog::provider::CatalogProvider>,
+                )]),
+                default_catalog: "glue_or_hms".into(),
+                default_database: vec!["default".into()],
+                global_temporary_database: vec!["global_temp".into()],
+            })
+            .expect("manager"),
+        );
+        let resolved = manager
+            .resolve_lakehouse_table(
+                &["glue_or_hms", "default", "items"],
+                sail_catalog::lakehouse::ResolveLakehouseTableRequest {
+                    catalog_table: vec!["glue_or_hms".into(), "default".into(), "items".into()],
+                    operation: sail_common_datafusion::catalog::LakehouseOperation::Maintenance,
+                    requested_format: Some(
+                        sail_common_datafusion::catalog::LakehouseFormat::Iceberg,
+                    ),
+                    options: vec![],
+                },
+            )
+            .await
+            .expect("resolve");
+        let session = SessionContext::new_with_config(SessionConfig::new().with_extension(manager));
+        session.runtime_env().register_object_store(&url, base);
+        let table = ProcedureTable {
+            table_location,
+            table_properties: resolved.status.display_properties,
+            lakehouse_table: Some(resolved.execution),
+        };
+        (aged, session.task_ctx(), table, url, cutoff_us)
+    }
+
+    fn orphan_invocation(older_than_us: i64, dry_run: bool) -> LakeProcedureInvocation {
+        let procedure = IcebergProcedureType::RemoveOrphanFiles
+            .descriptor()
+            .expect("descriptor");
+        let mut arguments = vec![LakeProcedureValue::Null; procedure.parameters.len()];
+        arguments[0] = LakeProcedureValue::Utf8("items".into());
+        arguments[1] = LakeProcedureValue::TimestampMicros(older_than_us);
+        arguments[3] = LakeProcedureValue::Boolean(dry_run);
+        LakeProcedureInvocation {
+            procedure,
+            arguments,
+        }
+    }
+
+    fn orphan_paths(batch: &RecordBatch) -> Vec<String> {
+        let mut paths: Vec<String> = batch
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .map(ToString::to_string)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[tokio::test]
+    async fn remove_orphan_files_succeeds_on_pointer_authoritative_catalog() {
+        let (store, ctx, table, url, cutoff_us) =
+            setup_pointer_orphan_fixture("table_type", None).await;
+        assert_eq!(
+            table.lakehouse_table().expect("ctx").commit,
+            CommitAuthority::IcebergMetadataLocationCas
+        );
+
+        // dry_run = true identifies orphan data + orphan metadata files without deleting them.
+        let dry = execute(
+            &ctx,
+            &table,
+            &url,
+            &orphan_invocation(cutoff_us, true),
+            None,
+        )
+        .await
+        .expect("dry run");
+        assert_eq!(
+            orphan_paths(&dry),
+            vec![
+                "s3://bucket/table/data/orphan.parquet",
+                "s3://bucket/table/metadata/orphan.metadata.json",
+            ]
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/orphan.parquet"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/orphan.metadata.json"))
+                .await
+                .is_ok()
+        );
+
+        // dry_run = false deletes only the old orphan files and preserves everything live/recent.
+        let deleted = execute(
+            &ctx,
+            &table,
+            &url,
+            &orphan_invocation(cutoff_us, false),
+            None,
+        )
+        .await
+        .expect("delete orphans");
+        assert_eq!(
+            orphan_paths(&deleted),
+            vec![
+                "s3://bucket/table/data/orphan.parquet",
+                "s3://bucket/table/metadata/orphan.metadata.json",
+            ]
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/orphan.parquet"))
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/orphan.metadata.json"))
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/live.parquet"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/recent-orphan.parquet"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/m1.avro"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/list-1.avro"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/00000-prev.metadata.json"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/00001-curr.metadata.json"))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_orphan_files_aborts_on_concurrent_pointer_update() {
+        let (store, ctx, table, url, cutoff_us) = setup_pointer_orphan_fixture(
+            "table_type",
+            Some("s3://bucket/table/metadata/00002-concurrent.metadata.json".into()),
+        )
+        .await;
+        let error = execute(
+            &ctx,
+            &table,
+            &url,
+            &orphan_invocation(cutoff_us, false),
+            None,
+        )
+        .await
+        .expect_err("concurrent pointer update must abort orphan deletion");
+        assert!(
+            error
+                .to_string()
+                .contains("Iceberg metadata changed during orphan file scan"),
+            "{error}"
+        );
+        // Nothing deleted on concurrent modification.
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/orphan.parquet"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/metadata/orphan.metadata.json"))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_orphan_files_rejects_classification_only_registration() {
+        let (store, ctx, table, url, cutoff_us) =
+            setup_pointer_orphan_fixture("classification", None).await;
+        let error = execute(
+            &ctx,
+            &table,
+            &url,
+            &orphan_invocation(cutoff_us, false),
+            None,
+        )
+        .await
+        .expect_err("classification-only registration must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("Iceberg garbage collection supports only"),
+            "{error}"
+        );
+        assert!(
+            store
+                .inner
+                .head(&Path::from("table/data/orphan.parquet"))
+                .await
+                .is_ok()
+        );
     }
 }

@@ -146,7 +146,7 @@ pub enum DeltaOperation {
         #[serde(skip_serializing_if = "Option::is_none")]
         version: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        datetime: Option<i64>,
+        timestamp: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     SetTableProperties {
@@ -358,9 +358,9 @@ impl DeltaOperation {
                 )?;
             }
             Self::Truncate {} | Self::FileSystemCheck {} => {}
-            Self::Restore { version, datetime } => {
+            Self::Restore { version, timestamp } => {
                 insert_opt(&mut parameters, "version", *version);
-                insert_opt(&mut parameters, "datetime", *datetime);
+                insert_opt(&mut parameters, "timestamp", timestamp.as_deref());
             }
             Self::SetTableProperties { properties } => {
                 insert_json(&mut parameters, "properties", properties)?;

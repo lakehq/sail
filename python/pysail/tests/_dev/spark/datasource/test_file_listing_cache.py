@@ -655,10 +655,10 @@ def test_drop_table_shadowed_by_temp_view(global_cache_sessions: _SparkSessionFa
         spark.sql(f"INSERT INTO {table} VALUES (1), (2)")  # noqa: S608
         assert sorted(row.id for row in spark.table(table).collect()) == [1, 2]
 
-        # Temp view shadows the catalog table, but DROP TABLE drops the catalog table (not the temp view)
-        # and must still invalidate the catalog table's cached listing.
+        # A qualified DROP resolves the catalog table and invalidates its cached listing
+        # even when a temporary view shadows its unqualified name.
         spark.sql(f"CREATE TEMPORARY VIEW {table} AS SELECT 99 AS id")
-        spark.sql(f"DROP TABLE {table}")
+        spark.sql(f"DROP TABLE {spark.catalog.currentDatabase()}.{table}")
         _reset_dir(loc)
 
         assert [row.id for row in spark.sql(f"SELECT id FROM {table}").collect()] == [99]  # noqa: S608

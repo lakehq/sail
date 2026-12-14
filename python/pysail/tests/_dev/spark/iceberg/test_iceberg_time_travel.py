@@ -102,6 +102,35 @@ def test_iceberg_time_travel_by_snapshot_id(spark, tmp_path):
     assert_frame_equal(actual_pdf, pd.DataFrame({"id": [1], "value": ["v0"]}).astype(actual_pdf.dtypes))
 
 
+def test_iceberg_time_travel_same_millisecond(spark, tmp_path):
+    name = "tt_same_millisecond"
+    table_path, table_location = _table_path_and_uri(tmp_path, name)
+    spark.createDataFrame([Row(id=1)]).write.format("iceberg").mode("overwrite").save(table_location)
+    spark.createDataFrame([Row(id=2)]).write.format("iceberg").mode("append").save(table_location)
+
+    # Two changes to main in the same millisecond, with the smaller snapshot ID last.
+    first, second = _snapshot_ids(table_path)
+    metadata = _read_latest_metadata(table_path)
+    tied_ms = metadata["last-updated-ms"] + 1
+    for snapshot_id in sorted((first, second), reverse=True):
+        metadata["snapshot-log"].append({"timestamp-ms": tied_ms, "snapshot-id": snapshot_id})
+    metadata["snapshot-log"].append({"timestamp-ms": tied_ms + 1, "snapshot-id": second})
+    metadata["last-updated-ms"] = tied_ms + 1
+    _write_latest_metadata(table_path, metadata)
+
+    stamp = datetime.fromtimestamp(tied_ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+    expected = [(1,)] if first < second else [(1,), (2,)]
+    try:
+        spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{escape_sql_string_literal(table_location)}'")
+        assert spark.sql(f"SELECT id FROM {name} TIMESTAMP AS OF '{stamp}' ORDER BY id").collect() == expected
+        for relation in ("files", "entries", "manifests"):
+            table = f"{name}.{relation}"
+            assert spark.sql(f"SELECT count(*) FROM {table} TIMESTAMP AS OF '{stamp}'").first()[0] == len(expected)
+            assert spark.read.format("iceberg").option("timestampAsOf", stamp).load(table).count() == len(expected)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
 def test_iceberg_time_travel_by_timestamp(spark, tmp_path):
     table_path, table_location = _table_path_and_uri(tmp_path, "tt_by_timestamp")
 

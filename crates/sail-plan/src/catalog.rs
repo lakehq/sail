@@ -10,7 +10,9 @@ use educe::Educe;
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::display::{CatalogObjectDisplay, TableListing};
-use sail_common_datafusion::catalog::{DatabaseStatus, FunctionStatus, TableColumnStatus};
+use sail_common_datafusion::catalog::{
+    DatabaseStatus, FunctionStatus, ManagedLocationReservation, TableColumnStatus,
+};
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -23,6 +25,7 @@ pub struct CatalogCommandNode {
     #[educe(PartialOrd(ignore))]
     schema: DFSchemaRef,
     command: CatalogCommand,
+    reservation: Option<ManagedLocationReservation>,
 }
 
 impl CatalogCommandNode {
@@ -34,11 +37,24 @@ impl CatalogCommandNode {
             name: format!("CatalogCommand: {}", command.name()),
             schema: DFSchemaRef::new(DFSchema::try_from(schema)?),
             command,
+            reservation: None,
         })
+    }
+
+    pub(crate) fn with_reservation(
+        mut self,
+        reservation: Option<ManagedLocationReservation>,
+    ) -> Self {
+        self.reservation = reservation;
+        self
     }
 
     pub fn command(&self) -> &CatalogCommand {
         &self.command
+    }
+
+    pub fn reservation(&self) -> Option<&ManagedLocationReservation> {
+        self.reservation.as_ref()
     }
 }
 

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{InspectionState, timestamp_micros};
 use crate::delta_log::{
-    list_delta_log_entries_from, parse_commit_version_from_location,
+    list_delta_log_entries_from, monotonize_commit_timestamps, parse_commit_version_from_location,
     version_uses_in_commit_timestamps,
 };
 use crate::snapshot::catalog_managed_commit_path;
@@ -128,25 +128,15 @@ pub(super) async fn batch(
     }).buffered(state.snapshot.load_config().log_buffer_size.max(1))
         .try_filter_map(|row| async { Ok(row) }).try_collect::<Vec<_>>().await?;
 
-    // Ensure filesystem timestamps increase within the requested non-ICT range.
-    let mut previous: Option<i64> = None;
-    for (row, timestamp, uses_ict) in &mut rows {
-        if !*uses_ict {
-            if let Some(previous) = previous {
-                *timestamp = (*timestamp).max(
-                    previous
-                        .checked_add(1)
-                        .ok_or_else(|| DeltaError::generic("Delta history timestamp overflow"))?,
-                );
-            }
-            previous = Some(*timestamp);
-        }
-        row.remove("timestamp");
-    }
+    monotonize_commit_timestamps(
+        rows.iter_mut()
+            .filter_map(|(_, timestamp, uses_ict)| (!*uses_ict).then_some(timestamp)),
+    )?;
     let rows = rows
         .into_iter()
         .rev()
-        .map(|(fields, timestamp, _)| {
+        .map(|(mut fields, timestamp, _)| {
+            fields.remove("timestamp");
             Ok(HistoryRow {
                 timestamp: timestamp_micros(timestamp)?,
                 fields,

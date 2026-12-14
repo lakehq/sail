@@ -232,11 +232,16 @@ fn parse_iceberg_table_selector(name: &str) -> Option<IcebergTableSelector<'_>> 
 impl LakeRelationProvider for IcebergLakeSource {
     fn resolve_relation(&self, name: &str) -> LakeRelationResolution {
         if let Some(relation_type) = IcebergMetadataRelationType::parse(name) {
+            let time_travel = if relation_type.supports_time_travel() {
+                LakeRelationTimeTravel::Supported
+            } else {
+                LakeRelationTimeTravel::Unsupported
+            };
             return if relation_type.is_supported() {
                 LakeRelationResolution::Supported(LakeRelation::new(
                     relation_type.name(),
                     LakeRelationAccess::MetadataRead,
-                    LakeRelationTimeTravel::Unsupported,
+                    time_travel,
                 ))
             } else {
                 LakeRelationResolution::Unsupported {
@@ -326,10 +331,21 @@ impl LakeRelationProvider for IcebergLakeSource {
         if !relation_type.is_supported() {
             return not_impl_err!("{}", relation_type.unsupported_reason());
         }
-        let read = resolve_iceberg_read(ctx, info, IcebergReadPurpose::MetadataRelation).await?;
+        let read_purpose = if relation_type == IcebergMetadataRelationType::PositionDeletes {
+            IcebergReadPurpose::DataScan
+        } else {
+            IcebergReadPurpose::MetadataRelation
+        };
+        let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
         Ok(datafusion::datasource::provider_as_source(
-            metadata_relation_provider(ctx, read.table_url, read.metadata_location, relation_type)
-                .await?,
+            metadata_relation_provider(
+                ctx,
+                read.table_url,
+                read.metadata_location,
+                relation_type,
+                &read.options,
+            )
+            .await?,
         ))
     }
 }
@@ -405,12 +421,17 @@ impl LakeSource for IcebergLakeSource {
         metadata_location: Option<String>,
         request: TableMetadataRequest,
     ) -> Result<Option<LakeSourceMetadata>> {
-        let Some(context) =
-            lakehouse_table.filter(|c| c.pointer == MetadataPointerAuthority::CatalogPropertyCas)
-        else {
+        let path_properties =
+            lakehouse_table.is_none() && request == TableMetadataRequest::Properties;
+        if !path_properties
+            && !lakehouse_table.as_ref().is_some_and(|c| {
+                request.is_definition() || c.pointer == MetadataPointerAuthority::CatalogPropertyCas
+            })
+        {
             return Ok(None);
-        };
-        let pointer = resolve_iceberg_metadata_location(Some(&context), metadata_location, true)?;
+        }
+        let pointer =
+            resolve_iceberg_metadata_location(lakehouse_table.as_ref(), metadata_location, false)?;
         let url = Self::parse_table_url(vec![path.to_owned()]).await?;
         let table = Table::load_with_task_context(ctx, url, pointer).await?;
         let metadata = table.metadata();
@@ -426,8 +447,22 @@ impl LakeSource for IcebergLakeSource {
             (ArrowSchema::empty(), None)
         };
         Ok(Some(LakeSourceMetadata {
+            cluster_by: None,
             schema: Arc::new(schema),
-            properties: if matches!(request, TableMetadataRequest::Schema { extended: true }) {
+            properties: if path_properties {
+                metadata.properties.clone().into_iter().collect()
+            } else if request.is_definition() {
+                metadata
+                    .properties
+                    .iter()
+                    .filter(|(key, _)| !crate::properties::is_reserved_iceberg_table_property(key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .chain(std::iter::once((
+                        "format-version".to_string(),
+                        (metadata.format_version as i32).to_string(),
+                    )))
+                    .collect()
+            } else if matches!(request, TableMetadataRequest::Schema { extended: true }) {
                 spark_table_properties(metadata)?
             } else {
                 metadata
@@ -455,10 +490,12 @@ impl LakeSource for IcebergLakeSource {
         let current_schema = table.metadata().current_schema().ok_or_else(|| {
             DataFusionError::Plan("No current schema found in table metadata".to_string())
         })?;
+        let partition_by = partition_columns_from_table_metadata(table.metadata())?;
         Ok(LakeSourceMetadata {
+            cluster_by: None,
             schema: Arc::new(iceberg_schema_to_arrow(current_schema)?),
             properties: vec![],
-            partition_by: None,
+            partition_by: Some(partition_by),
         })
     }
 
@@ -2158,7 +2195,7 @@ mod tests {
             LakeRelationResolution::Supported(LakeRelation::new(
                 "manifests",
                 LakeRelationAccess::MetadataRead,
-                LakeRelationTimeTravel::Unsupported,
+                LakeRelationTimeTravel::Supported,
             ))
         );
         assert_eq!(
@@ -2166,7 +2203,23 @@ mod tests {
             LakeRelationResolution::Supported(LakeRelation::new(
                 "files",
                 LakeRelationAccess::MetadataRead,
+                LakeRelationTimeTravel::Supported,
+            ))
+        );
+        assert_eq!(
+            relation_provider.resolve_relation("all_manifests"),
+            LakeRelationResolution::Supported(LakeRelation::new(
+                "all_manifests",
+                LakeRelationAccess::MetadataRead,
                 LakeRelationTimeTravel::Unsupported,
+            ))
+        );
+        assert_eq!(
+            relation_provider.resolve_relation("position_deletes"),
+            LakeRelationResolution::Supported(LakeRelation::new(
+                "position_deletes",
+                LakeRelationAccess::MetadataRead,
+                LakeRelationTimeTravel::Supported,
             ))
         );
         assert_eq!(
@@ -2499,5 +2552,50 @@ mod tests {
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
+    }
+
+    #[tokio::test]
+    async fn position_deletes_relation_rejects_rest_server_side_scan_authority() -> Result<()> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("rest".to_string()),
+            vec!["rest".to_string(), "db".to_string(), "tbl".to_string()],
+            CatalogTableIdentity {
+                table_id: Some("12345678-1234-1234-1234-123456789012".to_string()),
+                table_uri: Some("s3://bucket/table".to_string()),
+            },
+            LakehouseOperation::Read,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::IcebergRestServerSide,
+        );
+        let info = SourceInfo {
+            paths: vec!["s3://bucket/table".to_string()],
+            lakehouse_table: Some(context),
+            schema: None,
+            constraints: datafusion::common::Constraints::default(),
+            partition_by: vec![],
+            bucket_by: None,
+            sort_order: vec![],
+            options: vec![],
+            read_case_sensitive: false,
+            snapshot_pins: None,
+        };
+        let source = IcebergLakeSource;
+        let LakeRelationResolution::Supported(relation) =
+            source.resolve_relation("position_deletes")
+        else {
+            return plan_err!("expected supported position_deletes relation");
+        };
+        let result = source.create_relation(&ctx.state(), info, relation).await;
+        assert!(matches!(
+            &result,
+            Err(err) if format!("{err}").contains("requires server-side scan planning")
+        ));
+        Ok(())
     }
 }

@@ -153,8 +153,8 @@ def test_truncate_rejects_view_shadowing_and_partition_clause(spark, tmp_path):
         spark.sql(f"CREATE TABLE {name} (id INT, p INT) USING iceberg PARTITIONED BY (p) LOCATION '{path.as_uri()}'")
         spark.sql(f"INSERT INTO {name} VALUES (1, 1), (2, 2)")
         before = _find_latest_metadata(path)
-        with pytest.raises(Exception, match=r"(?i)syntax|parse|partition"):
-            spark.sql(f"TRUNCATE TABLE {name} PARTITION (p=1)").collect()
+        with pytest.raises(Exception, match=r"(?i)not a valid partition column"):
+            spark.sql(f"TRUNCATE TABLE {name} PARTITION (id=1)").collect()
         spark.sql(f"CREATE TEMP VIEW {name} AS SELECT 9 AS id")
         try:
             with pytest.raises(Exception, match=r"expects a table.*view"):
