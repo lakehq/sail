@@ -490,7 +490,7 @@ fn legacy_commit_metadata(
         .map(domain_configuration::<delta_gen::DeltaClusteringDomainMetadata>)
         .transpose()?;
     let row_tracking = domain("delta.rowTracking")
-        .map(domain_configuration::<delta_gen::DeltaRowTrackingDomainMetadata>)
+        .map(row_tracking_domain_configuration)
         .transpose()?;
     let properties = legacy_delta_properties(
         metadata,
@@ -709,6 +709,41 @@ fn domain_configuration<T: serde::de::DeserializeOwned>(
     })
 }
 
+/// Parses `delta.rowTracking` domain metadata, accepting both JSON integers and integer strings
+/// to match Delta snapshot parsing.
+fn row_tracking_domain_configuration(
+    action: &DeltaDomainMetadataInfo,
+) -> CatalogResult<delta_gen::DeltaRowTrackingDomainMetadata> {
+    let invalid = |reason: &str| {
+        CatalogError::InvalidArgument(format!(
+            "Invalid Delta commit payload: configuration of domain {}: {reason}",
+            action.domain
+        ))
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&action.configuration).map_err(|e| invalid(&e.to_string()))?;
+    let high_water_mark = value
+        .as_object()
+        .and_then(|object| object.get("rowIdHighWaterMark"))
+        .ok_or_else(|| invalid("missing rowIdHighWaterMark"))?;
+    let row_id_high_water_mark = match high_water_mark {
+        serde_json::Value::Number(number) => number
+            .as_i64()
+            .ok_or_else(|| invalid("rowIdHighWaterMark must be representable as i64"))?,
+        serde_json::Value::String(string) => string
+            .parse::<i64>()
+            .map_err(|_| invalid("rowIdHighWaterMark must be an integer string"))?,
+        _ => {
+            return Err(invalid(
+                "rowIdHighWaterMark must be a JSON number or string",
+            ));
+        }
+    };
+    Ok(delta_gen::DeltaRowTrackingDomainMetadata {
+        row_id_high_water_mark,
+    })
+}
+
 /// Adds the updates of the Delta REST API for the domain metadata actions of a Delta commit.
 /// The catalog keeps the row tracking and clustering domains only.
 fn delta_domain_metadata_updates(
@@ -727,7 +762,7 @@ fn delta_domain_metadata_updates(
                 _ => {}
             }
         } else if domain == "delta.rowTracking" {
-            row_tracking = DomainUpdate::Set(domain_configuration(action)?);
+            row_tracking = DomainUpdate::Set(row_tracking_domain_configuration(action)?);
         } else if domain == "delta.clustering" {
             clustering = DomainUpdate::Set(domain_configuration(action)?);
         } else {
