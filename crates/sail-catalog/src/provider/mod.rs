@@ -72,11 +72,10 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
-    /// Check whether the namespace already has a table at this location. An
-    /// empty local directory may also have an alias in another namespace.
+    /// Check whether any table in the catalog is registered at this location.
+    /// An empty local directory may also match via a normalized or symlinked path.
     async fn is_table_location_registered(
         &self,
-        _database: &Namespace,
         _location: &str,
         _empty_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {

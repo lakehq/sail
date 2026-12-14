@@ -1310,3 +1310,73 @@ def test_clone_refresh_keeps_assigned_column_ids(spark, tmp_path):
         assert [int(m["configuration"]["delta.columnMapping.maxColumnId"]) for m in metadata] == [1, 2, 2, 3]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {dest}")
+
+
+def test_clone_refresh_skips_vacuumed_historical_files_in_cdf_footer_check(spark, tmp_path):
+    source = f"clone_src_{uuid.uuid4().hex}"
+    dest = f"clone_dst_{uuid.uuid4().hex}"
+    source_loc = escape_sql_string_literal(str(tmp_path / "src"))
+    dest_loc = escape_sql_string_literal(str(tmp_path / "dest"))
+    try:
+        spark.sql(
+            f"CREATE TABLE {source} (id INT) USING DELTA LOCATION '{source_loc}' "
+            "TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.enableChangeDataFeed' = 'true')"
+        )
+        spark.sql(f"INSERT INTO {source} VALUES (1)")
+        spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} LOCATION '{dest_loc}'")
+        spark.sql(f"ALTER TABLE {dest} ADD COLUMNS (extra INT)")
+        spark.sql(f"INSERT INTO {dest} VALUES (2, 20)")
+        spark.sql(f"ALTER TABLE {dest} DROP COLUMN extra")
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
+
+        # Remove locally written historical data files as VACUUM would.
+        local_parquet = list((tmp_path / "dest").glob("*.parquet"))
+        assert local_parquet
+        for file in local_parquet:
+            file.unlink()
+
+        spark.sql(f"ALTER TABLE {source} ADD COLUMNS (fresh INT)")
+        spark.sql(f"INSERT INTO {source} VALUES (3, 300)")
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source}")
+        assert [tuple(r) for r in spark.table(dest).orderBy("id").collect()] == [(1, None), (3, 300)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dest}")
+        spark.sql(f"DROP TABLE IF EXISTS {source}")
+
+
+def test_clone_refresh_enables_row_tracking_on_untracked_clone(spark, tmp_path):
+    source = _identifier(tmp_path / "src")
+    dest = _identifier(tmp_path / "dest")
+    dest_path = tmp_path / "dest"
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    spark.sql(f"INSERT INTO {source} VALUES (1), (2)")
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source}")
+
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {source} TBLPROPERTIES ('delta.enableRowTracking' = 'true')")
+    assert _effective(dest_path, "metaData")["configuration"]["delta.enableRowTracking"] == "true"
+
+    commit1 = [
+        json.loads(line)
+        for line in (dest_path / "_delta_log" / "00000000000000000001.json").read_text().splitlines()
+        if line
+    ]
+    commit1_adds = [a["add"] for a in commit1 if "add" in a]
+    commit1_removes = [a["remove"] for a in commit1 if "remove" in a]
+    assert len(commit1_removes) == 1
+    assert len(commit1_adds) == 1
+    assert commit1_adds[0]["path"] == commit1_removes[0]["path"]
+    assert commit1_adds[0]["baseRowId"] == 0
+    assert commit1_adds[0]["defaultRowCommitVersion"] == 1
+    hwm = max(
+        json.loads(a["domainMetadata"]["configuration"])["rowIdHighWaterMark"]
+        for a in commit1
+        if "domainMetadata" in a and a["domainMetadata"]["domain"] == "delta.rowTracking"
+    )
+    assert hwm == 1
+    assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 2]
+
+    spark.sql(f"INSERT INTO {dest} VALUES (3)")
+    new_add = [a["add"] for a in _actions(dest_path) if "add" in a][-1]
+    assert new_add["baseRowId"] > hwm
+    assert new_add["defaultRowCommitVersion"] == 2
+    assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 2, 3]

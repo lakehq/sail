@@ -448,17 +448,19 @@ impl CatalogProvider for MemoryCatalogProvider {
 
     async fn is_table_location_registered(
         &self,
-        database: &Namespace,
         candidate: &str,
         empty_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {
+        let candidate_trimmed = candidate.trim_end_matches('/');
         let mut locations = HashSet::new();
         for db in self.databases.iter() {
             for status in db.tables.values() {
                 let Some(location) = status.kind.location() else {
                     continue;
                 };
-                if db.key() == database && location == candidate {
+                if location == candidate
+                    || (!location.is_empty() && location.trim_end_matches('/') == candidate_trimmed)
+                {
                     return Ok(true);
                 }
                 let Some(dir) = empty_dir else {
@@ -1019,5 +1021,98 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::DataType;
+    use sail_catalog::error::CatalogResult;
+    use sail_catalog::provider::{
+        CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
+        CreateTableOptions, Namespace,
+    };
+
+    use super::MemoryCatalogProvider;
+
+    #[tokio::test]
+    async fn test_is_table_location_registered_matches_remote_across_namespaces()
+    -> CatalogResult<()> {
+        let provider = MemoryCatalogProvider::new(
+            "sail".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let first = Namespace::try_from(vec!["db1".to_string()])?;
+        let second = Namespace::try_from(vec!["db2".to_string()])?;
+        provider
+            .create_database(
+                &first,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: Some("s3://bucket/warehouse".to_string()),
+                    properties: vec![],
+                },
+            )
+            .await?;
+        provider
+            .create_database(
+                &second,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: Some("s3://bucket/warehouse".to_string()),
+                    properties: vec![],
+                },
+            )
+            .await?;
+        provider
+            .create_table(
+                &first,
+                "item",
+                CreateTableOptions {
+                    columns: vec![CreateTableColumnOptions {
+                        name: "id".to_string(),
+                        data_type: DataType::Int64,
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                        metadata: Default::default(),
+                    }],
+                    comment: None,
+                    constraints: vec![],
+                    location: Some("s3://bucket/warehouse/item".to_string()),
+                    format: "parquet".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: CreateTableMode::Create,
+                    properties: vec![],
+                    is_external: false,
+                    is_write_precondition: false,
+                },
+            )
+            .await?;
+
+        assert!(
+            provider
+                .is_table_location_registered("s3://bucket/warehouse/item", None)
+                .await?
+        );
+        assert!(
+            provider
+                .is_table_location_registered("s3://bucket/warehouse/item/", None)
+                .await?
+        );
+        assert!(
+            !provider
+                .is_table_location_registered("s3://bucket/warehouse/other", None)
+                .await?
+        );
+        Ok(())
     }
 }

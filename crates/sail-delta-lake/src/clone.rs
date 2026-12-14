@@ -47,6 +47,17 @@ fn external(error: impl std::error::Error + Send + Sync + 'static) -> DataFusion
     DataFusionError::External(Box::new(error))
 }
 
+fn is_parquet_not_found(error: &parquet::errors::ParquetError) -> bool {
+    matches!(
+        error,
+        parquet::errors::ParquetError::External(inner)
+            if matches!(
+                inner.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::NotFound { .. })
+            )
+    )
+}
+
 /// Classify the stored URI before decoding so an escaped colon stays relative.
 pub(crate) fn data_file_url(root: &Url, path: &str) -> Result<Url> {
     let encoded = encode_path(&decode_path(path).map_err(external)?);
@@ -210,11 +221,15 @@ async fn validate_cdf_layout(
     let options = &ctx.session_config().options().execution;
     let added = &added;
     futures::stream::iter(files)
-        .map(|(path, size)| async move {
+        .map(|(path, (size, required))| async move {
             let location = crate::datasource::scan::rewrite_data_file_location(root, &path)?;
             let size = match size {
                 Some(size) => u64::try_from(size).map_err(external)?,
-                None => store.head(&location).await?.size,
+                None => match store.head(&location).await {
+                    Ok(meta) => meta.size,
+                    Err(object_store::Error::NotFound { .. }) if !required => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                },
             };
             let reader = ObjectStoreParquetReader::new(
                 store.clone(),
@@ -222,7 +237,11 @@ async fn validate_cdf_layout(
                 size,
                 options.parquet.metadata_size_hint,
             );
-            let footer = ParquetRecordBatchStreamBuilder::new(reader).await?;
+            let footer = match ParquetRecordBatchStreamBuilder::new(reader).await {
+                Ok(footer) => footer,
+                Err(error) if !required && is_parquet_not_found(&error) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
             let paths = physical_paths(footer.schema(), ColumnMappingMode::None);
             if let Some(path) = paths
                 .iter()
@@ -607,6 +626,17 @@ pub(crate) async fn prepare(
 
     crate::options::validate_table_options(&result_metadata.properties).map_err(external)?;
 
+    let enabling_row_tracking = old.as_ref().is_some_and(|snapshot| {
+        let supported = protocol.supports_writer_feature(&crate::spec::TableFeature::RowTracking);
+        let enabled = crate::spec::row_tracking_enabled(metadata.configuration());
+        supported
+            && (!snapshot
+                .protocol()
+                .supports_writer_feature(&crate::spec::TableFeature::RowTracking)
+                || (enabled
+                    && !crate::spec::row_tracking_enabled(snapshot.metadata().configuration())))
+    });
+
     let cdf_enabled = crate::change_data_feed::enabled(&metadata);
     let mut actions = vec![
         CommitAction::Protocol(protocol),
@@ -682,13 +712,30 @@ pub(crate) async fn prepare(
             add.default_row_commit_version = previous.default_row_commit_version;
             if dv_id(previous) == dv_id(&add) {
                 remaining.remove(&absolute);
-                add.commit_version = previous.commit_version;
-                add.commit_timestamp = previous.commit_timestamp;
-                add.data_change = previous.data_change;
-                if &add == previous {
-                    continue;
+                let replace_for_row_tracking = enabling_row_tracking
+                    && (previous.base_row_id.is_none()
+                        || previous.default_row_commit_version.is_none());
+                if replace_for_row_tracking {
+                    let data_change = add.partition_values != previous.partition_values;
+                    let mut remove = previous.clone().into_remove_with_options(
+                        removed_at,
+                        RemoveOptions {
+                            extended_file_metadata: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                    remove.data_change = data_change;
+                    actions.push(CommitAction::Remove(remove));
+                    add.data_change = data_change;
+                } else {
+                    add.commit_version = previous.commit_version;
+                    add.commit_timestamp = previous.commit_timestamp;
+                    add.data_change = previous.data_change;
+                    if &add == previous {
+                        continue;
+                    }
+                    add.data_change = add.partition_values != previous.partition_values;
                 }
-                add.data_change = add.partition_values != previous.partition_values;
             }
         } else {
             add.path = format_delta_absolute_url(&absolute);

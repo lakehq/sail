@@ -680,7 +680,7 @@ impl PlanResolver<'_> {
         // with the old name must not share that directory.
         let empty_dir = dir.as_deref().filter(|_| !occupied);
         if provider
-            .is_table_location_registered(&namespace, &location, empty_dir)
+            .is_table_location_registered(&location, empty_dir)
             .await?
         {
             return Ok(unique_location());

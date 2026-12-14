@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{
@@ -59,17 +59,25 @@ fn contains_changes(actions: &[Action]) -> bool {
 
 /// A layout change can affect older CDF reads even when the destination is
 /// now empty. Only inspect history for a potentially incompatible change.
+/// Returns `(size, required)` where `required` is `true` for active files
+/// (including files being removed by the current refresh) and `false` for
+/// historical removed or CDC files that may already have been vacuumed.
 pub(crate) async fn files_with_dropped_columns<'a>(
     table: &DeltaTable,
     deletes: Option<impl Iterator<Item = &'a Add>>,
     validate_layout: impl Fn() -> Result<()>,
-) -> Result<HashMap<String, Option<i64>>> {
+) -> Result<HashMap<String, (Option<i64>, bool)>> {
     if deletes.is_some() {
         validate_layout()?;
     }
     let mut files = HashMap::new();
     let mut dropped = false;
     let snapshot = table.snapshot()?;
+    let active_paths: HashSet<&str> = snapshot
+        .adds()
+        .iter()
+        .map(|add| add.path.as_str())
+        .collect();
     let log_store = table.log_store();
     let mut versions = list_delta_log_entries_from(log_store.object_store(None), 0)
         .await?
@@ -120,14 +128,18 @@ pub(crate) async fn files_with_dropped_columns<'a>(
                     }
                     _ => continue,
                 };
-                files.entry(path).or_insert(size);
+                let required = active_paths.contains(path.as_str());
+                files
+                    .entry(path)
+                    .and_modify(|(_, req)| *req |= required)
+                    .or_insert((size, required));
             }
         }
     }
     if let Some(deletes) = deletes
         && (dropped || crate::schema::mapping::may_have_dropped_columns(snapshot.metadata())?)
     {
-        files.extend(deletes.map(|add| (add.path.clone(), Some(add.size))));
+        files.extend(deletes.map(|add| (add.path.clone(), (Some(add.size), true))));
     }
     Ok(files)
 }
