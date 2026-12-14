@@ -176,7 +176,8 @@ impl GlueCatalogProvider {
             .catalog_metadata_value(lake_formation::RESOLUTION)
             .and_then(|value| value.parse().ok())
         else {
-            return TableStorageCredentialsUpdate::NoneIssued;
+            // A cached listing without a GetTable result cannot revoke a newer binding.
+            return TableStorageCredentialsUpdate::NotLoaded;
         };
         TableStorageCredentialsUpdate::ResolvedById {
             table_id: status
@@ -2634,6 +2635,46 @@ mod tests {
 
     use super::{GlueCatalogConfig, GlueCatalogProvider};
     use crate::hive;
+
+    #[tokio::test]
+    async fn only_resolved_tables_can_clear_a_credential_binding() {
+        use super::TableStorageCredentialsUpdate;
+
+        let provider = GlueCatalogProvider::new(
+            "glue".to_string(),
+            GlueCatalogConfig {
+                vended_credentials: true,
+                ..Default::default()
+            },
+        );
+        let database = vec!["db".to_string()].try_into().unwrap();
+        let table = Table::builder()
+            .name("items")
+            .parameters("table_type", "ICEBERG")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .location("file:///items")
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let listed = provider.table_to_status(&database, &table).unwrap();
+        assert!(matches!(
+            provider.credential_update(&listed),
+            TableStorageCredentialsUpdate::NotLoaded
+        ));
+        let resolved = provider
+            .resolved_table_status(&database, &table, 2)
+            .await
+            .unwrap();
+        assert!(matches!(
+            provider.credential_update(&resolved),
+            TableStorageCredentialsUpdate::ResolvedById {
+                table_id: None,
+                resolution: 2
+            }
+        ));
+    }
 
     #[test]
     fn table_to_status_prefers_delta_provider_over_parquet_storage() {
