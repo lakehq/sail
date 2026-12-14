@@ -1380,3 +1380,57 @@ def test_clone_refresh_enables_row_tracking_on_untracked_clone(spark, tmp_path):
     assert new_add["baseRowId"] > hwm
     assert new_add["defaultRowCommitVersion"] == 2
     assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 2, 3]
+
+
+def test_clone_refresh_rejects_incompatible_cdf_after_empty_refresh(spark, tmp_path):
+    first, empty, second, dest = [_identifier(tmp_path / name) for name in ("first", "empty", "second", "dest")]
+    properties = "USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    spark.sql(f"CREATE TABLE {first} (id BIGINT) {properties}")
+    spark.sql(f"INSERT INTO {first} VALUES (1)")
+    spark.sql(f"CREATE TABLE {empty} (id BIGINT) {properties}")
+    spark.sql(f"CREATE TABLE {second} (id BIGINT, val STRING NOT NULL) {properties}")
+    spark.sql(f"INSERT INTO {second} VALUES (2, 'two')")
+
+    spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {first}")
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {empty}")
+    before = _tree(tmp_path / "dest")
+
+    with pytest.raises(PySparkException, match="Change data feed cannot read incompatible schema"):
+        spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {second}").collect()
+    with pytest.raises(PySparkException, match="Change data feed cannot read incompatible schema"):
+        spark.sql(
+            f"REPLACE TABLE {dest} SHALLOW CLONE {second} TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+        ).collect()
+    assert _tree(tmp_path / "dest") == before
+
+
+def test_clone_timestamp_as_of_preserves_historical_ict_after_disable(spark, tmp_path):
+    source = f"clone_ict_src_{uuid.uuid4().hex}"
+    dest = _identifier(tmp_path / "dest")
+    source_path = tmp_path / "src"
+    source_loc = escape_sql_string_literal(str(source_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {source} (id INT) USING DELTA LOCATION '{source_loc}' "
+            "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')"
+        )
+        spark.sql(f"INSERT INTO {source} VALUES (1)")
+        commit1 = [
+            json.loads(line)
+            for line in (source_path / "_delta_log" / "00000000000000000001.json").read_text().splitlines()
+            if line
+        ]
+        t1_ms = next(a["commitInfo"]["inCommitTimestamp"] for a in commit1 if "commitInfo" in a)
+        spark.sql(f"INSERT INTO {source} VALUES (2)")
+        spark.sql(f"ALTER TABLE {source} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')")
+
+        # Retouch all commit JSON files to a future mtime so file mtimes cannot be used for v1.
+        future = time.time() + 3600
+        for log in (source_path / "_delta_log").glob("*.json"):
+            os.utime(log, (future, future))
+
+        ts1 = datetime.datetime.fromtimestamp(t1_ms / 1000, tz=datetime.timezone.utc).isoformat()
+        spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {source} TIMESTAMP AS OF '{ts1}'")
+        assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {source}")

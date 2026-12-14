@@ -168,13 +168,15 @@ async fn validate_cdf_layout(
     {
         return Ok(());
     }
+    let schema_check = crate::change_data_feed::validate_read_schema(
+        previous.schema(),
+        source.schema(),
+        previous.version(),
+    );
+    let schema_incompatible = schema_check.is_err();
     // A refresh has no CDC files. Readers project removals under the new schema.
     if records_deletes {
-        crate::change_data_feed::validate_read_schema(
-            previous.schema(),
-            source.schema(),
-            previous.version(),
-        )?;
+        schema_check?;
     }
     // Partition values are resolved by physical name in both mapping modes.
     let previous_partitions = previous.physical_partition_columns();
@@ -183,6 +185,7 @@ async fn validate_cdf_layout(
         || previous_partitions.iter().any(|p| !partitions.contains(p));
     let reused = reused_column_id(previous, source)?;
     let mode = previous.effective_column_mapping_mode();
+    let unmapped_schema_incompatible = mode == ColumnMappingMode::None && schema_incompatible;
     let mut added = HashSet::new();
     if mode != ColumnMappingMode::None && previous.schema() != source.schema() {
         let active = physical_paths(previous.schema(), mode);
@@ -192,13 +195,20 @@ async fn validate_cdf_layout(
             .map(|path| parquet_path_key(path))
             .collect();
     }
-    if !changed && reused.is_none() && added.is_empty() {
+    if !changed && reused.is_none() && added.is_empty() && !unmapped_schema_incompatible {
         return Ok(());
     }
     // Historical changes can still be queried after disabling the feed. A
     // metadata-only history, however, has no rows to project under this schema.
     let deletes = records_deletes.then_some(remaining.values().copied());
     let files = crate::change_data_feed::files_with_dropped_columns(destination, deletes, || {
+        if unmapped_schema_incompatible {
+            crate::change_data_feed::validate_read_schema(
+                previous.schema(),
+                source.schema(),
+                previous.version(),
+            )?;
+        }
         if let Some(id) = reused {
             return plan_err!(
                 "Change data feed cannot read removed files with a reused column mapping ID {id}"

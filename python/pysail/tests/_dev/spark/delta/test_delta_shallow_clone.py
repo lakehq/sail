@@ -550,3 +550,29 @@ def test_unrelated_uncertain_clone_does_not_block_managed_tables(remote, tmp_pat
         assert [row.id for row in spark.table("clones.other").collect()] == [0]
         with pytest.raises(PySparkException, match="storage reconciliation"):
             spark.sql(f"CREATE TABLE IF NOT EXISTS clones.failed SHALLOW CLONE {source}").collect()
+
+
+@pytest.mark.parametrize("alias", ["uri", "symlink"])
+def test_clone_avoids_occupied_table_in_shared_warehouse_alias(spark, tmp_path, alias):
+    first, second = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
+    source = _identifier(tmp_path / "source")
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir()
+    other = warehouse
+    if alias == "symlink":
+        other = tmp_path / "alias"
+        other.symlink_to(warehouse, target_is_directory=True)
+    location = other.as_uri() if alias == "uri" else str(other)
+    spark.sql(f"CREATE DATABASE {first} LOCATION '{escape_sql_string_literal(str(warehouse))}'")
+    try:
+        spark.sql(f"CREATE DATABASE {second} LOCATION '{escape_sql_string_literal(location)}'")
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        spark.sql(f"CREATE TABLE {first}.item (id BIGINT) USING PARQUET")
+        spark.sql(f"INSERT INTO {first}.item VALUES (10)")
+        spark.sql(f"CREATE TABLE {second}.item SHALLOW CLONE {source}")
+        spark.sql(f"INSERT INTO {second}.item VALUES (20)")
+        assert [row.id for row in spark.table(f"{first}.item").collect()] == [10]
+        assert [row.id for row in spark.table(f"{second}.item").orderBy("id").collect()] == [0, 20]
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {second} CASCADE")
+        spark.sql(f"DROP DATABASE IF EXISTS {first} CASCADE")

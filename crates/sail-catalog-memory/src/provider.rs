@@ -449,7 +449,7 @@ impl CatalogProvider for MemoryCatalogProvider {
     async fn is_table_location_registered(
         &self,
         candidate: &str,
-        empty_dir: Option<&std::path::Path>,
+        local_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {
         let candidate_trimmed = candidate.trim_end_matches('/');
         let mut locations = HashSet::new();
@@ -463,7 +463,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 {
                     return Ok(true);
                 }
-                let Some(dir) = empty_dir else {
+                let Some(dir) = local_dir else {
                     continue;
                 };
                 // An empty file source scans the working directory.
@@ -480,7 +480,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 locations.insert(path);
             }
         }
-        let Some(dir) = empty_dir.filter(|_| !locations.is_empty()) else {
+        let Some(dir) = local_dir.filter(|_| !locations.is_empty()) else {
             return Ok(false);
         };
         // A symlink can alias the table itself under a different name, not

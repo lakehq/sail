@@ -73,11 +73,11 @@ pub trait CatalogProvider: Send + Sync {
     }
 
     /// Check whether any table in the catalog is registered at this location.
-    /// An empty local directory may also match via a normalized or symlinked path.
+    /// A local directory may also match via a normalized or symlinked path.
     async fn is_table_location_registered(
         &self,
         _location: &str,
-        _empty_dir: Option<&std::path::Path>,
+        _local_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {
         Ok(false)
     }

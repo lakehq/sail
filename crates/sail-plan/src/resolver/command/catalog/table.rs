@@ -676,11 +676,11 @@ impl PlanResolver<'_> {
                 .map_err(datafusion_common::DataFusionError::IoError)?,
             None => false,
         };
-        // Session-local renames retain their original location. A new table
-        // with the old name must not share that directory.
-        let empty_dir = dir.as_deref().filter(|_| !occupied);
+        // Session-local renames and shared warehouses can alias an existing
+        // table directory. Allocate a unique location before rejecting
+        // unregistered occupied directories.
         if provider
-            .is_table_location_registered(&location, empty_dir)
+            .is_table_location_registered(&location, dir.as_deref())
             .await?
         {
             return Ok(unique_location());

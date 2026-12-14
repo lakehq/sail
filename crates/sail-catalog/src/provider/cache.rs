@@ -426,10 +426,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     async fn is_table_location_registered(
         &self,
         location: &str,
-        empty_dir: Option<&std::path::Path>,
+        local_dir: Option<&std::path::Path>,
     ) -> CatalogResult<bool> {
         self.inner
-            .is_table_location_registered(location, empty_dir)
+            .is_table_location_registered(location, local_dir)
             .await
     }
 
