@@ -331,7 +331,12 @@ impl LakeRelationProvider for IcebergLakeSource {
         if !relation_type.is_supported() {
             return not_impl_err!("{}", relation_type.unsupported_reason());
         }
-        let read = resolve_iceberg_read(ctx, info, IcebergReadPurpose::MetadataRelation).await?;
+        let read_purpose = if relation_type == IcebergMetadataRelationType::PositionDeletes {
+            IcebergReadPurpose::DataScan
+        } else {
+            IcebergReadPurpose::MetadataRelation
+        };
+        let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
         Ok(datafusion::datasource::provider_as_source(
             metadata_relation_provider(
                 ctx,
@@ -2526,5 +2531,50 @@ mod tests {
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
+    }
+
+    #[tokio::test]
+    async fn position_deletes_relation_rejects_rest_server_side_scan_authority() -> Result<()> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("rest".to_string()),
+            vec!["rest".to_string(), "db".to_string(), "tbl".to_string()],
+            CatalogTableIdentity {
+                table_id: Some("12345678-1234-1234-1234-123456789012".to_string()),
+                table_uri: Some("s3://bucket/table".to_string()),
+            },
+            LakehouseOperation::Read,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::IcebergRestServerSide,
+        );
+        let info = SourceInfo {
+            paths: vec!["s3://bucket/table".to_string()],
+            lakehouse_table: Some(context),
+            schema: None,
+            constraints: datafusion::common::Constraints::default(),
+            partition_by: vec![],
+            bucket_by: None,
+            sort_order: vec![],
+            options: vec![],
+            read_case_sensitive: false,
+            snapshot_pins: None,
+        };
+        let source = IcebergLakeSource;
+        let LakeRelationResolution::Supported(relation) =
+            source.resolve_relation("position_deletes")
+        else {
+            return plan_err!("expected supported position_deletes relation");
+        };
+        let result = source.create_relation(&ctx.state(), info, relation).await;
+        assert!(matches!(
+            &result,
+            Err(err) if format!("{err}").contains("requires server-side scan planning")
+        ));
+        Ok(())
     }
 }
