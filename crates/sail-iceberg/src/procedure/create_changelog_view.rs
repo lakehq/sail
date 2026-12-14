@@ -29,6 +29,7 @@ use super::arguments::{
     optional_bool, optional_string, optional_string_array, optional_string_map, required_string,
     table_name,
 };
+use super::snapshot::operation::main_snapshot_id;
 use super::table::{ProcedureTable, load_current_metadata};
 use crate::datasource::changelog::{
     CHANGE_ORDINAL_COLUMN, CHANGE_TYPE_COLUMN, CHANGE_TYPE_DELETE, CHANGE_TYPE_INSERT,
@@ -379,13 +380,17 @@ fn resolve_changelog_snapshots(
     }
 
     // Changelog bounds follow the current ancestry, not the time-travel snapshot log.
+    let current_snapshot_id = main_snapshot_id(metadata);
     let mut start_snapshot_id = options.start_snapshot_id;
-    let mut end_snapshot_id = options.end_snapshot_id.or(metadata.current_snapshot_id);
+    let mut end_snapshot_id = options.end_snapshot_id.or(current_snapshot_id);
     if options.start_timestamp.is_some() || options.end_timestamp.is_some() {
-        let Some(current) = metadata.current_snapshot() else {
+        let Some(current_id) = current_snapshot_id else {
             return Ok(Vec::new());
         };
-        let ancestors = ancestor_snapshots(&snapshots_by_id, current.snapshot_id())?;
+        let ancestors = ancestor_snapshots(&snapshots_by_id, current_id)?;
+        let Some(current) = ancestors.first() else {
+            return plan_err!("Cannot find snapshot with ID {current_id}");
+        };
         let at_or_before = |ts| {
             ancestors
                 .iter()

@@ -2,6 +2,7 @@
 
 import pytest
 
+from pysail.testing._dev.spark.steps.iceberg import _find_latest_metadata, _write_metadata
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 
@@ -38,6 +39,11 @@ def test_create_changelog_view_basic_inserts_and_snapshot_range(spark, tmp_path)
         empty_df = spark.table(f"{table_name}_changes")
         assert empty_df.columns == ["id", "name", "_change_type", "_change_ordinal", "_commit_snapshot_id"]
         assert empty_df.collect() == []
+        spark.sql(
+            f"CALL system.create_changelog_view(table => '{table_name}', "
+            "options => map('start-timestamp', '0', 'end-timestamp', '1'))"
+        ).collect()
+        assert spark.table(f"{table_name}_changes").collect() == []
 
         spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b')")  # noqa: S608
         spark.sql(f"INSERT INTO {table_name} VALUES (3, 'c')")  # noqa: S608
@@ -397,6 +403,21 @@ def test_create_changelog_view_timestamp_options(spark, iceberg_snapshot_history
         (2, "INSERT", 1, s2),
         (3, "INSERT", 2, s3),
     ]
+
+
+def test_create_changelog_view_timestamp_missing_current_snapshot(spark, iceberg_snapshot_history):
+    table, path, snapshots = iceberg_snapshot_history
+    metadata = _find_latest_metadata(path)
+    current_id = metadata["current-snapshot-id"]
+    metadata["snapshots"] = [s for s in metadata["snapshots"] if s["snapshot-id"] != current_id]
+    _write_metadata(path, metadata)
+
+    timestamp = snapshots[-1]["timestamp-ms"]
+    for bound in ["start-timestamp", "end-timestamp"]:
+        with pytest.raises(Exception, match=f"Cannot find snapshot with ID {current_id}"):
+            spark.sql(
+                f"CALL system.create_changelog_view(table => '{table}', options => map('{bound}', '{timestamp}'))"
+            ).collect()
 
 
 def test_create_changelog_view_validation_errors(spark, tmp_path):
