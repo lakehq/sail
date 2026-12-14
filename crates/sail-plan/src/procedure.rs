@@ -89,7 +89,10 @@ impl UserDefinedLogicalNodeCore for LakeProcedureNode {
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
         exprs.zero()?;
         let input = inputs.one()?;
-        Self::try_new(self.call.clone(), input, self.root_placement)
+        Ok(
+            Self::try_new(self.call.clone(), input, self.root_placement)?
+                .with_reservation(self.reservation.clone()),
+        )
     }
 
     fn necessary_children_exprs(&self, _output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {

@@ -540,7 +540,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 let Some(location) = status.kind.location() else {
                     continue;
                 };
-                if db.key() == database && location == candidate {
+                if (reserve || db.key() == database) && location == candidate {
                     return Ok(None);
                 }
                 let Some(dir) = empty_dir else {
@@ -562,7 +562,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         }
         for entry in self.reserved_locations.iter() {
             let reserved = entry.value();
-            if &reserved.database == database && reserved.location == candidate {
+            if (reserve || &reserved.database == database) && reserved.location == candidate {
                 return Ok(None);
             }
             let Some(dir) = empty_dir else {
@@ -1432,6 +1432,20 @@ mod tests {
                 .await?
                 .is_none()
         );
+
+        // Remote warehouses (empty_dir = None) also prevent cross-namespace collisions.
+        let remote_loc = "s3://bucket/shared/t";
+        let remote_res = provider
+            .reserve_managed_table_location(&db1, "t_remote", remote_loc, None, true)
+            .await?;
+        assert!(remote_res.is_some());
+        assert!(
+            provider
+                .reserve_managed_table_location(&db2, "t_remote", remote_loc, None, true)
+                .await?
+                .is_none()
+        );
+        drop(remote_res);
 
         let _ = std::fs::remove_dir_all(&base);
         Ok(())

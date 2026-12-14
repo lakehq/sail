@@ -1860,3 +1860,12 @@ def test_truncate_iceberg_nested_identity_partition(spark, managed_db):
     spark.sql(f"TRUNCATE TABLE {table} PARTITION (`s.part` = 11)")
     rows = [(r.id, r.s.part) for r in spark.table(table).collect()]
     assert rows == [(2, 22)]
+
+
+def test_truncate_file_partition_escapes_binary_values(spark, managed_db):
+    table = f"{managed_db}.bin_part_tbl"
+    spark.sql(f"CREATE TABLE {table} (id INT, p BINARY) USING parquet PARTITIONED BY (p)")
+    spark.sql(f"INSERT INTO {table} VALUES (1, CAST('a/b' AS BINARY)), (2, CAST('a%2Fb' AS BINARY))")
+    spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = 'a/b')")
+    remaining = [r.id for r in spark.table(table).collect()]
+    assert remaining == [2]

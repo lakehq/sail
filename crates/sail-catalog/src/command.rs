@@ -1685,9 +1685,6 @@ impl CatalogCommand {
                                                             datafusion::arrow::datatypes::DataType::Boolean
                                                                 | datafusion::arrow::datatypes::DataType::Date32
                                                                 | datafusion::arrow::datatypes::DataType::Date64
-                                                                | datafusion::arrow::datatypes::DataType::Binary
-                                                                | datafusion::arrow::datatypes::DataType::LargeBinary
-                                                                | datafusion::arrow::datatypes::DataType::BinaryView
                                                         )
                                                     {
                                                         std::borrow::Cow::Borrowed(expected.as_str())
