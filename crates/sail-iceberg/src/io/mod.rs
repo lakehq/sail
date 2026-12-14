@@ -144,10 +144,15 @@ impl StoreContext {
     }
 }
 
-/// Normalize local dot segments without interpreting literal Hive percent escapes.
+/// Normalize local dot segments without interpreting Hadoop filename characters as URL syntax.
 fn literal_file_url(raw_path: &str) -> Result<Url, DataFusionError> {
-    Url::parse(&raw_path.replace('%', "%25"))
-        .map_err(|error| DataFusionError::Plan(error.to_string()))
+    Url::parse(
+        &raw_path
+            .replace('%', "%25")
+            .replace('#', "%23")
+            .replace('?', "%3F"),
+    )
+    .map_err(|error| DataFusionError::Plan(error.to_string()))
 }
 
 pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
@@ -455,4 +460,22 @@ pub(crate) async fn load_delete_file_index(
         }
     }
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_normalization_preserves_literal_hadoop_names()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for file in ["part#1.parquet", "part?2.parquet", "part%23 3.parquet"] {
+            for directory in ["C:/table/", "C:/table//", "C:/table/./tmp/../"] {
+                let raw = format!("file:///{directory}{file}");
+                let path = literal_uri_path(&Url::parse(&raw)?, &raw)?;
+                assert_eq!(path.as_ref(), format!("C:/table/{file}"));
+            }
+        }
+        Ok(())
+    }
 }

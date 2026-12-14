@@ -15,6 +15,7 @@ use sail_catalog::provider::{
 use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, TableAccessCleanupGuard, TableKind, TableReplacement,
+    canonical_storage_key,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
@@ -34,7 +35,6 @@ use crate::operations::metadata_commit::{
     BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
     apply_snapshot_actions,
 };
-use crate::physical_plan::write_location::same_store;
 use crate::schema_evolution::SchemaEvolver;
 use crate::spec::TableMetadata;
 use crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING;
@@ -474,7 +474,9 @@ pub(super) fn check_metadata_location(
     directory: &url::Url,
     recursive_source: bool,
 ) -> Result<()> {
-    if !same_store(source_url, directory) {
+    // Source partitions can name the same physical store through scheme
+    // aliases even when writes require an exact scheme match.
+    if canonical_storage_key(source_url) != canonical_storage_key(directory) {
         return Ok(());
     }
     let (source, target) = if source_url.scheme() == "file" {
@@ -535,4 +537,22 @@ fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Resul
 
 fn is_unknown_commit(error: &DataFusionError) -> bool {
     matches!(error, DataFusionError::External(cause) if cause.downcast_ref::<CatalogError>().is_some_and(|error|matches!(error,CatalogError::CommitStateUnknown(_))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_import_checks_storage_aliases() -> std::result::Result<(), url::ParseError> {
+        let output = ImportOutput::AddFiles(Arc::new(Schema::empty()));
+        let directory = url::Url::parse("s3://bucket/external/")?;
+        for scheme in ["s3", "s3a", "s3n"] {
+            let partition = url::Url::parse(&format!("{scheme}://bucket/external/"))?;
+            assert!(check_metadata_location(&output, &partition, &directory, true).is_err());
+            let other = url::Url::parse(&format!("{scheme}://other/external/"))?;
+            assert!(check_metadata_location(&output, &other, &directory, true).is_ok());
+        }
+        Ok(())
+    }
 }

@@ -62,7 +62,7 @@ pub(crate) async fn alter_catalog_table(
         PreviousMetadataFile::CatalogLocation(&previous),
         metadata.last_updated_ms,
     )?;
-    apply_operation(&mut metadata, operation)?;
+    apply_catalog_operation(&table_url, &mut metadata, operation)?;
     let use_iceberg_display = manager
         .has_lakehouse_capability(
             context.catalog_table(),
@@ -92,7 +92,6 @@ pub(crate) async fn alter_catalog_table(
         }
         destination
     } else {
-        validate_catalog_write_location(&table_url, &metadata)?;
         table_url
     };
     let store_ctx = StoreContext::new(store, &table_url)?;
@@ -130,6 +129,21 @@ pub(crate) async fn alter_catalog_table(
             )
             .await
     }
+}
+
+fn apply_catalog_operation(
+    table_url: &url::Url,
+    metadata: &mut TableMetadata,
+    operation: &LakeSourceAlterTableOperation,
+) -> Result<()> {
+    // Check the refreshed root before UNSET can remove the custom path.
+    let had_custom_path = metadata.properties.contains_key("write.metadata.path");
+    validate_catalog_write_location(table_url, metadata)?;
+    apply_operation(metadata, operation)?;
+    if !had_custom_path && metadata.properties.contains_key("write.metadata.path") {
+        validate_catalog_write_location(table_url, metadata)?;
+    }
+    Ok(())
 }
 
 fn catalog_alter_options(
@@ -1071,6 +1085,29 @@ mod tests {
     use sail_common_datafusion::uuid::{UUID_EXTENSION_NAME, UUID_METADATA_KEY};
 
     use super::*;
+
+    #[test]
+    fn unset_metadata_path_checks_the_original_root()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2, "location": "s3://bucket/new", "last-updated-ms": 1,
+            "last-column-id": 0, "current-schema-id": 0,
+            "schemas": [{"schema-id": 0, "type": "struct", "fields": []}],
+            "properties": {"write.metadata.path": "custom"}
+        }))?;
+        let unset = LakeSourceAlterTableOperation::SetTableProperties {
+            changes: vec![("write.metadata.path".into(), None)],
+            if_exists: false,
+        };
+        let old = url::Url::parse("s3://bucket/old/")?;
+        assert!(
+            matches!(apply_catalog_operation(&old, &mut metadata, &unset),
+            Err(DataFusionError::Plan(message)) if message.contains("table location changed"))
+        );
+        apply_catalog_operation(&url::Url::parse("s3://bucket/new/")?, &mut metadata, &unset)?;
+        assert!(!metadata.properties.contains_key("write.metadata.path"));
+        Ok(())
+    }
 
     #[test]
     fn alter_uuid_type_uses_target_metadata() -> std::result::Result<(), Box<dyn std::error::Error>>
