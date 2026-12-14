@@ -246,9 +246,31 @@ impl MemoryCatalogProvider {
                     db.uncertain_tables.insert(table.clone());
                 }
             });
-            if result.is_ok() || !matches!(result, Err(CatalogError::CommitStateUnknown(_))) {
+            let loc = replacement.location.as_str();
+            if matches!(result, Err(CatalogError::CommitStateUnknown(_))) {
+                let mut promoted = false;
+                for mut entry in reserved_locations.iter_mut() {
+                    if entry.database == database && entry.table == table && entry.location == loc {
+                        entry.catalog_owned = true;
+                        promoted = true;
+                    }
+                }
+                if !promoted {
+                    reserved_locations.insert(
+                        super::next_generation(),
+                        super::ReservedLocation {
+                            database: database.clone(),
+                            table: table.clone(),
+                            location: loc.to_string(),
+                            catalog_owned: true,
+                        },
+                    );
+                }
+            } else {
                 reserved_locations.retain(|_, reserved| {
-                    !(reserved.database == database && reserved.table == table)
+                    !(reserved.database == database
+                        && reserved.table == table
+                        && reserved.location == loc)
                 });
             }
             result

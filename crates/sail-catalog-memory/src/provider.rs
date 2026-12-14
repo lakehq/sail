@@ -158,6 +158,7 @@ struct ReservedLocation {
     database: Namespace,
     table: String,
     location: String,
+    catalog_owned: bool,
 }
 
 /// An in-memory catalog provider.
@@ -609,11 +610,12 @@ impl CatalogProvider for MemoryCatalogProvider {
                     database: database.clone(),
                     table: table.to_string(),
                     location: candidate.to_string(),
+                    catalog_owned: false,
                 },
             );
             let reserved_locations = self.reserved_locations.clone();
             return Ok(Some(ManagedLocationReservation::new(move || {
-                reserved_locations.remove(&id);
+                reserved_locations.remove_if(&id, |_, reserved| !reserved.catalog_owned);
             })));
         }
         Ok(Some(ManagedLocationReservation::noop()))
@@ -839,10 +841,16 @@ impl CatalogProvider for MemoryCatalogProvider {
             },
             catalog_metadata: vec![],
         };
+        let published_location = status.kind.location().map(str::to_owned);
         db.tables.insert(table.to_string(), status.clone());
         db.changed(table);
-        self.reserved_locations
-            .retain(|_, reserved| !(&reserved.database == database && reserved.table == table));
+        if let Some(published_location) = published_location {
+            self.reserved_locations.retain(|_, reserved| {
+                !(&reserved.database == database
+                    && reserved.table == table
+                    && reserved.location == published_location)
+            });
+        }
         Ok(status)
     }
 
@@ -919,7 +927,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         } else {
             (None, Some(self.table_access(database, table).await))
         };
-        let dir = {
+        let purge_target = {
             let Some(mut db) = self.databases.get_mut(database) else {
                 if if_exists {
                     return Ok(());
@@ -930,23 +938,40 @@ impl CatalogProvider for MemoryCatalogProvider {
                 ));
             };
             db.check_known(table)?;
-            let dir = match db.tables.get(table).map(|status| &status.kind) {
+            let purge_target = match db.tables.get(table).map(|status| &status.kind) {
                 Some(TableKind::Table {
+                    format,
+                    properties,
                     is_external: false,
                     location: Some(location),
                     ..
-                }) if purge => Some(
-                    resolve_local_table_dir(location, "DROP TABLE PURGE")?
+                }) if purge => {
+                    let is_iceberg = format.eq_ignore_ascii_case("iceberg");
+                    if is_iceberg
+                        && properties.iter().any(|(key, value)| {
+                            key == "gc.enabled" && !value.eq_ignore_ascii_case("true")
+                        })
+                    {
+                        return Err(CatalogError::InvalidArgument(
+                            "Cannot purge Iceberg table: GC is disabled".into(),
+                        ));
+                    }
+                    let metadata_location = properties.iter().rev().find_map(|(k, v)| {
+                        k.eq_ignore_ascii_case("metadata_location")
+                            .then_some(v.clone())
+                    });
+                    let dir = resolve_local_table_dir(location, "DROP TABLE PURGE")?
                         .map(sail_catalog::utils::normalize_local_table_dir)
                         .ok_or_else(|| {
                             CatalogError::NotSupported(format!(
                                 "DROP TABLE PURGE for non-local table location: {location}"
                             ))
-                        })?,
-                ),
+                        })?;
+                    Some((dir, is_iceberg, metadata_location))
+                }
                 _ => None,
             };
-            let Some(dir) = dir else {
+            let Some(purge_target) = purge_target else {
                 db.changed(table);
                 let removed = db.tables.remove(table).is_some();
                 self.reserved_locations.retain(|_, reserved| {
@@ -957,14 +982,37 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
                 return Err(CatalogError::NotFound(CatalogObject::Table, table.into()));
             };
-            dir
+            purge_target
         };
+        let (dir, is_iceberg, metadata_location) = purge_target;
         let databases = self.databases.clone();
         let reserved_locations = self.reserved_locations.clone();
         let database = database.clone();
         let table = table.to_owned();
         tokio::task::spawn_blocking(move || -> CatalogResult<()> {
             let _guards = purge_guards;
+            // Revalidate Iceberg GC policy under the exclusive location and namespace
+            // locks so concurrent ALTER/RENAME/REPLACE cannot race with directory removal.
+            if is_iceberg && dir.exists() {
+                if let Some(meta) = sail_catalog::utils::read_local_iceberg_metadata_properties(
+                    &dir,
+                    metadata_location.as_deref(),
+                )? {
+                    if meta
+                        .properties
+                        .get("gc.enabled")
+                        .is_some_and(|value| !value.eq_ignore_ascii_case("true"))
+                    {
+                        return Err(CatalogError::InvalidArgument(
+                            "Cannot purge Iceberg table: GC is disabled".into(),
+                        ));
+                    }
+                } else if dir.join("metadata").exists() {
+                    return Err(CatalogError::InvalidArgument(
+                        "Cannot verify Iceberg GC policy".into(),
+                    ));
+                }
+            }
             let mut locations = Vec::new();
             for db in databases.iter() {
                 locations.extend(
@@ -975,9 +1023,55 @@ impl CatalogProvider for MemoryCatalogProvider {
                         .map(CatalogLocation::Database),
                 );
                 for (name, status) in &db.tables {
-                    if (db.key() != &database || name != &table)
-                        && let Some(location) = status.kind.location()
+                    if db.key() == &database && name == &table {
+                        continue;
+                    }
+                    if let TableKind::Table {
+                        format,
+                        location,
+                        properties,
+                        ..
+                    } = &status.kind
                     {
+                        if let Some(location) = location {
+                            locations.push(CatalogLocation::Table(location.to_owned()));
+                        }
+                        for path in sail_catalog::utils::iceberg_protected_paths_from_properties(
+                            properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                        ) {
+                            locations.push(CatalogLocation::Table(path));
+                        }
+                        if format.eq_ignore_ascii_case("iceberg")
+                            && let Some(loc) = location.as_deref()
+                            && let Ok(Some(other_dir)) =
+                                resolve_local_table_dir(loc, "DROP TABLE PURGE")
+                        {
+                            let other_dir =
+                                sail_catalog::utils::normalize_local_table_dir(other_dir);
+                            let other_meta = properties.iter().rev().find_map(|(k, v)| {
+                                k.eq_ignore_ascii_case("metadata_location")
+                                    .then_some(v.as_str())
+                            });
+                            if let Ok(Some(meta)) =
+                                sail_catalog::utils::read_local_iceberg_metadata_properties(
+                                    &other_dir, other_meta,
+                                )
+                            {
+                                if let Some(meta_loc) = meta.location {
+                                    locations.push(CatalogLocation::Table(meta_loc));
+                                }
+                                for path in
+                                    sail_catalog::utils::iceberg_protected_paths_from_properties(
+                                        meta.properties
+                                            .iter()
+                                            .map(|(k, v)| (k.as_str(), v.as_str())),
+                                    )
+                                {
+                                    locations.push(CatalogLocation::Table(path));
+                                }
+                            }
+                        }
+                    } else if let Some(location) = status.kind.location() {
                         locations.push(CatalogLocation::Table(location.to_owned()));
                     }
                 }
