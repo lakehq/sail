@@ -465,14 +465,22 @@ async fn prepare_import(
     Ok((store, prepared))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SourceScan {
+    Snapshot,
+    Direct,
+    Recursive,
+    HivePartitions,
+    None,
+}
+
 // TODO: Protect retained backups on later changes to write.metadata.path and
 // subsequent writes. The migrated table does not record the backup location
 // or its external partitions, so this check currently only runs during import.
 pub(super) fn check_metadata_location(
-    output: &ImportOutput,
+    scan: SourceScan,
     source_url: &url::Url,
     directory: &url::Url,
-    recursive_source: bool,
 ) -> Result<()> {
     // Source partitions can name the same physical store through scheme
     // aliases even when writes require an exact scheme match.
@@ -493,25 +501,24 @@ pub(super) fn check_metadata_location(
             std::path::PathBuf::from(target.as_ref()),
         )
     };
-    match output {
-        ImportOutput::Snapshot(_) if target.starts_with(&source) || source.starts_with(&target) => {
-            plan_err!("Snapshot metadata location overlaps the source table location")
-        }
-        ImportOutput::AddFiles(_)
-        | ImportOutput::Migrate {
-            drop_backup: false, ..
-        } if target.strip_prefix(&source).is_ok_and(|relative| {
-            relative.iter().all(|part| {
-                let name = part.to_string_lossy();
-                !sail_data_source::listing::utils::is_hidden_path_name(&name)
-                    && (recursive_source || name.contains('='))
+    let overlaps = match scan {
+        SourceScan::Snapshot => target.starts_with(&source) || source.starts_with(&target),
+        SourceScan::Direct => source == target,
+        SourceScan::Recursive | SourceScan::HivePartitions => {
+            target.strip_prefix(&source).is_ok_and(|relative| {
+                relative.iter().all(|part| {
+                    let name = part.to_string_lossy();
+                    !sail_data_source::listing::utils::is_hidden_path_name(&name)
+                        && (matches!(scan, SourceScan::Recursive) || name.contains('='))
+                })
             })
-        }) =>
-        {
-            plan_err!("Iceberg metadata directory overlaps files read from the source table")
         }
-        _ => Ok(()),
+        SourceScan::None => false,
+    };
+    if overlaps {
+        return plan_err!("Iceberg metadata directory overlaps files read from the source table");
     }
+    Ok(())
 }
 
 fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Result<()> {
@@ -545,13 +552,15 @@ mod tests {
 
     #[test]
     fn filtered_import_checks_storage_aliases() -> std::result::Result<(), url::ParseError> {
-        let output = ImportOutput::AddFiles(Arc::new(Schema::empty()));
         let directory = url::Url::parse("s3://bucket/external/")?;
         for scheme in ["s3", "s3a", "s3n"] {
             let partition = url::Url::parse(&format!("{scheme}://bucket/external/"))?;
-            assert!(check_metadata_location(&output, &partition, &directory, true).is_err());
+            assert!(check_metadata_location(SourceScan::Direct, &partition, &directory).is_err());
+            let nested = directory.join("metadata/")?;
+            assert!(check_metadata_location(SourceScan::Direct, &partition, &nested).is_ok());
+            assert!(check_metadata_location(SourceScan::Recursive, &partition, &nested).is_err());
             let other = url::Url::parse(&format!("{scheme}://other/external/"))?;
-            assert!(check_metadata_location(&output, &other, &directory, true).is_ok());
+            assert!(check_metadata_location(SourceScan::Direct, &other, &directory).is_ok());
         }
         Ok(())
     }

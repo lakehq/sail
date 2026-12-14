@@ -721,6 +721,12 @@ def test_import_protects_external_glue_partition(spark, moto_endpoint, tmp_path,
         with pytest.raises(Exception, match="overlap"):
             spark.sql(call).collect()
         assert set(external.iterdir()) == before
+        if procedure == "add_files":
+            # Registered partitions expose only their direct files.
+            metadata = (tmp_path / "source" / "metadata").as_uri()
+            spark.sql(f"ALTER TABLE test_db.snapshot_dest SET TBLPROPERTIES ('write.metadata.path'='{metadata}')")
+            assert spark.sql(call).first()[0] == 1
+            assert spark.table("test_db.snapshot_dest").collect() == [(2, "b")]
     finally:
         spark.sql("DROP TABLE IF EXISTS test_db.snapshot_dest")
         spark.sql(f"DROP TABLE IF EXISTS test_db.{source}")
