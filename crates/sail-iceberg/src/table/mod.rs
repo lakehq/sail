@@ -514,7 +514,10 @@ fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Option<&Snapshot> {
 /// OneLake does this: a table written through the GUID address
 /// (`abfss://<workspace-id>@onelake.../<item-id>/Tables/...`) is reported by the catalog under
 /// its friendly name (`abfss://<workspace>@onelake.../<item>.Lakehouse/Tables/...`).
-fn metadata_root_on_other_authority(table_url: &Url, metadata_location: &str) -> Option<Url> {
+pub(crate) fn metadata_root_on_other_authority(
+    table_url: &Url,
+    metadata_location: &str,
+) -> Option<Url> {
     let metadata_url = sail_data_source::parse_absolute_directory_url(metadata_location)?;
     (metadata_url.scheme() == table_url.scheme()
         && metadata_url.authority() != table_url.authority())

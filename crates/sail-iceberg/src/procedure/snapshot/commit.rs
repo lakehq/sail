@@ -136,6 +136,20 @@ pub(crate) async fn load_commit_metadata(
     Ok((store_context, metadata))
 }
 
+fn procedure_metadata_root(
+    ctx: &TaskContext,
+    table_url: &url::Url,
+    metadata: &TableMetadata,
+) -> Result<Option<(url::Url, StoreContext)>> {
+    let Some(root) = crate::table::metadata_root_on_other_authority(table_url, &metadata.location)
+    else {
+        return Ok(None);
+    };
+    let store = ctx.runtime_env().object_store_registry.get_store(&root)?;
+    let context = StoreContext::new(store, &root)?.with_runtime(ctx.try_runtime_handle());
+    Ok(Some((root, context)))
+}
+
 pub(crate) async fn commit_snapshot_operation(
     ctx: &TaskContext,
     table_url: &url::Url,
@@ -157,6 +171,7 @@ pub(crate) async fn commit_snapshot_operation(
 
     let mut initial_catalog = None;
     let mut initial_uuid = None;
+    let mut rebound_root = None;
     for attempt in 1..=MAX_PROCEDURE_COMMIT_RETRIES {
         let strict_catalog = if is_expiration {
             match catalog_table.as_ref() {
@@ -259,6 +274,19 @@ pub(crate) async fn commit_snapshot_operation(
         .await?;
         let mut metadata = TableMetadata::from_json(&bytes)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        // REST catalogs such as OneLake may display a friendly name while
+        // metadata uses a GUID. Pin that root once so retries still detect moves.
+        if attempt == 1
+            && !is_expiration
+            && commit_mode == IcebergCatalogCommitMode::CatalogCommit
+            && metadata.properties.contains_key("write.metadata.path")
+        {
+            rebound_root = procedure_metadata_root(ctx, table_url, &metadata)?;
+        }
+        let (table_url, store_context) = match &rebound_root {
+            Some((url, store)) => (url, store.clone()),
+            None => (table_url, store_context.clone()),
+        };
         if !is_expiration && commit_mode.uses_catalog_metadata() {
             validate_catalog_write_location(table_url, &metadata)?;
         }
@@ -864,6 +892,32 @@ mod tests {
         entry, operation, output_schema, rewrite_fixture,
     };
     use crate::spec::FormatVersion;
+
+    #[tokio::test]
+    async fn rest_procedure_uses_the_metadata_authority_and_detects_later_moves() -> Result<()> {
+        let (_, ctx, _, mut metadata) = commit_fixture(None, false, false).await;
+        let friendly = url::Url::parse(
+            "abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/t/",
+        )
+        .expect("catalog URL");
+        let guid = url::Url::parse("abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/t/")
+            .expect("metadata URL");
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        ctx.runtime_env()
+            .register_object_store(&guid, store.clone());
+        metadata.location = guid.to_string();
+        metadata
+            .properties
+            .insert("write.metadata.path".into(), "custom".into());
+        let (root, context) =
+            procedure_metadata_root(&ctx, &friendly, &metadata)?.expect("rebound root");
+        assert_eq!(root, guid);
+        assert!(Arc::ptr_eq(&context.base, &store));
+        validate_catalog_write_location(&root, &metadata)?;
+        metadata.location = guid.join("../other/").expect("moved URL").to_string();
+        assert!(validate_catalog_write_location(&root, &metadata).is_err());
+        Ok(())
+    }
 
     fn staged_files() -> Vec<(String, Vec<u8>)> {
         ["one.avro", "two.avro", "snap-list.avro"]
