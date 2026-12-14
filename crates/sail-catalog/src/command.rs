@@ -2819,8 +2819,14 @@ fn format_sql_data_type(
         DataType::Time32(TimeUnit::Millisecond) => Ok("TIME(3)".to_string()),
         DataType::Time64(TimeUnit::Microsecond) => Ok("TIME(6)".to_string()),
         DataType::Time64(TimeUnit::Nanosecond) => Ok("TIME(9)".to_string()),
-        DataType::Timestamp(_, Some(_)) => Ok("TIMESTAMP".to_string()),
-        DataType::Timestamp(_, None) => Ok("TIMESTAMP_NTZ".to_string()),
+        DataType::Timestamp(TimeUnit::Second, Some(_)) => Ok("TIMESTAMP_LTZ(0)".to_string()),
+        DataType::Timestamp(TimeUnit::Millisecond, Some(_)) => Ok("TIMESTAMP_LTZ(3)".to_string()),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => Ok("TIMESTAMP_LTZ".to_string()),
+        DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Ok("TIMESTAMP_LTZ(9)".to_string()),
+        DataType::Timestamp(TimeUnit::Second, None) => Ok("TIMESTAMP_NTZ(0)".to_string()),
+        DataType::Timestamp(TimeUnit::Millisecond, None) => Ok("TIMESTAMP_NTZ(3)".to_string()),
+        DataType::Timestamp(TimeUnit::Microsecond, None) => Ok("TIMESTAMP_NTZ".to_string()),
+        DataType::Timestamp(TimeUnit::Nanosecond, None) => Ok("TIMESTAMP_NTZ(9)".to_string()),
         DataType::Interval(IntervalUnit::YearMonth) => Ok("INTERVAL YEAR TO MONTH".to_string()),
         DataType::Interval(IntervalUnit::DayTime) | DataType::Duration(TimeUnit::Microsecond) => {
             Ok("INTERVAL DAY TO SECOND".to_string())

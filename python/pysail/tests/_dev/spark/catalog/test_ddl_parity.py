@@ -1869,3 +1869,29 @@ def test_truncate_file_partition_escapes_binary_values(spark, managed_db):
     spark.sql(f"TRUNCATE TABLE {table} PARTITION (p = 'a/b')")
     remaining = [r.id for r in spark.table(table).collect()]
     assert remaining == [2]
+
+
+def test_show_create_preserves_timestamp_types_and_precision(spark, managed_db):
+    setting = "spark.sql.timestampType"
+    previous = spark.conf.get(setting)
+    src = f"{managed_db}.ts_src"
+    copy = f"{managed_db}.ts_copy"
+    try:
+        spark.sql(
+            f"CREATE TABLE {src} ("
+            f"ts_ltz TIMESTAMP_LTZ, ts_ltz_ms TIMESTAMP_LTZ(3), "
+            f"ts_ntz TIMESTAMP_NTZ, ts_ntz_ns TIMESTAMP_NTZ(9)"
+            f") USING parquet"
+        )
+        ddl = spark.sql(f"SHOW CREATE TABLE {src}").first().createtab_stmt
+        assert "`ts_ltz` TIMESTAMP_LTZ," in ddl
+        assert "`ts_ltz_ms` TIMESTAMP_LTZ(3)," in ddl
+        assert "`ts_ntz` TIMESTAMP_NTZ," in ddl
+        assert "`ts_ntz_ns` TIMESTAMP_NTZ(9)" in ddl
+        # Replaying under TIMESTAMP_NTZ default must preserve LTZ columns.
+        spark.conf.set(setting, "TIMESTAMP_NTZ")
+        expected_copy_ddl = ddl.replace("`ts_src`", "`ts_copy`")
+        spark.sql(expected_copy_ddl)
+        assert spark.sql(f"SHOW CREATE TABLE {copy}").first().createtab_stmt == expected_copy_ddl
+    finally:
+        spark.conf.set(setting, previous)
