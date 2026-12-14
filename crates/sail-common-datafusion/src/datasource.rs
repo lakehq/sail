@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use datafusion::arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::plan_datafusion_err;
 use datafusion::logical_expr::LogicalPlan;
@@ -444,6 +444,7 @@ pub struct MergeIntoOptions {
     pub source_alias: Option<String>,
     pub target: RowLevelTarget,
     pub with_schema_evolution: bool,
+    pub merge_nested_type_coercion: bool,
     pub case_sensitive: bool,
     /// The time zone of the session, in which TIMESTAMP values cast to TIMESTAMP_NTZ.
     pub session_timezone: Arc<str>,
@@ -455,6 +456,8 @@ pub struct MergeIntoOptions {
     /// to real column names without the fragile recover-field-names heuristic.
     pub resolved_target_field_names: Vec<String>,
     pub resolved_source_field_names: Vec<String>,
+    /// Target fields in write order, including changes approved during MERGE analysis.
+    pub write_fields: Fields,
     /// User-facing source column name and its collision-free internal alias.
     pub source_column_aliases: Vec<(String, String)>,
     pub on_condition: ExprWithSource,
@@ -473,7 +476,7 @@ pub struct MergeIntoOptions {
     /// by MERGE expansion before being applied as a post-processing projection.
     pub generated_column_exprs: Vec<(String, Expr)>,
     /// Validated identity metadata from the target snapshot. Names initially reference
-    /// resolved field IDs and are normalized alongside MERGE assignments.
+    /// resolved field IDs and are normalized during MERGE expansion.
     pub identity_columns: Vec<(String, crate::catalog::CatalogTableColumnIdentity)>,
     /// Resolved target column defaults used by explicit MERGE inserts.
     pub default_column_exprs: Vec<(String, Expr)>,
@@ -533,6 +536,7 @@ pub enum MergeNotMatchedByTargetAction {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct MergeAssignment {
+    /// User-facing target name, including for newly added fields.
     pub column: String,
     pub value: Expr,
 }

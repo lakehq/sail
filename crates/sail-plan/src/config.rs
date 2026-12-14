@@ -59,6 +59,8 @@ pub struct PlanConfig {
     pub legacy_size_of_null: bool,
     /// Type coercion policy for values written into table columns.
     pub store_assignment_policy: StoreAssignmentPolicy,
+    /// Whether MERGE assignments can omit nullable target fields inside nested values.
+    pub merge_nested_type_coercion: bool,
     /// Policy for duplicate keys created by map functions.
     pub map_key_dedup_policy: MapKeyDedupPolicy,
     /// Whether to allow cartesian products (cross joins) without explicit `CROSS JOIN` syntax.
@@ -135,6 +137,7 @@ impl Default for PlanConfig {
             legacy_type_coercion_datetime_to_string: false,
             legacy_size_of_null: true,
             store_assignment_policy: StoreAssignmentPolicy::Ansi,
+            merge_nested_type_coercion: false,
             map_key_dedup_policy: MapKeyDedupPolicy::Exception,
             cross_join_enabled: true,
             case_sensitive: false,
