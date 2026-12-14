@@ -71,7 +71,7 @@ def test_delta_concurrent_initial_metadata_mismatch_errors(spark, tmp_path):
             df = spark.createDataFrame([(1, "a", "x")], ["p", "v", "a"])
         else:
             df = spark.createDataFrame([(2, "b", "y")], ["p", "v", "b"])
-        barrier.wait()
+        barrier.wait(timeout=30)
         df.write.format("delta").mode("append").partitionBy("p").save(table_uri)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
