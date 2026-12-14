@@ -52,6 +52,38 @@ def test_incremental_append_ignores_deletes_and_overwrites(spark, iceberg_snapsh
     assert spark.table(table).orderBy("id").collect() == [(5,), (6,)]
 
 
+def test_incremental_append_ignores_compaction_and_manifest_rewrites(spark, iceberg_snapshot_history):
+    table, path, snapshots = iceberg_snapshot_history
+    first, _, third = (s["snapshot-id"] for s in snapshots)
+
+    spark.sql(f"CALL system.rewrite_data_files('{table}', options => map('rewrite-all', 'true'))").collect()
+    compacted_meta = _find_latest_metadata(path)
+    compacted = compacted_meta["current-snapshot-id"]
+    assert (
+        next(s for s in compacted_meta["snapshots"] if s["snapshot-id"] == compacted)["summary"]["operation"]
+        == "replace"
+    )
+
+    spark.sql(f"INSERT INTO {table} VALUES (4)")  # noqa: S608
+    after_compaction = _find_latest_metadata(path)["current-snapshot-id"]
+
+    spark.sql(f"CALL system.rewrite_manifests('{table}')").collect()
+    rewritten_meta = _find_latest_metadata(path)
+    rewritten_manifests = rewritten_meta["current-snapshot-id"]
+    assert (
+        next(s for s in rewritten_meta["snapshots"] if s["snapshot-id"] == rewritten_manifests)["summary"]["operation"]
+        == "replace"
+    )
+
+    spark.sql(f"INSERT INTO {table} VALUES (5)")  # noqa: S608
+
+    assert _appends(spark, table, third, compacted).collect() == []
+    assert _appends(spark, table, after_compaction, rewritten_manifests).collect() == []
+    assert _appends(spark, table, first, after_compaction).orderBy("id").collect() == [(2,), (3,), (4,)]
+    assert _appends(spark, table, first).orderBy("id").collect() == [(2,), (3,), (4,), (5,)]
+    assert spark.table(table).orderBy("id").collect() == [(1,), (2,), (3,), (4,), (5,)]
+
+
 def test_incremental_append_branch_ancestry(spark, iceberg_snapshot_history):
     table, path, snapshots = iceberg_snapshot_history
     first, _, third = (s["snapshot-id"] for s in snapshots)
