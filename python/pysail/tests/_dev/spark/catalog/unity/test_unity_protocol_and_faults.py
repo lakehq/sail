@@ -463,8 +463,10 @@ def test_managed_delta_ddl_rejection_and_conflict(
             published = _delta_api_table(unity_rest_url, table)
             assert published["latest-table-version"] == version
             props = published["metadata"]["properties"]
-            assert "delta.constraints.id_pos" not in props
-            assert json.loads(props["clusteringColumns"]) == [[column] for column in columns]
+        else:
+            props = _unity_table_info(unity_rest_url, table)["properties"]
+        assert "delta.constraints.id_pos" not in props
+        assert json.loads(props["clusteringColumns"]) == [[column] for column in columns]
 
     unity_fault_proxy.reset()
     try:

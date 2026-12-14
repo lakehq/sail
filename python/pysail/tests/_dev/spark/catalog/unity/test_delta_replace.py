@@ -1359,7 +1359,7 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
 
     # 2. Catalog-managed UC table: any SET/UNSET of ICT keys or coordinated props fails, while ADD CONSTRAINT succeeds.
     cm = f"{database}.cm_managed_alter"
-    spark.sql(f"CREATE TABLE {cm} (id INT, name STRING) USING delta")
+    spark.sql(f"CREATE TABLE {cm} (id INT, name STRING) USING delta COMMENT 'orders' TBLPROPERTIES ('team'='sales')")
 
     for stmt in [
         f"ALTER TABLE {cm} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')",
@@ -1381,36 +1381,59 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
     spark.sql(f"INSERT INTO {cm} VALUES (1, 'ok')")
     location = _location_to_path(_table_location(spark, cm))
     constraint = "delta.constraints.id_pos"
+
+    def check_published(version: int, columns: list[str], *, constrained: bool = True) -> None:
+        assert _unity_delta_commit_info(unity_rest_url, cm, version)
+        info = _unity_table_info(unity_rest_url, cm)
+        assert info["comment"] == "orders"
+        columns_by_position = sorted(info["columns"], key=lambda column: column["position"])
+        assert [(c["name"], c["type_name"]) for c in columns_by_position] == [("id", "INT"), ("name", "STRING")]
+        properties = info["properties"]
+        assert properties["team"] == "sales"
+        assert properties["delta.minReaderVersion"] == "3"
+        assert properties["delta.minWriterVersion"] == "7"
+        for feature in ("catalogManaged", "clustering", "domainMetadata"):
+            assert properties[f"delta.feature.{feature}"] == "supported"
+        paths = [[column] for column in columns]
+        assert json.loads(properties["clusteringColumns"]) == paths
+        if unity_uses_delta_api:
+            published = _delta_api_table(unity_rest_url, cm)
+            assert published["latest-table-version"] == version
+            assert json.loads(published["metadata"]["properties"]["clusteringColumns"]) == paths
+            assert published["metadata"]["properties"].get(constraint) == properties.get(constraint)
+        if constrained:
+            assert properties[constraint] == "id > 0"
+            assert properties["delta.feature.checkConstraints"] == "supported"
+        else:
+            assert constraint not in properties
+
+    spark.sql(f"ALTER TABLE {cm} CLUSTER BY (id)")
+    check_published(2, ["id"], constrained=False)
     spark.sql(f"ALTER TABLE {cm} ADD CONSTRAINT id_pos CHECK (id > 0)")
     version, actions = _latest_commit(location)
-    assert version == 2
-    assert _unity_delta_commit_info(unity_rest_url, cm, version)
+    assert version == 3
     (metadata,) = _actions(actions, "metaData")
     assert metadata["configuration"][constraint] == "id > 0"
-    assert _unity_table_info(unity_rest_url, cm)["properties"][constraint] == "id > 0"
+    check_published(version, ["id"])
 
     with spark_session_factory(remote) as sessions:
         reopened = sessions.create()
+        assert reopened.sql(f"DESCRIBE DETAIL {cm}").first().clusteringColumns == ["id"]
         with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
             reopened.sql(f"INSERT INTO {cm} VALUES (0, 'bad')")
         reopened.sql(f"INSERT INTO {cm} VALUES (2, 'valid')")
 
-        for version, columns in enumerate([["id"], ["name", "id"], []], start=4):
+        for version, columns in enumerate([["name", "id"], []], start=5):
             keys = f"({', '.join(columns)})" if columns else "NONE"
             spark.sql(f"ALTER TABLE {cm} CLUSTER BY {keys}")
             latest, actions = _latest_commit(location)
             assert latest == version
-            assert _unity_delta_commit_info(unity_rest_url, cm, version)
+            check_published(version, columns)
             (domain,) = _actions(actions, "domainMetadata")
             assert domain["domain"] == "delta.clustering"
             assert not domain["removed"]
             paths = [[column] for column in columns]
             assert json.loads(domain["configuration"])["clusteringColumns"] == paths
-            if unity_uses_delta_api:
-                published = _delta_api_table(unity_rest_url, cm)
-                assert published["latest-table-version"] == version
-                assert json.loads(published["metadata"]["properties"]["clusteringColumns"]) == paths
-                assert published["metadata"]["properties"][constraint] == "id > 0"
 
             reader = sessions.create()
             detail = reader.sql(f"DESCRIBE DETAIL {cm}").first()

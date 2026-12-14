@@ -15,13 +15,14 @@ use sail_catalog::provider::{CatalogProvider, Namespace};
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogCommit, DeltaCommitActions, DeltaDomainMetadataInfo, DeltaMetadataInfo,
+    DeltaProtocolInfo,
 };
 
 use super::delta_api::{
     ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol, retry_after_header,
 };
 use super::{UnityCatalogProvider, ensure_table_access, legacy_error_code, request_error};
-use crate::legacy_commit::{DeltaStructSchema, legacy_commit_metadata};
+use crate::legacy_commit::{DeltaStructSchema, legacy_commit_columns};
 use crate::{delta_gen, r#gen};
 
 /// Maximum number of pages read from the legacy Preview `get_commits` endpoint for a single
@@ -430,12 +431,7 @@ fn legacy_delta_commit(commit: DeltaCatalogCommit) -> CatalogResult<r#gen::Delta
                 .to_string(),
         ));
     }
-    let metadata = delta_log
-        .metadata
-        .as_ref()
-        .map(legacy_commit_metadata)
-        .transpose()?
-        .map(Box::new);
+    let metadata = legacy_commit_metadata(&delta_log)?.map(Box::new);
     Ok(r#gen::DeltaCommit {
         table_id,
         table_uri,
@@ -452,6 +448,125 @@ fn legacy_delta_commit(commit: DeltaCatalogCommit) -> CatalogResult<r#gen::Delta
         metadata,
         uniform: None,
     })
+}
+
+/// The legacy API replaces the entire property map. Overlay the staged actions on
+/// the snapshot used for this commit so the catalog ratifies one consistent definition.
+fn legacy_commit_metadata(
+    actions: &DeltaCommitActions,
+) -> CatalogResult<Option<r#gen::DeltaMetadata>> {
+    if actions.metadata.is_none()
+        && actions.protocol.is_none()
+        && actions.domain_metadata.is_empty()
+    {
+        return Ok(None);
+    }
+    let metadata = actions
+        .metadata
+        .as_ref()
+        .or(actions.base_metadata.as_ref())
+        .ok_or_else(|| {
+            CatalogError::InvalidArgument("Legacy Delta commit requires table metadata".to_string())
+        })?;
+    let protocol = actions
+        .protocol
+        .as_ref()
+        .or(actions.base_protocol.as_ref())
+        .ok_or_else(|| {
+            CatalogError::InvalidArgument(
+                "Legacy Delta commit requires a table protocol".to_string(),
+            )
+        })?;
+    let domain = |name: &str| {
+        actions
+            .base_domain_metadata
+            .iter()
+            .chain(&actions.domain_metadata)
+            .rev()
+            .find(|action| action.domain == name)
+            .filter(|action| !action.removed)
+    };
+    let clustering = domain("delta.clustering")
+        .map(domain_configuration::<delta_gen::DeltaClusteringDomainMetadata>)
+        .transpose()?;
+    let row_tracking = domain("delta.rowTracking")
+        .map(domain_configuration::<delta_gen::DeltaRowTrackingDomainMetadata>)
+        .transpose()?;
+    let properties = legacy_delta_properties(
+        metadata,
+        protocol,
+        row_tracking.map(|domain| domain.row_id_high_water_mark),
+        clustering
+            .as_ref()
+            .map(|domain| domain.clustering_columns.as_slice()),
+    )?;
+    // A domain or protocol change alone must not rewrite the columns or comment.
+    let columns = actions
+        .metadata
+        .as_ref()
+        .map(legacy_commit_columns)
+        .transpose()?;
+    Ok(Some(r#gen::DeltaMetadata {
+        description: actions
+            .metadata
+            .as_ref()
+            .and_then(|m| m.description.clone()),
+        schema: columns.map(|columns| {
+            Box::new(r#gen::ColumnInfos {
+                columns: Some(columns),
+            })
+        }),
+        properties: Some(Box::new(r#gen::DeltaCommitMetadataProperties {
+            properties: Some(Box::new(properties)),
+        })),
+    }))
+}
+
+/// Legacy creation and commit requests have no protocol or domain fields. Project
+/// them into table properties, including for tables that later switch to Delta v1.
+pub(super) fn legacy_delta_properties(
+    metadata: &DeltaMetadataInfo,
+    protocol: &DeltaProtocolInfo,
+    row_id_high_water_mark: Option<i64>,
+    clustering_columns: Option<&[Vec<String>]>,
+) -> CatalogResult<r#gen::SecurablePropertiesMap> {
+    let mut props: HashMap<String, String> = metadata
+        .configuration
+        .iter()
+        .filter(|(key, _)| !is_delta_derived_property(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    props.insert(
+        "delta.minReaderVersion".to_string(),
+        protocol.min_reader_version.to_string(),
+    );
+    props.insert(
+        "delta.minWriterVersion".to_string(),
+        protocol.min_writer_version.to_string(),
+    );
+    for feature in protocol
+        .reader_features
+        .iter()
+        .flatten()
+        .chain(protocol.writer_features.iter().flatten())
+    {
+        props.insert(format!("delta.feature.{feature}"), "supported".to_string());
+    }
+    if let Some(row_id_high_water_mark) = row_id_high_water_mark {
+        props.insert(
+            "delta.rowTracking.rowIdHighWaterMark".to_string(),
+            row_id_high_water_mark.to_string(),
+        );
+    }
+    if let Some(clustering_columns) = clustering_columns {
+        props.insert(
+            "clusteringColumns".to_string(),
+            serde_json::to_string(clustering_columns).map_err(|e| {
+                CatalogError::Internal(format!("Failed to serialize Delta clustering columns: {e}"))
+            })?,
+        );
+    }
+    Ok(r#gen::SecurablePropertiesMap(props))
 }
 
 /// Converts a Delta commit to an update table request of the Delta REST API.
@@ -493,6 +608,7 @@ fn delta_update_table_request(
         protocol,
         base_protocol,
         domain_metadata,
+        ..
     } = delta_log;
     match (metadata, base_metadata) {
         (Some(metadata), Some(base)) if metadata == base => {}
@@ -582,6 +698,17 @@ enum DomainUpdate<T> {
     Removed,
 }
 
+fn domain_configuration<T: serde::de::DeserializeOwned>(
+    action: &DeltaDomainMetadataInfo,
+) -> CatalogResult<T> {
+    serde_json::from_str(&action.configuration).map_err(|e| {
+        CatalogError::InvalidArgument(format!(
+            "Invalid Delta commit payload: configuration of domain {}: {e}",
+            action.domain
+        ))
+    })
+}
+
 /// Adds the updates of the Delta REST API for the domain metadata actions of a Delta commit.
 /// The catalog keeps the row tracking and clustering domains only.
 fn delta_domain_metadata_updates(
@@ -590,18 +717,9 @@ fn delta_domain_metadata_updates(
 ) -> CatalogResult<()> {
     let mut row_tracking = DomainUpdate::Unchanged;
     let mut clustering = DomainUpdate::Unchanged;
-    let invalid = |domain: &str, e: serde_json::Error| {
-        CatalogError::InvalidArgument(format!(
-            "Invalid Delta commit payload: configuration of domain {domain}: {e}"
-        ))
-    };
-    for DeltaDomainMetadataInfo {
-        domain,
-        configuration,
-        removed,
-    } in domain_metadata
-    {
-        if *removed {
+    for action in domain_metadata {
+        let domain = &action.domain;
+        if action.removed {
             // The catalog keeps only these domains and refuses the removal of any other.
             match domain.as_str() {
                 "delta.rowTracking" => row_tracking = DomainUpdate::Removed,
@@ -609,15 +727,9 @@ fn delta_domain_metadata_updates(
                 _ => {}
             }
         } else if domain == "delta.rowTracking" {
-            row_tracking = DomainUpdate::Set(
-                serde_json::from_str::<delta_gen::DeltaRowTrackingDomainMetadata>(configuration)
-                    .map_err(|e| invalid(domain, e))?,
-            );
+            row_tracking = DomainUpdate::Set(domain_configuration(action)?);
         } else if domain == "delta.clustering" {
-            clustering = DomainUpdate::Set(
-                serde_json::from_str::<delta_gen::DeltaClusteringDomainMetadata>(configuration)
-                    .map_err(|e| invalid(domain, e))?,
-            );
+            clustering = DomainUpdate::Set(domain_configuration(action)?);
         } else {
             return Err(CatalogError::NotSupported(format!(
                 "Unity Catalog Delta commit that sets the metadata domain {domain}"

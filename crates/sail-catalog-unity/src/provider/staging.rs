@@ -27,7 +27,7 @@ use sail_common_datafusion::catalog::{
     identity_partition_fields, same_storage_location,
 };
 
-use super::commit::is_delta_derived_property;
+use super::commit::{is_delta_derived_property, legacy_delta_properties};
 use super::credentials::select_storage_credentials;
 use super::delta_api::{
     DeltaCommitApi, ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol,
@@ -826,50 +826,12 @@ impl UnityCatalogProvider {
             if_not_exists,
         } = request;
         let columns = preview_table_columns(&create_commit.metadata)?;
-        let mut props: BTreeMap<String, String> = create_commit
-            .metadata
-            .configuration
-            .iter()
-            .filter(|(key, _)| !is_delta_derived_property(key))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        // Legacy `POST /tables` has no dedicated `protocol` or `domain-metadata` wire
-        // fields, so project the v0 protocol versions, table features, and domain metadata
-        // into table properties so subsequent `/delta/v1` commits see the table's full
-        // protocol if `/delta/v1` latches later.
-        props.insert(
-            "delta.minReaderVersion".to_string(),
-            create_commit.protocol.min_reader_version.to_string(),
-        );
-        props.insert(
-            "delta.minWriterVersion".to_string(),
-            create_commit.protocol.min_writer_version.to_string(),
-        );
-        for feature in create_commit
-            .protocol
-            .reader_features
-            .iter()
-            .flatten()
-            .chain(create_commit.protocol.writer_features.iter().flatten())
-        {
-            props.insert(format!("delta.feature.{feature}"), "supported".to_string());
-        }
-        if let Some(row_id_high_water_mark) = create_commit.row_id_high_water_mark {
-            props.insert(
-                "delta.rowTracking.rowIdHighWaterMark".to_string(),
-                row_id_high_water_mark.to_string(),
-            );
-        }
-        if let Some(clustering_columns) = &create_commit.clustering_columns {
-            props.insert(
-                "clusteringColumns".to_string(),
-                serde_json::to_string(clustering_columns).map_err(|e| {
-                    CatalogError::Internal(format!(
-                        "Failed to serialize Delta clustering columns: {e}"
-                    ))
-                })?,
-            );
-        }
+        let props = legacy_delta_properties(
+            &create_commit.metadata,
+            &create_commit.protocol,
+            create_commit.row_id_high_water_mark,
+            create_commit.clustering_columns.as_deref(),
+        )?;
         let comment = create_commit.metadata.description.clone().or(comment);
         let wire_request = r#gen::CreateTable {
             name: table.to_string(),
@@ -880,8 +842,7 @@ impl UnityCatalogProvider {
             columns,
             storage_location: Some(location),
             comment,
-            properties: (!props.is_empty())
-                .then(|| Box::new(r#gen::SecurablePropertiesMap(props.into_iter().collect()))),
+            properties: Some(Box::new(props)),
             view_definition: None,
             view_dependencies: None,
         };
