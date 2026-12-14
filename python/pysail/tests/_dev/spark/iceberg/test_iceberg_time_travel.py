@@ -169,7 +169,10 @@ def test_iceberg_time_travel_by_timestamp(spark, tmp_path):
 def test_iceberg_time_travel_by_epoch_millis(spark, iceberg_snapshot_history, entry):
     # Spark 3.5.9 + Iceberg 1.12.0 accepts as-of-timestamp. Spark 4.1 uses timestampAsOf.
     table, path, snapshots = iceberg_snapshot_history
-    first, second, third = (snapshot["timestamp-ms"] for snapshot in snapshots)
+    # A snapshot can be published on main later than its creation time.
+    history = _read_latest_metadata(path)["snapshot-log"]
+    assert [event["snapshot-id"] for event in history] == [snapshot["snapshot-id"] for snapshot in snapshots]
+    first, second, third = (event["timestamp-ms"] for event in history)
     for millis, expected in [
         (first, [(1,)]),
         (second - 1, [(1,)]),
