@@ -33,7 +33,8 @@ def _metadata_files(table_path: Path) -> list[Path]:
     return sorted((table_path / "metadata").glob("*.metadata.json"))
 
 
-def test_rewrite_table_path_full_copy_and_register(spark, tmp_path):
+@pytest.mark.parametrize("custom_metadata", [False, True])
+def test_rewrite_table_path_full_copy_and_register(spark, tmp_path, custom_metadata):
     src_name = "rtp_src_full"
     dst_name = "rtp_dst_full"
     src_path = tmp_path / "src_warehouse" / src_name
@@ -53,6 +54,9 @@ def test_rewrite_table_path_full_copy_and_register(spark, tmp_path):
         """
     )
     try:
+        if custom_metadata:
+            directory = (src_path / "meta%20files").as_uri()
+            spark.sql(f"ALTER TABLE {src_name} SET TBLPROPERTIES ('write.metadata.path'='{directory}')")
         spark.sql(f"INSERT INTO {src_name} VALUES (1, 'a'), (2, 'b')")
         spark.sql(f"INSERT INTO {src_name} VALUES (3, 'a'), (4, 'c')")
 
@@ -84,6 +88,8 @@ def test_rewrite_table_path_full_copy_and_register(spark, tmp_path):
 
         pairs = _execute_copy_plan(row.file_list_location)
         assert len(pairs) > 0
+        if custom_metadata:
+            assert list((dst_path / "meta%20files").glob("manifest-*.avro"))
 
         target_meta = dst_path / "metadata" / row.latest_version
         assert target_meta.exists()

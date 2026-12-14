@@ -535,8 +535,8 @@ pub(super) async fn execute(
                     }
                     if rewritten_manifest_paths.contains(path.as_str()) {
                         copy_plan.insert((
-                            staging_path(path, &args.source_prefix, &staging_dir)?,
-                            new_path(path, &args.source_prefix, &args.target_prefix)?,
+                            metadata_copy_path(path, &args.source_prefix, &staging_dir)?,
+                            metadata_copy_path(path, &args.source_prefix, &args.target_prefix)?,
                         ));
                     }
                 }
@@ -915,6 +915,10 @@ fn metadata_directory(current_metadata_location: &str) -> Result<String> {
     if dir.is_empty() {
         return plan_err!("Failed to get the metadata file root directory");
     }
+    // Default staging is a URI derived from a literal Iceberg metadata pointer.
+    if crate::utils::parse_absolute_url(dir).is_some_and(|url| url.scheme() == "file") {
+        return Ok(crate::io::literal_file_url(dir)?.to_string());
+    }
     Ok(dir.to_string())
 }
 
@@ -998,7 +1002,7 @@ async fn rewrite_version_file(
     staging_dir: &str,
     copy_plan: &mut BTreeSet<(String, String)>,
 ) -> Result<()> {
-    let staged = staging_path(version_file_path, source_prefix, staging_dir)?;
+    let staged = metadata_copy_path(version_file_path, source_prefix, staging_dir)?;
     let rewritten = replace_metadata_paths(metadata, source_prefix, target_prefix)?;
     let json = rewritten
         .to_json()
@@ -1017,7 +1021,7 @@ async fn rewrite_version_file(
     .await?;
     copy_plan.insert((
         staged,
-        new_path(version_file_path, source_prefix, target_prefix)?,
+        metadata_copy_path(version_file_path, source_prefix, target_prefix)?,
     ));
     Ok(())
 }
@@ -1203,7 +1207,7 @@ async fn rewrite_manifest_file(
                 }
                 if in_copy_plan {
                     copy_plan.insert((
-                        staging_path(&source_file_path, source_prefix, staging_dir)?,
+                        new_path(&source_file_path, source_prefix, staging_dir)?,
                         target_file_path,
                     ));
                 }
@@ -1288,9 +1292,8 @@ async fn rewrite_manifest_list_file(
                 mf.manifest_path
             );
         }
-        let target_mf_path = new_path(&mf.manifest_path, source_prefix, target_prefix)?;
         let mut new_mf = mf.clone();
-        new_mf.manifest_path = target_mf_path.clone();
+        new_mf.manifest_path = new_path(&mf.manifest_path, source_prefix, target_prefix)?;
         if let Some(&new_length) = manifest_lengths.get(&mf.manifest_path) {
             new_mf.manifest_length = new_length;
         }
@@ -1302,8 +1305,8 @@ async fn rewrite_manifest_list_file(
         }
         if rewritten_manifest_paths.contains(mf.manifest_path.as_str()) {
             copy_plan.insert((
-                staging_path(&mf.manifest_path, source_prefix, staging_dir)?,
-                target_mf_path,
+                metadata_copy_path(&mf.manifest_path, source_prefix, staging_dir)?,
+                metadata_copy_path(&mf.manifest_path, source_prefix, target_prefix)?,
             ));
         }
         writer.append(new_mf);
@@ -1322,7 +1325,7 @@ async fn rewrite_manifest_list_file(
         )
         .map_err(DataFusionError::Execution)?;
 
-    let staged_ml_path = staging_path(&snapshot.manifest_list, source_prefix, staging_dir)?;
+    let staged_ml_path = metadata_copy_path(&snapshot.manifest_list, source_prefix, staging_dir)?;
     write_staged_object_bytes(
         ctx,
         store,
@@ -1335,7 +1338,7 @@ async fn rewrite_manifest_list_file(
     .await?;
     copy_plan.insert((
         staged_ml_path,
-        new_path(&snapshot.manifest_list, source_prefix, target_prefix)?,
+        metadata_copy_path(&snapshot.manifest_list, source_prefix, target_prefix)?,
     ));
     Ok(())
 }
@@ -1718,15 +1721,24 @@ pub(super) fn new_path(path: &str, source_prefix: &str, target_prefix: &str) -> 
     ))
 }
 
-pub(super) fn staging_path(
+/// The file list uses URIs. Only the relative metadata key is literal.
+/// The caller already supplied an encoded staging or target prefix.
+fn metadata_copy_path(
     original_path: &str,
     source_prefix: &str,
-    staging_dir: &str,
+    destination: &str,
 ) -> Result<String> {
-    Ok(combine_paths(
-        staging_dir,
-        &relativize(original_path, source_prefix)?,
-    ))
+    let relative = relativize(original_path, source_prefix)?;
+    if let Some(mut url) = crate::utils::parse_absolute_url(destination)
+        && url.scheme() == "file"
+    {
+        url.path_segments_mut()
+            .map_err(|()| DataFusionError::Plan(format!("Invalid file URI: {destination}")))?
+            .pop_if_empty()
+            .extend(relative.split('/'));
+        return Ok(url.to_string());
+    }
+    Ok(combine_paths(destination, &relative))
 }
 
 #[cfg(test)]
@@ -1764,7 +1776,7 @@ mod tests {
         );
         assert!(new_path("s3://other/tbl/a.parquet", "s3://src/tbl", "s3://dst/tbl").is_err());
         assert_eq!(
-            staging_path(
+            metadata_copy_path(
                 "s3://src/tbl/metadata/v1.metadata.json",
                 "s3://src/tbl",
                 "s3://stage/run1/"
@@ -1777,6 +1789,21 @@ mod tests {
             "v1.metadata.json"
         );
         assert_eq!(file_name("v1.metadata.json"), "v1.metadata.json");
+    }
+
+    #[test]
+    fn default_staging_escapes_literal_local_metadata_keys() -> Result<()> {
+        let dir = metadata_directory("file:///tmp/src/meta%20files/v1.metadata.json")?;
+        assert_eq!(dir, "file:///tmp/src/meta%2520files/");
+        assert_eq!(
+            metadata_copy_path(
+                "file:///tmp/src/meta%20files/m.avro",
+                "file:///tmp/src",
+                &dir
+            )?,
+            "file:///tmp/src/meta%2520files/meta%2520files/m.avro"
+        );
+        Ok(())
     }
 
     #[test]

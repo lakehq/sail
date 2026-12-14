@@ -145,14 +145,14 @@ impl StoreContext {
 }
 
 /// Normalize local dot segments without interpreting Hadoop filename characters as URL syntax.
-fn literal_file_url(raw_path: &str) -> Result<Url, DataFusionError> {
-    Url::parse(
-        &raw_path
-            .replace('%', "%25")
-            .replace('#', "%23")
-            .replace('?', "%3F"),
-    )
-    .map_err(|error| DataFusionError::Plan(error.to_string()))
+pub(crate) fn literal_file_url(raw_path: &str) -> Result<Url, DataFusionError> {
+    let escaped = raw_path
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    #[cfg(unix)]
+    let escaped = escaped.replace('\\', "%5C");
+    Url::parse(&escaped).map_err(|error| DataFusionError::Plan(error.to_string()))
 }
 
 pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
@@ -469,7 +469,13 @@ mod tests {
     #[test]
     fn local_normalization_preserves_literal_hadoop_names()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        for file in ["part#1.parquet", "part?2.parquet", "part%23 3.parquet"] {
+        for file in [
+            "part#1.parquet",
+            "part?2.parquet",
+            "part%23 3.parquet",
+            #[cfg(unix)]
+            r"part\name.avro",
+        ] {
             for directory in ["C:/table/", "C:/table//", "C:/table/./tmp/../"] {
                 let raw = format!("file:///{directory}{file}");
                 let path = literal_uri_path(&Url::parse(&raw)?, &raw)?;
