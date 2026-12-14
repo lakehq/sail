@@ -37,7 +37,10 @@ pub(super) fn next_resolution() -> u64 {
 // still trigger an authoritative registration lookup when hydrating a listing.
 pub(super) fn is_s3_location(location: &str) -> bool {
     location.split_once(':').is_some_and(|(scheme, _)| {
-        canonical_storage_scheme(&scheme.trim().replace(['\t', '\r', '\n'], "")) == "s3"
+        // URL parsing discards leading C0 controls and embedded tabs and newlines.
+        // Only normalize for detection. Validate the original value below.
+        let scheme = scheme.trim_start_matches(|c: char| c <= ' ' || c.is_whitespace());
+        canonical_storage_scheme(&scheme.replace(['\t', '\r', '\n'], "")) == "s3"
     })
 }
 
@@ -249,6 +252,8 @@ mod tests {
                 "s3a://bucket/items ",
                 "s3n://bucket/a\\b",
                 "S3://bucket/a//b",
+                "\u{1}s3://bucket/items",
+                "s\t3://bucket/items",
             ] {
                 assert!(
                     matches!(

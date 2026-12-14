@@ -590,6 +590,8 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         } else {
             resolve_listing_writer_url(path.clone())?
         };
+        // TODO: Support CTAS destination checks with vended credentials. These checks
+        // run before table creation, so a new Glue table still needs ambient S3 list access.
         match mode {
             SinkMode::ErrorIfExists => {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)

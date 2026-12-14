@@ -28,7 +28,8 @@ If the services use separate endpoints, omit `endpoint_url` and set the [AWS SDK
 ## Lake Formation credentials
 
 Register the S3 location with Lake Formation using a [custom IAM role](https://docs.aws.amazon.com/lake-formation/latest/dg/initial-lf-config.html) that can access the table data.
-Enable [full table access](https://docs.aws.amazon.com/lake-formation/latest/dg/full-table-credential-vending.html) and grant the role running Sail `lakeformation:GetDataAccess` and the required Lake Formation table permissions.
+Enable [full table access](https://docs.aws.amazon.com/lake-formation/latest/dg/full-table-credential-vending.html) and grant the role running Sail the required Lake Formation table permissions.
+In the IAM policy for that role, allow the [Lake Formation actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_lakeformation.html) `lakeformation:GetDataAccess` and `lakeformation:GetTemporaryGlueTableCredentials`.
 For [shared tables](https://docs.aws.amazon.com/emr/latest/ManagementGuide/lake-formation-unfiltered-ec2-access.html), enable full table access in both the producer and consumer accounts for cross-account access and in both regions for cross-region access.
 Set `vended_credentials=true` on the Glue catalog.
 
