@@ -1227,6 +1227,11 @@ mod tests {
                 .await?
         );
         assert!(
+            provider
+                .is_table_location_registered(&third, "s3://bucket/warehouse/%69tem", None)
+                .await?
+        );
+        assert!(
             !provider
                 .is_table_location_registered(&third, "s3://bucket/other_warehouse/fresh", None)
                 .await?

@@ -163,29 +163,30 @@ pub fn normalize_local_table_dir(path: std::path::PathBuf) -> std::path::PathBuf
     normalized
 }
 
-/// Normalize a remote table or warehouse URL (e.g. collapsing `.` / `..`
-/// segments, repeated slashes, trailing slashes, and storage scheme aliases)
-/// so equivalent remote prefixes compare equal. Returns `None` for local paths
-/// or `file:` URLs.
+/// Normalize a remote table or warehouse URL (decoding percent escapes,
+/// collapsing `.` / `..` segments, repeated slashes, trailing slashes, and
+/// storage scheme aliases) so equivalent remote prefixes compare equal.
+/// Returns `None` for local paths or `file:` URLs.
 pub fn normalize_remote_table_location(location: &str) -> Option<String> {
     let url = url::Url::parse(location).ok()?;
     if url.scheme().eq_ignore_ascii_case("file") {
         return None;
     }
     let (scheme, authority) = sail_common_datafusion::catalog::canonical_storage_key(&url);
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in url.path().split('/') {
-        if segment.is_empty() || segment == "." || segment.eq_ignore_ascii_case("%2e") {
-            continue;
-        }
-        if segment == ".."
-            || segment.eq_ignore_ascii_case("%2e.")
-            || segment.eq_ignore_ascii_case(".%2e")
-            || segment.eq_ignore_ascii_case("%2e%2e")
-        {
-            segments.pop();
-        } else {
-            segments.push(segment);
+    let mut segments: Vec<String> = Vec::new();
+    for raw in url.path().split('/') {
+        let decoded = percent_encoding::percent_decode_str(raw)
+            .decode_utf8()
+            .ok()?;
+        for segment in decoded.split('/') {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            if segment == ".." {
+                segments.pop();
+            } else {
+                segments.push(segment.to_string());
+            }
         }
     }
     let mut normalized = format!("{scheme}://{authority}");

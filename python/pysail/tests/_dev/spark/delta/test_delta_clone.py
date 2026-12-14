@@ -1382,25 +1382,28 @@ def test_clone_refresh_enables_row_tracking_on_untracked_clone(spark, tmp_path):
     assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 2, 3]
 
 
-def test_clone_refresh_rejects_incompatible_cdf_after_empty_refresh(spark, tmp_path):
-    first, empty, second, dest = [_identifier(tmp_path / name) for name in ("first", "empty", "second", "dest")]
-    properties = "USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+@pytest.mark.parametrize("mapping", ["none", "name"])
+def test_clone_refresh_rejects_incompatible_cdf_after_empty_refresh(spark, tmp_path, mapping):
+    first, second, dest = [_identifier(tmp_path / name) for name in ("first", "second", "dest")]
+    properties = (
+        f"USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true', 'delta.columnMapping.mode'='{mapping}')"
+    )
     spark.sql(f"CREATE TABLE {first} (id BIGINT) {properties}")
     spark.sql(f"INSERT INTO {first} VALUES (1)")
-    spark.sql(f"CREATE TABLE {empty} (id BIGINT) {properties}")
     spark.sql(f"CREATE TABLE {second} (id BIGINT, val STRING NOT NULL) {properties}")
     spark.sql(f"INSERT INTO {second} VALUES (2, 'two')")
 
     spark.sql(f"CREATE TABLE {dest} SHALLOW CLONE {first}")
-    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {empty}")
+    spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {first} VERSION AS OF 0")
     before = _tree(tmp_path / "dest")
 
     with pytest.raises(PySparkException, match="Change data feed cannot read incompatible schema"):
         spark.sql(f"REPLACE TABLE {dest} SHALLOW CLONE {second}").collect()
-    with pytest.raises(PySparkException, match="Change data feed cannot read incompatible schema"):
-        spark.sql(
-            f"REPLACE TABLE {dest} SHALLOW CLONE {second} TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
-        ).collect()
+    if mapping == "none":
+        with pytest.raises(PySparkException, match="Change data feed cannot read incompatible schema"):
+            spark.sql(
+                f"REPLACE TABLE {dest} SHALLOW CLONE {second} TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+            ).collect()
     assert _tree(tmp_path / "dest") == before
 
 
