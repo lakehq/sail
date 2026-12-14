@@ -1180,12 +1180,12 @@ mod tests {
 
         // v2: Disable deletion vector creation while f1 (with DV) remains active.
         let s1 = load_latest(&log_store).await?;
-        let metadata_dv_disabled = metadata_dv_enabled.clone().with_configuration(HashMap::from([
-            (
+        let metadata_dv_disabled = metadata_dv_enabled
+            .clone()
+            .with_configuration(HashMap::from([(
                 "delta.enableDeletionVectors".to_string(),
                 "false".to_string(),
-            ),
-        ]));
+            )]));
         CommitBuilder::default()
             .with_actions(vec![CommitAction::Metadata(metadata_dv_disabled)])
             .build(

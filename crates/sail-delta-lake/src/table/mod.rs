@@ -1733,9 +1733,8 @@ pub(crate) async fn find_commit_for_timestamp(
     // of replayable versions that have commit files so unreplayable commits cannot
     // skew timestamp normalization or be selected by timestamp lookup.
     // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaHistoryManager.scala#L376-L428
-    let earliest_version =
-        earliest_searchable_version(&entries, catalog, latest_version)
-            .ok_or(DeltaError::MissingVersion)?;
+    let earliest_version = earliest_searchable_version(&entries, catalog, latest_version)
+        .ok_or(DeltaError::MissingVersion)?;
     if table.version() != Some(latest_version) {
         table.load_version(latest_version).await?;
     }
