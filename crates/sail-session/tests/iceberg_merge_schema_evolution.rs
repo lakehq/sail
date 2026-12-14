@@ -1037,12 +1037,11 @@ async fn test_iceberg_merge_with_schema_evolution_nested_uuid_addition() -> Test
         0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
         0x10,
     ];
-    let uuid_field = Field::new("u", DataType::FixedSizeBinary(16), true).with_metadata(
-        HashMap::from([
+    let uuid_field =
+        Field::new("u", DataType::FixedSizeBinary(16), true).with_metadata(HashMap::from([
             ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
             ("PARQUET:field_id".to_string(), "999".to_string()),
-        ]),
-    );
+        ]));
     let a_field = Field::new("a", DataType::Int32, true);
     let struct_fields: Fields = vec![a_field.clone(), uuid_field.clone()].into();
     let src_schema = Arc::new(Schema::new(vec![
