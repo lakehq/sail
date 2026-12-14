@@ -132,8 +132,7 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
                     key: key.clone(),
                     value: value.clone(),
                     cause: Some(
-                        "Only changelog scans support 'start-timestamp' and 'end-timestamp'. \
-                         Use 'start-snapshot-id' and 'end-snapshot-id' for incremental scans"
+                        "Only changelog scans support 'start-timestamp' and 'end-timestamp'"
                             .to_string(),
                     ),
                 });
@@ -169,7 +168,10 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
         }
     }
     if let Some((key, value)) = start.or(end) {
-        let cause = if selected.is_some_and(|(selector, _)| selector != "branch") {
+        // A version may name a branch. Resolve it against the table before rejecting time travel.
+        let cause = if selected
+            .is_some_and(|(selector, _)| !matches!(selector, "branch" | "versionAsOf"))
+        {
             "Cannot use time travel in incremental scan"
         } else if start.is_none() {
             "Cannot set only `end-snapshot-id` for incremental scans. Please, set `start-snapshot-id` too."
