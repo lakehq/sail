@@ -72,6 +72,25 @@ def test_table_import(spark, tmp_path, procedure, partition):
             spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_migrate_protects_retained_backup(spark, tmp_path):
+    source = tmp_path / "source"
+    spark.sql(f"CREATE TABLE src (id INT) USING avro LOCATION '{source.as_uri()}'")
+    try:
+        spark.sql("INSERT INTO src VALUES (1)")
+        for directory in [".", "p=one"]:
+            with pytest.raises(PySparkException, match="overlap"):
+                spark.sql(
+                    f"CALL system.migrate('src', properties => map('write.metadata.path','{directory}'))"
+                ).collect()
+            assert spark.table("src").collect() == [(1,)]
+        spark.sql("CALL system.migrate('src', properties => map('write.metadata.path','archive'))").collect()
+        assert list((source / "archive").glob("*.avro"))
+        assert spark.table("src_BACKUP_").collect() == [(1,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS src")
+        spark.sql("DROP TABLE IF EXISTS src_BACKUP_")
+
+
 def test_snapshot_rejects_metadata_in_source(spark, tmp_path):
     source = tmp_path / "source"
     dest = tmp_path / "dest"

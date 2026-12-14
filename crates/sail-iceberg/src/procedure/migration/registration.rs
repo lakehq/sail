@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion::arrow::datatypes::SchemaRef;
 use sail_catalog::provider::{AlterTableOptions, DropTableOptions};
 use sail_common_datafusion::catalog::iceberg::{
     ICEBERG_METADATA_LOCATION_UNDERSCORE_KEY, MIGRATION_BACKUP_PROPERTY,
@@ -20,7 +19,7 @@ pub(super) struct Import {
     pub metadata: TableMetadata,
     pub parallelism: i32,
     pub ignore_missing: bool,
-    pub output_schema: SchemaRef,
+    pub output_schema: ImportOutput,
 }
 
 pub(super) async fn import(ctx: &Arc<TaskContext>, mut request: Import) -> Result<RecordBatch> {

@@ -676,6 +676,36 @@ def test_copy_on_write_advances_glue_metadata_pointer(spark, moto_endpoint, tmp_
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
 
 
+def test_snapshot_protects_external_glue_partition(spark, moto_endpoint, tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    source = "snapshot_source"
+    external = tmp_path / "external"
+    external.mkdir()
+    data = external / "part.parquet"
+    pq.write_table(pa.table({"id": [1]}), data)
+    spark.sql(
+        f"CREATE TABLE test_db.{source} (id BIGINT, p STRING) USING parquet PARTITIONED BY (p) "
+        f"LOCATION '{(tmp_path / 'source').as_uri()}'"
+    )
+    try:
+        _glue_client(moto_endpoint).create_partition(
+            DatabaseName="test_db",
+            TableName=source,
+            PartitionInput={"Values": ["a"], "StorageDescriptor": {"Location": external.as_uri()}},
+        )
+        with pytest.raises(Exception, match="overlap"):
+            spark.sql(
+                f"CALL system.snapshot('test_db.{source}', 'test_db.snapshot_dest', '{(tmp_path / 'dest').as_uri()}', "
+                f"properties => map('write.metadata.path', '{external.as_uri()}'))"
+            ).collect()
+        assert list(external.iterdir()) == [data]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS test_db.snapshot_dest")
+        spark.sql(f"DROP TABLE IF EXISTS test_db.{source}")
+
+
 def test_add_files_uses_registered_glue_partitions(spark, moto_endpoint, tmp_path):
     import pyarrow as pa
     import pyarrow.parquet as pq

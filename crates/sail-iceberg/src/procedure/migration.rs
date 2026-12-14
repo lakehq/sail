@@ -34,7 +34,7 @@ use crate::operations::metadata_commit::{
     BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
     apply_snapshot_actions,
 };
-use crate::physical_plan::write_location::resolve_metadata_directory;
+use crate::physical_plan::write_location::same_store;
 use crate::schema_evolution::SchemaEvolver;
 use crate::spec::TableMetadata;
 use crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING;
@@ -233,6 +233,15 @@ pub(crate) async fn execute(
         None
     };
     let drop_backup = optional_bool(invocation, "drop_backup")?.unwrap_or(false);
+    let schema = invocation.procedure.schema();
+    let output_schema = if migrate {
+        ImportOutput::Migrate {
+            schema,
+            drop_backup,
+        }
+    } else {
+        ImportOutput::Snapshot(schema)
+    };
     let ignore_missing = optional_bool(invocation, "ignore_missing_files")?.unwrap_or(false);
     if manager
         .catalog_capabilities(destination_catalog)
@@ -242,10 +251,8 @@ pub(crate) async fn execute(
         let url =
             location.ok_or_else(|| DataFusionError::Plan("Missing import location".into()))?;
         let metadata = empty_table_metadata(&url, iceberg_schema, spec, &options.properties)?;
-        check_metadata_location(migrate, &source_url, &url, &metadata)?;
         let runtime = ctx.runtime_handle();
         let ctx = Arc::clone(ctx);
-        let output_schema = invocation.procedure.schema();
         return runtime
             .primary()
             .spawn_detached(async move {
@@ -309,7 +316,6 @@ pub(crate) async fn execute(
     } else {
         empty_table_metadata(&url, iceberg_schema, spec, &replacement.property_updates)?
     };
-    check_metadata_location(migrate, &source_url, &url, &metadata)?;
     let (store, prepared) = prepare_import(
         ctx,
         &url,
@@ -317,7 +323,7 @@ pub(crate) async fn execute(
         &source,
         parallelism,
         ignore_missing,
-        invocation.procedure.schema(),
+        output_schema,
     )
     .await?;
     if let Some(execution) = replacement.authority.execution().cloned() {
@@ -449,33 +455,56 @@ async fn prepare_import(
     source: &[String],
     parallelism: i32,
     ignore_missing: bool,
-    output_schema: datafusion::arrow::datatypes::SchemaRef,
+    output_schema: ImportOutput,
 ) -> Result<(StoreContext, PreparedSnapshotOperation)> {
     let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?
         .with_runtime(ctx.try_runtime_handle());
     let prepared = AddFiles::for_migration(source.to_vec(), parallelism as usize, ignore_missing)
-        .prepare(
-            ctx,
-            &store,
-            url,
-            metadata,
-            ImportOutput::FileCount(output_schema),
-        )
+        .prepare(ctx, &store, url, metadata, output_schema)
         .await?;
     Ok((store, prepared))
 }
 
-fn check_metadata_location(
-    migrate: bool,
+pub(super) fn check_metadata_location(
+    output: &ImportOutput,
     source_url: &url::Url,
-    url: &url::Url,
-    metadata: &TableMetadata,
+    directory: &url::Url,
 ) -> Result<()> {
-    // A file table may treat Iceberg manifests as source Avro data.
-    if !migrate && let Some(directory) = resolve_metadata_directory(&metadata.properties, url)? {
-        check_location(migrate, source_url, &directory)?;
+    if !same_store(source_url, directory) {
+        return Ok(());
     }
-    Ok(())
+    let (source, target) = if source_url.scheme() == "file" {
+        (
+            sail_data_source::canonical_local_path(source_url)?,
+            sail_data_source::canonical_local_path(directory)?,
+        )
+    } else {
+        // Match the decoded listing prefix and the literal remote manifest key.
+        let prefix = object_store::path::Path::from_url_path(source_url.path())?;
+        let target = object_store::path::Path::parse(directory.path())?;
+        (
+            std::path::PathBuf::from(prefix.as_ref()),
+            std::path::PathBuf::from(target.as_ref()),
+        )
+    };
+    match output {
+        ImportOutput::Snapshot(_) if target.starts_with(&source) || source.starts_with(&target) => {
+            plan_err!("Snapshot metadata location overlaps the source table location")
+        }
+        // A retained backup scans root files and Hive partition directories.
+        // A regular metadata subdirectory is outside that scan.
+        ImportOutput::Migrate {
+            drop_backup: false, ..
+        } if target.strip_prefix(source).is_ok_and(|relative| {
+            relative
+                .iter()
+                .all(|part| part.to_string_lossy().contains('='))
+        }) =>
+        {
+            plan_err!("Iceberg metadata directory overlaps files read by the migration backup")
+        }
+        _ => Ok(()),
+    }
 }
 
 fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Result<()> {

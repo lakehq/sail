@@ -18,6 +18,7 @@ use super::arguments::{optional_bool, optional_i32, optional_string_map, require
 use super::import_schema::ImportSchema;
 use super::snapshot::operation::PreparedSnapshotOperation;
 use crate::io::StoreContext;
+use crate::physical_plan::write_location::resolve_metadata_directory;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::*;
 use crate::table::files::{ManifestScope, SnapshotScope, collect_live_files, scan_manifests};
@@ -33,16 +34,21 @@ pub(super) fn catalog_directory_url(location: String) -> Result<url::Url> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum ImportOutput {
     AddFiles(SchemaRef),
-    FileCount(SchemaRef),
+    Snapshot(SchemaRef),
+    Migrate {
+        schema: SchemaRef,
+        drop_backup: bool,
+    },
 }
 
 impl ImportOutput {
     fn batch(self, count: i64, partitions: Option<i64>) -> Result<RecordBatch> {
         let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![count]))];
         let schema = match self {
-            Self::FileCount(schema) => schema,
+            Self::Snapshot(schema) | Self::Migrate { schema, .. } => schema,
             Self::AddFiles(schema) => {
                 columns.push(Arc::new(Int64Array::from(vec![partitions])));
                 schema
@@ -104,7 +110,7 @@ impl AddFiles {
         metadata: &TableMetadata,
         output_schema: ImportOutput,
     ) -> Result<PreparedSnapshotOperation> {
-        let migration = matches!(output_schema, ImportOutput::FileCount(_));
+        let migration = !matches!(output_schema, ImportOutput::AddFiles(_));
         let parts = &self.source;
         let filter = self
             .filter
@@ -174,8 +180,22 @@ impl AddFiles {
         } else {
             None
         };
+        let metadata_dir = if migration {
+            resolve_metadata_directory(&metadata.properties, table_url)?
+        } else {
+            None
+        };
         let sources = match catalog_partitions {
             Some(partitions) => {
+                // Registered partitions can live outside the table root. Protect both
+                // the root and each directory that will actually be scanned.
+                if let Some(directory) = &metadata_dir {
+                    super::migration::check_metadata_location(
+                        &output_schema,
+                        &catalog_directory_url(location)?,
+                        directory,
+                    )?;
+                }
                 let names = declared_parts.as_deref().unwrap_or_default();
                 let mut sources = Vec::new();
                 for partition in partitions {
@@ -232,6 +252,9 @@ impl AddFiles {
                 crate::lake_source::IcebergLakeSource::parse_table_url(vec![location]).await?
             };
             validate_source_store(&source_url, table_url)?;
+            if let Some(directory) = &metadata_dir {
+                super::migration::check_metadata_location(&output_schema, &source_url, directory)?;
+            }
             let source_store = ctx
                 .runtime_env()
                 .object_store_registry
