@@ -15,6 +15,9 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use parquet::file::properties::WriterProperties;
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::iceberg::strip_trailing_slashes;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 use url::Url;
 use uuid::Uuid;
@@ -162,10 +165,11 @@ pub(super) async fn execute(
         .object_store_registry
         .get_store(table_url)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let store = StoreContext::new(base_store, table_url)?;
+    let store = StoreContext::new(base_store, table_url)?.with_runtime(ctx.try_runtime_handle());
 
-    let (current_metadata_location, current_metadata) =
-        load_current_metadata_with_location(ctx, &store, table_url, table).await?;
+    let (current_metadata_location, current_metadata, table_url, store) =
+        load_current_metadata_with_location(ctx, store, table_url, table).await?;
+    let table_url = &table_url;
 
     if !current_metadata.encryption_keys.is_empty()
         || current_metadata
@@ -616,10 +620,10 @@ pub(super) async fn execute(
 
 async fn load_current_metadata_with_location(
     ctx: &TaskContext,
-    store: &StoreContext,
+    store: StoreContext,
     table_url: &Url,
     table: &ProcedureTable,
-) -> Result<(String, TableMetadata)> {
+) -> Result<(String, TableMetadata, Url, StoreContext)> {
     let catalog_table = table
         .lakehouse_table()
         .map(|context| context.catalog_table());
@@ -645,8 +649,33 @@ async fn load_current_metadata_with_location(
             table_metadata_location(table_url, &latest)?
         }
     };
-    let metadata = read_table_metadata(ctx, store, &full_location).await?;
-    Ok((full_location, metadata))
+    let metadata = read_table_metadata(ctx, &store, &full_location).await?;
+    let (resolved_url, resolved_store) =
+        resolve_loaded_table_root(ctx, table.lakehouse_table(), table_url, store, &metadata)?;
+    Ok((full_location, metadata, resolved_url, resolved_store))
+}
+
+fn resolve_loaded_table_root(
+    ctx: &TaskContext,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    table_url: &Url,
+    store: StoreContext,
+    metadata: &TableMetadata,
+) -> Result<(Url, StoreContext)> {
+    crate::operations::metadata_commit::validate_rest_table_uuid(lakehouse_table, metadata)?;
+    if let Some(root) =
+        crate::table::metadata_root_on_other_authority(table_url, &metadata.location)
+    {
+        let rebind_store = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&root)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let rebind_ctx =
+            StoreContext::new(rebind_store, &root)?.with_runtime(ctx.try_runtime_handle());
+        return Ok((root, rebind_ctx));
+    }
+    Ok((table_url.clone(), store))
 }
 
 async fn resolve_io(
@@ -1042,6 +1071,14 @@ fn replace_metadata_paths(
     ] {
         if let Some(value) = updated.properties.get(key).cloned() {
             if is_relative_table_location_property(key, &value) {
+                validate_preserved_relative_property(
+                    key,
+                    &value,
+                    &metadata.location,
+                    &updated.location,
+                    source_prefix,
+                    target_prefix,
+                )?;
                 continue;
             }
             updated.properties.insert(
@@ -1745,8 +1782,85 @@ fn is_relative_table_location_property(key: &str, value: &str) -> bool {
     } else {
         trimmed.replace('\\', "/")
     };
-    crate::utils::parse_absolute_url(trimmed).is_none()
+    !normalized.starts_with('/')
+        && crate::utils::parse_absolute_url(trimmed).is_none()
         && crate::utils::file_url_from_absolute_path(&normalized).is_none()
+}
+
+fn parse_directory_url(path: &str) -> Result<Url> {
+    let mut url = sail_data_source::parse_absolute_directory_url(path).ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "Iceberg table location must be an absolute path or URL: {path}"
+        ))
+    })?;
+    if url.path().ends_with("//") {
+        url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
+    }
+    Ok(url)
+}
+
+fn validate_preserved_relative_property(
+    key: &str,
+    value: &str,
+    source_location: &str,
+    target_location: &str,
+    source_prefix: &str,
+    target_prefix: &str,
+) -> Result<()> {
+    if value.trim().is_empty() {
+        return Ok(());
+    }
+    let source_table_url = parse_directory_url(source_location)?;
+    let target_table_url = parse_directory_url(target_location)?;
+    let source_prefix_url = parse_directory_url(source_prefix)?;
+    let target_prefix_url = parse_directory_url(target_prefix)?;
+
+    let resolve = |table_url: &Url| -> Result<Option<Url>> {
+        if key == WRITE_METADATA_LOCATION_PROPERTY {
+            let properties = HashMap::from([(key.to_string(), value.to_string())]);
+            crate::physical_plan::write_location::resolve_metadata_directory(&properties, table_url)
+        } else {
+            crate::physical_plan::write_location::resolve_data_location_from_property_value(
+                Some(value),
+                table_url,
+            )
+        }
+    };
+    let Some(resolved_source) = resolve(&source_table_url)? else {
+        return Ok(());
+    };
+    let Some(resolved_target) = resolve(&target_table_url)? else {
+        return Ok(());
+    };
+
+    let format_prefix = |url: &Url| -> String {
+        if key == WRITE_METADATA_LOCATION_PROPERTY && url.scheme() == "file" {
+            format!("file://{}{}", url.authority(), url.path())
+        } else {
+            url.to_string()
+        }
+    };
+    let format_resolved = |url: &Url| -> Result<String> {
+        if key == WRITE_METADATA_LOCATION_PROPERTY && url.scheme() == "file" {
+            crate::physical_plan::write_location::local_metadata_location(url)
+        } else {
+            Ok(url.to_string())
+        }
+    };
+
+    let resolved_source = format_resolved(&resolved_source)?;
+    let resolved_target = format_resolved(&resolved_target)?;
+    let expected_target = new_path(
+        &resolved_source,
+        &format_prefix(&source_prefix_url),
+        &format_prefix(&target_prefix_url),
+    )?;
+    if strip_trailing_slashes(&resolved_target) != strip_trailing_slashes(&expected_target) {
+        return plan_err!(
+            "Relative property '{key}' = '{value}' resolves to {resolved_target} after rewrite, expected {expected_target}"
+        );
+    }
+    Ok(())
 }
 
 /// The file list uses URIs. Only the relative Iceberg object key is literal.
@@ -1869,6 +1983,128 @@ mod tests {
                 .map(String::as_str),
             Some("custom_data")
         );
+
+        // A parent-relative path stays valid when the parent directory is inside source_prefix.
+        let mut sibling_metadata = metadata.clone();
+        sibling_metadata.location = "s3://src/db/tbl".to_string();
+        sibling_metadata
+            .properties
+            .insert("write.metadata.path".into(), "../shared_meta".into());
+        sibling_metadata
+            .properties
+            .insert("write.data.path".into(), "../shared_data".into());
+        let rewritten_sibling =
+            replace_metadata_paths(&sibling_metadata, "s3://src/db", "s3://dst/db")?;
+        assert_eq!(
+            rewritten_sibling
+                .properties
+                .get("write.metadata.path")
+                .map(String::as_str),
+            Some("../shared_meta")
+        );
+
+        // Escaping source_prefix via `..` must be rejected.
+        assert!(
+            replace_metadata_paths(&sibling_metadata, "s3://src/db/tbl", "s3://dst/db/tbl")
+                .is_err()
+        );
+
+        // Traversing above source_prefix and re-entering by leaf name breaks when the leaf changes.
+        let mut leaf_reentry = metadata.clone();
+        leaf_reentry.location = "s3://src/db/tbl".to_string();
+        leaf_reentry
+            .properties
+            .insert("write.metadata.path".into(), "../tbl/custom_meta".into());
+        assert!(
+            replace_metadata_paths(&leaf_reentry, "s3://src/db/tbl", "s3://dst/db/tbl_new")
+                .is_err()
+        );
+
+        // Root-anchored leading slash values are not table-relative on any platform.
+        assert!(!is_relative_table_location_property(
+            WRITE_METADATA_LOCATION_PROPERTY,
+            "/shared_meta"
+        ));
+        assert!(!is_relative_table_location_property(
+            WRITE_DATA_LOCATION_PROPERTY,
+            "/shared_data"
+        ));
+        let mut root_anchored = metadata.clone();
+        root_anchored
+            .properties
+            .insert("write.metadata.path".into(), "/shared_meta".into());
+        assert!(replace_metadata_paths(&root_anchored, "s3://src/tbl", "s3://dst/tbl").is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_loaded_table_root_checks_rest_uuid_and_rebinds_authority()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use datafusion::prelude::SessionContext;
+        use object_store::memory::InMemory;
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
+            LakehouseFormat, LakehouseOperation, MetadataPointerAuthority, ScanAuthority,
+            TableLifecycle,
+        };
+
+        let session = SessionContext::new();
+        let ctx = session.task_ctx();
+        let friendly = Url::parse(
+            "abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/t/",
+        )?;
+        let guid = Url::parse("abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/t/")?;
+        let friendly_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let guid_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        ctx.runtime_env()
+            .register_object_store(&friendly, Arc::clone(&friendly_store));
+        ctx.runtime_env()
+            .register_object_store(&guid, Arc::clone(&guid_store));
+
+        let table_uuid = Uuid::new_v4();
+        let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "table-uuid": table_uuid.to_string(),
+            "location": guid.as_str(),
+            "last-updated-ms": 1,
+            "last-column-id": 0,
+            "current-schema-id": 0,
+            "schemas": [{"schema-id": 0, "type": "struct", "fields": []}]
+        }))?;
+
+        let make_context = |table_id: String| {
+            LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("rest".to_string()),
+                vec!["rest".to_string(), "db".to_string(), "t".to_string()],
+                CatalogTableIdentity {
+                    table_id: Some(table_id),
+                    table_uri: Some(friendly.to_string()),
+                },
+                LakehouseOperation::Maintenance,
+                LakehouseFormat::Iceberg,
+                LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: TableLifecycle::External,
+                    pointer: MetadataPointerAuthority::IcebergRest,
+                    commit: CommitAuthority::IcebergRestCommit,
+                },
+                ScanAuthority::ClientLakeSource,
+            )
+        };
+
+        let store = StoreContext::new(Arc::clone(&friendly_store), &friendly)?;
+        let mismatched = make_context(Uuid::new_v4().to_string());
+        let err = resolve_loaded_table_root(&ctx, Some(&mismatched), &friendly, store, &metadata)
+            .err()
+            .expect("mismatched REST UUID must be rejected");
+        assert!(err.to_string().contains("Catalog UUID"), "{err}");
+
+        let store = StoreContext::new(friendly_store, &friendly)?;
+        let matched = make_context(table_uuid.to_string());
+        let (resolved_url, resolved_store) =
+            resolve_loaded_table_root(&ctx, Some(&matched), &friendly, store, &metadata)?;
+        assert_eq!(resolved_url, guid);
+        assert!(Arc::ptr_eq(&resolved_store.base, &guid_store));
         Ok(())
     }
 
