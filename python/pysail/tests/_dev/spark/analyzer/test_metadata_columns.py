@@ -141,6 +141,15 @@ def test_metadata_projection(spark, lake_table, snapshot):
         ).first()[0]
         assert "file_size" in nested
         assert "file_block_start" not in nested
+        dead_physical = (
+            spark.sql(
+                "EXPLAIN EXTENDED SELECT q.m.file_size FROM (SELECT _metadata AS m, _metadata.file_block_start AS unused FROM hidden_columns) q"
+            )
+            .first()[0]
+            .split("== Physical Plan ==")[1]
+        )
+        assert "file_size" in dead_physical
+        assert "file_block_start" not in dead_physical
         # The outer sort recovers a column missing from the projection.
         query = """
             SELECT q.m.file_size FROM (SELECT _metadata AS m FROM hidden_columns) q
@@ -353,6 +362,8 @@ def test_metadata_distinct(spark, lake_table):
         # DataFrame.distinct() uses only the visible columns.
         assert frame.distinct().select("id", "_metadata.file_name").count() == 2
         assert frame.selectExpr("id AS _metadata").distinct().select("_metadata").count() == 2
+        assert frame.select().distinct().select("_metadata.file_name").count() == 1
+        assert frame.filter("1 = 0").select().distinct().select("_metadata.file_name").count() == 0
 
 
 @pytest.mark.parametrize("lake_table", ["delta"], indirect=True)

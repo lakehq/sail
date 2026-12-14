@@ -6,6 +6,7 @@ use std::sync::Arc;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::{Expr, LogicalPlan, TableScanBuilder, Union};
+use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use sail_delta_lake::logical::table_source::DeltaTableSource;
 
 /// Use bound expressions, including attributes recovered for ORDER BY, to
@@ -71,6 +72,45 @@ impl RequiredFields {
             Ok(TreeNodeRecursion::Continue)
         })?;
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PruneFileMetadata;
+
+impl OptimizerRule for PruneFileMetadata {
+    fn name(&self) -> &str {
+        "prune_file_metadata"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        None
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let mut has_file_metadata = false;
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && let Some(source) = scan.source.downcast_ref::<DeltaTableSource>()
+                && source.has_file_metadata()
+            {
+                has_file_metadata = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if !has_file_metadata {
+            return Ok(Transformed::no(plan));
+        }
+        let mut output = RequiredFields::default();
+        for field in plan.schema().fields() {
+            output.add(field.name(), &Usage::Whole);
+        }
+        prune_inputs(plan, &output)
     }
 }
 

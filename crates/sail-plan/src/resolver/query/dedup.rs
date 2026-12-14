@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_expr::{Distinct, DistinctOn, Expr, LogicalPlan};
+use datafusion_expr::{Distinct, DistinctOn, Expr, LogicalPlan, lit};
 use sail_common::spec;
 
 use crate::error::{PlanError, PlanResult};
@@ -53,7 +53,7 @@ impl PlanResolver<'_> {
                     .collect::<Vec<_>>();
                 // DataFrame.distinct() deduplicates on its visible output even
                 // when a later projection requests a file metadata column.
-                let keys = schema
+                let keys: Vec<Expr> = schema
                     .columns()
                     .into_iter()
                     .filter(|col| {
@@ -63,6 +63,11 @@ impl PlanResolver<'_> {
                     })
                     .map(Expr::Column)
                     .collect();
+                let keys = if keys.is_empty() {
+                    vec![lit(0_i32)]
+                } else {
+                    keys
+                };
                 Ok(LogicalPlan::Distinct(Distinct::On(DistinctOn::try_new(
                     keys,
                     columns,
@@ -109,6 +114,11 @@ impl PlanResolver<'_> {
                     .map(Expr::Column)
                     .collect::<Vec<_>>();
                 if keys.len() < input.schema().fields().len() {
+                    let keys = if keys.is_empty() {
+                        vec![lit(0_i32)]
+                    } else {
+                        keys
+                    };
                     let columns = input
                         .schema()
                         .columns()

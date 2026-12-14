@@ -14,11 +14,13 @@ pub fn default_analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
 }
 
 pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
-    let rules = sail_logical_optimizer::default_optimizer_rules();
+    let mut rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
+        sail_logical_optimizer::default_optimizer_rules()
+            .into_iter()
+            .filter(|r| r.name() != "push_down_leaf_projections")
+            .collect();
+    rules.push(Arc::new(file_metadata::PruneFileMetadata));
     rules
-        .into_iter()
-        .filter(|r| r.name() != "push_down_leaf_projections")
-        .collect()
 }
 
 #[cfg(test)]
