@@ -2096,12 +2096,14 @@ fn build_merge_projection(
                                 (true, Some(target_expr)) => {
                                     // Projection to the evolved schema may
                                     // have made the input expression nullable.
-                                    let expand_null = options.merge_nested_type_coercion
+                                    let nested_coercion = options.merge_nested_type_coercion;
+                                    let expand_null = nested_coercion
                                         && options.write_fields.iter().any(|target| {
                                             target.name() == field.name() && !target.is_nullable()
                                         });
                                     StructFieldAlignment::PreserveTarget {
                                         target: target_expr,
+                                        nested_coercion,
                                         expand_null,
                                     }
                                 }

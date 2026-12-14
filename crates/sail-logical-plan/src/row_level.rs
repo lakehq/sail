@@ -70,6 +70,7 @@ pub enum StructFieldAlignment {
     /// UPDATE * can inherit omitted siblings from the existing target.
     PreserveTarget {
         target: Expr,
+        nested_coercion: bool,
         expand_null: bool,
     },
 }
@@ -85,6 +86,26 @@ impl StructFieldAlignment {
                 }
             )
     }
+
+    pub(crate) fn needs_nested_null_expansion(&self, data_type: &DataType) -> bool {
+        matches!(
+            self,
+            Self::PreserveTarget {
+                nested_coercion: true,
+                ..
+            }
+        ) && has_required_struct(data_type)
+    }
+}
+
+fn has_required_struct(data_type: &DataType) -> bool {
+    let DataType::Struct(fields) = data_type else {
+        return false;
+    };
+    fields.iter().any(|field| {
+        matches!(field.data_type(), DataType::Struct(_))
+            && (!field.is_nullable() || has_required_struct(field.data_type()))
+    })
 }
 
 pub fn align_row_level_value(
@@ -116,7 +137,10 @@ fn align_row_level_value_inner(
     session_timezone_label: &str,
 ) -> Result<(Expr, bool)> {
     let expand_null = alignment.expands_null_for(target_type);
-    if source_type == target_type && !expand_null {
+    if source_type == target_type
+        && !expand_null
+        && !alignment.needs_nested_null_expansion(target_type)
+    {
         return Ok((value, false));
     }
 
@@ -248,12 +272,15 @@ fn align_row_level_value_inner(
             StructFieldAlignment::Exact => StructFieldAlignment::Exact,
             StructFieldAlignment::FillMissingWithNull => StructFieldAlignment::FillMissingWithNull,
             StructFieldAlignment::Evolve => StructFieldAlignment::Evolve,
-            StructFieldAlignment::PreserveTarget { target, .. } => {
-                StructFieldAlignment::PreserveTarget {
-                    target: target.clone().field(target_field.name().clone()),
-                    expand_null: expand_null && !target_field.is_nullable(),
-                }
-            }
+            StructFieldAlignment::PreserveTarget {
+                target,
+                nested_coercion,
+                ..
+            } => StructFieldAlignment::PreserveTarget {
+                target: target.clone().field(target_field.name().clone()),
+                nested_coercion: *nested_coercion,
+                expand_null: *nested_coercion && !target_field.is_nullable(),
+            },
         };
         let (child_value, preserves_child) = match source_field {
             Some(source_field) => align_row_level_value_inner(

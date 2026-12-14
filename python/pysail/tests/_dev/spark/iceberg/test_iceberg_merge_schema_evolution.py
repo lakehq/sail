@@ -836,3 +836,38 @@ def test_iceberg_merge_case_sensitive_qualifier_stripping(spark, tmp_path):
     finally:
         spark.conf.set(setting, original)
         _drop_tables(spark, name)
+
+
+def test_iceberg_merge_nested_coercion_expands_required_child_under_nullable_parent(spark, tmp_path):
+    name = "iceberg_merge_nullable_parent_required_child"
+    table_dir = tmp_path / "tbl_nullable_parent_required_child"
+    location = escape_sql_string_literal(str(table_dir))
+    setting = "spark.sql.mergeNestedTypeCoercion.enabled"
+    original = spark.conf.get(setting, "false")
+    try:
+        spark.conf.set(setting, "true")
+        spark.sql(
+            f"""
+            CREATE TABLE {name} (id INT, v STRUCT<x: STRUCT<a: INT> NOT NULL>) USING iceberg
+            LOCATION '{location}'
+            TBLPROPERTIES ('format-version' = '2', 'write.merge.mode' = 'copy-on-write')
+            """
+        )
+        spark.sql(f"INSERT INTO {name} VALUES (1, named_struct('x', named_struct('a', 10)))")
+
+        spark.sql(
+            f"""
+            MERGE WITH SCHEMA EVOLUTION INTO {name} AS t
+            USING (
+                SELECT 1 AS id, named_struct('x', CAST(NULL AS STRUCT<a: INT, c: INT>)) AS v
+            ) AS s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET *
+            """
+        ).collect()
+
+        rows = spark.sql(f"SELECT id, v FROM {name} ORDER BY id").collect()
+        assert [(r.id, (r.v.x.a, r.v.x.c)) for r in rows] == [(1, (None, None))]
+    finally:
+        spark.conf.set(setting, original)
+        _drop_tables(spark, name)
