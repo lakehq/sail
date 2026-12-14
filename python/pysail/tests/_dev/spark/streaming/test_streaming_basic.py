@@ -36,6 +36,9 @@ def test_streaming_query_manager(spark):
         assert query.name == spark.streams.get(query.id).name
     finally:
         query.stop()
+    assert not query.isActive
     assert all(query.id != x.id for x in spark.streams.active)
     spark.streams.awaitAnyTermination()
     spark.streams.resetTerminated()
+    query.stop()
+    assert not query.isActive
