@@ -6,6 +6,7 @@ use bytes::Bytes;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::error::CommitStateUnknownError;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -18,6 +19,22 @@ use crate::table::metadata_loader::{
     write_version_hint,
 };
 use crate::utils::metadata::metadata_files_for_version;
+
+/// A refreshed pointer may refer to a different table created under the same name.
+/// Check the bound identity before following an alias or preparing a new commit.
+pub(crate) fn validate_catalog_table_uuid(
+    context: Option<&LakehouseExecutionContext>,
+    metadata: &TableMetadata,
+) -> Result<()> {
+    if let Some(id) = context.and_then(|context| context.table_identity.table_id.as_deref())
+        && !metadata
+            .table_uuid
+            .is_some_and(|uuid| uuid::Uuid::parse_str(id).ok() == Some(uuid))
+    {
+        return datafusion_common::plan_err!("Catalog UUID does not match Iceberg table metadata");
+    }
+    Ok(())
+}
 
 /// A catalog refresh can pick up a concurrent SET LOCATION without changing
 /// the snapshot ID. Do not stage files against the root from the old plan.

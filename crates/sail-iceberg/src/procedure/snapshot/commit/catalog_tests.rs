@@ -372,9 +372,38 @@ async fn partial_progress_planning_reads_manifests_from_the_metadata_store() -> 
 }
 
 #[tokio::test]
+async fn rest_procedure_rejects_replaced_table_before_rebinding() {
+    let (_, catalog, ctx, _, mut context) = fixture(CasFault::None, None).await;
+    let original = url::Url::parse("memory://original/table/").expect("original URL");
+    ctx.runtime_env()
+        .register_object_store(&original, Arc::new(object_store::memory::InMemory::new()));
+    context.pointer = MetadataPointerAuthority::IcebergRest;
+    context.commit = CommitAuthority::IcebergRestCommit;
+    context.table_identity.table_uri = Some(original.to_string());
+    context.table_identity.table_id = Some(uuid::Uuid::new_v4().to_string());
+
+    let planning = load_commit_metadata(&ctx, &original, &[], Some(&context)).await;
+    let commit = commit_snapshot_operation(
+        &ctx,
+        &original,
+        &[],
+        Some(&context),
+        operation(),
+        output_schema(),
+    )
+    .await;
+    for error in [planning.err(), commit.err()] {
+        let error = error.expect("replacement must be rejected");
+        assert!(error.to_string().contains("Catalog UUID"), "{error}");
+    }
+    assert_eq!(catalog.attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn procedure_retry_rejects_a_moved_metadata_root() {
     const MOVED: &str = "memory://bucket/moved/custom/v2.metadata.json";
     let (store, _, url, mut metadata) = super::tests::commit_fixture(None, false, false).await;
+    metadata.ensure_required_format_fields();
     metadata
         .properties
         .insert("write.metadata.path".into(), "custom".into());

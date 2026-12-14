@@ -233,21 +233,21 @@ pub(crate) async fn execute(
         None
     };
     let drop_backup = optional_bool(invocation, "drop_backup")?.unwrap_or(false);
+    let registration = manager
+        .catalog_capabilities(destination_catalog)
+        .map_err(catalog_error)?
+        .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration);
     let schema = invocation.procedure.schema();
     let output_schema = if migrate {
         ImportOutput::Migrate {
             schema,
-            drop_backup,
+            marks_backup_atomically: !registration && !drop_backup,
         }
     } else {
         ImportOutput::Snapshot(schema)
     };
     let ignore_missing = optional_bool(invocation, "ignore_missing_files")?.unwrap_or(false);
-    if manager
-        .catalog_capabilities(destination_catalog)
-        .map_err(catalog_error)?
-        .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration)
-    {
+    if registration {
         let url =
             location.ok_or_else(|| DataFusionError::Plan("Missing import location".into()))?;
         let metadata = empty_table_metadata(&url, iceberg_schema, spec, &options.properties)?;

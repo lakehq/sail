@@ -41,7 +41,7 @@ pub(crate) enum ImportOutput {
     Snapshot(SchemaRef),
     Migrate {
         schema: SchemaRef,
-        drop_backup: bool,
+        marks_backup_atomically: bool,
     },
 }
 
@@ -57,10 +57,11 @@ impl ImportOutput {
             // HMS also returns a synthetic partition for unpartitioned tables.
             // Only tables with partition columns use the direct-file reader.
             _ if registered && columns.is_some_and(|names| !names.is_empty()) => SourceScan::Direct,
-            // A requested backup drop can fail after publication, leaving the
-            // original file reader active without the migration backup marker.
+            // Registration can leave the original recursive reader active if
+            // marking or dropping the backup fails after publication.
             Self::Migrate {
-                drop_backup: true, ..
+                marks_backup_atomically: false,
+                ..
             } => SourceScan::Recursive,
             Self::AddFiles(_) if columns.is_some() && !backup => SourceScan::Recursive,
             _ => SourceScan::HivePartitions,
@@ -930,16 +931,28 @@ mod tests {
     fn synthetic_unpartitioned_hms_entry_uses_the_table_reader() {
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
         let add = ImportOutput::AddFiles(schema.clone());
-        let migrate = ImportOutput::Migrate {
+        let registration = ImportOutput::Migrate {
+            schema: schema.clone(),
+            marks_backup_atomically: false,
+        };
+        let atomic = ImportOutput::Migrate {
             schema,
-            drop_backup: false,
+            marks_backup_atomically: true,
         };
         assert!(matches!(
             add.source_scan(Some(&[]), true, false),
             SourceScan::Recursive
         ));
         assert!(matches!(
-            migrate.source_scan(Some(&[]), true, false),
+            registration.source_scan(Some(&[]), true, false),
+            SourceScan::Recursive
+        ));
+        assert!(matches!(
+            registration.source_scan(Some(&["p".into()]), true, false),
+            SourceScan::Direct
+        ));
+        assert!(matches!(
+            atomic.source_scan(Some(&[]), false, false),
             SourceScan::HivePartitions
         ));
         assert!(matches!(

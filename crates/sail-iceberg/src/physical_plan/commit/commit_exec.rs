@@ -45,7 +45,8 @@ use crate::operations::conflict::{
 use crate::operations::helpers::format_version_for_schema;
 use crate::operations::metadata_commit::{
     BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
-    PreviousMetadataFile, apply_snapshot_updates, validate_catalog_write_location,
+    PreviousMetadataFile, apply_snapshot_updates, validate_catalog_table_uuid,
+    validate_catalog_write_location,
 };
 use crate::operations::{SnapshotProducer, SnapshotUpdateKind, Transaction};
 use crate::physical_plan::action_schema::{CommitMeta, decode_actions_and_meta_from_batch};
@@ -1098,6 +1099,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 let mut table_meta = TableMetadata::from_json(&bytes)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 if catalog_commit_mode.uses_catalog_metadata() {
+                    validate_catalog_table_uuid(commit_info.lakehouse_table.as_ref(), &table_meta)?;
                     validate_catalog_write_location(&table_url, &table_meta)?;
                 }
                 let retry_policy = CommitRetryPolicy::from_properties(&table_meta.properties);
