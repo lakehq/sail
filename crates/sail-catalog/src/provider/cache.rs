@@ -423,14 +423,16 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.is_session_local()
     }
 
-    async fn is_table_location_registered(
+    async fn reserve_managed_table_location(
         &self,
         database: &Namespace,
+        table: &str,
         location: &str,
         empty_dir: Option<&std::path::Path>,
+        reserve: bool,
     ) -> CatalogResult<bool> {
         self.inner
-            .is_table_location_registered(database, location, empty_dir)
+            .reserve_managed_table_location(database, table, location, empty_dir, reserve)
             .await
     }
 

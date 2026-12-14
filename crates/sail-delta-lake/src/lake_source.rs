@@ -477,13 +477,7 @@ impl LakeSource for DeltaLakeSource {
         if request.is_definition() {
             // Copy the logical configuration. The new table assigns its own
             // column and row identities and has a separate commit history.
-            let catalog_protocol = lakehouse_table
-                .as_ref()
-                .is_some_and(|context| context.delta.is_some());
             properties.retain(|(key, _)| {
-                if catalog_protocol && crate::schema::manager::is_delta_protocol_property(key) {
-                    return false;
-                }
                 !is_spark_v2_reserved_table_property(key)
                     && !is_delta_coordinated_property(key)
                     && !crate::spec::properties::is_materialized_row_tracking_property(key)

@@ -72,13 +72,17 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
-    /// Check whether the namespace already has a table at this location. An
-    /// empty local directory may also have an alias in another namespace.
-    async fn is_table_location_registered(
+    /// Check whether the namespace already has a table or reservation at this
+    /// location. An empty local directory may also have an alias in another
+    /// namespace. When `reserve` is true and the location is available, reserve
+    /// it atomically for `(database, table)` until publication or removal.
+    async fn reserve_managed_table_location(
         &self,
         _database: &Namespace,
+        _table: &str,
         _location: &str,
         _empty_dir: Option<&std::path::Path>,
+        _reserve: bool,
     ) -> CatalogResult<bool> {
         Ok(false)
     }

@@ -904,10 +904,11 @@ impl PlanResolver<'_> {
             None => false,
         };
         // Session-local renames retain their original location. A new table
-        // with the old name must not share that directory.
+        // with the old name must not share that directory, and concurrent
+        // creates in databases sharing a location must reserve atomically.
         let empty_dir = dir.as_deref().filter(|_| !occupied);
         if provider
-            .is_table_location_registered(&namespace, &location, empty_dir)
+            .reserve_managed_table_location(&namespace, last.as_ref(), &location, empty_dir, !occupied)
             .await?
         {
             return Ok(unique_location());

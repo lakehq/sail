@@ -2117,9 +2117,11 @@ async fn hydrate_table_metadata(
     else {
         return Ok(None);
     };
-    let infer_file_schema =
-        request.is_definition() && columns.is_empty() && !is_lakehouse_format(format);
-    if !is_lakehouse_format(format) && !infer_file_schema {
+    let has_declared_columns = !columns.is_empty();
+    let infer_file_metadata = request.is_definition()
+        && !is_lakehouse_format(format)
+        && (!has_declared_columns || partition_by.is_empty());
+    if !is_lakehouse_format(format) && !infer_file_metadata {
         return Ok(None);
     }
     let table: Vec<_> = table_status
@@ -2145,7 +2147,7 @@ async fn hydrate_table_metadata(
     let lake_source = registry
         .get_lake_source_if_supported(format)
         .map_err(|e| CatalogError::External(e.to_string()))?;
-    if lake_source.is_none() && !infer_file_schema {
+    if lake_source.is_none() && !infer_file_metadata {
         return Ok(None);
     }
     let resolved = manager
@@ -2164,19 +2166,29 @@ async fn hydrate_table_metadata(
         .await?;
     let location = resolved.status.location.as_deref().unwrap_or(location);
     let Some(lake_source) = lake_source else {
-        // A file registration can defer schema inference until the first read.
-        // Use its reader and options so SHOW CREATE and LIKE see the same columns.
-        let source = registry.get_data_source(format)?;
+        // A file registration can defer schema inference or directory partition
+        // discovery until the first read. Use its reader and options so SHOW
+        // CREATE and LIKE see the same columns and partitioning.
+        let source = match registry.get_data_source(format) {
+            Ok(source) => source,
+            Err(_) if has_declared_columns => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
         let session = SessionStateBuilder::new()
             .with_default_features()
             .with_session_id(ctx.session_id())
             .with_config(ctx.session_config().clone())
             .with_runtime_env(ctx.runtime_env())
             .build();
+        let declared_schema = has_declared_columns.then(|| {
+            datafusion::arrow::datatypes::Schema::new(
+                columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
+            )
+        });
         let info = SourceInfo {
             paths: vec![location.to_string()],
             lakehouse_table: Some(resolved.execution),
-            schema: None,
+            schema: declared_schema,
             constraints: Default::default(),
             partition_by: partition_by
                 .iter()
@@ -2190,10 +2202,40 @@ async fn hydrate_table_metadata(
             read_case_sensitive: case_sensitive,
             snapshot_pins: None,
         };
-        let Some((schema, partitions)) = source.infer_file_table_schema(&session, info).await?
-        else {
-            return Ok(None);
+        let inferred = match source.infer_file_table_schema(&session, info).await {
+            Ok(Some(inferred)) => inferred,
+            Ok(None) => return Ok(None),
+            Err(_) if has_declared_columns => return Ok(None),
+            Err(err) => return Err(err.into()),
         };
+        let (schema, partitions) = inferred;
+        if has_declared_columns {
+            if let TableKind::Table {
+                columns,
+                partition_by,
+                ..
+            } = &mut table_status.kind
+            {
+                let mut discovered = Vec::new();
+                for part_name in &partitions {
+                    if let Some(col) = columns.iter_mut().find(|col| {
+                        if case_sensitive {
+                            col.name == *part_name
+                        } else {
+                            col.name.eq_ignore_ascii_case(part_name)
+                        }
+                    }) {
+                        col.is_partition = true;
+                        discovered.push(col.name.clone());
+                    }
+                }
+                if !discovered.is_empty() {
+                    *partition_by =
+                        sail_common_datafusion::catalog::identity_partition_fields(&discovered);
+                }
+            }
+            return Ok(None);
+        }
         let metadata = LakeSourceMetadata {
             cluster_by: None,
             schema,
@@ -2647,7 +2689,10 @@ fn format_sql_data_type(
         DataType::UInt64 => Ok("DECIMAL(20, 0)".to_string()),
         DataType::Float16 | DataType::Float32 => Ok("FLOAT".to_string()),
         DataType::Float64 => Ok("DOUBLE".to_string()),
-        DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => Ok(format!("DECIMAL({p}, {s})")),
+        DataType::Decimal32(p, s)
+        | DataType::Decimal64(p, s)
+        | DataType::Decimal128(p, s)
+        | DataType::Decimal256(p, s) => Ok(format!("DECIMAL({p}, {s})")),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok("STRING".to_string()),
         DataType::Binary
         | DataType::LargeBinary

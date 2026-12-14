@@ -15,11 +15,14 @@ import gzip
 import json
 import os
 import re
+from decimal import Decimal
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 import pytest
+from pyspark.sql import types as spark_types
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
@@ -748,12 +751,18 @@ def test_show_create_table_lakehouse_formats(spark, managed_db, fmt):
 )
 def test_show_create_preserves_logical_field_types(spark, managed_db, sql_type):
     source = f"{managed_db}.logical_src"
+    copy = f"{managed_db}.logical_copy"
     spark.sql(f"CREATE TABLE {source} (a {sql_type}, b STRUCT<c: {sql_type}>) USING parquet")
     ddl = spark.sql(f"SHOW CREATE TABLE {source}").first().createtab_stmt
     assert f"`a` {sql_type}," in ddl
     assert f"`b` STRUCT<`c`: {sql_type}>" in ddl
-    spark.sql(ddl.replace("`logical_src`", "`logical_copy`"))
-    assert spark.table(f"{managed_db}.logical_copy").schema == spark.table(source).schema
+    expected_copy_ddl = ddl.replace("`logical_src`", "`logical_copy`")
+    spark.sql(expected_copy_ddl)
+    assert spark.sql(f"SHOW CREATE TABLE {copy}").first().createtab_stmt == expected_copy_ddl
+    if not sql_type.startswith(("GEOMETRY", "GEOGRAPHY")) or (
+        hasattr(spark_types, "GeometryType") and hasattr(spark_types, "GeographyType")
+    ):
+        assert spark.table(copy).schema == spark.table(source).schema
 
 
 @pytest.mark.parametrize("fmt", ["delta", "iceberg"])
@@ -1715,3 +1724,72 @@ def test_purge_respects_iceberg_gc_disabled(spark, managed_db, tmp_path, via_ali
     with pytest.raises(Exception, match="GC is disabled"):
         spark.sql(f"DROP TABLE {table} PURGE").collect()
     assert spark.table(table).collect() == [(1,)]
+
+
+def test_show_create_and_like_discover_partitions_with_declared_columns(spark, managed_db, tmp_path):
+    root = tmp_path / "declared_part_parquet"
+    for p_val, id_val in [(1, 10), (2, 20)]:
+        part_dir = root / f"p={p_val}"
+        part_dir.mkdir(parents=True)
+        pq.write_table(pa.table({"id": pa.array([id_val], type=pa.int32())}), part_dir / "part-0.parquet")
+
+    src = f"{managed_db}.declared_part_src"
+    copy = f"{managed_db}.declared_part_copy"
+    spark.sql(f"CREATE TABLE {src} (id INT COMMENT 'row id', p INT) USING parquet LOCATION '{_escape(root)}'")
+
+    ddl = spark.sql(f"SHOW CREATE TABLE {src}").first().createtab_stmt
+    assert "PARTITIONED BY (`p`)" in ddl
+    assert "COMMENT 'row id'" in ddl
+
+    spark.sql(f"CREATE TABLE {copy} LIKE {src}")
+    copy_ddl = spark.sql(f"SHOW CREATE TABLE {copy}").first().createtab_stmt
+    assert "PARTITIONED BY (`p`)" in copy_ddl
+    assert "COMMENT 'row id'" in copy_ddl
+    spark.sql(f"INSERT INTO {copy} VALUES (100, 7)")
+    assert sorted(spark.table(copy).collect()) == [(100, 7)]
+    assert (tmp_path / "warehouse" / "declared_part_copy" / "p=7").is_dir()
+
+
+def test_show_create_arrow_decimal32_and_decimal64(spark, managed_db, tmp_path):
+    root = tmp_path / "arrow_decimals"
+    root.mkdir()
+    table = pa.table(
+        {
+            "d32": pa.array([Decimal("123.45")], type=pa.decimal32(5, 2)),
+            "d64": pa.array([Decimal("1234567.890")], type=pa.decimal64(12, 3)),
+        }
+    )
+    with pa_ipc.new_file(root / "part-0.arrow", table.schema) as writer:
+        writer.write_table(table)
+
+    src = f"{managed_db}.arrow_dec_src"
+    copy = f"{managed_db}.arrow_dec_copy"
+    spark.sql(f"CREATE TABLE {src} USING arrow LOCATION '{_escape(root)}'")
+    ddl = spark.sql(f"SHOW CREATE TABLE {src}").first().createtab_stmt
+    assert "`d32` DECIMAL(5, 2)" in ddl
+    assert "`d64` DECIMAL(12, 3)" in ddl
+    spark.sql(ddl.replace("`arrow_dec_src`", "`arrow_dec_copy`"))
+    assert spark.table(copy).columns == ["d32", "d64"]
+
+
+def test_truncate_file_partition_uses_table_timezone(spark, managed_db):
+    setting = "spark.sql.session.timeZone"
+    previous = spark.conf.get(setting)
+    table = f"{managed_db}.tz_part_tbl"
+    try:
+        spark.conf.set(setting, "UTC")
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, ts TIMESTAMP) USING parquet "
+            f"PARTITIONED BY (ts) OPTIONS (timeZone 'Asia/Tokyo')"
+        )
+        # Epoch 0 in UTC -> written as 1970-01-01 09:00:00 in Asia/Tokyo.
+        # 1969-12-31 15:00:00 UTC -> written as 1970-01-01 00:00:00 in Asia/Tokyo.
+        spark.sql(
+            f"INSERT INTO {table} VALUES (1, TIMESTAMP '1970-01-01 00:00:00'), (2, TIMESTAMP '1969-12-31 15:00:00')"
+        )
+        spark.sql(f"TRUNCATE TABLE {table} PARTITION (ts = TIMESTAMP '1970-01-01 00:00:00')")
+        remaining = [row.id for row in spark.table(table).collect()]
+        assert remaining == [2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        spark.conf.set(setting, previous)

@@ -163,6 +163,7 @@ pub struct MemoryCatalogProvider {
     gate_acquisitions: AtomicU64,
     // Take before namespace and table locks when installing a location or checking aliases.
     location_gate: Arc<RwLock<()>>,
+    reserved_locations: Arc<DashMap<(Namespace, String), String>>,
     namespace_gates: DashMap<Namespace, Arc<RwLock<()>>>,
     table_gates: DashMap<(Namespace, String), Arc<RwLock<()>>>,
 }
@@ -197,6 +198,7 @@ impl MemoryCatalogProvider {
             generation: next_generation(),
             gate_acquisitions: AtomicU64::new(0),
             location_gate: Arc::default(),
+            reserved_locations: Arc::new(DashMap::new()),
             namespace_gates: DashMap::new(),
             table_gates: DashMap::new(),
             default_namespace: initial_database,
@@ -517,12 +519,15 @@ impl CatalogProvider for MemoryCatalogProvider {
         true
     }
 
-    async fn is_table_location_registered(
+    async fn reserve_managed_table_location(
         &self,
         database: &Namespace,
+        table: &str,
         candidate: &str,
         empty_dir: Option<&std::path::Path>,
+        reserve: bool,
     ) -> CatalogResult<bool> {
+        let _location = self.location_gate.write().await;
         let mut locations = HashSet::new();
         for db in self.databases.iter() {
             for status in db.tables.values() {
@@ -549,23 +554,54 @@ impl CatalogProvider for MemoryCatalogProvider {
                 locations.insert(path);
             }
         }
-        let Some(dir) = empty_dir.filter(|_| !locations.is_empty()) else {
-            return Ok(false);
-        };
-        // A symlink can alias the table itself under a different name, not
-        // just the warehouse. Do filesystem work outside the catalog locks.
-        let dir = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let Some(dir) = physical_table_directory(dir) else {
-                return false;
+        for entry in self.reserved_locations.iter() {
+            let (reserved_db, reserved_table) = entry.key();
+            if reserved_db == database && reserved_table == table {
+                continue;
+            }
+            let location = entry.value();
+            if reserved_db == database && location == candidate {
+                return Ok(true);
+            }
+            let Some(dir) = empty_dir else {
+                continue;
             };
-            locations
-                .into_iter()
-                .filter_map(physical_table_directory)
-                .any(|path| path == dir)
-        })
-        .await
-        .map_err(|e| CatalogError::External(format!("cannot check table directory: {e}")))
+            let location = if location.is_empty() { "." } else { location };
+            let Ok(Some(path)) = resolve_local_table_dir(location, "CREATE TABLE") else {
+                continue;
+            };
+            let path = sail_catalog::utils::normalize_local_table_dir(path);
+            if path == dir {
+                return Ok(true);
+            }
+            locations.insert(path);
+        }
+        if let Some(dir) = empty_dir.filter(|_| !locations.is_empty()) {
+            // A symlink can alias the table itself under a different name, not
+            // just the warehouse. Do filesystem work outside the catalog locks.
+            let dir = dir.to_path_buf();
+            let aliased = tokio::task::spawn_blocking(move || {
+                let Some(dir) = physical_table_directory(dir) else {
+                    return false;
+                };
+                locations
+                    .into_iter()
+                    .filter_map(physical_table_directory)
+                    .any(|path| path == dir)
+            })
+            .await
+            .map_err(|e| CatalogError::External(format!("cannot check table directory: {e}")))?;
+            if aliased {
+                return Ok(true);
+            }
+        }
+        if reserve {
+            self.reserved_locations.insert(
+                (database.clone(), table.to_string()),
+                candidate.to_string(),
+            );
+        }
+        Ok(false)
     }
 
     async fn create_database(
@@ -662,6 +698,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                     )));
                 }
                 let _ = entry.remove_entry();
+                self.reserved_locations.retain(|(db, _), _| db != database);
                 Ok(())
             }
             Entry::Vacant(_) => {
@@ -788,6 +825,8 @@ impl CatalogProvider for MemoryCatalogProvider {
         };
         db.tables.insert(table.to_string(), status.clone());
         db.changed(table);
+        self.reserved_locations
+            .remove(&(database.clone(), table.to_string()));
         Ok(status)
     }
 
@@ -891,7 +930,10 @@ impl CatalogProvider for MemoryCatalogProvider {
             };
             let Some(dir) = dir else {
                 db.changed(table);
-                if db.tables.remove(table).is_some() || if_exists {
+                let removed = db.tables.remove(table).is_some();
+                self.reserved_locations
+                    .remove(&(database.clone(), table.to_string()));
+                if removed || if_exists {
                     return Ok(());
                 }
                 return Err(CatalogError::NotFound(CatalogObject::Table, table.into()));
@@ -899,6 +941,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             dir
         };
         let databases = self.databases.clone();
+        let reserved_locations = self.reserved_locations.clone();
         let database = database.clone();
         let table = table.to_owned();
         tokio::task::spawn_blocking(move || -> CatalogResult<()> {
@@ -920,11 +963,18 @@ impl CatalogProvider for MemoryCatalogProvider {
                     }
                 }
             }
+            for entry in reserved_locations.iter() {
+                let (reserved_db, reserved_table) = entry.key();
+                if reserved_db != &database || reserved_table != &table {
+                    locations.push(CatalogLocation::Table(entry.value().clone()));
+                }
+            }
             purge_directory(&dir, locations)?;
             if let Some(mut db) = databases.get_mut(&database) {
                 db.changed(&table);
                 db.tables.remove(&table);
             }
+            reserved_locations.remove(&(database, table));
             Ok(())
         })
         .await
@@ -1141,9 +1191,11 @@ impl CatalogProvider for MemoryCatalogProvider {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use sail_catalog::provider::{
-        CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
-        DropTableOptions, Namespace,
+        CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
+        CreateTableOptions, DropTableOptions, Namespace,
     };
 
     use super::MemoryCatalogProvider;
@@ -1271,6 +1323,79 @@ mod tests {
                 },
             )
             .await?;
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reserve_managed_table_location_prevents_concurrent_collision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = Arc::new(MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        ));
+        let db1 = Namespace::try_from(vec!["db1".to_string()])?;
+        let db2 = Namespace::try_from(vec!["db2".to_string()])?;
+        let base = std::env::temp_dir().join(format!(
+            "sail-reserve-loc-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let shared = base.to_string_lossy().into_owned();
+        for db in [&db1, &db2] {
+            provider
+                .create_database(
+                    db,
+                    CreateDatabaseOptions {
+                        if_not_exists: false,
+                        comment: None,
+                        location: Some(shared.clone()),
+                        properties: vec![],
+                    },
+                )
+                .await?;
+        }
+        let target_dir = base.join("t");
+        let target_loc = target_dir.to_string_lossy().into_owned();
+
+        let (r1, r2) = tokio::join!(
+            provider.reserve_managed_table_location(
+                &db1,
+                "t",
+                &target_loc,
+                Some(target_dir.as_path()),
+                true,
+            ),
+            provider.reserve_managed_table_location(
+                &db2,
+                "t",
+                &target_loc,
+                Some(target_dir.as_path()),
+                true,
+            ),
+        );
+        // Exactly one caller wins the reservation; the other sees a collision.
+        assert_ne!(r1?, r2?);
+
+        // Once the winner publishes, the reservation is cleared and the table entry blocks reuse.
+        provider
+            .create_table(&db1, "t", make_table_options(target_loc.clone(), false))
+            .await?;
+        assert!(
+            provider
+                .reserve_managed_table_location(
+                    &db2,
+                    "t",
+                    &target_loc,
+                    Some(target_dir.as_path()),
+                    true,
+                )
+                .await?
+        );
 
         let _ = std::fs::remove_dir_all(&base);
         Ok(())

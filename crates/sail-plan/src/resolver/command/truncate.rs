@@ -57,6 +57,7 @@ impl PlanResolver<'_> {
                         format,
                         columns,
                         partition_by,
+                        properties,
                         is_external,
                         ..
                     } => {
@@ -86,6 +87,7 @@ impl PlanResolver<'_> {
                                     &status.name,
                                     columns,
                                     partition_by,
+                                    properties,
                                     partition,
                                     state,
                                 )
@@ -259,6 +261,7 @@ impl PlanResolver<'_> {
         table_name: &str,
         columns: &[sail_common_datafusion::catalog::TableColumnStatus],
         partition_by: &[CatalogPartitionField],
+        properties: &[(String, String)],
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<Vec<(String, Option<String>)>> {
@@ -267,6 +270,11 @@ impl PlanResolver<'_> {
                 "Operation not allowed: TRUNCATE TABLE on a non-partitioned table `{table_name}` with a partition spec."
             )));
         }
+        let partition_time_zone = properties
+            .iter()
+            .rev()
+            .find_map(|(k, v)| k.eq_ignore_ascii_case("option.timeZone").then_some(v.as_str()))
+            .unwrap_or(&self.config.session_timezone);
         let mut seen = HashSet::new();
         let mut resolved = Vec::with_capacity(partition.len());
         for (name, value) in partition {
@@ -313,7 +321,7 @@ impl PlanResolver<'_> {
                 Some(format_partition_scalar_value(
                     &field,
                     &scalar,
-                    Some(&self.config.session_timezone),
+                    Some(partition_time_zone),
                     self.config.ansi_mode,
                 )?)
             };
