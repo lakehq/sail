@@ -10,8 +10,8 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, Schem
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err, not_impl_err};
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use futures::stream::{BoxStream, StreamExt};
-use parquet::arrow::ProjectionMask;
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution,
@@ -25,6 +25,27 @@ use crate::spec::{DataFile, DataFileFormat, FormatVersion, StructType, TableMeta
 const POS_DELETE_FILE_PATH_COL: &str = "file_path";
 const POS_DELETE_POS_COL: &str = "pos";
 const POS_DELETE_ROW_COL: &str = "row";
+const POS_DELETE_FILE_PATH_FIELD_ID_STR: &str = "2147483546";
+const POS_DELETE_POS_FIELD_ID_STR: &str = "2147483545";
+const POS_DELETE_ROW_FIELD_ID_STR: &str = "2147483544";
+
+fn find_pos_delete_column(schema: &ArrowSchema, name: &str, field_id: &str) -> Option<usize> {
+    schema
+        .fields()
+        .iter()
+        .position(|field| {
+            field
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .is_some_and(|id| id == field_id)
+        })
+        .or_else(|| {
+            schema
+                .fields()
+                .iter()
+                .position(|field| field.name() == name)
+        })
+}
 
 pub(crate) fn schema(metadata: &TableMetadata) -> Result<SchemaRef> {
     let current_schema = metadata.current_schema().ok_or_else(|| {
@@ -228,12 +249,33 @@ impl<'a> PositionDeletesProjection<'a> {
         let reader =
             ObjectStoreParquetReader::new(Arc::clone(store), path, file.file_size_in_bytes, None);
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
-        let projected = builder
-            .schema()
-            .fields()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, field)| self.schema.index_of(field.name()).ok().map(|_| i));
+        let file_schema = builder.schema();
+        let mut projected = Vec::new();
+        for field in self.schema.fields() {
+            let root_idx = match field.name().as_str() {
+                POS_DELETE_FILE_PATH_COL => find_pos_delete_column(
+                    file_schema,
+                    POS_DELETE_FILE_PATH_COL,
+                    POS_DELETE_FILE_PATH_FIELD_ID_STR,
+                ),
+                POS_DELETE_POS_COL => find_pos_delete_column(
+                    file_schema,
+                    POS_DELETE_POS_COL,
+                    POS_DELETE_POS_FIELD_ID_STR,
+                ),
+                POS_DELETE_ROW_COL => find_pos_delete_column(
+                    file_schema,
+                    POS_DELETE_ROW_COL,
+                    POS_DELETE_ROW_FIELD_ID_STR,
+                ),
+                _ => None,
+            };
+            if let Some(idx) = root_idx
+                && !projected.contains(&idx)
+            {
+                projected.push(idx);
+            }
+        }
         let mask = ProjectionMask::roots(builder.parquet_schema(), projected);
         let builder = builder.with_projection(mask).with_batch_size(batch_size);
         let builder = if limit < usize::MAX {
@@ -245,20 +287,25 @@ impl<'a> PositionDeletesProjection<'a> {
         Ok(stream
             .map(move |batch| {
                 let batch = batch?;
+                let batch_schema = batch.schema();
                 let num_rows = batch.num_rows();
                 let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.schema.fields().len());
                 for field in self.schema.fields() {
                     let array: ArrayRef = match field.name().as_str() {
                         POS_DELETE_FILE_PATH_COL => {
-                            let col = batch.column_by_name(POS_DELETE_FILE_PATH_COL).ok_or_else(
-                                || {
-                                    exec_datafusion_err!(
-                                        "Position delete file '{}' is missing '{}' column",
-                                        file.file_path,
-                                        POS_DELETE_FILE_PATH_COL
-                                    )
-                                },
-                            )?;
+                            let idx = find_pos_delete_column(
+                                &batch_schema,
+                                POS_DELETE_FILE_PATH_COL,
+                                POS_DELETE_FILE_PATH_FIELD_ID_STR,
+                            )
+                            .ok_or_else(|| {
+                                exec_datafusion_err!(
+                                    "Position delete file '{}' is missing '{}' column",
+                                    file.file_path,
+                                    POS_DELETE_FILE_PATH_COL
+                                )
+                            })?;
+                            let col = batch.column(idx);
                             if col.data_type() == field.data_type() {
                                 Arc::clone(col)
                             } else {
@@ -266,14 +313,19 @@ impl<'a> PositionDeletesProjection<'a> {
                             }
                         }
                         POS_DELETE_POS_COL => {
-                            let col =
-                                batch.column_by_name(POS_DELETE_POS_COL).ok_or_else(|| {
-                                    exec_datafusion_err!(
-                                        "Position delete file '{}' is missing '{}' column",
-                                        file.file_path,
-                                        POS_DELETE_POS_COL
-                                    )
-                                })?;
+                            let idx = find_pos_delete_column(
+                                &batch_schema,
+                                POS_DELETE_POS_COL,
+                                POS_DELETE_POS_FIELD_ID_STR,
+                            )
+                            .ok_or_else(|| {
+                                exec_datafusion_err!(
+                                    "Position delete file '{}' is missing '{}' column",
+                                    file.file_path,
+                                    POS_DELETE_POS_COL
+                                )
+                            })?;
+                            let col = batch.column(idx);
                             if col.data_type() == field.data_type() {
                                 Arc::clone(col)
                             } else {
@@ -281,9 +333,13 @@ impl<'a> PositionDeletesProjection<'a> {
                             }
                         }
                         POS_DELETE_ROW_COL => {
-                            if let Some(col) = batch.column_by_name(POS_DELETE_ROW_COL) {
+                            if let Some(idx) = find_pos_delete_column(
+                                &batch_schema,
+                                POS_DELETE_ROW_COL,
+                                POS_DELETE_ROW_FIELD_ID_STR,
+                            ) {
                                 cast_array_with_schema_evolution(
-                                    col,
+                                    batch.column(idx),
                                     field,
                                     &DEFAULT_CAST_OPTIONS,
                                     StructFieldMatching::FieldId,

@@ -16,7 +16,10 @@ use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::metadata_relation::{IcebergMetadataRelationType, entries, files, position_deletes};
+use crate::io::{ManifestReadBudget, load_snapshot_manifest_list_with_budget};
+use crate::metadata_relation::{
+    IcebergMetadataRelationType, entries, files, manifests, position_deletes,
+};
 use crate::spec::ManifestFile;
 use crate::table::Table;
 use crate::table::files::{EntrySelection, manifest_entries};
@@ -238,6 +241,36 @@ impl ExecutionPlan for IcebergMetadataRelationExec {
                                 }
                             }
                         }
+                    }
+                } else if scan.relation == IcebergMetadataRelationType::AllManifests {
+                    let projection = manifests::AllManifestsProjection::try_new(
+                        table.metadata(),
+                        &scan.projection,
+                    )?;
+                    let mut input = ManifestReadBudget::new(u64::MAX, usize::MAX);
+                    let mut buffered = Vec::with_capacity(batch_size.min(remaining));
+                    'snapshots: for snapshot in &table.metadata().snapshots {
+                        let snapshot_id = snapshot.snapshot_id();
+                        let list = load_snapshot_manifest_list_with_budget(
+                            table.store_context(),
+                            snapshot,
+                            &mut input,
+                        )
+                        .await?;
+                        for manifest in list.into_entries() {
+                            buffered.push((snapshot_id, manifest));
+                            remaining -= 1;
+                            if buffered.len() >= batch_size || remaining == 0 {
+                                yield projection.batch(&buffered)?;
+                                buffered.clear();
+                                if remaining == 0 {
+                                    break 'snapshots;
+                                }
+                            }
+                        }
+                    }
+                    if !buffered.is_empty() {
+                        yield projection.batch(&buffered)?;
                     }
                 } else {
                     let batch = scan

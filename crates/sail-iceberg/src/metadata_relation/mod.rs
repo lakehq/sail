@@ -6,7 +6,7 @@ pub(crate) mod entries;
 pub(crate) mod files;
 mod history;
 mod kind;
-mod manifests;
+pub(crate) mod manifests;
 mod metadata_log_entries;
 mod partitions;
 pub(crate) mod position_deletes;
@@ -1740,6 +1740,365 @@ mod tests {
                 .value(0),
             120
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn all_manifests_streams_projected_batches_and_stops_at_limit() -> Result<()> {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use datafusion::arrow::array::RecordBatch;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use futures::TryStreamExt;
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+        use url::Url;
+
+        use super::metadata_relation_provider;
+        use crate::io::StoreContext;
+        use crate::options::r#gen::IcebergReadOptions;
+        use crate::spec::manifest_list::ManifestListWriter;
+        use crate::spec::ManifestFile;
+
+        let url = Url::parse("memory://bucket/all-manifests-stream").expect("URL");
+        let store = Arc::new(InMemory::new());
+        let storage = StoreContext::new(store.clone(), &url)?;
+        let mut metadata = table_metadata();
+        metadata.location = url.to_string();
+        metadata.snapshots = vec![
+            snapshot(10, None, 1, 1_000),
+            snapshot(20, Some(10), 2, 2_000),
+        ];
+        metadata.snapshots[0].manifest_list = "metadata/s10.avro".to_string();
+        // Deliberately missing: a streaming scan that stops at limit <= 2 must never read it.
+        metadata.snapshots[1].manifest_list = "metadata/missing-s20.avro".to_string();
+        metadata.current_snapshot_id = Some(20);
+        metadata.refs.clear();
+
+        let mut list = ManifestListWriter::new();
+        for idx in 0..2 {
+            list.append(ManifestFile {
+                manifest_path: format!("metadata/m{idx}.avro"),
+                manifest_length: 128 + idx,
+                partition_spec_id: 0,
+                content: ManifestContentType::Data,
+                sequence_number: 1,
+                min_sequence_number: 1,
+                added_snapshot_id: 10,
+                added_files_count: Some(1),
+                existing_files_count: Some(0),
+                deleted_files_count: Some(0),
+                added_rows_count: Some(10),
+                existing_rows_count: Some(0),
+                deleted_rows_count: Some(0),
+                partitions: Some(vec![]),
+                key_metadata: None,
+                first_row_id: None,
+            });
+        }
+        storage
+            .prefixed
+            .put(
+                &Path::from("metadata/s10.avro"),
+                Bytes::from(list.to_bytes(FormatVersion::V2).expect("list")).into(),
+            )
+            .await?;
+        let meta_loc = format!("{url}/metadata/v1.metadata.json");
+        storage
+            .prefixed
+            .put(
+                &Path::from("metadata/v1.metadata.json"),
+                Bytes::from(metadata.to_json().expect("json")).into(),
+            )
+            .await?;
+
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(1));
+        ctx.register_object_store(&url, store);
+        let provider = metadata_relation_provider(
+            &ctx.state(),
+            url,
+            Some(meta_loc),
+            IcebergMetadataRelationType::AllManifests,
+            &IcebergReadOptions::resolve_option_layers(vec![]).expect("opts"),
+        )
+        .await?;
+
+        let schema = provider.schema();
+        let path_idx = schema.index_of("path")?;
+        let ref_snap_idx = schema.index_of("reference_snapshot_id")?;
+        let projection = [path_idx, ref_snap_idx];
+
+        let plan = provider
+            .scan(&ctx.state(), Some(&projection), &[], Some(2))
+            .await?;
+        let batches: Vec<RecordBatch> = plan.execute(0, ctx.task_ctx())?.try_collect().await?;
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].num_columns(), 2);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(batches[1].num_rows(), 1);
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8")
+                .value(0),
+            "metadata/m0.avro"
+        );
+        assert_eq!(
+            batches[1]
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8")
+                .value(0),
+            "metadata/m1.avro"
+        );
+        assert_eq!(
+            batches[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64")
+                .value(0),
+            10
+        );
+
+        let empty_proj_plan = provider.scan(&ctx.state(), Some(&[]), &[], Some(1)).await?;
+        let empty_proj_batches: Vec<RecordBatch> = empty_proj_plan
+            .execute(0, ctx.task_ctx())?
+            .try_collect()
+            .await?;
+        assert_eq!(empty_proj_batches.len(), 1);
+        assert_eq!(empty_proj_batches[0].num_columns(), 0);
+        assert_eq!(empty_proj_batches[0].num_rows(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn position_deletes_resolves_parquet_columns_by_reserved_field_id() -> Result<()> {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use datafusion::arrow::array::{Int32Array, RecordBatch, StructArray};
+        use datafusion::arrow::datatypes::{Field, Fields, Schema as ArrowSchema};
+        use datafusion::prelude::SessionContext;
+        use futures::TryStreamExt;
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+        use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+        use url::Url;
+
+        use super::metadata_relation_provider;
+        use crate::io::StoreContext;
+        use crate::options::r#gen::IcebergReadOptions;
+        use crate::spec::manifest_list::ManifestListWriter;
+        use crate::spec::{
+            DataFile, ManifestEntry, ManifestMetadata, ManifestStatus, ManifestWriter, NestedField,
+            PrimitiveType, Type,
+        };
+
+        let url = Url::parse("memory://bucket/pos-delete-field-ids").expect("URL");
+        let store = Arc::new(InMemory::new());
+        let storage = StoreContext::new(store.clone(), &url)?;
+
+        let table_schema = Schema::builder()
+            .with_schema_id(7)
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "name",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("schema");
+
+        let mut metadata = table_metadata();
+        metadata.location = url.to_string();
+        metadata.schemas = vec![table_schema.clone()];
+        metadata.last_column_id = 2;
+        metadata.snapshots = vec![snapshot(10, None, 1, 1_000)];
+        metadata.snapshots[0].manifest_list = "metadata/s10.avro".to_string();
+        metadata.current_snapshot_id = Some(10);
+        metadata.refs.clear();
+
+        let row_child_fields: Fields = vec![
+            Arc::new(
+                Field::new("col_id", DataType::Int32, false)
+                    .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]),
+            ),
+            Arc::new(
+                Field::new("col_name", DataType::Utf8, true)
+                    .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "2".to_string())]),
+            ),
+        ]
+        .into();
+        let row_array = StructArray::try_new(
+            row_child_fields.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![101, 102])),
+                Arc::new(StringArray::from(vec![Some("alice"), Some("bob")])),
+            ],
+            None,
+        )?;
+        let delete_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("fp", DataType::Utf8, false).with_metadata([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "2147483546".to_string(),
+            )]),
+            Field::new("p", DataType::Int64, false).with_metadata([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "2147483545".to_string(),
+            )]),
+            Field::new("deleted_row", DataType::Struct(row_child_fields), true).with_metadata([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "2147483544".to_string(),
+            )]),
+        ]));
+        let delete_batch = RecordBatch::try_new(
+            delete_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["data/f0.parquet", "data/f0.parquet"])),
+                Arc::new(Int64Array::from(vec![3i64, 7i64])),
+                Arc::new(row_array),
+            ],
+        )?;
+        let mut parquet_buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut parquet_buf, delete_schema, None)?;
+            writer.write(&delete_batch)?;
+            writer.close()?;
+        }
+        let parquet_len = parquet_buf.len() as u64;
+        storage
+            .prefixed
+            .put(
+                &Path::from("data/del0.parquet"),
+                Bytes::from(parquet_buf).into(),
+            )
+            .await?;
+
+        let mut writer = ManifestWriter::new(
+            Some(10),
+            None,
+            ManifestMetadata::new(
+                Arc::new(table_schema),
+                7,
+                PartitionSpec::unpartitioned_spec(),
+                FormatVersion::V2,
+                ManifestContentType::Deletes,
+            ),
+        );
+        let delete_file: DataFile = serde_json::from_value(serde_json::json!({
+            "content": "POSITIONDELETES",
+            "file_path": "data/del0.parquet",
+            "file_format": "PARQUET",
+            "partition": [],
+            "record_count": 2,
+            "file_size_in_bytes": parquet_len,
+            "partition_spec_id": 0
+        }))
+        .expect("delete file");
+        writer.add_entry(ManifestEntry::new(
+            ManifestStatus::Added,
+            Some(10),
+            Some(1),
+            Some(1),
+            delete_file,
+        ));
+        let desc = writer
+            .clone()
+            .into_manifest_file("metadata/del-m0.avro".into(), 1, 10)
+            .expect("desc");
+        storage
+            .prefixed
+            .put(
+                &Path::from("metadata/del-m0.avro"),
+                Bytes::from(writer.finish().to_avro_bytes_v2().expect("bytes")).into(),
+            )
+            .await?;
+        let mut list = ManifestListWriter::new();
+        list.append(desc);
+        storage
+            .prefixed
+            .put(
+                &Path::from("metadata/s10.avro"),
+                Bytes::from(list.to_bytes(FormatVersion::V2).expect("list")).into(),
+            )
+            .await?;
+        let meta_loc = format!("{url}/metadata/v1.metadata.json");
+        storage
+            .prefixed
+            .put(
+                &Path::from("metadata/v1.metadata.json"),
+                Bytes::from(metadata.to_json().expect("json")).into(),
+            )
+            .await?;
+
+        let ctx = SessionContext::new();
+        ctx.register_object_store(&url, store);
+        let provider = metadata_relation_provider(
+            &ctx.state(),
+            url,
+            Some(meta_loc),
+            IcebergMetadataRelationType::PositionDeletes,
+            &IcebergReadOptions::resolve_option_layers(vec![]).expect("opts"),
+        )
+        .await?;
+        let plan = provider.scan(&ctx.state(), None, &[], None).await?;
+        let batches: Vec<RecordBatch> = plan.execute(0, ctx.task_ctx())?.try_collect().await?;
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.num_rows(), 2);
+        let file_paths = batch
+            .column_by_name("file_path")
+            .expect("file_path")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(file_paths.value(0), "data/f0.parquet");
+        assert_eq!(file_paths.value(1), "data/f0.parquet");
+        let positions = batch
+            .column_by_name("pos")
+            .expect("pos")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64");
+        assert_eq!(positions.value(0), 3);
+        assert_eq!(positions.value(1), 7);
+        let rows = batch
+            .column_by_name("row")
+            .expect("row")
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("struct");
+        assert!(!rows.is_null(0));
+        assert!(!rows.is_null(1));
+        let ids = rows
+            .column_by_name("id")
+            .expect("id")
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("i32");
+        assert_eq!(ids.value(0), 101);
+        assert_eq!(ids.value(1), 102);
+        let names = rows
+            .column_by_name("name")
+            .expect("name")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(names.value(0), "alice");
+        assert_eq!(names.value(1), "bob");
         Ok(())
     }
 }

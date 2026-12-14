@@ -5,8 +5,11 @@ use std::sync::Arc;
 use datafusion::arrow::array::builder::{
     ArrayBuilder, BooleanBuilder, ListBuilder, StringBuilder, StructBuilder,
 };
-use datafusion::arrow::array::{ArrayRef, BinaryArray, Int32Array, Int64Array, RecordBatch};
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema};
+use datafusion::arrow::array::{
+    ArrayRef, BinaryArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
+    new_empty_array,
+};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::{DataFusionError, Result};
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 
@@ -16,9 +19,7 @@ use crate::spec::{
     TableMetadata, Type,
 };
 use crate::table::Table;
-use crate::table::files::{
-    ManifestScope, SnapshotScope, scan_all_snapshot_manifests, scan_manifests,
-};
+use crate::table::files::{ManifestScope, SnapshotScope, scan_manifests};
 
 fn manifest_fields(all_snapshots: bool) -> Vec<Field> {
     vec![
@@ -70,30 +71,115 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
     batch_from_manifest_files(metadata, &manifests)
 }
 
-pub(super) async fn all_manifests_batch(table: &Table) -> Result<RecordBatch> {
-    let metadata = table.metadata();
-    let pairs = scan_all_snapshot_manifests(table.store_context(), metadata).await?;
-    batch_from_snapshot_manifest_files(metadata, &pairs)
+pub(crate) struct AllManifestsProjection<'a> {
+    metadata: &'a TableMetadata,
+    schema: SchemaRef,
 }
 
+impl<'a> AllManifestsProjection<'a> {
+    pub(crate) fn try_new(metadata: &'a TableMetadata, projection: &[usize]) -> Result<Self> {
+        let projected_schema = Arc::new(all_manifests_schema().project(projection)?);
+        Ok(Self {
+            metadata,
+            schema: projected_schema,
+        })
+    }
+
+    pub(crate) fn batch(&self, pairs: &[(i64, ManifestFile)]) -> Result<RecordBatch> {
+        if pairs.is_empty() {
+            let columns = self
+                .schema
+                .fields()
+                .iter()
+                .map(|field| new_empty_array(field.data_type()))
+                .collect();
+            return RecordBatch::try_new(self.schema.clone(), columns).map_err(Into::into);
+        }
+
+        let mut columns = Vec::with_capacity(self.schema.fields().len());
+        for field in self.schema.fields() {
+            let array: ArrayRef = match field.name().as_str() {
+                "content" => Arc::new(Int32Array::from_iter_values(pairs.iter().map(
+                    |(_, manifest)| match &manifest.content {
+                        ManifestContentType::Data => 0,
+                        ManifestContentType::Deletes => 1,
+                    },
+                ))),
+                "path" => Arc::new(StringArray::from_iter_values(
+                    pairs.iter().map(|(_, manifest)| manifest.manifest_path.as_str()),
+                )),
+                "length" => Arc::new(Int64Array::from_iter_values(
+                    pairs.iter().map(|(_, manifest)| manifest.manifest_length),
+                )),
+                "partition_spec_id" => Arc::new(Int32Array::from_iter_values(
+                    pairs.iter().map(|(_, manifest)| manifest.partition_spec_id),
+                )),
+                "added_snapshot_id" => Arc::new(Int64Array::from_iter_values(
+                    pairs.iter().map(|(_, manifest)| manifest.added_snapshot_id),
+                )),
+                "added_data_files_count" => Arc::new(Int32Array::from_iter(pairs.iter().map(
+                    |(_, manifest)| data_count(manifest, manifest.added_files_count, true),
+                ))),
+                "existing_data_files_count" => Arc::new(Int32Array::from_iter(pairs.iter().map(
+                    |(_, manifest)| data_count(manifest, manifest.existing_files_count, true),
+                ))),
+                "deleted_data_files_count" => Arc::new(Int32Array::from_iter(pairs.iter().map(
+                    |(_, manifest)| data_count(manifest, manifest.deleted_files_count, true),
+                ))),
+                "added_delete_files_count" => Arc::new(Int32Array::from_iter_values(
+                    pairs
+                        .iter()
+                        .map(|(_, manifest)| delete_count(manifest, manifest.added_files_count)),
+                )),
+                "existing_delete_files_count" => Arc::new(Int32Array::from_iter_values(
+                    pairs
+                        .iter()
+                        .map(|(_, manifest)| delete_count(manifest, manifest.existing_files_count)),
+                )),
+                "deleted_delete_files_count" => Arc::new(Int32Array::from_iter_values(
+                    pairs
+                        .iter()
+                        .map(|(_, manifest)| delete_count(manifest, manifest.deleted_files_count)),
+                )),
+                "partition_summaries" => {
+                    let manifests = pairs
+                        .iter()
+                        .map(|(_, manifest)| manifest)
+                        .collect::<Vec<_>>();
+                    partition_summaries_array(self.metadata, &manifests, true)?
+                }
+                "reference_snapshot_id" => Arc::new(Int64Array::from_iter_values(
+                    pairs.iter().map(|(snapshot_id, _)| *snapshot_id),
+                )),
+                "key_metadata" => Arc::new(BinaryArray::from_iter(
+                    pairs
+                        .iter()
+                        .map(|(_, manifest)| manifest.key_metadata.as_deref()),
+                )),
+                other => {
+                    return Err(DataFusionError::Internal(format!(
+                        "Unknown Iceberg all_manifests metadata column: {other}"
+                    )));
+                }
+            };
+            columns.push(array);
+        }
+        RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(pairs.len())),
+        )
+        .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn batch_from_snapshot_manifest_files(
     metadata: &TableMetadata,
     pairs: &[(i64, ManifestFile)],
 ) -> Result<RecordBatch> {
-    let manifests = pairs
-        .iter()
-        .map(|(_, manifest)| manifest)
-        .collect::<Vec<_>>();
-    let mut columns = manifest_columns(metadata, &manifests, true)?;
-    columns.push(Arc::new(Int64Array::from_iter_values(
-        pairs.iter().map(|(snapshot_id, _)| *snapshot_id),
-    )));
-    columns.push(Arc::new(BinaryArray::from_iter(
-        pairs
-            .iter()
-            .map(|(_, manifest)| manifest.key_metadata.as_deref()),
-    )));
-    RecordBatch::try_new(all_manifests_schema(), columns).map_err(Into::into)
+    let projection = (0..all_manifests_schema().fields().len()).collect::<Vec<_>>();
+    AllManifestsProjection::try_new(metadata, &projection)?.batch(pairs)
 }
 
 pub(super) fn batch_from_manifest_files(
@@ -134,26 +220,17 @@ fn manifest_columns(
         .map(|manifest| manifest.added_snapshot_id)
         .collect::<Vec<_>>();
 
-    let data_count = |manifest: &ManifestFile, count: Option<i32>| match &manifest.content {
-        ManifestContentType::Data if all_snapshots => count,
-        ManifestContentType::Data => Some(count.unwrap_or(0)),
-        ManifestContentType::Deletes => Some(0),
-    };
-    let delete_count = |manifest: &ManifestFile, count: Option<i32>| match &manifest.content {
-        ManifestContentType::Data => 0,
-        ManifestContentType::Deletes => count.unwrap_or(0),
-    };
     let added_data = manifests
         .iter()
-        .map(|manifest| data_count(manifest, manifest.added_files_count))
+        .map(|manifest| data_count(manifest, manifest.added_files_count, all_snapshots))
         .collect::<Vec<_>>();
     let existing_data = manifests
         .iter()
-        .map(|manifest| data_count(manifest, manifest.existing_files_count))
+        .map(|manifest| data_count(manifest, manifest.existing_files_count, all_snapshots))
         .collect::<Vec<_>>();
     let deleted_data = manifests
         .iter()
-        .map(|manifest| data_count(manifest, manifest.deleted_files_count))
+        .map(|manifest| data_count(manifest, manifest.deleted_files_count, all_snapshots))
         .collect::<Vec<_>>();
     let added_deletes = manifests
         .iter()
@@ -168,6 +245,44 @@ fn manifest_columns(
         .map(|manifest| delete_count(manifest, manifest.deleted_files_count))
         .collect::<Vec<_>>();
 
+    let summaries = partition_summaries_array(metadata, manifests, all_snapshots)?;
+
+    Ok(vec![
+        Arc::new(Int32Array::from(content)),
+        Arc::new(StringArray::from(paths)),
+        Arc::new(Int64Array::from(lengths)),
+        Arc::new(Int32Array::from(spec_ids)),
+        Arc::new(Int64Array::from(snapshot_ids)),
+        Arc::new(Int32Array::from(added_data)),
+        Arc::new(Int32Array::from(existing_data)),
+        Arc::new(Int32Array::from(deleted_data)),
+        Arc::new(Int32Array::from(added_deletes)),
+        Arc::new(Int32Array::from(existing_deletes)),
+        Arc::new(Int32Array::from(deleted_deletes)),
+        summaries,
+    ])
+}
+
+fn data_count(manifest: &ManifestFile, count: Option<i32>, all_snapshots: bool) -> Option<i32> {
+    match &manifest.content {
+        ManifestContentType::Data if all_snapshots => count,
+        ManifestContentType::Data => Some(count.unwrap_or(0)),
+        ManifestContentType::Deletes => Some(0),
+    }
+}
+
+fn delete_count(manifest: &ManifestFile, count: Option<i32>) -> i32 {
+    match &manifest.content {
+        ManifestContentType::Data => 0,
+        ManifestContentType::Deletes => count.unwrap_or(0),
+    }
+}
+
+fn partition_summaries_array(
+    metadata: &TableMetadata,
+    manifests: &[&ManifestFile],
+    all_snapshots: bool,
+) -> Result<ArrayRef> {
     let summary_fields = partition_summary_fields();
     let mut summaries = ListBuilder::new(StructBuilder::from_fields(
         summary_fields.clone(),
@@ -189,21 +304,7 @@ fn manifest_columns(
             append_partition_summaries(&mut summaries, metadata, manifest, all_snapshots)?;
         }
     }
-
-    Ok(vec![
-        Arc::new(Int32Array::from(content)),
-        Arc::new(datafusion::arrow::array::StringArray::from(paths)),
-        Arc::new(Int64Array::from(lengths)),
-        Arc::new(Int32Array::from(spec_ids)),
-        Arc::new(Int64Array::from(snapshot_ids)),
-        Arc::new(Int32Array::from(added_data)),
-        Arc::new(Int32Array::from(existing_data)),
-        Arc::new(Int32Array::from(deleted_data)),
-        Arc::new(Int32Array::from(added_deletes)),
-        Arc::new(Int32Array::from(existing_deletes)),
-        Arc::new(Int32Array::from(deleted_deletes)),
-        Arc::new(summaries.finish()),
-    ])
+    Ok(Arc::new(summaries.finish()))
 }
 
 fn partition_summary_fields() -> Fields {

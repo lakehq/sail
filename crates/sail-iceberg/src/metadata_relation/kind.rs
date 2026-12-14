@@ -255,10 +255,9 @@ impl IcebergMetadataRelationType {
             Self::Refs => refs::batch(table.metadata()),
             Self::Snapshots => snapshots::batch(table.metadata()),
             Self::Manifests => manifests::batch(table, single_snapshot).await,
-            Self::AllManifests => manifests::all_manifests_batch(table).await,
             Self::Partitions => partitions::batch(table, single_snapshot).await,
             other => Err(datafusion::common::DataFusionError::Internal(format!(
-                "{} requires a manifest entry scan",
+                "{} requires a streaming metadata scan",
                 other.name()
             ))),
         }

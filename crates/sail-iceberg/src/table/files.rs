@@ -141,23 +141,6 @@ pub(crate) async fn scan_manifests_with_budget(
     Ok(manifests)
 }
 
-/// Manifest-list descriptors across all retained snapshots together with each referencing snapshot ID.
-pub(crate) async fn scan_all_snapshot_manifests(
-    store: &StoreContext,
-    metadata: &TableMetadata,
-) -> Result<Vec<(i64, ManifestFile)>> {
-    let mut input = ManifestReadBudget::new(u64::MAX, usize::MAX);
-    let mut results = vec![];
-    for snapshot in &metadata.snapshots {
-        let snapshot_id = snapshot.snapshot_id();
-        let list = load_snapshot_manifest_list_with_budget(store, snapshot, &mut input).await?;
-        for manifest in list.into_entries() {
-            results.push((snapshot_id, manifest));
-        }
-    }
-    Ok(results)
-}
-
 /// Read entries without losing status or lineage when constructing a live-file view.
 pub(crate) async fn manifest_entries(
     store: &StoreContext,
