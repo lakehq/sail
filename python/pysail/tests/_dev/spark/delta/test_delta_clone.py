@@ -1469,3 +1469,34 @@ def test_clone_preserves_existing_deletion_vectors_when_dv_disabled(spark, tmp_p
         assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 3, 5]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {source}")
+
+
+def test_clone_protocol_overrides_do_not_downgrade_existing_protocol(spark, tmp_path):
+    source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
+    spark.sql(f"CREATE TABLE {source} (id INT) USING DELTA")
+    spark.sql(f"INSERT INTO {source} VALUES (1)")
+    # Rewrite source commit 0 protocol to a valid 3/7 table-features protocol with only legacy-equivalent features.
+    commit0 = tmp_path / "source" / "_delta_log" / "00000000000000000000.json"
+    lines = []
+    for line in commit0.read_text().splitlines():
+        action = json.loads(line)
+        if "protocol" in action:
+            action["protocol"] = {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": [],
+                "writerFeatures": ["appendOnly", "invariants"],
+            }
+        lines.append(json.dumps(action))
+    commit0.write_text("\n".join(lines) + "\n")
+    assert _effective(tmp_path / "source", "protocol")["minReaderVersion"] == 3
+    assert _effective(tmp_path / "source", "protocol")["minWriterVersion"] == 7
+
+    spark.sql(
+        f"CREATE TABLE {dest} SHALLOW CLONE {source} "
+        "TBLPROPERTIES ('delta.minReaderVersion' = '1', 'delta.minWriterVersion' = '2')"
+    )
+    protocol = _effective(tmp_path / "dest", "protocol")
+    assert protocol["minReaderVersion"] == 3
+    assert protocol["minWriterVersion"] == 7
+    assert [r.id for r in spark.table(dest).collect()] == [1]

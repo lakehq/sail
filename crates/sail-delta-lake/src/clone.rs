@@ -608,7 +608,7 @@ pub(crate) async fn prepare(
         let (upgraded, _) =
             protocol_for_existing_table(&base_protocol, &metadata).map_err(external)?;
         metadata = strip_protocol_properties(metadata);
-        upgraded
+        base_protocol.merge_upgrade_requirements(&upgraded)
     } else {
         base_protocol
     };
