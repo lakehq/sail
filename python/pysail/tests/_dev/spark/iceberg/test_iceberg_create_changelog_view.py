@@ -351,52 +351,49 @@ def test_create_changelog_view_skips_replace_snapshots(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
-def test_create_changelog_view_timestamp_options(spark, tmp_path):
-    table_name = "changelog_timestamps"
-    location = (tmp_path / table_name).as_uri()
-    spark.sql(
-        f"""
-        CREATE TABLE {table_name} (id BIGINT)
-        USING ICEBERG
-        LOCATION '{escape_sql_string_literal(location)}'
-        """
-    )
-    try:
-        spark.sql(f"INSERT INTO {table_name} VALUES (1)")  # noqa: S608
-        spark.sql(f"INSERT INTO {table_name} VALUES (2)")  # noqa: S608
-        spark.sql(f"INSERT INTO {table_name} VALUES (3)")  # noqa: S608
+def test_create_changelog_view_timestamp_options(spark, iceberg_snapshot_history):
+    table, _, snapshots = iceberg_snapshot_history
+    t1, t2, t3 = (snapshot["timestamp-ms"] for snapshot in snapshots)
+    s1, s2, s3 = (snapshot["snapshot-id"] for snapshot in snapshots)
 
-        snaps = _snapshots(spark, table_name)
-        t2_ms = int(snaps[1].committed_at.timestamp() * 1000)
-        t3_ms = int(snaps[2].committed_at.timestamp() * 1000)
-
+    def changes(options):
+        entries = ", ".join(f"'{key}', '{value}'" for key, value in options.items())
         spark.sql(
-            f"""
-            CALL system.create_changelog_view(
-              table => '{table_name}',
-              changelog_view => 'ts_view',
-              options => map('start-timestamp', '{t2_ms}', 'end-timestamp', '{t3_ms}')
-            )
-            """
+            f"CALL system.create_changelog_view(table => '{table}', changelog_view => 'ts_view', "
+            f"options => map({entries}))"
         ).collect()
-        rows = spark.sql("SELECT id, _change_type FROM ts_view ORDER BY id").collect()
-        ids = [r.id for r in rows]
-        assert 2 in ids
-        assert 3 in ids
+        return spark.sql(
+            "SELECT id, _change_type, _change_ordinal, _commit_snapshot_id FROM ts_view ORDER BY id"
+        ).collect()
 
-        # Date-only YYYY-MM-DD timestamp option parses as midnight UTC.
-        spark.sql(
-            f"""
-            CALL system.create_changelog_view(
-              table => '{table_name}',
-              changelog_view => 'date_only_ts_view',
-              options => map('start-timestamp', '2000-01-01')
-            )
-            """
-        ).collect()
-        assert [r.id for r in spark.sql("SELECT id FROM date_only_ts_view ORDER BY id").collect()] == [1, 2, 3]
-    finally:
-        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    # Spark 3.5 and 4.1 + Iceberg 1.12.0 use (start, end] for changelogs.
+    second = [(2, "INSERT", 0, s2)]
+    assert changes({"start-timestamp": t1, "end-timestamp": t2}) == second
+    assert changes({"start-timestamp": t2 - 1, "end-snapshot-id": s2}) == second
+    assert changes({"start-snapshot-id": s1, "end-timestamp": t2}) == second
+    assert changes({"start-timestamp": t2}) == [(3, "INSERT", 0, s3)]
+    assert changes({"start-timestamp": t1, "end-timestamp": t2 - 1}) == []
+    assert changes({"end-timestamp": t1 - 1}) == []
+    assert changes({"start-timestamp": t3 + 1}) == []
+
+    for options, error in [
+        ({"start-timestamp": t2, "end-timestamp": t2}, "Invalid timestamp range"),
+        ({"start-timestamp": t3, "end-timestamp": t2}, "Invalid timestamp range"),
+        ({"start-timestamp": t3}, "parent ancestor"),
+        ({"end-timestamp": t2, "end-snapshot-id": s2}, "Cannot specify both"),
+        ({"start-timestamp": t1, "end-snapshot-id": -10}, "Cannot find snapshot with ID -10"),
+        ({"start-timestamp": t1, "as-of-timestamp": t2}, "Cannot use snapshot selector"),
+        ({"timestampAsOf": "2000-01-01 00:00:00"}, "Cannot use snapshot selector"),
+    ]:
+        with pytest.raises(Exception, match=error):
+            changes(options)
+
+    # Sail also accepts dates as midnight UTC.
+    assert changes({"start-timestamp": "2000-01-01"}) == [
+        (1, "INSERT", 0, s1),
+        (2, "INSERT", 1, s2),
+        (3, "INSERT", 2, s3),
+    ]
 
 
 def test_create_changelog_view_validation_errors(spark, tmp_path):
