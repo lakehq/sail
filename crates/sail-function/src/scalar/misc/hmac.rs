@@ -81,6 +81,9 @@ impl ScalarUDFImpl for Hmac {
             ))));
         }
 
+        // Spark implicitly casts the algorithm argument to a string.
+        args[2] = args[2].cast_to(&DataType::Utf8, None)?;
+
         // If all arguments are scalar, the result is a scalar.
         let is_scalar = args
             .iter()

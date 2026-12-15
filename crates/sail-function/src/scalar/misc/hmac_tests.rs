@@ -366,3 +366,32 @@ fn hmac_return_field_is_nullable_binary() -> Result<()> {
     assert!(field.is_nullable());
     Ok(())
 }
+
+#[test]
+fn hmac_accepts_binary_algorithm() -> Result<()> {
+    // The algorithm is supplied as a Binary scalar holding the bytes "SHA-256".
+    // It must produce the same digest as the 2-argument default form.
+    let result = invoke(vec![
+        ColumnarValue::Scalar(ScalarValue::Utf8(Some("key".to_string()))),
+        ColumnarValue::Scalar(ScalarValue::Utf8(Some("message".to_string()))),
+        ColumnarValue::Scalar(ScalarValue::Binary(Some(b"SHA-256".to_vec()))),
+    ])?;
+    assert!(matches!(result, ColumnarValue::Scalar(_)));
+    assert_eq!(scalar_bytes(result), Some(decode_hex(SHA256)));
+    Ok(())
+}
+
+#[test]
+fn hmac_null_non_string_algorithm_returns_null() -> Result<()> {
+    // A NULL non-string algorithm (Int32) must produce a NULL result, not an error.
+    let result = invoke(vec![
+        ColumnarValue::Scalar(ScalarValue::Utf8(Some("key".to_string()))),
+        ColumnarValue::Scalar(ScalarValue::Utf8(Some("message".to_string()))),
+        ColumnarValue::Scalar(ScalarValue::Int32(None)),
+    ])?;
+    assert!(
+        matches!(result, ColumnarValue::Scalar(s) if s.is_null()),
+        "NULL non-string algorithm should produce NULL result, not an error"
+    );
+    Ok(())
+}
