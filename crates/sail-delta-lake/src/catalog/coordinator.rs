@@ -35,8 +35,8 @@ use crate::snapshot::{
     DeltaSnapshotConfig, catalog_managed_commit_path, catalog_managed_commit_version,
 };
 use crate::spec::{
-    CommitAction, DeltaError, DeltaOperation, DeltaResult, Metadata, Protocol, TableProperties,
-    commit_path,
+    CommitAction, DeltaError, DeltaOperation, DeltaResult, DomainMetadata, Metadata,
+    TableProperties, commit_path,
 };
 use crate::table::{DeltaSnapshot, load_catalog_managed_commits};
 use crate::transaction::{
@@ -114,12 +114,8 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         latest_backfilled_version: Option<i64>,
     ) -> Result<StagedCommitOutcome> {
         let manager = self.context.extension::<CatalogManager>()?;
-        let mut commit = delta_catalog_managed_commit(
-            table,
-            (base.metadata(), base.protocol()),
-            staged,
-            latest_backfilled_version,
-        );
+        let mut commit =
+            delta_catalog_managed_commit(table, base, staged, latest_backfilled_version);
         let mut resends = 0;
         let mut outcome_unknown = false;
         let mut published_ratified_commits = false;
@@ -1217,7 +1213,7 @@ async fn delete_staged_commit(log_store: &LogStoreRef, staged: &CatalogManagedSt
 
 fn delta_catalog_managed_commit(
     table: &DeltaCatalogManagedTable,
-    base: (&Metadata, &Protocol),
+    base: &DeltaSnapshot,
     staged: &CatalogManagedStagedCommit,
     latest_backfilled_version: Option<i64>,
 ) -> DeltaCatalogCommit {
@@ -1240,24 +1236,34 @@ fn delta_catalog_managed_commit(
 /// the staged commit. The metadata action and the protocol action come with the metadata
 /// and the protocol of the base snapshot.
 fn delta_commit_actions(
-    base: (&Metadata, &Protocol),
+    base: &DeltaSnapshot,
     staged: &CatalogManagedStagedCommit,
 ) -> DeltaCommitActions {
-    let metadata = staged.metadata.as_ref();
-    let protocol = staged.protocol.as_ref();
+    let changes_definition = staged.metadata.is_some()
+        || staged.protocol.is_some()
+        || !staged.domain_metadata.is_empty();
+    let domain_info = |action: &DomainMetadata| DeltaDomainMetadataInfo {
+        domain: action.domain.clone(),
+        configuration: action.configuration.clone(),
+        removed: action.removed,
+    };
     DeltaCommitActions {
-        metadata: metadata.map(delta_metadata_info),
-        base_metadata: metadata.map(|_| delta_metadata_info(base.0)),
-        protocol: protocol.map(delta_protocol_info),
-        base_protocol: protocol.map(|_| delta_protocol_info(base.1)),
-        domain_metadata: staged
-            .domain_metadata
+        metadata: staged.metadata.as_ref().map(delta_metadata_info),
+        base_metadata: changes_definition.then(|| delta_metadata_info(base.metadata())),
+        protocol: staged.protocol.as_ref().map(delta_protocol_info),
+        base_protocol: changes_definition.then(|| delta_protocol_info(base.protocol())),
+        domain_metadata: staged.domain_metadata.iter().map(domain_info).collect(),
+        base_domain_metadata: if changes_definition {
+            [
+                crate::spec::CLUSTERING_DOMAIN_NAME,
+                crate::spec::ROW_TRACKING_DOMAIN_NAME,
+            ]
             .iter()
-            .map(|action| DeltaDomainMetadataInfo {
-                domain: action.domain.clone(),
-                configuration: action.configuration.clone(),
-                removed: action.removed,
-            })
-            .collect(),
+            .filter_map(|name| base.domain_metadata().get(*name))
+            .map(domain_info)
+            .collect()
+        } else {
+            vec![]
+        },
     }
 }
