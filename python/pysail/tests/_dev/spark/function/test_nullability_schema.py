@@ -17,10 +17,7 @@ Divergences (Sail declares `nullable` differently from Spark) are marked
 
 NOTE — this file is a representative sample, not exhaustive. The DataFrame-API
 path and the SQL path are NOT equivalent: some divergences only show up via SQL
-constant-folding. For example `bround` on a decimal is tagged `@sail-bug` in the
-SQL suite (the folded `SELECT bround(2.5, 0)` path) yet matches Spark through the
-DataFrame API (both column and `F.lit`) — so it passes here. `round` diverges on
-both paths, which is why it stays a bug. A full DataFrame-API sweep across all
+constant-folding. `round` diverges on both paths, which is why it stays a bug. A full DataFrame-API sweep across all
 functions is a worthwhile follow-up: it is the path real PySpark code takes, and
 it catches (and clears) different cases than the SQL sweep.
 """

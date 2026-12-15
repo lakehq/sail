@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, as_primitive_array};
 use datafusion::arrow::compute::binary;
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, Float32Type, Float64Type, Int32Type, Int64Type,
+    DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int32Type, Int64Type,
 };
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::{
@@ -13,8 +14,10 @@ use datafusion_expr::{
 };
 
 use crate::error::{
-    invalid_arg_count_exec_err, unsupported_data_type_exec_err, unsupported_data_types_exec_err,
+    generic_exec_err, invalid_arg_count_exec_err, unsupported_data_type_exec_err,
+    unsupported_data_types_exec_err,
 };
+use crate::scalar::math::utils::decimal::round_decimal_base;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct BRound {
@@ -68,10 +71,22 @@ impl ScalarUDFImpl for BRound {
         }
         let t = &arg_types[0];
         let data_type = match t {
-            DataType::Float64
-            | DataType::Float32
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _) => DataType::Float64,
+            DataType::Decimal128(precision, scale) => {
+                let target_scale = match args.scalar_arguments.get(1) {
+                    None => 0,
+                    Some(Some(ScalarValue::Int32(value))) => value.unwrap_or(0),
+                    Some(_) => {
+                        return Err(generic_exec_err(
+                            "spark_bround",
+                            "Target scale must be Integer literal",
+                        ));
+                    }
+                };
+                let (precision, scale) =
+                    round_decimal_base(*precision as i32, *scale as i32, target_scale, true);
+                DataType::Decimal128(precision, scale)
+            }
+            DataType::Float64 | DataType::Float32 | DataType::Decimal256(_, _) => DataType::Float64,
             DataType::Int32 => DataType::Int32,
             DataType::Int64 => DataType::Int64,
             _ => {
@@ -86,7 +101,9 @@ impl ScalarUDFImpl for BRound {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
+        let ScalarFunctionArgs {
+            args, return_field, ..
+        } = args;
         let args: Vec<ColumnarValue> = match args.len() {
             1 => vec![
                 args[0].clone(),
@@ -108,17 +125,6 @@ impl ScalarUDFImpl for BRound {
                 args.len(),
             ));
         };
-        if let (
-            ColumnarValue::Scalar(ScalarValue::Decimal128(Some(val), _, scale)),
-            ColumnarValue::Scalar(ScalarValue::Int32(Some(d))),
-        ) = (x, d)
-        {
-            let float_val = *val as f64 / 10f64.powi(*scale as i32);
-            let scale = 10f64.powi(*d);
-            let rounded = (float_val * scale).round() / scale;
-            return Ok(ColumnarValue::Scalar(ScalarValue::Float64(Some(rounded))));
-        }
-
         let len = match (x, d) {
             (ColumnarValue::Array(arr), _) => arr.len(),
             (_, ColumnarValue::Array(arr)) => arr.len(),
@@ -175,12 +181,17 @@ impl ScalarUDFImpl for BRound {
                 Ok(ColumnarValue::Array(Arc::new(result)))
             }
 
-            // fallback
-            (DataType::Decimal128(_, _), DataType::Int32) => Err(unsupported_data_types_exec_err(
-                "spark_bround",
-                "vectorized Decimal128",
-                &[x_array.data_type().clone(), d_array.data_type().clone()],
-            )),
+            (DataType::Decimal128(_, scale), DataType::Int32) => {
+                let scale = *scale;
+                let x = as_primitive_array::<Decimal128Type>(&x_array);
+                let d = as_primitive_array::<Int32Type>(&d_array);
+                let result =
+                    binary::<Decimal128Type, Int32Type, _, Decimal128Type>(x, d, |x, s| {
+                        spark_bround_decimal(x, scale, s)
+                    })?
+                    .with_data_type(return_field.data_type().clone());
+                Ok(ColumnarValue::Array(Arc::new(result)))
+            }
 
             (dt_x, dt_d) => Err(unsupported_data_types_exec_err(
                 "spark_bround",
@@ -296,6 +307,28 @@ fn spark_bround_f64(x: f64, scale: i32) -> f64 {
     rounded / factor
 }
 
+fn spark_bround_decimal(value: i128, scale: i8, target_scale: i32) -> i128 {
+    let digits = scale as i32 - target_scale;
+    if digits <= 0 {
+        return value;
+    }
+    let Some(divisor) = 10_i128.checked_pow(digits as u32) else {
+        return 0;
+    };
+    let quotient = value / divisor;
+    let remainder = (value % divisor).abs();
+    let rounded = match remainder.cmp(&(divisor - remainder)) {
+        Ordering::Greater => quotient + value.signum(),
+        Ordering::Equal if quotient % 2 != 0 => quotient + value.signum(),
+        _ => quotient,
+    };
+    if target_scale < 0 {
+        rounded * 10_i128.pow(-target_scale as u32)
+    } else {
+        rounded
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{AsArray, Float64Array, Int32Array};
@@ -357,6 +390,23 @@ mod tests {
         assert_eq!(spark_bround_f64(35.0, -1), 40.0);
         assert_eq!(spark_bround_f64(-25.0, -1), -20.0);
         assert_eq!(spark_bround_f64(-35.0, -1), -40.0);
+    }
+    #[test]
+    fn test_bround_decimal() {
+        assert_eq!(spark_bround_decimal(25, 1, 0), 2);
+        assert_eq!(spark_bround_decimal(35, 1, 0), 4);
+        assert_eq!(spark_bround_decimal(-25, 1, 0), -2);
+        assert_eq!(spark_bround_decimal(-35, 1, 0), -4);
+        assert_eq!(spark_bround_decimal(225, 2, 1), 22);
+        assert_eq!(spark_bround_decimal(125, 3, 2), 12);
+        assert_eq!(spark_bround_decimal(126, 3, 2), 13);
+        assert_eq!(spark_bround_decimal(-5, 1, 0), 0);
+        assert_eq!(spark_bround_decimal(-6, 1, 0), -1);
+        assert_eq!(spark_bround_decimal(25, 1, 3), 25);
+        assert_eq!(spark_bround_decimal(25, 0, -1), 20);
+        assert_eq!(spark_bround_decimal(35, 0, -1), 40);
+        assert_eq!(spark_bround_decimal(250, 1, -1), 20);
+        assert_eq!(spark_bround_decimal(i128::MAX / 10, 0, -40), 0);
     }
     #[test]
     fn test_bround_no_tie() {

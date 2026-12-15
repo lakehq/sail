@@ -59,6 +59,47 @@ Feature: bround comprehensive tests
         | bround INT 35 scale -1    | 35 | INT    | 40     |
         | bround BIGINT 25 scale -1 | 25 | BIGINT | 20     |
 
+  Rule: Decimal tie-to-even keeps an adjusted DECIMAL
+
+    Scenario Outline: Decimal: <case>
+      When query
+        """
+        SELECT bround(<v>, <scale>) AS result, typeof(bround(<v>, <scale>)) AS type
+        """
+      Then query result
+        | result   | type   |
+        | <result> | <type> |
+
+      Examples:
+        | case                                | v                            | scale | result | type          |
+        | bround DECIMAL 2.5 scale 0          | 2.5                          | 0     | 2      | decimal(2,0)  |
+        | bround DECIMAL 3.5 scale 0          | 3.5                          | 0     | 4      | decimal(2,0)  |
+        | bround DECIMAL -2.5 scale 0         | -2.5                         | 0     | -2     | decimal(2,0)  |
+        | bround DECIMAL 2.25 scale 1         | 2.25                         | 1     | 2.2    | decimal(3,1)  |
+        | bround DECIMAL 0.125 scale 2        | 0.125                        | 2     | 0.12   | decimal(3,2)  |
+        | bround DECIMAL 0.135 scale 2        | 0.135                        | 2     | 0.14   | decimal(3,2)  |
+        | bround DECIMAL scale above input    | 2.5                          | 3     | 2.5    | decimal(3,1)  |
+        | bround DECIMAL 25 scale -1          | CAST(25 AS DECIMAL(5,0))     | -1    | 20     | decimal(6,0)  |
+        | bround DECIMAL 35 scale -1          | CAST(35 AS DECIMAL(5,0))     | -1    | 40     | decimal(6,0)  |
+
+    Scenario: bround DECIMAL column with NULL mix
+      When query
+        """
+        SELECT bround(v, 2) AS result
+        FROM VALUES
+          (CAST(1.125 AS DECIMAL(10,3))),
+          (CAST(NULL AS DECIMAL(10,3))),
+          (CAST(1.135 AS DECIMAL(10,3))),
+          (CAST(-1.125 AS DECIMAL(10,3)))
+        AS t(v)
+        """
+      Then query result ordered
+        | result |
+        | 1.12   |
+        | NULL   |
+        | 1.14   |
+        | -1.12  |
+
   Rule: NULL propagation
 
     Scenario: bround NULL DOUBLE value
@@ -251,7 +292,6 @@ Feature: bround comprehensive tests
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null numeric literal is nullable (inherently nullable in Spark)
       When query
         """
@@ -298,7 +338,7 @@ Feature: bround comprehensive tests
     # runtime type check is debug-only (datafusion-expr/src/udf.rs:277).
     #
     # Two DIFFERENT Sail bugs are recorded below, despite the shared Rule:
-    #   - FLOAT and DECIMAL: the type is declared wrong (`Float64`, spark_bround.rs:69-72).
+    #   - FLOAT: the type is declared wrong (`Float64`, spark_bround.rs:69-72).
     #   - TINYINT and SMALLINT: the input is REJECTED outright — `Int8`/`Int16` have no arm in
     #     `return_field_from_args` and fall through to `unsupported_data_type_exec_err`. The
     #     `coerce_types` that would widen them (spark_bround.rs:191) is dead code, because the
@@ -318,7 +358,6 @@ Feature: bround comprehensive tests
          |-- result: float (nullable = true)
         """
 
-    @sail-bug
     Scenario: a DECIMAL input keeps an adjusted DECIMAL
       When query
         """
