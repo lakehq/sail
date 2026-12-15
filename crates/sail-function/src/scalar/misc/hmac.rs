@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryBuilder, LargeBinaryArray, LargeStringArray, StringArray,
+    Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, LargeBinaryArray,
+    LargeStringArray, StringArray, StringViewArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::{
@@ -137,24 +138,22 @@ fn normalize_algorithm_name(algorithm: &str) -> Option<&'static str> {
 /// or an unsupported algorithm name is an error.
 fn compute_hmac(arrays: &[ArrayRef]) -> Result<ArrayRef> {
     // arrays[0] = key, arrays[1] = message, arrays[2] = algorithm.
-    let key_values = binary_row_values(&arrays[0])?;
-    let message_values = binary_row_values(&arrays[1])?;
-    let algorithm_values = algorithm_row_values(&arrays[2])?;
+    let keys = BytesColumn::try_new(&arrays[0])?;
+    let messages = BytesColumn::try_new(&arrays[1])?;
+    let algorithms = StrColumn::try_new(&arrays[2])?;
 
-    let mut result_values: Vec<Option<Vec<u8>>> = Vec::with_capacity(key_values.len());
-
-    for i in 0..key_values.len() {
-        // 1. Check for NULLs first: if any input is NULL, result is NULL.
-        if key_values[i].is_none() || message_values[i].is_none() || algorithm_values[i].is_none() {
-            result_values.push(None);
+    let mut builder = BinaryBuilder::with_capacity(keys.len(), keys.len() * 32);
+    for i in 0..keys.len() {
+        // 1. A NULL key, message or algorithm yields a NULL result. This is
+        // checked before the algorithm is validated.
+        let (Some(key), Some(message), Some(raw_algorithm)) =
+            (keys.value(i), messages.value(i), algorithms.value(i))
+        else {
+            builder.append_null();
             continue;
-        }
+        };
 
         // 2. Normalize the algorithm name (case-insensitive, accept aliases).
-        let raw_algorithm = match algorithm_values[i].as_deref() {
-            Some(s) => s,
-            None => unreachable!("algorithm value must be non-None at this point"),
-        };
         let algorithm = match normalize_algorithm_name(raw_algorithm) {
             Some(canonical) => canonical,
             None => {
@@ -164,215 +163,126 @@ fn compute_hmac(arrays: &[ArrayRef]) -> Result<ArrayRef> {
             }
         };
 
-        // 3. The canonical algorithm is guaranteed supported by normalize_algorithm_name.
-
-        // 4. Reject empty non-NULL keys.
-        let key = match key_values[i].as_deref() {
-            Some(s) => s,
-            None => unreachable!("key value must be non-None at this point"),
-        };
+        // 3. Reject empty non-NULL keys.
         if key.is_empty() {
             return Err(DataFusionError::Plan("hmac: empty key".to_string()));
         }
 
-        // 5. Compute HMAC for valid (non-NULL) inputs.
-        let message = match message_values[i].as_deref() {
-            Some(s) => s,
-            None => unreachable!("message value must be non-None at this point"),
-        };
-        let result_bytes = hmac_compute(key, message, algorithm)?;
-        result_values.push(Some(result_bytes));
+        // 4. Compute HMAC for valid (non-NULL) inputs.
+        builder.append_value(hmac_compute(key, message, algorithm)?);
     }
 
-    // Build a BinaryArray from the result values.
-    let mut builder = BinaryBuilder::new();
-    for value in result_values {
-        match value {
-            Some(bytes) => builder.append_value(bytes),
-            None => builder.append_null(),
+    Ok(Arc::new(builder.finish()))
+}
+
+/// Borrowed per-row view over a string or binary column.
+///
+/// The variants hold references into the Arrow arrays, so reading a value
+/// never copies the underlying bytes.
+enum BytesColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Binary(&'a BinaryArray),
+    LargeBinary(&'a LargeBinaryArray),
+    BinaryView(&'a BinaryViewArray),
+    Null(usize),
+}
+
+impl<'a> BytesColumn<'a> {
+    /// The array may hold strings, binaries, large strings/binaries, or nulls.
+    /// Any other value type is an error.
+    fn try_new(arr: &'a ArrayRef) -> Result<Self> {
+        // Keep the dispatch order of the previous `binary_row_values` helper.
+        if let Ok(a) = as_string_array(arr) {
+            return Ok(Self::Utf8(a));
+        }
+        if let Ok(a) = as_string_view_array(arr) {
+            return Ok(Self::Utf8View(a));
+        }
+        if let Ok(a) = as_binary_array(arr) {
+            return Ok(Self::Binary(a));
+        }
+        if let Ok(a) = as_large_string_array(arr) {
+            return Ok(Self::LargeUtf8(a));
+        }
+        if let Ok(a) = as_large_binary_array(arr) {
+            return Ok(Self::LargeBinary(a));
+        }
+        if let Ok(a) = as_binary_view_array(arr) {
+            return Ok(Self::BinaryView(a));
+        }
+        // Null arrays (e.g., produced by broadcasting a NULL scalar) are all null.
+        if as_null_array(arr).is_ok() {
+            return Ok(Self::Null(arr.len()));
+        }
+        Err(DataFusionError::Plan(
+            "hmac: key and message must be string or binary values".to_string(),
+        ))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Utf8(a) => a.len(),
+            Self::LargeUtf8(a) => a.len(),
+            Self::Utf8View(a) => a.len(),
+            Self::Binary(a) => a.len(),
+            Self::LargeBinary(a) => a.len(),
+            Self::BinaryView(a) => a.len(),
+            Self::Null(len) => *len,
         }
     }
-    let output = builder.finish();
-    Ok(Arc::new(output))
+
+    fn value(&self, i: usize) -> Option<&[u8]> {
+        match self {
+            Self::Utf8(a) => (!a.is_null(i)).then(|| a.value(i).as_bytes()),
+            Self::LargeUtf8(a) => (!a.is_null(i)).then(|| a.value(i).as_bytes()),
+            Self::Utf8View(a) => (!a.is_null(i)).then(|| a.value(i).as_bytes()),
+            Self::Binary(a) => (!a.is_null(i)).then(|| a.value(i)),
+            Self::LargeBinary(a) => (!a.is_null(i)).then(|| a.value(i)),
+            Self::BinaryView(a) => (!a.is_null(i)).then(|| a.value(i)),
+            Self::Null(_) => None,
+        }
+    }
 }
 
-/// Extracts the key/message bytes for each row.
-///
-/// The array may hold strings (converted to their UTF-8 bytes), binaries,
-/// large binaries, or nulls. Any other value type is an error.
-fn binary_row_values(arr: &ArrayRef) -> Result<Vec<Option<Vec<u8>>>> {
-    if let Ok(a) = as_string_array(arr) {
-        return Ok(string_array_to_binary_values(a));
-    }
-    if let Ok(a) = as_string_view_array(arr) {
-        return Ok(string_view_array_to_binary_values(a));
-    }
-    if let Ok(a) = as_binary_array(arr) {
-        return Ok(binary_array_to_binary_values(a));
-    }
-    if let Ok(a) = as_large_string_array(arr) {
-        return Ok(large_string_array_to_binary_values(a));
-    }
-    if let Ok(a) = as_large_binary_array(arr) {
-        return Ok(large_binary_array_to_binary_values(a));
-    }
-    if let Ok(a) = as_binary_view_array(arr) {
-        return Ok(binary_view_array_to_binary_values(a));
-    }
-    // Null arrays (e.g., produced by broadcasting a NULL scalar) are all null.
-    if as_null_array(arr).is_ok() {
-        let values: Vec<Option<Vec<u8>>> = (0..arr.len()).map(|_| None).collect();
-        return Ok(values);
-    }
-    Err(DataFusionError::Plan(
-        "hmac: key and message must be string or binary values".to_string(),
-    ))
+/// Borrowed per-row view over a string column holding algorithm names.
+enum StrColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Null,
 }
 
-/// Converts the values of a `StringArray` into per-row binary values.
-fn string_array_to_binary_values(a: &StringArray) -> Vec<Option<Vec<u8>>> {
-    (0..a.len())
-        .map(|i| {
-            if a.is_null(i) {
-                None
-            } else {
-                Some(a.value(i).as_bytes().to_vec())
-            }
-        })
-        .collect()
-}
-
-/// Converts the values of a `BinaryArray` into per-row binary values.
-fn binary_array_to_binary_values(a: &BinaryArray) -> Vec<Option<Vec<u8>>> {
-    (0..a.len())
-        .map(|i| {
-            if a.is_null(i) {
-                None
-            } else {
-                Some(a.value(i).to_vec())
-            }
-        })
-        .collect()
-}
-
-/// Converts the values of a `LargeStringArray` into per-row binary values.
-fn large_string_array_to_binary_values(a: &LargeStringArray) -> Vec<Option<Vec<u8>>> {
-    (0..a.len())
-        .map(|i| {
-            if a.is_null(i) {
-                None
-            } else {
-                Some(a.value(i).as_bytes().to_vec())
-            }
-        })
-        .collect()
-}
-
-/// Converts the values of a `LargeBinaryArray` into per-row binary values.
-fn large_binary_array_to_binary_values(a: &LargeBinaryArray) -> Vec<Option<Vec<u8>>> {
-    (0..a.len())
-        .map(|i| {
-            if a.is_null(i) {
-                None
-            } else {
-                Some(a.value(i).to_vec())
-            }
-        })
-        .collect()
-}
-
-/// Converts the values of a `BinaryViewArray` into per-row binary values.
-fn binary_view_array_to_binary_values(
-    a: &datafusion::arrow::array::BinaryViewArray,
-) -> Vec<Option<Vec<u8>>> {
-    (0..a.len())
-        .map(|i| {
-            if a.is_null(i) {
-                None
-            } else {
-                Some(a.value(i).to_vec())
-            }
-        })
-        .collect()
-}
-
-/// Converts the values of a `StringViewArray` into per-row binary values.
-fn string_view_array_to_binary_values(
-    a: &datafusion::arrow::array::StringViewArray,
-) -> Vec<Option<Vec<u8>>> {
-    (0..a.len())
-        .map(|i| {
-            if a.is_null(i) {
-                None
-            } else {
-                Some(a.value(i).as_bytes().to_vec())
-            }
-        })
-        .collect()
-}
-
-/// Extracts the algorithm name for each row.
-///
-/// The array may hold strings or nulls. Any other value type is an error.
-fn algorithm_row_values(arr: &ArrayRef) -> Result<Vec<Option<String>>> {
-    if let Ok(a) = as_string_array(arr) {
-        return Ok(string_array_to_algorithm_names(a));
+impl<'a> StrColumn<'a> {
+    /// The array may hold strings or nulls. Any other value type is an error.
+    fn try_new(arr: &'a ArrayRef) -> Result<Self> {
+        if let Ok(a) = as_string_array(arr) {
+            return Ok(Self::Utf8(a));
+        }
+        if let Ok(a) = as_string_view_array(arr) {
+            return Ok(Self::Utf8View(a));
+        }
+        if let Ok(a) = as_large_string_array(arr) {
+            return Ok(Self::LargeUtf8(a));
+        }
+        // Null arrays (e.g., produced by broadcasting a NULL scalar) are all null.
+        if as_null_array(arr).is_ok() {
+            return Ok(Self::Null);
+        }
+        Err(DataFusionError::Plan(
+            "hmac: algorithm must be a string".to_string(),
+        ))
     }
-    if let Ok(a) = as_string_view_array(arr) {
-        return Ok(string_view_array_to_algorithm_names(a));
-    }
-    if let Ok(a) = as_large_string_array(arr) {
-        return Ok(large_string_array_to_algorithm_names(a));
-    }
-    // Null arrays (e.g., produced by broadcasting a NULL scalar) are all null.
-    if as_null_array(arr).is_ok() {
-        let values: Vec<Option<String>> = (0..arr.len()).map(|_| None).collect();
-        return Ok(values);
-    }
-    Err(DataFusionError::Plan(
-        "hmac: algorithm must be a string".to_string(),
-    ))
-}
 
-/// Converts the values of a `StringArray` into per-row algorithm names.
-fn string_array_to_algorithm_names(a: &StringArray) -> Vec<Option<String>> {
-    (0..a.len())
-        .map(|i| {
-            if a.is_null(i) {
-                None
-            } else {
-                Some(a.value(i).to_string())
-            }
-        })
-        .collect()
-}
-
-/// Converts the values of a `LargeStringArray` into per-row algorithm names.
-fn large_string_array_to_algorithm_names(a: &LargeStringArray) -> Vec<Option<String>> {
-    (0..a.len())
-        .map(|i| {
-            if a.is_null(i) {
-                None
-            } else {
-                Some(a.value(i).to_string())
-            }
-        })
-        .collect()
-}
-
-/// Converts the values of a `StringViewArray` into per-row algorithm names.
-fn string_view_array_to_algorithm_names(
-    a: &datafusion::arrow::array::StringViewArray,
-) -> Vec<Option<String>> {
-    (0..a.len())
-        .map(|i| {
-            if a.is_null(i) {
-                None
-            } else {
-                Some(a.value(i).to_string())
-            }
-        })
-        .collect()
+    fn value(&self, i: usize) -> Option<&str> {
+        match self {
+            Self::Utf8(a) => (!a.is_null(i)).then(|| a.value(i)),
+            Self::LargeUtf8(a) => (!a.is_null(i)).then(|| a.value(i)),
+            Self::Utf8View(a) => (!a.is_null(i)).then(|| a.value(i)),
+            Self::Null => None,
+        }
+    }
 }
 
 /// Private helper that computes HMAC-SHA*x given key bytes and message bytes.
