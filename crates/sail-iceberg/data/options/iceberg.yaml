@@ -102,6 +102,32 @@
         - timestampAsOf
       parser: crate::options::parsers::parse_optional_string
 
+- key: start_snapshot_id
+  description: Read files appended after this snapshot ID, excluding the starting snapshot.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [start-snapshot-id]
+      parser: crate::options::parsers::parse_optional_i64
+
+- key: end_snapshot_id
+  description: Include appends through this snapshot ID. Requires start-snapshot-id and defaults to the current snapshot.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [end-snapshot-id]
+      parser: crate::options::parsers::parse_optional_i64
+
 - key: metadata_as_data_read
   description: |
     Enable the metadata-as-data read path: avoid eagerly loading file metadata on the driver;
@@ -234,26 +260,6 @@
       parser: crate::options::parsers::parse_usize
 
 ### Iceberg Read Options Not Yet Implemented ###
-
-- key: start_snapshot_id
-  description: Start snapshot id for incremental scans.
-  supported: false
-  rust_type: "Option<i64>"
-  scopes: [read]
-  origins:
-    - type: option
-      keys: [start-snapshot-id]
-      parser: crate::options::parsers::parse_optional_i64
-
-- key: end_snapshot_id
-  description: End snapshot id for incremental scans.
-  supported: false
-  rust_type: "Option<i64>"
-  scopes: [read]
-  origins:
-    - type: option
-      keys: [end-snapshot-id]
-      parser: crate::options::parsers::parse_optional_i64
 
 - key: start_timestamp
   description: Start timestamp for incremental scans.

@@ -103,22 +103,47 @@ impl ResolveOptions for r#gen::IcebergReadOptions {
     }
 }
 
+pub(crate) fn snapshot_selector(lowercase_key: &str) -> Option<&'static str> {
+    match lowercase_key {
+        "versionasof" | "version_as_of" => Some("versionAsOf"),
+        "snapshotid" | "snapshot_id" | "snapshot-id" => Some("snapshotId"),
+        "timestampasof" | "timestamp_as_of" => Some("timestampAsOf"),
+        "as-of-timestamp" => Some("as-of-timestamp"),
+        "ref" | "use_ref" | "iceberg.ref" => Some("ref"),
+        "branch" => Some("branch"),
+        "tag" => Some("tag"),
+        _ => None,
+    }
+}
+
 // Validate before merging so that contradictory aliases cannot overwrite one another.
 fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> {
     let mut selected: Option<(&str, &str)> = None;
+    let mut start = None;
+    let mut end = None;
     for layer in options {
         let OptionLayer::OptionList { items } = layer else {
             continue;
         };
         for (key, value) in items {
-            let selector = match key.to_ascii_lowercase().as_str() {
-                "versionasof" | "version_as_of" => "versionAsOf",
-                "snapshotid" | "snapshot_id" | "snapshot-id" => "snapshotId",
-                "timestampasof" | "timestamp_as_of" => "timestampAsOf",
-                "ref" | "use_ref" | "iceberg.ref" => "ref",
-                "branch" => "branch",
-                "tag" => "tag",
-                _ => continue,
+            let lowercase_key = key.to_ascii_lowercase();
+            if matches!(lowercase_key.as_str(), "start-timestamp" | "end-timestamp") {
+                return Err(DataSourceError::InvalidOption {
+                    key: key.clone(),
+                    value: value.clone(),
+                    cause: Some(
+                        "Only changelog scans support 'start-timestamp' and 'end-timestamp'"
+                            .to_string(),
+                    ),
+                });
+            }
+            let (slot, selector) = match lowercase_key.as_str() {
+                "start-snapshot-id" => (&mut start, "start-snapshot-id"),
+                "end-snapshot-id" => (&mut end, "end-snapshot-id"),
+                _ => match snapshot_selector(&lowercase_key) {
+                    Some(selector) => (&mut selected, selector),
+                    None => continue,
+                },
             };
             if value.trim().is_empty() {
                 return Err(DataSourceError::InvalidOption {
@@ -127,7 +152,7 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
                     cause: Some("Iceberg snapshot selector must not be empty".to_string()),
                 });
             }
-            if let Some((previous, previous_value)) = selected
+            if let Some((previous, previous_value)) = *slot
                 && (previous != selector || previous_value != value)
             {
                 return Err(DataSourceError::InvalidOption {
@@ -139,8 +164,25 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
                     )),
                 });
             }
-            selected = Some((selector, value));
+            *slot = Some((selector, value));
         }
+    }
+    if let Some((key, value)) = start.or(end) {
+        // A version may name a branch. Resolve it against the table before rejecting time travel.
+        let cause = if selected
+            .is_some_and(|(selector, _)| !matches!(selector, "branch" | "versionAsOf"))
+        {
+            "Cannot use time travel in incremental scan"
+        } else if start.is_none() {
+            "Cannot set only `end-snapshot-id` for incremental scans. Please, set `start-snapshot-id` too."
+        } else {
+            return Ok(());
+        };
+        return Err(DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(cause.to_string()),
+        });
     }
     Ok(())
 }

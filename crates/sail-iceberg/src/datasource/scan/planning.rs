@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! File selection shared by logical metadata evaluation and physical scans.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, plan_datafusion_err};
 use datafusion::logical_expr::Expr;
 use futures::{StreamExt, TryStreamExt, stream};
 use url::Url;
@@ -16,7 +16,10 @@ use crate::datasource::pruning::{
 };
 use crate::io::{StoreContext, load_manifest_cached, load_snapshot_manifest_list};
 use crate::spec::delete_index::{DeleteFileIndex, MatchedDeletes};
-use crate::spec::{DataFile, ManifestContentType, ManifestList, ManifestStatus, PartitionSpec};
+use crate::spec::snapshots::Operation;
+use crate::spec::{
+    DataFile, ManifestContentType, ManifestList, ManifestStatus, PartitionSpec, TableMetadata,
+};
 use crate::utils::get_object_store_from_session;
 
 /// A live data file loaded from a manifest.
@@ -62,6 +65,40 @@ impl IcebergScanPlan {
 }
 
 impl IcebergScan {
+    pub(crate) fn with_incremental_appends(
+        mut self,
+        start: i64,
+        metadata: &TableMetadata,
+    ) -> Result<Self> {
+        let mut snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| plan_datafusion_err!("Missing end snapshot"))?;
+        let end = snapshot.snapshot_id();
+        let mut by_id: HashMap<_, _> = metadata
+            .snapshots
+            .iter()
+            .map(|s| (s.snapshot_id(), s))
+            .collect();
+        let mut appends = BTreeMap::new();
+        loop {
+            if snapshot.summary().operation == Operation::Append {
+                appends.insert(snapshot.snapshot_id(), snapshot.clone());
+            }
+            // An exclusive boundary can be an expired parent of a retained snapshot.
+            if snapshot.parent_snapshot_id() == Some(start) {
+                break;
+            }
+            snapshot = snapshot.parent_snapshot_id()
+                .and_then(|parent| by_id.remove(&parent))
+                .ok_or_else(|| plan_datafusion_err!(
+                    "Starting snapshot (exclusive) {start} is not a parent ancestor of end snapshot {end}"
+                ))?;
+        }
+        self.append_snapshots = Some(appends.into());
+        Ok(self)
+    }
+
     pub(crate) async fn plan_files(
         &self,
         session: &dyn Session,
@@ -82,7 +119,25 @@ impl IcebergScan {
         let store_ctx =
             StoreContext::new(store, &table_url)?.with_session_cache(session, &table_url);
         let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
-        let manifests = self.load_manifest_list(&store_ctx).await?;
+        let manifests = if let Some(appends) = &self.append_snapshots {
+            // An earlier append may no longer be live at the end of the interval.
+            let store = &store_ctx;
+            let mut lists = stream::iter(appends.values().cloned())
+                .map(|snapshot| async move { load_snapshot_manifest_list(store, &snapshot).await })
+                .buffered(concurrency.max(1));
+            let mut paths = HashSet::new();
+            let mut manifests = Vec::new();
+            while let Some(list) = lists.try_next().await? {
+                manifests.extend(list.into_entries().into_iter().filter(|manifest| {
+                    manifest.content == ManifestContentType::Data
+                        && appends.contains_key(&manifest.added_snapshot_id)
+                        && paths.insert(manifest.manifest_path.clone())
+                }));
+            }
+            ManifestList::new(manifests)
+        } else {
+            self.load_manifest_list(&store_ctx).await?
+        };
         let (pruning_filters, _) = self.separate_filters(filters);
         let data_manifests = self.prune_data_manifests(&manifests, &pruning_filters);
         if data_manifests.is_empty() {
@@ -274,10 +329,18 @@ impl IcebergScan {
                         })?;
                     }
                 }
+                let added_snapshot_id =
+                    entry.snapshot_id.unwrap_or(manifest_file.added_snapshot_id);
+                if let Some(appends) = &self.append_snapshots
+                    && (entry.status != ManifestStatus::Added
+                        || !appends.contains_key(&added_snapshot_id))
+                {
+                    continue;
+                }
                 live_files.push(ManifestDataFile {
                     data_file: df,
                     data_sequence_number: entry.sequence_number.unwrap_or(parent_seq),
-                    added_snapshot_id: entry.snapshot_id.unwrap_or(manifest_file.added_snapshot_id),
+                    added_snapshot_id,
                 });
             }
 
