@@ -566,6 +566,38 @@ pub fn equals_structurally_ignore_nullability(left: &adt::DataType, right: &adt:
         (adt::DataType::Map(left, _), adt::DataType::Map(right, _)) => {
             equals_structurally_ignore_nullability(left.data_type(), right.data_type())
         }
+        (
+            adt::DataType::Dictionary(left_key, left_value),
+            adt::DataType::Dictionary(right_key, right_value),
+        ) => {
+            left_key == right_key && equals_structurally_ignore_nullability(left_value, right_value)
+        }
+        (
+            adt::DataType::RunEndEncoded(left_run_ends, left_values),
+            adt::DataType::RunEndEncoded(right_run_ends, right_values),
+        ) => {
+            left_run_ends.data_type() == right_run_ends.data_type()
+                && equals_structurally_ignore_nullability(
+                    left_values.data_type(),
+                    right_values.data_type(),
+                )
+        }
+        (
+            adt::DataType::Union(left_fields, left_mode),
+            adt::DataType::Union(right_fields, right_mode),
+        ) => {
+            left_mode == right_mode
+                && left_fields.len() == right_fields.len()
+                && left_fields.iter().zip(right_fields.iter()).all(
+                    |((left_id, left_field), (right_id, right_field))| {
+                        left_id == right_id
+                            && equals_structurally_ignore_nullability(
+                                left_field.data_type(),
+                                right_field.data_type(),
+                            )
+                    },
+                )
+        }
         _ => left == right,
     }
 }
@@ -656,5 +688,58 @@ mod tests {
             coalesce_batch_size(&one_col_schema(list_ree_i64), 50_000),
             Some(50_000)
         );
+    }
+
+    #[test]
+    fn test_equals_structurally_ignore_nullability() {
+        let non_null_struct = adt::DataType::Struct(
+            vec![
+                Arc::new(adt::Field::new("a", adt::DataType::Int32, false)),
+                Arc::new(adt::Field::new("b", adt::DataType::Utf8, false)),
+            ]
+            .into(),
+        );
+        let nullable_renamed_struct = adt::DataType::Struct(
+            vec![
+                Arc::new(adt::Field::new("x", adt::DataType::Int32, true)),
+                Arc::new(adt::Field::new("y", adt::DataType::Utf8, true)),
+            ]
+            .into(),
+        );
+        assert!(equals_structurally_ignore_nullability(
+            &non_null_struct,
+            &nullable_renamed_struct
+        ));
+
+        let dict_a = adt::DataType::Dictionary(
+            Box::new(adt::DataType::Int32),
+            Box::new(non_null_struct.clone()),
+        );
+        let dict_b = adt::DataType::Dictionary(
+            Box::new(adt::DataType::Int32),
+            Box::new(nullable_renamed_struct.clone()),
+        );
+        assert!(equals_structurally_ignore_nullability(&dict_a, &dict_b));
+
+        let ree_a = ree(adt::DataType::Int32, non_null_struct.clone());
+        let ree_b = ree(adt::DataType::Int32, nullable_renamed_struct.clone());
+        assert!(equals_structurally_ignore_nullability(&ree_a, &ree_b));
+
+        let union_a = adt::DataType::Union(
+            [(0, Arc::new(adt::Field::new("s", non_null_struct, false)))]
+                .into_iter()
+                .collect(),
+            adt::UnionMode::Sparse,
+        );
+        let union_b = adt::DataType::Union(
+            [(
+                0,
+                Arc::new(adt::Field::new("u", nullable_renamed_struct, true)),
+            )]
+            .into_iter()
+            .collect(),
+            adt::UnionMode::Sparse,
+        );
+        assert!(equals_structurally_ignore_nullability(&union_a, &union_b));
     }
 }
