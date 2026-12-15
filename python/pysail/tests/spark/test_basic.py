@@ -540,6 +540,16 @@ def test_hmac_sha256(spark):
     assert actual is not None, "HMAC result should not be None"
     assert str(actual).upper() == expected, f"HMAC result mismatch: expected {expected}, got {actual!s}"
 
+@pytest.mark.spark(version=">=4.3", reason="Requires the hmac function added in Spark 4.3")
+def test_hmac_column_name(spark):
+    """The default algorithm is part of the column name, as in Spark.
+
+    The PySpark doctest for `hmac` compares the `show()` header verbatim.
+    """
+    assert spark.sql("SELECT hex(hmac('key', 'message'))").columns == ["hex(hmac(key, message, SHA-256))"]
+    assert spark.sql("SELECT hex(hmac('key', 'message', 'SHA-1'))").columns == ["hex(hmac(key, message, SHA-1))"]
+
+
 
 @pytest.mark.skip(reason="not implemented")
 def test_stream(spark):
