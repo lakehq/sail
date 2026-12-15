@@ -8,7 +8,7 @@ use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion_common::{Result, not_impl_err};
 
 use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
@@ -22,6 +22,15 @@ use crate::datasource::{
 };
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
+
+/// A scan extended with the metadata fields requested by a query.
+/// Ordinary data columns keep their original names and positions.
+pub struct MetadataScan {
+    pub source: Arc<dyn TableSource>,
+    /// Spark file sources carry metadata through projections. Connector
+    /// metadata is available only on the relation itself.
+    pub through_projection: bool,
+}
 
 /// Catalog information requested from the table format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,6 +443,15 @@ pub enum LakeSourceAlterTableOperation {
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
 #[async_trait]
 pub trait LakeSource: DataSource {
+    /// Append requested hidden fields to a regular read, leaving the cached source unchanged.
+    fn with_metadata_columns(
+        &self,
+        _source: &dyn TableSource,
+        _requested: &dyn Fn(&str, Option<&str>) -> bool,
+    ) -> Result<Option<MetadataScan>> {
+        Ok(None)
+    }
+
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         None
     }

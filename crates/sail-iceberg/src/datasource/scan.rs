@@ -25,6 +25,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use object_store::ObjectMeta;
+use parquet::arrow::RowNumber;
 use sail_cache::scope::ScopedParquetFileReaderFactory;
 use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema_evolution::{
@@ -67,6 +68,30 @@ pub fn iceberg_schema_evolution_adapter() -> Arc<dyn PhysicalExprAdapterFactory>
     ))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ReadMetadata {
+    file: bool,
+    spec_id: bool,
+    pos: bool,
+}
+
+impl ReadMetadata {
+    fn is_empty(self) -> bool {
+        !(self.file || self.spec_id || self.pos)
+    }
+
+    fn partition_fields(self) -> Vec<Arc<Field>> {
+        let mut fields = vec![];
+        if self.file {
+            fields.push(Arc::new(Field::new("_file", DataType::Utf8, false)));
+        }
+        if self.spec_id {
+            fields.push(Arc::new(Field::new("_spec_id", DataType::Int32, false)));
+        }
+        fields
+    }
+}
+
 /// A fixed Iceberg read snapshot and its scan refinements.
 #[derive(Debug, Clone)]
 pub struct IcebergScan {
@@ -90,6 +115,8 @@ pub struct IcebergScan {
     arrow_schema: Arc<ArrowSchema>,
     /// Output schema exposed to DataFusion; may include MERGE metadata columns.
     output_schema: Arc<ArrowSchema>,
+    /// Metadata requested by a query, independent of the row-level write scan.
+    read_metadata: ReadMetadata,
     /// Optional file-path metadata column for row-level write planning.
     file_column_name: Option<String>,
     /// Optional file-local row-index metadata column for row-level write planning.
@@ -114,6 +141,7 @@ impl IcebergScan {
 
     pub(crate) fn metadata_aggregate_enabled(&self) -> bool {
         !self.metadata_as_data_read
+            && self.read_metadata.is_empty()
             && self.file_column_name.is_none()
             && self.row_index_column_name.is_none()
             && self.candidate_file_predicate.is_none()
@@ -198,6 +226,7 @@ impl IcebergScan {
             default_spec_id,
             output_schema: arrow_schema.clone(),
             arrow_schema,
+            read_metadata: ReadMetadata::default(),
             file_column_name: None,
             row_index_column_name: None,
             candidate_file_predicate: None,
@@ -236,6 +265,7 @@ impl IcebergScan {
             default_spec_id,
             output_schema: arrow_schema.clone(),
             arrow_schema,
+            read_metadata: ReadMetadata::default(),
             file_column_name: None,
             row_index_column_name: None,
             candidate_file_predicate: None,
@@ -276,6 +306,65 @@ impl IcebergScan {
         Ok(())
     }
 
+    fn prune_read_metadata(
+        &self,
+        projection: Option<&Vec<usize>>,
+    ) -> Result<Option<(Self, Vec<usize>)>> {
+        if self.read_metadata.is_empty() {
+            return Ok(None);
+        }
+        let Some(proj) = projection else {
+            return Ok(None);
+        };
+        let data_len = self.arrow_schema.fields().len();
+        let mut pruned = ReadMetadata::default();
+        for &idx in proj {
+            if idx >= data_len {
+                match self.output_schema.field(idx).name().as_str() {
+                    "_file" => pruned.file = true,
+                    "_spec_id" => pruned.spec_id = true,
+                    "_pos" => pruned.pos = true,
+                    _ => {}
+                }
+            }
+        }
+        if pruned == self.read_metadata {
+            return Ok(None);
+        }
+        let mut scan = self.clone();
+        scan.read_metadata = pruned;
+        scan.rebuild_output_schema()?;
+        let mut remapped = Vec::with_capacity(proj.len());
+        for &idx in proj {
+            if idx < data_len {
+                remapped.push(idx);
+            } else {
+                let name = self.output_schema.field(idx).name();
+                remapped.push(scan.output_schema.index_of(name)?);
+            }
+        }
+        Ok(Some((scan, remapped)))
+    }
+
+    pub(crate) fn with_read_metadata(
+        &self,
+        requested: &dyn Fn(&str, Option<&str>) -> bool,
+    ) -> Result<Option<Self>> {
+        let metadata = ReadMetadata {
+            file: requested("_file", None),
+            spec_id: requested("_spec_id", None),
+            pos: requested("_pos", None),
+        };
+        if metadata.is_empty() {
+            return Ok(None);
+        }
+        let mut scan = self.clone();
+        scan.read_metadata = metadata;
+        scan.metadata_as_data_read = false;
+        scan.rebuild_output_schema()?;
+        Ok(Some(scan))
+    }
+
     pub fn file_column_name(&self) -> Option<&str> {
         self.file_column_name.as_deref()
     }
@@ -301,6 +390,18 @@ impl IcebergScan {
     }
 
     fn rebuild_output_schema(&mut self) -> Result<()> {
+        if !self.read_metadata.is_empty() {
+            let mut fields = self.arrow_schema.fields().to_vec();
+            fields.extend(self.read_metadata.partition_fields());
+            if self.read_metadata.pos {
+                fields.push(Arc::new(Field::new("_pos", DataType::Int64, false)));
+            }
+            self.output_schema = Arc::new(ArrowSchema::new_with_metadata(
+                fields,
+                self.arrow_schema.metadata().clone(),
+            ));
+            return Ok(());
+        }
         let metadata_columns = RowLevelMetadataColumns::new(
             self.file_column_name.as_deref(),
             self.row_index_column_name.as_deref(),
@@ -499,21 +600,32 @@ impl IcebergScan {
             };
 
             // Convert partition values to ScalarValues
-            let partition_values = data_file
-                .partition()
-                .iter()
-                .map(|literal_opt| match literal_opt {
-                    Some(Literal::Primitive(prim)) => primitive_to_scalar_default(prim),
-                    Some(other) => {
-                        log::warn!(
-                            "Unexpected non-primitive partition literal {:?}, treating as NULL",
-                            other
-                        );
-                        ScalarValue::Null
-                    }
-                    None => ScalarValue::Null,
-                })
-                .collect();
+            let partition_values = if !self.read_metadata.is_empty() {
+                let mut values = Vec::new();
+                if self.read_metadata.file {
+                    values.push(ScalarValue::Utf8(Some(data_file.file_path.clone())));
+                }
+                if self.read_metadata.spec_id {
+                    values.push(ScalarValue::Int32(Some(data_file.partition_spec_id)));
+                }
+                values
+            } else {
+                data_file
+                    .partition()
+                    .iter()
+                    .map(|literal_opt| match literal_opt {
+                        Some(Literal::Primitive(prim)) => primitive_to_scalar_default(prim),
+                        Some(other) => {
+                            log::warn!(
+                                "Unexpected non-primitive partition literal {:?}, treating as NULL",
+                                other
+                            );
+                            ScalarValue::Null
+                        }
+                        None => ScalarValue::Null,
+                    })
+                    .collect()
+            };
 
             let mut partitioned_file = PartitionedFile {
                 object_meta,
@@ -698,7 +810,12 @@ impl IcebergScan {
             session.config_options().execution.parquet.clone(),
         );
         let schema = TableSchema::builder(self.arrow_schema.clone());
-        let schema = if self.file_column_name.is_some() {
+        let schema = schema.with_table_partition_cols(self.read_metadata.partition_fields());
+        let schema = if self.read_metadata.pos {
+            schema.with_virtual_columns(vec![Arc::new(
+                Field::new("_pos", DataType::Int64, false).with_extension_type(RowNumber),
+            )])
+        } else if self.file_column_name.is_some() {
             schema.with_virtual_columns(vec![parquet_row_position_field(&self.arrow_schema)])
         } else {
             schema
@@ -1079,6 +1196,17 @@ impl IcebergScan {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         log::trace!("Starting scan for table: {}", self.table_uri);
 
+        for (index, field) in self.arrow_schema.fields().iter().enumerate() {
+            if matches!(field.name().as_str(), "_file" | "_pos" | "_spec_id")
+                && projection.is_none_or(|columns| columns.contains(&index))
+            {
+                return plan_err!(
+                    "Table column names conflict with names reserved for Iceberg metadata columns: [{}]",
+                    field.name()
+                );
+            }
+        }
+
         let Some(_snapshot) = self.snapshot.as_ref() else {
             return Ok(Arc::new(EmptyExec::new(
                 self.projected_arrow_schema(projection)?,
@@ -1089,6 +1217,17 @@ impl IcebergScan {
             return self
                 .scan_with_merge_metadata(session, projection, filters, limit)
                 .await;
+        }
+
+        if let Some((pruned_scan, remapped_projection)) = self.prune_read_metadata(projection)? {
+            return Box::pin(pruned_scan.create_physical_plan(
+                session,
+                Some(&remapped_projection),
+                filters,
+                limit,
+                prepared,
+            ))
+            .await;
         }
 
         // The streaming manifest path does not carry partition tuples. Use the
@@ -1132,6 +1271,11 @@ impl IcebergScan {
                 let id = task.added_snapshot_id;
                 match file.file_format {
                     DataFileFormat::Parquet => clean_parquet.push((file, id)),
+                    DataFileFormat::Avro if !self.read_metadata.is_empty() => {
+                        return plan_err!(
+                            "Iceberg metadata columns on Avro files are not supported"
+                        );
+                    }
                     DataFileFormat::Avro => clean_avro.push((file, id)),
                     format => {
                         return plan_err!("Unsupported Iceberg data file format: {format:?}");
@@ -1161,7 +1305,8 @@ impl IcebergScan {
         // Object-store URL shared by all branches.
         let object_store_url = self.object_store_url()?;
 
-        if !self.input_file_metadata_required
+        if self.read_metadata.is_empty()
+            && !self.input_file_metadata_required
             && dirty_units.is_empty()
             && parquet_pushdown_filters.is_empty()
             && let Some(scan) = self.constant_projection_scan(&all_data_files, projection, limit)?
@@ -1285,7 +1430,7 @@ impl IcebergScan {
                 self.table_uri.clone(),
                 delete_scan.schema.clone(),
             ));
-            branches.push(self.project_scan_schema(apply, &self.arrow_schema)?);
+            branches.push(self.project_scan_schema(apply, &self.output_schema)?);
         }
 
         let unioned = UnionExec::try_new(branches)?;
@@ -1306,7 +1451,7 @@ impl IcebergScan {
 
         // Apply projection above.
         let after_projection: Arc<dyn ExecutionPlan> = if let Some(proj) = projection {
-            let projected_schema = self.arrow_schema.clone();
+            let projected_schema = self.output_schema.clone();
             let proj_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = proj
                 .iter()
                 .map(|&idx| {
@@ -1337,6 +1482,21 @@ impl IcebergScan {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         if self.file_column_name.is_some() || self.row_index_column_name.is_some() {
             return Ok(vec![TableProviderFilterPushDown::Unsupported; filter.len()]);
+        }
+        if !self.read_metadata.is_empty() {
+            return Ok(filter
+                .iter()
+                .map(|e| {
+                    if e.column_refs()
+                        .iter()
+                        .any(|col| self.arrow_schema.index_of(col.name.as_str()).is_err())
+                    {
+                        TableProviderFilterPushDown::Unsupported
+                    } else {
+                        self.classify_pushdown_for_expr(e)
+                    }
+                })
+                .collect());
         }
         if self.metadata_as_data_read
             && !self.partition_specs.iter().any(|spec| {

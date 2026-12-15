@@ -30,6 +30,8 @@ def test_dv_input_file_metadata_preserves_scan_splits(spark, tmp_path, column_ma
     frame = spark.read.format("delta").option("metadataAsDataRead", "false").load(str(path))
     metadata_frame = frame.selectExpr(
         "id",
+        "_metadata.file_block_start AS split_start",
+        "_metadata.file_block_length AS split_length",
         "input_file_name() AS file_name",
         "input_file_block_start() AS block_start",
         "input_file_block_length() AS block_length",
@@ -46,6 +48,7 @@ def test_dv_input_file_metadata_preserves_scan_splits(spark, tmp_path, column_ma
         file_index = 0 if row.id < 4096 else 1
         assert row.file_name == (path / f"part-{file_index}.parquet").as_uri()
         assert row.value_with_offset == len(f"value-{row.id}") + 512 + row.block_start
+        assert (row.split_start, row.split_length) == (row.block_start, row.block_length)
         ranges_by_file[file_index].add((row.block_start, row.block_length))
     limited = metadata_frame.limit(3).collect()
     assert len(limited) == len({row.id for row in limited}) == 3

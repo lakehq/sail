@@ -24,7 +24,10 @@ impl PlanResolver<'_> {
         join_type: spec::JoinType,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let left = self.resolve_query_plan(left, state).await?;
+        let left = self
+            .resolve_query_plan_with_hidden_fields(left, state)
+            .await?;
+        let left = self.remove_hidden_fields(left, state, true)?;
 
         // Resolve the right side in a new query scope so that column references
         // to the left side are treated as outer references (OuterReferenceColumn).

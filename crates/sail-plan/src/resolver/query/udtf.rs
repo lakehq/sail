@@ -201,7 +201,26 @@ impl PlanResolver<'_> {
             deterministic,
             self.config.pyspark_udf_config.clone(),
         )?;
-        let output_names = state.register_fields(udtf.output_schema().fields());
+        let output_names = udtf
+            .output_schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                if i < passthrough_columns {
+                    let info = state.get_field_info(plan.schema().field(i).name())?;
+                    if info.is_metadata() {
+                        let name = info.name().to_owned();
+                        let projects_metadata = info.projects_metadata();
+                        return Ok(state.register_metadata_field(&name, projects_metadata));
+                    }
+                    if info.is_hidden() {
+                        return Ok(state.register_hidden_field_name(field.name()));
+                    }
+                }
+                Ok(state.register_field(field))
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
         let output_qualifiers = (0..output_names.len())
             .map(|i| {
                 if i < passthrough_columns {
