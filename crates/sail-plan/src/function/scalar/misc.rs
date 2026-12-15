@@ -15,6 +15,7 @@ use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::misc::aes::{AESDecrypt, AESEncrypt, TryAESDecrypt, TryAESEncrypt};
+use sail_function::scalar::misc::approx_top_k::ApproxTopKEstimate;
 use sail_function::scalar::misc::hll_sketch::{HllSketchEstimate, HllUnion};
 use sail_function::scalar::misc::monotonically_increasing_id::MonotonicallyIncreasingId;
 use sail_function::scalar::misc::partition_id::PartitionId;
@@ -24,7 +25,7 @@ use sail_function::scalar::misc::theta_sketch::{
 };
 use sail_function::scalar::misc::uuid::Uuid;
 use sail_function::scalar::misc::version::Version;
-use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
+use sail_function::sketch::{APPROX_TOP_K_DEFAULT_K, DEFAULT_THETA_LG_NOM_ENTRIES};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
@@ -167,6 +168,26 @@ fn theta_union(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     Ok(ScalarUDF::from(ThetaUnion::new()).call(arguments))
 }
 
+fn approx_top_k_estimate(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput { arguments, .. } = input;
+    let arguments = match arguments.len() {
+        1 => {
+            let state = arguments.one()?;
+            vec![state, lit(APPROX_TOP_K_DEFAULT_K)]
+        }
+        2 => {
+            let (state, k) = arguments.two()?;
+            vec![state, cast(k, DataType::Int32)]
+        }
+        count => {
+            return Err(PlanError::invalid(format!(
+                "approx_top_k_estimate requires 1 or 2 arguments, got {count}"
+            )));
+        }
+    };
+    Ok(ScalarUDF::from(ApproxTopKEstimate::new()).call(arguments))
+}
+
 fn hll_union(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let arguments = match arguments.len() {
@@ -210,7 +231,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("from_protobuf", F::unknown("from_protobuf")),
         ("equal_null", F::binary_op(Operator::IsNotDistinctFrom)),
         ("hmac", F::unknown("hmac")),
-        ("approx_top_k_estimate", F::unknown("approx_top_k_estimate")),
+        ("approx_top_k_estimate", F::custom(approx_top_k_estimate)),
         (
             "kll_sketch_get_n_bigint",
             F::unknown("kll_sketch_get_n_bigint"),

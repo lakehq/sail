@@ -171,7 +171,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: approx_top_k_accumulate"
+        "success": "ok"
       }
     },
     {
@@ -213,7 +213,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: approx_top_k_accumulate"
+        "success": "ok"
       }
     },
     {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub(crate) mod approx_top_k;
 pub(crate) mod count_min_sketch;
 pub(crate) mod hll_sketch;
 pub(crate) mod nested;
