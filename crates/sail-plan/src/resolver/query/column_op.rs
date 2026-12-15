@@ -163,7 +163,9 @@ impl PlanResolver<'_> {
                     // parts can be a qualifier. Spark drops the column only when the name
                     // resolves to an output attribute, so a nested field is ignored, but
                     // an ambiguous name or a missing struct field is an error.
-                    return match self.resolve_field_or_nested_field(&name, plan_id, schema, state) {
+                    return match self
+                        .resolve_field_or_nested_field(&name, plan_id, schema, state, false)
+                    {
                         Ok(FieldResolution::Resolved(_, Expr::Column(column))) => Some(Ok(column)),
                         Ok(_) => None,
                         Err(e) => Some(Err(e)),
