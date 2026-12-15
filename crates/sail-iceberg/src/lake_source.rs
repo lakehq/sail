@@ -352,6 +352,23 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    fn with_metadata_columns(
+        &self,
+        source: &dyn TableSource,
+        requested: &dyn Fn(&str, Option<&str>) -> bool,
+    ) -> Result<Option<sail_common_datafusion::lakesource::MetadataScan>> {
+        let Some(table) = source.downcast_ref::<IcebergTableSource>() else {
+            return Ok(None);
+        };
+        let Some(scan) = table.scan().with_read_metadata(requested)? else {
+            return Ok(None);
+        };
+        Ok(Some(sail_common_datafusion::lakesource::MetadataScan {
+            source: Arc::new(IcebergTableSource::new(Arc::new(scan))),
+            through_projection: false,
+        }))
+    }
+
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         Some(self)
     }
@@ -1651,6 +1668,9 @@ pub(crate) enum IcebergReadPurpose {
 }
 
 fn iceberg_options_select_table_version(options: &IcebergReadOptions) -> bool {
+    if options.start_snapshot_id.is_some() {
+        return options.end_snapshot_id.is_some();
+    }
     options.version_as_of.is_some()
         || options.timestamp_as_of.is_some()
         || options.snapshot_id.is_some()
@@ -2556,12 +2576,21 @@ mod tests {
         };
         assert!(source.pins_snapshot(&opts(&[])));
         assert!(source.pins_snapshot(&opts(&[("branch", "main")])));
+        assert!(source.pins_snapshot(&opts(&[("start-snapshot-id", "101")])));
+        assert!(source.pins_snapshot(&opts(&[
+            ("start-snapshot-id", "101"),
+            ("versionAsOf", "audit")
+        ])));
+        let bounded = opts(&[("start-snapshot-id", "101"), ("end-snapshot-id", "102")]);
+        assert!(!source.pins_snapshot(&bounded));
+        assert!(source.selects_table_version(&bounded));
         assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "t1")])));
         assert!(!source.pins_snapshot(&opts(&[("ref", "t1")])));
         assert!(!source.pins_snapshot(&opts(&[("snapshot-id", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(!source.pins_snapshot(&opts(&[("as-of-timestamp", "1000")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
     }
 

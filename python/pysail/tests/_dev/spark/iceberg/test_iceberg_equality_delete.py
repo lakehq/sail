@@ -1136,3 +1136,48 @@ def test_iceberg_v2_mor_delete_sequential_granularity_and_dml_interactions(spark
         ) == [4, 6]
     finally:
         _drop_table(spark, name)
+
+
+def test_metadata_columns_with_position_and_equality_deletes(spark, sql_catalog):
+    identifier = "default.metadata_with_deletes"
+    name = "metadata_with_deletes"
+    table = sql_catalog.create_table(
+        identifier,
+        Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "v", IntegerType(), required=False),
+        ),
+        properties={"write.delete.mode": "merge-on-read"},
+    )
+    try:
+        table.append(pa.table({"id": pa.array([10, 11, 12], pa.int64()), "v": pa.array([1, 2, 3], pa.int32())}))
+        table.append(pa.table({"id": pa.array([20, 21, 22], pa.int64()), "v": pa.array([4, 5, 6], pa.int32())}))
+        path = _append_equality_delete_snapshot(table, pa.table({"id": pa.array([11], pa.int64())}), [1])
+        spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{_uri_sql(path)}'")
+        # Append a clean file after the equality delete snapshot, then apply a MOR positional delete to file 2.
+        spark.sql(f"INSERT INTO {name} VALUES (30L, 7), (31L, 8)").collect()  # noqa: S608
+        spark.sql(f"DELETE FROM {name} WHERE id = 21").collect()  # noqa: S608
+
+        rows = spark.sql(f"SELECT id, _file, _pos, _spec_id FROM {name} ORDER BY id").collect()  # noqa: S608
+        assert [(r.id, r["_pos"], r["_spec_id"]) for r in rows] == [
+            (10, 0, 0),
+            (12, 2, 0),
+            (20, 0, 0),
+            (22, 2, 0),
+            (30, 0, 0),
+            (31, 1, 0),
+        ]
+        assert len({r["_file"] for r in rows}) == 3
+        assert all(r["_file"].endswith(".parquet") for r in rows)
+
+        filtered = spark.sql(f"SELECT id, _pos FROM {name} WHERE id >= 12 ORDER BY id").collect()  # noqa: S608
+        assert [(r.id, r["_pos"]) for r in filtered] == [
+            (12, 2),
+            (20, 0),
+            (22, 2),
+            (30, 0),
+            (31, 1),
+        ]
+    finally:
+        _drop_table(spark, name)
+        sql_catalog.drop_table(identifier)

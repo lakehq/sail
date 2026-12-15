@@ -1,0 +1,46 @@
+# serializer version: 1
+---
+name: "test_metadata_projection[delta]"
+data:
+  |-
+    == Parsed Logical Plan ==
+    Projection: get_field(hidden_columns.#1, Utf8("file_size")) AS #2
+      Projection: hidden_columns.id AS #0, hidden_columns._metadata AS #1
+        TableScan: hidden_columns
+
+    == Analyzed Logical Plan ==
+    #2: Int64
+    Projection: get_field(hidden_columns.#1, Utf8("file_size")) AS #2
+      Projection: hidden_columns._metadata AS #1
+        TableScan: hidden_columns
+
+    == Optimized Logical Plan ==
+    Projection: get_field(hidden_columns._metadata, Utf8("file_size")) AS #2
+      TableScan: hidden_columns projection=[_metadata]
+
+    == Physical Plan ==
+    ProjectionExec: expr=[#2@0 as file_size]
+      DataSourceExec: file_groups={1 group: [[<tmp>/delta/part-<id>.snappy.parquet]]}, projection=[get_field(_metadata@1, file_size) as #2], file_type=parquet
+---
+name: "test_metadata_projection[iceberg]"
+data:
+  |-
+    == Parsed Logical Plan ==
+    Projection: hidden_columns.#1 AS #2
+      Projection: hidden_columns.id AS #0, hidden_columns._pos AS #1
+        TableScan: hidden_columns
+
+    == Analyzed Logical Plan ==
+    #2: Int64
+    Projection: hidden_columns.#1 AS #2
+      Projection: hidden_columns.id AS #0, hidden_columns._pos AS #1
+        TableScan: hidden_columns
+
+    == Optimized Logical Plan ==
+    Projection: hidden_columns._pos AS #2
+      TableScan: hidden_columns projection=[_pos]
+
+    == Physical Plan ==
+    ProjectionExec: expr=[#2@0 as _pos]
+      ProjectionExec: expr=[_pos@0 as #2]
+        DataSourceExec: file_groups={1 group: [[<tmp>/iceberg/data/part-<uuid>-00000000000000000000.parquet]]}, projection=[_pos], file_type=parquet

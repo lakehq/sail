@@ -47,7 +47,10 @@ impl PlanResolver<'_> {
             state.config_mut().arrow_allow_large_var_types = true;
         }
         let input = match input {
-            Some(x) => self.resolve_query_plan(x, state).await?,
+            Some(x) => {
+                let input = self.resolve_query_plan_with_hidden_fields(x, state).await?;
+                self.remove_hidden_fields(input, state, true)?
+            }
             None => self.resolve_query_empty(true)?,
         };
         let schema = input.schema().clone();
