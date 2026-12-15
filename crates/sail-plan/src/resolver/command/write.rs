@@ -1982,6 +1982,7 @@ impl PlanResolver<'_> {
                 let expr = self
                     .resolve_expression(condition.expr, &schema, state)
                     .await?;
+                self.validate_row_level_condition("OVERWRITE", &expr)?;
                 let expr = self.rewrite_expression_for_external_schema(expr, state)?;
                 Ok(SinkMode::OverwriteIf {
                     condition: Box::new(ExprWithSource::new(expr, condition.source)),

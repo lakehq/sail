@@ -14,7 +14,7 @@ from pyspark.sql.types import Row
 
 from pysail.testing._dev.spark.utils.files import assert_file_lifecycle, get_data_files
 from pysail.testing._dev.spark.utils.jvm import classic_spark_mode
-from pysail.testing.spark.utils.common import is_jvm_spark, pyspark_version
+from pysail.testing.spark.utils.common import pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 
@@ -1340,9 +1340,6 @@ def test_delta_io_overwrite_partitions_with_replace_where(spark, tmp_path):
     assert {row.value for row in result if row.category == "B"} == {20, 40}
 
 
-@pytest.mark.xfail(
-    not is_jvm_spark(), reason="Sail accepts non-deterministic conditional overwrite predicates", strict=True
-)
 @pytest.mark.parametrize("api", ["replace_where", "v2"])
 @pytest.mark.parametrize("predicate", ["rand(0) > p", "p + rand(0) < 1.0 AND v >= 0"])
 def test_delta_io_conditional_overwrite_rejects_nondeterministic_predicates(spark, tmp_path, api, predicate):

@@ -7,6 +7,7 @@ use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
 use sail_common_datafusion::datasource::{PhysicalSinkMode, TableDefinitionReplace};
+use sail_common_datafusion::schema::nullable_query_schema;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -755,7 +756,10 @@ fn handle_schema_evolution(
 
     match schema_mode {
         Some(SchemaMode::Merge) => {
-            let merged_schema = merge_schemas(&table_arrow_schema, input_schema)?;
+            // Newly added fields are absent from older files, even when the input
+            // expression is non-nullable. Existing fields keep their table constraints.
+            let merged_schema =
+                merge_schemas(&table_arrow_schema, &nullable_query_schema(input_schema))?;
             if merged_schema.fields() != table_arrow_schema.fields() {
                 let mut candidate_kernel = StructType::try_from(merged_schema.as_ref())
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
