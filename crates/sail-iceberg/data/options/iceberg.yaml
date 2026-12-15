@@ -107,6 +107,32 @@
       keys: [as-of-timestamp]
       parser: crate::options::parsers::parse_optional_i64
 
+- key: start_snapshot_id
+  description: Read files appended after this snapshot ID, excluding the starting snapshot.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [start-snapshot-id]
+      parser: crate::options::parsers::parse_optional_i64
+
+- key: end_snapshot_id
+  description: Include appends through this snapshot ID. Requires start-snapshot-id and defaults to the current snapshot.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [end-snapshot-id]
+      parser: crate::options::parsers::parse_optional_i64
+
 - key: metadata_as_data_read
   description: |
     Enable the metadata-as-data read path: avoid eagerly loading file metadata on the driver;
@@ -130,19 +156,6 @@
         - option.metadata_as_data_read
         - option.metadataAsDataRead
       parser: crate::options::parsers::parse_bool
-
-- key: has_incremental_bounds
-  description: |
-    Internal flag set by the Iceberg read option resolver when incremental scan
-    bounds such as start-snapshot-id are present.
-  default:
-    value: "false"
-    parser: crate::options::parsers::parse_bool
-  supported: true
-  rust_type: bool
-  scopes: [read]
-  # Populated by the Iceberg resolver after validating selector combinations.
-  origins: []
 
 ### Write-Only Options ###
 
@@ -252,26 +265,6 @@
       parser: crate::options::parsers::parse_usize
 
 ### Iceberg Read Options Not Yet Implemented ###
-
-- key: start_snapshot_id
-  description: Start snapshot id for incremental scans.
-  supported: false
-  rust_type: "Option<i64>"
-  scopes: [read]
-  origins:
-    - type: option
-      keys: [start-snapshot-id]
-      parser: crate::options::parsers::parse_optional_i64
-
-- key: end_snapshot_id
-  description: End snapshot id for incremental scans.
-  supported: false
-  rust_type: "Option<i64>"
-  scopes: [read]
-  origins:
-    - type: option
-      keys: [end-snapshot-id]
-      parser: crate::options::parsers::parse_optional_i64
 
 - key: start_timestamp
   description: Exclusive start timestamp for changelog scans only.

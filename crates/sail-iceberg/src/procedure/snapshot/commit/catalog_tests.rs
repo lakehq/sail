@@ -27,6 +27,7 @@ use crate::procedure::rewrite_manifests::tests::{operation, output_schema};
 enum CasFault {
     None,
     Conflicts(usize),
+    Move(&'static str),
     Reject,
     LostAck,
     Pause,
@@ -98,6 +99,12 @@ impl CatalogProvider for PointerCatalog {
             return unsupported();
         };
         let properties = properties.into_iter().collect::<HashMap<_, _>>();
+        if let CasFault::Move(location) = self.fault
+            && attempt == 1
+        {
+            *self.pointer.lock().expect("pointer") = location.into();
+            return Err(CatalogError::Conflict("concurrent table move".into()));
+        }
         if matches!(self.fault, CasFault::Conflicts(count) if attempt <= count) {
             return Err(CatalogError::Conflict("injected pointer conflict".into()));
         }
@@ -241,6 +248,31 @@ fn pointer_fixture(
     );
     context.commit = CommitAuthority::IcebergMetadataLocationCas;
     (store, catalog, session.task_ctx(), url, context)
+}
+
+#[tokio::test]
+async fn procedure_refresh_tolerates_only_trailing_slashes_in_table_identity() {
+    let (_, _, _, _, context) = fixture(CasFault::None, None).await;
+    let binding = LakehouseTableBinding::from_execution(&context);
+    let mut refreshed = context.clone();
+    refreshed.table_identity.table_uri = context
+        .table_identity
+        .table_uri
+        .as_deref()
+        .map(|uri| format!("{uri}/"));
+    assert_ne!(refreshed.table_identity, context.table_identity);
+    assert!(validate_expiration_context(&context, &refreshed).is_ok());
+    assert!(binding.matches_execution(&refreshed));
+    assert!(binding.matches_access_context(&refreshed));
+
+    refreshed.table_identity.table_id = Some("other".into());
+    assert!(validate_expiration_context(&context, &refreshed).is_err());
+    assert!(!binding.matches_access_context(&refreshed));
+
+    refreshed.table_identity.table_id = context.table_identity.table_id.clone();
+    refreshed.table_identity.table_uri = Some("memory://bucket/other".into());
+    assert!(validate_expiration_context(&context, &refreshed).is_err());
+    assert!(!binding.matches_access_context(&refreshed));
 }
 
 #[tokio::test]
@@ -729,10 +761,121 @@ async fn assert_pointer_is_readable(store: &TestStore, catalog: &PointerCatalog,
 }
 
 #[tokio::test]
+async fn partial_progress_planning_reads_manifests_from_the_metadata_store() -> Result<()> {
+    let (store, _, ctx, url, mut context) = fixture(CasFault::None, None).await;
+    let friendly = url::Url::parse("memory://friendly/table/").expect("friendly URL");
+    ctx.runtime_env()
+        .register_object_store(&friendly, Arc::new(object_store::memory::InMemory::new()));
+    context.pointer = MetadataPointerAuthority::IcebergRest;
+    context.commit = CommitAuthority::IcebergRestCommit;
+    context.table_identity.table_uri = Some(friendly.to_string());
+    let (resolved, metadata) = load_commit_metadata(&ctx, &friendly, &[], Some(&context)).await?;
+    let expected: Arc<dyn object_store::ObjectStore> = store;
+    assert!(Arc::ptr_eq(&resolved.base, &expected));
+    assert_eq!(
+        resolved.prefix_path,
+        crate::utils::url_to_object_path(&url)?
+    );
+    let files = crate::table::files::collect_live_files(&resolved, &metadata, 1, |file| {
+        Ok(Some(file.file_path))
+    })
+    .await?;
+    assert_eq!(files.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_procedure_rejects_replaced_table_before_rebinding() {
+    let (_, catalog, ctx, _, mut context) = fixture(CasFault::None, None).await;
+    let original = url::Url::parse("memory://original/table/").expect("original URL");
+    ctx.runtime_env()
+        .register_object_store(&original, Arc::new(object_store::memory::InMemory::new()));
+    context.pointer = MetadataPointerAuthority::IcebergRest;
+    context.commit = CommitAuthority::IcebergRestCommit;
+    context.table_identity.table_uri = Some(original.to_string());
+    context.table_identity.table_id = Some(uuid::Uuid::new_v4().to_string());
+
+    let planning = load_commit_metadata(&ctx, &original, &[], Some(&context)).await;
+    let commit = commit_snapshot_operation(
+        &ctx,
+        &original,
+        &[],
+        Some(&context),
+        operation(),
+        output_schema(),
+    )
+    .await;
+    for error in [planning.err(), commit.err()] {
+        let error = error.expect("replacement must be rejected");
+        assert!(error.to_string().contains("Catalog UUID"), "{error}");
+    }
+    assert_eq!(catalog.attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn procedure_retry_rejects_a_moved_metadata_root() {
+    const MOVED: &str = "memory://bucket/moved/custom/v2.metadata.json";
+    let (store, _, url, mut metadata) = super::tests::commit_fixture(None, false, false).await;
+    metadata.ensure_required_format_fields();
+    metadata
+        .properties
+        .insert("write.metadata.path".into(), "custom".into());
+    let original = url.join("metadata/v1.metadata.json").expect("original URL");
+    for pointer in [original.as_str(), MOVED] {
+        if pointer == MOVED {
+            metadata.location = "memory://bucket/moved".into();
+        }
+        let path =
+            crate::table::metadata_loader::metadata_location_to_object_path(pointer).expect("path");
+        store
+            .inner
+            .put(&path, metadata.to_json().expect("json").into())
+            .await
+            .expect("metadata");
+    }
+    let (store, catalog, ctx, url, mut context) =
+        pointer_fixture(CasFault::Move(MOVED), store, url, original.to_string());
+    context.pointer = MetadataPointerAuthority::CatalogPropertyCas;
+    let before = store
+        .inner
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("inventory");
+    let error = commit_snapshot_operation(
+        &ctx,
+        &url,
+        &[],
+        Some(&context),
+        operation(),
+        output_schema(),
+    )
+    .await
+    .expect_err("stale root");
+    assert!(
+        error.to_string().contains("table location changed"),
+        "{error}"
+    );
+    assert_eq!(catalog.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(*catalog.pointer.lock().expect("pointer"), MOVED);
+    assert_eq!(
+        store
+            .inner
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("inventory"),
+        before
+    );
+}
+
+#[tokio::test]
 async fn unique_metadata_and_manifests_follow_definite_cas_outcomes() {
     for conflicts in [0, 1, MAX_PROCEDURE_COMMIT_RETRIES] {
-        let (store, catalog, ctx, url, context) =
+        let (store, catalog, ctx, url, mut context) =
             fixture(CasFault::Conflicts(conflicts), None).await;
+        // Property-based catalogs do not guarantee an Iceberg UUID here.
+        context.table_identity.table_id = Some("legacy-id".into());
         let before = store
             .inner
             .list(None)

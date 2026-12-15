@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 
 use super::managed;
 
+/// Ignore trailing directory separators while preserving filesystem and URI roots.
+pub fn strip_trailing_slashes(mut location: &str) -> &str {
+    while location.len() > 1
+        && let Some(prefix) = location.strip_suffix('/')
+        && !prefix.ends_with("://")
+    {
+        location = prefix;
+    }
+    location
+}
+
 /// Iceberg metadata displayed in an external catalog.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct IcebergTableDisplay {

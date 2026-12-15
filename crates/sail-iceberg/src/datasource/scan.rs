@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
@@ -78,8 +78,10 @@ pub struct IcebergScan {
     schema_history: Vec<Schema>,
     name_mapping: Option<crate::spec::name_mapping::NameMapping>,
     format_version: crate::spec::FormatVersion,
-    /// The current snapshot of the table
+    /// The snapshot to read, or the inclusive end of an incremental scan.
     snapshot: Option<Snapshot>,
+    /// Only append snapshots in the requested interval, indexed by snapshot ID.
+    append_snapshots: Option<Arc<BTreeMap<i64, Snapshot>>>,
     /// All partition specs referenced by the table
     partition_specs: Vec<PartitionSpec>,
     /// Default partition spec id (for schema ordering / partition metadata)
@@ -190,6 +192,7 @@ impl IcebergScan {
             format_version: crate::spec::FormatVersion::V2,
             schema,
             snapshot: Some(snapshot),
+            append_snapshots: None,
             input_file_metadata_required: false,
             partition_specs,
             default_spec_id,
@@ -227,6 +230,7 @@ impl IcebergScan {
             format_version: crate::spec::FormatVersion::V2,
             schema,
             snapshot: None,
+            append_snapshots: None,
             input_file_metadata_required: false,
             partition_specs,
             default_spec_id,

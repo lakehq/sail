@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
+use sail_common_datafusion::catalog::{LakehouseExecutionContext, MetadataPointerAuthority};
 use sail_common_datafusion::error::CommitStateUnknownError;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -12,9 +15,52 @@ use crate::io::StoreContext;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{MetadataLog, SnapshotLog, TableMetadata, TableUpdate};
 use crate::table::metadata_loader::{
-    MetadataFileCodec, encode_metadata_file, table_metadata_location, write_version_hint,
+    MetadataFileCodec, encode_metadata_file, relative_metadata_location, table_metadata_location,
+    write_version_hint,
 };
 use crate::utils::metadata::metadata_files_for_version;
+
+/// A refreshed pointer may refer to a different table created under the same name.
+/// Check the bound identity before following an alias or preparing a new commit.
+pub(crate) fn validate_rest_table_uuid(
+    context: Option<&LakehouseExecutionContext>,
+    metadata: &TableMetadata,
+) -> Result<()> {
+    // Property-based catalogs may expose arbitrary user properties as table IDs.
+    if let Some(context) = context
+        && context.pointer == MetadataPointerAuthority::IcebergRest
+        && let Some(id) = context.table_identity.table_id.as_deref()
+        && !metadata
+            .table_uuid
+            .is_some_and(|uuid| uuid::Uuid::parse_str(id).ok() == Some(uuid))
+    {
+        return datafusion_common::plan_err!("Catalog UUID does not match Iceberg table metadata");
+    }
+    Ok(())
+}
+
+/// A catalog refresh can pick up a concurrent SET LOCATION without changing
+/// the snapshot ID. Do not stage files against the root from the old plan.
+pub(crate) fn validate_catalog_write_location(
+    table_url: &Url,
+    metadata: &TableMetadata,
+) -> Result<()> {
+    if !metadata.properties.contains_key("write.metadata.path") {
+        return Ok(());
+    }
+    let matches =
+        sail_data_source::parse_absolute_directory_url(&metadata.location).is_some_and(|current| {
+            crate::physical_plan::write_location::same_store(&current, table_url)
+                && current.path().trim_end_matches('/') == table_url.path().trim_end_matches('/')
+        });
+    if !matches {
+        return datafusion_common::plan_err!(
+            "Iceberg table location changed from {table_url} to {}. Replan the operation",
+            metadata.location
+        );
+    }
+    Ok(())
+}
 
 /// Captured before changing candidate properties; never recomputed from a newer current version.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -66,6 +112,7 @@ pub(crate) enum MetadataWriteOutcome {
 pub(crate) struct MetadataFileCommit {
     path: Path,
     location: String,
+    use_base: bool,
     bytes: Bytes,
     version: i32,
     style: MetadataFileStyle,
@@ -84,23 +131,53 @@ impl MetadataFileCommit {
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         // Validate the requested codec even when its physical encoding takes effect later.
         let requested_codec = MetadataFileCodec::from_properties(&metadata.properties)?;
-        let (file, version_hint) = match style {
-            MetadataFileStyle::Versioned(base) => (
-                format!("metadata/v{version}{}", base.0.file_extension()),
-                version.to_string(),
-            ),
+        let (path, location, use_base, file_for_codec, version_hint) = match style {
+            MetadataFileStyle::Versioned(base) => {
+                // Filesystem tables still use this directory for manifests and
+                // statistics. Reject invalid properties before publishing them.
+                crate::physical_plan::write_location::resolve_metadata_directory(
+                    &metadata.properties,
+                    table_url,
+                )?;
+                let file = format!("metadata/v{version}{}", base.0.file_extension());
+                let location = relative_metadata_location(table_url, &file)?;
+                (
+                    Path::from(file.clone()),
+                    location,
+                    false,
+                    file,
+                    version.to_string(),
+                )
+            }
             MetadataFileStyle::Unique => {
                 let extension = requested_codec.file_extension();
                 let name = format!("{version:05}-{}{extension}", uuid::Uuid::new_v4());
-                (format!("metadata/{name}"), name)
+                if let Some(metadata_dir_url) =
+                    crate::physical_plan::write_location::resolve_metadata_location_from_properties(
+                        &metadata.properties,
+                        table_url,
+                    )?
+                {
+                    let location = crate::physical_plan::write_location::metadata_file_location(
+                        &metadata_dir_url,
+                        &name,
+                    )?;
+                    let object_path =
+                        crate::table::metadata_loader::metadata_location_to_object_path(&location)?;
+                    (object_path, location, true, name.clone(), name)
+                } else {
+                    let file = format!("metadata/{name}");
+                    let location = relative_metadata_location(table_url, &file)?;
+                    (Path::from(file.clone()), location, false, file, name)
+                }
             }
         };
-        let location = table_metadata_location(table_url, &file)?;
-        let bytes = encode_metadata_file(&file, &json)
+        let bytes = encode_metadata_file(&file_for_codec, &json)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         Ok(Self {
-            path: Path::from(file),
+            path,
             location,
+            use_base,
             bytes: Bytes::from(bytes),
             version,
             style,
@@ -114,6 +191,21 @@ impl MetadataFileCommit {
 
     pub(crate) fn location(&self) -> &str {
         &self.location
+    }
+
+    pub(crate) fn target_store<'a>(
+        &self,
+        store: &'a StoreContext,
+    ) -> &'a Arc<dyn object_store::ObjectStore> {
+        if self.use_base {
+            &store.base
+        } else {
+            &store.prefixed
+        }
+    }
+
+    pub(crate) async fn delete(&self, store: &StoreContext) -> object_store::Result<()> {
+        self.target_store(store).delete(&self.path).await
     }
 
     /// Only definite conflicts may be retried; other errors can leave publication uncertain.
@@ -138,8 +230,8 @@ impl MetadataFileCommit {
         &self,
         store: &StoreContext,
     ) -> Result<MetadataWriteOutcome> {
-        match store
-            .prefixed
+        let target = self.target_store(store);
+        match target
             .put_opts(
                 &self.path,
                 self.bytes.clone().into(),
@@ -154,7 +246,7 @@ impl MetadataFileCommit {
             Err(error) => {
                 // An internal retry can return AlreadyExists after the first PUT succeeded.
                 // Only exact-object readback can resolve that lost acknowledgement.
-                let observed = match store.prefixed.get(&self.path).await {
+                let observed = match target.get(&self.path).await {
                     Ok(object) => object.bytes().await.ok(),
                     Err(_) => None,
                 };
@@ -214,6 +306,9 @@ impl MetadataFileCommit {
     }
 
     pub(crate) async fn write_hint(&self, store: &StoreContext) {
+        if self.use_base {
+            return;
+        }
         write_version_hint(&store.prefixed, &self.version_hint).await;
     }
 }
@@ -389,6 +484,7 @@ mod tests {
             let publication = MetadataFileCommit {
                 path: Path::from("metadata/v2.metadata.json"),
                 location: "memory:///table/metadata/v2.metadata.json".into(),
+                use_base: false,
                 bytes: Bytes::from_static(b"exact prepared metadata"),
                 version: 2,
                 style: MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?),
@@ -440,6 +536,7 @@ mod tests {
         let publication = MetadataFileCommit {
             path: Path::from("metadata/v2.metadata.json"),
             location: "memory:///table/metadata/v2.metadata.json".into(),
+            use_base: false,
             bytes: Bytes::from_static(b"prepared"),
             version: 2,
             style: MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?),
@@ -552,6 +649,7 @@ mod tests {
             let mut publication = MetadataFileCommit {
                 path: Path::from("metadata/v2.metadata.json"),
                 location: "memory:///table/metadata/v2.metadata.json".into(),
+                use_base: false,
                 bytes: Bytes::from_static(b"prepared"),
                 version: 2,
                 style,
@@ -696,6 +794,123 @@ mod tests {
                     key
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unique_metadata_commit_honors_write_metadata_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::spec::{FormatVersion, PartitionSpec, Schema};
+
+        let table = Url::parse("s3://bucket/warehouse/table/")?;
+        let custom_meta = "s3://bucket/warehouse/table/custom_meta";
+        let mut metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": FormatVersion::V2,
+            "location": table.as_str(),
+            "last-updated-ms": 0,
+            "last-column-id": 0,
+            "schemas": [Schema::builder().build()?],
+            "current-schema-id": 0,
+            "partition-specs": [PartitionSpec::unpartitioned_spec()]
+        }))?;
+        let named_metadata = Url::parse("s3://bucket/metadata/")?;
+        for style in [
+            MetadataFileStyle::Unique,
+            MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?),
+        ] {
+            let commit = MetadataFileCommit::prepare(&named_metadata, &metadata, 0, style)?;
+            assert_eq!(
+                commit.location(),
+                named_metadata.join(commit.path().as_ref())?.as_str()
+            );
+        }
+
+        metadata
+            .properties
+            .insert("write.metadata.path".to_string(), custom_meta.to_string());
+
+        let base = Arc::new(object_store::memory::InMemory::new());
+        let store = StoreContext::new(base.clone(), &table)?;
+        let commit = MetadataFileCommit::prepare(&table, &metadata, 0, MetadataFileStyle::Unique)?;
+
+        assert!(
+            commit
+                .location()
+                .starts_with(&format!("{custom_meta}/00000-")),
+            "unexpected metadata location: {}",
+            commit.location()
+        );
+        assert_eq!(
+            commit.write_replacement(&store).await?,
+            MetadataWriteOutcome::Written
+        );
+        assert!(base.head(commit.path()).await.is_ok());
+
+        // Custom metadata paths skip writing a table-local version-hint.text.
+        commit.write_hint(&store).await;
+        assert!(
+            store
+                .prefixed
+                .head(&Path::from("metadata/version-hint.text"))
+                .await
+                .is_err()
+        );
+
+        commit.delete(&store).await?;
+        assert!(base.head(commit.path()).await.is_err());
+
+        // Also cover a path outside table_url, a relative path, and a file:// path.
+        for (table_str, configured_path, expected_prefix) in [
+            (
+                "s3://bucket/warehouse/table/",
+                "s3://bucket/external-meta",
+                "s3://bucket/external-meta/00001-",
+            ),
+            (
+                "s3://bucket/warehouse/table/",
+                "relative-meta",
+                "s3://bucket/warehouse/table/relative-meta/00001-",
+            ),
+            (
+                "file:///tmp/iceberg/table/",
+                "file:///tmp/iceberg/external-meta",
+                "file:///tmp/iceberg/external-meta/00001-",
+            ),
+        ] {
+            let table_url = Url::parse(table_str)?;
+            let mut case_metadata = metadata.clone();
+            case_metadata.location = table_url.to_string();
+            case_metadata.properties.insert(
+                "write.metadata.path".to_string(),
+                configured_path.to_string(),
+            );
+            let case_base = Arc::new(object_store::memory::InMemory::new());
+            let case_store = StoreContext::new(case_base.clone(), &table_url)?;
+            let case_commit = MetadataFileCommit::prepare(
+                &table_url,
+                &case_metadata,
+                1,
+                MetadataFileStyle::Unique,
+            )?;
+            assert!(
+                case_commit.location().starts_with(expected_prefix),
+                "expected prefix {expected_prefix}, got {}",
+                case_commit.location()
+            );
+            assert_eq!(
+                case_commit.write_replacement(&case_store).await?,
+                MetadataWriteOutcome::Written
+            );
+            assert!(case_base.head(case_commit.path()).await.is_ok());
+            case_commit.write_hint(&case_store).await;
+            assert!(
+                case_store
+                    .prefixed
+                    .head(&Path::from("metadata/version-hint.text"))
+                    .await
+                    .is_err()
+            );
         }
         Ok(())
     }

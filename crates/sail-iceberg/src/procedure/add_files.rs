@@ -16,12 +16,13 @@ use sail_data_source::listing::utils::{is_hidden_path_name, is_metadata_file};
 
 use super::arguments::{optional_bool, optional_i32, optional_string_map, required_string};
 use super::import_schema::ImportSchema;
+use super::migration::SourceScan;
 use super::snapshot::operation::PreparedSnapshotOperation;
 use crate::io::StoreContext;
+use crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::*;
 use crate::table::files::{ManifestScope, SnapshotScope, collect_live_files, scan_manifests};
-use crate::table::metadata_loader::table_metadata_location;
 
 pub(super) fn supports_import_format(format: &str) -> bool {
     format.eq_ignore_ascii_case("parquet") || format.eq_ignore_ascii_case("avro")
@@ -34,16 +35,43 @@ pub(super) fn catalog_directory_url(location: String) -> Result<url::Url> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum ImportOutput {
     AddFiles(SchemaRef),
-    FileCount(SchemaRef),
+    Snapshot(SchemaRef),
+    Migrate {
+        schema: SchemaRef,
+        marks_backup_atomically: bool,
+    },
 }
 
 impl ImportOutput {
+    fn source_scan(
+        &self,
+        columns: Option<&[String]>,
+        registered: bool,
+        backup: bool,
+    ) -> SourceScan {
+        match self {
+            Self::Snapshot(_) => SourceScan::Snapshot,
+            // HMS also returns a synthetic partition for unpartitioned tables.
+            // Only tables with partition columns use the direct-file reader.
+            _ if registered && columns.is_some_and(|names| !names.is_empty()) => SourceScan::Direct,
+            // Registration can leave the original recursive reader active if
+            // marking or dropping the backup fails after publication.
+            Self::Migrate {
+                marks_backup_atomically: false,
+                ..
+            } => SourceScan::Recursive,
+            Self::AddFiles(_) if columns.is_some() && !backup => SourceScan::Recursive,
+            _ => SourceScan::HivePartitions,
+        }
+    }
+
     fn batch(self, count: i64, partitions: Option<i64>) -> Result<RecordBatch> {
         let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![count]))];
         let schema = match self {
-            Self::FileCount(schema) => schema,
+            Self::Snapshot(schema) | Self::Migrate { schema, .. } => schema,
             Self::AddFiles(schema) => {
                 columns.push(Arc::new(Int64Array::from(vec![partitions])));
                 schema
@@ -105,7 +133,7 @@ impl AddFiles {
         metadata: &TableMetadata,
         output_schema: ImportOutput,
     ) -> Result<PreparedSnapshotOperation> {
-        let migration = matches!(output_schema, ImportOutput::FileCount(_));
+        let migration = !matches!(output_schema, ImportOutput::AddFiles(_));
         let parts = &self.source;
         let filter = self
             .filter
@@ -159,15 +187,23 @@ impl AddFiles {
             .as_deref()
             .map(|names| self.source_spec(metadata, names))
             .transpose()?;
+        let metadata_dir =
+            resolve_same_store_metadata_location_from_properties(&metadata.properties, table_url)?;
         let catalog_partitions = if let Some(names) = &declared_parts {
-            let values = names
-                .iter()
-                .map(|name| {
-                    filter
-                        .get(&name.to_lowercase())
-                        .map(|value| (*value).clone())
-                })
-                .collect::<Vec<_>>();
+            // An unselected partition may own the requested manifest directory.
+            // Only push the filter down when no custom path needs validation.
+            let values = if metadata_dir.is_some() {
+                vec![None; names.len()]
+            } else {
+                names
+                    .iter()
+                    .map(|name| {
+                        filter
+                            .get(&name.to_lowercase())
+                            .map(|value| (*value).clone())
+                    })
+                    .collect::<Vec<_>>()
+            };
             ctx.extension::<CatalogManager>()?
                 .list_file_partitions(parts, &values)
                 .await
@@ -175,8 +211,23 @@ impl AddFiles {
         } else {
             None
         };
+        let scan = output_schema.source_scan(
+            declared_parts.as_deref(),
+            catalog_partitions.is_some(),
+            backup_source,
+        );
+        let check_directory = |source: &url::Url| -> Result<()> {
+            if let Some(target) = &metadata_dir {
+                super::migration::check_metadata_location(scan, source, target)?;
+            }
+            Ok(())
+        };
         let sources = match catalog_partitions {
             Some(partitions) => {
+                // Registered partitions can live outside the table root.
+                if metadata_dir.is_some() && matches!(scan, SourceScan::Snapshot) {
+                    check_directory(&catalog_directory_url(location)?)?;
+                }
                 let names = declared_parts.as_deref().unwrap_or_default();
                 let mut sources = Vec::new();
                 for partition in partitions {
@@ -190,11 +241,12 @@ impl AddFiles {
                         .cloned()
                         .zip(partition.values)
                         .collect::<Vec<_>>();
-                    if values.iter().any(|(key, value)| {
+                    let selected = !values.iter().any(|(key, value)| {
                         filter
                             .get(&key.to_lowercase())
                             .is_some_and(|wanted| *wanted != value)
-                    }) {
+                    });
+                    if !selected && metadata_dir.is_none() {
                         continue;
                     }
                     let location = partition.location.ok_or_else(|| {
@@ -202,15 +254,27 @@ impl AddFiles {
                             "Catalog partition is missing its storage location".into(),
                         )
                     })?;
-                    sources.push((
-                        location,
-                        partition.format.resolve(&format),
-                        (!names.is_empty()).then_some(values),
-                    ));
+                    let source_url = catalog_directory_url(location)?;
+                    check_directory(&source_url)?;
+                    if selected {
+                        sources.push((
+                            source_url,
+                            partition.format.resolve(&format),
+                            (!names.is_empty()).then_some(values),
+                        ));
+                    }
                 }
                 sources
             }
-            None => vec![(location, format, None)],
+            None => {
+                let source_url = if catalog_source {
+                    catalog_directory_url(location)?
+                } else {
+                    crate::lake_source::IcebergLakeSource::parse_table_url(vec![location]).await?
+                };
+                check_directory(&source_url)?;
+                vec![(source_url, format, None)]
+            }
         };
         // A path source has no declared columns. Preserve spec/filter validation when no
         // historical spec accepts the supplied keys.
@@ -223,15 +287,10 @@ impl AddFiles {
         let mut pruned_directory = false;
         let mut candidates = vec![];
         let mut inferred_names = declared_parts;
-        for (location, format, registered_partition) in sources {
+        for (source_url, format, registered_partition) in sources {
             if !supports_import_format(&format) {
                 return plan_err!("Unsupported add_files partition format: {format}");
             }
-            let source_url = if catalog_source {
-                catalog_directory_url(location)?
-            } else {
-                crate::lake_source::IcebergLakeSource::parse_table_url(vec![location]).await?
-            };
             validate_source_store(&source_url, table_url)?;
             let source_store = ctx
                 .runtime_env()
@@ -250,37 +309,67 @@ impl AddFiles {
             let objects = if let Some(file) = single_file {
                 vec![file]
             } else {
-                let mut directories = vec![prefix.clone()];
+                let check_local = source_url.scheme() == "file" && metadata_dir.is_some();
+                let mut directories = vec![(prefix.clone(), true)];
                 let mut files = Vec::new();
-                while let Some(directory) = directories.pop() {
+                while let Some((directory, selected)) = directories.pop() {
+                    // TODO: Check for dangling local symlinks that this listing skips.
+                    // Creating the metadata directory can make new manifests visible
+                    // through those links to readers of the source table.
                     let listing = source_store.list_with_delimiter(Some(&directory)).await?;
-                    // S3 can list a zero-byte directory marker as the prefix itself.
-                    files.extend(
-                        listing
-                            .objects
-                            .into_iter()
-                            .filter(|object| object.location != directory),
-                    );
+                    if selected {
+                        // S3 can list a zero-byte directory marker as the prefix itself.
+                        files.extend(
+                            listing
+                                .objects
+                                .into_iter()
+                                .filter(|object| object.location != directory),
+                        );
+                    }
                     for child in listing.common_prefixes {
                         let Some(segment) = child.filename().filter(|s| !is_hidden_path_name(s))
                         else {
                             continue;
                         };
-                        if registered_partition.is_none()
-                            && let Some((name, value)) = segment.split_once('=')
-                        {
-                            if prune_directories
+                        let partition = segment
+                            .split_once('=')
+                            .filter(|_| registered_partition.is_none());
+                        let mut import_child = selected;
+                        if let Some((name, value)) = partition {
+                            if selected
+                                && prune_directories
                                 && let Some(expected) =
                                     filter.get(&decode_partition(name)?.to_lowercase())
                                 && **expected != decode_partition(value)?
                             {
                                 pruned_directory = true;
-                                continue;
+                                import_child = false;
                             }
                         } else if !migration || backup_source {
+                            import_child = false;
+                        }
+                        // A visible symlink can alias the manifest directory anywhere
+                        // below the source. Inspect excluded subtrees without importing them.
+                        if check_local
+                            && match scan {
+                                SourceScan::Snapshot | SourceScan::Recursive => true,
+                                SourceScan::HivePartitions => partition.is_some(),
+                                SourceScan::Direct => false,
+                            }
+                        {
+                            let mut child_url = source_url.clone();
+                            child_url
+                                .path_segments_mut()
+                                .map_err(|()| {
+                                    DataFusionError::Plan(format!("Invalid file URL: {source_url}"))
+                                })?
+                                .clear()
+                                .extend(child.parts());
+                            check_directory(&child_url)?;
+                        } else if !import_child {
                             continue;
                         }
-                        directories.push(child);
+                        directories.push((child, import_child));
                     }
                 }
                 files
@@ -676,13 +765,15 @@ async fn prepare_append(
         let bytes = writer
             .to_avro_bytes_v2()
             .map_err(DataFusionError::Execution)?;
-        let path = format!("metadata/add-files-{}.avro", uuid::Uuid::new_v4());
+        let filename = format!("add-files-{}.avro", uuid::Uuid::new_v4());
+        let (path, manifest_uri) =
+            crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                &metadata.properties,
+                table_url,
+                &filename,
+            )?;
         let mut descriptor = writer
-            .into_manifest_file(
-                table_metadata_location(table_url, &path)?,
-                sequence_number,
-                snapshot_id,
-            )
+            .into_manifest_file(manifest_uri, sequence_number, snapshot_id)
             .map_err(DataFusionError::Execution)?;
         descriptor.manifest_length = bytes.len() as i64;
         descriptor.first_row_id = imported_first_row_id;
@@ -690,7 +781,13 @@ async fn prepare_append(
         manifests.push((path, bytes));
     }
     let parent = metadata.current_snapshot();
-    let list_path = format!("metadata/snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+    let list_filename = format!("snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+    let (list_path, manifest_list_uri) =
+        crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+            &metadata.properties,
+            table_url,
+            &list_filename,
+        )?;
     let bytes = list
         .to_bytes_with_context(ManifestListWriteContext {
             version: metadata.format_version,
@@ -700,7 +797,7 @@ async fn prepare_append(
             first_row_id,
         })
         .map_err(DataFusionError::Execution)?;
-    manifests.push((list_path.clone(), bytes));
+    manifests.push((list_path, bytes));
     let mut summary = Summary::new(Operation::Append)
         .with_property("added-data-files", count.to_string())
         .with_property("added-records", rows.to_string())
@@ -737,7 +834,7 @@ async fn prepare_append(
         .with_snapshot_id(snapshot_id)
         .with_sequence_number(sequence_number)
         .with_schema_id(metadata.current_schema_id)
-        .with_manifest_list(table_metadata_location(table_url, &list_path)?)
+        .with_manifest_list(manifest_list_uri)
         .with_summary(summary);
     if let Some(parent) = parent {
         snapshot = snapshot.with_parent_snapshot_id(parent.snapshot_id());
@@ -832,8 +929,42 @@ mod tests {
     use object_store::buffered::DEFAULT_BUFFER_SIZE;
     use object_store::memory::InMemory;
 
-    use super::{import_record_count, validate_source_store};
+    use super::{ImportOutput, SourceScan, import_record_count, validate_source_store};
     use crate::io::test_store::TestStore;
+
+    #[test]
+    fn synthetic_unpartitioned_hms_entry_uses_the_table_reader() {
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let add = ImportOutput::AddFiles(schema.clone());
+        let registration = ImportOutput::Migrate {
+            schema: schema.clone(),
+            marks_backup_atomically: false,
+        };
+        let atomic = ImportOutput::Migrate {
+            schema,
+            marks_backup_atomically: true,
+        };
+        assert!(matches!(
+            add.source_scan(Some(&[]), true, false),
+            SourceScan::Recursive
+        ));
+        assert!(matches!(
+            registration.source_scan(Some(&[]), true, false),
+            SourceScan::Recursive
+        ));
+        assert!(matches!(
+            registration.source_scan(Some(&["p".into()]), true, false),
+            SourceScan::Direct
+        ));
+        assert!(matches!(
+            atomic.source_scan(Some(&[]), false, false),
+            SourceScan::HivePartitions
+        ));
+        assert!(matches!(
+            add.source_scan(Some(&["p".into()]), true, false),
+            SourceScan::Direct
+        ));
+    }
 
     #[test]
     fn source_store_includes_azure_container() -> Result<(), Box<dyn std::error::Error>> {

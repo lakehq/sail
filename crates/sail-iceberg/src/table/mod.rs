@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 pub use cache::IcebergMetadataCache;
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 use datafusion::execution::TaskContext;
 pub use metadata_loader::find_latest_metadata_file;
 use url::Url;
@@ -148,8 +148,7 @@ impl Table {
         } else {
             None
         };
-        let metadata_object_path =
-            metadata_loader::metadata_location_to_object_path(&metadata_file)?;
+        let metadata_object_path = object_store::path::Path::parse(&metadata_file)?;
 
         let metadata = match metadata_cache_ctx {
             Some(ref meta_cache) => match meta_cache.lookup_table_metadata(
@@ -271,7 +270,10 @@ impl Table {
 
     /// Build an Iceberg table scan that reflects the requested snapshot options.
     pub fn new_scan(&self, options: &IcebergReadOptions) -> Result<IcebergScan> {
-        if self.metadata.current_snapshot().is_none() && !options.has_snapshot_selector() {
+        if options.start_snapshot_id.is_none()
+            && self.metadata.current_snapshot().is_none()
+            && !options.has_snapshot_selector()
+        {
             let schema = self.metadata.current_schema().cloned().ok_or_else(|| {
                 DataFusionError::Plan("No current schema found in table metadata".to_string())
             })?;
@@ -293,6 +295,10 @@ impl Table {
             self.metadata.default_spec_id,
         )?;
         read_scan.set_table_metadata(&self.metadata)?;
+        if let Some(start) = options.start_snapshot_id {
+            // The lazy manifest reader can only scan one snapshot.
+            return read_scan.with_incremental_appends(start, &self.metadata);
+        }
         Ok(read_scan.with_metadata_as_data_read(options.metadata_as_data_read))
     }
 
@@ -307,6 +313,63 @@ impl Table {
         })
     }
 
+    fn incremental_end_snapshot(
+        &self,
+        options: &IcebergReadOptions,
+        snapshot_id: Option<i64>,
+    ) -> Result<&Snapshot> {
+        let by_id = |id| {
+            self.metadata
+                .snapshots
+                .iter()
+                .find(|s| s.snapshot_id() == id)
+        };
+        // Spark resolves a branch selector before planning the scan. It only checks that
+        // the named snapshot exists here, even if the reference is a tag.
+        if let Some(branch) = options.branch.as_deref()
+            && branch != MAIN_BRANCH
+            && self
+                .metadata
+                .refs
+                .get(branch)
+                .and_then(|r| by_id(r.snapshot_id))
+                .is_none()
+        {
+            return plan_err!("Cannot use branch (does not exist): {branch}");
+        }
+        if let Some(version) = &options.version_as_of {
+            let time_travel = if let Some(id) = snapshot_id {
+                if by_id(id).is_none() {
+                    return plan_err!("Cannot find snapshot with ID {id}");
+                }
+                true
+            } else if version == MAIN_BRANCH && self.metadata.current_snapshot().is_some() {
+                // Older metadata can represent main with just current-snapshot-id.
+                false
+            } else {
+                let reference = self.metadata.refs.get(version).ok_or_else(|| {
+                    plan_datafusion_err!(
+                        "Cannot find matching snapshot ID or reference name for version {version}"
+                    )
+                })?;
+                !reference.is_branch()
+            };
+            if time_travel {
+                return plan_err!("Cannot use time travel in incremental scan");
+            }
+        }
+
+        // Only the explicit end ID changes the default endpoint, even for a branch read.
+        match options.end_snapshot_id {
+            Some(id) => {
+                by_id(id).ok_or_else(|| plan_datafusion_err!("Cannot find the end snapshot: {id}"))
+            }
+            None => self.metadata.current_snapshot().ok_or_else(|| {
+                plan_datafusion_err!("End snapshot is not set and table has no current snapshot")
+            }),
+        }
+    }
+
     fn select_snapshot(&self, options: &IcebergReadOptions) -> Result<(Schema, Snapshot)> {
         let snapshot_id = options.snapshot_id.or_else(|| {
             options
@@ -314,12 +377,12 @@ impl Table {
                 .as_deref()
                 .and_then(|version| version.parse::<i64>().ok())
         });
-        let (chosen_snapshot, use_snapshot_schema) = if let Some(id) = snapshot_id {
-            if options.has_incremental_bounds {
-                return Err(DataFusionError::Plan(
-                    "Cannot use time travel in incremental scan".to_string(),
-                ));
-            }
+        let (chosen_snapshot, use_snapshot_schema) = if options.start_snapshot_id.is_some() {
+            (
+                self.incremental_end_snapshot(options, snapshot_id)?.clone(),
+                false,
+            )
+        } else if let Some(id) = snapshot_id {
             (
                 self.metadata
                     .snapshots
@@ -366,11 +429,6 @@ impl Table {
                         "Iceberg ref {ref_name} is not a tag"
                     )));
                 }
-                if options.has_incremental_bounds && !reference.is_branch() {
-                    return Err(DataFusionError::Plan(
-                        "Cannot use time travel in incremental scan".to_string(),
-                    ));
-                }
                 (reference.snapshot_id, !reference.is_branch())
             };
             (
@@ -388,11 +446,6 @@ impl Table {
                 use_snapshot_schema,
             )
         } else if let Some(ts_ms) = options.timestamp_as_of {
-            if options.has_incremental_bounds {
-                return Err(DataFusionError::Plan(
-                    "Cannot use time travel in incremental scan".to_string(),
-                ));
-            }
             (find_snapshot_by_ts(&self.metadata, ts_ms)?.clone(), true)
         } else {
             (
@@ -463,7 +516,10 @@ fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Result<&Snapshot> {
 /// OneLake does this: a table written through the GUID address
 /// (`abfss://<workspace-id>@onelake.../<item-id>/Tables/...`) is reported by the catalog under
 /// its friendly name (`abfss://<workspace>@onelake.../<item>.Lakehouse/Tables/...`).
-fn metadata_root_on_other_authority(table_url: &Url, metadata_location: &str) -> Option<Url> {
+pub(crate) fn metadata_root_on_other_authority(
+    table_url: &Url,
+    metadata_location: &str,
+) -> Option<Url> {
     let metadata_url = sail_data_source::parse_absolute_directory_url(metadata_location)?;
     (metadata_url.scheme() == table_url.scheme()
         && metadata_url.authority() != table_url.authority())
@@ -567,8 +623,8 @@ mod tests {
 
         // 1. Explicit UUID-named metadata_location caches and avoids repeated object-store GETs.
         let uuid_table_url = url("s3://bucket/warehouse/db/t_uuid/")?;
-        let uuid_meta_obj =
-            "warehouse/db/t_uuid/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        // A custom directory can start with a key segment resembling a URL scheme.
+        let uuid_meta_obj = "team:archive/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
         let uuid_meta_loc = format!("s3://bucket/{uuid_meta_obj}");
         inner
             .put(

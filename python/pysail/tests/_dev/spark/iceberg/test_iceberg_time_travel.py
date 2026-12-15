@@ -200,11 +200,19 @@ def test_time_travel_rejects_incremental_bounds(spark, iceberg_snapshot_history,
             {"timestampAsOf": stamp},
             {"timestamp_as_of": stamp},
             {"snapshot-id": snapshots[1]["snapshot-id"]},
-            {"versionAsOf": snapshots[1]["snapshot-id"]},
-            {"version_as_of": snapshots[1]["snapshot-id"]},
         ]:
             with pytest.raises(Exception, match="Cannot use time travel in incremental scan"):
                 _read_with_selector(spark, table, path, entry, bounds | selector).collect()
+
+    for selector in [
+        {"versionAsOf": snapshots[1]["snapshot-id"]},
+        {"version_as_of": snapshots[1]["snapshot-id"]},
+    ]:
+        for bounds in [start, start | end]:
+            with pytest.raises(Exception, match="Cannot use time travel in incremental scan"):
+                _read_with_selector(spark, table, path, entry, bounds | selector).collect()
+        with pytest.raises(Exception, match="Cannot set only `end-snapshot-id`"):
+            _read_with_selector(spark, table, path, entry, end | selector).collect()
 
 
 @pytest.mark.parametrize("entry", ["path", "table", "identifier"])

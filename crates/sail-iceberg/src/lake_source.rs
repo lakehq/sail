@@ -651,10 +651,7 @@ impl LakeSource for IcebergLakeSource {
             )
             .await?
         };
-        let metadata_location = table_url
-            .join(&bootstrap.metadata_file)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .to_string();
+        let metadata_location = bootstrap.metadata_location;
 
         Ok(LakeSourceCreateTableResult {
             iceberg_display: Some(Box::new(crate::catalog_support::table_display(
@@ -1654,6 +1651,9 @@ pub(crate) enum IcebergReadPurpose {
 }
 
 fn iceberg_options_select_table_version(options: &IcebergReadOptions) -> bool {
+    if options.start_snapshot_id.is_some() {
+        return options.end_snapshot_id.is_some();
+    }
     options.version_as_of.is_some()
         || options.timestamp_as_of.is_some()
         || options.snapshot_id.is_some()
@@ -1835,11 +1835,15 @@ impl IcebergLakeSource {
         }
 
         let path = &paths[0];
-        sail_data_source::parse_absolute_directory_url(path).ok_or_else(|| {
+        let mut url = sail_data_source::parse_absolute_directory_url(path).ok_or_else(|| {
             DataFusionError::Plan(format!(
                 "Iceberg table location must be an absolute path or URL: {path}"
             ))
-        })
+        })?;
+        if url.path().ends_with("//") {
+            url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
+        }
+        Ok(url)
     }
 
     pub(crate) fn partition_columns_from_metadata(
@@ -2427,6 +2431,16 @@ mod tests {
     }
 
     #[test]
+    fn parse_table_url_normalizes_repeated_trailing_separators() -> Result<()> {
+        let url = futures::executor::block_on(IcebergLakeSource::parse_table_url(vec![
+            "s3://bucket/table///".to_string(),
+        ]))?;
+        assert_eq!(url.as_str(), "s3://bucket/table/");
+        assert_eq!(crate::utils::url_to_object_path(&url)?.as_ref(), "table");
+        Ok(())
+    }
+
+    #[test]
     fn parse_table_url_accepts_windows_drive_paths() -> Result<()> {
         let url = futures::executor::block_on(IcebergLakeSource::parse_table_url(vec![
             r"C:\Users\runneradmin\AppData\Local\Temp\iceberg_table".to_string(),
@@ -2545,6 +2559,14 @@ mod tests {
         };
         assert!(source.pins_snapshot(&opts(&[])));
         assert!(source.pins_snapshot(&opts(&[("branch", "main")])));
+        assert!(source.pins_snapshot(&opts(&[("start-snapshot-id", "101")])));
+        assert!(source.pins_snapshot(&opts(&[
+            ("start-snapshot-id", "101"),
+            ("versionAsOf", "audit")
+        ])));
+        let bounded = opts(&[("start-snapshot-id", "101"), ("end-snapshot-id", "102")]);
+        assert!(!source.pins_snapshot(&bounded));
+        assert!(source.selects_table_version(&bounded));
         assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "t1")])));
         assert!(!source.pins_snapshot(&opts(&[("ref", "t1")])));

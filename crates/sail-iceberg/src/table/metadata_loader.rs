@@ -92,6 +92,7 @@ pub(crate) fn metadata_file_version_from_path(path: &str) -> Option<i32> {
 
 pub(crate) fn metadata_location_to_object_path(metadata_location: &str) -> Result<ObjectPath> {
     match crate::utils::parse_absolute_url(metadata_location) {
+        Some(url) if url.scheme() == "file" => crate::io::literal_uri_path(&url, metadata_location),
         Some(url) => crate::utils::url_to_object_path(&url),
         None => ObjectPath::parse(metadata_location.trim_start_matches('/'))
             .map_err(|e| DataFusionError::External(Box::new(e))),
@@ -108,8 +109,13 @@ pub(crate) fn table_metadata_location(table_url: &Url, metadata_file: &str) -> R
     }
 
     let relative_metadata_file = relative_metadata_file(table_url, metadata_file)?;
+    relative_metadata_location(table_url, &relative_metadata_file)
+}
+
+/// Generated filenames are always table-relative, even if the table is named `metadata`.
+pub(crate) fn relative_metadata_location(table_url: &Url, relative: &str) -> Result<String> {
     Ok(table_url
-        .join(&relative_metadata_file)
+        .join(relative)
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .to_string())
 }
@@ -177,12 +183,6 @@ pub(crate) fn encode_metadata_file(path: &str, data: &[u8]) -> io::Result<Vec<u8
     }
 }
 
-pub(crate) fn metadata_file_extension_from_properties(
-    properties: &HashMap<String, String>,
-) -> Result<&'static str> {
-    Ok(MetadataFileCodec::from_properties(properties)?.file_extension())
-}
-
 /// Writes the non-authoritative Iceberg metadata version hint.
 ///
 /// This is best-effort: failures are logged because the hint is only an optional
@@ -225,25 +225,27 @@ pub(crate) async fn load_registered_metadata_with_meta(
         Some(url) => runtime.object_store_registry.get_store(&url)?,
         None => table_store.clone(),
     };
-    load_metadata_file_bytes_with_meta(&store, object_path).await
+    // This is already an object key. A colon in its first segment does not
+    // introduce another URL scheme.
+    load_metadata_file_bytes_with_meta(&store, &ObjectPath::parse(object_path)?).await
 }
 
 pub(crate) async fn load_metadata_file_bytes(
     object_store: &Arc<dyn object_store::ObjectStore>,
     metadata_location: &str,
 ) -> Result<Vec<u8>> {
-    load_metadata_file_bytes_with_meta(object_store, metadata_location)
+    let path = metadata_location_to_object_path(metadata_location)?;
+    load_metadata_file_bytes_with_meta(object_store, &path)
         .await
         .map(|(bytes, _)| bytes)
 }
 
 async fn load_metadata_file_bytes_with_meta(
     object_store: &Arc<dyn object_store::ObjectStore>,
-    metadata_location: &str,
+    metadata_path: &ObjectPath,
 ) -> Result<(Vec<u8>, object_store::ObjectMeta)> {
-    let metadata_path = metadata_location_to_object_path(metadata_location)?;
     let result = object_store
-        .get(&metadata_path)
+        .get(metadata_path)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let meta = result.meta.clone();
@@ -251,7 +253,7 @@ async fn load_metadata_file_bytes_with_meta(
         .bytes()
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let decoded = decode_metadata_file(metadata_location, &metadata_data)
+    let decoded = decode_metadata_file(metadata_path.as_ref(), &metadata_data)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     Ok((decoded, meta))
 }
@@ -296,6 +298,9 @@ pub(crate) async fn latest_metadata_file(
     )
 }
 
+// TODO: Account for tables with a custom write.metadata.path during location checks.
+// Listing only the default directory can miss an occupied location or allow path-based
+// adoption of stale metadata after the catalog pointer moves to a different directory.
 pub(crate) async fn ensure_new_table_location(
     store: &Arc<dyn object_store::ObjectStore>,
     table_url: &Url,
@@ -393,8 +398,8 @@ mod tests {
 
     use super::{
         MetadataFileCodec, MetadataFileName, decode_metadata_file, encode_metadata_file,
-        find_latest_metadata_file, metadata_file_extension_from_properties,
-        metadata_location_to_object_path, parse_metadata_file_name, table_metadata_location,
+        find_latest_metadata_file, metadata_location_to_object_path, parse_metadata_file_name,
+        table_metadata_location,
     };
 
     #[test]
@@ -529,7 +534,9 @@ mod tests {
     #[expect(clippy::unwrap_used)]
     fn chooses_metadata_file_extension_from_properties() {
         assert_eq!(
-            metadata_file_extension_from_properties(&HashMap::new()).unwrap(),
+            MetadataFileCodec::from_properties(&HashMap::new())
+                .unwrap()
+                .file_extension(),
             ".metadata.json"
         );
 
@@ -539,7 +546,9 @@ mod tests {
             "gzip".to_string(),
         );
         assert_eq!(
-            metadata_file_extension_from_properties(&properties).unwrap(),
+            MetadataFileCodec::from_properties(&properties)
+                .unwrap()
+                .file_extension(),
             ".gz.metadata.json"
         );
 
@@ -547,7 +556,7 @@ mod tests {
             "write.metadata.compression-codec".to_string(),
             "zstd".to_string(),
         );
-        assert!(metadata_file_extension_from_properties(&properties).is_err());
+        assert!(MetadataFileCodec::from_properties(&properties).is_err());
     }
 
     #[tokio::test]

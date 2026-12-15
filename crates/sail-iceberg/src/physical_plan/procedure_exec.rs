@@ -380,6 +380,9 @@ impl ExecutionPlan for IcebergProcedureExec {
                     )
                 })?;
                 let table_url = table.table_url().await?;
+                let table_url = rewrite_data_files
+                    .metadata_root(&table_url)
+                    .unwrap_or(table_url);
                 let mut stream = IcebergCommitExec::new(
                     input,
                     table_url,

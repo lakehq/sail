@@ -2,6 +2,7 @@
 # ruff: noqa: S608
 
 import json
+import os
 import struct
 
 import pyarrow as pa
@@ -315,17 +316,42 @@ def test_table_stats_variant_and_no_primitive_columns(spark, tmp_path):
             spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
-@pytest.mark.parametrize("directory", ["stats files", "stats%20files"])
-def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory):
+def test_invalid_metadata_directory_is_rejected_before_publication(spark, tmp_path):
+    spark.sql(f"CREATE TABLE invalid_directory (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+    try:
+        before = _find_latest_metadata(tmp_path)
+        with pytest.raises(Exception, match="query or fragment"):
+            spark.sql(
+                "ALTER TABLE invalid_directory SET TBLPROPERTIES ('write.metadata.path'='archive#2026')"
+            ).collect()
+        assert _find_latest_metadata(tmp_path) == before
+        spark.sql("INSERT INTO invalid_directory VALUES (1)")
+        assert spark.table("invalid_directory").collect() == [(1,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS invalid_directory")
+
+
+@pytest.mark.parametrize(
+    "directory",
+    [
+        "stats files",
+        "stats%20files",
+        pytest.param(r"stats\files", marks=pytest.mark.skipif(os.name == "nt", reason="Unix filename")),
+    ],
+)
+@pytest.mark.parametrize("relative", [True, False])
+def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory, relative):
     name = "avro_partition_stats"
-    path, metadata = tmp_path / "table", tmp_path / directory
+    path = tmp_path / "table"
+    metadata = (path if relative else tmp_path) / directory
+    configured = directory if relative else str(metadata)
     spark.sql(
         f"CREATE TABLE {name} (id INT, p INT) USING iceberg PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(path))}'"
     )
     try:
         spark.sql(f"INSERT INTO {name} VALUES (1,10),(2,10)")
         spark.sql(
-            f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='avro', 'write.metadata.path'='{escape_sql_string_literal(str(metadata))}')"
+            f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='avro', 'write.metadata.path'='{escape_sql_string_literal(configured)}')"
         )
         ndv = _local_file_path(spark.sql(f"CALL system.compute_table_stats('{name}')").first()[0])
         file = _local_file_path(spark.sql(f"CALL system.compute_partition_stats('{name}')").first()[0])
@@ -337,6 +363,8 @@ def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory
         assert first.data_record_count == 2
         spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='parquet')")
         spark.sql(f"INSERT INTO {name} VALUES (3,20)")
+        assert list(metadata.glob("manifest-*.avro"))
+        assert list(metadata.glob("snap-*.avro"))
         current_file = _local_file_path(spark.sql(f"CALL system.compute_partition_stats('{name}')").first()[0])
         second = pq.read_table(current_file).to_pylist()
         assert [(row["partition"]["p"], row["data_record_count"]) for row in second] == [(10, 2), (20, 1)]

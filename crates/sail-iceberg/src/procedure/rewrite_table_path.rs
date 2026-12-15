@@ -15,6 +15,9 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use parquet::file::properties::WriterProperties;
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::iceberg::strip_trailing_slashes;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 use url::Url;
 use uuid::Uuid;
@@ -162,10 +165,11 @@ pub(super) async fn execute(
         .object_store_registry
         .get_store(table_url)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let store = StoreContext::new(base_store, table_url)?;
+    let store = StoreContext::new(base_store, table_url)?.with_runtime(ctx.try_runtime_handle());
 
-    let (current_metadata_location, current_metadata) =
-        load_current_metadata_with_location(ctx, &store, table_url, table).await?;
+    let (current_metadata_location, current_metadata, table_url, store) =
+        load_current_metadata_with_location(ctx, store, table_url, table).await?;
+    let table_url = &table_url;
 
     if !current_metadata.encryption_keys.is_empty()
         || current_metadata
@@ -535,8 +539,8 @@ pub(super) async fn execute(
                     }
                     if rewritten_manifest_paths.contains(path.as_str()) {
                         copy_plan.insert((
-                            staging_path(path, &args.source_prefix, &staging_dir)?,
-                            new_path(path, &args.source_prefix, &args.target_prefix)?,
+                            copy_plan_path(path, &args.source_prefix, &staging_dir)?,
+                            copy_plan_path(path, &args.source_prefix, &args.target_prefix)?,
                         ));
                     }
                 }
@@ -616,10 +620,10 @@ pub(super) async fn execute(
 
 async fn load_current_metadata_with_location(
     ctx: &TaskContext,
-    store: &StoreContext,
+    store: StoreContext,
     table_url: &Url,
     table: &ProcedureTable,
-) -> Result<(String, TableMetadata)> {
+) -> Result<(String, TableMetadata, Url, StoreContext)> {
     let catalog_table = table
         .lakehouse_table()
         .map(|context| context.catalog_table());
@@ -645,8 +649,33 @@ async fn load_current_metadata_with_location(
             table_metadata_location(table_url, &latest)?
         }
     };
-    let metadata = read_table_metadata(ctx, store, &full_location).await?;
-    Ok((full_location, metadata))
+    let metadata = read_table_metadata(ctx, &store, &full_location).await?;
+    let (resolved_url, resolved_store) =
+        resolve_loaded_table_root(ctx, table.lakehouse_table(), table_url, store, &metadata)?;
+    Ok((full_location, metadata, resolved_url, resolved_store))
+}
+
+fn resolve_loaded_table_root(
+    ctx: &TaskContext,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    table_url: &Url,
+    store: StoreContext,
+    metadata: &TableMetadata,
+) -> Result<(Url, StoreContext)> {
+    crate::operations::metadata_commit::validate_rest_table_uuid(lakehouse_table, metadata)?;
+    if let Some(root) =
+        crate::table::metadata_root_on_other_authority(table_url, &metadata.location)
+    {
+        let rebind_store = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&root)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let rebind_ctx =
+            StoreContext::new(rebind_store, &root)?.with_runtime(ctx.try_runtime_handle());
+        return Ok((root, rebind_ctx));
+    }
+    Ok((table_url.clone(), store))
 }
 
 async fn resolve_io(
@@ -915,6 +944,10 @@ fn metadata_directory(current_metadata_location: &str) -> Result<String> {
     if dir.is_empty() {
         return plan_err!("Failed to get the metadata file root directory");
     }
+    // Default staging is a URI derived from a literal Iceberg metadata pointer.
+    if crate::utils::parse_absolute_url(dir).is_some_and(|url| url.scheme() == "file") {
+        return Ok(crate::io::literal_file_url(dir)?.to_string());
+    }
     Ok(dir.to_string())
 }
 
@@ -998,7 +1031,7 @@ async fn rewrite_version_file(
     staging_dir: &str,
     copy_plan: &mut BTreeSet<(String, String)>,
 ) -> Result<()> {
-    let staged = staging_path(version_file_path, source_prefix, staging_dir)?;
+    let staged = copy_plan_path(version_file_path, source_prefix, staging_dir)?;
     let rewritten = replace_metadata_paths(metadata, source_prefix, target_prefix)?;
     let json = rewritten
         .to_json()
@@ -1017,7 +1050,7 @@ async fn rewrite_version_file(
     .await?;
     copy_plan.insert((
         staged,
-        new_path(version_file_path, source_prefix, target_prefix)?,
+        copy_plan_path(version_file_path, source_prefix, target_prefix)?,
     ));
     Ok(())
 }
@@ -1037,6 +1070,17 @@ fn replace_metadata_paths(
         WRITE_METADATA_LOCATION_PROPERTY,
     ] {
         if let Some(value) = updated.properties.get(key).cloned() {
+            if is_relative_table_location_property(key, &value) {
+                validate_preserved_relative_property(
+                    key,
+                    &value,
+                    &metadata.location,
+                    &updated.location,
+                    source_prefix,
+                    target_prefix,
+                )?;
+                continue;
+            }
             updated.properties.insert(
                 key.to_string(),
                 new_path(&value, source_prefix, target_prefix)?,
@@ -1186,7 +1230,10 @@ async fn rewrite_manifest_file(
         match entry.data_file.content {
             DataContentType::Data => {
                 if in_copy_plan {
-                    copy_plan.insert((source_file_path, target_file_path));
+                    copy_plan.insert((
+                        copy_plan_path(&source_file_path, source_prefix, source_prefix)?,
+                        copy_plan_path(&source_file_path, source_prefix, target_prefix)?,
+                    ));
                 }
             }
             DataContentType::PositionDeletes => {
@@ -1203,14 +1250,17 @@ async fn rewrite_manifest_file(
                 }
                 if in_copy_plan {
                     copy_plan.insert((
-                        staging_path(&source_file_path, source_prefix, staging_dir)?,
-                        target_file_path,
+                        copy_plan_path(&source_file_path, source_prefix, staging_dir)?,
+                        copy_plan_path(&source_file_path, source_prefix, target_prefix)?,
                     ));
                 }
             }
             DataContentType::EqualityDeletes => {
                 if in_copy_plan {
-                    copy_plan.insert((source_file_path, target_file_path));
+                    copy_plan.insert((
+                        copy_plan_path(&source_file_path, source_prefix, source_prefix)?,
+                        copy_plan_path(&source_file_path, source_prefix, target_prefix)?,
+                    ));
                 }
             }
         }
@@ -1288,9 +1338,8 @@ async fn rewrite_manifest_list_file(
                 mf.manifest_path
             );
         }
-        let target_mf_path = new_path(&mf.manifest_path, source_prefix, target_prefix)?;
         let mut new_mf = mf.clone();
-        new_mf.manifest_path = target_mf_path.clone();
+        new_mf.manifest_path = new_path(&mf.manifest_path, source_prefix, target_prefix)?;
         if let Some(&new_length) = manifest_lengths.get(&mf.manifest_path) {
             new_mf.manifest_length = new_length;
         }
@@ -1302,8 +1351,8 @@ async fn rewrite_manifest_list_file(
         }
         if rewritten_manifest_paths.contains(mf.manifest_path.as_str()) {
             copy_plan.insert((
-                staging_path(&mf.manifest_path, source_prefix, staging_dir)?,
-                target_mf_path,
+                copy_plan_path(&mf.manifest_path, source_prefix, staging_dir)?,
+                copy_plan_path(&mf.manifest_path, source_prefix, target_prefix)?,
             ));
         }
         writer.append(new_mf);
@@ -1322,7 +1371,7 @@ async fn rewrite_manifest_list_file(
         )
         .map_err(DataFusionError::Execution)?;
 
-    let staged_ml_path = staging_path(&snapshot.manifest_list, source_prefix, staging_dir)?;
+    let staged_ml_path = copy_plan_path(&snapshot.manifest_list, source_prefix, staging_dir)?;
     write_staged_object_bytes(
         ctx,
         store,
@@ -1335,7 +1384,7 @@ async fn rewrite_manifest_list_file(
     .await?;
     copy_plan.insert((
         staged_ml_path,
-        new_path(&snapshot.manifest_list, source_prefix, target_prefix)?,
+        copy_plan_path(&snapshot.manifest_list, source_prefix, target_prefix)?,
     ));
     Ok(())
 }
@@ -1718,15 +1767,116 @@ pub(super) fn new_path(path: &str, source_prefix: &str, target_prefix: &str) -> 
     ))
 }
 
-pub(super) fn staging_path(
-    original_path: &str,
+/// Relative `write.data.path` and `write.metadata.path` values stay relative to
+/// `metadata.location` and move with the table without prefix rewriting.
+fn is_relative_table_location_property(key: &str, value: &str) -> bool {
+    if key != WRITE_DATA_LOCATION_PROPERTY && key != WRITE_METADATA_LOCATION_PROPERTY {
+        return false;
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized = if key == WRITE_METADATA_LOCATION_PROPERTY && cfg!(unix) {
+        trimmed.to_owned()
+    } else {
+        trimmed.replace('\\', "/")
+    };
+    !normalized.starts_with('/')
+        && crate::utils::parse_absolute_url(trimmed).is_none()
+        && crate::utils::file_url_from_absolute_path(&normalized).is_none()
+}
+
+fn parse_directory_url(path: &str) -> Result<Url> {
+    let mut url = sail_data_source::parse_absolute_directory_url(path).ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "Iceberg table location must be an absolute path or URL: {path}"
+        ))
+    })?;
+    if url.path().ends_with("//") {
+        url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
+    }
+    Ok(url)
+}
+
+fn validate_preserved_relative_property(
+    key: &str,
+    value: &str,
+    source_location: &str,
+    target_location: &str,
     source_prefix: &str,
-    staging_dir: &str,
-) -> Result<String> {
-    Ok(combine_paths(
-        staging_dir,
-        &relativize(original_path, source_prefix)?,
-    ))
+    target_prefix: &str,
+) -> Result<()> {
+    if value.trim().is_empty() {
+        return Ok(());
+    }
+    let source_table_url = parse_directory_url(source_location)?;
+    let target_table_url = parse_directory_url(target_location)?;
+    let source_prefix_url = parse_directory_url(source_prefix)?;
+    let target_prefix_url = parse_directory_url(target_prefix)?;
+
+    let resolve = |table_url: &Url| -> Result<Option<Url>> {
+        if key == WRITE_METADATA_LOCATION_PROPERTY {
+            let properties = HashMap::from([(key.to_string(), value.to_string())]);
+            crate::physical_plan::write_location::resolve_metadata_directory(&properties, table_url)
+        } else {
+            crate::physical_plan::write_location::resolve_data_location_from_property_value(
+                Some(value),
+                table_url,
+            )
+        }
+    };
+    let Some(resolved_source) = resolve(&source_table_url)? else {
+        return Ok(());
+    };
+    let Some(resolved_target) = resolve(&target_table_url)? else {
+        return Ok(());
+    };
+
+    let format_prefix = |url: &Url| -> String {
+        if key == WRITE_METADATA_LOCATION_PROPERTY && url.scheme() == "file" {
+            format!("file://{}{}", url.authority(), url.path())
+        } else {
+            url.to_string()
+        }
+    };
+    let format_resolved = |url: &Url| -> Result<String> {
+        if key == WRITE_METADATA_LOCATION_PROPERTY && url.scheme() == "file" {
+            crate::physical_plan::write_location::local_metadata_location(url)
+        } else {
+            Ok(url.to_string())
+        }
+    };
+
+    let resolved_source = format_resolved(&resolved_source)?;
+    let resolved_target = format_resolved(&resolved_target)?;
+    let expected_target = new_path(
+        &resolved_source,
+        &format_prefix(&source_prefix_url),
+        &format_prefix(&target_prefix_url),
+    )?;
+    if strip_trailing_slashes(&resolved_target) != strip_trailing_slashes(&expected_target) {
+        return plan_err!(
+            "Relative property '{key}' = '{value}' resolves to {resolved_target} after rewrite, expected {expected_target}"
+        );
+    }
+    Ok(())
+}
+
+/// The file list uses URIs. Only the relative Iceberg object key is literal.
+/// The caller already supplied an encoded staging, source, or target prefix.
+fn copy_plan_path(original_path: &str, source_prefix: &str, destination: &str) -> Result<String> {
+    let relative = relativize(original_path, source_prefix)?;
+    if let Some(mut url) = crate::utils::parse_absolute_url(destination)
+        && url.scheme() == "file"
+    {
+        url.path_segments_mut()
+            .map_err(|()| DataFusionError::Plan(format!("Invalid file URI: {destination}")))?
+            .pop_if_empty()
+            .extend(relative.split('/'));
+        return Ok(url.to_string());
+    }
+    Ok(combine_paths(destination, &relative))
 }
 
 #[cfg(test)]
@@ -1764,7 +1914,7 @@ mod tests {
         );
         assert!(new_path("s3://other/tbl/a.parquet", "s3://src/tbl", "s3://dst/tbl").is_err());
         assert_eq!(
-            staging_path(
+            copy_plan_path(
                 "s3://src/tbl/metadata/v1.metadata.json",
                 "s3://src/tbl",
                 "s3://stage/run1/"
@@ -1777,6 +1927,185 @@ mod tests {
             "v1.metadata.json"
         );
         assert_eq!(file_name("v1.metadata.json"), "v1.metadata.json");
+    }
+
+    #[test]
+    fn default_staging_escapes_literal_local_keys() -> Result<()> {
+        let dir = metadata_directory("file:///tmp/src/meta%20files/v1.metadata.json")?;
+        assert_eq!(dir, "file:///tmp/src/meta%2520files/");
+        assert_eq!(
+            copy_plan_path(
+                "file:///tmp/src/meta%20files/m.avro",
+                "file:///tmp/src",
+                &dir
+            )?,
+            "file:///tmp/src/meta%2520files/meta%2520files/m.avro"
+        );
+        assert_eq!(
+            copy_plan_path(
+                "file:///tmp/src/data/p=a%20b/delete.parquet",
+                "file:///tmp/src",
+                &dir
+            )?,
+            "file:///tmp/src/meta%2520files/data/p=a%2520b/delete.parquet"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replace_metadata_paths_preserves_relative_table_location_properties()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "location": "s3://src/tbl",
+            "last-updated-ms": 1,
+            "last-column-id": 0,
+            "current-schema-id": 0,
+            "schemas": [{"schema-id": 0, "type": "struct", "fields": []}],
+            "properties": {
+                "write.metadata.path": "custom_meta",
+                "write.data.path": "custom_data"
+            }
+        }))?;
+        let rewritten = replace_metadata_paths(&metadata, "s3://src/tbl", "s3://dst/tbl")?;
+        assert_eq!(rewritten.location, "s3://dst/tbl");
+        assert_eq!(
+            rewritten
+                .properties
+                .get("write.metadata.path")
+                .map(String::as_str),
+            Some("custom_meta")
+        );
+        assert_eq!(
+            rewritten
+                .properties
+                .get("write.data.path")
+                .map(String::as_str),
+            Some("custom_data")
+        );
+
+        // A parent-relative path stays valid when the parent directory is inside source_prefix.
+        let mut sibling_metadata = metadata.clone();
+        sibling_metadata.location = "s3://src/db/tbl".to_string();
+        sibling_metadata
+            .properties
+            .insert("write.metadata.path".into(), "../shared_meta".into());
+        sibling_metadata
+            .properties
+            .insert("write.data.path".into(), "../shared_data".into());
+        let rewritten_sibling =
+            replace_metadata_paths(&sibling_metadata, "s3://src/db", "s3://dst/db")?;
+        assert_eq!(
+            rewritten_sibling
+                .properties
+                .get("write.metadata.path")
+                .map(String::as_str),
+            Some("../shared_meta")
+        );
+
+        // Escaping source_prefix via `..` must be rejected.
+        assert!(
+            replace_metadata_paths(&sibling_metadata, "s3://src/db/tbl", "s3://dst/db/tbl")
+                .is_err()
+        );
+
+        // Traversing above source_prefix and re-entering by leaf name breaks when the leaf changes.
+        let mut leaf_reentry = metadata.clone();
+        leaf_reentry.location = "s3://src/db/tbl".to_string();
+        leaf_reentry
+            .properties
+            .insert("write.metadata.path".into(), "../tbl/custom_meta".into());
+        assert!(
+            replace_metadata_paths(&leaf_reentry, "s3://src/db/tbl", "s3://dst/db/tbl_new")
+                .is_err()
+        );
+
+        // Root-anchored leading slash values are not table-relative on any platform.
+        assert!(!is_relative_table_location_property(
+            WRITE_METADATA_LOCATION_PROPERTY,
+            "/shared_meta"
+        ));
+        assert!(!is_relative_table_location_property(
+            WRITE_DATA_LOCATION_PROPERTY,
+            "/shared_data"
+        ));
+        let mut root_anchored = metadata.clone();
+        root_anchored
+            .properties
+            .insert("write.metadata.path".into(), "/shared_meta".into());
+        assert!(replace_metadata_paths(&root_anchored, "s3://src/tbl", "s3://dst/tbl").is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_loaded_table_root_checks_rest_uuid_and_rebinds_authority()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use datafusion::prelude::SessionContext;
+        use object_store::memory::InMemory;
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
+            LakehouseFormat, LakehouseOperation, MetadataPointerAuthority, ScanAuthority,
+            TableLifecycle,
+        };
+
+        let session = SessionContext::new();
+        let ctx = session.task_ctx();
+        let friendly = Url::parse(
+            "abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/t/",
+        )?;
+        let guid = Url::parse("abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/t/")?;
+        let friendly_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let guid_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        ctx.runtime_env()
+            .register_object_store(&friendly, Arc::clone(&friendly_store));
+        ctx.runtime_env()
+            .register_object_store(&guid, Arc::clone(&guid_store));
+
+        let table_uuid = Uuid::new_v4();
+        let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "table-uuid": table_uuid.to_string(),
+            "location": guid.as_str(),
+            "last-updated-ms": 1,
+            "last-column-id": 0,
+            "current-schema-id": 0,
+            "schemas": [{"schema-id": 0, "type": "struct", "fields": []}]
+        }))?;
+
+        let make_context = |table_id: String| {
+            LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("rest".to_string()),
+                vec!["rest".to_string(), "db".to_string(), "t".to_string()],
+                CatalogTableIdentity {
+                    table_id: Some(table_id),
+                    table_uri: Some(friendly.to_string()),
+                },
+                LakehouseOperation::Maintenance,
+                LakehouseFormat::Iceberg,
+                LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: TableLifecycle::External,
+                    pointer: MetadataPointerAuthority::IcebergRest,
+                    commit: CommitAuthority::IcebergRestCommit,
+                },
+                ScanAuthority::ClientLakeSource,
+            )
+        };
+
+        let store = StoreContext::new(Arc::clone(&friendly_store), &friendly)?;
+        let mismatched = make_context(Uuid::new_v4().to_string());
+        let err = resolve_loaded_table_root(&ctx, Some(&mismatched), &friendly, store, &metadata)
+            .err()
+            .expect("mismatched REST UUID must be rejected");
+        assert!(err.to_string().contains("Catalog UUID"), "{err}");
+
+        let store = StoreContext::new(friendly_store, &friendly)?;
+        let matched = make_context(table_uuid.to_string());
+        let (resolved_url, resolved_store) =
+            resolve_loaded_table_root(&ctx, Some(&matched), &friendly, store, &metadata)?;
+        assert_eq!(resolved_url, guid);
+        assert!(Arc::ptr_eq(&resolved_store.base, &guid_store));
+        Ok(())
     }
 
     #[test]

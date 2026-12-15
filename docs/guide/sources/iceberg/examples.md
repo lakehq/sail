@@ -239,6 +239,21 @@ CALL system.fast_forward('users', 'main', 'audit');
 
 The insert advances only `audit`. The fast-forward succeeds if the head of `main` is an ancestor of the audit snapshot.
 
+## Incremental Append Scans
+
+Use `start-snapshot-id` to read rows appended after a snapshot. Set `end-snapshot-id` to include appends through a particular snapshot, or omit it to read through the current snapshot. Both options take snapshot IDs. To read through a branch head, pass its snapshot ID as the end. A branch name alone leaves the endpoint on `main`.
+
+The following example records the head of `main` on the populated SQL `users` table, appends a row, and reads the new data.
+
+```python
+start = spark.sql("SELECT snapshot_id FROM users.refs WHERE name = 'main'").first().snapshot_id
+spark.sql("INSERT INTO users VALUES (6, 'Frank')")
+rows = spark.read.format("iceberg").option("start-snapshot-id", start).load("users")
+rows.show()
+```
+
+The start must be a strict ancestor of the end. Equal IDs and unrelated branches raise an error. A range containing only deletes, overwrites, or compaction returns no rows. Appends remain visible even if a later snapshot in the range removed those rows. The result uses the current table schema.
+
 ## Metadata and Maintenance
 
 Inspect snapshots and compact the SQL `users` table:

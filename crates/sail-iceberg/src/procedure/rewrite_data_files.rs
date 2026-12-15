@@ -45,6 +45,9 @@ const DEFAULT_PARTIAL_PROGRESS_MAX_COMMITS: usize = 10;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct RewriteDataFilesPlan {
+    // Keep the same storage authority as the scan when the catalog uses an alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata_root: Option<String>,
     expected_snapshot_id: Option<i64>,
     starting_sequence_number: Option<i64>,
     removed_data_file_paths: Vec<String>,
@@ -53,6 +56,10 @@ pub struct RewriteDataFilesPlan {
 }
 
 impl RewriteDataFilesPlan {
+    pub(crate) fn metadata_root(&self, table_url: &url::Url) -> Option<url::Url> {
+        crate::table::metadata_root_on_other_authority(table_url, self.metadata_root.as_deref()?)
+    }
+
     pub fn expected_snapshot_id(&self) -> Option<i64> {
         self.expected_snapshot_id
     }
@@ -443,6 +450,7 @@ pub(super) async fn plan_rewrite_data_files(
         })
     })?;
     let plan = RewriteDataFilesPlan {
+        metadata_root: Some(table.table_url().to_string()),
         expected_snapshot_id,
         // V3 upgraded files have null lineage. Use the new commit's data/file sequence so
         // readers inheriting either sequence agree. Native V3 lineage is materialized.
@@ -989,6 +997,23 @@ fn option_bool(options: &BTreeMap<String, String>, name: &str) -> Result<Option<
 mod tests {
     use super::*;
     use crate::spec::PrimitiveLiteral;
+
+    #[test]
+    fn rewrite_plan_preserves_resolved_authority_across_serialization()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let friendly = url::Url::parse(
+            "abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/t/",
+        )?;
+        let guid = url::Url::parse("abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/t/")?;
+        let mut plan: RewriteDataFilesPlan = serde_json::from_value(serde_json::json!({
+            "removed_data_file_paths": [], "rewritten_data_files_count": 0, "rewritten_bytes_count": 0
+        }))?;
+        assert_eq!(plan.metadata_root(&friendly), None);
+        plan.metadata_root = Some(guid.to_string());
+        let decoded: RewriteDataFilesPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+        assert_eq!(decoded.metadata_root(&friendly), Some(guid));
+        Ok(())
+    }
 
     fn data_file(path: &str, size: u64, partition: i32) -> RewriteFile {
         RewriteFile {

@@ -577,21 +577,16 @@ def test_column_mapped_schema_evolution(spark: SparkSession, table_pair: _TableP
         assert df.schema["s"].dataType["added"].dataType == IntegerType()
 
 
-@pytest.mark.xfail(
-    reason="reading old files after a mergeSchema append of a non-nullable column fails, also without column mapping",
-    strict=True,
-)
 def test_column_mapped_schema_evolution_non_nullable_column(spark: SparkSession, table_pair: _TablePair) -> None:
     evolved = _load_rows(spark, [_row(12, "g1", a=12, b="evolved", c=120)]).withColumn("extra", F.lit("e"))
     options = {"partitionBy": "grp"} if table_pair.partitioned else {}
     table_pair.write(evolved, mode="append", mergeSchema="true", **options)
     table_pair.assert_same()
+    df = table_pair.read("mapped")
+    assert df.schema["extra"].nullable
+    assert _sorted_rows(df.select("id", "extra")) == [(i, None) for i in range(1, 9)] + [(12, "e")]
 
 
-@pytest.mark.skip(
-    reason="reading old files after a mergeSchema append of a non-nullable nested field panics the server,"
-    " also without column mapping"
-)
 def test_column_mapped_schema_evolution_non_nullable_nested_field(spark: SparkSession, table_pair: _TablePair) -> None:
     evolved = _load_rows(spark, [_row(12, "g1", a=12, b="evolved", c=120)]).withColumn(
         "s", F.col("s").withField("added", F.lit(1))
@@ -599,14 +594,25 @@ def test_column_mapped_schema_evolution_non_nullable_nested_field(spark: SparkSe
     options = {"partitionBy": "grp"} if table_pair.partitioned else {}
     table_pair.write(evolved, mode="append", mergeSchema="true", **options)
     table_pair.assert_same()
+    df = table_pair.read("mapped")
+    assert df.schema["s"].dataType["added"].nullable
+    assert _sorted_rows(df.select("id", "s.added")) == [(i, None) for i in range(1, 9)] + [(12, 1)]
 
 
-@pytest.mark.xfail(
-    reason="setting a struct column to NULL fails a type check, also without column mapping", strict=True
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        pytest.param("UPDATE {t} SET s = NULL WHERE id = 1", None, id="top-level"),
+        pytest.param("UPDATE {t} SET s.inner = NULL WHERE id = 1", Row(a=1, b="x", inner=None), id="nested"),
+    ],
 )
-def test_column_mapped_update_struct_to_null(table_pair: _TablePair) -> None:
-    table_pair.sql("UPDATE {t} SET s = NULL WHERE id = 1")
+def test_column_mapped_update_struct_to_null(table_pair: _TablePair, statement: str, expected: Row | None) -> None:
+    table_pair.sql(statement)
     table_pair.assert_same()
+    assert _sorted_rows(table_pair.read("mapped").filter("id <= 2").select("id", "s")) == [
+        (1, expected),
+        (2, Row(a=2, b="y", inner=Row(c=20, d="inner2"))),
+    ]
 
 
 def test_column_mapped_time_travel(table_pair: _TablePair) -> None:
