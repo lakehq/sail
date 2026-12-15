@@ -25,6 +25,11 @@ pub(crate) async fn metadata_relation_provider(
     relation_type: IcebergMetadataRelationType,
     options: &IcebergReadOptions,
 ) -> Result<Arc<dyn TableProvider>> {
+    if options.start_snapshot_id.is_some() {
+        return Err(DataFusionError::NotImplemented(
+            "Incremental append scans are not supported for Iceberg metadata tables".to_string(),
+        ));
+    }
     if !relation_type.is_supported() {
         return Err(DataFusionError::NotImplemented(
             relation_type.unsupported_reason(),

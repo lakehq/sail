@@ -99,7 +99,6 @@ Feature: Delta Lake Overwrite
         AS tab(id, category, value)
         """
 
-    @sail-bug
     Scenario: Conditional overwrite rejects a non-deterministic predicate before writing
       When query
         """

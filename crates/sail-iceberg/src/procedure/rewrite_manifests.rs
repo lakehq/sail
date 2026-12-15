@@ -23,7 +23,6 @@ use crate::spec::{
 use crate::table::files::{
     EntrySelection, ManifestScope, SnapshotScope, scan_manifests_with_budget,
 };
-use crate::table::metadata_loader::table_metadata_location;
 
 const TARGET_SIZE_PROPERTY: &str = "commit.manifest.target-size-bytes";
 const DEFAULT_TARGET_SIZE: u64 = 8 * 1024 * 1024;
@@ -354,8 +353,14 @@ impl RewriteManifests {
                     ..
                 } in candidates
                 {
-                    let path = format!("metadata/optimized-m-{}.avro", uuid::Uuid::new_v4());
-                    descriptor.manifest_path = table_metadata_location(table_url, &path)?;
+                    let filename = format!("optimized-m-{}.avro", uuid::Uuid::new_v4());
+                    let (path, manifest_uri) =
+                        crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                            &metadata.properties,
+                            table_url,
+                            &filename,
+                        )?;
+                    descriptor.manifest_path = manifest_uri;
                     if content == ManifestContentType::Data {
                         // All existing entries have explicit row IDs, so no ID space is allocated.
                         descriptor.first_row_id = first_row_id;
@@ -397,7 +402,13 @@ impl RewriteManifests {
         ) {
             list.append(manifest);
         }
-        let list_path = format!("metadata/snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+        let list_filename = format!("snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+        let (list_path, manifest_list_uri) =
+            crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                &metadata.properties,
+                table_url,
+                &list_filename,
+            )?;
         let list_bytes = list
             .to_bytes_with_context_and_limit(
                 ManifestListWriteContext {
@@ -426,7 +437,7 @@ impl RewriteManifests {
             .with_parent_snapshot_id(parent.snapshot_id())
             .with_sequence_number(sequence_number)
             .with_schema_id(metadata.current_schema_id)
-            .with_manifest_list(table_metadata_location(table_url, &list_path)?)
+            .with_manifest_list(manifest_list_uri)
             .with_summary(summary);
         if let Some(first_row_id) = first_row_id {
             snapshot = snapshot.with_first_row_id(first_row_id).with_added_rows(0);

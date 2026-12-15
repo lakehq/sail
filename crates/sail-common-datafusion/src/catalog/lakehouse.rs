@@ -339,7 +339,7 @@ impl LakehouseTableBinding {
     }
 
     pub fn matches_execution(&self, context: &LakehouseExecutionContext) -> bool {
-        self == &Self::from_execution(context)
+        self.matches_binding(Self::from_execution(context))
     }
 
     /// Matches a context returned by an operation-scoped access session.
@@ -351,7 +351,27 @@ impl LakehouseTableBinding {
         let mut access_binding = Self::from_execution(context);
         access_binding.scan = self.scan;
         access_binding.capability_fingerprint = self.capability_fingerprint.clone();
-        self == &access_binding
+        self.matches_binding(access_binding)
+    }
+
+    fn matches_binding(&self, mut other: Self) -> bool {
+        // Iceberg catalogs may add a trailing slash when refreshing a procedure target.
+        if self.format == LakehouseFormat::Iceberg
+            && self.operation == LakehouseOperation::Maintenance
+            && let (Some(expected), Some(actual)) = (
+                &self.table_identity.table_uri,
+                &other.table_identity.table_uri,
+            )
+            && expected != actual
+            && super::iceberg::strip_trailing_slashes(expected)
+                == super::iceberg::strip_trailing_slashes(actual)
+        {
+            other
+                .table_identity
+                .table_uri
+                .clone_from(&self.table_identity.table_uri);
+        }
+        self == &other
     }
 }
 
@@ -470,6 +490,13 @@ mod tests {
             remote_signing_enabled: false,
         });
         assert!(binding.matches_execution(&context));
+
+        context.table_identity.table_uri = Some("s3://bucket/items/".into());
+        assert!(binding.matches_execution(&context));
+        assert!(binding.matches_access_context(&context));
+        context.table_identity.table_uri = Some("s3://bucket/other/".into());
+        assert!(!binding.matches_execution(&context));
+        context.table_identity.table_uri = Some("s3://bucket/items/".into());
 
         context.scan = ScanAuthority::IcebergRestServerSide;
         context.capability_fingerprint = CapabilityFingerprint("changed".to_string());

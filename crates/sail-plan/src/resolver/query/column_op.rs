@@ -15,6 +15,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::attribute::FieldResolution;
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::explode::ExplodeRewriter;
 use crate::resolver::tree::monotonic_id::MonotonicIdRewriter;
@@ -106,12 +107,19 @@ impl PlanResolver<'_> {
                         changed = true;
                     }
                 }
-                let field_id = if changed {
-                    state.register_field_name(renamed)
+                // A column that is not renamed is passed on with its qualifier too, so a
+                // reference through the DataFrame alias still resolves after the rename.
+                // DataFusion's placeholder for unnamed sources is not a Spark qualifier.
+                if changed {
+                    Ok(Expr::Column(column).alias(state.register_field_name(renamed)))
                 } else {
-                    state.register_identity_field(name, column.name())?
-                };
-                Ok(Expr::Column(column).alias(field_id))
+                    let field_id = state.register_identity_field(name, column.name())?;
+                    let qualifier = column
+                        .relation
+                        .clone()
+                        .filter(|relation| relation.table() != UNNAMED_TABLE);
+                    Ok(Expr::Column(column).alias_qualified(qualifier, field_id))
+                }
             })
             .collect::<PlanResult<Vec<_>>>()?;
         Self::projection_reusing_input_fields(expr, input)
@@ -137,14 +145,19 @@ impl PlanResolver<'_> {
                 else {
                     return Some(Err(PlanError::invalid("expecting column to drop")));
                 };
-                let name: Vec<String> = name.into();
-                let Ok(name) = name.one() else {
-                    // Ignore nested names since they cannot match a column name.
-                    // This is not an error in Spark.
-                    return None;
+                let [part] = name.parts() else {
+                    // A multipart name is resolved as a column reference, so its leading
+                    // parts can be a qualifier. Spark drops the column only when the name
+                    // resolves to an output attribute, so a nested field is ignored, but
+                    // an ambiguous name or a missing struct field is an error.
+                    return match self.resolve_field_or_nested_field(&name, plan_id, schema, state) {
+                        Ok(FieldResolution::Resolved(_, Expr::Column(column))) => Some(Ok(column)),
+                        Ok(_) => None,
+                        Err(e) => Some(Err(e)),
+                    };
                 };
                 // An error is returned when there are ambiguous columns.
-                self.resolve_optional_column(schema, &name, plan_id, state)
+                self.resolve_optional_column(schema, part.as_ref(), plan_id, state)
                     .transpose()
             })
             .collect::<PlanResult<Vec<_>>>()?;

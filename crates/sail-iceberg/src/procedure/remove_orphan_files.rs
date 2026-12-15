@@ -224,7 +224,9 @@ async fn current_pointer(
     let fresh =
         IcebergCatalogCommitCoordinator::load_gc_table(ctx, context.catalog_table()).await?;
     if !LakehouseTableBinding::from_execution(&fresh.execution).matches_access_context(context)
-        || fresh.status.location.as_deref() != Some(&table.table_location)
+        || !fresh.status.location.as_deref().is_some_and(|location| {
+            super::expire_snapshots::same_table_location(location, &table.table_location)
+        })
         || !Arc::ptr_eq(
             &ctx.runtime_env().object_store_registry.get_store(url)?,
             &store.base,
@@ -393,7 +395,8 @@ pub(super) async fn execute(
     if !gc_enabled(&metadata) {
         return plan_err!("Cannot delete orphan files: GC is disabled");
     }
-    if checked_path(&store, url, &metadata.location)? != store.prefix_path
+    let root = super::expire_snapshots::strip_trailing_slashes(&metadata.location);
+    if checked_path(&store, url, root)? != store.prefix_path
         || table
             .lakehouse_table()
             .and_then(|t| t.table_identity.table_id.as_ref())

@@ -30,7 +30,7 @@ pub(crate) fn table_feature_names(features: &[TableFeature]) -> String {
 #[derive(Error, Debug)]
 pub enum CommitConflictError {
     #[error(
-        "Commit failed: a concurrent transactions added new data.\nHelp: This transaction's query must be rerun to include the new data. Also, if you don't care to require this check to pass in the future, the isolation level can be set to Snapshot Isolation."
+        "Commit failed: a concurrent transaction added new data.\nHelp: Rerun the transaction to include the new data."
     )]
     ConcurrentAppend,
 

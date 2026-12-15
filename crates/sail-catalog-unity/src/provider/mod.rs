@@ -225,7 +225,7 @@ impl UnityCatalogProvider {
                 namespace.head.to_string(),
             )),
             [x] => Ok((namespace.head.to_string(), x.to_string())),
-            _ => Err(CatalogError::InvalidArgument(format!(
+            _ => Err(CatalogError::InvalidNamespace(format!(
                 "Unity Catalog does not support multi-level schema name: {}",
                 quote_namespace_if_needed(namespace)
             ))),

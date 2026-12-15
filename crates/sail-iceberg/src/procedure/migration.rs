@@ -15,6 +15,7 @@ use sail_catalog::provider::{
 use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, TableAccessCleanupGuard, TableKind, TableReplacement,
+    canonical_storage_key,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
@@ -232,18 +233,26 @@ pub(crate) async fn execute(
         None
     };
     let drop_backup = optional_bool(invocation, "drop_backup")?.unwrap_or(false);
-    let ignore_missing = optional_bool(invocation, "ignore_missing_files")?.unwrap_or(false);
-    if manager
+    let registration = manager
         .catalog_capabilities(destination_catalog)
         .map_err(catalog_error)?
-        .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration)
-    {
+        .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration);
+    let schema = invocation.procedure.schema();
+    let output_schema = if migrate {
+        ImportOutput::Migrate {
+            schema,
+            marks_backup_atomically: !registration && !drop_backup,
+        }
+    } else {
+        ImportOutput::Snapshot(schema)
+    };
+    let ignore_missing = optional_bool(invocation, "ignore_missing_files")?.unwrap_or(false);
+    if registration {
         let url =
             location.ok_or_else(|| DataFusionError::Plan("Missing import location".into()))?;
         let metadata = empty_table_metadata(&url, iceberg_schema, spec, &options.properties)?;
         let runtime = ctx.runtime_handle();
         let ctx = Arc::clone(ctx);
-        let output_schema = invocation.procedure.schema();
         return runtime
             .primary()
             .spawn_detached(async move {
@@ -314,7 +323,7 @@ pub(crate) async fn execute(
         &source,
         parallelism,
         ignore_missing,
-        invocation.procedure.schema(),
+        output_schema,
     )
     .await?;
     if let Some(execution) = replacement.authority.execution().cloned() {
@@ -446,20 +455,68 @@ async fn prepare_import(
     source: &[String],
     parallelism: i32,
     ignore_missing: bool,
-    output_schema: datafusion::arrow::datatypes::SchemaRef,
+    output_schema: ImportOutput,
 ) -> Result<(StoreContext, PreparedSnapshotOperation)> {
     let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?
         .with_runtime(ctx.try_runtime_handle());
     let prepared = AddFiles::for_migration(source.to_vec(), parallelism as usize, ignore_missing)
-        .prepare(
-            ctx,
-            &store,
-            url,
-            metadata,
-            ImportOutput::FileCount(output_schema),
-        )
+        .prepare(ctx, &store, url, metadata, output_schema)
         .await?;
     Ok((store, prepared))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SourceScan {
+    Snapshot,
+    Direct,
+    Recursive,
+    HivePartitions,
+}
+
+// TODO: Protect retained backups on later changes to write.metadata.path and
+// subsequent writes. The migrated table does not record the backup location
+// or its external partitions, so this check currently only runs during import.
+pub(super) fn check_metadata_location(
+    scan: SourceScan,
+    source_url: &url::Url,
+    directory: &url::Url,
+) -> Result<()> {
+    // Source partitions can name the same physical store through scheme
+    // aliases even when writes require an exact scheme match.
+    if canonical_storage_key(source_url) != canonical_storage_key(directory) {
+        return Ok(());
+    }
+    let (source, target) = if source_url.scheme() == "file" {
+        (
+            sail_data_source::canonical_local_path(source_url)?,
+            sail_data_source::canonical_local_path(directory)?,
+        )
+    } else {
+        // Match the decoded listing prefix and the literal remote manifest key.
+        let prefix = object_store::path::Path::from_url_path(source_url.path())?;
+        let target = object_store::path::Path::parse(directory.path())?;
+        (
+            std::path::PathBuf::from(prefix.as_ref()),
+            std::path::PathBuf::from(target.as_ref()),
+        )
+    };
+    let overlaps = match scan {
+        SourceScan::Snapshot => target.starts_with(&source) || source.starts_with(&target),
+        SourceScan::Direct => source == target,
+        SourceScan::Recursive | SourceScan::HivePartitions => {
+            target.strip_prefix(&source).is_ok_and(|relative| {
+                relative.iter().all(|part| {
+                    let name = part.to_string_lossy();
+                    !sail_data_source::listing::utils::is_hidden_path_name(&name)
+                        && (matches!(scan, SourceScan::Recursive) || name.contains('='))
+                })
+            })
+        }
+    };
+    if overlaps {
+        return plan_err!("Iceberg metadata directory overlaps files read from the source table");
+    }
+    Ok(())
 }
 
 fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Result<()> {
@@ -485,4 +542,24 @@ fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Resul
 
 fn is_unknown_commit(error: &DataFusionError) -> bool {
     matches!(error, DataFusionError::External(cause) if cause.downcast_ref::<CatalogError>().is_some_and(|error|matches!(error,CatalogError::CommitStateUnknown(_))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_import_checks_storage_aliases() -> std::result::Result<(), url::ParseError> {
+        let directory = url::Url::parse("s3://bucket/external/")?;
+        for scheme in ["s3", "s3a", "s3n"] {
+            let partition = url::Url::parse(&format!("{scheme}://bucket/external/"))?;
+            assert!(check_metadata_location(SourceScan::Direct, &partition, &directory).is_err());
+            let nested = directory.join("metadata/")?;
+            assert!(check_metadata_location(SourceScan::Direct, &partition, &nested).is_ok());
+            assert!(check_metadata_location(SourceScan::Recursive, &partition, &nested).is_err());
+            let other = url::Url::parse(&format!("{scheme}://other/external/"))?;
+            assert!(check_metadata_location(SourceScan::Direct, &other, &directory).is_ok());
+        }
+        Ok(())
+    }
 }
