@@ -25,6 +25,7 @@ use sail_common::spec::SAIL_LIST_FIELD_NAME;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
+use sail_function::aggregate::approx_top_k::{ApproxTopK, ApproxTopKAccumulate, ApproxTopKCombine};
 use sail_function::aggregate::array_agg::ArrayAgg;
 use sail_function::aggregate::bitmap_and_agg::BitmapAndAgg;
 use sail_function::aggregate::bitmap_construct_agg::BitmapConstructAgg;
@@ -54,7 +55,8 @@ use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
-    AggFunction, AggFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
+    AggFunction, AggFunctionInput, approx_top_k_accumulate_args, approx_top_k_args,
+    approx_top_k_combine_args, coalesce_to_empty_array, count_min_sketch_args,
     get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
     hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
     theta_args_with_default_lg,
@@ -937,6 +939,50 @@ fn approx_count_distinct(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     ))
 }
 
+fn approx_top_k_aggregate(
+    func: AggregateUDF,
+    args: Vec<expr::Expr>,
+    input: AggFunctionInput,
+) -> expr::Expr {
+    expr::Expr::AggregateFunction(AggregateFunction {
+        func: Arc::new(func),
+        params: AggregateFunctionParams {
+            args,
+            distinct: input.distinct,
+            filter: input.filter,
+            order_by: input.order_by,
+            null_treatment: get_null_treatment(input.ignore_nulls),
+        },
+    })
+}
+
+fn approx_top_k(mut input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    let args = approx_top_k_args(std::mem::take(&mut input.arguments))?;
+    Ok(approx_top_k_aggregate(
+        AggregateUDF::from(ApproxTopK::new()),
+        args,
+        input,
+    ))
+}
+
+fn approx_top_k_accumulate(mut input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    let args = approx_top_k_accumulate_args(std::mem::take(&mut input.arguments))?;
+    Ok(approx_top_k_aggregate(
+        AggregateUDF::from(ApproxTopKAccumulate::new()),
+        args,
+        input,
+    ))
+}
+
+fn approx_top_k_combine(mut input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    let args = approx_top_k_combine_args(std::mem::take(&mut input.arguments))?;
+    Ok(approx_top_k_aggregate(
+        AggregateUDF::from(ApproxTopKCombine::new()),
+        args,
+        input,
+    ))
+}
+
 fn hll_sketch_agg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     let args = hll_args_with_default_lg(input.arguments, "hll_sketch_agg")?;
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
@@ -1021,12 +1067,12 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
             "approx_percentile",
             F::default(|| Arc::new(AggregateUDF::from(ApproxPercentileCont::new()))),
         ),
-        ("approx_top_k", F::unknown("approx_top_k")),
+        ("approx_top_k", F::custom(approx_top_k)),
         (
             "approx_top_k_accumulate",
-            F::unknown("approx_top_k_accumulate"),
+            F::custom(approx_top_k_accumulate),
         ),
-        ("approx_top_k_combine", F::unknown("approx_top_k_combine")),
+        ("approx_top_k_combine", F::custom(approx_top_k_combine)),
         ("array_agg", F::custom(array_agg_compacted)),
         ("avg", F::custom(avg)),
         ("bit_and", F::default(bit_and_or_xor::bit_and_udaf)),
