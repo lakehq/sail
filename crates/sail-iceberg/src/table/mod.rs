@@ -7,7 +7,6 @@ pub mod metadata_loader;
 use std::sync::Arc;
 
 pub use cache::IcebergMetadataCache;
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 use datafusion::execution::TaskContext;
@@ -446,20 +445,8 @@ impl Table {
                     })?,
                 use_snapshot_schema,
             )
-        } else if let Some(ts_str) = options.timestamp_as_of.as_deref() {
-            let ts_ms =
-                parse_timestamp_to_ms(ts_str).map_err(|e| DataFusionError::Plan(e.to_string()))?;
-            (
-                find_snapshot_by_ts(&self.metadata, ts_ms)
-                    .cloned()
-                    .ok_or_else(|| {
-                        DataFusionError::Plan(format!(
-                            "No Iceberg snapshot exists at or before timestamp {}",
-                            ts_str
-                        ))
-                    })?,
-                true,
-            )
+        } else if let Some(ts_ms) = options.timestamp_as_of {
+            (find_snapshot_by_ts(&self.metadata, ts_ms)?.clone(), true)
         } else {
             (
                 self.metadata.current_snapshot().cloned().ok_or_else(|| {
@@ -497,78 +484,26 @@ impl Table {
     }
 }
 
-fn parse_timestamp_to_ms(s: &str) -> std::result::Result<i64, String> {
-    let rfc3339_result = DateTime::parse_from_rfc3339(s);
-    if let Ok(dt) = rfc3339_result {
-        return Ok(dt.with_timezone(&Utc).timestamp_millis());
-    }
-
-    let mut last_error = rfc3339_result
-        .err()
-        .map(|e| format!("RFC3339 parsing error: {e}"));
-
-    for format in [
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-    ] {
-        match NaiveDateTime::parse_from_str(s, format) {
-            Ok(naive) => return Ok(Utc.from_utc_datetime(&naive).timestamp_millis()),
-            Err(e) => {
-                last_error = Some(format!("Failed to parse with format '{format}': {e}"));
-            }
-        }
-    }
-
-    let detail = last_error
-        .map(|e| format!(" Details: {e}"))
-        .unwrap_or_default();
-    Err(format!(
-        "Invalid timestamp '{s}'. Supported formats are: RFC3339 (e.g. '2024-01-02T03:04:05Z'), '%Y-%m-%d %H:%M:%S%.f', '%Y-%m-%dT%H:%M:%S%.f', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'.{detail}"
-    ))
-}
-
-fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Option<&Snapshot> {
-    if !meta.snapshot_log.is_empty() {
-        return meta
-            .snapshot_log
-            .iter()
-            .rfind(|e| e.timestamp_ms <= ts_ms)
-            .and_then(|log_entry| {
-                meta.snapshots
-                    .iter()
-                    .find(|s| s.snapshot_id() == log_entry.snapshot_id)
-            });
-    }
-
-    // Legacy metadata without a snapshot log: walk main's published ancestry only so
-    // unpublished staged WAP or branch-only snapshots are never exposed.
-    let mut current_id = meta.current_snapshot_id;
-    let mut visited = std::collections::HashSet::new();
-    let mut best: Option<&Snapshot> = None;
-    while let Some(snapshot_id) = current_id {
-        if !visited.insert(snapshot_id) {
-            break;
-        }
-        let Some(snapshot) = meta
-            .snapshots
-            .iter()
-            .find(|s| s.snapshot_id() == snapshot_id)
-        else {
-            break;
-        };
-        if snapshot.timestamp_ms() <= ts_ms
-            && best.is_none_or(|prev| {
-                (snapshot.timestamp_ms(), snapshot.snapshot_id())
-                    > (prev.timestamp_ms(), prev.snapshot_id())
-            })
-        {
-            best = Some(snapshot);
-        }
-        current_id = snapshot.parent_snapshot_id();
-    }
-    best
+fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Result<&Snapshot> {
+    // A snapshot may have been created on a different branch before publication on main.
+    let entry = meta
+        .snapshot_log
+        .iter()
+        .rfind(|entry| entry.timestamp_ms <= ts_ms)
+        .ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "No Iceberg snapshot exists at or before timestamp {ts_ms} in the snapshot-log"
+            ))
+        })?;
+    meta.snapshots
+        .iter()
+        .find(|snapshot| snapshot.snapshot_id() == entry.snapshot_id)
+        .ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "Snapshot with id {} referenced by the snapshot-log was not found",
+                entry.snapshot_id
+            ))
+        })
 }
 
 /// Return the metadata's own table location when it names the same scheme as `table_url` but a

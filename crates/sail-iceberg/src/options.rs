@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, NaiveDateTime};
 use datafusion::catalog::Session;
 use datafusion::prelude::SessionConfig;
 use sail_common_datafusion::datasource::OptionLayer;
@@ -68,6 +69,28 @@ pub(crate) fn session_snapshot_properties(
         cause: Some(cause),
     })?;
     Ok(properties)
+}
+
+pub(crate) fn parse_timestamp_millis(value: &str) -> Option<i64> {
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
+        return Some(timestamp.timestamp_millis());
+    }
+    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+        .map(|timestamp| timestamp.and_utc().timestamp_millis())
+}
+
+fn parse_timestamp_as_of(key: &str, value: &str) -> DataSourceResult<Option<i64>> {
+    parse_timestamp_millis(value)
+        .map(Some)
+        .ok_or_else(|| DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(
+                "Invalid timestamp. Expected RFC3339 or 'yyyy-MM-dd HH:mm:ss.SSS'".to_string(),
+            ),
+        })
 }
 
 pub mod r#gen {
@@ -392,5 +415,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn incremental_bounds_reject_time_travel_selectors_and_allow_version_as_of()
+    -> DataSourceResult<()> {
+        for items in [
+            vec![
+                ("start-snapshot-id".into(), "1".into()),
+                ("as-of-timestamp".into(), "1000".into()),
+            ],
+            vec![
+                ("end-snapshot-id".into(), "2".into()),
+                ("snapshot-id".into(), "1".into()),
+            ],
+            vec![
+                ("start-snapshot-id".into(), "1".into()),
+                ("tag".into(), "frozen".into()),
+            ],
+        ] {
+            let result =
+                r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+                    items,
+                }]);
+            assert!(
+                matches!(
+                    &result,
+                    Err(DataSourceError::InvalidOption { cause: Some(cause), .. })
+                        if cause == "Cannot use time travel in incremental scan"
+                ),
+                "unexpected result: {result:?}"
+            );
+        }
+
+        let named =
+            r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+                items: vec![
+                    ("start-snapshot-id".into(), "1".into()),
+                    ("versionAsOf".into(), "audit".into()),
+                ],
+            }])?;
+        assert_eq!(named.start_snapshot_id, Some(1));
+        assert_eq!(named.version_as_of.as_deref(), Some("audit"));
+
+        let plain =
+            r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+                items: vec![("versionAsOf".into(), "audit".into())],
+            }])?;
+        assert_eq!(plain.start_snapshot_id, None);
+        Ok(())
     }
 }
