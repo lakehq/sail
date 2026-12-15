@@ -206,14 +206,13 @@ The final query returns `(1, 'Alicia')`, `(3, 'Caroline')`, and `(4, 'Dave')`. V
 Time travel selects an Iceberg snapshot by ID, timestamp, or an existing branch or tag. A timestamp selects the snapshot that was current at or before that time. Timestamp reads require a populated `snapshot-log` and fail if no entry exists at or before the requested time. You cannot combine time travel with `start-snapshot-id` or `end-snapshot-id`.
 
 ```python
-df = spark.read.format("iceberg").option("snapshotId", "123").load(path)
+df = spark.read.format("iceberg").option("versionAsOf", "123").load(path)
 df = spark.read.format("iceberg").option("timestampAsOf", "2025-01-02T03:04:05.678").load(path)
-df = spark.read.format("iceberg").option("as-of-timestamp", 1735787045678).load(path)
 df = spark.read.format("iceberg").option("branch", "main").load(path)
-df = spark.read.format("iceberg").option("tag", "release_1").load(path)
+df = spark.read.format("iceberg").option("versionAsOf", "release_1").load(path)
 ```
 
-Choose one selector per read. The two timestamp examples select the same instant in UTC. Spark 4.1 uses `timestampAsOf`. Sail also accepts the Spark 3.5 Iceberg option `as-of-timestamp`, which takes milliseconds since the Unix epoch.
+Choose one selector per read. Prefer Spark's built-in `versionAsOf` and `timestampAsOf` options for new code. For compatibility with older Apache Iceberg Spark runtimes (Spark 3.5 and 4.0), Sail also accepts the legacy `as-of-timestamp` option (milliseconds since the Unix epoch, e.g. `1735787045678` for the UTC instant above), as well as `snapshot-id` / `snapshotId` and `tag`; Apache Iceberg removed these legacy options in Spark 4.1+.
 
 Use `start-timestamp` and `end-timestamp` only in the `options` map for `system.create_changelog_view`. The changelog excludes the starting commit and includes the ending commit. If the end timestamp precedes the first snapshot, Sail returns an empty changelog even when you specify a starting snapshot ID.
 
