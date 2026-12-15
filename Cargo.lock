@@ -7423,6 +7423,7 @@ dependencies = [
  "arrow-select",
  "bytes",
  "chrono",
+ "crc32fast",
  "datafusion",
  "datafusion-proto",
  "datafusion-spark",
