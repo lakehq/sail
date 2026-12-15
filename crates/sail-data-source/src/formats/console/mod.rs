@@ -50,6 +50,7 @@ impl DataSource for ConsoleDataSource {
             cluster_by: _,
             options,
             lakehouse_table: _,
+            deferred_layout_error: _,
             sql_insert: _,
             identity_columns_to_track: _,
             snapshot_pins: _,

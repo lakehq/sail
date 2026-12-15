@@ -2892,12 +2892,20 @@ fn format_sql_data_type(
     }
 }
 
+fn format_sql_column_path(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|part| quote_sql_ident(part))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 fn format_partition_field_sql(
     field: &sail_common_datafusion::catalog::CatalogPartitionField,
 ) -> String {
     use sail_common_datafusion::catalog::PartitionTransform;
 
-    let col = quote_sql_ident(&field.column);
+    let col = format_sql_column_path(&field.effective_column_path());
     match field.transform.unwrap_or_default() {
         PartitionTransform::Identity => col,
         PartitionTransform::Year => format!("years({col})"),
@@ -3093,12 +3101,7 @@ fn format_show_create_table(
                 } else {
                     let paths = cluster_by
                         .iter()
-                        .map(|path| {
-                            path.iter()
-                                .map(|part| quote_sql_ident(part))
-                                .collect::<Vec<_>>()
-                                .join(".")
-                        })
+                        .map(|path| format_sql_column_path(path))
                         .collect::<Vec<_>>()
                         .join(", ");
                     ddl.push_str(&format!("CLUSTER BY ({paths})\n"));
@@ -3116,11 +3119,13 @@ fn format_show_create_table(
                     let sorts = sort_by
                         .iter()
                         .map(|s| {
-                            format!(
-                                "{} {}",
-                                quote_sql_ident(&s.column),
-                                if s.ascending { "ASC" } else { "DESC" }
-                            )
+                            let path = s.effective_column_path();
+                            let col = if s.column == path.join(".") {
+                                format_sql_column_path(&path)
+                            } else {
+                                quote_sql_ident(&s.column)
+                            };
+                            format!("{col} {}", if s.ascending { "ASC" } else { "DESC" })
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
@@ -4819,6 +4824,7 @@ mod tests {
                     properties: vec![],
                     partition_by: Some(vec![CatalogPartitionField {
                         column: "dt".to_string(),
+                        column_path: vec!["dt".to_string()],
                         transform: None,
                     }]),
                 }))
@@ -5186,10 +5192,12 @@ mod tests {
                 format: "parquet".to_string(),
                 partition_by: vec![CatalogPartitionField {
                     column: "dt".to_string(),
+                    column_path: vec!["dt".to_string()],
                     transform: Some(PartitionTransform::Identity),
                 }],
                 sort_by: vec![CatalogTableSort {
                     column: "id".to_string(),
+                    column_path: vec!["id".to_string()],
                     ascending: false,
                 }],
                 bucket_by: Some(CatalogTableBucketBy {
@@ -5255,6 +5263,61 @@ mod tests {
             format_show_create_table(&view, None, true, &redactor),
             Err(CatalogError::NotSupported(_))
         ));
+
+        assert_eq!(
+            format_partition_field_sql(&CatalogPartitionField {
+                column: "p.x".to_string(),
+                column_path: vec!["p.x".to_string()],
+                transform: None,
+            }),
+            "`p.x`"
+        );
+        assert_eq!(
+            format_partition_field_sql(&CatalogPartitionField {
+                column: "p.x".to_string(),
+                column_path: vec!["p".to_string(), "x".to_string()],
+                transform: None,
+            }),
+            "`p`.`x`"
+        );
+
+        let dotted_and_nested_sort = TableStatus {
+            catalog: Some("sail".to_string()),
+            database: vec!["default".to_string()],
+            name: "sort_quoting".to_string(),
+            kind: TableKind::Table {
+                columns: vec![],
+                comment: None,
+                constraints: vec![],
+                location: Some("/tmp/warehouse/sort_quoting".to_string()),
+                format: "parquet".to_string(),
+                partition_by: vec![],
+                sort_by: vec![
+                    CatalogTableSort {
+                        column: "p.x".to_string(),
+                        column_path: vec!["p.x".to_string()],
+                        ascending: true,
+                    },
+                    CatalogTableSort {
+                        column: "p.x".to_string(),
+                        column_path: vec!["p".to_string(), "x".to_string()],
+                        ascending: false,
+                    },
+                ],
+                bucket_by: Some(CatalogTableBucketBy {
+                    columns: vec!["id".to_string()],
+                    num_buckets: 4,
+                }),
+                properties: vec![],
+                is_external: false,
+            },
+            catalog_metadata: vec![],
+        };
+        let sort_ddl = format_show_create_table(&dotted_and_nested_sort, None, false, &redactor)?;
+        assert!(
+            sort_ddl.contains("SORTED BY (`p.x` ASC, `p`.`x` DESC)"),
+            "unexpected sort_ddl: {sort_ddl}"
+        );
 
         Ok(())
     }

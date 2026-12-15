@@ -890,10 +890,12 @@ mod tests {
         let partition_columns = vec![
             CatalogPartitionField {
                 column: "id".to_string(),
+                column_path: vec!["id".to_string()],
                 transform: None,
             },
             CatalogPartitionField {
                 column: "event_time".to_string(),
+                column_path: vec!["event_time".to_string()],
                 transform: Some(PartitionTransform::Day),
             },
         ];
@@ -941,6 +943,7 @@ mod tests {
         ]));
         let partition_columns = vec![CatalogPartitionField {
             column: "event_time".to_string(),
+            column_path: vec!["event_time".to_string()],
             transform: Some(PartitionTransform::Day),
         }];
         let writer = iceberg_writer_for_schema(true, partition_columns, schema);
@@ -977,6 +980,7 @@ mod tests {
             vec![],
             vec![CatalogPartitionField {
                 column: "id".to_string(),
+                column_path: vec!["id".to_string()],
                 transform: None,
             }],
         ] {

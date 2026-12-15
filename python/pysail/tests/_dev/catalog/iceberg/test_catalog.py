@@ -560,3 +560,18 @@ def test_create_table_partition_truncate(
         "truncate_table",
         ("name", "truncate(10)"),
     )
+
+
+def test_create_table_transform_sort_string(
+    iceberg_rest_catalog: _native._catalog._iceberg.IcebergRestCatalogProvider,
+) -> None:
+    namespace = _namespace("transform_sort_string")
+    _create_database(iceberg_rest_catalog, namespace)
+    created = iceberg_rest_catalog.create_table(
+        namespace,
+        "sorted_table",
+        _PARTITION_COLUMNS,
+        format="iceberg",
+        sort_by=[("years(ts)", True), ("bucket(8, id)", False)],
+    )
+    assert created.sort_by == [("ts", True), ("id", False)]

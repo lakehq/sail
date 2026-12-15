@@ -383,29 +383,88 @@ impl Schema {
         find_path(self.fields(), field_id)
     }
 
+    /// Get field by structured path segments without flattening dots in field names.
+    pub fn field_by_path(&self, path: &[String]) -> Option<&NestedFieldRef> {
+        let [first, rest @ ..] = path else {
+            return None;
+        };
+        let mut current = self.fields.iter().find(|f| f.name == *first)?;
+        for part in rest {
+            let Type::Struct(children) = current.field_type.as_ref() else {
+                return None;
+            };
+            current = children.fields().iter().find(|f| f.name == *part)?;
+        }
+        Some(current)
+    }
+
+    /// Get field id by structured path segments.
+    pub fn field_id_by_path(&self, path: &[String]) -> Option<i32> {
+        self.field_by_path(path).map(|f| f.id)
+    }
+
+    /// Resolve a field id using `path` when non-empty, falling back to `fallback_name` otherwise.
+    pub fn resolve_field_id(&self, path: &[String], fallback_name: &str) -> Option<i32> {
+        if path.is_empty() {
+            self.field_id_by_name(fallback_name)
+        } else {
+            self.field_id_by_path(path)
+        }
+    }
+
+    /// Resolve a field using `path` when non-empty, falling back to `fallback_name` otherwise.
+    pub fn resolve_field(&self, path: &[String], fallback_name: &str) -> Option<&NestedFieldRef> {
+        if path.is_empty() {
+            self.field_by_name(fallback_name)
+        } else {
+            self.field_by_path(path)
+        }
+    }
+
+    pub(crate) fn field_by_path_case_insensitive(
+        &self,
+        path: &[String],
+    ) -> Result<Option<&NestedFieldRef>, String> {
+        let [first, rest @ ..] = path else {
+            return Ok(None);
+        };
+        let display = path.join(".");
+        let first_lower = first.to_lowercase();
+        let mut matches = self
+            .fields
+            .iter()
+            .filter(|f| f.name.to_lowercase() == first_lower);
+        let Some(mut current) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(format!("Ambiguous column '{display}'"));
+        }
+        for part in rest {
+            let Type::Struct(children) = current.field_type.as_ref() else {
+                return Ok(None);
+            };
+            let part_lower = part.to_lowercase();
+            let mut child_matches = children
+                .fields()
+                .iter()
+                .filter(|f| f.name.to_lowercase() == part_lower);
+            let Some(child) = child_matches.next() else {
+                return Ok(None);
+            };
+            if child_matches.next().is_some() {
+                return Err(format!("Ambiguous column '{display}'"));
+            }
+            current = child;
+        }
+        Ok(Some(current))
+    }
+
     /// Get field by field name.
     pub fn field_by_name(&self, field_name: &str) -> Option<&NestedFieldRef> {
         self.name_to_id
             .get(field_name)
             .and_then(|id| self.field_by_id(*id))
-    }
-
-    pub(crate) fn field_by_name_case_insensitive(
-        &self,
-        field_name: &str,
-    ) -> Result<Option<&NestedFieldRef>, String> {
-        let name = field_name.to_lowercase();
-        let mut matches = self
-            .name_to_id
-            .iter()
-            .filter(|(candidate, _)| candidate.to_lowercase() == name);
-        let Some((_, id)) = matches.next() else {
-            return Ok(None);
-        };
-        if matches.next().is_some() {
-            return Err(format!("Ambiguous column '{field_name}'"));
-        }
-        Ok(self.field_by_id(*id))
     }
 
     /// Returns [`highest_field_id`].

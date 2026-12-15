@@ -291,6 +291,7 @@ mod tests {
                 ],
             }],
             lakehouse_table: None,
+            deferred_layout_error: None,
             snapshot_pins: None,
             overwrite_static_partition: vec![],
             catalog_commit: None,

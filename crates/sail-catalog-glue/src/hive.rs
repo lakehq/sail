@@ -863,6 +863,7 @@ mod tests {
             format: "parquet".to_string(),
             partition_by: vec![CatalogPartitionField {
                 column: "id".to_string(),
+                column_path: vec!["id".to_string()],
                 transform: None,
             }],
             sort_by: vec![],

@@ -76,8 +76,8 @@ use crate::table::metadata_loader::{
 use crate::table::{Table, find_latest_metadata_file};
 use crate::utils::metadata::metadata_files_for_version;
 use crate::utils::partition_transform::{
-    catalog_partition_field_from_iceberg, format_partition_expr, format_partition_exprs,
-    iceberg_transform_from_partition_field, partition_field_name,
+    format_partition_expr, format_partition_exprs, iceberg_transform_from_partition_field,
+    partition_field_name,
 };
 
 const MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES: usize = 5;
@@ -157,6 +157,7 @@ impl DataSource for IcebergLakeSource {
             cluster_by,
             options,
             lakehouse_table,
+            deferred_layout_error,
             snapshot_pins: _,
             overwrite_static_partition: _,
             catalog_commit: _,
@@ -184,6 +185,7 @@ impl DataSource for IcebergLakeSource {
                     sort_order,
                     options,
                     lakehouse_table,
+                    deferred_layout_error,
                     planned_metadata_location: None,
                     defer_commit: false,
                     target_file_size: None,
@@ -762,6 +764,7 @@ pub struct IcebergWriteNodeOptions {
     pub sort_order: Vec<Sort>,
     pub options: Vec<OptionLayer>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub deferred_layout_error: Option<String>,
     /// Base metadata already used to plan an operation's input files and schema.
     pub planned_metadata_location: Option<String>,
     /// Leaves the writer action stream uncommitted for a coordinator-owned operation.
@@ -1099,6 +1102,7 @@ pub(crate) async fn plan_iceberg_write(
         sort_order,
         options,
         lakehouse_table,
+        deferred_layout_error,
         planned_metadata_location,
         defer_commit,
         target_file_size,
@@ -1151,16 +1155,6 @@ pub(crate) async fn plan_iceberg_write(
     {
         mode = PhysicalSinkMode::OverwritePartitions;
     }
-
-    let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
-    let physical_sort = sort_order.map(|req| {
-        req.into_iter()
-            .map(|r| datafusion::physical_expr::PhysicalSortExpr {
-                expr: r.expr,
-                options: r.options.unwrap_or_default(),
-            })
-            .collect::<Vec<_>>()
-    });
 
     let table_url = IcebergLakeSource::parse_table_url(vec![path]).await?;
 
@@ -1232,6 +1226,20 @@ pub(crate) async fn plan_iceberg_write(
         }
         _ => {}
     }
+
+    if let Some(err) = deferred_layout_error {
+        return plan_err!("{err}");
+    }
+
+    let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
+    let physical_sort = sort_order.map(|req| {
+        req.into_iter()
+            .map(|r| datafusion::physical_expr::PhysicalSortExpr {
+                expr: r.expr,
+                options: r.options.unwrap_or_default(),
+            })
+            .collect::<Vec<_>>()
+    });
 
     let table = if let Some(metadata_path) = &metadata_path {
         Some(
@@ -1921,18 +1929,26 @@ fn catalog_partition_columns(
                 }
             }
         }
-        let col_name = schema
-            .name_by_field_id(field.source_id)
-            .map(str::to_string)
-            .ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "Partition field references unknown source column id {}",
-                    field.source_id
-                ))
-            })?;
+        let col_path = if let Some(path) = schema.field_path_by_id(field.source_id) {
+            path.into_iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+        } else {
+            let col_name = schema
+                .name_by_field_id(field.source_id)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    DataFusionError::Plan(format!(
+                        "Partition field references unknown source column id {}",
+                        field.source_id
+                    ))
+                })?;
+            vec![col_name]
+        };
         columns.push(
-            catalog_partition_field_from_iceberg(col_name, field.transform)
-                .map_err(DataFusionError::Plan)?,
+            crate::utils::partition_transform::catalog_partition_field_from_iceberg_path(
+                col_path,
+                field.transform,
+            )
+            .map_err(DataFusionError::Plan)?,
         );
     }
 
@@ -1979,20 +1995,25 @@ pub(crate) fn create_table_partition_spec(
     partition_by: &[CatalogPartitionField],
 ) -> Result<PartitionSpec> {
     let mut partition_spec_builder = PartitionSpec::builder();
+    let mut seen_names = std::collections::HashSet::with_capacity(partition_by.len());
+    let mut seen_transforms: Vec<(i32, crate::spec::Transform)> =
+        Vec::with_capacity(partition_by.len());
     for field in partition_by {
         let source_id = iceberg_schema
-            .field_id_by_name(&field.column)
+            .resolve_field_id(&field.column_path, &field.column)
             .ok_or_else(|| {
                 DataFusionError::Plan(format!(
                     "Partition column mismatch: column '{}' not found in schema",
                     format_partition_expr(field)
                 ))
             })?;
-        partition_spec_builder = partition_spec_builder.add_field(
-            source_id,
-            partition_field_name(field),
-            iceberg_transform_from_partition_field(field),
-        );
+        let name = partition_field_name(field);
+        let transform = iceberg_transform_from_partition_field(field);
+        if !seen_names.insert(name.clone()) || seen_transforms.contains(&(source_id, transform)) {
+            return plan_err!("Duplicate partition field: {name}");
+        }
+        seen_transforms.push((source_id, transform));
+        partition_spec_builder = partition_spec_builder.add_field(source_id, name, transform);
     }
     Ok(partition_spec_builder.build())
 }
@@ -2177,6 +2198,7 @@ mod tests {
                         sort_order: vec![],
                         options: vec![],
                         lakehouse_table: None,
+                        deferred_layout_error: None,
                         planned_metadata_location: None,
                         defer_commit,
                         target_file_size: None,

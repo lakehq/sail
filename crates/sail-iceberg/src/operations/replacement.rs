@@ -282,12 +282,14 @@ pub(crate) fn prepare_replacement(
         .sort_by
         .iter()
         .map(|sort| {
-            let source_id = schema.field_id_by_name(&sort.column).ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "replacement sort column not found: {}",
-                    sort.column
-                ))
-            })?;
+            let source_id = schema
+                .resolve_field_id(&sort.column_path, &sort.column)
+                .ok_or_else(|| {
+                    DataFusionError::Plan(format!(
+                        "replacement sort column not found: {}",
+                        sort.column
+                    ))
+                })?;
             Ok(SortField {
                 source_id,
                 source_ids: vec![],
@@ -1745,6 +1747,7 @@ mod tests {
             let mut request = rest_catalog(true, &base)?;
             request.sort_by = vec![CatalogTableSort {
                 column: "old".into(),
+                column_path: vec!["old".into()],
                 ascending: true,
             }];
             let replacement = prepare_replacement(&url, request, None, Some(&base), &input)?;

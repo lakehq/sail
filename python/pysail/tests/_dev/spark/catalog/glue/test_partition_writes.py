@@ -670,9 +670,9 @@ def test_partition_column_name_with_equals_and_case_sensitive_resolution(spark, 
 
     with _spark_conf(spark, "spark.sql.caseSensitive", "true"), _drop_table_after(spark, "test_db.case_sens_tbl"):
         df = spark.createDataFrame([(1, "x")], "id INT, p STRING")
-        with pytest.raises(Exception, match="does not exist"):
+        with pytest.raises(Exception, match=r"(?i)partition column not found"):
             df.write.format("parquet").partitionBy("P").save((tmp_path / "case_sens_path").as_uri())
-        with pytest.raises(Exception, match="does not exist"):
+        with pytest.raises(Exception, match=r"(?i)partition column not found"):
             df.write.format("parquet").mode("overwrite").partitionBy("P").option(
                 "path", (tmp_path / "case_sens_tbl").as_uri()
             ).saveAsTable("test_db.case_sens_tbl")
@@ -1467,19 +1467,19 @@ def test_unicode_case_insensitive_partition_by_column_resolution(spark, moto_end
         assert rows == [(1, "x"), (2, "y"), (3, "z")]
 
         # Duplicate Unicode partition columns under caseSensitive=false are rejected.
-        with pytest.raises(Exception, match="duplicate partition column"):
+        with pytest.raises(Exception, match=r"(?i)duplicate partition column"):
             df.write.format("parquet").partitionBy("\u00c9", "\u00e9").mode("overwrite").save(str(tmp_path / "dup"))
 
         # Ambiguous Unicode schema columns under caseSensitive=false are rejected.
         spark.conf.set(cs_key, "true")
         ambiguous_df = spark.createDataFrame([(1, "x", "y")], ["id", "\u00c9", "\u00e9"])
         spark.conf.set(cs_key, "false")
-        with pytest.raises(Exception, match="ambiguous partition column"):
+        with pytest.raises(Exception, match=r"(?i)ambiguous partition column"):
             ambiguous_df.write.format("parquet").partitionBy("\u00e9").mode("overwrite").save(str(tmp_path / "ambig"))
 
         # Under caseSensitive=true, mismatched Unicode case is rejected for both save and append.
         spark.conf.set(cs_key, "true")
-        with pytest.raises(Exception, match=r"partition column .* does not exist"):
+        with pytest.raises(Exception, match=r"(?i)partition column not found"):
             df.write.format("parquet").partitionBy("\u00e9").mode("overwrite").save(str(tmp_path / "cs"))
         with pytest.raises(Exception, match="different partitioning"):
             df_more.write.format("parquet").partitionBy("\u00e9").mode("append").saveAsTable(table)

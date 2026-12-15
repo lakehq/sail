@@ -572,6 +572,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             cluster_by: _,
             options,
             lakehouse_table,
+            deferred_layout_error,
             sql_insert: _,
             identity_columns_to_track: _,
             snapshot_pins: _,
@@ -601,6 +602,9 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             SinkMode::IgnoreIfExists => {
                 if listing_target_exists(ctx, &url).await? {
                     return LogicalPlanBuilder::empty(false).build();
+                }
+                if let Some(err) = deferred_layout_error {
+                    return plan_err!("{err}");
                 }
             }
             SinkMode::Append

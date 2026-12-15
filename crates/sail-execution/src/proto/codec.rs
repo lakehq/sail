@@ -6910,8 +6910,14 @@ impl RemoteExecutionCodec {
                 Some(PartitionTransform::Truncate(field.transform_value))
             }
         };
+        let column_path = if field.column_path.is_empty() {
+            vec![field.column.clone()]
+        } else {
+            field.column_path.clone()
+        };
         Ok(CatalogPartitionField {
             column: field.column.clone(),
+            column_path,
             transform,
         })
     }
@@ -6940,6 +6946,7 @@ impl RemoteExecutionCodec {
             column: field.column.clone(),
             transform_kind,
             transform_value,
+            column_path: field.effective_column_path().into_owned(),
         })
     }
 
@@ -9073,7 +9080,7 @@ mod tests {
                     ]))],
                 location: "file:///tmp/replacement-codec/".into(),
                 format: "iceberg".into(),
-                partition_by: vec![CatalogPartitionField { column: "id".into(), transform: Some(PartitionTransform::Identity) }],
+                partition_by: vec![CatalogPartitionField { column: "id".into(), column_path: vec!["id".into()], transform: Some(PartitionTransform::Identity) }],
                 sort_by: vec![], properties: vec![("owner".into(), "test".into())],
                 property_updates: vec![("owner".into(), "requested".into())], is_external: true,
             },

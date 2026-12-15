@@ -189,6 +189,7 @@ impl DataSource for DeltaLakeSource {
             cluster_by,
             options,
             lakehouse_table,
+            deferred_layout_error,
             snapshot_pins,
             overwrite_static_partition: _,
             catalog_commit: _,
@@ -277,6 +278,7 @@ impl DataSource for DeltaLakeSource {
                     cluster_by,
                     options,
                     lakehouse_table,
+                    deferred_layout_error,
                     snapshot_pins,
                 },
             )),
@@ -713,6 +715,7 @@ pub struct DeltaWriteNodeOptions {
     #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub options: Vec<OptionLayer>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub deferred_layout_error: Option<String>,
     #[educe(Debug(ignore), PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
 }
@@ -788,6 +791,7 @@ pub(crate) async fn plan_delta_write(
         cluster_by,
         options,
         mut lakehouse_table,
+        deferred_layout_error,
         snapshot_pins,
     } = node.options().clone();
 
@@ -857,7 +861,6 @@ pub(crate) async fn plan_delta_write(
     let enforces_non_cm_replace_schema = existing_catalog_schema.is_some()
         || (table_definition_replace.is_some()
             && resolved_delta_catalog_context(lakehouse_table.as_ref()).is_some());
-    let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;
     let requested_partition_columns = match &table_definition_replace {
         Some(replace) if !replace.partition_by.is_empty() => replace
             .partition_by
@@ -1160,6 +1163,12 @@ pub(crate) async fn plan_delta_write(
             );
         }
     }
+
+    if let Some(err) = deferred_layout_error {
+        return plan_err!("{err}");
+    }
+
+    let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;
 
     if let Some((key, _)) = option_table_properties
         .iter()

@@ -25,6 +25,7 @@ use sail_function::scalar::datetime::timestamp::TimestampParser;
 use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::command::catalog::table::UnresolvedPartitionField;
 use crate::resolver::command::write::{
     TableInfo, WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget,
 };
@@ -646,7 +647,12 @@ impl PlanResolver<'_> {
             })
             .with_format("delta".to_string());
         if !partition_by.is_empty() {
-            builder = builder.with_partition_by(partition_by);
+            builder = builder.with_partition_by(
+                partition_by
+                    .into_iter()
+                    .map(UnresolvedPartitionField::from)
+                    .collect(),
+            );
         }
         self.resolve_write_with_builder(input, builder, state).await
     }
