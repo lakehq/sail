@@ -626,6 +626,176 @@ def test_vacuum_lite_monotonizes_surviving_pre_anchor_commits(spark, tmp_path, c
     assert all(not file.exists() for file in cdc3)
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "dv-anchor-before-checkpoint",
+        "dv-default-logging-anchor-before-checkpoint",
+        "enable-ict-at-checkpoint-no-crc",
+        "no-crc-anchor-before-checkpoint-removes-file",
+        "v0-recent-ict-gap-checkpoint",
+    ],
+)
+def test_vacuum_lite_anchor_before_checkpoint_without_crc(spark, tmp_path, case):
+    path = tmp_path / f"anchor_cp_{case}"
+    target = f"delta.`{path}`"
+    log = path / "_delta_log"
+
+    if case == "dv-anchor-before-checkpoint":
+        (
+            spark.range(4, numPartitions=1)
+            .write.format("delta")
+            .option("delta.enableInCommitTimestamps", "true")
+            .option("delta.enableDeletionVectors", "true")
+            .option("delta.enableChangeDataFeed", "true")
+            .option("delta.checkpointInterval", "3")
+            .save(str(path))
+        )
+        spark.sql(f"DELETE FROM {target} WHERE id = 0").collect()  # noqa: S608
+        spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')").collect()
+        with _settings(
+            spark,
+            **{
+                "spark.databricks.delta.retentionDurationCheck.enabled": "false",
+                "spark.databricks.delta.vacuum.logging.enabled": "false",
+            },
+        ):
+            spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+        spark.sql(f"UPDATE {target} SET id = 10 WHERE id = 1").collect()  # noqa: S608
+        cdc3 = {path / unquote(action["cdc"]["path"]) for action in _commits(path)[3] if "cdc" in action}
+        assert cdc3
+        assert (log / f"{3:020}.checkpoint.parquet").is_file()
+        assert not (log / f"{2:020}.crc").exists()
+        (log / f"{0:020}.json").unlink()
+        old = time.time() - 8 * 24 * 3600
+        for file in log.glob("*.json"):
+            os.utime(file, (old, old))
+        assert spark.sql(f"VACUUM {target} LITE DRY RUN").collect() == []
+        assert all(file.is_file() for file in cdc3)
+        with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+            assert _paths(spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS DRY RUN").collect()) >= {str(f) for f in cdc3}
+            spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+        assert all(not file.exists() for file in cdc3)
+        return
+
+    if case == "dv-default-logging-anchor-before-checkpoint":
+        (
+            spark.range(4, numPartitions=1)
+            .write.format("delta")
+            .option("delta.enableInCommitTimestamps", "true")
+            .option("delta.enableDeletionVectors", "true")
+            .option("delta.checkpointInterval", "5")
+            .save(str(path))
+        )
+        spark.sql(f"DELETE FROM {target} WHERE id = 0").collect()  # noqa: S608
+        spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')").collect()
+        with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+            spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+        assert json.loads((log / "_last_vacuum_info").read_bytes()) == {
+            "latestCommitVersionOutsideOfRetentionWindow": 2
+        }
+        spark.sql(f"INSERT OVERWRITE {target} VALUES (10), (11)").collect()  # noqa: S608
+        removed_v5 = {path / unquote(action["remove"]["path"]) for action in _commits(path)[5] if "remove" in action}
+        assert removed_v5
+        assert (log / f"{5:020}.checkpoint.parquet").is_file()
+        assert not (log / f"{2:020}.crc").exists()
+        for version in (0, 1):
+            (log / f"{version:020}.json").unlink()
+        assert spark.sql(f"VACUUM {target} LITE DRY RUN").collect() == []
+        with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+            assert _paths(spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS DRY RUN").collect()) >= {
+                str(f) for f in removed_v5
+            }
+            spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+        assert all(not file.exists() for file in removed_v5)
+        return
+
+    if case == "enable-ict-at-checkpoint-no-crc":
+        (
+            spark.range(2, numPartitions=1)
+            .write.format("delta")
+            .option("delta.writeChecksumFile.enabled", "false")
+            .option("delta.checkpointInterval", "3")
+            .save(str(path))
+        )
+        spark.sql(f"INSERT OVERWRITE {target} VALUES (10)").collect()  # noqa: S608
+        spark.sql(f"INSERT OVERWRITE {target} VALUES (20)").collect()  # noqa: S608
+        with _settings(
+            spark,
+            **{
+                "spark.databricks.delta.retentionDurationCheck.enabled": "false",
+                "spark.databricks.delta.vacuum.logging.enabled": "false",
+            },
+        ):
+            spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+        spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')").collect()
+        assert (log / f"{3:020}.checkpoint.parquet").is_file()
+        for version in (0, 1):
+            (log / f"{version:020}.json").unlink()
+        assert spark.sql(f"VACUUM {target} LITE DRY RUN").collect() == []
+        with _settings(spark, **{"spark.databricks.delta.vacuum.logging.enabled": "false"}):
+            spark.sql(f"VACUUM {target} LITE").collect()
+        assert json.loads((log / "_last_vacuum_info").read_bytes()) == {
+            "latestCommitVersionOutsideOfRetentionWindow": 2
+        }
+        return
+
+    if case == "no-crc-anchor-before-checkpoint-removes-file":
+        (
+            spark.range(2, numPartitions=1)
+            .write.format("delta")
+            .option("delta.enableInCommitTimestamps", "true")
+            .option("delta.writeChecksumFile.enabled", "false")
+            .option("delta.checkpointInterval", "4")
+            .save(str(path))
+        )
+        spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')").collect()
+        spark.sql(f"INSERT OVERWRITE {target} VALUES (10)").collect()  # noqa: S608
+        with _settings(
+            spark,
+            **{
+                "spark.databricks.delta.retentionDurationCheck.enabled": "false",
+                "spark.databricks.delta.vacuum.logging.enabled": "false",
+            },
+        ):
+            spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+        spark.sql(f"INSERT OVERWRITE {target} VALUES (20)").collect()  # noqa: S608
+        removed_v3 = {path / unquote(action["remove"]["path"]) for action in _commits(path)[3] if "remove" in action}
+        assert removed_v3
+        spark.sql(f"INSERT INTO {target} VALUES (30)").collect()  # noqa: S608
+        assert (log / f"{4:020}.checkpoint.parquet").is_file()
+        for version in (0, 1):
+            (log / f"{version:020}.json").unlink()
+        with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+            assert _paths(spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS DRY RUN").collect()) == {
+                str(f) for f in removed_v3
+            }
+            spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+        assert all(not file.exists() for file in removed_v3)
+        return
+
+    # v0-recent-ict-gap-checkpoint
+    (
+        spark.range(2, numPartitions=1)
+        .write.format("delta")
+        .option("delta.enableInCommitTimestamps", "true")
+        .option("delta.enableChangeDataFeed", "true")
+        .option("delta.checkpointInterval", "2")
+        .save(str(path))
+    )
+    spark.sql(f"INSERT INTO {target} VALUES (10)").collect()  # noqa: S608
+    spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')").collect()
+    spark.sql(f"UPDATE {target} SET id = 20 WHERE id = 0").collect()  # noqa: S608
+    cdc3 = {path / unquote(action["cdc"]["path"]) for action in _commits(path)[3] if "cdc" in action}
+    assert cdc3
+    (log / f"{1:020}.json").unlink()
+    old = time.time() - 8 * 24 * 3600
+    for file in log.glob("*.json"):
+        os.utime(file, (old, old))
+    assert spark.sql(f"VACUUM {target} LITE DRY RUN").collect() == []
+    assert all(file.is_file() for file in cdc3)
+
+
 @pytest.mark.parametrize("case", ["no-boundary", "earlier-boundary"])
 def test_vacuum_lite_preserves_progress_with_longer_retention(spark, tmp_path, case):
     path = tmp_path / f"progress_{case}"

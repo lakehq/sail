@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use datafusion::common::{Result, exec_err};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -15,14 +16,12 @@ use crate::delta_log::{
     LogStoreRef, complete_checkpoint_file_sets, get_actions, in_commit_timestamp_from_actions,
     list_delta_log_entries_from, non_ict_timestamps, parse_checkpoint_version_from_location,
     parse_checksum_version_from_location, parse_commit_version_from_location,
-    read_version_checksum, resolve_effective_protocol_and_metadata, resolve_historical_timestamps,
-    resolve_historical_timestamps_from_state, resolve_historical_timestamps_with_prior,
-    resolve_version_timestamp, version_uses_in_commit_timestamps,
+    read_version_checksum, resolve_version_timestamp, version_uses_in_commit_timestamps,
 };
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
     Action, DELTA_LOG_DIR, DeltaError, DeltaResult, Metadata, Protocol, StorageType, TableFeature,
-    delta_log_root_path,
+    TableProperties, delta_log_root_path,
 };
 use crate::table::{DeltaTable, earliest_searchable_version};
 
@@ -113,7 +112,7 @@ pub(super) async fn discover(
         log_store,
         entries,
         &commit_versions,
-        anchor,
+        previous,
         cutoff,
     )
     .await?
@@ -204,10 +203,11 @@ async fn find_latest_commit_outside_retention(
     log_store: &LogStoreRef,
     entries: Vec<ObjectMeta>,
     commit_versions: &BTreeSet<i64>,
-    anchor: i64,
+    previous: Option<i64>,
     cutoff: i64,
 ) -> Result<Option<i64>> {
     let latest = snapshot.version();
+    let anchor = previous.unwrap_or(0);
     let ict_enabled_now = snapshot.in_commit_timestamps_enabled();
     let ict_enablement = if ict_enabled_now {
         match (
@@ -257,6 +257,7 @@ async fn find_latest_commit_outside_retention(
     }
 
     let max_version = match ict_enablement {
+        Some((version, _)) if version <= anchor => return Ok(None),
         Some((version, _)) => version - 1,
         None => latest,
     };
@@ -264,154 +265,72 @@ async fn find_latest_commit_outside_retention(
         return Ok(None);
     }
 
+    let history_contiguous = commit_versions.range(anchor..).copied().eq(anchor..=latest);
+    let start = previous.map_or(0, |v| v.saturating_add(1).min(latest));
+    if history_contiguous && max_version < start {
+        return Ok(None);
+    }
+
     let Some(earliest) = earliest_searchable_version(&entries, None, latest) else {
         return exec_err!("{INSUFFICIENT_HISTORY}");
     };
-    let anchor_contiguous = commit_versions
-        .range(anchor..=max_version)
-        .copied()
-        .eq(anchor..=max_version);
-    if earliest <= anchor || anchor_contiguous {
-        let base_start = earliest.min(anchor);
-        let prior =
-            resolve_prior_state_before(snapshot, log_store, &entries, commit_versions, base_start)
-                .await?;
-        let timestamps = if base_start == 0 {
-            resolve_historical_timestamps_from_state(
-                snapshot,
-                log_store,
-                entries,
-                0..=max_version,
-                None,
-                None,
-            )
-            .await?
-        } else if let Some(checksum) = read_version_checksum(log_store.as_ref(), base_start).await?
-        {
-            resolve_historical_timestamps_from_state(
-                snapshot,
-                log_store,
-                entries,
-                base_start..=max_version,
-                Some((checksum.protocol, checksum.metadata)),
-                prior.timestamp,
-            )
-            .await?
-        } else if let Some((prev_protocol, prev_metadata)) = prior.contiguous_state {
-            let bytes = log_store
-                .read_commit_entry(base_start)
-                .await?
-                .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
-            let actions = get_actions(base_start, &bytes)?;
-            let initial_state = resolve_effective_protocol_and_metadata(
-                Some(&prev_protocol),
-                Some(&prev_metadata),
-                &actions,
-            );
-            resolve_historical_timestamps_from_state(
-                snapshot,
-                log_store,
-                entries,
-                base_start..=max_version,
-                initial_state,
-                prior.timestamp,
-            )
-            .await?
-        } else if earliest <= anchor {
-            resolve_historical_timestamps_with_prior(
-                snapshot,
-                log_store,
-                entries,
-                earliest..=max_version,
-                prior.timestamp,
-            )
-            .await?
-        } else {
-            return exec_err!("{INSUFFICIENT_HISTORY}");
-        };
-        return Ok(latest_version_at_or_before(&timestamps, cutoff));
-    }
-    if earliest <= max_version {
-        let timestamps = resolve_historical_timestamps(
-            snapshot,
-            log_store,
-            entries.clone(),
-            earliest..=max_version,
-        )
-        .await?;
-        if let Some(found) = latest_version_at_or_before(&timestamps, cutoff) {
-            return Ok(Some(found));
-        }
-    }
 
-    let unreplayable_end = max_version.min(earliest - 1);
-    let mut runs: Vec<(i64, i64)> = Vec::new();
-    for &version in commit_versions.range(anchor..=unreplayable_end) {
-        if let Some((_, end)) = runs.last_mut()
-            && version == *end + 1
-        {
-            *end = version;
-        } else {
-            runs.push((version, version));
-        }
-    }
-    for (run_start, run_end) in runs.into_iter().rev() {
-        let initial_state = initial_protocol_and_metadata(log_store, run_start).await?;
-        let timestamps = resolve_historical_timestamps_from_state(
-            snapshot,
-            log_store,
-            entries.clone(),
-            run_start..=run_end,
-            initial_state,
-            None,
-        )
-        .await?;
-        if let Some(found) = latest_version_at_or_before(&timestamps, cutoff) {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
+    resolve_historical_outside_retention(
+        snapshot,
+        log_store,
+        &entries,
+        commit_versions,
+        earliest,
+        anchor,
+        max_version,
+        history_contiguous,
+        cutoff,
+    )
+    .await
 }
 
-struct PriorCommitState {
-    timestamp: Option<i64>,
-    contiguous_state: Option<(Protocol, Metadata)>,
+struct CommitRecord {
+    version: i64,
+    mtime: i64,
+    has_protocol_action: bool,
+    has_metadata_action: bool,
+    in_commit_timestamp: Option<i64>,
+    protocol: Option<Arc<Protocol>>,
+    metadata: Option<Arc<Metadata>>,
 }
 
-async fn resolve_prior_state_before(
+#[expect(clippy::too_many_arguments)]
+async fn resolve_historical_outside_retention(
     snapshot: &DeltaSnapshot,
     log_store: &LogStoreRef,
     entries: &[ObjectMeta],
     commit_versions: &BTreeSet<i64>,
-    before_version: i64,
-) -> Result<PriorCommitState> {
-    let pre_versions: Vec<i64> = commit_versions.range(..before_version).copied().collect();
-    if pre_versions.is_empty() {
-        return Ok(PriorCommitState {
-            timestamp: None,
-            contiguous_state: None,
-        });
-    }
-
+    earliest: i64,
+    anchor: i64,
+    max_version: i64,
+    history_contiguous: bool,
+    cutoff: i64,
+) -> Result<Option<i64>> {
+    let latest = snapshot.version();
     let commit_mtimes: HashMap<i64, i64> = entries
         .iter()
         .filter_map(|meta| {
             let version = parse_commit_version_from_location(&meta.location)?;
-            (version < before_version).then_some((version, meta.last_modified.timestamp_millis()))
+            (version <= max_version).then_some((version, meta.last_modified.timestamp_millis()))
         })
         .collect();
     let checksum_versions: BTreeSet<i64> = entries
         .iter()
         .filter_map(|meta| {
             let version = parse_checksum_version_from_location(&meta.location)?;
-            (version < before_version).then_some(version)
+            (version <= max_version).then_some(version)
         })
         .collect();
     let checkpoint_entries = entries
         .iter()
         .filter(|meta| {
             parse_checkpoint_version_from_location(&meta.location)
-                .is_some_and(|version| version < before_version)
+                .is_some_and(|version| version <= max_version)
         })
         .cloned();
     let complete_checkpoints: BTreeSet<i64> = complete_checkpoint_file_sets(checkpoint_entries)
@@ -420,7 +339,7 @@ async fn resolve_prior_state_before(
         .collect();
 
     let mut runs: Vec<(i64, i64)> = Vec::new();
-    for version in pre_versions {
+    for &version in commit_versions.range(..=max_version) {
         if let Some((_, end)) = runs.last_mut()
             && version == *end + 1
         {
@@ -430,12 +349,12 @@ async fn resolve_prior_state_before(
         }
     }
 
-    let mut prior_timestamp: Option<i64> = None;
-    let mut contiguous_state = None;
     let buffer_size = snapshot.load_config().log_buffer_size.max(1);
+    let mut prior_timestamp: Option<i64> = None;
+    let mut latest_outside: Option<i64> = None;
 
     for (run_start, run_end) in runs {
-        let mut current_state: Option<(Protocol, Metadata)> = None;
+        let mut records = Vec::with_capacity((run_end - run_start + 1) as usize);
         let mut commits = stream::iter(run_start..=run_end)
             .map(|version| async move {
                 let bytes = log_store
@@ -450,69 +369,198 @@ async fn resolve_prior_state_before(
             let mtime = *commit_mtimes
                 .get(&version)
                 .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
-            let mut seeded_at_version = false;
-            if current_state.is_none() && version > 0 {
-                if checksum_versions.contains(&version)
-                    && let Some(checksum) =
-                        read_version_checksum(log_store.as_ref(), version).await?
+            let commit_protocol = actions.iter().rev().find_map(|action| match action {
+                Action::Protocol(protocol) => Some(Arc::new(protocol.clone())),
+                _ => None,
+            });
+            let commit_metadata = actions.iter().rev().find_map(|action| match action {
+                Action::Metadata(metadata) => Some(Arc::new(metadata.clone())),
+                _ => None,
+            });
+            let has_protocol_action = commit_protocol.is_some();
+            let has_metadata_action = commit_metadata.is_some();
+            let (protocol, metadata) = if version == latest {
+                (
+                    Some(Arc::new(snapshot.protocol().clone())),
+                    Some(Arc::new(snapshot.metadata().clone())),
+                )
+            } else {
+                (commit_protocol, commit_metadata)
+            };
+            records.push(CommitRecord {
+                version,
+                mtime,
+                has_protocol_action,
+                has_metadata_action,
+                in_commit_timestamp: in_commit_timestamp_from_actions(&actions),
+                protocol,
+                metadata,
+            });
+        }
+
+        // Pass 1: propagate protocol/metadata forward and seed missing state from `.crc` files.
+        let mut cur_proto: Option<Arc<Protocol>> = None;
+        let mut cur_meta: Option<Arc<Metadata>> = None;
+        for rec in &mut records {
+            if rec.has_protocol_action {
+                cur_proto = rec.protocol.clone();
+            }
+            if rec.has_metadata_action {
+                cur_meta = rec.metadata.clone();
+            }
+            if ((rec.protocol.is_none() && cur_proto.is_none())
+                || (rec.metadata.is_none() && cur_meta.is_none()))
+                && checksum_versions.contains(&rec.version)
+                && let Some(checksum) =
+                    read_version_checksum(log_store.as_ref(), rec.version).await?
+            {
+                cur_proto = Some(Arc::new(checksum.protocol));
+                cur_meta = Some(Arc::new(checksum.metadata));
+            }
+            if rec.protocol.is_none() {
+                rec.protocol = cur_proto.clone();
+            }
+            if rec.metadata.is_none() {
+                rec.metadata = cur_meta.clone();
+            }
+            cur_proto = rec.protocol.clone();
+            cur_meta = rec.metadata.clone();
+        }
+
+        // Pass 2: propagate protocol/metadata backward across contiguous commits that did not
+        // overwrite them (e.g., from the loaded latest snapshot when `.crc` files are absent).
+        propagate_backward(&mut records);
+
+        // Pass 3: load a checkpoint only when protocol/metadata is still missing at a
+        // checkpointed or replayable boundary, then propagate forward and backward.
+        if records
+            .iter()
+            .any(|rec| rec.protocol.is_none() || rec.metadata.is_none())
+        {
+            let mut seeded = false;
+            let mut cur_proto: Option<Arc<Protocol>> = None;
+            let mut cur_meta: Option<Arc<Metadata>> = None;
+            for rec in &mut records {
+                if rec.has_protocol_action {
+                    cur_proto = rec.protocol.clone();
+                }
+                if rec.has_metadata_action {
+                    cur_meta = rec.metadata.clone();
+                }
+                if ((rec.protocol.is_none() && cur_proto.is_none())
+                    || (rec.metadata.is_none() && cur_meta.is_none()))
+                    && (complete_checkpoints.contains(&rec.version) || rec.version == earliest)
                 {
-                    current_state = Some((checksum.protocol, checksum.metadata));
-                    seeded_at_version = true;
-                } else if complete_checkpoints.contains(&version) {
                     let mut config = snapshot.load_config().clone();
                     config.require_files = false;
                     let mut base = DeltaTable::new(log_store.clone(), config);
-                    base.load_version(version).await?;
+                    base.load_version(rec.version).await?;
                     let base_snapshot = base.snapshot()?;
-                    current_state = Some((
-                        base_snapshot.protocol().clone(),
-                        base_snapshot.metadata().clone(),
-                    ));
-                    seeded_at_version = true;
+                    cur_proto = Some(Arc::new(base_snapshot.protocol().clone()));
+                    cur_meta = Some(Arc::new(base_snapshot.metadata().clone()));
+                    seeded = true;
                 }
-            }
-            if !seeded_at_version
-                && let Some((protocol, metadata)) = resolve_effective_protocol_and_metadata(
-                    current_state.as_ref().map(|(protocol, _)| protocol),
-                    current_state.as_ref().map(|(_, metadata)| metadata),
-                    &actions,
-                )
-            {
-                current_state = Some((protocol, metadata));
-            }
-            let timestamp = if let Some((protocol, metadata)) = &current_state {
-                if version_uses_in_commit_timestamps(version, protocol, metadata) {
-                    in_commit_timestamp_from_actions(&actions).ok_or_else(|| {
-                        DeltaError::generic(format!(
-                            "commit {version} is missing inCommitTimestamp and object metadata fallback is disallowed"
-                        ))
-                    })?
-                } else {
-                    monotonize_step(prior_timestamp, mtime)?
+                if rec.protocol.is_none() {
+                    rec.protocol = cur_proto.clone();
                 }
-            } else {
-                // Without v0, a checkpoint, or a checksum, we cannot prove whether ICT was
-                // enabled at this pre-anchor commit. Bound it above both its monotonized file
-                // mtime and any recorded inCommitTimestamp so later non-ICT commits are never
-                // under-monotonized.
-                let monotonized = monotonize_step(prior_timestamp, mtime)?;
-                match in_commit_timestamp_from_actions(&actions) {
-                    Some(ict) => monotonized.max(ict),
-                    None => monotonized,
+                if rec.metadata.is_none() {
+                    rec.metadata = cur_meta.clone();
+                }
+                cur_proto = rec.protocol.clone();
+                cur_meta = rec.metadata.clone();
+            }
+            if seeded {
+                propagate_backward(&mut records);
+            }
+        }
+
+        for rec in &records {
+            let timestamp = match known_uses_ict(
+                rec.version,
+                rec.protocol.as_deref(),
+                rec.metadata.as_deref(),
+            ) {
+                Some(true) => rec.in_commit_timestamp.ok_or_else(|| {
+                    DeltaError::generic(format!(
+                        "commit {} is missing inCommitTimestamp and object metadata fallback is disallowed",
+                        rec.version
+                    ))
+                })?,
+                Some(false) => monotonize_step(prior_timestamp, rec.mtime)?,
+                None => {
+                    let monotonized = monotonize_step(prior_timestamp, rec.mtime)?;
+                    if !history_contiguous
+                        && (rec.version >= anchor
+                            || (rec.in_commit_timestamp.is_some_and(|ict| ict <= cutoff)
+                                && monotonized > cutoff))
+                    {
+                        return exec_err!("{INSUFFICIENT_HISTORY}");
+                    }
+                    // When history from anchor..=latest is contiguous (or this commit precedes
+                    // anchor without hiding an incomplete-history error), bound the timestamp
+                    // above both its monotonized file mtime and any recorded inCommitTimestamp
+                    // so neither this commit nor later non-ICT commits are under-monotonized.
+                    match rec.in_commit_timestamp {
+                        Some(ict) => monotonized.max(ict),
+                        None => monotonized,
+                    }
                 }
             };
             prior_timestamp = Some(timestamp);
-        }
-
-        if run_end + 1 == before_version {
-            contiguous_state = current_state;
+            if timestamp <= cutoff {
+                latest_outside = Some(rec.version);
+            }
         }
     }
 
-    Ok(PriorCommitState {
-        timestamp: prior_timestamp,
-        contiguous_state,
-    })
+    Ok(latest_outside)
+}
+
+fn propagate_backward(records: &mut [CommitRecord]) {
+    let mut next_proto: Option<Arc<Protocol>> = None;
+    let mut next_meta: Option<Arc<Metadata>> = None;
+    for rec in records.iter_mut().rev() {
+        if rec.protocol.is_none() {
+            rec.protocol = next_proto.clone();
+        }
+        if rec.metadata.is_none() {
+            rec.metadata = next_meta.clone();
+        }
+        next_proto = if rec.has_protocol_action {
+            None
+        } else {
+            rec.protocol.clone()
+        };
+        next_meta = if rec.has_metadata_action {
+            None
+        } else {
+            rec.metadata.clone()
+        };
+    }
+}
+
+fn known_uses_ict(
+    version: i64,
+    protocol: Option<&Protocol>,
+    metadata: Option<&Metadata>,
+) -> Option<bool> {
+    if let Some(protocol) = protocol
+        && !protocol.supports_in_commit_timestamps()
+    {
+        return Some(false);
+    }
+    let metadata = metadata?;
+    let props = TableProperties::from(metadata.configuration().iter());
+    if !props.enable_in_commit_timestamps() {
+        return Some(false);
+    }
+    if props
+        .in_commit_timestamp_enablement_version()
+        .is_some_and(|enablement_version| version < enablement_version)
+    {
+        return Some(false);
+    }
+    protocol.map(|protocol| version_uses_in_commit_timestamps(version, protocol, metadata))
 }
 
 fn monotonize_step(previous: Option<i64>, timestamp: i64) -> DeltaResult<i64> {
@@ -532,19 +580,6 @@ fn latest_version_at_or_before(timestamps: &BTreeMap<i64, i64>, cutoff: i64) -> 
         .rev()
         .find(|(_, timestamp)| **timestamp <= cutoff)
         .map(|(version, _)| *version)
-}
-
-async fn initial_protocol_and_metadata(
-    log_store: &LogStoreRef,
-    start: i64,
-) -> Result<Option<(crate::spec::Protocol, crate::spec::Metadata)>> {
-    if start == 0 {
-        return Ok(None);
-    }
-    match read_version_checksum(log_store.as_ref(), start).await? {
-        Some(checksum) => Ok(Some((checksum.protocol, checksum.metadata))),
-        None => exec_err!("{INSUFFICIENT_HISTORY}"),
-    }
 }
 
 async fn binary_search_ict_versions(

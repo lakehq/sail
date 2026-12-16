@@ -63,52 +63,6 @@ pub(crate) async fn resolve_historical_timestamps(
     entries: Vec<ObjectMeta>,
     versions: RangeInclusive<i64>,
 ) -> DeltaResult<BTreeMap<i64, i64>> {
-    resolve_historical_timestamps_with_prior(snapshot, log_store, entries, versions, None).await
-}
-
-pub(crate) async fn resolve_historical_timestamps_with_prior(
-    snapshot: &DeltaSnapshot,
-    log_store: &LogStoreRef,
-    entries: Vec<ObjectMeta>,
-    versions: RangeInclusive<i64>,
-    prior_timestamp: Option<i64>,
-) -> DeltaResult<BTreeMap<i64, i64>> {
-    let start = *versions.start();
-    let initial_state = if start > 0 {
-        let mut config = snapshot.load_config().clone();
-        config.require_files = false;
-        let mut base = DeltaTable::new(log_store.clone(), DeltaSnapshotConfig { ..config });
-        base.load_version(start).await?;
-        let base_snapshot = base.snapshot()?;
-        Some((
-            base_snapshot.protocol().clone(),
-            base_snapshot.metadata().clone(),
-        ))
-    } else {
-        None
-    };
-    resolve_historical_timestamps_from_state(
-        snapshot,
-        log_store,
-        entries,
-        versions,
-        initial_state,
-        prior_timestamp,
-    )
-    .await
-}
-
-/// Resolves historical commit timestamps across `versions` starting from an optional
-/// `(protocol, metadata)` state already effective at `*versions.start()`, and an optional
-/// monotonized timestamp from surviving commits strictly before `*versions.start()`.
-pub(crate) async fn resolve_historical_timestamps_from_state(
-    snapshot: &DeltaSnapshot,
-    log_store: &LogStoreRef,
-    entries: Vec<ObjectMeta>,
-    versions: RangeInclusive<i64>,
-    initial_state: Option<(Protocol, Metadata)>,
-    prior_timestamp: Option<i64>,
-) -> DeltaResult<BTreeMap<i64, i64>> {
     let store = log_store.object_store(None);
     let mut commit_files: BTreeMap<i64, (i64, Path)> = entries
         .into_iter()
@@ -134,9 +88,18 @@ pub(crate) async fn resolve_historical_timestamps_from_state(
     }
 
     let start = *versions.start();
-    let (mut current_protocol, mut current_metadata) = match initial_state {
-        Some((protocol, metadata)) => (Some(protocol), Some(metadata)),
-        None => (None, None),
+    let (mut current_protocol, mut current_metadata) = if start > 0 {
+        let mut config = snapshot.load_config().clone();
+        config.require_files = false;
+        let mut base = DeltaTable::new(log_store.clone(), DeltaSnapshotConfig { ..config });
+        base.load_version(start).await?;
+        let base_snapshot = base.snapshot()?;
+        (
+            Some(base_snapshot.protocol().clone()),
+            Some(base_snapshot.metadata().clone()),
+        )
+    } else {
+        (None, None)
     };
 
     let mut resolved = Vec::with_capacity(commit_files.len());
@@ -152,7 +115,7 @@ pub(crate) async fn resolve_historical_timestamps_from_state(
         .buffered(buffer_size);
     while let Some((version, mtime, bytes)) = commits.try_next().await? {
         let actions = get_actions(version, &bytes)?;
-        if (current_protocol.is_none() || version > start)
+        if (version == 0 || version > start)
             && let Some((protocol, metadata)) = resolve_effective_protocol_and_metadata(
                 current_protocol.as_ref(),
                 current_metadata.as_ref(),
@@ -180,7 +143,7 @@ pub(crate) async fn resolve_historical_timestamps_from_state(
         resolved.push((version, timestamp, uses_ict));
     }
 
-    let mut previous: Option<i64> = prior_timestamp;
+    let mut previous: Option<i64> = None;
     for (_, timestamp, uses_ict) in &mut resolved {
         if !*uses_ict
             && let Some(prev) = previous

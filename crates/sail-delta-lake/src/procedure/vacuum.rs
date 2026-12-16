@@ -1079,8 +1079,28 @@ mod tests {
         assert!(files.is_empty());
         assert_eq!(progress.latest_version(), Some(1));
 
-        // Without 00001.crc (and with v0 pruned), v1's ICT state cannot be verified -> fail closed.
+        // Without 00001.crc, anchor..=latest (1..=2) is still contiguous (as on DV or
+        // writeChecksumFile=false tables): v1's recorded ICT still protects v2 and preserves
+        // progress = 1, and v2 becomes eligible once cutoff passes future_ict + 1.
         store.delete(&checksum_path(1)).await.unwrap();
+        let (files, progress) = lite::discover(&snapshot, &log_store, cutoff, &HashSet::new())
+            .await
+            .unwrap();
+        assert!(files.is_empty());
+        assert_eq!(progress.latest_version(), Some(1));
+        let (files, progress) =
+            lite::discover(&snapshot, &log_store, future_ict + 10, &HashSet::new())
+                .await
+                .unwrap();
+        assert!(files.is_empty());
+        assert_eq!(progress.latest_version(), Some(2));
+
+        // Without _last_vacuum_info (anchor = 0, so v0 is missing) and without 00001.crc,
+        // history from anchor is incomplete and v1's ICT state cannot be proven -> fail closed.
+        store
+            .delete(&crate::spec::delta_log_root_path().join("_last_vacuum_info"))
+            .await
+            .unwrap();
         let err = lite::discover(&snapshot, &log_store, cutoff, &HashSet::new())
             .await
             .unwrap_err();
@@ -1710,14 +1730,14 @@ mod tests {
             );
             store.put(&commit_path(1), v1_json.into()).await.unwrap();
             store
-                .put(&commit_path(2), v2_disabled_json.into())
+                .put(&commit_path(2), v2_disabled_json.clone().into())
                 .await
                 .unwrap();
             store.put(&commit_path(3), cdc_json.into()).await.unwrap();
             store
                 .put(
                     &checksum_path(1),
-                    serde_json::to_vec(&make_crc(ict_metadata, Some(future_ict)))
+                    serde_json::to_vec(&make_crc(ict_metadata.clone(), Some(future_ict)))
                         .unwrap()
                         .into(),
                 )
@@ -1744,6 +1764,116 @@ mod tests {
                 log_store.as_ref(),
                 Default::default(),
                 3,
+                protocol.clone(),
+                disabled_metadata.clone(),
+                HashMap::new(),
+                HashMap::new(),
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let (files, progress) = lite::discover(&snapshot, &log_store, cutoff, &HashSet::new())
+                .await
+                .unwrap();
+            assert!(files.is_empty());
+            assert_eq!(progress.latest_version(), Some(2));
+        }
+
+        // Case 5: anchor=2 < earliest=3 with NO .crc files at all (DV / writeChecksumFile=false):
+        // v1 ICT still protects v3 CDC, and v3 CDC becomes eligible once cutoff passes future_ict + 2.
+        {
+            let store = Arc::new(VacuumStore {
+                fail_head: true,
+                log_only: true,
+                ..Default::default()
+            });
+            let log_store = default_logstore(store.clone(), store.clone(), &root, &StorageConfig);
+            let v1_json = format!(
+                r#"{{"commitInfo":{{"timestamp":{future_ict},"inCommitTimestamp":{future_ict},"operation":"DELETE"}}}}"#
+            );
+            store.put(&commit_path(1), v1_json.into()).await.unwrap();
+            store
+                .put(&commit_path(2), v2_disabled_json.clone().into())
+                .await
+                .unwrap();
+            store.put(&commit_path(3), cdc_json.into()).await.unwrap();
+            store
+                .put(
+                    &crate::spec::delta_log_root_path()
+                        .join("00000000000000000003.checkpoint.parquet"),
+                    b"placeholder-checkpoint".as_slice().into(),
+                )
+                .await
+                .unwrap();
+            store
+                .put(
+                    &crate::spec::delta_log_root_path().join("_last_vacuum_info"),
+                    br#"{"latestCommitVersionOutsideOfRetentionWindow":2}"#
+                        .as_slice()
+                        .into(),
+                )
+                .await
+                .unwrap();
+            let snapshot = DeltaSnapshot::from_metadata_only_parts(
+                log_store.as_ref(),
+                Default::default(),
+                3,
+                protocol.clone(),
+                disabled_metadata.clone(),
+                HashMap::new(),
+                HashMap::new(),
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let (files, progress) = lite::discover(&snapshot, &log_store, cutoff, &HashSet::new())
+                .await
+                .unwrap();
+            assert!(files.is_empty());
+            assert_eq!(progress.latest_version(), Some(2));
+            let (files, progress) =
+                lite::discover(&snapshot, &log_store, future_ict + 10, &HashSet::new())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                files,
+                HashMap::from([(Path::from("_change_data/c_post.parquet"), 15)])
+            );
+            assert_eq!(progress.latest_version(), Some(3));
+        }
+
+        // Case 6: v0 survives with future ICT, v1 is missing (gap), v2 disables ICT + checkpoint, v3 CDC:
+        // v0's ICT still monotonizes v2/v3 so no commit is outside retention; if v0 is expired, the gap fails.
+        {
+            let store = Arc::new(VacuumStore {
+                fail_head: true,
+                log_only: true,
+                ..Default::default()
+            });
+            let log_store = default_logstore(store.clone(), store.clone(), &root, &StorageConfig);
+            let v0_future = format!(
+                r#"{{"protocol":{}}}
+{{"metaData":{}}}
+{{"commitInfo":{{"timestamp":{future_ict},"inCommitTimestamp":{future_ict},"operation":"CREATE"}}}}"#,
+                serde_json::to_string(&protocol).unwrap(),
+                serde_json::to_string(&ict_metadata).unwrap()
+            );
+            store.put(&commit_path(0), v0_future.into()).await.unwrap();
+            store
+                .put(&commit_path(2), v2_disabled_json.into())
+                .await
+                .unwrap();
+            store.put(&commit_path(3), cdc_json.into()).await.unwrap();
+            store
+                .put(
+                    &crate::spec::delta_log_root_path()
+                        .join("00000000000000000002.checkpoint.parquet"),
+                    b"placeholder-checkpoint".as_slice().into(),
+                )
+                .await
+                .unwrap();
+            let snapshot = DeltaSnapshot::from_metadata_only_parts(
+                log_store.as_ref(),
+                Default::default(),
+                3,
                 protocol,
                 disabled_metadata,
                 HashMap::new(),
@@ -1755,7 +1885,11 @@ mod tests {
                 .await
                 .unwrap();
             assert!(files.is_empty());
-            assert_eq!(progress.latest_version(), Some(2));
+            assert_eq!(progress.latest_version(), None);
+            let err = lite::discover(&snapshot, &log_store, future_ict + 10, &HashSet::new())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("DELTA_CANNOT_VACUUM_LITE"));
         }
     }
 
