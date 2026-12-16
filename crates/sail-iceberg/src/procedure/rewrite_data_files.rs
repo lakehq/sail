@@ -595,8 +595,10 @@ struct RewriteFile {
 }
 
 impl RewriteFile {
-    // [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/actions/BinPackRewriteFilePlanner.java#L313-L328
     fn new(file: DataFile, default_spec_id: i32) -> Self {
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: Apache-2.0
+        // SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/actions/BinPackRewriteFilePlanner.java#L313-L329
         // Older specs can span current partitions. Group them with the empty (all-null)
         // partition, preserving the actual spec and identity defaults for each scan task.
         let group_partition = if file.partition_spec_id == default_spec_id
@@ -606,6 +608,7 @@ impl RewriteFile {
         } else {
             vec![]
         };
+        // SPDX-SnippetEnd
         Self {
             high_delete_ratio: false,
             too_many_deletes: false,
