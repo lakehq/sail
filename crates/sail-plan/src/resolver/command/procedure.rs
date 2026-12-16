@@ -27,6 +27,7 @@ use sail_common_datafusion::lakeprocedure::{
     LakeProcedureProvider, LakeProcedureResolution, LakeProcedureTableTarget, LakeProcedureTarget,
     LakeProcedureValue,
 };
+use sail_common_datafusion::lakerelation::LakeRelationWrite;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use uuid::Uuid;
 
@@ -281,12 +282,13 @@ impl PlanResolver<'_> {
         } else {
             None
         };
-        let (target, mut planning_target) = match &invocation.procedure.target {
+        let (target, mut planning_target, relation_options) = match &invocation.procedure.target {
             LakeProcedureTarget::Catalog => (
                 None,
                 LakeProcedurePlanningTarget::Catalog {
                     catalog: procedure_catalog.to_string(),
                 },
+                None,
             ),
             LakeProcedureTarget::Table { parameter }
             | LakeProcedureTarget::TableOrPath { parameter } => {
@@ -316,46 +318,93 @@ impl PlanResolver<'_> {
                             predicates: vec![],
                             input: None,
                         },
+                        None,
                     )
                 } else {
-                    let resolved_table = manager.resolve_table_reference_with_default_catalog(
+                    let validate_procedure_catalog = |catalog: &str| {
+                        if !catalog.eq_ignore_ascii_case(&procedure_catalog) {
+                            return Err(PlanError::invalid(format!(
+                                "Cannot run procedure from catalog '{procedure_catalog}' against table '{}' in catalog '{catalog}'",
+                                table_reference.join("."),
+                            )));
+                        }
+                        Ok(())
+                    };
+                    let full_lookup = match manager.resolve_table_reference_with_default_catalog(
                         &procedure_catalog,
                         &table_reference,
-                    )?;
-                    if !resolved_table
-                        .catalog()
-                        .eq_ignore_ascii_case(&procedure_catalog)
-                    {
-                        return Err(PlanError::invalid(format!(
-                            "Cannot run procedure from catalog '{procedure_catalog}' against table '{}' in catalog '{}'",
-                            table_reference.join("."),
-                            resolved_table.catalog()
-                        )));
-                    }
-                    let mut options = Vec::new();
-                    let table_status = match manager.get_table_by_reference(&resolved_table).await {
-                        Ok(status) => status,
+                    ) {
+                        Ok(resolved_table) => {
+                            validate_procedure_catalog(resolved_table.catalog())?;
+                            manager
+                                .get_table_by_reference(&resolved_table)
+                                .await
+                                .map(|status| (resolved_table, status))
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let (resolved_table, table_status, relation_options) = match full_lookup {
+                        Ok((resolved_table, status)) => (resolved_table, status, None),
                         Err(
                             error @ (CatalogError::NotFound(_, _)
-                            | CatalogError::InvalidNamespace(_)),
+                            | CatalogError::NotSupported(_)
+                            | CatalogError::InvalidNamespace(_)
+                            | CatalogError::InvalidArgument(_)),
                         ) => {
                             let [base @ .., suffix] = table_reference.as_slice() else {
                                 return Err(error.into());
                             };
-                            let Some(items) =
-                                provider.table_relation_options(&invocation.procedure.name, suffix)
+                            let Some(relation_write) =
+                                provider.table_relation_write(&invocation.procedure.name, suffix)
                             else {
                                 return Err(error.into());
                             };
                             if base.is_empty() {
                                 return Err(error.into());
                             }
-                            let base = manager.resolve_table_reference_with_default_catalog(
-                                &procedure_catalog,
-                                base,
-                            )?;
-                            options.push(OptionLayer::OptionList { items });
-                            manager.get_table_by_reference(&base).await?
+                            let base_table = match manager
+                                .resolve_table_reference_with_default_catalog(
+                                    &procedure_catalog,
+                                    base,
+                                ) {
+                                Ok(base_table) => base_table,
+                                Err(
+                                    CatalogError::NotFound(_, _)
+                                    | CatalogError::NotSupported(_)
+                                    | CatalogError::InvalidNamespace(_)
+                                    | CatalogError::InvalidArgument(_),
+                                ) => return Err(error.into()),
+                                Err(base_error) => return Err(base_error.into()),
+                            };
+                            validate_procedure_catalog(base_table.catalog())?;
+                            match relation_write {
+                                LakeRelationWrite::Options(items) => {
+                                    let status =
+                                        manager.get_table_by_reference(&base_table).await?;
+                                    (base_table, status, Some(items))
+                                }
+                                LakeRelationWrite::Disallowed { reason } => {
+                                    let status =
+                                        match manager.get_table_by_reference(&base_table).await {
+                                            Ok(status) => status,
+                                            Err(
+                                                CatalogError::NotFound(_, _)
+                                                | CatalogError::NotSupported(_)
+                                                | CatalogError::InvalidNamespace(_)
+                                                | CatalogError::InvalidArgument(_),
+                                            ) => return Err(error.into()),
+                                            Err(base_error) => return Err(base_error.into()),
+                                        };
+                                    if matches!(
+                                        &status.kind,
+                                        TableKind::Table { format, .. }
+                                            if format.eq_ignore_ascii_case(&lake_source_name)
+                                    ) {
+                                        return Err(PlanError::invalid(reason));
+                                    }
+                                    return Err(error.into());
+                                }
+                            }
                         }
                         Err(error) => return Err(error.into()),
                     };
@@ -378,9 +427,9 @@ impl PlanResolver<'_> {
                             table_name_for_display(&table_status)
                         )));
                     }
-                    options.push(OptionLayer::TablePropertyList {
+                    let options = vec![OptionLayer::TablePropertyList {
                         items: properties.clone(),
-                    });
+                    }];
                     let mut canonical_table = vec![resolved_table.catalog().to_string()];
                     canonical_table.extend(table_status.database.iter().cloned());
                     canonical_table.push(table_status.name.clone());
@@ -414,6 +463,7 @@ impl PlanResolver<'_> {
                             predicates: vec![],
                             input: None,
                         },
+                        relation_options,
                     )
                 }
             }
@@ -435,6 +485,9 @@ impl PlanResolver<'_> {
             info.options.push(OptionLayer::OptionList {
                 items: self.config.lakehouse_options.clone(),
             });
+            if let Some(items) = relation_options {
+                info.options.push(OptionLayer::OptionList { items });
+            }
             for parameter in &call.invocation.procedure.parameters {
                 if parameter.data_type == LakeProcedureDataType::RelationName {
                     if let Some(LakeProcedureValue::Utf8(name)) =

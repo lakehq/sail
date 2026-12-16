@@ -236,12 +236,12 @@ pub(super) async fn plan_rewrite_data_files(
     } else {
         None
     };
-    // The table selector must resolve even when the procedure overrides its branch.
-    if let Some(branch) = &read_options.branch
-        && branch != crate::spec::snapshots::MAIN_BRANCH
-        && !metadata.refs.contains_key(branch)
-    {
-        return plan_err!("Cannot use branch (does not exist): {branch}");
+    // The table selector must resolve to a branch even when the procedure overrides it.
+    if let Some(branch) = &read_options.branch {
+        target_snapshot(
+            metadata,
+            &SnapshotCommitTarget::branch(branch.clone(), false),
+        )?;
     }
     let commit_target = optional_string(&call.invocation, "branch")?
         .or(read_options.branch)

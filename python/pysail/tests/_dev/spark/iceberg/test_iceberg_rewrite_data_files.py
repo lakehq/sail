@@ -837,6 +837,7 @@ def test_rewrite_branch_with_historical_output_spec(spark, tmp_path, version, sp
         spark.sql(f"INSERT INTO {name}.branch_audit VALUES (10, 7)")
         spark.sql(f"INSERT INTO {name} VALUES (5, 8)")
         before = _find_latest_metadata(tmp_path)
+        before_main_lineage = _current_row_lineage(tmp_path) if version == FORMAT_VERSION_WITH_ROW_LINEAGE else None
         audit = before["refs"]["audit"]
         parent = next(s for s in before["snapshots"] if s["snapshot-id"] == audit["snapshot-id"])
         expected = [(1, 5), (2, 6), (4, 5), (10, 7)]
@@ -869,15 +870,26 @@ def test_rewrite_branch_with_historical_output_spec(spark, tmp_path, version, sp
         assert result.rewritten_data_files_count == 2
         assert result.added_data_files_count == len(added) == (2 if spec_id else 1)
         physical_rows = []
+        physical_lineage = {}
+        columns = (
+            ["id", "p", "_row_id", "_last_updated_sequence_number"]
+            if version == FORMAT_VERSION_WITH_ROW_LINEAGE
+            else ["id", "p"]
+        )
         for entry in added:
             assert entry.sequence_number == (parent if version == 2 else snapshot)["sequence-number"]
             assert entry.file_sequence_number == snapshot["sequence-number"]
             file = entry.data_file
             assert file.spec_id == spec_id
-            for row in pq.ParquetFile(_local_file_path(file.file_path)).read(columns=["id", "p"]).to_pylist():
+            for row in pq.ParquetFile(_local_file_path(file.file_path)).read(columns=columns).to_pylist():
                 assert tuple(file.partition) == ((row["p"],) if spec_id else ())
                 physical_rows.append((row["id"], row["p"]))
+                if version == FORMAT_VERSION_WITH_ROW_LINEAGE:
+                    physical_lineage[row["id"]] = (row["_row_id"], row["_last_updated_sequence_number"])
         assert sorted(physical_rows) == expected[:-1]
+        if before_main_lineage is not None:
+            assert physical_lineage == {1: (0, 1), 2: (1, 1), 4: (3, 3)}
+            assert _current_row_lineage(tmp_path) == before_main_lineage
         assert spark.table(f"{name}.branch_audit").orderBy("id").collect() == expected
         original = [(1, 5), (2, 6), (3, 5)]
         assert spark.table(f"{name}.branch_sibling").orderBy("id").collect() == original

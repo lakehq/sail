@@ -73,21 +73,14 @@ impl LakeProcedureProvider for IcebergLakeSource {
         }
     }
 
-    fn table_relation_options(
-        &self,
-        procedure: &str,
-        suffix: &str,
-    ) -> Option<Vec<(String, String)>> {
+    fn table_relation_write(&self, procedure: &str, suffix: &str) -> Option<LakeRelationWrite> {
         if IcebergProcedureType::parse(procedure) != Some(IcebergProcedureType::RewriteDataFiles) {
             return None;
         }
         let LakeRelationResolution::Supported(relation) = self.resolve_relation(suffix) else {
             return None;
         };
-        match relation.write() {
-            LakeRelationWrite::Options(options) => Some(options.clone()),
-            LakeRelationWrite::Disallowed { .. } => None,
-        }
+        Some(relation.write().clone())
     }
 
     async fn plan_procedure(

@@ -566,7 +566,14 @@ def test_procedures_on_table_without_snapshots(spark, tmp_path):
 
 @pytest.mark.parametrize(
     ("suffix", "branch", "error"),
-    [("", "MAIN", "does not exist"), ("", "checkpoint", "is a tag"), (".branch_missing", "main", "does not exist")],
+    [
+        ("", "MAIN", "does not exist"),
+        ("", "checkpoint", "is a tag"),
+        (".branch_missing", "main", "does not exist"),
+        (".branch_checkpoint", "audit", "is a tag"),
+        (".tag_checkpoint", "audit", "time travel"),
+        (".tag_checkpoint", None, "time travel"),
+    ],
 )
 def test_rewrite_rejects_unknown_branch_or_tag(spark, tmp_path, suffix, branch, error):
     table = "rewrite_branch_name"
@@ -574,17 +581,64 @@ def test_rewrite_rejects_unknown_branch_or_tag(spark, tmp_path, suffix, branch, 
     try:
         for value in range(2):
             spark.sql(f"INSERT INTO {table} VALUES ({value})")  # noqa: S608
+        spark.sql(f"ALTER TABLE {table} CREATE BRANCH audit")
         spark.sql(f"ALTER TABLE {table} CREATE TAG checkpoint")
         before = _latest_metadata_file(tmp_path)
+        branch_arg = f"branch => '{branch}', " if branch is not None else ""
         with pytest.raises(Exception, match=error):
             spark.sql(
-                f"CALL system.rewrite_data_files(table => '{table}{suffix}', branch => '{branch}', "
+                f"CALL system.rewrite_data_files(table => '{table}{suffix}', {branch_arg}"
                 "options => map('rewrite-all', 'true'))"
             ).collect()
         assert _latest_metadata_file(tmp_path) == before
         assert spark.table(table).orderBy("id").collect() == [(0,), (1,)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rewrite_branch_suffix_resolves_catalog_named_table_and_enforces_catalog(multi_catalog_spark, tmp_path):
+    spark = multi_catalog_spark
+    first_path = tmp_path / "first_second"
+    second_path = tmp_path / "second_other"
+    spark.sql(
+        f"CREATE TABLE first.default.second (id BIGINT) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(first_path))}'"
+    )
+    spark.sql(
+        f"CREATE TABLE second.default.other (id BIGINT) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(second_path))}'"
+    )
+    try:
+        spark.sql("INSERT INTO first.default.second VALUES (1)")
+        spark.sql("INSERT INTO first.default.second VALUES (2)")
+        spark.sql("ALTER TABLE first.default.second CREATE BRANCH audit")
+        spark.sql("INSERT INTO first.default.second VALUES (3)")
+        before = _read_latest_metadata(first_path)
+
+        result = spark.sql(
+            "CALL first.system.rewrite_data_files("
+            "table => 'second.branch_audit', options => map('rewrite-all', 'true'))"
+        ).first()
+        assert result.rewritten_data_files_count == 2
+        assert result.added_data_files_count == 1
+        after = _read_latest_metadata(first_path)
+        assert after["refs"]["main"] == before["refs"]["main"]
+        assert after["refs"]["audit"]["snapshot-id"] != before["refs"]["audit"]["snapshot-id"]
+        assert spark.table("first.default.second.branch_audit").orderBy("id").collect() == [(1,), (2,)]
+        assert spark.table("first.default.second").orderBy("id").collect() == [(1,), (2,), (3,)]
+
+        spark.sql("INSERT INTO second.default.other VALUES (10)")
+        spark.sql("ALTER TABLE second.default.other CREATE BRANCH audit")
+        before_second = _latest_metadata_file(second_path)
+        with pytest.raises(Exception, match="Cannot run procedure from catalog 'first'"):
+            spark.sql(
+                "CALL first.system.rewrite_data_files("
+                "table => 'second.default.other.branch_audit', options => map('rewrite-all', 'true'))"
+            ).collect()
+        assert _latest_metadata_file(second_path) == before_second
+    finally:
+        spark.sql("DROP TABLE IF EXISTS first.default.second")
+        spark.sql("DROP TABLE IF EXISTS second.default.other")
 
 
 def test_rollback_timestamp_keeps_nearest_ancestor_on_tie(spark, tmp_path):

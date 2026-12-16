@@ -555,12 +555,12 @@ pub trait LakeProcedureProvider: Send + Sync {
     /// This does not register the procedure as a public SQL CALL name.
     fn get_procedure(&self, name: &str) -> LakeProcedureResolution;
 
-    /// Options for a procedure-specific relation suffix when the full table name does not exist.
-    fn table_relation_options(
+    /// Write behavior for a procedure-specific relation suffix when the full table name does not exist.
+    fn table_relation_write(
         &self,
         _procedure: &str,
         _suffix: &str,
-    ) -> Option<Vec<(String, String)>> {
+    ) -> Option<crate::lakerelation::LakeRelationWrite> {
         None
     }
 
