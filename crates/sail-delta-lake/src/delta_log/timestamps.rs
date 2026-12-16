@@ -63,6 +63,33 @@ pub(crate) async fn resolve_historical_timestamps(
     entries: Vec<ObjectMeta>,
     versions: RangeInclusive<i64>,
 ) -> DeltaResult<BTreeMap<i64, i64>> {
+    let start = *versions.start();
+    let initial_state = if start > 0 {
+        let mut config = snapshot.load_config().clone();
+        config.require_files = false;
+        let mut base = DeltaTable::new(log_store.clone(), DeltaSnapshotConfig { ..config });
+        base.load_version(start).await?;
+        let base_snapshot = base.snapshot()?;
+        Some((
+            base_snapshot.protocol().clone(),
+            base_snapshot.metadata().clone(),
+        ))
+    } else {
+        None
+    };
+    resolve_historical_timestamps_from_state(snapshot, log_store, entries, versions, initial_state)
+        .await
+}
+
+/// Resolves historical commit timestamps across `versions` starting from an optional
+/// `(protocol, metadata)` state already effective at `*versions.start()`.
+pub(crate) async fn resolve_historical_timestamps_from_state(
+    snapshot: &DeltaSnapshot,
+    log_store: &LogStoreRef,
+    entries: Vec<ObjectMeta>,
+    versions: RangeInclusive<i64>,
+    initial_state: Option<(Protocol, Metadata)>,
+) -> DeltaResult<BTreeMap<i64, i64>> {
     let store = log_store.object_store(None);
     let mut commit_files: BTreeMap<i64, (i64, Path)> = entries
         .into_iter()
@@ -88,18 +115,9 @@ pub(crate) async fn resolve_historical_timestamps(
     }
 
     let start = *versions.start();
-    let (mut current_protocol, mut current_metadata) = if start > 0 {
-        let mut config = snapshot.load_config().clone();
-        config.require_files = false;
-        let mut base = DeltaTable::new(log_store.clone(), DeltaSnapshotConfig { ..config });
-        base.load_version(start).await?;
-        let base_snapshot = base.snapshot()?;
-        (
-            Some(base_snapshot.protocol().clone()),
-            Some(base_snapshot.metadata().clone()),
-        )
-    } else {
-        (None, None)
+    let (mut current_protocol, mut current_metadata) = match initial_state {
+        Some((protocol, metadata)) => (Some(protocol), Some(metadata)),
+        None => (None, None),
     };
 
     let mut resolved = Vec::with_capacity(commit_files.len());
@@ -115,7 +133,7 @@ pub(crate) async fn resolve_historical_timestamps(
         .buffered(buffer_size);
     while let Some((version, mtime, bytes)) = commits.try_next().await? {
         let actions = get_actions(version, &bytes)?;
-        if (version == 0 || version > start)
+        if (current_protocol.is_none() || version > start)
             && let Some((protocol, metadata)) = resolve_effective_protocol_and_metadata(
                 current_protocol.as_ref(),
                 current_metadata.as_ref(),
@@ -252,10 +270,10 @@ pub(crate) fn resolve_commit_timestamp_from_actions(
     }
 }
 
-async fn read_in_commit_timestamp_from_checksum(
+pub(crate) async fn read_version_checksum(
     log_store: &dyn LogStore,
     version: i64,
-) -> DeltaResult<Option<i64>> {
+) -> DeltaResult<Option<VersionChecksum>> {
     let path = checksum_path(version);
     let store = log_store.object_store(None);
     let bytes = match store.get(&path).await {
@@ -263,8 +281,16 @@ async fn read_in_commit_timestamp_from_checksum(
         Err(object_store::Error::NotFound { .. }) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let checksum: VersionChecksum = serde_json::from_slice(&bytes)?;
-    Ok(checksum.in_commit_timestamp_opt)
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+async fn read_in_commit_timestamp_from_checksum(
+    log_store: &dyn LogStore,
+    version: i64,
+) -> DeltaResult<Option<i64>> {
+    Ok(read_version_checksum(log_store, version)
+        .await?
+        .and_then(|checksum| checksum.in_commit_timestamp_opt))
 }
 
 enum CommitJsonLookup {

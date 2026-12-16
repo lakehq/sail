@@ -378,13 +378,136 @@ def test_vacuum_lite_retains_recent_commit_and_recent_tombstone(spark, semantic_
         os.utime(file, (old, old))
     before = _vacuum_tree(path)
     expired = removed["a % #"]
+    retained = removed["b"]
     with _settings(spark, **_SETTINGS):
         assert spark.sql(f"VACUUM {name} LITE RETAIN 240 HOURS DRY RUN").collect() == []
         assert _paths(spark.sql(f"VACUUM {name} LITE DRY RUN").collect()) == {str(expired)}
         assert _paths(spark.sql(f"VACUUM {name} LITE").collect()) == {str(path)}
     assert _vacuum_tree(path) == {k: v for k, v in before.items() if k != str(expired.relative_to(path))}
     assert expired.parent.is_dir()
-    assert spark.table(name).collect() == [Row(id=3, part="c")]
+    assert retained.is_file()
+    # Progress must stop before commit 2 so the deferred tombstone is revisited once it expires.
+    assert json.loads((log / "_last_vacuum_info").read_bytes()) == {"latestCommitVersionOutsideOfRetentionWindow": 1}
+    spark.sql(f"INSERT INTO {name} VALUES (4, 'd')").collect()  # noqa: S608
+    with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+        assert _paths(spark.sql(f"VACUUM {name} LITE RETAIN 0 HOURS DRY RUN").collect()) >= {str(retained)}
+        spark.sql(f"VACUUM {name} LITE RETAIN 0 HOURS").collect()
+    assert not retained.exists()
+    assert spark.table(name).orderBy("id").collect() == [Row(id=3, part="c"), Row(id=4, part="d")]
+
+
+@pytest.mark.parametrize("transition", ["disabled", "re-enabled", "pruned-after-disable"])
+def test_vacuum_lite_preserves_historical_in_commit_timestamps(spark, tmp_path, transition):
+    path = tmp_path / f"ict_{transition}"
+    target = f"delta.`{path}`"
+    log = path / "_delta_log"
+    writer = (
+        spark.range(3, numPartitions=1)
+        .write.format("delta")
+        .option("delta.enableChangeDataFeed", "true")
+        .option("delta.enableInCommitTimestamps", "true")
+    )
+    if transition == "pruned-after-disable":
+        writer = writer.option("delta.checkpointInterval", "2")
+    writer.save(str(path))
+    spark.sql(f"UPDATE {target} SET id = 4 WHERE id = 1").collect()  # noqa: S608
+    changes = {path / unquote(action["cdc"]["path"]) for action in _commits(path)[1] if "cdc" in action}
+    assert changes
+    if transition == "pruned-after-disable":
+        with _settings(
+            spark,
+            **{
+                "spark.databricks.delta.retentionDurationCheck.enabled": "false",
+                "spark.databricks.delta.vacuum.logging.enabled": "false",
+            },
+        ):
+            spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+        assert json.loads((log / "_last_vacuum_info").read_bytes()) == {
+            "latestCommitVersionOutsideOfRetentionWindow": 1
+        }
+    spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')").collect()
+    if transition == "re-enabled":
+        spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')").collect()
+    else:
+        spark.sql(f"UPDATE {target} SET id = 5 WHERE id = 2").collect()  # noqa: S608
+    latest_version = max(_commits(path))
+    post_changes = {
+        path / unquote(action["cdc"]["path"]) for action in _commits(path)[latest_version] if "cdc" in action
+    }
+    if transition == "pruned-after-disable":
+        (log / f"{0:020}.json").unlink()
+        # Keep v1.json so progress at v1 remains contiguous; checkpoint at v2 is also present.
+        assert (log / f"{2:020}.checkpoint.parquet").is_file()
+    old = time.time() - 8 * 24 * 3600
+    for file in log.glob("*.json"):
+        os.utime(file, (old, old))
+
+    assert spark.sql(f"VACUUM {target} LITE DRY RUN").collect() == []
+    spark.sql(f"VACUUM {target} LITE").collect()
+    if transition != "pruned-after-disable":
+        assert all(file.is_file() for file in changes)
+        cdf_rows = (
+            spark.read.format("delta")
+            .option("readChangeFeed", "true")
+            .option("startingVersion", 1)
+            .option("endingVersion", 1)
+            .load(str(path))
+            .select("id", "_change_type")
+            .collect()
+        )
+        assert sorted((row["id"], row["_change_type"]) for row in cdf_rows) == [
+            (1, "update_preimage"),
+            (4, "update_postimage"),
+        ]
+    else:
+        assert post_changes
+        assert all(file.is_file() for file in post_changes)
+    with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+        spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+    if transition != "pruned-after-disable":
+        assert all(not file.exists() for file in changes)
+    else:
+        assert all(not file.exists() for file in post_changes)
+
+
+@pytest.mark.parametrize("case", ["no-boundary", "earlier-boundary"])
+def test_vacuum_lite_preserves_progress_with_longer_retention(spark, tmp_path, case):
+    path = tmp_path / f"progress_{case}"
+    target = f"delta.`{path}`"
+    log = path / "_delta_log"
+    spark.range(1, numPartitions=1).write.format("delta").option("delta.checkpointInterval", "1").save(str(path))
+    spark.sql(f"INSERT OVERWRITE {target} VALUES (1)").collect()  # noqa: S608
+    spark.sql(f"INSERT OVERWRITE {target} VALUES (2)").collect()  # noqa: S608
+    settings = {
+        "spark.databricks.delta.retentionDurationCheck.enabled": "false",
+        "spark.databricks.delta.vacuum.logging.enabled": "false",
+        "spark.databricks.delta.vacuum.retentionWindowIgnore.enabled": "false",
+    }
+    with _settings(spark, **settings):
+        spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+        assert json.loads((log / "_last_vacuum_info").read_bytes()) == {
+            "latestCommitVersionOutsideOfRetentionWindow": 2
+        }
+        if case == "no-boundary":
+            (log / f"{0:020}.json").unlink()
+            (log / f"{1:020}.json").unlink()
+            spark.sql(f"VACUUM {target} LITE RETAIN 500 HOURS").collect()
+        else:
+            old = time.time() - 10 * 24 * 3600
+            for version in (0, 1):
+                os.utime(log / f"{version:020}.json", (old, old))
+            spark.sql(f"VACUUM {target} LITE RETAIN 168 HOURS").collect()
+            (log / f"{0:020}.json").unlink()
+            (log / f"{1:020}.json").unlink()
+        assert json.loads((log / "_last_vacuum_info").read_bytes()) == {
+            "latestCommitVersionOutsideOfRetentionWindow": 2
+        }
+        removed = path / unquote(_active_files(path)[0].path)
+        spark.sql(f"INSERT OVERWRITE {target} VALUES (3)").collect()  # noqa: S608
+        assert _paths(spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS DRY RUN").collect()) == {str(removed)}
+        spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+    assert not removed.exists()
+    assert spark.read.format("delta").load(str(path)).collect() == [Row(id=3)]
 
 
 # SPDX-SnippetBegin

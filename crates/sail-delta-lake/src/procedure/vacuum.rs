@@ -35,7 +35,7 @@ pub(super) async fn execute(
     let flag = |key: &str, default| {
         options
             .get(key)
-            .map(|value| value.to_ascii_lowercase().parse::<bool>())
+            .map(|value| value.trim().to_ascii_lowercase().parse::<bool>())
             .transpose()
             .map(|value| value.unwrap_or(default))
             .map_err(|e| DeltaError::generic(e.to_string()))
@@ -580,6 +580,7 @@ mod tests {
     struct VacuumStore {
         inner: Arc<InMemory>,
         batches: Arc<Mutex<Vec<Vec<Path>>>>,
+        gets: Arc<Mutex<Vec<Path>>>,
         fail_head: bool,
         fail_delete: bool,
         log_only: bool,
@@ -624,6 +625,9 @@ mod tests {
         ) -> object_store::Result<GetResult> {
             if self.fail_head && options.head {
                 return Err(denied(location));
+            }
+            if !options.head {
+                self.gets.lock().unwrap().push(location.clone());
             }
             self.inner.get_opts(location, options).await
         }
@@ -721,13 +725,366 @@ mod tests {
 {"remove":{"path":"retained","size":42,"dataChange":true}}
 {"remove":{"path":"retained","deletionTimestamp":9223372036854775807,"size":42,"dataChange":true}}"#;
         store.put(&commit_path(0), actions.into()).await.unwrap();
-        let (files, _) = lite::discover(&snapshot, &log_store, i64::MAX, &HashSet::new())
+        let (files, progress) = lite::discover(&snapshot, &log_store, i64::MAX, &HashSet::new())
             .await
             .unwrap();
         assert_eq!(
             files,
             HashMap::from([(Path::parse("old file").unwrap(), 12)])
         );
+        // Commit 0 holds a deferred tombstone at i64::MAX, so progress cannot advance past it.
+        assert_eq!(progress.latest_version(), None);
+    }
+
+    #[tokio::test]
+    async fn vacuum_lite_binary_searches_in_commit_timestamps() {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::spec::{DataType, Metadata, Protocol, StructField, StructType, commit_path};
+
+        let store = Arc::new(VacuumStore {
+            fail_head: true,
+            log_only: true,
+            ..Default::default()
+        });
+        let root = Url::parse("memory:///table/").unwrap();
+        let log_store = default_logstore(store.clone(), store.clone(), &root, &StorageConfig);
+        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::InCommitTimestamp]));
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap(),
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.enableInCommitTimestamps".to_string(),
+                "true".to_string(),
+            )]),
+        )
+        .unwrap();
+        let latest = 63_i64;
+        for version in 0..=latest {
+            let ts = (version + 1) * 1_000;
+            let mut actions = format!(
+                r#"{{"commitInfo":{{"timestamp":{ts},"inCommitTimestamp":{ts},"operation":"WRITE"}}}}"#
+            );
+            if version == 9 {
+                actions.push_str(
+                    r#"
+{"remove":{"path":"expired.parquet","deletionTimestamp":5000,"size":10,"dataChange":true}}"#,
+                );
+            }
+            store
+                .put(&commit_path(version), actions.into())
+                .await
+                .unwrap();
+        }
+        let snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store.as_ref(),
+            Default::default(),
+            latest,
+            protocol.clone(),
+            metadata.clone(),
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        // Cutoff at 10_000 selects commit 9 out of 64 commits without reading commits 10..63 linearly.
+        store.gets.lock().unwrap().clear();
+        let (files, progress) = lite::discover(&snapshot, &log_store, 10_000, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(files, HashMap::from([(Path::from("expired.parquet"), 10)]));
+        assert_eq!(progress.latest_version(), Some(9));
+        let boundary_gets = store
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.as_ref().ends_with(".json"))
+            .filter(|path| {
+                crate::delta_log::parse_commit_version_from_location(path)
+                    .is_some_and(|version| version > 9)
+            })
+            .count();
+        assert!(
+            boundary_gets <= 8,
+            "expected logarithmic ICT boundary probes, saw {boundary_gets}"
+        );
+
+        // With saved progress at 50 and a longer retention cutoff before commit 50,
+        // boundary search stays within 50..=63 and preserves progress.
+        store
+            .put(
+                &crate::spec::delta_log_root_path().join("_last_vacuum_info"),
+                br#"{"latestCommitVersionOutsideOfRetentionWindow":50}"#
+                    .as_slice()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        store.gets.lock().unwrap().clear();
+        let (files, progress) = lite::discover(&snapshot, &log_store, 40_000, &HashSet::new())
+            .await
+            .unwrap();
+        assert!(files.is_empty());
+        assert_eq!(progress.latest_version(), Some(50));
+        let probed_below_progress = store
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(crate::delta_log::parse_commit_version_from_location)
+            .any(|version| version < 50);
+        assert!(!probed_below_progress);
+
+        // If the ICT enablement commit is outside retention, within anchor..=latest, and missing,
+        // discovery must fail closed with DELTA_CANNOT_VACUUM_LITE.
+        store
+            .delete(&crate::spec::delta_log_root_path().join("_last_vacuum_info"))
+            .await
+            .unwrap();
+        store.delete(&commit_path(20)).await.unwrap();
+        let metadata_with_enablement = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap(),
+            vec![],
+            0,
+            HashMap::from([
+                (
+                    "delta.enableInCommitTimestamps".to_string(),
+                    "true".to_string(),
+                ),
+                (
+                    "delta.inCommitTimestampEnablementVersion".to_string(),
+                    "20".to_string(),
+                ),
+                (
+                    "delta.inCommitTimestampEnablementTimestamp".to_string(),
+                    "21000".to_string(),
+                ),
+            ]),
+        )
+        .unwrap();
+        let enablement_snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store.as_ref(),
+            Default::default(),
+            latest,
+            protocol,
+            metadata_with_enablement,
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let err = lite::discover(&enablement_snapshot, &log_store, 21_500, &HashSet::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("DELTA_CANNOT_VACUUM_LITE"));
+    }
+
+    #[tokio::test]
+    async fn vacuum_lite_keeps_progress_before_deferred_removals() {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::spec::{DataType, Metadata, Protocol, StructField, StructType, commit_path};
+
+        let store = Arc::new(VacuumStore {
+            fail_head: true,
+            log_only: true,
+            ..Default::default()
+        });
+        let root = Url::parse("memory:///table/").unwrap();
+        let log_store = default_logstore(store.clone(), store.clone(), &root, &StorageConfig);
+        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::InCommitTimestamp]));
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap(),
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.enableInCommitTimestamps".to_string(),
+                "true".to_string(),
+            )]),
+        )
+        .unwrap();
+        let commits = [
+            // v0: external / _delta_log deferred removals must not stall progress
+            r#"{"commitInfo":{"timestamp":1000,"inCommitTimestamp":1000,"operation":"CREATE"}}
+{"remove":{"path":"memory:///external/a","deletionTimestamp":99999,"size":10,"dataChange":true}}
+{"remove":{"path":"_delta_log/00000000000000000000.json","deletionTimestamp":99999,"size":10,"dataChange":true}}"#,
+            // v1: expired removal
+            r#"{"commitInfo":{"timestamp":2000,"inCommitTimestamp":2000,"operation":"DELETE"}}
+{"remove":{"path":"f1.parquet","deletionTimestamp":2000,"size":11,"dataChange":true}}"#,
+            // v2: deferred in-table removal (deletionTimestamp >= cutoff 5000)
+            r#"{"commitInfo":{"timestamp":3000,"inCommitTimestamp":3000,"operation":"DELETE"}}
+{"remove":{"path":"f2.parquet","deletionTimestamp":8000,"size":22,"dataChange":true}}"#,
+            // v3: expired removal after the deferred commit
+            r#"{"commitInfo":{"timestamp":4000,"inCommitTimestamp":4000,"operation":"DELETE"}}
+{"remove":{"path":"f3.parquet","deletionTimestamp":4000,"size":33,"dataChange":true}}"#,
+        ];
+        for (version, content) in commits.into_iter().enumerate() {
+            store
+                .put(&commit_path(version as i64), content.into())
+                .await
+                .unwrap();
+        }
+        let snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store.as_ref(),
+            Default::default(),
+            3,
+            protocol,
+            metadata,
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let (files, progress) = lite::discover(&snapshot, &log_store, 5_000, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            files,
+            HashMap::from([
+                (Path::from("f1.parquet"), 11),
+                (Path::from("f3.parquet"), 33),
+            ])
+        );
+        // Progress must stop at v1 so v2 is revisited once f2's deletionTimestamp expires.
+        assert_eq!(progress.latest_version(), Some(1));
+
+        // Persist progress = 1 and re-run once cutoff advances past 8_000.
+        progress.persist(store.as_ref(), &root).await.unwrap();
+        let (files, progress) = lite::discover(&snapshot, &log_store, 9_000, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            files,
+            HashMap::from([
+                (Path::from("f2.parquet"), 22),
+                (Path::from("f3.parquet"), 33),
+            ])
+        );
+        assert_eq!(progress.latest_version(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn vacuum_lite_resolves_pruned_historical_ict_via_checksum() {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::spec::{
+            DataType, Metadata, Protocol, StructField, StructType, VersionChecksum, checksum_path,
+            commit_path,
+        };
+
+        let store = Arc::new(VacuumStore {
+            fail_head: true,
+            log_only: true,
+            ..Default::default()
+        });
+        let root = Url::parse("memory:///table/").unwrap();
+        let log_store = default_logstore(store.clone(), store.clone(), &root, &StorageConfig);
+        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::InCommitTimestamp]));
+        let ict_metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap(),
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.enableInCommitTimestamps".to_string(),
+                "true".to_string(),
+            )]),
+        )
+        .unwrap();
+        let disabled_metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap(),
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.enableInCommitTimestamps".to_string(),
+                "false".to_string(),
+            )]),
+        )
+        .unwrap();
+        // Pruned v0; v1 had ICT enabled (with future ICT > cutoff), v2 disabled ICT and has checkpoint.
+        let future_ict = Utc::now().timestamp_millis() + 3_600_000;
+        let v1_json = format!(
+            r#"{{"commitInfo":{{"timestamp":{future_ict},"inCommitTimestamp":{future_ict},"operation":"UPDATE"}}}}
+{{"cdc":{{"path":"_change_data/c1.parquet","partitionValues":{{}},"size":15,"dataChange":false}}}}"#
+        );
+        let v2_json = format!(
+            r#"{{"metaData":{}}}
+{{"commitInfo":{{"timestamp":1000,"operation":"SET TBLPROPERTIES"}}}}"#,
+            serde_json::to_string(&disabled_metadata).unwrap()
+        );
+        store.put(&commit_path(1), v1_json.into()).await.unwrap();
+        store.put(&commit_path(2), v2_json.into()).await.unwrap();
+        store
+            .put(
+                &crate::spec::delta_log_root_path().join("00000000000000000002.checkpoint.parquet"),
+                b"placeholder-checkpoint".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &crate::spec::delta_log_root_path().join("_last_vacuum_info"),
+                br#"{"latestCommitVersionOutsideOfRetentionWindow":1}"#
+                    .as_slice()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        let crc1 = VersionChecksum {
+            txn_id: None,
+            table_size_bytes: 0,
+            num_files: 0,
+            num_metadata: 1,
+            num_protocol: 1,
+            in_commit_timestamp_opt: Some(future_ict),
+            set_transactions: None,
+            domain_metadata: None,
+            metadata: ict_metadata,
+            protocol: protocol.clone(),
+            file_size_histogram: None,
+            all_files: None,
+        };
+        store
+            .put(&checksum_path(1), serde_json::to_vec(&crc1).unwrap().into())
+            .await
+            .unwrap();
+        let snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store.as_ref(),
+            Default::default(),
+            2,
+            protocol,
+            disabled_metadata,
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        // With 00001.crc present, v1's ICT is respected and v2 is monotonized after v1,
+        // so neither commit is outside retention and progress 1 is preserved.
+        let cutoff = Utc::now().timestamp_millis() + 60_000;
+        let (files, progress) = lite::discover(&snapshot, &log_store, cutoff, &HashSet::new())
+            .await
+            .unwrap();
+        assert!(files.is_empty());
+        assert_eq!(progress.latest_version(), Some(1));
+
+        // Without 00001.crc (and with v0 pruned), v1's ICT state cannot be verified -> fail closed.
+        store.delete(&checksum_path(1)).await.unwrap();
+        let err = lite::discover(&snapshot, &log_store, cutoff, &HashSet::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("DELTA_CANNOT_VACUUM_LITE"));
     }
 
     #[tokio::test]
