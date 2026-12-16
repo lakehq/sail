@@ -34,7 +34,9 @@ impl RewriteSort {
     }
 }
 
-// [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/procedures/RewriteDataFilesProcedure.java#L159-L249
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/procedures/RewriteDataFilesProcedure.java#L159-L247
 pub(super) fn rewrite_sort(
     invocation: &LakeProcedureInvocation,
     metadata: &TableMetadata,
@@ -162,6 +164,7 @@ pub(super) fn rewrite_sort(
         max_output_size: size("max-output-size", i32::MAX as u32)?,
     }))
 }
+// SPDX-SnippetEnd
 
 fn column_name(expr: &Expr) -> Result<String> {
     let Expr::UnresolvedAttribute { name, .. } = expr else {

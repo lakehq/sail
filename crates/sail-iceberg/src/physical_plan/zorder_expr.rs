@@ -145,7 +145,10 @@ impl PhysicalExpr for IcebergZOrderExpr {
     }
 }
 
-// [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/SparkZOrderUDF.java#L93-L355
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/SparkZOrderUDF.java#L98-L351
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/util/ZOrderByteUtils.java#L54-L151
 fn ordered_bytes(column: &dyn Array, row: usize, var_length: usize, out: &mut [u8]) -> Result<()> {
     out.fill(0);
     if column.is_null(row) {
@@ -201,8 +204,11 @@ fn ordered_bytes(column: &dyn Array, row: usize, var_length: usize, out: &mut [u
     out[..n].copy_from_slice(&src[..n]);
     Ok(())
 }
+// SPDX-SnippetEnd
 
-// [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/util/ZOrderByteUtils.java#L164-L233
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/util/ZOrderByteUtils.java#L157-L218
 fn interleave(values: &[Vec<u8>], key: &mut [u8]) {
     key.fill(0);
     let mut index = 0;
@@ -220,3 +226,4 @@ fn interleave(values: &[Vec<u8>], key: &mut [u8]) {
         }
     }
 }
+// SPDX-SnippetEnd
