@@ -77,6 +77,161 @@ def _rewrite(spark, name, arguments=""):
     return tuple(frame.first())
 
 
+# Spark 4.1.4 / Iceberg 1.12.0. Each commit appends one file.
+@pytest.mark.parametrize(
+    ("enabled", "target", "counts"),
+    [
+        (True, 8388608, [1, 2, 1, 2]),
+        (False, 8388608, [1, 2, 3, 4]),
+        (True, 1, [1, 2, 3, 4]),
+        (False, 1, [1, 2, 3, 4]),
+    ],
+)
+def test_commit_manifest_merge_thresholds(spark, tmp_path, enabled, target, counts):
+    name = "manifest_thresholds"
+    path = tmp_path / name
+    spark.sql(f"""CREATE TABLE {name} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'
+        TBLPROPERTIES ('format-version'='2', 'commit.manifest-merge.enabled'='{str(enabled).lower()}',
+        'commit.manifest.min-count-to-merge'='3', 'commit.manifest.target-size-bytes'='{target}')""")
+    try:
+        files, payloads, snapshots = {}, {}, []
+        for number, count in enumerate(counts, 1):
+            spark.sql(f"INSERT INTO {name} VALUES ({number})")
+            snapshot = _current_snapshot(_find_latest_metadata(path))
+            snapshots.append(snapshot["snapshot-id"])
+            manifests = _manifests(path)
+            assert len(manifests) == count
+            assert sum(m["added-files-count"] + m["existing-files-count"] for m in manifests) == number
+            current = _file_state(path)
+            assert len(current) == number
+            assert files.items() <= current.items()
+            files = current
+            assert _payloads(payloads) == payloads
+            payloads.update(_payloads(m["manifest-path"] for m in manifests))
+            assert [r.id for r in spark.table(name).orderBy("id").collect()] == list(range(1, number + 1))
+        assert {p.name for p in (path / "metadata").glob("manifest-*.avro")} == {
+            _local_file_path(uri).name for uri in payloads
+        }
+        for number, snapshot_id in enumerate(snapshots, 1):
+            historical = spark.read.format("iceberg").option("snapshot-id", snapshot_id).load(str(path))
+            assert [r.id for r in historical.orderBy("id").collect()] == list(range(1, number + 1))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_commit_manifest_merge_oldest_bin(spark, tmp_path, enabled):
+    name = "manifest_bins"
+    path = tmp_path / name
+    spark.sql(f"""CREATE TABLE {name} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'
+        TBLPROPERTIES ('format-version'='2', 'commit.manifest-merge.enabled'='{str(enabled).lower()}')""")
+    try:
+        for number in (1, 2):
+            spark.sql(f"INSERT INTO {name} VALUES ({number})")
+        files = _file_state(path)
+        target = sum(m["manifest-length"] for m in _manifests(path))
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('commit.manifest.target-size-bytes'='{target}')")
+        spark.sql(f"INSERT INTO {name} VALUES (3)")
+        manifests = _manifests(path)
+        # The default count threshold protects only the bin containing the newest file.
+        assert [(m["added-files-count"], m["existing-files-count"]) for m in manifests] == (
+            [(1, 0), (0, 2)] if enabled else [(1, 0)] * 3
+        )
+        assert files.items() <= _file_state(path).items()
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == [1, 2, 3]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_commit_manifest_merge_across_spec_change(spark, tmp_path, version):
+    name = "manifest_merge_specs"
+    path = tmp_path / name
+    spark.sql(f"""CREATE TABLE {name} (id BIGINT, p STRING) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'
+        TBLPROPERTIES ('format-version'='{version}', 'commit.manifest.min-count-to-merge'='2')""")
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'a')")
+        spark.sql(f"ALTER TABLE {name} ADD PARTITION FIELD p")
+        spark.sql(f"INSERT INTO {name} VALUES (2, 'b')")
+        files = _file_state(path)
+        spark.sql(f"INSERT INTO {name} VALUES (3, 'c')")
+        manifests = _manifests(path)
+        assert [(m["partition-spec-id"], m["added-files-count"], m["existing-files-count"]) for m in manifests] == [
+            (1, 1, 1),
+            (0, 1, 0),
+        ]
+        assert files.items() <= _file_state(path).items()
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == [1, 2, 3]
+        if version == ROW_LINEAGE_VERSION:
+            assert _current_row_lineage(path) == {1: (0, 1), 2: (1, 2), 3: (2, 3)}
+            # Spark reserves IDs for all live rows in the merged manifest.
+            metadata = _find_latest_metadata(path)
+            assert metadata["next-row-id"] == 4
+            assert _current_snapshot(metadata)["added-rows"] == 2
+            spark.sql(f"INSERT INTO {name} VALUES (4, 'd')")
+            assert _current_row_lineage(path) == {1: (0, 1), 2: (1, 2), 3: (2, 3), 4: (4, 4)}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_commit_manifest_merge_keeps_only_current_deletions(spark, tmp_path):
+    name = "manifest_merge_cow"
+    path = tmp_path / name
+    spark.sql(f"""CREATE TABLE {name} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'
+        TBLPROPERTIES ('format-version'='2', 'write.update.mode'='copy-on-write',
+        'commit.manifest.min-count-to-merge'='2')""")
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1), (2)")
+        before = _find_latest_metadata(path)
+        spark.sql(f"UPDATE {name} SET id=3 WHERE id=1")
+        (updated,) = _manifests(path)
+        assert (updated["added-files-count"], updated["existing-files-count"], updated["deleted-files-count"]) == (
+            1,
+            0,
+            1,
+        )
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == [2, 3]
+        spark.sql(f"INSERT INTO {name} VALUES (4)")
+        (appended,) = _manifests(path)
+        assert (appended["added-files-count"], appended["existing-files-count"], appended["deleted-files-count"]) == (
+            1,
+            1,
+            0,
+        )
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == [2, 3, 4]
+        historical = spark.read.format("iceberg").option("snapshot-id", before["current-snapshot-id"]).load(str(path))
+        assert [r.id for r in historical.orderBy("id").collect()] == [1, 2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_commit_merges_delete_manifests_separately(spark, tmp_path, version):
+    name = "manifest_merge_deletes"
+    path = tmp_path / name
+    spark.sql(f"""CREATE TABLE {name} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'
+        TBLPROPERTIES ('format-version'='{version}', 'write.delete.mode'='merge-on-read',
+        'commit.manifest.min-count-to-merge'='2')""")
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1), (2)")
+        spark.sql(f"INSERT INTO {name} VALUES (3), (4)")
+        spark.sql(f"DELETE FROM {name} WHERE id=1")
+        before = _find_latest_metadata(path)
+        files = _file_state(path)
+        spark.sql(f"DELETE FROM {name} WHERE id=3")
+        manifests = _manifests(path)
+        assert [(m["content"], m["added-files-count"], m["existing-files-count"]) for m in manifests] == [
+            ("data", 1, 1),
+            ("deletes", 1, 1),
+        ]
+        assert files.items() <= _file_state(path).items()
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == [2, 4]
+        historical = spark.read.format("iceberg").option("snapshot-id", before["current-snapshot-id"]).load(str(path))
+        assert [r.id for r in historical.orderBy("id").collect()] == [2, 3, 4]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
 @pytest.mark.parametrize("version", [1, 2, 3])
 @pytest.mark.parametrize("partitioned", [False, True])
 def test_manifest_compaction_preserves_files_history_and_noops(spark, tmp_path, version, partitioned):
@@ -173,7 +328,7 @@ def test_manifest_rewrite_selects_current_or_explicit_spec(spark, tmp_path):
     name = "manifest_specs"
     path = tmp_path / name
     spark.sql(f"""CREATE TABLE {name} (id BIGINT, p STRING) USING iceberg
-        LOCATION '{escape_sql_string_literal(str(path))}'""")
+        LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ('commit.manifest-merge.enabled'='false')""")
     try:
         spark.sql(f"INSERT INTO {name} VALUES (1, 'a')")
         spark.sql(f"INSERT INTO {name} VALUES (2, 'b')")

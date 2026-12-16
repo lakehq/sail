@@ -19,6 +19,7 @@ use super::import_schema::ImportSchema;
 use super::migration::SourceScan;
 use super::snapshot::operation::PreparedSnapshotOperation;
 use crate::io::StoreContext;
+use crate::operations::snapshot::manifest_merge::{ManifestInput, ManifestMerge, merge_bin};
 use crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::*;
@@ -727,7 +728,7 @@ async fn prepare_append(
     };
     let mut manifests = vec![];
     let mut list = ManifestListWriter::new();
-    let mut parents = scan_manifests(
+    let parents = scan_manifests(
         store,
         metadata,
         &ManifestScope {
@@ -736,13 +737,8 @@ async fn prepare_append(
         },
     )
     .await?;
-    let imported_first_row_id = first_row_id
-        .map(|start| crate::operations::snapshot::assign_parent_row_ids(&mut parents, start))
-        .transpose()
-        .map_err(DataFusionError::Execution)?;
-    for manifest in parents {
-        list.append(manifest);
-    }
+    let mut next_row_id = first_row_id;
+    let mut inputs = Vec::with_capacity(parents.len() + 1);
     if !files.is_empty() {
         let header = ManifestMetadata::new(
             Arc::new(schema.clone()),
@@ -762,23 +758,43 @@ async fn prepare_append(
         for file in files {
             writer.add(file);
         }
-        let bytes = writer
-            .to_avro_bytes_v2()
+        inputs.push(
+            ManifestInput::new(writer, sequence_number, snapshot_id, None)
+                .map_err(DataFusionError::Execution)?,
+        );
+    }
+    inputs.extend(parents.into_iter().map(ManifestInput::retained));
+    let merge = ManifestMerge::from_properties(&metadata.properties)?;
+    for bin in merge.bins(inputs) {
+        let (mut descriptor, bytes) = merge_bin(
+            store,
+            bin,
+            sequence_number,
+            snapshot_id,
+            metadata.format_version,
+        )
+        .await
+        .map_err(DataFusionError::Execution)?
+        .into_output();
+        if let Some(bytes) = bytes {
+            let filename = format!("add-files-{}.avro", uuid::Uuid::new_v4());
+            let (path, manifest_uri) =
+                crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                    &metadata.properties,
+                    table_url,
+                    &filename,
+                )?;
+            descriptor.manifest_path = manifest_uri;
+            manifests.push((path, bytes));
+        }
+        if let Some(next) = &mut next_row_id {
+            *next = crate::operations::snapshot::assign_manifest_row_ids(
+                std::slice::from_mut(&mut descriptor),
+                *next,
+            )
             .map_err(DataFusionError::Execution)?;
-        let filename = format!("add-files-{}.avro", uuid::Uuid::new_v4());
-        let (path, manifest_uri) =
-            crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
-                &metadata.properties,
-                table_url,
-                &filename,
-            )?;
-        let mut descriptor = writer
-            .into_manifest_file(manifest_uri, sequence_number, snapshot_id)
-            .map_err(DataFusionError::Execution)?;
-        descriptor.manifest_length = bytes.len() as i64;
-        descriptor.first_row_id = imported_first_row_id;
+        }
         list.append(descriptor);
-        manifests.push((path, bytes));
     }
     let parent = metadata.current_snapshot();
     let list_filename = format!("snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
@@ -839,11 +855,7 @@ async fn prepare_append(
     if let Some(parent) = parent {
         snapshot = snapshot.with_parent_snapshot_id(parent.snapshot_id());
     }
-    if let (Some(start), Some(import_start)) = (first_row_id, imported_first_row_id) {
-        let next = i64::try_from(rows)
-            .ok()
-            .and_then(|count| import_start.checked_add(count))
-            .ok_or_else(|| DataFusionError::Execution("Imported row IDs exceed int64".into()))?;
+    if let (Some(start), Some(next)) = (first_row_id, next_row_id) {
         snapshot = snapshot
             .with_first_row_id(start)
             .with_added_rows(next - start);
