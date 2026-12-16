@@ -791,7 +791,8 @@ impl PlanResolver<'_> {
                 filter: None,
                 order_by: None,
             });
-            self.resolve_query_project(None, vec![expr], state).await
+            self.resolve_query_project(None, vec![expr], false, false, state)
+                .await
         } else {
             let catalog_manager = self.ctx.extension::<CatalogManager>()?;
             let udf = catalog_manager.get_function(&canonical_function_name)?;
@@ -1113,7 +1114,11 @@ impl PlanResolver<'_> {
         origin: Option<TableOrigin>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        let table_reference = table_reference.into();
         let schema = table_source.schema();
+        let metadata = self.metadata_scan(&table_source, &table_reference, state)?;
+        let through_projection = metadata.as_ref().map(|scan| scan.through_projection);
+        let table_source = metadata.map_or(table_source, |scan| scan.source);
 
         let has_duplicates = {
             let mut seen = HashSet::new();
@@ -1130,7 +1135,14 @@ impl PlanResolver<'_> {
             table_source
         };
         if let (Some(origin), Some(reads)) = (origin, state.view_definition_mut()) {
-            reads.record_table_origin(&table_source, Arc::new(origin), None);
+            let metadata = table_source
+                .schema()
+                .fields()
+                .iter()
+                .skip(schema.fields().len())
+                .cloned()
+                .collect();
+            reads.record_table_origin(&table_source, Arc::new(origin), None, metadata);
         }
 
         let table_scan = LogicalPlan::TableScan(
@@ -1142,7 +1154,16 @@ impl PlanResolver<'_> {
         );
 
         if !has_duplicates {
-            let names = state.register_fields(table_scan.schema().fields());
+            let mut names = Vec::new();
+            for (index, field) in table_scan.schema().fields().iter().enumerate() {
+                if let Some(preserve) = through_projection
+                    && index >= schema.fields().len()
+                {
+                    names.push(state.register_metadata_field(field.name(), preserve));
+                } else {
+                    names.push(state.register_field(field));
+                }
+            }
             let plan = rename_logical_plan(table_scan, &names)?;
             // Physical column names (including names such as "#0") are not
             // resolver field IDs. Only the renamed output is a resolution input.

@@ -192,13 +192,13 @@ pub(super) async fn plan_rewrite_data_files(
     mut predicates: Vec<LakeProcedurePredicate>,
     call: &LakeProcedureCall,
 ) -> Result<(LogicalPlan, RewriteDataFilesPlan)> {
-    validate_arguments(call)?;
     if predicates.len() > 1 {
         return plan_err!("rewrite_data_files accepts at most one where predicate");
     }
     let SourceInfo {
         paths,
         lakehouse_table,
+        read_case_sensitive,
         options,
         ..
     } = info.clone();
@@ -249,7 +249,7 @@ pub(super) async fn plan_rewrite_data_files(
         .unwrap_or_default();
     let current_snapshot = target_snapshot(metadata, &commit_target)?;
     let expected_snapshot_id = current_snapshot.map(Snapshot::snapshot_id);
-    let rewrite_options = rewrite_options(call, metadata)?;
+    let rewrite_options = rewrite_options(call, metadata, read_case_sensitive)?;
     let manifests = if let Some(snapshot) = current_snapshot {
         crate::io::load_snapshot_manifest_list(table.store_context(), snapshot).await?
     } else {
@@ -513,6 +513,7 @@ pub(super) async fn plan_rewrite_data_files(
                 target_file_size: Some(rewrite_options.target_file_size),
                 preserve_input_partitions: true,
                 rewrite_lineage: preserve_lineage,
+                rewrite_sort: rewrite_options.sort,
             },
         )?),
     });
@@ -523,21 +524,6 @@ pub(super) async fn plan_rewrite_data_files(
         }),
     });
     Ok((runner, plan))
-}
-
-fn validate_arguments(call: &LakeProcedureCall) -> Result<()> {
-    let invocation = &call.invocation;
-    if optional_string(invocation, "strategy")?
-        .is_some_and(|strategy| !strategy.eq_ignore_ascii_case("binpack"))
-    {
-        return not_impl_err!("rewrite_data_files currently supports only the binpack strategy");
-    }
-    if optional_string(invocation, "sort_order")?.is_some() {
-        return not_impl_err!(
-            "rewrite_data_files sort_order is supported only by the sort strategy"
-        );
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -564,6 +550,7 @@ impl RewriteJobOrder {
 }
 
 struct RewriteOptions {
+    sort: Option<super::RewriteSort>,
     rewrite_all: bool,
     target_file_size: u64,
     min_file_size: u64,
@@ -628,6 +615,7 @@ impl RewriteFile {
 fn rewrite_options(
     call: &LakeProcedureCall,
     metadata: &crate::spec::TableMetadata,
+    case_sensitive: bool,
 ) -> Result<RewriteOptions> {
     let table_properties = &metadata.properties;
     let provided = optional_string_map(&call.invocation, "options")?.unwrap_or_default();
@@ -637,6 +625,19 @@ fn rewrite_options(
         if options.insert(normalized.clone(), value).is_some() {
             return plan_err!("Duplicate rewrite_data_files option '{normalized}'");
         }
+    }
+    let sort = super::rewrite_sort::rewrite_sort(
+        &call.invocation,
+        metadata,
+        case_sensitive,
+        &mut options,
+    )?;
+    const ZORDER_ONLY: &[&str] = &["var-length-contribution", "max-output-size"];
+    if let Some(option) = options
+        .keys()
+        .find(|key| ZORDER_ONLY.contains(&key.as_str()))
+    {
+        return plan_err!("Cannot use option '{option}', it is only supported for ZOrder rewrites");
     }
     const SUPPORTED: &[&str] = &[
         "rewrite-all",
@@ -771,6 +772,7 @@ fn rewrite_options(
         );
     }
     Ok(RewriteOptions {
+        sort,
         rewrite_all,
         target_file_size,
         min_file_size,
@@ -1038,6 +1040,7 @@ mod tests {
 
     fn default_test_options() -> RewriteOptions {
         RewriteOptions {
+            sort: None,
             rewrite_all: false,
             target_file_size: 100,
             min_file_size: 75,
@@ -1282,10 +1285,10 @@ mod tests {
             next_row_id: None,
         };
 
-        let zero_options = rewrite_options(&make_call("0")?, &metadata)?;
+        let zero_options = rewrite_options(&make_call("0")?, &metadata, false)?;
         assert_eq!(zero_options.delete_file_threshold, 0);
 
-        match rewrite_options(&make_call("-1")?, &metadata) {
+        match rewrite_options(&make_call("-1")?, &metadata, false) {
             Err(err) => {
                 assert!(
                     err.to_string().contains("delete-file-threshold=-1"),

@@ -304,6 +304,29 @@ fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstr
 
 #[async_trait]
 impl LakeSource for DeltaLakeSource {
+    fn with_metadata_columns(
+        &self,
+        source: &dyn TableSource,
+        requested: &dyn Fn(&str, Option<&str>) -> bool,
+    ) -> Result<Option<sail_common_datafusion::lakesource::MetadataScan>> {
+        use crate::datasource::file_metadata::{FileMetadataField, METADATA};
+
+        let Some(table) = source.downcast_ref::<crate::logical::DeltaTableSource>() else {
+            return Ok(None);
+        };
+        let fields: Vec<_> = FileMetadataField::ALL
+            .into_iter()
+            .filter(|field| requested(METADATA, Some(field.name())))
+            .collect();
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(sail_common_datafusion::lakesource::MetadataScan {
+            source: Arc::new(table.with_file_metadata(fields)),
+            through_projection: true,
+        }))
+    }
+
     fn selects_table_version(&self, options: &[(String, String)]) -> bool {
         let Ok(resolved) = DeltaReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
             items: options.to_vec(),

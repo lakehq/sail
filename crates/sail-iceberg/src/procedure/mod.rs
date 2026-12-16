@@ -33,6 +33,7 @@ mod remove_orphan_files;
 mod rewrite_data_files;
 mod rewrite_manifests;
 mod rewrite_position_delete_files;
+mod rewrite_sort;
 mod rewrite_table_path;
 pub(crate) mod snapshot;
 mod stats;
@@ -46,6 +47,7 @@ pub(crate) use logical::IcebergProcedureNode;
 pub use rewrite_data_files::RewriteDataFilesPlan;
 use rewrite_data_files::plan_rewrite_data_files;
 pub(crate) use rewrite_data_files::{RewriteDataFilesRunNode, RewriteDataFilesScanNode};
+pub(crate) use rewrite_sort::RewriteSort;
 use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
 use table::{ProcedureTable, load_current_metadata};
 

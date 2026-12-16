@@ -9,8 +9,8 @@ use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, ToDFSchema};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::utils::conjunction;
+use datafusion::logical_expr::{Expr, TableSource};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -25,7 +25,7 @@ use crate::datasource::scan::{
     map_statistics_to_schema,
 };
 use crate::datasource::{
-    DeltaMetadataAggregateConfig, DeltaScanConfig, df_logical_schema, predicate_uses_struct_value,
+    DeltaMetadataAggregateConfig, DeltaScanConfig, predicate_uses_struct_value,
     rewrite_predicate_for_column_mapping, simplify_expr,
 };
 use crate::delta_log::LogStoreRef;
@@ -61,25 +61,21 @@ pub(crate) async fn plan_delta_scan(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let snapshot = source.snapshot();
     let log_store = source.log_store();
-    let config = source.config().clone();
+    let mut config = source.config().clone();
     snapshot
         .ensure_data_read_supported()
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
 
     let kmode = snapshot.effective_column_mapping_mode();
-    let schema = config
-        .schema
-        .clone()
-        .unwrap_or_else(|| Arc::new(snapshot.schema().clone()));
-
-    let full_logical_schema = df_logical_schema(
-        snapshot,
-        &config.file_column_name,
-        &config.row_index_column_name,
-        &config.commit_version_column_name,
-        &config.commit_timestamp_column_name,
-        Some(schema.clone()),
-    )?;
+    let full_logical_schema = source.schema();
+    // Binding may have selected a user column or a lateral alias over a
+    // potential metadata reference. Avoid materializing unprojected metadata.
+    if !config.file_metadata.is_empty()
+        && projection
+            .is_some_and(|columns| !columns.contains(&(full_logical_schema.fields().len() - 1)))
+    {
+        config.file_metadata.clear();
+    }
     let table_partition_cols = snapshot.metadata().partition_columns().clone();
     let logical_schema = if let Some(used_columns) = projection {
         let mut fields = vec![];
@@ -286,6 +282,8 @@ pub(crate) async fn plan_delta_scan(
     let has_row_filter = pushdown_filter.is_some();
     if let DeltaFileSource::Eager(files) = &file_source
         && !row_index_projected
+        // The adds reader materializes block descriptors after file splitting.
+        && !config.file_metadata.iter().any(|field| field.is_block())
         && !files.iter().any(|add| add.deletion_vector.is_some())
     {
         let output_schema = if let Some(used_columns) = projection {

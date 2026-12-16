@@ -24,6 +24,7 @@ pub const COMMIT_TIMESTAMP_COLUMN: &str = "_commit_timestamp";
 pub mod actions;
 pub(crate) mod deletion_vector;
 pub mod expressions;
+pub(crate) mod file_metadata;
 pub mod pruning;
 pub mod scan;
 pub mod schema;
@@ -226,6 +227,7 @@ impl DeltaScanConfigBuilder {
 
         Ok(DeltaScanConfig {
             file_column_name,
+            file_metadata: vec![],
             row_index_column_name: None,
             hash_partition_files: false,
             wrap_partition_values: self.wrap_partition_values,
@@ -243,6 +245,9 @@ impl DeltaScanConfigBuilder {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 /// Include additional metadata columns during a [`DeltaScan`]
 pub struct DeltaScanConfig {
+    /// Selected children of Spark's hidden file metadata struct.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) file_metadata: Vec<file_metadata::FileMetadataField>,
     /// Include the source path for each record
     pub file_column_name: Option<String>,
     /// Include the file-local row index for each record.

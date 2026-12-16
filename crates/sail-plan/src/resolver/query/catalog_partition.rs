@@ -167,7 +167,12 @@ impl PlanResolver<'_> {
             let origin = Arc::new(origin);
             let group_id = reads.next_group_id();
             for source in &sources {
-                reads.record_table_origin(source, Arc::clone(&origin), Some(group_id));
+                reads.record_table_origin(
+                    source,
+                    Arc::clone(&origin),
+                    Some(group_id),
+                    Default::default(),
+                );
             }
         }
         let inputs = sources

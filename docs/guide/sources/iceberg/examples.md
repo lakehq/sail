@@ -268,7 +268,20 @@ CALL system.rewrite_data_files(
 );
 ```
 
-By default, `rewrite_data_files` compacts files on `main` using the table's current partition spec. To compact the `audit` branch using an earlier spec, pass the branch name and an existing spec ID. The following example assumes spec 0 still exists.
+By default, `rewrite_data_files` compacts Parquet files on `main` using binpack and the table's current partition spec. Use `strategy => 'sort'` to apply the table's default sort order, or specify `sort_order` for this rewrite. Each file group is sorted independently. The `where` predicate selects files that may contain matching rows, and the rewrite keeps all live rows in those files.
+
+```sql
+CALL system.rewrite_data_files(
+  table => 'users',
+  sort_order => 'name ASC NULLS LAST, id DESC',
+  where => 'id >= 3',
+  options => map('rewrite-all', 'true')
+);
+```
+
+To cluster rows by both columns using Z-order, replace the sort expression with `sort_order => 'zorder(name, id)'`. A custom order leaves the table's default sort order unchanged.
+
+To compact a named branch such as `audit` using an earlier partition spec, pass the branch name and an existing spec ID. The following example assumes spec 0 still exists.
 
 ```sql
 CALL system.rewrite_data_files(
@@ -282,7 +295,7 @@ SELECT * FROM users.branch_audit;
 
 Only `audit` advances. The table's default partition spec stays the same. You can also select the branch with `table => 'users.branch_audit'`. An explicit `branch` argument takes precedence.
 
-Use a dry run to preview orphan files eligible for deletion.
+Preview orphan files eligible for deletion with a dry run.
 
 ```sql
 CALL system.remove_orphan_files(table => 'users', dry_run => true);

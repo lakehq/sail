@@ -128,7 +128,8 @@ impl PlanResolver<'_> {
                             qualifier,
                             self.config.case_sensitive,
                             state,
-                        ) && info.matches(column.as_ref(), None)
+                        ) && !info.is_metadata()
+                            && info.matches(column.as_ref(), None)
                         {
                             Self::resolve_nested_field_wildcard(
                                 col((qualifier, field)),

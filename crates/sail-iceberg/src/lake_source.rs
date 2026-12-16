@@ -190,6 +190,7 @@ impl DataSource for IcebergLakeSource {
                     target_file_size: None,
                     preserve_input_partitions: false,
                     rewrite_lineage: false,
+                    rewrite_sort: None,
                 },
             )?),
         }))
@@ -353,6 +354,23 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    fn with_metadata_columns(
+        &self,
+        source: &dyn TableSource,
+        requested: &dyn Fn(&str, Option<&str>) -> bool,
+    ) -> Result<Option<sail_common_datafusion::lakesource::MetadataScan>> {
+        let Some(table) = source.downcast_ref::<IcebergTableSource>() else {
+            return Ok(None);
+        };
+        let Some(scan) = table.scan().with_read_metadata(requested)? else {
+            return Ok(None);
+        };
+        Ok(Some(sail_common_datafusion::lakesource::MetadataScan {
+            source: Arc::new(IcebergTableSource::new(Arc::new(scan))),
+            through_projection: false,
+        }))
+    }
+
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         Some(self)
     }
@@ -758,6 +776,7 @@ pub struct IcebergWriteNodeOptions {
     pub preserve_input_partitions: bool,
     /// Carry reserved lineage columns physically, excluding them from schema evolution.
     pub rewrite_lineage: bool,
+    pub(crate) rewrite_sort: Option<crate::procedure::RewriteSort>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1091,6 +1110,7 @@ pub(crate) async fn plan_iceberg_write(
         target_file_size,
         preserve_input_partitions,
         rewrite_lineage,
+        rewrite_sort,
     } = node.options().clone();
 
     let replacement = match &mode {
@@ -1462,6 +1482,7 @@ pub(crate) async fn plan_iceberg_write(
         writer_input_schema.as_ref(),
     )?;
     write_context.rewrite_lineage = rewrite_lineage;
+    write_context.rewrite_sort = rewrite_sort;
     let resolved_partition_columns = match rewrite_spec_id {
         Some(spec_id) => write_context.select_rewrite_spec(spec_id)?,
         None => resolved_partition_columns,
@@ -2174,6 +2195,7 @@ mod tests {
                         target_file_size: None,
                         preserve_input_partitions: false,
                         rewrite_lineage: false,
+                        rewrite_sort: None,
                     },
                 )?;
                 let expected = if defer_commit {

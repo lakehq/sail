@@ -1483,6 +1483,7 @@ pub(crate) async fn load_delta_read_state(
     };
 
     let scan_config = DeltaScanConfig {
+        file_metadata: vec![],
         file_column_name: None,
         row_index_column_name: None,
         hash_partition_files: false,
