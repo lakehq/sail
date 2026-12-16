@@ -10,6 +10,7 @@ use datafusion::catalog::Session;
 use datafusion::common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
 use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::prelude::SessionConfig;
 use datafusion_expr::expr::Sort;
 use datafusion_expr::utils::split_conjunction;
@@ -54,7 +55,8 @@ use sail_common_datafusion::variant::{
 };
 use sail_data_source::options::ResolveOptions;
 use sail_data_source::resolve_table_url;
-use sail_logical_plan::check_constraints::apply_delta_check_constraint_filter;
+use sail_logical_plan::check_constraints::delta_check_constraint_predicate;
+use sail_physical_plan::barrier::BarrierExec;
 use url::Url;
 
 use crate::catalog_managed::{
@@ -245,24 +247,22 @@ impl DataSource for DeltaLakeSource {
             }
             _ => {}
         }
-        // Capture the session setting in the incoming plan, before the writer adds
-        // retained old rows or CDF branches. Workers only execute the assertion.
-        let input = match &mode {
-            SinkMode::OverwriteIf { condition }
-                if session_replace_where_constraint_check(ctx.config())? =>
-            {
-                apply_delta_check_constraint_filter(
-                    input,
-                    &replace_where_constraints(condition),
-                    None,
-                )?
-            }
-            _ => input,
+        // Capture the session setting now. The assertion must stay separate from
+        // the source query's predicates through logical and physical optimization.
+        let replace_where_check = if let SinkMode::OverwriteIf { condition } = &mode
+            && session_replace_where_constraint_check(ctx.config())?
+            && let constraints = replace_where_constraints(condition)
+            && !constraints.is_empty()
+        {
+            Some(delta_check_constraint_predicate(&constraints, None)?)
+        } else {
+            None
         };
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(DeltaWriteNode::new(
                 Arc::new(input),
                 DeltaWriteNodeOptions {
+                    replace_where_check,
                     identity_columns_to_track,
                     output: if sql_insert {
                         CommandOutput::Empty
@@ -760,6 +760,8 @@ impl LakeSource for DeltaLakeSource {
 #[derive(Clone, Educe)]
 #[educe(Debug, PartialEq, Eq, Hash, PartialOrd)]
 pub struct DeltaWriteNodeOptions {
+    #[educe(Debug(ignore))]
+    pub replace_where_check: Option<Expr>,
     pub identity_columns_to_track: Vec<String>,
     pub output: CommandOutput,
     pub path: String,
@@ -816,7 +818,11 @@ impl UserDefinedLogicalNodeCore for DeltaWriteNode {
     }
 
     fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "DeltaWrite: options={:?}", self.options)
+        write!(f, "DeltaWrite: options={:?}", self.options)?;
+        if let Some(check) = &self.options.replace_where_check {
+            write!(f, ", check={check}")?;
+        }
+        Ok(())
     }
 
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
@@ -836,6 +842,7 @@ pub(crate) async fn plan_delta_write(
     node: &DeltaWriteNode,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let DeltaWriteNodeOptions {
+        replace_where_check,
         identity_columns_to_track,
         output,
         path,
@@ -852,6 +859,17 @@ pub(crate) async fn plan_delta_write(
     if is_flow_event_schema(logical_input.schema().as_arrow()) {
         return not_impl_err!("writing streaming data to Delta table");
     }
+
+    // Validate only incoming rows, before adding retained rows or CDC branches.
+    // A barrier prevents filter pushdown from evaluating the assertion on rows
+    // that the source query has filtered out.
+    let physical_input = if let Some(predicate) = replace_where_check {
+        let check = ctx.create_physical_expr(predicate, logical_input.schema())?;
+        let input = Arc::new(BarrierExec::new(vec![], physical_input));
+        Arc::new(FilterExec::try_new(check, input)?) as Arc<dyn ExecutionPlan>
+    } else {
+        physical_input
+    };
 
     let mut create_table: Option<Box<LakeSourceCreateTableInfo>> = None;
     let mut staged_ignore_if_exists = false;

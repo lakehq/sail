@@ -393,6 +393,72 @@ def test_cdf_layout_rewrite_unchanged_schema_options(spark, tmp_path, named, par
             spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("api", ["named", "path", "dynamic-path", "full-path"])
+def test_cdf_layout_insert_into(spark, tmp_path, api):
+    table = "layout_insert"
+    path = tmp_path / table
+    target = table if api == "named" else f"delta.`{escape_sql_identifier(str(path))}`"
+    rows = [(1, 1), (2, 2), (3, None)]
+    source = spark.createDataFrame(rows, "id INT, p INT")
+    try:
+        source.write.format("delta").partitionBy("p").options(
+            **{"path": str(path), "delta.enableChangeDataFeed": True}
+        ).saveAsTable(table)
+        initial = [a["add"] for a in _actions(path, 0) if "add" in a]
+        before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+
+        def insert(frame, **options):
+            frame.write.mode("overwrite").options(dataChange=False, **options).insertInto(target)
+
+        partial = source.where("p = 1")
+        if api == "full-path":
+            insert(source)
+        elif api == "dynamic-path":
+            insert(partial, partitionOverwriteMode="dynamic")
+        else:
+            with pytest.raises(Exception, match="DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"):
+                insert(partial, replaceWhere="t.id = 1", targetAlias="t")
+            assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
+            insert(partial, replaceWhere="t.p = 1", targetAlias="t")
+
+        actions = _actions(path, 1)
+        assert {key for action in actions for key in action} == {"commitInfo", "add", "remove"}
+        assert all(action[key]["dataChange"] is False for action in actions for key in action)
+        assert {a["remove"]["path"] for a in actions if "remove" in a} == {
+            a["path"] for a in initial if api == "full-path" or a["partitionValues"]["p"] == "1"
+        }
+        assert spark.table(table).orderBy("id").collect() == rows
+        assert _feed(spark, path, 1).collect() == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("partitioned", [True, False], ids=["partitioned", "unpartitioned"])
+def test_cdf_layout_v2_conflicting_overwrites(spark, tmp_path, partitioned):
+    table = "layout_conflict"
+    path = tmp_path / table
+    source = spark.createDataFrame([(1, 1), (2, 2)], "id INT, p INT")
+    try:
+        writer = source.write.format("delta").option("path", str(path))
+        if partitioned:
+            writer = writer.partitionBy("p")
+        writer.saveAsTable(table)
+        before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+        with pytest.raises(Exception, match="DELTA_REPLACE_WHERE_IN_OVERWRITE"):
+            source.writeTo(table).options(dataChange=False, replaceWhere="p = 1").overwrite(source.p == 2)
+        # Delta Spark ignores dynamic mode on unpartitioned tables and checks the predicate.
+        error = (
+            "DELTA_REPLACE_WHERE_WITH_DYNAMIC_PARTITION_OVERWRITE"
+            if partitioned
+            else "DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"
+        )
+        with pytest.raises(Exception, match=error):
+            source.writeTo(table).options(dataChange=False, replaceWhere="p = 1").overwritePartitions()
+        assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_cdf_layout_rewrite_append_only(spark, tmp_path):
     path = tmp_path / "append_only"
     source = spark.sql("SELECT 1 AS id, 2 AS p")

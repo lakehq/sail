@@ -677,6 +677,35 @@ impl PlanResolver<'_> {
                 let mut v1_delta_overwrite_schema = false;
                 let mut v1_delta_dynamic_partition_overwrite = false;
                 let mut v1_delta_has_ratified_commits = false;
+                // Resolve layout predicates after identifying the provider. V1 insertInto
+                // writes by position, while V2 can specify a separate overwrite filter.
+                let mode = if let Some(info) = info
+                    && info.format.eq_ignore_ascii_case("delta")
+                    && Self::is_delta_layout_write(&sink_info.options)
+                    && let Some((_, predicate)) = Self::find_last_write_option(
+                        &sink_info.options,
+                        &["replaceWhere", "replace_where"],
+                    ) {
+                    match mode {
+                        WriteMode::Truncate => WriteMode::truncate_where(predicate.to_owned())?,
+                        WriteMode::TruncateIf { ref condition } if condition.source.is_none() => {
+                            return Err(PlanError::invalid(
+                                "[DELTA_REPLACE_WHERE_IN_OVERWRITE] Cannot combine replaceWhere with overwrite by filter",
+                            ));
+                        }
+                        WriteMode::TruncatePartitions if info.partition_by.is_empty() => {
+                            WriteMode::truncate_where(predicate.to_owned())?
+                        }
+                        WriteMode::TruncatePartitions => {
+                            return Err(PlanError::invalid(
+                                "[DELTA_REPLACE_WHERE_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot combine dynamic partition overwrite with replaceWhere",
+                            ));
+                        }
+                        mode => mode,
+                    }
+                } else {
+                    mode
+                };
                 let mode = match mode {
                     WriteMode::SaveAsTableOverwrite { ref replace_where } => {
                         let matching_delta = resolved_info.as_ref().filter(|resolved| {
@@ -3820,6 +3849,11 @@ impl PlanResolver<'_> {
             }
         }
         None
+    }
+
+    pub(super) fn is_delta_layout_write(options: &[OptionLayer]) -> bool {
+        Self::find_last_write_option(options, &["dataChange", "data_change"])
+            .is_some_and(|(_, value)| value.eq_ignore_ascii_case("false"))
     }
 
     pub(super) fn resolve_boolean_write_option(

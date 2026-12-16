@@ -299,8 +299,24 @@ mod tests {
         *provider.value.lock().unwrap() = Some("false".to_string());
         let unchecked = DeltaLakeSource.create_writer(&state, info.clone()).await?;
         *provider.value.lock().unwrap() = Some("true".to_string());
-        assert!(matches!(checked.inputs()[0], LogicalPlan::Filter(_)));
+        let check = |plan: &LogicalPlan| {
+            let LogicalPlan::Extension(extension) = plan else {
+                return Err(DataFusionError::Internal("expected Delta write".into()));
+            };
+            let write = extension
+                .node
+                .as_any()
+                .downcast_ref::<crate::lake_source::DeltaWriteNode>()
+                .unwrap();
+            Ok(write.options().replace_where_check.clone())
+        };
+        assert_eq!(checked.inputs()[0], &input);
+        assert_eq!(
+            check(&checked)?.unwrap().column_refs(),
+            col("p").column_refs()
+        );
         assert_eq!(unchecked.inputs()[0], &input);
+        assert!(check(&unchecked)?.is_none());
         assert_eq!(provider.reads.load(Ordering::SeqCst), 2);
         // A non-conditional write must not consult this setting.
         let append = SinkInfo {
