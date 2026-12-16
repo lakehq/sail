@@ -334,6 +334,13 @@ pub(crate) fn canonicalize_partition_columns(
         }
         resolved_partition_columns.push(field.name().to_string());
     }
+    if !resolved_partition_columns.is_empty()
+        && resolved_partition_columns.len() == schema.fields().len()
+    {
+        return Err(DeltaTableError::schema(
+            "[DELTA_CANNOT_USE_ALL_COLUMNS_FOR_PARTITION] Cannot use all columns for partition columns",
+        ));
+    }
     Ok(resolved_partition_columns)
 }
 

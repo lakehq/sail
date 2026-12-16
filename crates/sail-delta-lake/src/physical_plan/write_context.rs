@@ -125,7 +125,7 @@ pub struct DeltaWriteContext {
 }
 
 impl DeltaWriteContext {
-    /// Validates a Delta write target's protocol, clustering, and row-tracking invariants
+    /// Validates a Delta write target's protocol, schema, clustering, and row-tracking invariants
     /// at planning time before any Parquet files are written.
     pub(crate) fn validate_write_target(
         read_snapshot: Option<&Arc<DeltaSnapshot>>,
@@ -138,6 +138,13 @@ impl DeltaWriteContext {
         crate::transaction::PROTOCOL
             .can_write_to_protocol(protocol)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        // Existing tables can supply partition columns without a new partition declaration.
+        let partitions = metadata.partition_columns();
+        if !partitions.is_empty() && partitions.len() == schema.fields().len() {
+            return plan_err!(
+                "[DELTA_NON_PARTITION_COLUMN_ABSENT.ALL_PARTITION_COLUMNS] Data written into Delta needs to contain at least one non-partitioned column."
+            );
+        }
         crate::transaction::clustering::validate_clustering_write_target(
             read_snapshot.map(|snapshot| snapshot.protocol()),
             protocol,

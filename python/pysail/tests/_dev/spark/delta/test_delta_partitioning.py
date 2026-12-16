@@ -399,3 +399,37 @@ def test_binary_partition_values_match_log_and_parquet(spark, tmp_path, feature)
     with pytest.raises(PySparkException, match="UTF-8"):
         invalid.write.format("delta").mode("append").save(str(path))
     assert _tree(path) == before
+
+
+@pytest.mark.parametrize(
+    "properties",
+    [
+        pytest.param({}, id="default"),
+        pytest.param({"delta.writePartitionColumnsToParquet": "false"}, id="opt-out"),
+        pytest.param({"delta.enableMaterializePartitionColumnsFeature": "true"}, id="writer-feature"),
+    ],
+)
+def test_materialization_requires_a_non_partition_column(spark, tmp_path, properties):
+    path = tmp_path / "all_partitions"
+    frame = spark.createDataFrame([(1, "a")], "id INT, part STRING")
+    with pytest.raises(PySparkException, match="Cannot use all columns for partition columns"):
+        frame.write.format("delta").options(**properties).partitionBy("part", "id").save(str(path))
+    assert _tree(path) == {}
+
+
+def test_append_inherits_partition_only_schema(spark, tmp_path):
+    path = tmp_path / "partition_only"
+    # An external table can already have a partition-only schema.
+    spark.sql(
+        f"CREATE TABLE delta.`{path}` (p INT) USING DELTA TBLPROPERTIES ('delta.writeChecksumFile.enabled'='false')"
+    ).collect()
+    commit = path / "_delta_log" / "00000000000000000000.json"
+    actions = [json.loads(line) for line in commit.read_text().splitlines()]
+    metadata = next(action["metaData"] for action in actions if "metaData" in action)
+    metadata["partitionColumns"] = ["p"]
+    commit.write_text("".join(json.dumps(action) + "\n" for action in actions))
+
+    before = _tree(path)
+    with pytest.raises(PySparkException, match="DELTA_NON_PARTITION_COLUMN_ABSENT"):
+        spark.createDataFrame([(1,)], "p INT").write.format("delta").mode("append").save(str(path))
+    assert _tree(path) == before
