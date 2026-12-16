@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use sail_common::config::{AppConfig, CacheType, CatalogType};
+use secrecy::ExposeSecret;
 
 #[test]
 fn test_remote_catalogs_default_vended_credentials_to_false() {
@@ -175,4 +176,126 @@ fn test_remote_catalog_config_serializes_to_toml_table() {
     config.catalog.list = vec![iceberg, unity, onelake, glue];
     let table = toml::Table::try_from(&config).expect("AppConfig should serialize to TOML");
     assert!(table.contains_key("catalog"));
+}
+
+#[test]
+fn test_iceberg_rest_oauth_access_token_is_alias_of_bearer_access_token() {
+    let from_json: CatalogType = serde_json::from_str(
+        r#"{
+            "type": "iceberg_rest",
+            "name": "rest",
+            "uri": "http://localhost:8181",
+            "oauth_access_token": "legacy-tok"
+        }"#,
+    )
+    .expect("oauth_access_token alias should deserialize from JSON");
+
+    match &from_json {
+        CatalogType::IcebergRest {
+            bearer_access_token,
+            ..
+        } => {
+            assert_eq!(
+                bearer_access_token
+                    .as_ref()
+                    .map(ExposeSecret::expose_secret),
+                Some("legacy-tok")
+            );
+        }
+        other => panic!("unexpected catalog type: {other:?}"),
+    }
+
+    let from_toml: CatalogType = toml::from_str(
+        r#"
+            type = "iceberg-rest"
+            name = "rest"
+            uri = "http://localhost:8181"
+            oauth_access_token = "legacy-toml-tok"
+        "#,
+    )
+    .expect("oauth_access_token alias should deserialize from TOML");
+
+    match &from_toml {
+        CatalogType::IcebergRest {
+            bearer_access_token,
+            ..
+        } => {
+            assert_eq!(
+                bearer_access_token
+                    .as_ref()
+                    .map(ExposeSecret::expose_secret),
+                Some("legacy-toml-tok")
+            );
+        }
+        other => panic!("unexpected catalog type: {other:?}"),
+    }
+
+    let serialized = toml::Table::try_from(&from_toml).expect("should serialize to TOML");
+    assert_eq!(
+        serialized.get("bearer_access_token"),
+        Some(&toml::Value::String("[REDACTED]".to_string()))
+    );
+    assert!(!serialized.contains_key("oauth_access_token"));
+
+    let duplicate_err = serde_json::from_str::<CatalogType>(
+        r#"{
+            "type": "iceberg_rest",
+            "name": "rest",
+            "uri": "http://localhost:8181",
+            "bearer_access_token": "tok-a",
+            "oauth_access_token": "tok-b"
+        }"#,
+    )
+    .unwrap_err();
+    assert!(
+        duplicate_err.to_string().contains("duplicate field"),
+        "unexpected error: {duplicate_err}"
+    );
+}
+
+#[test]
+fn test_iceberg_rest_oauth_config_deserializes_and_redacts_secret() {
+    let catalog: CatalogType = toml::from_str(
+        r#"
+            type = "iceberg-rest"
+            name = "rest"
+            uri = "http://localhost:8181/api/catalog"
+            oauth_client_id = "my-client"
+            oauth_client_secret = "super-secret-value"
+            oauth_server_uri = "https://auth.example.com/oauth2/token"
+            oauth_scope = "PRINCIPAL_ROLE:ALL"
+            oauth_audience = "iceberg-api"
+            oauth_resource = "urn:catalog:prod"
+        "#,
+    )
+    .expect("OAuth Iceberg REST config should deserialize from TOML");
+
+    match &catalog {
+        CatalogType::IcebergRest { oauth, .. } => {
+            assert_eq!(oauth.oauth_client_id.as_deref(), Some("my-client"));
+            assert_eq!(
+                oauth
+                    .oauth_client_secret
+                    .as_ref()
+                    .map(ExposeSecret::expose_secret),
+                Some("super-secret-value")
+            );
+            assert_eq!(
+                oauth.oauth_server_uri.as_deref(),
+                Some("https://auth.example.com/oauth2/token")
+            );
+            assert_eq!(oauth.oauth_scope.as_deref(), Some("PRINCIPAL_ROLE:ALL"));
+            assert_eq!(oauth.oauth_audience.as_deref(), Some("iceberg-api"));
+            assert_eq!(oauth.oauth_resource.as_deref(), Some("urn:catalog:prod"));
+        }
+        other => panic!("unexpected catalog type: {other:?}"),
+    }
+
+    let serialized = toml::Table::try_from(&catalog).expect("should serialize to TOML");
+    assert_eq!(
+        serialized.get("oauth_client_secret"),
+        Some(&toml::Value::String("[REDACTED]".to_string()))
+    );
+    let rendered = serialized.to_string();
+    assert!(!rendered.contains("super-secret-value"), "{rendered}");
 }

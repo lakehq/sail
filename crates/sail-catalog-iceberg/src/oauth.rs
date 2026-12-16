@@ -1,0 +1,834 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fmt::{Debug, Formatter};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use reqwest::header::{ACCEPT, HeaderValue, USER_AGENT};
+use reqwest::{Client, Method, Response, StatusCode};
+use sail_catalog::credentials::CatalogCredentials;
+use sail_catalog::error::{CatalogError, CatalogResult};
+use sail_catalog::openapi::{
+    PreparedErrorResponse, REDACTED, SensitiveSecret, extend_raw_secrets, extend_url_secrets,
+    non_empty_json_str, prepare_error_response, read_error_body, sanitize_reqwest_error,
+    sanitize_url, scrub_text_with_secrets, truncate_error_message,
+};
+use sail_common::utils::http::SAIL_USER_AGENT;
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use tokio::sync::Mutex;
+use url::Url;
+
+const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_REFRESH_MARGIN: Duration = Duration::from_secs(300);
+const MAX_TOKEN_RESPONSE_BODY_LENGTH: usize = 1024 * 1024;
+const CONTENT_TYPE_JSON: &str = "application/json";
+const TOKEN_PARSE_ERROR_MESSAGE: &str = "Failed to parse OAuth token response";
+
+/// Options for OAuth 2.0 client credentials authentication against an Iceberg
+/// REST catalog or an external authorization server.
+#[derive(Clone)]
+pub struct OAuthOptions {
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: SecretString,
+    pub scope: Option<String>,
+    pub audience: Option<String>,
+    pub resource: Option<String>,
+}
+
+impl Debug for OAuthOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthOptions")
+            .field("token_url", &sanitize_url(&self.token_url))
+            .field("client_id", &self.client_id)
+            .field("client_secret", &REDACTED)
+            .field("scope", &self.scope)
+            .field("audience", &self.audience)
+            .field("resource", &self.resource)
+            .finish()
+    }
+}
+
+/// Resolves the OAuth 2.0 token endpoint URI for an Iceberg REST catalog.
+///
+/// When `oauth_server_uri` is omitted, defaults to `<catalog_uri>/v1/oauth/tokens`.
+/// Relative `oauth_server_uri` values are resolved against `catalog_uri`.
+pub fn resolve_oauth_token_url(
+    catalog_uri: &str,
+    oauth_server_uri: Option<&str>,
+) -> CatalogResult<String> {
+    let parse_base = || -> CatalogResult<Url> {
+        let mut base = Url::parse(catalog_uri.trim()).map_err(|e| {
+            CatalogError::InvalidArgument(format!(
+                "Invalid Iceberg REST catalog option 'uri' '{}': {e}",
+                sanitize_url(catalog_uri)
+            ))
+        })?;
+        validate_http_url(&base, "uri")?;
+        base.set_query(None);
+        base.set_fragment(None);
+        if !base.path().ends_with('/') {
+            let path = format!("{}/", base.path());
+            base.set_path(&path);
+        }
+        Ok(base)
+    };
+
+    match oauth_server_uri {
+        None => {
+            let base = parse_base()?;
+            let resolved = base.join("v1/oauth/tokens").map_err(|e| {
+                CatalogError::InvalidArgument(format!(
+                    "Failed to construct default OAuth token URI from catalog 'uri' '{}': {e}",
+                    sanitize_url(catalog_uri)
+                ))
+            })?;
+            validate_http_url(&resolved, "uri")?;
+            Ok(resolved.into())
+        }
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CatalogError::InvalidArgument(
+                    "Iceberg REST catalog option 'oauth_server_uri' must not be empty".to_string(),
+                ));
+            }
+            match Url::parse(trimmed) {
+                Ok(url) => {
+                    validate_http_url(&url, "oauth_server_uri")?;
+                    Ok(url.into())
+                }
+                Err(url::ParseError::RelativeUrlWithoutBase) => {
+                    let base = parse_base()?;
+                    let resolved = base.join(trimmed).map_err(|e| {
+                        CatalogError::InvalidArgument(format!(
+                            "Invalid Iceberg REST catalog option 'oauth_server_uri' '{}': {e}",
+                            sanitize_url(trimmed)
+                        ))
+                    })?;
+                    validate_http_url(&resolved, "oauth_server_uri")?;
+                    Ok(resolved.into())
+                }
+                Err(e) => Err(CatalogError::InvalidArgument(format!(
+                    "Invalid Iceberg REST catalog option 'oauth_server_uri' '{}': {e}",
+                    sanitize_url(trimmed)
+                ))),
+            }
+        }
+    }
+}
+
+fn validate_http_url(url: &Url, option_name: &str) -> CatalogResult<()> {
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Iceberg REST catalog option '{option_name}' must be a valid HTTP or HTTPS URI: '{}'",
+            sanitize_url(url.as_str())
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct CachedToken {
+    token: String,
+    refresh_at: Option<Instant>,
+}
+
+impl Debug for CachedToken {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedToken")
+            .field("token", &REDACTED)
+            .field("refresh_at", &self.refresh_at)
+            .finish()
+    }
+}
+
+#[derive(Debug, Default)]
+struct TokenCache {
+    cache: Mutex<Option<CachedToken>>,
+}
+
+impl TokenCache {
+    async fn get_or_insert_with<F, Fut>(&self, fetch: F) -> CatalogResult<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = CatalogResult<(String, Option<Instant>)>>,
+    {
+        let mut locked = self.cache.lock().await;
+        let now = Instant::now();
+        if let Some(cached) = locked.as_ref()
+            && cached.refresh_at.is_none_or(|refresh_at| now < refresh_at)
+        {
+            return Ok(cached.token.clone());
+        }
+
+        let (token, expiry) = fetch().await?;
+        let now = Instant::now();
+        let refresh_at = expiry.map(|expiry| {
+            let ttl = expiry.saturating_duration_since(now);
+            let margin = MAX_REFRESH_MARGIN.min(ttl / 4);
+            now.checked_add(ttl.saturating_sub(margin))
+                .unwrap_or(expiry)
+        });
+        *locked = Some(CachedToken {
+            token: token.clone(),
+            refresh_at,
+        });
+        Ok(token)
+    }
+
+    async fn invalidate_if_eq(&self, rejected: &str) -> bool {
+        let mut locked = self.cache.lock().await;
+        if locked
+            .as_ref()
+            .is_some_and(|cached| cached.token == rejected)
+        {
+            *locked = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuthTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+/// Credentials that acquire, cache, and refresh bearer tokens using the OAuth
+/// 2.0 client credentials grant flow.
+pub struct OAuthCatalogCredentials {
+    options: OAuthOptions,
+    client: Client,
+    cache: TokenCache,
+}
+
+impl Debug for OAuthCatalogCredentials {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthCatalogCredentials")
+            .field("options", &self.options)
+            .field("cache", &self.cache)
+            .finish()
+    }
+}
+
+impl OAuthCatalogCredentials {
+    pub fn try_new(options: OAuthOptions) -> CatalogResult<Self> {
+        let parsed = Url::parse(options.token_url.trim()).map_err(|e| {
+            CatalogError::InvalidArgument(format!(
+                "Invalid OAuth token URI '{}': {e}",
+                sanitize_url(&options.token_url)
+            ))
+        })?;
+        validate_http_url(&parsed, "oauth_server_uri")?;
+        if options.client_id.trim().is_empty() {
+            return Err(CatalogError::InvalidArgument(
+                "Iceberg REST catalog option 'oauth_client_id' must not be empty".to_string(),
+            ));
+        }
+        if options.client_secret.expose_secret().is_empty() {
+            return Err(CatalogError::InvalidArgument(
+                "Iceberg REST catalog option 'oauth_client_secret' must not be empty".to_string(),
+            ));
+        }
+        let client = Client::builder()
+            .connect_timeout(OAUTH_CONNECT_TIMEOUT)
+            .timeout(OAUTH_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| {
+                CatalogError::External(format!("Failed to build OAuth HTTP client: {e}"))
+            })?;
+
+        Ok(Self {
+            options: OAuthOptions {
+                token_url: parsed.into(),
+                ..options
+            },
+            client,
+            cache: TokenCache::default(),
+        })
+    }
+
+    async fn fetch_token(&self) -> CatalogResult<(String, Option<Instant>)> {
+        let secret = self.options.client_secret.expose_secret();
+        let secrets = [secret];
+        let mut params = vec![
+            ("grant_type", "client_credentials"),
+            ("client_id", self.options.client_id.as_str()),
+            ("client_secret", secret),
+        ];
+        if let Some(scope) = self
+            .options
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            params.push(("scope", scope));
+        }
+        if let Some(audience) = self
+            .options
+            .audience
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            params.push(("audience", audience));
+        }
+        if let Some(resource) = self
+            .options
+            .resource
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            params.push(("resource", resource));
+        }
+
+        let started_at = Instant::now();
+        let response = self
+            .client
+            .request(Method::POST, &self.options.token_url)
+            .header(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_JSON))
+            .header(USER_AGENT, HeaderValue::from_static(SAIL_USER_AGENT))
+            .form(&params)
+            .send()
+            .await
+            .map_err(|e| token_request_error(e, &self.options.token_url, &secrets))?;
+
+        let token_response =
+            parse_token_response(response, &self.options.token_url, &secrets).await?;
+
+        if token_response.access_token.trim().is_empty() {
+            return Err(CatalogError::External(
+                "OAuth token response contained an empty access_token".to_string(),
+            ));
+        }
+        if let Some(token_type) = token_response.token_type.as_deref().map(str::trim)
+            && !token_type.is_empty()
+            && !token_type.eq_ignore_ascii_case("bearer")
+        {
+            return Err(CatalogError::External(
+                "OAuth token response returned an unsupported token_type".to_string(),
+            ));
+        }
+        if HeaderValue::from_str(&format!("Bearer {}", token_response.access_token)).is_err() {
+            return Err(CatalogError::External(
+                "OAuth token response contained an invalid access_token header value".to_string(),
+            ));
+        }
+
+        let expiry = match token_response.expires_in {
+            Some(expires_in) => started_at.checked_add(Duration::from_secs(expires_in)),
+            None => jwt_expiry(&token_response.access_token),
+        };
+
+        Ok((token_response.access_token, expiry))
+    }
+}
+
+#[async_trait::async_trait]
+impl CatalogCredentials for OAuthCatalogCredentials {
+    async fn retrieve(&self) -> CatalogResult<Option<String>> {
+        let token = self.cache.get_or_insert_with(|| self.fetch_token()).await?;
+        Ok(Some(token))
+    }
+
+    async fn invalidate(&self, rejected: &str) {
+        self.cache.invalidate_if_eq(rejected).await;
+    }
+}
+
+fn collect_oauth_secrets(endpoints: &[&str], raw_secrets: &[&str]) -> Vec<SensitiveSecret> {
+    let mut secrets = Vec::new();
+    for &endpoint in endpoints {
+        extend_url_secrets(endpoint, &mut secrets);
+    }
+    extend_raw_secrets(raw_secrets, &mut secrets);
+    secrets
+}
+
+fn replace_unsanitized_endpoints(text: &str, endpoints: &[&str]) -> String {
+    let mut sanitized = text.to_string();
+    for &endpoint in endpoints {
+        let safe = sanitize_url(endpoint);
+        if safe != endpoint {
+            sanitized = sanitized.replace(endpoint, &safe);
+        }
+    }
+    sanitized
+}
+
+fn scrub_oauth_text(text: &str, endpoints: &[&str], raw_secrets: &[&str]) -> String {
+    let scrubbed = replace_unsanitized_endpoints(text, endpoints);
+    let secrets = collect_oauth_secrets(endpoints, raw_secrets);
+    let scrubbed = scrub_text_with_secrets(&scrubbed, &secrets);
+    truncate_error_message(&scrubbed)
+}
+
+fn format_oauth_error_summary(
+    prepared: &PreparedErrorResponse,
+    endpoints: &[&str],
+) -> Option<String> {
+    let object = prepared
+        .sanitized_json
+        .as_ref()
+        .and_then(serde_json::Value::as_object);
+
+    let error_code = object
+        .and_then(|obj| non_empty_json_str(obj.get("error")))
+        .or(prepared.error_type.as_deref())
+        .or_else(|| {
+            object.and_then(|obj| {
+                non_empty_json_str(obj.get("error").and_then(|error| error.get("code")))
+                    .or_else(|| non_empty_json_str(obj.get("error_code")))
+            })
+        });
+    let message = prepared.message.as_deref();
+
+    let combined = match (error_code, message) {
+        (Some(code), Some(msg)) if code != msg => format!("{code}: {msg}"),
+        (Some(code), _) => code.to_string(),
+        (None, Some(msg)) => msg.to_string(),
+        (None, None) => return None,
+    };
+
+    let sanitized = replace_unsanitized_endpoints(&combined, endpoints);
+    Some(truncate_error_message(&sanitized))
+}
+
+fn token_request_error(
+    error: reqwest::Error,
+    endpoint_url: &str,
+    raw_secrets: &[&str],
+) -> CatalogError {
+    let error = sanitize_reqwest_error(error);
+    let message = scrub_oauth_text(&error.to_string(), &[endpoint_url], raw_secrets);
+    CatalogError::External(format!("Failed to fetch OAuth token: {message}"))
+}
+
+async fn read_bounded_body(
+    mut response: Response,
+    endpoints: &[&str],
+    raw_secrets: &[&str],
+) -> CatalogResult<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        let e = sanitize_reqwest_error(e);
+        let message = scrub_oauth_text(&e.to_string(), endpoints, raw_secrets);
+        CatalogError::External(format!("Failed to read OAuth token response: {message}"))
+    })? {
+        if body.len().saturating_add(chunk.len()) > MAX_TOKEN_RESPONSE_BODY_LENGTH {
+            return Err(CatalogError::External(
+                "OAuth token response body exceeded maximum allowed size".to_string(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn parse_token_response(
+    response: Response,
+    endpoint_url: &str,
+    raw_secrets: &[&str],
+) -> CatalogResult<OAuthTokenResponse> {
+    let status = response.status();
+    let response_url = response.url().as_str().to_string();
+    let endpoints = [endpoint_url, response_url.as_str()];
+    if !status.is_success() {
+        let body = read_error_body(response).await;
+        let secrets = collect_oauth_secrets(&endpoints, raw_secrets);
+        let prepared = prepare_error_response(&body, false, &secrets);
+        let detail = match format_oauth_error_summary(&prepared, &endpoints) {
+            Some(summary) => format!("OAuth token request failed with status {status}: {summary}"),
+            None => format!("OAuth token request failed with status {status}"),
+        };
+        return Err(match status {
+            StatusCode::UNAUTHORIZED => CatalogError::Unauthorized(detail),
+            StatusCode::FORBIDDEN => CatalogError::Forbidden(detail),
+            StatusCode::TOO_MANY_REQUESTS => CatalogError::RateLimited(detail),
+            status if status.is_client_error() => CatalogError::InvalidArgument(detail),
+            _ => CatalogError::External(detail),
+        });
+    }
+
+    let bytes = read_bounded_body(response, &endpoints, raw_secrets).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| CatalogError::External(TOKEN_PARSE_ERROR_MESSAGE.to_string()))
+}
+
+/// Extracts an expiration [`Instant`] from a JWT `exp` claim when `expires_in`
+/// is absent from the OAuth token response.
+fn jwt_expiry(token: &str) -> Option<Instant> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload = parts.next()?;
+    let _signature = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let decoded = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let exp_secs = value.get("exp")?.as_u64()?;
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let remaining = exp_secs.saturating_sub(now_secs);
+    Instant::now().checked_add(Duration::from_secs(remaining))
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use wiremock::matchers::{body_string_contains, header, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    use super::*;
+
+    fn test_options(token_url: String) -> OAuthOptions {
+        OAuthOptions {
+            token_url,
+            client_id: "test-client".to_string(),
+            client_secret: SecretString::from("test-secret-12345".to_string()),
+            scope: None,
+            audience: None,
+            resource: None,
+        }
+    }
+
+    fn make_jwt(exp: u64) -> String {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"test","exp":{exp}}}"#));
+        format!("{header}.{payload}.sig")
+    }
+
+    #[test]
+    fn resolve_token_url_defaults_to_catalog_v1_oauth_tokens() {
+        assert_eq!(
+            resolve_oauth_token_url("https://catalog.example.com/api/catalog", None).unwrap(),
+            "https://catalog.example.com/api/catalog/v1/oauth/tokens"
+        );
+        assert_eq!(
+            resolve_oauth_token_url("https://catalog.example.com/api/catalog/", None).unwrap(),
+            "https://catalog.example.com/api/catalog/v1/oauth/tokens"
+        );
+        assert_eq!(
+            resolve_oauth_token_url("http://localhost:8181?unused=1", None).unwrap(),
+            "http://localhost:8181/v1/oauth/tokens"
+        );
+    }
+
+    #[test]
+    fn resolve_token_url_supports_absolute_and_relative_uris() {
+        assert_eq!(
+            resolve_oauth_token_url(
+                "https://catalog.example.com/api/catalog",
+                Some("https://idp.example.com/oauth2/token"),
+            )
+            .unwrap(),
+            "https://idp.example.com/oauth2/token"
+        );
+        assert_eq!(
+            resolve_oauth_token_url(
+                "https://catalog.example.com/api/catalog",
+                Some("v1/oauth/tokens"),
+            )
+            .unwrap(),
+            "https://catalog.example.com/api/catalog/v1/oauth/tokens"
+        );
+        assert_eq!(
+            resolve_oauth_token_url(
+                "https://catalog.example.com/api/catalog",
+                Some("/oauth/token"),
+            )
+            .unwrap(),
+            "https://catalog.example.com/oauth/token"
+        );
+    }
+
+    #[test]
+    fn resolve_token_url_rejects_empty_and_non_http_schemes() {
+        assert!(matches!(
+            resolve_oauth_token_url("https://catalog.example.com", Some("   ")),
+            Err(CatalogError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            resolve_oauth_token_url("https://catalog.example.com", Some("file:///etc/passwd")),
+            Err(CatalogError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets_and_url_userinfo() {
+        let options = OAuthOptions {
+            token_url: "https://user:urlpass@idp.example.com/token?api_key=querysecret".to_string(),
+            client_id: "my-client".to_string(),
+            client_secret: SecretString::from("my-super-secret".to_string()),
+            scope: Some("catalog".to_string()),
+            audience: None,
+            resource: None,
+        };
+        let credentials = OAuthCatalogCredentials::try_new(options).unwrap();
+        let output = format!("{credentials:?}");
+        assert!(!output.contains("my-super-secret"), "{output}");
+        assert!(!output.contains("urlpass"), "{output}");
+        assert!(!output.contains("querysecret"), "{output}");
+        assert!(output.contains("my-client"), "{output}");
+        assert!(output.contains("https://idp.example.com/token"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn fetches_caches_and_sends_optional_oauth_parameters() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(header("accept", "application/json"))
+            .and(header("user-agent", SAIL_USER_AGENT))
+            .and(body_string_contains("grant_type=client_credentials"))
+            .and(body_string_contains("client_id=test-client"))
+            .and(body_string_contains("client_secret=test-secret-12345"))
+            .and(body_string_contains("scope=PRINCIPAL_ROLE%3AALL"))
+            .and(body_string_contains("audience=iceberg-api"))
+            .and(body_string_contains("resource=urn%3Acatalog%3Aprod"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok-1",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut options = test_options(format!("{}/oauth2/token", server.uri()));
+        options.scope = Some("PRINCIPAL_ROLE:ALL".to_string());
+        options.audience = Some("iceberg-api".to_string());
+        options.resource = Some("urn:catalog:prod".to_string());
+
+        let credentials = OAuthCatalogCredentials::try_new(options).unwrap();
+        assert_eq!(
+            credentials.retrieve().await.unwrap(),
+            Some("tok-1".to_string())
+        );
+        assert_eq!(
+            credentials.retrieve().await.unwrap(),
+            Some("tok-1".to_string())
+        );
+        assert_eq!(credentials.scheme(), "Bearer");
+
+        // Debug output must not reveal the cached access token.
+        let debug = format!("{credentials:?}");
+        assert!(!debug.contains("tok-1"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn invalidate_evicts_only_matching_token() {
+        let server = MockServer::start().await;
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = counter.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/tokens"))
+            .respond_with(move |_req: &Request| {
+                let n = counter_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": format!("tok-{n}"),
+                    "token_type": "bearer",
+                    "expires_in": 3600
+                }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let credentials = OAuthCatalogCredentials::try_new(test_options(format!(
+            "{}/v1/oauth/tokens",
+            server.uri()
+        )))
+        .unwrap();
+
+        assert_eq!(
+            credentials.retrieve().await.unwrap(),
+            Some("tok-1".to_string())
+        );
+        // Mismatched token does not evict cache.
+        credentials.invalidate("stale-other-token").await;
+        assert_eq!(
+            credentials.retrieve().await.unwrap(),
+            Some("tok-1".to_string())
+        );
+
+        // Matching token evicts cache and forces refresh.
+        credentials.invalidate("tok-1").await;
+        assert_eq!(
+            credentials.retrieve().await.unwrap(),
+            Some("tok-2".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_expires_in_does_not_cache_stale_token() {
+        let server = MockServer::start().await;
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = counter.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/tokens"))
+            .respond_with(move |_req: &Request| {
+                let n = counter_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": format!("ephemeral-{n}"),
+                    "token_type": "bearer",
+                    "expires_in": 0
+                }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let credentials = OAuthCatalogCredentials::try_new(test_options(format!(
+            "{}/v1/oauth/tokens",
+            server.uri()
+        )))
+        .unwrap();
+        assert_eq!(
+            credentials.retrieve().await.unwrap(),
+            Some("ephemeral-1".to_string())
+        );
+        assert_eq!(
+            credentials.retrieve().await.unwrap(),
+            Some("ephemeral-2".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn jwt_exp_claim_is_used_when_expires_in_is_absent() {
+        let server = MockServer::start().await;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let future_jwt = make_jwt(now_secs + 3600);
+        let expected_jwt = future_jwt.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/tokens"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": future_jwt,
+                "token_type": "Bearer"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let credentials = OAuthCatalogCredentials::try_new(test_options(format!(
+            "{}/v1/oauth/tokens",
+            server.uri()
+        )))
+        .unwrap();
+        assert_eq!(
+            credentials.retrieve().await.unwrap(),
+            Some(expected_jwt.clone())
+        );
+        assert_eq!(credentials.retrieve().await.unwrap(), Some(expected_jwt));
+    }
+
+    #[tokio::test]
+    async fn does_not_follow_redirects_and_scrubs_error_secrets() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/redirect-token"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/sink", server.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/sink"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let credentials = OAuthCatalogCredentials::try_new(test_options(format!(
+            "{}/redirect-token",
+            server.uri()
+        )))
+        .unwrap();
+        let err = credentials.retrieve().await.unwrap_err();
+        assert!(
+            matches!(err, CatalogError::External(_)),
+            "unexpected error: {err:?}"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/bad-client"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_client",
+                "error_description": "rejected secret test-secret-12345"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let credentials =
+            OAuthCatalogCredentials::try_new(test_options(format!("{}/bad-client", server.uri())))
+                .unwrap();
+        let err = credentials.retrieve().await.unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::InvalidArgument(msg) if msg.contains("invalid_client") && !msg.contains("test-secret-12345")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_unsupported_token_type_and_empty_access_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mac-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok-mac",
+                "token_type": "mac",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/empty-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "   ",
+                "token_type": "bearer",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mac_creds =
+            OAuthCatalogCredentials::try_new(test_options(format!("{}/mac-token", server.uri())))
+                .unwrap();
+        assert!(matches!(
+            mac_creds.retrieve().await,
+            Err(CatalogError::External(_))
+        ));
+
+        let empty_creds =
+            OAuthCatalogCredentials::try_new(test_options(format!("{}/empty-token", server.uri())))
+                .unwrap();
+        assert!(matches!(
+            empty_creds.retrieve().await,
+            Err(CatalogError::External(_))
+        ));
+    }
+}

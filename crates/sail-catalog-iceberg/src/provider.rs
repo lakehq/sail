@@ -431,7 +431,7 @@ impl IcebergRestCatalogProvider {
         credentials: &Arc<dyn CatalogCredentials>,
         http_client: reqwest::Client,
         sigv4_state: Option<&SigV4State>,
-    ) -> CatalogResult<ApiClient> {
+    ) -> CatalogResult<(ApiClient, Option<String>)> {
         let base_path = catalog_config.uri().ok_or_else(|| {
             CatalogError::InvalidArgument(format!(
                 "Iceberg REST catalog property '{REST_CATALOG_PROP_URI}' is required"
@@ -442,7 +442,8 @@ impl IcebergRestCatalogProvider {
             reqwest::header::USER_AGENT,
             reqwest::header::HeaderValue::from_static(SAIL_USER_AGENT),
         );
-        if let Some(credential) = credentials.retrieve().await? {
+        let credential = credentials.retrieve().await?;
+        if let Some(credential) = credential.as_deref() {
             let scheme = credentials.scheme();
             let mut header = reqwest::header::HeaderValue::from_str(&format!(
                 "{scheme} {credential}"
@@ -455,11 +456,12 @@ impl IcebergRestCatalogProvider {
         }
         let client = ApiClient::new(base_path, http_client, headers);
 
-        if let Some(sigv4_state) = sigv4_state {
-            Ok(client.with_signer(Arc::new(sigv4_state.new_request_signer().await?)))
+        let client = if let Some(sigv4_state) = sigv4_state {
+            client.with_signer(Arc::new(sigv4_state.new_request_signer().await?))
         } else {
-            Ok(client)
-        }
+            client
+        };
+        Ok((client, credential))
     }
 
     async fn sigv4_state(&self) -> CatalogResult<Option<&SigV4State>> {
@@ -474,7 +476,7 @@ impl IcebergRestCatalogProvider {
         }
     }
 
-    async fn bootstrap_client(&self) -> CatalogResult<ApiClient> {
+    async fn bootstrap_client(&self) -> CatalogResult<(ApiClient, Option<String>)> {
         let catalog_config =
             CatalogConfig::from_single_layer(Cow::Borrowed(&self.options.properties));
         Self::configuration(
@@ -486,7 +488,7 @@ impl IcebergRestCatalogProvider {
         .await
     }
 
-    async fn client(&self) -> CatalogResult<ApiClient> {
+    async fn client(&self) -> CatalogResult<(ApiClient, Option<String>)> {
         let catalog_config = self.resolved_catalog_config().await?;
         Self::configuration(
             catalog_config,
@@ -500,8 +502,9 @@ impl IcebergRestCatalogProvider {
     /// Retry the bootstrap configuration request once on `401 Unauthorized`.
     /// This uses [`Self::bootstrap_client`] rather than [`Self::client`]
     /// because the resolved client itself depends on the bootstrap response.
-    /// Each attempt reloads the credential while reusing the shared HTTP
-    /// client and its connection pool.
+    /// Before retrying, the rejected credential is invalidated so cached
+    /// credentials such as OAuth tokens are refreshed while reusing the shared
+    /// HTTP client and its connection pool.
     async fn with_bootstrap_auth_retry<T, E, F, Fut>(
         &self,
         call: F,
@@ -510,31 +513,38 @@ impl IcebergRestCatalogProvider {
         F: Fn(ApiClient) -> Fut,
         Fut: std::future::Future<Output = Result<T, ApiError<E>>>,
     {
-        let client = self.bootstrap_client().await?;
+        let (client, token) = self.bootstrap_client().await?;
         let result = call(client).await;
         if matches!(&result, Err(e) if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) {
-            let client = self.bootstrap_client().await?;
+            if let Some(rejected) = token.as_deref() {
+                self.options.credentials.invalidate(rejected).await;
+            }
+            let (client, _) = self.bootstrap_client().await?;
             return Ok(call(client).await);
         }
         Ok(result)
     }
 
     /// Run a single outbound REST request, retrying it once if the server
-    /// answers `401 Unauthorized`. Each attempt builds an [`ApiClient`] from a
-    /// freshly resolved credential, so a projected service account token that
-    /// rotated mid-operation is picked up on the retry. The credential is
-    /// re-read per request, so every request in a `drop_database` cascade sees
-    /// the current token. The shared `reqwest::Client` and its connection pool
-    /// are reused across attempts.
+    /// answers `401 Unauthorized`. On `401`, the rejected credential is
+    /// invalidated and each attempt builds an [`ApiClient`] from a freshly
+    /// resolved credential, so rotated token files and revoked or expired OAuth
+    /// tokens are recovered on the retry. The credential is resolved per
+    /// request, so every request in a `drop_database` cascade sees the current
+    /// token. The shared `reqwest::Client` and its connection pool are reused
+    /// across attempts.
     async fn with_auth_retry<T, E, F, Fut>(&self, call: F) -> CatalogResult<Result<T, ApiError<E>>>
     where
         F: Fn(ApiClient) -> Fut,
         Fut: std::future::Future<Output = Result<T, ApiError<E>>>,
     {
-        let client = self.client().await?;
+        let (client, token) = self.client().await?;
         let result = call(client).await;
         if matches!(&result, Err(e) if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) {
-            let client = self.client().await?;
+            if let Some(rejected) = token.as_deref() {
+                self.options.credentials.invalidate(rejected).await;
+            }
+            let (client, _) = self.client().await?;
             return Ok(call(client).await);
         }
         Ok(result)
@@ -8572,7 +8582,7 @@ mod tests {
         let config = CatalogConfig::from_single_layer(Cow::Borrowed(&props));
         let credentials: Arc<dyn CatalogCredentials> =
             Arc::new(BasicCatalogCredentials::new("user", "super-secret-pass"));
-        let client = IcebergRestCatalogProvider::configuration(
+        let (client, _) = IcebergRestCatalogProvider::configuration(
             &config,
             &credentials,
             reqwest::Client::new(),
@@ -8587,5 +8597,166 @@ mod tests {
             !debug_headers.contains("Basic ") && !debug_headers.contains("super-secret-pass"),
             "Authorization header leaked in Debug: {debug_headers}"
         );
+    }
+
+    #[tokio::test]
+    async fn oauth_credentials_invalidate_and_refresh_on_401() {
+        let server = MockServer::start().await;
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let token_calls_clone = token_calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/tokens"))
+            .respond_with(move |_req: &Request| {
+                let n = token_calls_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": format!("oauth-tok-{n}"),
+                    "token_type": "bearer",
+                    "expires_in": 3600
+                }))
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        // Bootstrap rejects token 1 with 401, then accepts refreshed token 2.
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .and(header("authorization", "Bearer oauth-tok-1"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "token revoked",
+                    "type": "NotAuthorizedException",
+                    "code": 401
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .and(header("authorization", "Bearer oauth-tok-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "overrides": { "warehouse": "s3://iceberg-catalog" },
+                "defaults": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Namespace lookup rejects token 2 with 401, then accepts refreshed token 3.
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/db1"))
+            .and(header("authorization", "Bearer oauth-tok-2"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "token revoked",
+                    "type": "NotAuthorizedException",
+                    "code": 401
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/db1"))
+            .and(header("authorization", "Bearer oauth-tok-3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespace": ["db1"],
+                "properties": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let oauth = crate::OAuthCatalogCredentials::try_new(crate::OAuthOptions {
+            token_url: crate::resolve_oauth_token_url(&server.uri(), None).unwrap(),
+            client_id: "cid".to_string(),
+            client_secret: secrecy::SecretString::from("csec".to_string()),
+            scope: None,
+            audience: None,
+            resource: None,
+        })
+        .unwrap();
+        let properties = HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]);
+        let catalog = IcebergRestCatalogProvider::new(
+            String::new(),
+            IcebergRestCatalogOptions {
+                credentials: Arc::new(oauth),
+                properties,
+                sigv4: None,
+                vended_credentials: false,
+            },
+        )
+        .unwrap();
+
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let result = catalog.get_database(&namespace).await.unwrap();
+        assert_eq!(result.database, vec!["db1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn sigv4_moves_oauth_bearer_to_original_authorization() {
+        let sigv4 = SigV4Options {
+            region: Some("us-east-1".to_string()),
+            service: "execute-api".to_string(),
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/tokens"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "oauth-sigv4-tok",
+                "token_type": "bearer",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        signed("GET", "/v1/config", &sigv4)
+            .and(header("original-authorization", "Bearer oauth-sigv4-tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "overrides": { "warehouse": "s3://iceberg-catalog" },
+                "defaults": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        signed("GET", "/v1/namespaces/db1", &sigv4)
+            .and(header("original-authorization", "Bearer oauth-sigv4-tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespace": ["db1"],
+                "properties": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let oauth = crate::OAuthCatalogCredentials::try_new(crate::OAuthOptions {
+            token_url: crate::resolve_oauth_token_url(&server.uri(), None).unwrap(),
+            client_id: "cid".to_string(),
+            client_secret: secrecy::SecretString::from("csec".to_string()),
+            scope: None,
+            audience: None,
+            resource: None,
+        })
+        .unwrap();
+        let properties = HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]);
+        let catalog = IcebergRestCatalogProvider::new(
+            String::new(),
+            IcebergRestCatalogOptions {
+                credentials: Arc::new(oauth),
+                properties,
+                sigv4: Some(sigv4.clone()),
+                vended_credentials: false,
+            },
+        )
+        .unwrap();
+        catalog
+            .sigv4_state
+            .get_or_init(|| test_new_sigv4_state(sigv4))
+            .await;
+
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let result = catalog.get_database(&namespace).await.unwrap();
+        assert_eq!(result.database, vec!["db1".to_string()]);
     }
 }
