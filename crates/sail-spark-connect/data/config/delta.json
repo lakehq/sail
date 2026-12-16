@@ -39,6 +39,11 @@
     "defaultValue": "true"
   },
   {
+    "key": "spark.databricks.delta.vacuum.lite.enabled",
+    "doc": "Uses log-based file discovery for VACUUM when no mode is specified.",
+    "defaultValue": "false"
+  },
+  {
     "key": "spark.databricks.delta.vacuum.logging.enabled",
     "doc": "Whether to record VACUUM operations in the Delta transaction log. When unset, the storage implementation determines the default."
   },

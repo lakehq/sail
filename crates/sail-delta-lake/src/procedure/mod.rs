@@ -68,12 +68,6 @@ impl LakeProcedureProvider for DeltaLakeSource {
             else {
                 return plan_err!("Delta maintenance requires a table");
             };
-            if optional_string(&call.invocation, "mode")?
-                .is_some_and(|mode| !mode.eq_ignore_ascii_case("FULL"))
-            {
-                // TODO: Add log-based VACUUM LITE discovery with retained-history validation.
-                return not_impl_err!("VACUUM currently supports FULL mode only");
-            }
             return Ok(LakeProcedurePlan::coordinator(LogicalPlan::Extension(
                 Extension {
                     node: Arc::new(DeltaMaintenanceNode::try_new(

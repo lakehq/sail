@@ -32,7 +32,8 @@ def _dv_files(path):
     return {p for p in path.rglob("deletion_vector_*.bin") if "_delta_log" not in p.parts}
 
 
-def test_clone_with_deletion_vectors(spark, tmp_path):
+@pytest.mark.parametrize("mode", ["FULL", "LITE"])
+def test_clone_with_deletion_vectors(spark, tmp_path, mode):
     src_name = f"dv_src_{uuid.uuid4().hex}"
     dst_name = f"dv_dst_{uuid.uuid4().hex}"
     src_path = tmp_path / "dv_src"
@@ -77,7 +78,9 @@ def test_clone_with_deletion_vectors(spark, tmp_path):
 
         # Shallow clone references source DV via absolute path; VACUUM on clone must not corrupt source.
         spark.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = false")
-        spark.sql(f"VACUUM {dst_name} RETAIN 0 HOURS")
+        before = _tree(src_path)
+        spark.sql(f"VACUUM {dst_name} {mode} RETAIN 0 HOURS")
+        assert _tree(src_path) == before
         assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {src_name} ORDER BY id").collect()] == [
             (1, "a"),
             (3, "c"),

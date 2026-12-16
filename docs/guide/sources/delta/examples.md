@@ -224,10 +224,15 @@ Inspect the SQL `users` table and compact its current files:
 DESCRIBE DETAIL users;
 DESCRIBE HISTORY users LIMIT 10;
 OPTIMIZE users;
-VACUUM users DRY RUN;
+VACUUM users FULL DRY RUN;
+VACUUM users LITE DRY RUN;
 ```
 
-`VACUUM ... DRY RUN` lists eligible files without deleting them. Review the results and retention requirements before running `VACUUM users`. Time travel and CDF reads can no longer use historical files after they are deleted. `OPTIMIZE` supports compaction. The `ZORDER` and `FULL` options are unsupported.
+`VACUUM ... DRY RUN` lists eligible files without deleting them. By default, `VACUUM` uses `FULL`, which lists the table directory and can find untracked files. To make `LITE` the default, set `spark.databricks.delta.vacuum.lite.enabled` to `true`.
+
+`LITE` reads the Delta log to find removed data files, obsolete deletion vectors, and change data files. It leaves untracked files and empty directories in place. A LITE dry run can report paths already deleted from storage because it uses the recorded actions. If the required log history has expired, review `VACUUM users FULL DRY RUN` before running `VACUUM users FULL`.
+
+Check the retention period before deleting files. Time travel and CDF reads can no longer use historical files after they are deleted. `OPTIMIZE` supports compaction. The `ZORDER` and `FULL` options are unsupported.
 
 ## Column Mapping
 

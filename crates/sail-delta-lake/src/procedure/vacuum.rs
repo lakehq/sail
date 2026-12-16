@@ -23,6 +23,8 @@ use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
 use crate::spec::{DeletionVectorDescriptor, DeltaError, DeltaOperation, TableFeature};
 use crate::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 
+mod lite;
+
 pub(super) async fn execute(
     session: &dyn Session,
     snapshot: Arc<DeltaSnapshot>,
@@ -30,28 +32,30 @@ pub(super) async fn execute(
     invocation: &LakeProcedureInvocation,
     options: &BTreeMap<String, String>,
 ) -> Result<RecordBatch> {
-    if optional_string(invocation, "mode")?.is_some_and(|mode| !mode.eq_ignore_ascii_case("FULL")) {
-        return not_impl_err!("VACUUM currently supports FULL mode only");
-    }
+    let flag = |key: &str, default| {
+        options
+            .get(key)
+            .map(|value| value.to_ascii_lowercase().parse::<bool>())
+            .transpose()
+            .map(|value| value.unwrap_or(default))
+            .map_err(|e| DeltaError::generic(e.to_string()))
+    };
+    let lite = match optional_string(invocation, "mode")? {
+        Some(mode) if mode.eq_ignore_ascii_case("LITE") => true,
+        Some(mode) if mode.eq_ignore_ascii_case("FULL") => false,
+        Some(mode) => return plan_err!("Invalid VACUUM mode: {mode}"),
+        None => flag("spark.databricks.delta.vacuum.lite.enabled", false)?,
+    };
     let dry_run = optional_bool(invocation, "dry_run")?.unwrap_or(false);
-    let ignore_window = options
-        .get("spark.databricks.delta.vacuum.retentionWindowIgnore.enabled")
-        .map(|value| value.to_ascii_lowercase().parse::<bool>())
-        .transpose()
-        .map_err(|e| DeltaError::generic(e.to_string()))?
-        .unwrap_or(true);
-    let safety = options
-        .get("spark.databricks.delta.retentionDurationCheck.enabled")
-        .map(|value| value.to_ascii_lowercase().parse::<bool>())
-        .transpose()
-        .map_err(|e| DeltaError::generic(e.to_string()))?
-        .unwrap_or(true);
-    let logging = options
-        .get("spark.databricks.delta.vacuum.logging.enabled")
-        .map(|value| value.to_ascii_lowercase().parse::<bool>())
-        .transpose()
-        .map_err(|e| DeltaError::generic(e.to_string()))?
-        .unwrap_or(true);
+    let ignore_window = flag(
+        "spark.databricks.delta.vacuum.retentionWindowIgnore.enabled",
+        true,
+    )?;
+    let safety = flag(
+        "spark.databricks.delta.retentionDurationCheck.enabled",
+        true,
+    )?;
+    let logging = flag("spark.databricks.delta.vacuum.logging.enabled", true)?;
     let default_retention = i64::try_from(
         snapshot
             .table_properties()
@@ -84,23 +88,35 @@ pub(super) async fn execute(
         .checked_sub(retention)
         .ok_or_else(|| DeltaError::generic("VACUUM retention timestamp overflow"))?;
     let protected = protected_files(&snapshot, cutoff)?;
-    let partition_names = snapshot
-        .metadata()
-        .partition_columns()
-        .iter()
-        .map(|name| {
-            let field = snapshot.schema().field_with_name(name)?;
-            Ok(
-                arrow_field_physical_name(field, snapshot.effective_column_mapping_mode())
-                    .to_string(),
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
     let store = log_store.object_store(None);
     let root = snapshot.table_url();
+    let concurrency = session.config().target_partitions();
+    let mut directories = HashSet::new();
+    let mut progress = lite::LastVacuumInfo::default();
     let mut candidates = Vec::new();
-    let directory_count = {
-        let mut directories = HashSet::new();
+    let (count, bytes) = if lite {
+        let (files, info) = lite::discover(&snapshot, &log_store, cutoff, &protected).await?;
+        if dry_run {
+            return dry_run_result(invocation, root, files.keys());
+        }
+        progress = info;
+        let count = files.len();
+        let bytes = total_bytes(files.values().copied())?;
+        candidates = lite::stat_candidates(store.as_ref(), files, concurrency).await?;
+        (count, bytes)
+    } else {
+        let partition_names = snapshot
+            .metadata()
+            .partition_columns()
+            .iter()
+            .map(|name| {
+                let field = snapshot.schema().field_with_name(name)?;
+                Ok(
+                    arrow_field_physical_name(field, snapshot.effective_column_mapping_mode())
+                        .to_string(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut listing = store.list(None);
         while let Some(meta) = listing.try_next().await? {
             if hidden(&meta.location, &partition_names) {
@@ -114,23 +130,20 @@ pub(super) async fn execute(
                 candidates.push(meta);
             }
         }
-        directories.len() + 1 // Include the table root.
+        if dry_run {
+            return dry_run_result(
+                invocation,
+                root,
+                candidates.iter().map(|file| &file.location),
+            );
+        }
+        (
+            candidates.len(),
+            total_bytes(candidates.iter().map(|file| file.size))?,
+        )
     };
-    if dry_run {
-        let mut paths = candidates
-            .iter()
-            .map(|file| absolute_path(root, &file.location))
-            .collect::<Result<Vec<_>>>()?;
-        paths.sort();
-        return result(invocation, paths);
-    }
-    let bytes = candidates.iter().try_fold(0_u64, |total, file| {
-        total
-            .checked_add(file.size)
-            .ok_or_else(|| DeltaError::generic("VACUUM byte count overflow"))
-    })?;
     let start_metrics = HashMap::from([
-        ("numFilesToDelete".to_string(), json!(candidates.len())),
+        ("numFilesToDelete".to_string(), json!(count)),
         ("sizeOfDataToDelete".to_string(), json!(bytes)),
     ]);
     if logging {
@@ -171,26 +184,47 @@ pub(super) async fn execute(
         return not_impl_err!("VACUUM cannot delete files after the table becomes catalog-managed");
     }
     let protected = protected_files(&latest, cutoff)?;
-    let deleted = delete_candidates(
-        store,
-        &candidates,
-        &protected,
-        session.config().target_partitions(),
-    )
-    .await?;
+    let deleted = delete_candidates(store.clone(), &candidates, &protected, concurrency).await?;
     if logging {
         let end_metrics = HashMap::from([
             ("numDeletedFiles".to_string(), json!(deleted)),
-            ("numVacuumedDirectories".to_string(), json!(directory_count)),
+            (
+                "numVacuumedDirectories".to_string(),
+                json!(directories.len() + 1),
+            ),
         ]);
         CommitBuilder::from(CommitProperties::default().with_operation_metrics(end_metrics))
             .build(Some(latest), log_store, DeltaOperation::VacuumEnd {})
             .await?;
     }
+    // A failed progress write may require a longer scan on the next run.
+    if let Err(err) = progress.persist(store.as_ref(), root).await {
+        log::warn!("Failed to save Delta VACUUM progress: {err}");
+    }
     result(
         invocation,
         vec![display_path(root)?.trim_end_matches('/').to_string()],
     )
+}
+
+fn total_bytes(mut sizes: impl Iterator<Item = u64>) -> Result<u64> {
+    Ok(sizes.try_fold(0_u64, |total, size| {
+        total
+            .checked_add(size)
+            .ok_or_else(|| DeltaError::generic("VACUUM byte count overflow"))
+    })?)
+}
+
+fn dry_run_result<'a>(
+    invocation: &LakeProcedureInvocation,
+    root: &Url,
+    paths: impl Iterator<Item = &'a Path>,
+) -> Result<RecordBatch> {
+    let mut paths = paths
+        .map(|path| absolute_path(root, path))
+        .collect::<Result<Vec<_>>>()?;
+    paths.sort();
+    result(invocation, paths)
 }
 
 fn record_parent_directories(directories: &mut HashSet<Path>, file: &Path) {
@@ -309,6 +343,30 @@ fn protect(
     path: &str,
     dv: Option<&DeletionVectorDescriptor>,
 ) -> Result<()> {
+    if let Some(path) = action_path(root, path)? {
+        files.insert(path);
+    }
+    // Older writers may have persisted a relative file name with an unescaped colon.
+    // Protect the literal relative object too; `scheme://` cannot name such an object.
+    if absolute_uri_parts(path).is_some_and(|(_, rest)| !rest.starts_with("//")) {
+        let encoded = encode_path(&decode_path(path).map_err(DeltaError::generic_err)?);
+        let url = root
+            .join(&format!("./{encoded}"))
+            .map_err(DeltaError::generic_err)?;
+        if let Some(path) = relative_path(root, &url)? {
+            files.insert(path);
+        }
+    }
+    if let Some(dv) = dv
+        && let Some(url) = resolve_dv_absolute_path(root, dv)?
+        && let Some(path) = relative_path(root, &url)?
+    {
+        files.insert(path);
+    }
+    Ok(())
+}
+
+fn action_path(root: &Url, path: &str) -> Result<Option<Path>> {
     // Protection compares physical objects, not log-action identities.
     let is_absolute_uri = absolute_uri_parts(path).is_some();
     let decoded = decode_path(path).map_err(DeltaError::generic_err)?;
@@ -339,26 +397,7 @@ fn protect(
         qualified.set_path(url.path());
         url = qualified;
     }
-    if let Some(path) = relative_path(root, &url)? {
-        files.insert(path);
-    }
-    // Older writers may have persisted a relative file name with an unescaped colon.
-    // Protect the literal relative object too; `scheme://` cannot name such an object.
-    if absolute_uri.is_some_and(|(_, rest)| !rest.starts_with("//")) {
-        let url = root
-            .join(&format!("./{encoded}"))
-            .map_err(DeltaError::generic_err)?;
-        if let Some(path) = relative_path(root, &url)? {
-            files.insert(path);
-        }
-    }
-    if let Some(dv) = dv
-        && let Some(url) = resolve_dv_absolute_path(root, dv)?
-        && let Some(path) = relative_path(root, &url)?
-    {
-        files.insert(path);
-    }
-    Ok(())
+    relative_path(root, &url)
 }
 
 fn relative_path(root: &Url, url: &Url) -> Result<Option<Path>> {
@@ -543,6 +582,7 @@ mod tests {
         batches: Arc<Mutex<Vec<Vec<Path>>>>,
         fail_head: bool,
         fail_delete: bool,
+        log_only: bool,
     }
 
     impl fmt::Display for VacuumStore {
@@ -616,6 +656,9 @@ mod tests {
             &self,
             prefix: Option<&Path>,
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            if self.log_only {
+                assert_eq!(prefix, Some(&crate::spec::delta_log_root_path()));
+            }
             self.inner.list(prefix)
         }
 
@@ -623,6 +666,9 @@ mod tests {
             &self,
             prefix: Option<&Path>,
         ) -> object_store::Result<ListResult> {
+            if self.log_only {
+                assert_eq!(prefix, Some(&crate::spec::delta_log_root_path()));
+            }
             self.inner.list_with_delimiter(prefix).await
         }
 
@@ -634,6 +680,54 @@ mod tests {
         ) -> object_store::Result<()> {
             self.inner.copy_opts(from, to, options).await
         }
+    }
+
+    #[tokio::test]
+    async fn vacuum_lite_discovers_files_with_only_log_access() {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::spec::{DataType, Metadata, Protocol, StructField, StructType, commit_path};
+
+        let store = Arc::new(VacuumStore {
+            fail_head: true,
+            log_only: true,
+            ..Default::default()
+        });
+        let root = Url::parse("memory:///table/").unwrap();
+        let log_store = default_logstore(store.clone(), store.clone(), &root, &StorageConfig);
+        let snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store.as_ref(),
+            Default::default(),
+            0,
+            Protocol::new(1, 2, None, None),
+            Metadata::try_new(
+                None,
+                None,
+                StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap(),
+                vec![],
+                0,
+                HashMap::new(),
+            )
+            .unwrap(),
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let actions = r#"{"remove":{"path":"old%20file","size":12,"dataChange":false}}
+{"remove":{"path":"old%20file","size":12,"dataChange":false}}
+{"remove":{"path":"memory:///external/data","size":42,"dataChange":true}}
+{"remove":{"path":"%2E%2E/external","size":42,"dataChange":true}}
+{"remove":{"path":"_delta_log/00000000000000000000.json","size":42,"dataChange":true}}
+{"remove":{"path":"retained","size":42,"dataChange":true}}
+{"remove":{"path":"retained","deletionTimestamp":9223372036854775807,"size":42,"dataChange":true}}"#;
+        store.put(&commit_path(0), actions.into()).await.unwrap();
+        let (files, _) = lite::discover(&snapshot, &log_store, i64::MAX, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            files,
+            HashMap::from([(Path::parse("old file").unwrap(), 12)])
+        );
     }
 
     #[tokio::test]
