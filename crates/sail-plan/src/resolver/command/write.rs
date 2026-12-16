@@ -1978,6 +1978,9 @@ impl PlanResolver<'_> {
         } else {
             (false, false)
         };
+        if is_delta && Self::is_delta_layout_write(&sink_info.options) && !delta_overwrite_schema {
+            input = Self::align_delta_layout_columns(input, &existing.schema(), &column_match)?;
+        }
         self.validate_replace_using(
             mode,
             &input,

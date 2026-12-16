@@ -584,6 +584,65 @@ def test_cdf_layout_path_preserves_column_case(spark, tmp_path, predicate):
     assert _feed(spark, path, 1).collect() == []
 
 
+@pytest.mark.parametrize("api", ["path", "named", "v2-path", "insert"])
+def test_cdf_layout_nested_field_names(spark, tmp_path, api):
+    table = "layout_nested"
+    path = tmp_path / table
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    rows = [(11, 1, "a"), (22, 2, "b"), (33, 2, None)]
+    source = spark.createDataFrame(rows, "id INT, p INT, v STRING").selectExpr(
+        "id", "p", "named_struct('label', v, 'num', id) AS item"
+    )
+    try:
+        source.write.format("delta").partitionBy("p").options(
+            **{"path": str(path), "delta.enableChangeDataFeed": True}
+        ).saveAsTable(table)
+        current = spark.read.format("delta").load(str(path))
+        # insertInto assigns nested fields by position. Other writers match names even when reordered.
+        struct = (
+            "named_struct('x', item.label, 'y', item.num)"
+            if api == "insert"
+            else "named_struct('num', item.num, 'LABEL', item.label)"
+        )
+        incoming = current.selectExpr("id", "p", f"{struct} AS item")
+        if api == "v2-path":
+            incoming.where("p = 1").writeTo(target).option("dataChange", False).overwrite(col("p") == 1)
+        else:
+            writer = incoming.write.format("delta").mode("overwrite").option("dataChange", False)
+            if api == "path":
+                writer.save(str(path))
+            elif api == "named":
+                writer.saveAsTable(table)
+            else:
+                writer.insertInto(table)
+        expected = [(i, p, (v, i)) for i, p, v in rows]
+        assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == expected
+        actions = _actions(path, 1)
+        assert {key for action in actions for key in action} == {"commitInfo", "add", "remove"}
+        assert all(action[key]["dataChange"] is False for action in actions for key in action)
+        assert _feed(spark, path, 1).collect() == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_cdf_layout_rejects_invalid_nested_fields(spark, tmp_path):
+    path = tmp_path / "layout_nested"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    source = spark.sql("SELECT 1 AS id, named_struct('label', 'a', 'num', 1) AS item")
+    source.write.format("delta").option("delta.enableChangeDataFeed", True).save(str(path))
+    before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+    for extra, error in [("more", "DELTA_DATA_CHANGE_FALSE"), ("LABEL", "DELTA_DUPLICATE_COLUMNS_FOUND")]:
+        incoming = source.selectExpr(
+            "id", f"named_struct('label', item.label, 'num', item.num, '{extra}', 'b') AS item"
+        )
+        with pytest.raises(Exception, match=error):
+            incoming.write.format("delta").mode("overwrite").options(dataChange=False, mergeSchema=True).save(str(path))
+    short = source.selectExpr("id", "named_struct('label', item.label) AS item")
+    with pytest.raises(Exception, match="DELTA_INSERT_COLUMN_ARITY_MISMATCH"):
+        short.write.mode("overwrite").option("dataChange", False).insertInto(target)
+    assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
+
+
 @pytest.mark.parametrize("partitioned", [True, False], ids=["partitioned", "unpartitioned"])
 def test_cdf_layout_v2_conflicting_overwrites(spark, tmp_path, partitioned):
     table = "layout_conflict"

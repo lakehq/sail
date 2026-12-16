@@ -676,6 +676,11 @@ impl PlanResolver<'_> {
             };
             (input, mode, column_match, None)
         };
+        let input = if Self::is_delta_layout_write(&builder.options) {
+            Self::align_delta_layout_columns(input, &metadata.schema, &column_match)?
+        } else {
+            input
+        };
         let original_input_schema = input.schema().inner().clone();
         let by_name = matches!(column_match, WriteColumnMatch::ByName);
         let merge_schema = matches!(mode, WriteMode::ReplaceUsing { .. })

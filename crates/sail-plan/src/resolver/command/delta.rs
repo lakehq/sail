@@ -28,7 +28,6 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSource;
-use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::plan::PlanService;
@@ -236,6 +235,59 @@ impl PlanResolver<'_> {
         Ok((false, true))
     }
 
+    /// Resolve names before assignment casts and the retained-row union. DataFusion
+    /// struct casts match exact names and can otherwise replace a child with null.
+    pub(super) fn align_delta_layout_columns(
+        input: LogicalPlan,
+        target: &Schema,
+        column_match: &WriteColumnMatch,
+    ) -> PlanResult<LogicalPlan> {
+        let by_name = matches!(column_match, WriteColumnMatch::ByName);
+        let stored = target
+            .fields()
+            .iter()
+            .map(|field| (spark_case_insensitive_name_key(field.name()), field))
+            .collect::<HashMap<_, _>>();
+        let mut changed = false;
+        let mut expressions = Vec::with_capacity(input.schema().fields().len());
+        for (i, (column, field)) in input
+            .schema()
+            .columns()
+            .into_iter()
+            .zip(input.schema().fields())
+            .enumerate()
+        {
+            let mut value = col(column);
+            let target = if by_name {
+                stored
+                    .get(&spark_case_insensitive_name_key(field.name()))
+                    .copied()
+            } else {
+                target.fields().get(i)
+            };
+            if let Some(target) = target {
+                let normalized = layout_nested_type(field, target, by_name)?;
+                let name = if by_name { target.name() } else { field.name() };
+                if &normalized != field.data_type() {
+                    value = ScalarUDF::from(StructRename::new(normalized))
+                        .call(vec![value])
+                        .alias(name);
+                    changed = true;
+                } else if name != field.name() {
+                    value = value.alias(name);
+                    changed = true;
+                }
+            }
+            expressions.push(value);
+        }
+        if !changed {
+            return Ok(input);
+        }
+        Ok(LogicalPlanBuilder::new(input)
+            .project(expressions)?
+            .build()?)
+    }
+
     pub(super) async fn rewrite_data_source_delta_table_features(
         &self,
         input: LogicalPlan,
@@ -352,31 +404,11 @@ impl PlanResolver<'_> {
                 .await;
         }
 
-        // Delta matches incoming names case-insensitively. Use the stored spelling
-        // for partition predicates, the retained-row union and the writer.
-        let mut input = input;
-        if Self::is_delta_layout_write(&info.options) {
-            let fields = input.schema().fields();
-            let stored = metadata
-                .schema
-                .fields()
-                .iter()
-                .map(|field| (spark_case_insensitive_name_key(field.name()), field.name()))
-                .collect::<HashMap<_, _>>();
-            let names = fields
-                .iter()
-                .map(|field| {
-                    stored
-                        .get(&spark_case_insensitive_name_key(field.name()))
-                        .copied()
-                        .unwrap_or(field.name())
-                        .clone()
-                })
-                .collect::<Vec<_>>();
-            if fields.iter().map(|f| f.name()).ne(&names) {
-                input = rename_logical_plan(input, &names)?;
-            }
-        }
+        let input = if Self::is_delta_layout_write(&info.options) {
+            Self::align_delta_layout_columns(input, &metadata.schema, &WriteColumnMatch::ByName)?
+        } else {
+            input
+        };
 
         let partition_columns: Vec<String> = metadata
             .partition_by
@@ -1502,6 +1534,58 @@ fn can_cast_to_variant(field: &Field, in_list: bool) -> bool {
             can_cast_to_variant(&Field::new("", value.as_ref().clone(), true), in_list)
         }
         _ => false,
+    }
+}
+
+// Preserve input order, types and nullability. Only field names change before
+// the normal write path validates types and reorders by name.
+fn layout_nested_type(source: &Field, target: &Field, by_name: bool) -> PlanResult<DataType> {
+    let from = source.data_type();
+    let to = target.data_type();
+    if from == to || is_variant_storage_field(source) || is_variant_storage_field(target) {
+        return Ok(from.clone());
+    }
+    let child = |s: &Field, t: &Field| -> PlanResult<Arc<Field>> {
+        let data_type = layout_nested_type(s, t, by_name)?;
+        Ok(Arc::new(
+            s.clone().with_name(t.name()).with_data_type(data_type),
+        ))
+    };
+    match (from, to) {
+        (DataType::Struct(src), DataType::Struct(dst)) => {
+            if !by_name && src.len() != dst.len() {
+                return Err(PlanError::invalid(
+                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Nested field count mismatch",
+                ));
+            }
+            let mut names = std::collections::HashSet::new();
+            let mut fields = Vec::with_capacity(src.len());
+            for (i, s) in src.iter().enumerate() {
+                let t = if by_name {
+                    dst.iter().find(|t| spark_case_insensitive_name_eq(s.name(), t.name()))
+                } else {
+                    dst.get(i)
+                }.ok_or_else(|| PlanError::invalid(format!(
+                    "[DELTA_DATA_CHANGE_FALSE] Cannot add nested field `{}` with dataChange=false", s.name()
+                )))?;
+                if !names.insert(t.name()) {
+                    return Err(PlanError::invalid(format!(
+                        "[DELTA_DUPLICATE_COLUMNS_FOUND] Duplicate nested field `{}`",
+                        t.name()
+                    )));
+                }
+                fields.push(child(s, t)?);
+            }
+            Ok(DataType::Struct(fields.into()))
+        }
+        (DataType::List(s), DataType::List(t) | DataType::LargeList(t)) => {
+            Ok(DataType::List(child(s, t)?))
+        }
+        (DataType::LargeList(s), DataType::List(t) | DataType::LargeList(t)) => {
+            Ok(DataType::LargeList(child(s, t)?))
+        }
+        (DataType::Map(s, sorted), DataType::Map(t, _)) => Ok(DataType::Map(child(s, t)?, *sorted)),
+        _ => Ok(from.clone()),
     }
 }
 
