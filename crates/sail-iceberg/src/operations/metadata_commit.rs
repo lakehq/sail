@@ -437,7 +437,7 @@ impl MetadataFileCommit {
     /// Catalog-managed unique files do not rely on the hint.
     pub(crate) async fn write_hint(&self, store: &StoreContext) -> bool {
         self.use_base
-            || write_version_hint(&store.prefixed, &self.version_hint).await
+            || write_version_hint(store, &self.version_hint).await
             || matches!(self.style, MetadataFileStyle::Unique)
     }
 }

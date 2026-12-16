@@ -538,7 +538,7 @@ pub(crate) async fn commit_replacement(
         )
         .await
         .map_err(replacement_catalog_error)?;
-    if write_version_hint(&store.prefixed, &version.to_string()).await {
+    if write_version_hint(store, &version.to_string()).await {
         expired.delete(store).await;
     }
     Ok(())

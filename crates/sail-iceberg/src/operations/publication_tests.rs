@@ -440,11 +440,11 @@ async fn writers_from_one_base_share_a_codec_key() -> TestResult {
 async fn advance_with_retention(
     f: &Fixture,
     store: Arc<dyn object_store::ObjectStore>,
-    last: i32,
+    revisions: std::ops::RangeInclusive<i32>,
 ) -> TestResult {
     let session = SessionContext::new();
     session.runtime_env().register_object_store(&f.url, store);
-    for version in 2..=last {
+    for version in revisions {
         IcebergLakeSource
             .alter_table(
                 &session.task_ctx(),
@@ -477,7 +477,7 @@ async fn stale_hadoop_hint_preserves_the_chain_to_the_latest_version() -> TestRe
     let f = fixture("none", false).await?;
     let mut store = TestStore::new(Arc::new(f.store.inner.clone()));
     store.fault = Some(("version-hint.text".into(), PutFault::Reject));
-    advance_with_retention(&f, Arc::new(store), 4).await?;
+    advance_with_retention(&f, Arc::new(store), 2..=4).await?;
     let hint = f
         .context
         .prefixed
@@ -501,6 +501,51 @@ async fn stale_hadoop_hint_preserves_the_chain_to_the_latest_version() -> TestRe
 }
 
 #[tokio::test]
+async fn delayed_hint_cannot_point_hadoop_readers_to_an_evicted_version() -> TestResult {
+    use crate::io::test_store::{PutFault, TestStore};
+
+    for (fault, removed_again) in [
+        (PutFault::Pause, false),
+        (PutFault::PauseWithoutConditionalUpdate, false),
+        (PutFault::PauseWithoutConditionalUpdate, true),
+    ] {
+        let f = fixture("none", false).await?;
+        let mut store = TestStore::new(Arc::new(f.store.inner.clone()));
+        store.fault = Some(("version-hint.text".into(), fault));
+        let store = Arc::new(store);
+        let slow = advance_with_retention(&f, store.clone(), 2..=2);
+        let fast = async {
+            store.paused.notified().await;
+            advance_with_retention(&f, Arc::new(f.store.inner.clone()), 3..=4).await?;
+            assert!(metadata_files_for_version(&f.context, 2).await?.is_empty());
+            if removed_again {
+                // Another filesystem writer can remove the hint and stop before recreating it.
+                f.store
+                    .inner
+                    .delete(&Path::from("table/metadata/version-hint.text"))
+                    .await?;
+            }
+            store.resume.notify_one();
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        timeout(Duration::from_secs(20), async {
+            tokio::try_join!(slow, fast)
+        })
+        .await??;
+        match f
+            .context
+            .prefixed
+            .get(&Path::from("metadata/version-hint.text"))
+            .await
+        {
+            Err(object_store::Error::NotFound { .. }) if removed_again => {}
+            result => assert_eq!(result?.bytes().await?.as_ref(), b"4"),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn delayed_append_cannot_publish_an_evicted_version() -> TestResult {
     timeout(Duration::from_secs(20), async {
         let f = fixture("none", false).await?;
@@ -508,7 +553,7 @@ async fn delayed_append_cannot_publish_an_evicted_version() -> TestResult {
         f.store.bootstrap_entered.wait().await;
 
         // An independent writer advances v1 to v4 and evicts the paused writer's v2 key.
-        advance_with_retention(&f, Arc::new(f.store.inner.clone()), 4).await?;
+        advance_with_retention(&f, Arc::new(f.store.inner.clone()), 2..=4).await?;
         assert!(metadata_files_for_version(&f.context, 2).await?.is_empty());
         f.store.bootstrap_release.wait().await;
         let result = pending.await?;

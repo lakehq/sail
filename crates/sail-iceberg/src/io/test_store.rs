@@ -55,6 +55,7 @@ pub(crate) enum PutFault {
     LostAck,
     LostAckUnreadable,
     Pause,
+    PauseWithoutConditionalUpdate,
     PauseAfterWrite,
 }
 
@@ -144,9 +145,17 @@ impl ObjectStore for TestStore {
                     source: Box::new(std::io::Error::other("injected Create collision")),
                 });
             }
-            Some(PutFault::Pause) => {
+            Some(PutFault::PauseWithoutConditionalUpdate)
+                if matches!(opts.mode, object_store::PutMode::Update(_)) =>
+            {
+                return Err(object_store::Error::NotImplemented {
+                    operation: "conditional update".into(),
+                    implementer: self.to_string(),
+                });
+            }
+            Some(PutFault::Pause | PutFault::PauseWithoutConditionalUpdate) => {
                 self.paused.notify_one();
-                std::future::pending::<()>().await;
+                self.resume.notified().await;
             }
             _ => {}
         }

@@ -183,26 +183,80 @@ pub(crate) fn encode_metadata_file(path: &str, data: &[u8]) -> io::Result<Vec<u8
     }
 }
 
-/// Writes the non-authoritative Iceberg metadata version hint.
-///
-/// This is best-effort: failures are logged because the hint is only an optional
-/// lookup optimization.
-pub(crate) async fn write_version_hint(
-    object_store: &Arc<dyn object_store::ObjectStore>,
-    version_hint: &str,
-) -> bool {
-    let hint_path = ObjectPath::from(VERSION_HINT_PATH);
-    if let Err(error) = object_store
-        .put(
-            &hint_path,
-            object_store::PutPayload::from(Bytes::copy_from_slice(version_hint.as_bytes())),
-        )
-        .await
-    {
-        log::warn!("Failed to update Iceberg version hint: {error}");
-        return false;
+/// The hint is optional, but Hadoop readers require the indicated file to exist.
+pub(crate) async fn write_version_hint(store: &crate::io::StoreContext, hint: &str) -> bool {
+    match try_write_version_hint(store, hint).await {
+        Ok(updated) => updated,
+        Err(error) => {
+            log::warn!("Failed to update Iceberg version hint: {error}");
+            false
+        }
     }
-    true
+}
+
+async fn try_write_version_hint(store: &crate::io::StoreContext, hint: &str) -> Result<bool> {
+    use object_store::{Error, PutMode, UpdateVersion};
+
+    let target = &store.prefixed;
+    let path = ObjectPath::from(VERSION_HINT_PATH);
+    let payload = Bytes::copy_from_slice(hint.as_bytes());
+    let Ok(version) = hint.parse::<i32>() else {
+        // Catalog-managed files use a filename rather than a Hadoop version.
+        target.put(&path, payload.into()).await?;
+        return Ok(true);
+    };
+
+    // A writer can stall after confirming publication, even inside the hint PUT.
+    // Never replace a successor's hint with the now-evicted older version.
+    let latest_version = || async {
+        crate::utils::metadata::metadata_files_from_version(store, version)
+            .await
+            .map(|files| files.into_iter().map(|(v, _)| v).max())
+    };
+    match target.get(&path).await {
+        Ok(current) => {
+            let observed = UpdateVersion {
+                e_tag: current.meta.e_tag.clone(),
+                version: current.meta.version.clone(),
+            };
+            if std::str::from_utf8(&current.bytes().await?)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .is_some_and(|v| v > version)
+                && latest_version().await? != Some(version)
+            {
+                return Ok(false);
+            }
+            let mode = PutMode::Update(observed);
+            match target.put_opts(&path, payload.into(), mode.into()).await {
+                Ok(_) => return Ok(true),
+                Err(Error::NotImplemented { .. } | Error::NotSupported { .. }) => {
+                    // Local filesystems lack conditional updates. Hadoop can
+                    // discover the latest version by listing if the hint is absent.
+                    target.delete(&path).await?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(Error::NotFound { .. }) => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Resolve the version after removing the old hint. Create cannot overwrite
+    // a concurrent writer that fills the gap while this write is in flight.
+    let Some(latest) = latest_version().await? else {
+        return Ok(false);
+    };
+    let value = Bytes::from(latest.to_string());
+    target
+        .put_opts(&path, value.clone().into(), PutMode::Create.into())
+        .await?;
+    // The hint may have been created and removed again during our Create.
+    // Leave it absent if our write filled that later gap with an obsolete version.
+    if latest_version().await? != Some(latest) && target.get(&path).await?.bytes().await? == value {
+        target.delete(&path).await?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// A metastore's metadata pointer may live on a different object store than the table data.
