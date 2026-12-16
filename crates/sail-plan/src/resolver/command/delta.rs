@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
@@ -27,6 +28,7 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSource;
+use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::plan::PlanService;
@@ -348,6 +350,32 @@ impl PlanResolver<'_> {
                     state,
                 )
                 .await;
+        }
+
+        // Delta matches incoming names case-insensitively. Use the stored spelling
+        // for partition predicates, the retained-row union and the writer.
+        let mut input = input;
+        if Self::is_delta_layout_write(&info.options) {
+            let fields = input.schema().fields();
+            let stored = metadata
+                .schema
+                .fields()
+                .iter()
+                .map(|field| (spark_case_insensitive_name_key(field.name()), field.name()))
+                .collect::<HashMap<_, _>>();
+            let names = fields
+                .iter()
+                .map(|field| {
+                    stored
+                        .get(&spark_case_insensitive_name_key(field.name()))
+                        .copied()
+                        .unwrap_or(field.name())
+                        .clone()
+                })
+                .collect::<Vec<_>>();
+            if fields.iter().map(|f| f.name()).ne(&names) {
+                input = rename_logical_plan(input, &names)?;
+            }
         }
 
         let partition_columns: Vec<String> = metadata

@@ -394,6 +394,43 @@ pub(super) fn same_write_location(format: &str, left: &str, right: &str) -> Plan
 }
 
 impl PlanResolver<'_> {
+    /// V1 insertInto assigns by position and V2 writeTo assigns by name, including
+    /// when the existing table is specified by a Delta path.
+    pub(super) async fn resolve_dataframe_insert(
+        &self,
+        input: LogicalPlan,
+        table: spec::ObjectName,
+        mode: WriteMode,
+        column_match: WriteColumnMatch,
+        builder: WritePlanBuilder,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        if (matches!(mode, WriteMode::ReplaceUsing { .. })
+            || Self::is_delta_layout_write(&builder.options))
+            && let Some(path) = self
+                .ctx
+                .extension::<CatalogManager>()?
+                .delta_table_path(table.parts())
+                .await?
+        {
+            return Box::pin(self.resolve_insert_into_delta_path(
+                input,
+                path,
+                mode,
+                vec![],
+                column_match,
+                builder,
+                state,
+            ))
+            .await;
+        }
+        let builder = builder.with_mode(mode).with_target(WriteTarget::Table {
+            table,
+            column_match,
+        });
+        Box::pin(self.resolve_write_with_builder(input, builder, state)).await
+    }
+
     /// Builds a write logical plan and any catalog preconditions needed before executing it.
     pub(super) async fn resolve_write_with_builder(
         &self,
@@ -517,8 +554,8 @@ impl PlanResolver<'_> {
                         )
                         .await?;
                 }
-                let schema_for_cond =
-                    matches!(mode, WriteMode::TruncateIf { .. }).then_some(input_schema.as_ref());
+                let schema_for_cond = matches!(mode, WriteMode::TruncateIf { .. })
+                    .then_some(input.schema().inner().as_ref());
                 sink_info.mode = self
                     .resolve_write_mode(
                         mode,
@@ -677,32 +714,8 @@ impl PlanResolver<'_> {
                 let mut v1_delta_overwrite_schema = false;
                 let mut v1_delta_dynamic_partition_overwrite = false;
                 let mut v1_delta_has_ratified_commits = false;
-                // Resolve layout predicates after identifying the provider. V1 insertInto
-                // writes by position, while V2 can specify a separate overwrite filter.
-                let mode = if let Some(info) = info
-                    && info.format.eq_ignore_ascii_case("delta")
-                    && Self::is_delta_layout_write(&sink_info.options)
-                    && let Some((_, predicate)) = Self::find_last_write_option(
-                        &sink_info.options,
-                        &["replaceWhere", "replace_where"],
-                    ) {
-                    match mode {
-                        WriteMode::Truncate => WriteMode::truncate_where(predicate.to_owned())?,
-                        WriteMode::TruncateIf { ref condition } if condition.source.is_none() => {
-                            return Err(PlanError::invalid(
-                                "[DELTA_REPLACE_WHERE_IN_OVERWRITE] Cannot combine replaceWhere with overwrite by filter",
-                            ));
-                        }
-                        WriteMode::TruncatePartitions if info.partition_by.is_empty() => {
-                            WriteMode::truncate_where(predicate.to_owned())?
-                        }
-                        WriteMode::TruncatePartitions => {
-                            return Err(PlanError::invalid(
-                                "[DELTA_REPLACE_WHERE_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot combine dynamic partition overwrite with replaceWhere",
-                            ));
-                        }
-                        mode => mode,
-                    }
+                let mode = if let Some(info) = info {
+                    self.resolve_delta_layout_mode(mode, info, &sink_info.options)?
                 } else {
                     mode
                 };
@@ -3849,6 +3862,47 @@ impl PlanResolver<'_> {
             }
         }
         None
+    }
+
+    pub(super) fn resolve_delta_layout_mode(
+        &self,
+        mode: WriteMode,
+        info: &TableInfo,
+        options: &[OptionLayer],
+    ) -> PlanResult<WriteMode> {
+        if !info.format.eq_ignore_ascii_case("delta") || !Self::is_delta_layout_write(options) {
+            return Ok(mode);
+        }
+        // Spark lowers insertInto to a dynamic partition overwrite from the session
+        // before Delta evaluates the writer options, even with an explicit static mode.
+        let mode = if matches!(mode, WriteMode::Truncate)
+            && self.config.dynamic_partition_overwrite
+            && !info.partition_by.is_empty()
+        {
+            WriteMode::TruncatePartitions
+        } else {
+            mode
+        };
+        let Some((_, predicate)) =
+            Self::find_last_write_option(options, &["replaceWhere", "replace_where"])
+        else {
+            return Ok(mode);
+        };
+        match mode {
+            WriteMode::Truncate => WriteMode::truncate_where(predicate.to_owned()),
+            WriteMode::TruncateIf { ref condition } if condition.source.is_none() => {
+                Err(PlanError::invalid(
+                    "[DELTA_REPLACE_WHERE_IN_OVERWRITE] Cannot combine replaceWhere with overwrite by filter",
+                ))
+            }
+            WriteMode::TruncatePartitions if info.partition_by.is_empty() => {
+                WriteMode::truncate_where(predicate.to_owned())
+            }
+            WriteMode::TruncatePartitions => Err(PlanError::invalid(
+                "[DELTA_REPLACE_WHERE_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot combine dynamic partition overwrite with replaceWhere",
+            )),
+            mode => Ok(mode),
+        }
     }
 
     pub(super) fn is_delta_layout_write(options: &[OptionLayer]) -> bool {

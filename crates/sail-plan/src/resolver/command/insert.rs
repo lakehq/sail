@@ -639,6 +639,7 @@ impl PlanResolver<'_> {
             properties: metadata.properties.clone(),
             write_options: vec![],
         };
+        let mode = self.resolve_delta_layout_mode(mode, &info, &builder.options)?;
         let use_session_overwrite_mode =
             self.config.dynamic_partition_overwrite && matches!(mode, WriteMode::Truncate);
         let (input, mut mode, column_match, overwrite_predicate) = if !partition.is_empty() {

@@ -195,37 +195,16 @@ impl PlanResolver<'_> {
                         error_if_absent: true,
                     },
                 };
-                if (matches!(mode, WriteMode::ReplaceUsing { .. })
-                    || Self::is_delta_layout_write(&builder.options))
-                    && let Some(path) = self
-                        .ctx
-                        .extension::<CatalogManager>()?
-                        .delta_table_path(table.parts())
-                        .await?
-                {
-                    let mode = match (mode, replace_where) {
-                        (WriteMode::Truncate, Some(predicate)) => {
-                            WriteMode::truncate_where(predicate)?
-                        }
-                        (mode, _) => mode,
-                    };
-                    return Box::pin(self.resolve_insert_into_delta_path(
+                return self
+                    .resolve_dataframe_insert(
                         input,
-                        path,
+                        table,
                         mode,
-                        vec![],
                         WriteColumnMatch::ByPosition,
                         builder,
                         state,
-                    ))
+                    )
                     .await;
-                }
-                builder = builder
-                    .with_target(WriteTarget::Table {
-                        table,
-                        column_match: WriteColumnMatch::ByPosition,
-                    })
-                    .with_mode(mode);
             }
         };
         Box::pin(self.resolve_write_with_builder(input, builder, state)).await
