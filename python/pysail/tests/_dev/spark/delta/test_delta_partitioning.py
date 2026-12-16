@@ -2,12 +2,16 @@
 
 import json
 from decimal import Decimal
+from urllib.parse import unquote
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 from pandas.testing import assert_frame_equal
 from pyspark.sql.functions import lit
 from pyspark.sql.types import Row
+
+from pysail.tests._dev.spark.delta.utils import _active_files, _effective
 
 
 @pytest.fixture(scope="module")
@@ -250,3 +254,118 @@ def test_delta_negative_decimal_partition_values(spark, tmp_path):
     assert rows() == expected
     spark.sql(f"UPDATE delta.`{path}` SET v = v + 100 WHERE id IN (1, 2)").collect()  # noqa: S608
     assert rows() == [(id_, v + 100 if id_ in {1, 2} else v, p) for id_, v, p in expected]
+
+
+# Delta Spark 4.5 derives the internal writePartitionColumns option from table state.
+@pytest.mark.parametrize(
+    ("option", "properties", "materialized", "feature"),
+    [
+        pytest.param("false", {}, True, False, id="default"),
+        pytest.param("true", {"delta.writePartitionColumnsToParquet": "false"}, False, False, id="opt-out"),
+        pytest.param("invalid", {"delta.writePartitionColumnsToParquet": "true"}, True, False, id="opt-in"),
+        pytest.param(
+            "false",
+            {"delta.writePartitionColumnsToParquet": "false", "delta.feature.materializePartitionColumns": "supported"},
+            True,
+            True,
+            id="writer-feature",
+        ),
+    ],
+)
+def test_partition_columns_in_parquet(spark, tmp_path, option, properties, materialized, feature):
+    path = tmp_path / "partitions"
+    frame = spark.createDataFrame([("a", 1, 2), ("", 2, 3), (None, 3, 4)], "p STRING, id INT, k INT")
+    frame.write.format("delta").option("writePartitionColumns", option).options(**properties).partitionBy(
+        "k", "p"
+    ).save(str(path))
+    metadata = _effective(path, "metaData")
+    assert metadata["partitionColumns"] == ["k", "p"]
+    assert metadata["configuration"] == {
+        key: value for key, value in properties.items() if not key.startswith("delta.feature.")
+    }
+    protocol = _effective(path, "protocol")
+    if feature:
+        assert set(protocol.pop("writerFeatures")) == {"appendOnly", "invariants", "materializePartitionColumns"}
+    assert protocol == {"minReaderVersion": 1, "minWriterVersion": 7 if feature else 2}
+    expected = [("a", 1, 2), (None, 2, 3), (None, 3, 4)]
+    files = _active_files(path)
+    assert {path / unquote(add.path) for add in files} == set(path.glob("k=*/p=*/*.parquet"))
+    observed = []
+    for add in files:
+        file = path / unquote(add.path)
+        assert file.stat().st_size == add.size
+        table = pq.ParquetFile(file).read()
+        assert table.column_names == (["id", "k", "p"] if materialized else ["id"])
+        (row,) = table.to_pylist()
+        value = row["id"]
+        p, _, k = expected[value - 1]
+        observed.append(value)
+        assert add.partitionValues == {"k": str(k), "p": p}
+        if materialized:
+            assert row == {"id": value, "k": k, "p": p}
+        assert json.loads(add.stats) == {
+            "numRecords": 1,
+            "minValues": {"id": value},
+            "maxValues": {"id": value},
+            "nullCount": {"id": 0},
+        }
+    assert sorted(observed) == [1, 2, 3]
+    reopened = spark.read.format("delta").load(str(path))
+    assert reopened.schema == frame.schema
+    assert reopened.orderBy("id").collect() == expected
+
+
+# Delta Spark MaterializePartitionColumnsFeatureSuite, writer-only upgrade of an existing table.
+def test_partition_materialization_upgrade_and_rewrite(spark, semantic_table):
+    name, path = semantic_table
+    spark.sql(
+        f"ALTER TABLE {name} SET TBLPROPERTIES "
+        "('DELTA.WRITEPARTITIONCOLUMNSTOPARQUET'='false', 'delta.enableMaterializePartitionColumnsFeature'='false')"
+    ).collect()
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # noqa: S608
+    assert _effective(path, "protocol") == {"minReaderVersion": 1, "minWriterVersion": 2}
+    (old,) = _active_files(path)
+    old_file = path / unquote(old.path)
+    before = old_file.read_bytes()
+    assert pq.ParquetFile(old_file).read().to_pydict() == {"id": [1]}
+
+    for value, enabled in [(2, "true"), (3, "false")]:
+        spark.sql(
+            f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.enableMaterializePartitionColumnsFeature'='{enabled}')"
+        ).collect()
+        protocol = _effective(path, "protocol")
+        assert set(protocol.pop("writerFeatures")) == {"appendOnly", "invariants", "materializePartitionColumns"}
+        assert protocol == {"minReaderVersion": 1, "minWriterVersion": 7}
+        spark.sql(f"INSERT INTO {name} VALUES ({value}, 'a')").collect()  # noqa: S608
+
+    assert old_file.read_bytes() == before
+    assert old in _active_files(path)
+    new = [pq.ParquetFile(path / unquote(add.path)).read().to_pylist() for add in _active_files(path) if add != old]
+    assert sorted(new, key=lambda rows: rows[0]["id"]) == [[{"id": 2, "part": "a"}], [{"id": 3, "part": "a"}]]
+    expected = [(1, "a"), (2, "a"), (3, "a")]
+    for replay in ("false", "true"):
+        frame = spark.read.format("delta").option("metadataAsDataRead", replay).load(str(path))
+        assert frame.where("part = 'a'").orderBy("id").collect() == expected
+    spark.sql(f"OPTIMIZE {name}").collect()
+    (rewritten,) = _active_files(path)
+    assert sorted(pq.ParquetFile(path / unquote(rewritten.path)).read().to_pylist(), key=lambda row: row["id"]) == [
+        {"id": value, "part": part} for value, part in expected
+    ]
+    assert spark.table(name).orderBy("id").collect() == expected
+
+
+def test_partition_values_from_log_override_parquet(spark, tmp_path):
+    path = tmp_path / "partition_constants"
+    frame = spark.createDataFrame([(1, "physical")], "id INT, part STRING")
+    frame.write.format("delta").option("delta.writeChecksumFile.enabled", "false").partitionBy("part").save(str(path))
+    # Simulate an external writer with stale partition data in the file.
+    commit = path / "_delta_log" / "00000000000000000000.json"
+    actions = [json.loads(line) for line in commit.read_text().splitlines()]
+    (add,) = [action["add"] for action in actions if "add" in action]
+    assert pq.ParquetFile(path / unquote(add["path"])).read().to_pydict() == {"id": [1], "part": ["physical"]}
+    add["partitionValues"]["part"] = None
+    commit.write_text("".join(json.dumps(action) + "\n" for action in actions))
+
+    for replay in ("false", "true"):
+        reopened = spark.read.format("delta").option("metadataAsDataRead", replay).load(str(path))
+        assert reopened.where("part IS NULL").collect() == [(1, None)]

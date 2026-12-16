@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayData, ArrayRef, Float32Array, Float64Array, RecordBatch, StructArray, make_array,
+    new_null_array,
 };
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::cast;
@@ -81,6 +82,8 @@ pub struct WriterConfig {
     pub partition_columns: Vec<String>,
     /// Physical column names for partition columns in the input batch/schema
     pub physical_partition_columns: Vec<String>,
+    /// Store the partition values in Parquet as well as the Add action.
+    pub materialize_partition_columns: bool,
     /// Properties passed to underlying parquet writer
     pub writer_properties: WriterProperties,
     /// Size above which we will write a buffered parquet file to disk
@@ -124,6 +127,7 @@ impl WriterConfig {
             table_schema,
             partition_columns,
             physical_partition_columns,
+            materialize_partition_columns: true,
             writer_properties,
             target_file_size,
             write_batch_size,
@@ -144,10 +148,36 @@ impl WriterConfig {
         self
     }
 
-    /// Schema of files written to disk (without partition columns)
-    pub fn file_schema(&self) -> ArrowSchemaRef {
-        arrow_schema_without_partitions(&self.table_schema, &self.physical_partition_columns)
+    pub fn with_materialized_partition_columns(mut self, enabled: bool) -> Self {
+        self.materialize_partition_columns = enabled;
+        self
     }
+}
+
+/// Delta Spark places materialized partition columns after the data columns, in partition order.
+pub(crate) fn parquet_file_schema(
+    schema: &ArrowSchemaRef,
+    partition_columns: &[String],
+    materialize_partitions: bool,
+) -> DeltaResult<ArrowSchemaRef> {
+    if partition_columns.is_empty() {
+        return Ok(schema.clone());
+    }
+    let mut fields = schema
+        .fields()
+        .iter()
+        .filter(|field| !partition_columns.contains(field.name()))
+        .cloned()
+        .collect::<Vec<_>>();
+    if materialize_partitions {
+        for name in partition_columns {
+            let index = schema
+                .index_of(name)
+                .map_err(DeltaTableError::generic_err)?;
+            fields.push(schema.fields()[index].clone());
+        }
+    }
+    Ok(Arc::new(ArrowSchema::new(fields)))
 }
 
 /// Main DeltaWriter for writing data to Delta tables
@@ -207,7 +237,11 @@ impl DeltaWriter {
             return Ok(());
         }
 
-        let file_schema = self.config.file_schema();
+        let file_schema = parquet_file_schema(
+            &self.config.table_schema,
+            &self.config.physical_partition_columns,
+            self.config.materialize_partition_columns,
+        )?;
         let data_indices: Vec<usize> = file_schema
             .fields()
             .iter()
@@ -230,17 +264,33 @@ impl DeltaWriter {
                 continue;
             }
 
+            let mut columns = data_indices
+                .iter()
+                .map(|&index| batch.column(index).slice(range.start, len))
+                .collect::<Vec<_>>();
+            // The log represents empty partition strings as null. Normalize only after
+            // grouping so that empty strings and nulls remain distinct sort keys.
+            if self.config.materialize_partition_columns {
+                for (name, value) in &range.partition_values {
+                    if value.serialize().is_empty() {
+                        let index = file_schema
+                            .index_of(name)
+                            .map_err(DeltaTableError::generic_err)?;
+                        columns[index] = new_null_array(file_schema.field(index).data_type(), len);
+                    }
+                }
+            }
+            let record_batch = RecordBatch::try_new(file_schema.clone(), columns)
+                .map_err(DeltaTableError::generic_err)?;
+
             // Different partition values can share a Hive directory, including NULL and its marker.
             let partition_key = range.partition_values.values().cloned().collect();
-            self.switch_partition_if_needed(partition_key, range.partition_values)
-                .await?;
-
-            let slice = batch.slice(range.start, len);
-            let record_batch = record_batch_without_partitions_projected(
-                &slice,
+            self.switch_partition_if_needed(
+                partition_key,
+                range.partition_values,
                 file_schema.clone(),
-                &data_indices,
-            )?;
+            )
+            .await?;
 
             if let Some(writer) = self.current_writer.as_mut() {
                 writer.write(&record_batch).await?;
@@ -258,6 +308,7 @@ impl DeltaWriter {
         &mut self,
         partition_key: Vec<ScalarValue>,
         partition_values: IndexMap<String, ScalarValue>,
+        file_schema: ArrowSchemaRef,
     ) -> Result<(), DeltaTableError> {
         if self.current_partition_key.as_ref() == Some(&partition_key)
             && self.current_writer.is_some()
@@ -294,7 +345,7 @@ impl DeltaWriter {
 
         let config = PartitionWriterConfig::new(
             self.table_path.clone(),
-            self.config.file_schema(),
+            file_schema,
             partition_values,
             self.config.writer_properties.clone(),
             self.config.target_file_size,
@@ -930,19 +981,6 @@ impl PartitionWriter {
     }
 }
 
-fn record_batch_without_partitions_projected(
-    record_batch: &RecordBatch,
-    file_schema: ArrowSchemaRef,
-    data_indices: &[usize],
-) -> Result<RecordBatch, DeltaTableError> {
-    let projected = record_batch
-        .project(data_indices)
-        .map_err(|e| DeltaTableError::generic(format!("Failed to project record batch: {e}")))?;
-
-    RecordBatch::try_new(file_schema, projected.columns().to_vec())
-        .map_err(|e| DeltaTableError::generic(format!("Failed to build record batch: {e}")))
-}
-
 fn data_type_contains_float_anywhere(dt: &DataType) -> bool {
     match dt {
         DataType::Float32 | DataType::Float64 => true,
@@ -1107,21 +1145,6 @@ fn unpacked_float_leaf_type(dt: &DataType) -> Option<DataType> {
         DataType::Dictionary(_, inner) => unpacked_float_leaf_type(inner),
         _ => None,
     }
-}
-
-/// Create Arrow schema without partition columns
-fn arrow_schema_without_partitions(
-    arrow_schema: &ArrowSchemaRef,
-    partition_columns: &[String],
-) -> ArrowSchemaRef {
-    Arc::new(ArrowSchema::new(
-        arrow_schema
-            .fields()
-            .iter()
-            .filter(|f| !partition_columns.contains(f.name()))
-            .cloned()
-            .collect::<Vec<_>>(),
-    ))
 }
 
 #[cfg(test)]

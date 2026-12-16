@@ -58,7 +58,7 @@ use crate::spec::{
 };
 use crate::transaction::OperationMetrics;
 use crate::writer::variant_shredding::{VariantShreddingConfig, variant_top_level_columns};
-use crate::writer::{DeltaWriter, WriterConfig};
+use crate::writer::{DeltaWriter, WriterConfig, parquet_file_schema};
 
 /// Counts internal row intent tags before they are stripped from writer input.
 ///
@@ -777,6 +777,13 @@ impl DeltaWriterExec {
                 &required_stats_columns,
             );
 
+            // The writer feature is active solely by its presence in the protocol.
+            let materialize_partitions = table_properties
+                .write_partition_columns_to_parquet
+                .unwrap_or(true)
+                || effective_protocol.is_some_and(|protocol| {
+                    protocol.supports_writer_feature(&TableFeature::MaterializePartitionColumns)
+                });
             let writer_config = WriterConfig::new(
                 writer_schema.clone(),
                 partition_columns.clone(),
@@ -789,6 +796,7 @@ impl DeltaWriterExec {
                 stats_excluded_columns,
                 variant_shredding,
             )
+            .with_materialized_partition_columns(materialize_partitions)
             .with_selected_stats_columns(selected_stats_columns);
 
             let writer_path = object_store::path::Path::from_url_path(table_url.path())?;
@@ -1014,7 +1022,11 @@ impl DeltaWriterExec {
                         .build();
                     let parquet = parquet::arrow::ArrowWriter::try_new(
                         Vec::new(),
-                        writer_schema,
+                        parquet_file_schema(
+                            &writer_schema,
+                            &physical_partition_columns,
+                            materialize_partitions,
+                        )?,
                         Some(properties),
                     )?;
                     let bytes = parquet.into_inner()?;
@@ -1071,7 +1083,11 @@ impl DeltaWriterExec {
                         .build();
                     let parquet = parquet::arrow::ArrowWriter::try_new(
                         Vec::new(),
-                        change_data_schema(&writer_schema),
+                        parquet_file_schema(
+                            &change_data_schema(&writer_schema),
+                            &physical_partition_columns,
+                            materialize_partitions,
+                        )?,
                         Some(properties),
                     )?;
                     let bytes = parquet.into_inner()?;

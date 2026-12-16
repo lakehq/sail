@@ -759,6 +759,9 @@ fn derive_protocol_for_features(
         reader_features.insert(TableFeature::TimestampWithoutTimezone);
         writer_features.insert(TableFeature::TimestampWithoutTimezone);
     }
+    if table_properties.enable_materialize_partition_columns_feature == Some(true) {
+        writer_features.insert(TableFeature::MaterializePartitionColumns);
+    }
     if enable_in_commit_timestamps {
         writer_features.insert(TableFeature::InCommitTimestamp);
     }

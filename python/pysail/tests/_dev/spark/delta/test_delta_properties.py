@@ -77,6 +77,8 @@ def test_property_canonicalization_and_unset_restores_checkpoint_default(spark, 
     ("key", "value", "error"),
     [
         ("delta.setTransactionRetentionDuration", "1 month", "(?i)interval"),
+        ("delta.writePartitionColumnsToParquet", "1", "(?i)invalid boolean"),
+        ("delta.enableMaterializePartitionColumnsFeature", "yes", "(?i)invalid boolean"),
         ("delta.key", "value", r"(?i)(unknown.*config|config.*unknown)"),
         ("delta.randomPrefixLength", "-1", r"(?i)randomPrefixLength.*(greater|positive|invalid|integer)"),
         ("delta.randomPrefixLength", "value", r"(?i)randomPrefixLength.*(greater|positive|invalid|integer)"),
