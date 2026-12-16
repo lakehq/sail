@@ -63,7 +63,7 @@ use crate::table::metadata_loader::{
     metadata_location_to_object_path_string,
 };
 use crate::utils::get_object_store_from_context;
-use crate::utils::metadata::metadata_files_for_version;
+use crate::utils::metadata::metadata_files_from_version;
 use crate::wap::SnapshotCommitTarget;
 pub(crate) const MAX_COMMIT_RETRIES: usize = 5;
 
@@ -1258,11 +1258,11 @@ impl ExecutionPlan for IcebergCommitExec {
                 let existing_for_next = if catalog_commit_mode.uses_catalog_metadata() {
                     vec![]
                 } else {
-                    metadata_files_for_version(&store_ctx, next_version).await?
+                    metadata_files_from_version(&store_ctx, next_version).await?
                 };
                 if !existing_for_next.is_empty() {
                     log::warn!(
-                        "Detected existing metadata files for version {}: {:?}. Retrying attempt {}",
+                        "Detected existing metadata files at or above version {}: {:?}. Retrying attempt {}",
                         next_version,
                         existing_for_next,
                         attempt
@@ -1487,7 +1487,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         continue;
                     }
                 }
-                prepared_metadata.write_hint(&store_ctx).await;
+                let can_expire = prepared_metadata.write_hint(&store_ctx).await;
                 let metadata_location = prepared_metadata.location();
 
                 if let Some(catalog_table) = catalog_fallback_table {
@@ -1536,7 +1536,9 @@ impl ExecutionPlan for IcebergCommitExec {
                     }
                 }
 
-                expired.delete(&store_ctx).await;
+                if can_expire {
+                    expired.delete(&store_ctx).await;
+                }
                 return commit_output_batch(
                     schema,
                     &output,

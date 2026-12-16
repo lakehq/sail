@@ -31,7 +31,7 @@ use crate::table::metadata_loader::{
     load_registered_metadata, metadata_file_version_from_path,
     metadata_location_to_object_path_string,
 };
-use crate::utils::metadata::metadata_files_for_version;
+use crate::utils::metadata::metadata_files_from_version;
 
 const MAX_PROCEDURE_COMMIT_RETRIES: usize = 5;
 
@@ -520,7 +520,7 @@ pub(crate) async fn commit_snapshot_operation(
                 DataFusionError::Execution("Iceberg metadata version overflow".into())
             })?;
             if !use_metadata_location_fallback
-                && !metadata_files_for_version(&store_context, next_version)
+                && !metadata_files_from_version(&store_context, next_version)
                     .await?
                     .is_empty()
             {
@@ -613,8 +613,9 @@ pub(crate) async fn commit_snapshot_operation(
             return Err(prepared_metadata.catalog_publication_error(error));
         }
         cleanup.disarm();
-        prepared_metadata.write_hint(&store_context).await;
-        expired.delete(&store_context).await;
+        if prepared_metadata.write_hint(&store_context).await {
+            expired.delete(&store_context).await;
+        }
         return finish_expiration(
             ctx,
             table_url,

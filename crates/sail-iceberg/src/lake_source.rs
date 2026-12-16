@@ -74,7 +74,7 @@ use crate::table::metadata_loader::{
     table_metadata_location,
 };
 use crate::table::{Table, find_latest_metadata_file};
-use crate::utils::metadata::metadata_files_for_version;
+use crate::utils::metadata::metadata_files_from_version;
 use crate::utils::partition_transform::{
     catalog_partition_field_from_iceberg, format_partition_expr, format_partition_exprs,
     iceberg_transform_from_partition_field, partition_field_name,
@@ -1627,10 +1627,10 @@ impl IcebergLakeSource {
             let current_version =
                 metadata_file_version_from_path(&latest_metadata_file).unwrap_or(0);
             let next_version = current_version + 1;
-            let next_version_files = metadata_files_for_version(&store_ctx, next_version).await?;
+            let next_version_files = metadata_files_from_version(&store_ctx, next_version).await?;
             if !next_version_files.is_empty() {
                 log::warn!(
-                    "Detected existing Iceberg metadata files for version {}: {:?}. Retrying attempt {}",
+                    "Detected existing Iceberg metadata files at or above version {}: {:?}. Retrying attempt {}",
                     next_version,
                     next_version_files,
                     attempt
@@ -1660,8 +1660,9 @@ impl IcebergLakeSource {
                     continue;
                 }
             }
-            publication.write_hint(&store_ctx).await;
-            expired.delete(&store_ctx).await;
+            if publication.write_hint(&store_ctx).await {
+                expired.delete(&store_ctx).await;
+            }
 
             return Ok((schema, partition_columns_from_table_metadata(&table_meta)?));
         }

@@ -190,7 +190,7 @@ pub(crate) fn encode_metadata_file(path: &str, data: &[u8]) -> io::Result<Vec<u8
 pub(crate) async fn write_version_hint(
     object_store: &Arc<dyn object_store::ObjectStore>,
     version_hint: &str,
-) {
+) -> bool {
     let hint_path = ObjectPath::from(VERSION_HINT_PATH);
     if let Err(error) = object_store
         .put(
@@ -200,7 +200,9 @@ pub(crate) async fn write_version_hint(
         .await
     {
         log::warn!("Failed to update Iceberg version hint: {error}");
+        return false;
     }
+    true
 }
 
 /// A metastore's metadata pointer may live on a different object store than the table data.

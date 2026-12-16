@@ -437,6 +437,102 @@ async fn writers_from_one_base_share_a_codec_key() -> TestResult {
     Ok(())
 }
 
+async fn advance_with_retention(
+    f: &Fixture,
+    store: Arc<dyn object_store::ObjectStore>,
+    last: i32,
+) -> TestResult {
+    let session = SessionContext::new();
+    session.runtime_env().register_object_store(&f.url, store);
+    for version in 2..=last {
+        IcebergLakeSource
+            .alter_table(
+                &session.task_ctx(),
+                f.url.as_str(),
+                LakeSourceAlterTableOperation::SetTableProperties {
+                    changes: vec![
+                        (
+                            "write.metadata.previous-versions-max".into(),
+                            Some("1".into()),
+                        ),
+                        (
+                            "write.metadata.delete-after-commit.enabled".into(),
+                            Some("true".into()),
+                        ),
+                        ("revision".into(), Some(version.to_string())),
+                    ],
+                    if_exists: false,
+                },
+                None,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_hadoop_hint_preserves_the_chain_to_the_latest_version() -> TestResult {
+    use crate::io::test_store::{PutFault, TestStore};
+
+    let f = fixture("none", false).await?;
+    let mut store = TestStore::new(Arc::new(f.store.inner.clone()));
+    store.fault = Some(("version-hint.text".into(), PutFault::Reject));
+    advance_with_retention(&f, Arc::new(store), 4).await?;
+    let hint = f
+        .context
+        .prefixed
+        .get(&Path::from("metadata/version-hint.text"))
+        .await?
+        .bytes()
+        .await?;
+    assert_eq!(hint.as_ref(), b"1");
+    for version in 1..=4 {
+        assert_eq!(
+            metadata_files_for_version(&f.context, version).await?.len(),
+            1
+        );
+    }
+    let latest = find_latest_metadata_file(&f.context.base, &f.url).await?;
+    let metadata =
+        TableMetadata::from_json(&load_metadata_file_bytes(&f.context.base, &latest).await?)?;
+    assert_eq!(metadata.metadata_log.len(), 1);
+    assert_eq!(metadata.properties["revision"], "4");
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_append_cannot_publish_an_evicted_version() -> TestResult {
+    timeout(Duration::from_secs(20), async {
+        let f = fixture("none", false).await?;
+        let pending = tokio::spawn(append(&f, 7).await?);
+        f.store.bootstrap_entered.wait().await;
+
+        // An independent writer advances v1 to v4 and evicts the paused writer's v2 key.
+        advance_with_retention(&f, Arc::new(f.store.inner.clone()), 4).await?;
+        assert!(metadata_files_for_version(&f.context, 2).await?.is_empty());
+        f.store.bootstrap_release.wait().await;
+        let result = pending.await?;
+        let latest = find_latest_metadata_file(&f.context.base, &f.url).await?;
+        let metadata =
+            TableMetadata::from_json(&load_metadata_file_bytes(&f.context.base, &latest).await?)?;
+        assert_eq!(metadata.properties["revision"], "4");
+        assert_eq!(rows(&f.context, &metadata).await?, Vec::<i64>::new());
+        let error = result.err().ok_or("acknowledged invisible append")?;
+        crate::io::test_store::assert_commit_retryability(&error, true);
+        let hint = f
+            .context
+            .prefixed
+            .get(&Path::from("metadata/version-hint.text"))
+            .await?
+            .bytes()
+            .await?;
+        assert_eq!(hint.as_ref(), b"4");
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn competing_creations_share_uncompressed_initial_key() -> TestResult {
     for (slow_codec, fast_codec) in [("none", "gzip"), ("gzip", "none"), ("gzip", "gzip")] {

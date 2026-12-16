@@ -35,6 +35,7 @@ use crate::spec::{
 use crate::table::find_latest_metadata_file;
 use crate::table::metadata_loader::{
     ensure_new_table_location, is_missing_table_metadata, metadata_file_version_from_path,
+    write_version_hint,
 };
 
 /// Coordinator-only private replacement state. Workers receive only the resulting writer schema,
@@ -522,7 +523,6 @@ pub(crate) async fn commit_replacement(
                 match publication.write_replacement(&store).await {
                     Ok(MetadataWriteOutcome::Written) => {
                         snapshot.commit_succeeded();
-                        publication.write_hint(&store).await;
                         Ok(())
                     }
                     Ok(MetadataWriteOutcome::Conflict) => {
@@ -538,7 +538,9 @@ pub(crate) async fn commit_replacement(
         )
         .await
         .map_err(replacement_catalog_error)?;
-    expired.delete(store).await;
+    if write_version_hint(&store.prefixed, &version.to_string()).await {
+        expired.delete(store).await;
+    }
     Ok(())
 }
 

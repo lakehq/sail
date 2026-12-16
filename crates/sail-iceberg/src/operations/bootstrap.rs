@@ -134,9 +134,10 @@ async fn publish_metadata_version(
             return Err(conflict());
         }
     }
-    publication.write_hint(store_ctx).await;
     // Unique bootstrap files are staged for a later catalog operation.
-    if matches!(publication.style(), MetadataFileStyle::Versioned(_)) {
+    if publication.write_hint(store_ctx).await
+        && matches!(publication.style(), MetadataFileStyle::Versioned(_))
+    {
         expired.delete(store_ctx).await;
     }
 

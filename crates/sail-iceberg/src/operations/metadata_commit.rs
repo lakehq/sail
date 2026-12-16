@@ -20,7 +20,7 @@ use crate::table::metadata_loader::{
     metadata_file_version_from_path, metadata_location_to_object_path, relative_metadata_location,
     table_metadata_location, write_version_hint,
 };
-use crate::utils::metadata::metadata_files_for_version;
+use crate::utils::metadata::metadata_files_from_version;
 
 /// A refreshed pointer may refer to a different table created under the same name.
 /// Check the bound identity before following an alias or preparing a new commit.
@@ -327,7 +327,7 @@ impl MetadataFileCommit {
         if matches!(self.style, MetadataFileStyle::Unique) {
             return Ok(false);
         }
-        Ok(!metadata_files_for_version(store, self.version)
+        Ok(!metadata_files_from_version(store, self.version)
             .await?
             .is_empty())
     }
@@ -382,29 +382,48 @@ impl MetadataFileCommit {
             }
         }
         if matches!(self.style, MetadataFileStyle::Versioned(_)) {
-            let version_files = metadata_files_for_version(store, self.version)
-                .await
-                .map_err(|error| {
-                    DataFusionError::External(Box::new(CommitStateUnknownError::with_source(
-                        format!(
-                            "created {} but could not check concurrent metadata publication",
-                            self.path
-                        ),
-                        error,
-                    )))
-                })?;
-            if version_files.iter().any(|file| file != self.path.as_ref()) {
-                // Successful versioned Create is already discoverable by readers. Neither
-                // this metadata nor its referenced files can safely be removed or retried.
-                return Err(DataFusionError::External(Box::new(
-                    CommitStateUnknownError::from(format!(
-                        "created {} but found concurrent metadata for version {}",
-                        self.path, self.version
-                    )),
-                )));
-            }
+            self.confirm_versioned_write(store).await.map_err(|error| {
+                DataFusionError::External(Box::new(CommitStateUnknownError::with_source(
+                    format!("could not confirm metadata publication at {}", self.path),
+                    error,
+                )))
+            })?;
         }
         Ok(MetadataWriteOutcome::Written)
+    }
+
+    async fn confirm_versioned_write(&self, store: &StoreContext) -> Result<()> {
+        let files = metadata_files_from_version(store, self.version).await?;
+        let mut matching = files.iter().filter(|(v, _)| *v == self.version);
+        if matching.next().map(|(_, path)| path.as_str()) != Some(self.path.as_ref())
+            || matching.next().is_some()
+        {
+            return datafusion_common::exec_err!(
+                "Missing or ambiguous Iceberg metadata version {}",
+                self.version
+            );
+        }
+
+        // A delayed Create can reuse a key evicted by a later commit. Only a
+        // successor that still references this file establishes publication.
+        if let Some((version, path)) = files.iter().max_by_key(|(v, _)| *v)
+            && *version > self.version
+        {
+            let bytes = load_metadata_file_bytes(&store.prefixed, path).await?;
+            let latest = TableMetadata::from_json(&bytes)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            if !latest
+                .metadata_log
+                .iter()
+                .any(|entry| entry.metadata_file == self.location)
+            {
+                return datafusion_common::exec_err!(
+                    "Iceberg metadata version {version} does not retain {}",
+                    self.location
+                );
+            }
+        }
+        Ok(())
     }
 
     /// A pointer error cannot make an already discoverable versioned Create retryable.
@@ -413,11 +432,13 @@ impl MetadataFileCommit {
             .catalog_publication_error(self.path.as_ref(), error)
     }
 
-    pub(crate) async fn write_hint(&self, store: &StoreContext) {
-        if self.use_base {
-            return;
-        }
-        write_version_hint(&store.prefixed, &self.version_hint).await;
+    /// Hadoop readers follow an existing hint one version at a time. If the
+    /// hint stays stale, preserve that chain even though the commit succeeded.
+    /// Catalog-managed unique files do not rely on the hint.
+    pub(crate) async fn write_hint(&self, store: &StoreContext) -> bool {
+        self.use_base
+            || write_version_hint(&store.prefixed, &self.version_hint).await
+            || matches!(self.style, MetadataFileStyle::Unique)
     }
 }
 
