@@ -284,6 +284,53 @@ impl DataSource for DeltaLakeSource {
     }
 }
 
+// Delta checks references in the parsed predicate, even though an append never evaluates it.
+// The conflict checker's SQL subset would reject valid functions and arithmetic on partitions.
+fn validate_layout_append_predicate(
+    config: &SessionConfig,
+    partitions: &[String],
+    sql: &str,
+    target_alias: Option<&str>,
+) -> Result<()> {
+    use sail_common::spec::Expr;
+    use sail_sql_analyzer::expression::{from_ast_expression, visit_expression};
+
+    let expr = sail_sql_analyzer::parser::parse_expression(sql)
+        .and_then(from_ast_expression)
+        .map_err(|e| {
+            DataFusionError::Plan(format!(
+                "[DELTA_FAILED_RECOGNIZE_PREDICATE] Cannot recognize the predicate '{sql}': {e}"
+            ))
+        })?;
+    let case_sensitive = crate::options::session_bool(config, "spark.sql.caseSensitive", false)?;
+    let matches =
+        |a: &str, b: &str| a == b || (!case_sensitive && spark_case_insensitive_name_eq(a, b));
+    let mut partition_only = true;
+    visit_expression(&expr, &mut |expr| match expr {
+        Expr::UnresolvedAttribute { name, .. } => {
+            let column = match name.parts() {
+                [column] => Some(column),
+                [alias, column] if target_alias.is_some_and(|a| matches(a, alias.as_ref())) => {
+                    Some(column)
+                }
+                _ => None,
+            };
+            partition_only &=
+                column.is_some_and(|c| partitions.iter().any(|p| matches(p, c.as_ref())));
+        }
+        Expr::ScalarSubquery { .. } | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+            partition_only = false
+        }
+        _ => {}
+    });
+    if !partition_only {
+        return plan_err!(
+            "[DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET] 'replaceWhere' requires a partition predicate with dataChange=false"
+        );
+    }
+    Ok(())
+}
+
 fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstraintExpr> {
     // Delta's extractConstraints ignores constant-only top-level conjuncts, not
     // constants nested within column-bearing expressions (such as OR).
@@ -1238,14 +1285,20 @@ pub(crate) async fn plan_delta_write(
         }
         if matches!(mode, PhysicalSinkMode::Append) {
             // Append ignores overwriteSchema and does not plan an overwrite predicate.
-            // Delta still checks replaceWhere for references to data columns.
             delta_options.overwrite_schema = None;
-            if let Some(predicate) = &delta_options.replace_where
-                && !crate::transaction::is_partition_predicate(snapshot, predicate)
-            {
-                return plan_err!(
-                    "[DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET] 'replaceWhere' requires a partition predicate with dataChange=false"
-                );
+            if let Some(sql) = &delta_options.replace_where {
+                let partitions = snapshot.metadata().partition_columns();
+                if !partitions.is_empty()
+                    && delta_options
+                        .partition_overwrite_mode
+                        .eq_ignore_ascii_case("dynamic")
+                {
+                    return plan_err!(
+                        "[DELTA_REPLACE_WHERE_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot combine dynamic partition overwrite with replaceWhere"
+                    );
+                }
+                let alias = find_write_option(&node.options().options, "targetAlias");
+                validate_layout_append_predicate(ctx.config(), partitions, sql, alias)?;
             }
         } else {
             crate::transaction::PROTOCOL

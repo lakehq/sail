@@ -360,16 +360,47 @@ def test_cdf_layout_rewrite_append_only(spark, tmp_path):
     ).save(str(path))
     with pytest.raises(Exception, match="append-only"):
         source.write.format("delta").mode("overwrite").option("dataChange", False).save(str(path))
-    with pytest.raises(Exception, match="DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"):
-        source.write.format("delta").mode("append").options(dataChange=False, replaceWhere="id = 1").save(str(path))
+    before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+    for options, error in [
+        ({"replaceWhere": "p = 2 OR abs(id) = 1"}, "DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"),
+        ({"replaceWhere": "t.p = 2"}, "DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"),
+        ({"replaceWhere": ""}, "DELTA_FAILED_RECOGNIZE_PREDICATE"),
+        ({"replaceWhere": "p = 2", "partitionOverwriteMode": "dynamic"}, "DELTA_REPLACE_WHERE_WITH_DYNAMIC"),
+    ]:
+        with pytest.raises(Exception, match=error):
+            source.write.format("delta").mode("append").options(dataChange=False, **options).save(str(path))
+        assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
 
-    # Like Delta Spark, the writer trusts the caller's declaration on an append.
-    source.write.format("delta").mode("append").options(dataChange=False, replaceWhere="p = 2").save(str(path))
+    # Delta Spark validates partition references even though append ignores the overwrite predicate.
+    source.write.format("delta").mode("append").options(
+        dataChange=False, replaceWhere="abs(t.p) + 1 = 3", targetAlias="t", overwriteSchema=True
+    ).save(str(path))
     adds = [a["add"] for a in _actions(path, 1) if "add" in a]
     assert adds
     assert all(a["dataChange"] is False for a in adds)
     assert _feed(spark, path, 1, 1).collect() == []
     assert spark.read.format("delta").load(str(path)).collect() == [(1, 2), (1, 2)]
+
+
+def test_cdf_layout_append_named_table_retry(spark, tmp_path):
+    path = tmp_path / "layout_retry"
+    source = spark.sql("SELECT 1 AS id, 2 AS p")
+    try:
+        source.write.format("delta").partitionBy("p").options(
+            **{"path": str(path), "delta.enableChangeDataFeed": "true"}
+        ).saveAsTable("layout_retry")
+        for _ in range(2):
+            source.write.format("delta").mode("append").options(
+                dataChange=False, overwriteSchema=True, replaceWhere="abs(p) = 2", txnAppId="layout", txnVersion=1
+            ).saveAsTable("layout_retry")
+        assert len(list((path / "_delta_log").glob("*.json"))) == 2
+        actions = _actions(path, 1)
+        assert {key for action in actions for key in action} == {"commitInfo", "txn", "add"}
+        assert all(action["add"]["dataChange"] is False for action in actions if "add" in action)
+        assert spark.table("layout_retry").collect() == [(1, 2), (1, 2)]
+        assert _feed(spark, path, 1).collect() == []
+    finally:
+        spark.sql("DROP TABLE IF EXISTS layout_retry")
 
 
 @pytest.mark.integration

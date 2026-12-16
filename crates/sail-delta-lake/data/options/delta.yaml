@@ -380,7 +380,7 @@
       keys:
         - replace_where
         - replaceWhere
-      parser: crate::options::parsers::parse_optional_string
+      parser: crate::options::parsers::parse_explicit_string
 
 - key: txn_app_id
   description: |

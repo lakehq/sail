@@ -1947,13 +1947,8 @@ impl PlanResolver<'_> {
             sink_info.sql_insert,
             delta_merge_schema,
         )?;
-        let delta_overwrite_schema = is_delta
-            && Self::resolve_boolean_write_option(
-                &sink_info.options,
-                &["overwriteSchema", "overwrite_schema"],
-            )?
-            .unwrap_or(false)
-            && !matches!(mode, WriteMode::TruncateIf { .. });
+        let delta_overwrite_schema =
+            is_delta && Self::effective_delta_overwrite_schema(&sink_info.options, mode)?;
         if delta_merge_schema && delta_overwrite_schema {
             return Err(PlanError::invalid(
                 "Cannot specify both mergeSchema and overwriteSchema options",

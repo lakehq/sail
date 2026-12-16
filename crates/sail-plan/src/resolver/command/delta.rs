@@ -199,6 +199,20 @@ impl PlanResolver<'_> {
         }
     }
 
+    pub(super) fn effective_delta_overwrite_schema(
+        options: &[OptionLayer],
+        mode: &WriteMode,
+    ) -> PlanResult<bool> {
+        let overwrite =
+            Self::resolve_boolean_write_option(options, &["overwriteSchema", "overwrite_schema"])?
+                .unwrap_or(false);
+        // A rearrangement cannot change metadata. Delta ignores overwriteSchema on append.
+        let layout_append = matches!(mode, WriteMode::Append { .. })
+            && Self::resolve_boolean_write_option(options, &["dataChange", "data_change"])?
+                == Some(false);
+        Ok(overwrite && !layout_append && !matches!(mode, WriteMode::TruncateIf { .. }))
+    }
+
     pub(super) async fn rewrite_data_source_delta_table_features(
         &self,
         input: LogicalPlan,
@@ -210,16 +224,11 @@ impl PlanResolver<'_> {
         if !is_delta_format(format) {
             return Ok(input);
         }
-        let overwrite_schema = Self::resolve_boolean_write_option(
-            &info.options,
-            &["overwriteSchema", "overwrite_schema"],
-        )?
-        .unwrap_or(false);
         let merge_schema =
             Self::resolve_boolean_write_option(&info.options, &["mergeSchema", "merge_schema"])?
                 .unwrap_or(false);
         let effective_overwrite_schema =
-            overwrite_schema && !matches!(mode, WriteMode::TruncateIf { .. });
+            Self::effective_delta_overwrite_schema(&info.options, mode)?;
         if merge_schema && effective_overwrite_schema {
             return Err(PlanError::invalid(
                 "Cannot specify both mergeSchema and overwriteSchema options",

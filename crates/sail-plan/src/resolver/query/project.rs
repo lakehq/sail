@@ -349,7 +349,7 @@ impl PlanResolver<'_> {
         let mut names = HashSet::new();
         let mut complete = true;
         for expression in expressions {
-            super::metadata::visit_expression(expression, &mut |expr| match expr {
+            sail_sql_analyzer::expression::visit_expression(expression, &mut |expr| match expr {
                 spec::Expr::UnresolvedAttribute {
                     name,
                     plan_id: None,
