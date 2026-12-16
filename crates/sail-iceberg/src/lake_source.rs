@@ -1645,9 +1645,9 @@ impl IcebergLakeSource {
             table_meta.last_updated_ms = timestamp_ms;
             table_meta.metadata_log.push(previous_entry);
 
-            let publication = MetadataFileCommit::prepare(
+            let (publication, expired) = MetadataFileCommit::prepare_update(
                 &table_url,
-                &table_meta,
+                &mut table_meta,
                 next_version,
                 MetadataFileStyle::Versioned(base_codec),
             )?;
@@ -1661,6 +1661,7 @@ impl IcebergLakeSource {
                 }
             }
             publication.write_hint(&store_ctx).await;
+            expired.delete(&store_ctx).await;
 
             return Ok((schema, partition_columns_from_table_metadata(&table_meta)?));
         }

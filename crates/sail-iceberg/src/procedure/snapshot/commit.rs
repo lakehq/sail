@@ -540,10 +540,11 @@ pub(crate) async fn commit_snapshot_operation(
             } else {
                 MetadataFileStyle::Versioned(base_codec)
             };
-            MetadataFileCommit::prepare(table_url, &metadata, next_version, style).map(Some)
+            MetadataFileCommit::prepare_update(table_url, &mut metadata, next_version, style)
+                .map(Some)
         }
         .await;
-        let prepared_metadata = match local_preparation {
+        let (prepared_metadata, expired) = match local_preparation {
             Ok(Some(prepared_metadata)) => prepared_metadata,
             Ok(None) => {
                 cleanup.cleanup().await;
@@ -613,6 +614,7 @@ pub(crate) async fn commit_snapshot_operation(
         }
         cleanup.disarm();
         prepared_metadata.write_hint(&store_context).await;
+        expired.delete(&store_context).await;
         return finish_expiration(
             ctx,
             table_url,

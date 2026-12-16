@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -15,8 +16,9 @@ use crate::io::StoreContext;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{MetadataLog, SnapshotLog, TableMetadata, TableUpdate};
 use crate::table::metadata_loader::{
-    MetadataFileCodec, encode_metadata_file, relative_metadata_location, table_metadata_location,
-    write_version_hint,
+    MetadataFileCodec, encode_metadata_file, load_metadata_file_bytes,
+    metadata_file_version_from_path, metadata_location_to_object_path, relative_metadata_location,
+    table_metadata_location, write_version_hint,
 };
 use crate::utils::metadata::metadata_files_for_version;
 
@@ -108,6 +110,97 @@ pub(crate) enum MetadataWriteOutcome {
     Conflict,
 }
 
+/// Only Sail-authored metadata is subject to client-side retention. REST catalogs
+/// apply updates and maintain their own log and files.
+#[derive(Default)]
+pub(crate) struct ExpiredMetadata {
+    table_uuid: Option<uuid::Uuid>,
+    files: Vec<(Path, i64)>,
+}
+
+impl ExpiredMetadata {
+    /// The candidate already includes its immediate predecessor. Always keep it,
+    /// even when the configured limit is zero or negative.
+    fn trim(table_url: &Url, metadata: &mut TableMetadata, version: i32) -> Result<Self> {
+        const MAX: &str = "write.metadata.previous-versions-max";
+        const DELETE: &str = "write.metadata.delete-after-commit.enabled";
+        if metadata.metadata_log.is_empty() {
+            return Ok(Self::default());
+        }
+        let limit = metadata
+            .properties
+            .get(MAX)
+            .map(|value| {
+                value.parse::<i32>().map_err(|_| {
+                    DataFusionError::Plan(format!("Invalid Iceberg {MAX} value: {value}"))
+                })
+            })
+            .transpose()?
+            .unwrap_or(100)
+            .max(1) as usize;
+        let count = metadata.metadata_log.len().saturating_sub(limit);
+        if count == 0 {
+            return Ok(Self::default());
+        }
+        if !metadata
+            .properties
+            .get(DELETE)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            metadata.metadata_log.drain(..count);
+            return Ok(Self::default());
+        }
+        // Distinct URI spellings can refer to the same retained object.
+        let retained = metadata.metadata_log[count..]
+            .iter()
+            .map(|entry| metadata_location_to_object_path(&entry.metadata_file))
+            .collect::<Result<HashSet<_>>>();
+        let files = metadata
+            .metadata_log
+            .drain(..count)
+            .filter_map(|entry| {
+                let location = &entry.metadata_file;
+                let url = crate::utils::parse_absolute_url(location)
+                    .or_else(|| crate::utils::file_url_from_absolute_path(location))?;
+                if !crate::physical_plan::write_location::same_store(&url, table_url)
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || metadata_file_version_from_path(location)? >= version
+                {
+                    return None;
+                }
+                let path = metadata_location_to_object_path(location).ok()?;
+                (!retained.as_ref().ok()?.contains(&path)).then_some((path, entry.timestamp_ms))
+            })
+            .collect();
+        Ok(Self {
+            table_uuid: metadata.table_uuid,
+            files,
+        })
+    }
+
+    /// Call only after publication, including any catalog pointer update, succeeds.
+    /// A stale log or an inaccessible file must not compromise the committed table.
+    pub(crate) async fn delete(self, store: &StoreContext) {
+        let Some(uuid) = self.table_uuid else { return };
+        for (path, timestamp_ms) in self.files {
+            let result: Result<()> = async {
+                let bytes = load_metadata_file_bytes(&store.base, path.as_ref()).await?;
+                let previous = TableMetadata::from_json(&bytes)
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                if previous.table_uuid == Some(uuid) && previous.last_updated_ms == timestamp_ms {
+                    store.base.delete(&path).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                log::warn!("Failed to clean up expired Iceberg metadata {path}: {error}");
+            }
+        }
+    }
+}
+
 /// A prepared metadata object. Catalog pointer publication remains the caller's responsibility.
 pub(crate) struct MetadataFileCommit {
     path: Path,
@@ -120,6 +213,17 @@ pub(crate) struct MetadataFileCommit {
 }
 
 impl MetadataFileCommit {
+    pub(crate) fn prepare_update(
+        table_url: &Url,
+        metadata: &mut TableMetadata,
+        version: i32,
+        style: MetadataFileStyle,
+    ) -> Result<(Self, ExpiredMetadata)> {
+        let expired = ExpiredMetadata::trim(table_url, metadata, version)?;
+        let publication = Self::prepare(table_url, metadata, version, style)?;
+        Ok((publication, expired))
+    }
+
     pub(crate) fn prepare(
         table_url: &Url,
         metadata: &TableMetadata,
@@ -183,6 +287,10 @@ impl MetadataFileCommit {
             style,
             version_hint,
         })
+    }
+
+    pub(crate) fn style(&self) -> MetadataFileStyle {
+        self.style
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -464,6 +572,80 @@ mod tests {
 
     use super::*;
     use crate::operations::replacement_test_support::{ReplacementFault, ReplacementStore};
+
+    #[test]
+    fn default_retention_logs_one_hundred_previous_versions_without_deleting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let url = Url::parse("memory:///table/")?;
+        let mut metadata = crate::operations::bootstrap::empty_table_metadata(
+            &url,
+            crate::spec::Schema::builder().build()?,
+            crate::spec::PartitionSpec::unpartitioned_spec(),
+            &[],
+        )?;
+        metadata.metadata_log = (1..=101)
+            .map(|n| MetadataLog {
+                timestamp_ms: n,
+                metadata_file: format!("memory:///table/metadata/v{n}.metadata.json"),
+            })
+            .collect();
+        let expired = ExpiredMetadata::trim(&url, &mut metadata, 102)?;
+        assert!(expired.files.is_empty());
+        assert_eq!(metadata.metadata_log.len(), 100);
+        assert_eq!(metadata.metadata_log[0].timestamp_ms, 2);
+        assert_eq!(metadata.metadata_log[99].timestamp_ms, 101);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_protects_retained_aliases_and_unrelated_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let table = Url::parse("memory://bucket/table/")?;
+        let base = Arc::new(crate::io::test_store::TestStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let store = StoreContext::new(base.clone(), &table)?;
+        let mut metadata = crate::operations::bootstrap::empty_table_metadata(
+            &table,
+            crate::spec::Schema::builder().build()?,
+            crate::spec::PartitionSpec::unpartitioned_spec(),
+            &[
+                ("write.metadata.previous-versions-max".into(), "1".into()),
+                (
+                    "write.metadata.delete-after-commit.enabled".into(),
+                    "true".into(),
+                ),
+            ],
+        )?;
+        let mut foreign = metadata.clone();
+        foreign.table_uuid = Some(uuid::Uuid::new_v4());
+        for n in 1..=5 {
+            let path = Path::from(format!("table/metadata/v{n}.metadata.json"));
+            let stored = if n == 1 { &foreign } else { &metadata };
+            base.put(&path, stored.to_json()?.into()).await?;
+        }
+        metadata.metadata_log = [
+            "memory://bucket/table/metadata/v1.metadata.json", // another table
+            "memory://other/table/metadata/v2.metadata.json",  // same key on a different store
+            "memory://bucket/table/metadata/v3.metadata.json", // expired
+            "memory://bucket/table/metadata/v4.metadata.json", // alias of the retained file
+            "memory://bucket/table/metadata/v5.metadata.json", // current version
+            "memory://bucket/table/./metadata/v4.metadata.json",
+        ]
+        .map(|location| MetadataLog {
+            metadata_file: location.to_string(),
+            timestamp_ms: metadata.last_updated_ms,
+        })
+        .to_vec();
+        ExpiredMetadata::trim(&table, &mut metadata, 5)?
+            .delete(&store)
+            .await;
+        assert_eq!(
+            *base.deletes.lock().map_err(|e| e.to_string())?,
+            vec![Path::from("table/metadata/v3.metadata.json")]
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     #[expect(clippy::expect_used)]

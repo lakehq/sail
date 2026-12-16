@@ -1461,9 +1461,14 @@ impl ExecutionPlan for IcebergCommitExec {
                     ),
                 )
                 .and_then(|()| {
-                    MetadataFileCommit::prepare(&table_url, &table_meta, next_version, style)
+                    MetadataFileCommit::prepare_update(
+                        &table_url,
+                        &mut table_meta,
+                        next_version,
+                        style,
+                    )
                 });
-                let prepared_metadata = match prepared_metadata {
+                let (prepared_metadata, expired) = match prepared_metadata {
                     Ok(metadata) => metadata,
                     Err(error) => {
                         prepared_snapshot.cleanup().await;
@@ -1531,6 +1536,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     }
                 }
 
+                expired.delete(&store_ctx).await;
                 return commit_output_batch(
                     schema,
                     &output,

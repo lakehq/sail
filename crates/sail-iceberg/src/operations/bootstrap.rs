@@ -14,8 +14,8 @@ use url::Url;
 use crate::io::StoreContext;
 use crate::operations::helpers::format_version_for_schema;
 use crate::operations::metadata_commit::{
-    BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
-    PreviousMetadataFile, previous_metadata_log_entry,
+    BaseMetadataCodec, ExpiredMetadata, MetadataFileCommit, MetadataFileStyle,
+    MetadataWriteOutcome, PreviousMetadataFile, previous_metadata_log_entry,
 };
 use crate::operations::{PreparedSnapshotCommit, SnapshotProducer, Transaction};
 use crate::physical_plan::commit::IcebergCommitInfo;
@@ -59,6 +59,7 @@ pub struct BootstrapResult {
 struct PreparedMetadataVersion {
     table_metadata: TableMetadata,
     publication: MetadataFileCommit,
+    expired: ExpiredMetadata,
 }
 
 fn initial_metadata_version(metadata_style: NewTableMetadataStyle) -> i32 {
@@ -70,7 +71,7 @@ fn initial_metadata_version(metadata_style: NewTableMetadataStyle) -> i32 {
 
 fn prepare_metadata_version(
     table_url: &Url,
-    table_metadata: TableMetadata,
+    mut table_metadata: TableMetadata,
     version: i32,
     metadata_style: NewTableMetadataStyle,
     base_codec: BaseMetadataCodec,
@@ -79,10 +80,12 @@ fn prepare_metadata_version(
         NewTableMetadataStyle::Hadoop => MetadataFileStyle::Versioned(base_codec),
         NewTableMetadataStyle::Uuid => MetadataFileStyle::Unique,
     };
-    let publication = MetadataFileCommit::prepare(table_url, &table_metadata, version, style)?;
+    let (publication, expired) =
+        MetadataFileCommit::prepare_update(table_url, &mut table_metadata, version, style)?;
     Ok(PreparedMetadataVersion {
         table_metadata,
         publication,
+        expired,
     })
 }
 
@@ -94,6 +97,7 @@ async fn publish_metadata_version(
     let PreparedMetadataVersion {
         table_metadata,
         publication,
+        expired,
     } = prepared;
     let conflict = || {
         DataFusionError::Plan(
@@ -131,6 +135,10 @@ async fn publish_metadata_version(
         }
     }
     publication.write_hint(store_ctx).await;
+    // Unique bootstrap files are staged for a later catalog operation.
+    if matches!(publication.style(), MetadataFileStyle::Versioned(_)) {
+        expired.delete(store_ctx).await;
+    }
 
     Ok(BootstrapResult {
         table_metadata,

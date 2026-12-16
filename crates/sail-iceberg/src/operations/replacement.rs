@@ -480,9 +480,9 @@ pub(crate) async fn commit_replacement(
         .as_deref()
         .and_then(metadata_file_version_from_path)
         .map_or(1, |version| version + 1);
-    let publication = MetadataFileCommit::prepare(
+    let (publication, expired) = MetadataFileCommit::prepare_update(
         table_url,
-        &metadata,
+        &mut metadata,
         version,
         MetadataFileStyle::Versioned(replacement.base_codec),
     )?;
@@ -497,12 +497,13 @@ pub(crate) async fn commit_replacement(
         .push(("metadata_location".into(), publication.location().into()));
     let manager = context.extension::<CatalogManager>()?;
     let table_url = table_url.clone();
-    let store = store.clone();
+    let commit_store = store.clone();
     let base = replacement.base_metadata_file;
     manager
         .publish_table_replacement(
             catalog,
             Box::pin(async move {
+                let store = commit_store;
                 validate_base(&store, &table_url, base.as_deref()).await?;
                 match publication.replacement_version_exists(&store).await {
                     Ok(false) => {}
@@ -536,7 +537,9 @@ pub(crate) async fn commit_replacement(
             }),
         )
         .await
-        .map_err(replacement_catalog_error)
+        .map_err(replacement_catalog_error)?;
+    expired.delete(store).await;
+    Ok(())
 }
 
 async fn commit_metadata_location_cas_replacement(
@@ -600,8 +603,12 @@ async fn commit_metadata_location_cas_replacement(
         .as_deref()
         .map(|location| metadata_file_version_from_path(location).map_or(1, |v| v + 1))
         .unwrap_or(0);
-    let publication =
-        MetadataFileCommit::prepare(table_url, &metadata, version, MetadataFileStyle::Unique)?;
+    let (publication, expired) = MetadataFileCommit::prepare_update(
+        table_url,
+        &mut metadata,
+        version,
+        MetadataFileStyle::Unique,
+    )?;
     match publication.write(store).await {
         Ok(MetadataWriteOutcome::Written) => {}
         Ok(MetadataWriteOutcome::Conflict) => {
@@ -642,6 +649,7 @@ async fn commit_metadata_location_cas_replacement(
     match result {
         Ok(()) => {
             snapshot.commit_succeeded();
+            expired.delete(store).await;
             Ok(())
         }
         Err(error) => {
@@ -1408,9 +1416,9 @@ pub(crate) async fn commit_empty_replacement(
                 .as_deref()
                 .map(|location| metadata_file_version_from_path(location).map_or(1, |v| v + 1))
                 .unwrap_or(0);
-            let publication = MetadataFileCommit::prepare(
+            let (publication, expired) = MetadataFileCommit::prepare_update(
                 &table_url,
-                &metadata,
+                &mut metadata,
                 version,
                 MetadataFileStyle::Unique,
             )?;
@@ -1455,7 +1463,10 @@ pub(crate) async fn commit_empty_replacement(
                 }
             };
             match result {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    expired.delete(&store).await;
+                    Ok(())
+                }
                 Err(error) => {
                     if replacing_existing && is_definitely_unpublished_catalog_error(&error) {
                         let _ = publication.delete(&store).await;

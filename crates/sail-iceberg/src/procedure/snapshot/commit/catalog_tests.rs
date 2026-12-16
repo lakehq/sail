@@ -918,6 +918,86 @@ async fn unique_metadata_and_manifests_follow_definite_cas_outcomes() {
 }
 
 #[tokio::test]
+async fn metadata_retention_requires_acknowledged_pointer_publication() -> Result<()> {
+    for (fault, fail_delete) in [
+        (CasFault::None, false),
+        (CasFault::None, true),
+        (CasFault::Conflicts(MAX_PROCEDURE_COMMIT_RETRIES), false),
+        (CasFault::LostAck, false),
+    ] {
+        let (store, catalog, ctx, url, context) = fixture(fault, None).await;
+        let base = Path::from("table/metadata/v1.metadata.json");
+        let previous = Path::from("table/archive/00000-old.metadata.json");
+        if fail_delete {
+            store
+                .delete_failures
+                .lock()
+                .expect("failures")
+                .insert(previous.clone(), 1);
+        }
+        let bytes = store.inner.get(&base).await?.bytes().await?;
+        store.inner.put(&previous, bytes.clone().into()).await?;
+        let mut metadata = TableMetadata::from_json(&bytes).expect("metadata");
+        metadata.metadata_log.push(crate::spec::MetadataLog {
+            metadata_file: url
+                .join("archive/00000-old.metadata.json")
+                .expect("URL")
+                .into(),
+            timestamp_ms: metadata.last_updated_ms,
+        });
+        metadata.last_updated_ms += 1;
+        metadata.properties.extend([
+            ("write.metadata.previous-versions-max".into(), "1".into()),
+            (
+                "write.metadata.delete-after-commit.enabled".into(),
+                "true".into(),
+            ),
+        ]);
+        let base_bytes = metadata.to_json().expect("metadata");
+        store.inner.put(&base, base_bytes.clone().into()).await?;
+        let result = commit_snapshot_operation(
+            &ctx,
+            &url,
+            &[],
+            Some(&context),
+            operation(),
+            output_schema(),
+        )
+        .await;
+
+        let confirmed = matches!(fault, CasFault::None);
+        assert_eq!(result.is_ok(), confirmed);
+        let pointer = catalog.pointer.lock().expect("pointer").clone();
+        let published = !matches!(fault, CasFault::Conflicts(_));
+        assert_eq!(pointer.contains("00002-"), published);
+        assert_eq!(store.inner.get(&base).await?.bytes().await?, base_bytes);
+        assert_eq!(
+            store.deletes.lock().expect("deletes").contains(&previous),
+            confirmed
+        );
+        if confirmed && !fail_delete {
+            assert!(store.inner.head(&previous).await.is_err());
+        } else {
+            assert_eq!(store.inner.get(&previous).await?.bytes().await?, bytes);
+        }
+        if published {
+            let path = crate::table::metadata_loader::metadata_location_to_object_path(&pointer)?;
+            let bytes = store.inner.get(&path).await?.bytes().await?;
+            let committed = TableMetadata::from_json(&bytes).expect("metadata");
+            assert_eq!(committed.metadata_log.len(), 1);
+            assert_eq!(
+                committed.metadata_log[0].metadata_file,
+                url.join("metadata/v1.metadata.json")
+                    .expect("base")
+                    .as_str()
+            );
+        }
+        assert_pointer_is_readable(&store, &catalog, &url).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_cas_outcome_preserves_published_metadata_and_manifests() {
     let (store, catalog, ctx, url, context) = fixture(CasFault::LostAck, None).await;
     let error = commit_snapshot_operation(
