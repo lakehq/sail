@@ -933,7 +933,6 @@ impl DeltaWriterExec {
                             logical_cdc_schema.as_ref(),
                             kernel_mode,
                             timezone.as_ref().map(|tz| tz.as_str()),
-                            &partition_columns,
                         )?;
                         change_writer
                             .write(&change)
@@ -982,7 +981,6 @@ impl DeltaWriterExec {
                     logical_schema_for_mapping.as_ref(),
                     kernel_mode,
                     timezone.as_ref().map(|tz| tz.as_str()),
-                    &partition_columns,
                 )?;
 
                 writer
@@ -1365,7 +1363,6 @@ impl DeltaWriterExec {
         logical_schema: Option<&SchemaRef>,
         column_mapping_mode: ColumnMappingMode,
         timezone: Option<&str>,
-        partition_columns: &[String],
     ) -> Result<RecordBatch> {
         let batch_schema = batch.schema();
         if column_mapping_mode != ColumnMappingMode::None {
@@ -1383,27 +1380,7 @@ impl DeltaWriterExec {
             }
         }
 
-        let has_non_null_string_partition = !partition_columns.is_empty()
-            && final_schema.fields().iter().enumerate().any(|(i, field)| {
-                if field.is_nullable() {
-                    return false;
-                }
-                let name = logical_schema
-                    .and_then(|s| s.fields().get(i))
-                    .map(|f| f.name().as_str())
-                    .unwrap_or_else(|| field.name().as_str());
-                partition_columns
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(name))
-                    && matches!(
-                        field.data_type(),
-                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                    )
-            });
-
-        // If schemas are identical and no NOT NULL string partition check is needed, skip adaptation
-        if !has_non_null_string_partition
-            && batch_schema.as_ref() == final_schema.as_ref()
+        if batch_schema.as_ref() == final_schema.as_ref()
             && batch
                 .columns()
                 .iter()
@@ -1533,55 +1510,9 @@ impl DeltaWriterExec {
             }
         }
 
-        // Reject empty string partition values on NOT NULL string partition columns: Delta/Hive
-        // partition serialization normalizes `""` to `NULL` in `Add.partition_values`. Do not
-        // rewrite nullable partition arrays in-place here because upstream `SortExec` groups `""`
-        // and `NULL` separately before `DeltaWriterExec`.
-        if has_non_null_string_partition {
-            for (index, final_field) in final_schema.fields().iter().enumerate() {
-                if final_field.is_nullable() {
-                    continue;
-                }
-                let name = logical_schema
-                    .and_then(|s| s.fields().get(index))
-                    .map(|f| f.name().as_str())
-                    .unwrap_or_else(|| final_field.name().as_str());
-                if !partition_columns
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(name))
-                {
-                    continue;
-                }
-                if array_contains_empty_string(&adapted_columns[index]) {
-                    return Err(DataFusionError::Execution(format!(
-                        "[DELTA_NOT_NULL_CONSTRAINT_VIOLATED] NOT NULL constraint violated for column: {name}"
-                    )));
-                }
-            }
-        }
-
         // Create new RecordBatch with adapted columns
         RecordBatch::try_new(final_schema.clone(), adapted_columns)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-    }
-}
-
-fn array_contains_empty_string(array: &ArrayRef) -> bool {
-    use datafusion::arrow::array::{LargeStringArray, StringArray, StringViewArray};
-    match array.data_type() {
-        DataType::Utf8 => array
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
-        DataType::LargeUtf8 => array
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
-        DataType::Utf8View => array
-            .as_any()
-            .downcast_ref::<StringViewArray>()
-            .is_some_and(|arr| arr.iter().any(|v| v == Some(""))),
-        _ => false,
     }
 }
 
@@ -1783,7 +1714,6 @@ mod tests {
             Some(&logical_schema),
             ColumnMappingMode::Name,
             None,
-            &[],
         )?;
         let details = adapted
             .column(0)

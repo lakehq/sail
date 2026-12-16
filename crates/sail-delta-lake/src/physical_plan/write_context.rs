@@ -20,6 +20,7 @@ use crate::lake_source::{DeltaTableDefinitionInput, build_delta_table_definition
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::schema::manager::{
     protocol_for_implicit_metadata_update, strip_implicit_write_column_feature_metadata,
+    validate_partition_column_type,
 };
 use crate::schema::{
     add_type_widening_metadata, collect_type_changes, column_mapping_mode, evolve_schema,
@@ -144,6 +145,12 @@ impl DeltaWriteContext {
             return plan_err!(
                 "[DELTA_NON_PARTITION_COLUMN_ABSENT.ALL_PARTITION_COLUMNS] Data written into Delta needs to contain at least one non-partitioned column."
             );
+        }
+        for name in partitions {
+            if let Some(field) = schema.field(name) {
+                validate_partition_column_type(field)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            }
         }
         crate::transaction::clustering::validate_clustering_write_target(
             read_snapshot.map(|snapshot| snapshot.protocol()),

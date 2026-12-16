@@ -79,6 +79,7 @@ pub(crate) fn partition_ranges(
             push_partition_range(
                 &mut partitions,
                 values,
+                logical_partition_columns,
                 physical_partition_columns,
                 &partition_indices,
                 start,
@@ -91,6 +92,7 @@ pub(crate) fn partition_ranges(
     push_partition_range(
         &mut partitions,
         values,
+        logical_partition_columns,
         physical_partition_columns,
         &partition_indices,
         start,
@@ -106,6 +108,7 @@ pub(crate) fn partition_ranges(
 fn push_partition_range(
     out: &mut Vec<PartitionRange>,
     values: &RecordBatch,
+    logical_partition_columns: &[String],
     physical_partition_columns: &[String],
     partition_indices: &[usize],
     start: usize,
@@ -119,13 +122,14 @@ fn push_partition_range(
     // Extract partition key values from the first row in the range.
     let partition_key_iter = partition_indices
         .iter()
-        .map(|&idx| {
+        .zip(logical_partition_columns)
+        .map(|(&idx, name)| {
             let col = values.column(idx);
             let value = ScalarValue::from_array(col.as_ref(), start)
                 .ok_or_else(|| DeltaTableError::generic("failed to parse partition value"))?;
             // Delta readers recover binary partitions from the UTF-8 bytes of the log
             // string. Leave escaping to JSON so these bytes match the Parquet column.
-            match value {
+            let value = match value {
                 ScalarValue::Binary(Some(bytes))
                 | ScalarValue::LargeBinary(Some(bytes))
                 | ScalarValue::BinaryView(Some(bytes))
@@ -133,9 +137,16 @@ fn push_partition_range(
                     .map(|value| ScalarValue::Utf8(Some(value)))
                     .map_err(|_| {
                         DeltaTableError::schema("Binary partition values must be valid UTF-8")
-                    }),
-                other => Ok(other),
+                    })?,
+                other => other,
+            };
+            // Empty partition values become null in the log even if omitted from Parquet.
+            if !values.schema_ref().field(idx).is_nullable() && value.serialize().is_empty() {
+                return Err(DeltaTableError::schema(format!(
+                    "[DELTA_NOT_NULL_CONSTRAINT_VIOLATED] NOT NULL constraint violated for column: {name}"
+                )));
             }
+            Ok(value)
         })
         .collect::<Result<Vec<_>, _>>()?;
 

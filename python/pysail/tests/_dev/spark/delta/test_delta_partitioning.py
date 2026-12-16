@@ -417,11 +417,18 @@ def test_materialization_requires_a_non_partition_column(spark, tmp_path, proper
     assert _tree(path) == {}
 
 
-def test_append_inherits_partition_only_schema(spark, tmp_path):
-    path = tmp_path / "partition_only"
-    # An external table can already have a partition-only schema.
+@pytest.mark.parametrize(
+    ("schema", "row", "error"),
+    [
+        ("p INT", (1,), "DELTA_NON_PARTITION_COLUMN_ABSENT"),
+        ("id INT, p ARRAY<INT>", (1, [2]), "INVALID_PARTITION_COLUMN_DATA_TYPE"),
+    ],
+)
+def test_append_inherits_invalid_partitions(spark, tmp_path, schema, row, error):
+    path = tmp_path / "invalid_partitions"
+    # Existing tables can supply partition columns without a new partition declaration.
     spark.sql(
-        f"CREATE TABLE delta.`{path}` (p INT) USING DELTA TBLPROPERTIES ('delta.writeChecksumFile.enabled'='false')"
+        f"CREATE TABLE delta.`{path}` ({schema}) USING DELTA TBLPROPERTIES ('delta.writeChecksumFile.enabled'='false')"
     ).collect()
     commit = path / "_delta_log" / "00000000000000000000.json"
     actions = [json.loads(line) for line in commit.read_text().splitlines()]
@@ -430,6 +437,35 @@ def test_append_inherits_partition_only_schema(spark, tmp_path):
     commit.write_text("".join(json.dumps(action) + "\n" for action in actions))
 
     before = _tree(path)
-    with pytest.raises(PySparkException, match="DELTA_NON_PARTITION_COLUMN_ABSENT"):
-        spark.createDataFrame([(1,)], "p INT").write.format("delta").mode("append").save(str(path))
+    with pytest.raises(PySparkException, match=error):
+        spark.createDataFrame([row], schema).write.format("delta").mode("append").save(str(path))
     assert _tree(path) == before
+
+
+@pytest.mark.parametrize("data_type", ["STRUCT<a: INT>", "ARRAY<INT>", "MAP<INT, INT>"])
+def test_materialized_partition_requires_a_primitive_type(spark, tmp_path, data_type):
+    path = tmp_path / "nested_partition"
+    with pytest.raises(PySparkException, match="INVALID_PARTITION_COLUMN_DATA_TYPE"):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` (id INT, p {data_type}) USING DELTA PARTITIONED BY (p) "
+            "TBLPROPERTIES ('delta.enableMaterializePartitionColumnsFeature'='true')"
+        ).collect()
+    assert _tree(path) == {}
+
+
+@pytest.mark.parametrize("feature", ["false", "true"])
+@pytest.mark.parametrize(("data_type", "value"), [("BINARY", b"a"), ("STRING", "a")])
+def test_empty_partition_respects_not_null(spark, tmp_path, feature, data_type, value):
+    path = tmp_path / "required_partition"
+    table = f"delta.`{path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, p {data_type} NOT NULL) USING DELTA PARTITIONED BY (p) "
+        "TBLPROPERTIES ('delta.columnMapping.mode'='name', 'delta.writePartitionColumnsToParquet'='false', "
+        f"'delta.enableMaterializePartitionColumnsFeature'='{feature}')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, CAST('a' AS {data_type}))").collect()  # noqa: S608
+    before = _tree(path)
+    with pytest.raises(PySparkException, match=r"DELTA_NOT_NULL_CONSTRAINT_VIOLATED.*column: p"):
+        spark.sql(f"INSERT INTO {table} VALUES (2, CAST('' AS {data_type}))").collect()  # noqa: S608
+    assert _tree(path) == before
+    assert spark.read.format("delta").load(str(path)).collect() == [(1, value)]
