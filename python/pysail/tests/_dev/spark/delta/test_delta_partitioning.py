@@ -8,10 +8,11 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 from pandas.testing import assert_frame_equal
+from pyspark.errors import PySparkException
 from pyspark.sql.functions import lit
 from pyspark.sql.types import Row
 
-from pysail.tests._dev.spark.delta.utils import _active_files, _effective
+from pysail.tests._dev.spark.delta.utils import _active_files, _effective, _tree
 
 
 @pytest.fixture(scope="module")
@@ -369,3 +370,32 @@ def test_partition_values_from_log_override_parquet(spark, tmp_path):
     for replay in ("false", "true"):
         reopened = spark.read.format("delta").option("metadataAsDataRead", replay).load(str(path))
         assert reopened.where("part IS NULL").collect() == [(1, None)]
+
+
+@pytest.mark.parametrize("feature", [False, True])
+def test_binary_partition_values_match_log_and_parquet(spark, tmp_path, feature):
+    path = tmp_path / "binary_partitions"
+    source = [(1, b"ab"), (2, b"\x01\x02"), (3, "café".encode()), (4, rb"\u0061"), (5, b"")]
+    schema = "id INT, part BINARY"
+    writer = spark.createDataFrame(source, schema).write.format("delta").partitionBy("part")
+    writer.option("delta.writePartitionColumnsToParquet", "false").option(
+        "delta.enableMaterializePartitionColumnsFeature", feature
+    ).save(str(path))
+
+    expected = [(i, part or None) for i, part in source]
+    files = _active_files(path)
+    for add in files:
+        (row,) = pq.ParquetFile(path / unquote(add.path)).read().to_pylist()
+        part = expected[row["id"] - 1][1]
+        assert ("part" in row) == feature
+        if feature:
+            assert row["part"] == part
+        assert add.partitionValues == {"part": part.decode() if part is not None else None}
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == expected
+
+    # A lossy UTF-8 replacement would make the log disagree with the Parquet bytes.
+    before = _tree(path)
+    invalid = spark.createDataFrame([(6, b"\xff")], schema)
+    with pytest.raises(PySparkException, match="UTF-8"):
+        invalid.write.format("delta").mode("append").save(str(path))
+    assert _tree(path) == before

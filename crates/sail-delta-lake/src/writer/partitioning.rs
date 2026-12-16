@@ -121,8 +121,21 @@ fn push_partition_range(
         .iter()
         .map(|&idx| {
             let col = values.column(idx);
-            ScalarValue::from_array(col.as_ref(), start)
-                .ok_or_else(|| DeltaTableError::generic("failed to parse partition value"))
+            let value = ScalarValue::from_array(col.as_ref(), start)
+                .ok_or_else(|| DeltaTableError::generic("failed to parse partition value"))?;
+            // Delta readers recover binary partitions from the UTF-8 bytes of the log
+            // string. Leave escaping to JSON so these bytes match the Parquet column.
+            match value {
+                ScalarValue::Binary(Some(bytes))
+                | ScalarValue::LargeBinary(Some(bytes))
+                | ScalarValue::BinaryView(Some(bytes))
+                | ScalarValue::FixedSizeBinary(_, Some(bytes)) => String::from_utf8(bytes)
+                    .map(|value| ScalarValue::Utf8(Some(value)))
+                    .map_err(|_| {
+                        DeltaTableError::schema("Binary partition values must be valid UTF-8")
+                    }),
+                other => Ok(other),
+            }
         })
         .collect::<Result<Vec<_>, _>>()?;
 
