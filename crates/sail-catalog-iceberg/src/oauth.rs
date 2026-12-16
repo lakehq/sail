@@ -741,6 +741,33 @@ mod tests {
             Some(expected_jwt.clone())
         );
         assert_eq!(credentials.retrieve().await.unwrap(), Some(expected_jwt));
+
+        // An already-expired JWT must not be served from cache on the next retrieve,
+        // confirming that `jwt_expiry` parses the `exp` claim instead of returning `None`.
+        let expired_counter = Arc::new(AtomicUsize::new(0));
+        let expired_counter_clone = expired_counter.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/expired-jwt"))
+            .respond_with(move |_req: &Request| {
+                let n = expired_counter_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                let expired_jwt = make_jwt(now_secs.saturating_sub(10 + n as u64));
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": expired_jwt,
+                    "token_type": "Bearer"
+                }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let expired_credentials = OAuthCatalogCredentials::try_new(test_options(format!(
+            "{}/v1/oauth/expired-jwt",
+            server.uri()
+        )))
+        .unwrap();
+        let first = expired_credentials.retrieve().await.unwrap().unwrap();
+        let second = expired_credentials.retrieve().await.unwrap().unwrap();
+        assert_ne!(first, second);
     }
 
     #[tokio::test]

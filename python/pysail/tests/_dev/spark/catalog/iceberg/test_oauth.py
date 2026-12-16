@@ -569,7 +569,10 @@ def test_iceberg_oauth_no_redirect_and_secret_redaction(
                 spark = sessions.create()
                 with pytest.raises(Exception) as exc:  # noqa: PT011
                     spark.sql("SHOW NAMESPACES IN sail").collect()
-                assert secret not in str(exc.value)
+                msg = str(exc.value)
+                assert "307" in msg
+                assert secret not in msg
+            assert len(redirect_oauth.requests) == 1
             assert trap_hits == []
         finally:
             redirect_oauth.close()
