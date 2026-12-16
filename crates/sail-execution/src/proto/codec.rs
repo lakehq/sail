@@ -262,6 +262,7 @@ use sail_function::scalar::math::uniform::Uniform;
 use sail_function::scalar::math::utils::partition_random::PartitionSeed;
 use sail_function::scalar::misc::aes::{AESDecrypt, AESEncrypt, TryAESDecrypt, TryAESEncrypt};
 use sail_function::scalar::misc::hll_sketch::{HllSketchEstimate, HllUnion};
+use sail_function::scalar::misc::hmac::Hmac;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use sail_function::scalar::misc::theta_sketch::{
@@ -5079,6 +5080,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_xxhash64" | "xxhash64" => Ok(Arc::new(ScalarUDF::from(SparkXxhash64::new()))),
             "hll_sketch_estimate" => Ok(Arc::new(ScalarUDF::from(HllSketchEstimate::new()))),
             "hll_union" => Ok(Arc::new(ScalarUDF::from(HllUnion::new()))),
+            "hmac" => Ok(Arc::new(ScalarUDF::from(Hmac::new()))),
             "input_file_block_length" => {
                 Ok(Arc::new(ScalarUDF::from(InputFileBlockLengthFunc::new())))
             }
@@ -5349,6 +5351,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<TryToBinary>()
             || node_inner.is::<HllSketchEstimate>()
             || node_inner.is::<HllUnion>()
+            || node_inner.is::<Hmac>()
             || node_inner.is::<InputFileBlockLengthFunc>()
             || node_inner.is::<InputFileBlockStartFunc>()
             || node_inner.is::<InputFileNameFunc>()
@@ -10407,6 +10410,14 @@ mod tests {
         let decoded = round_trip_udf(ScalarUDF::from(CorrelationCast::new()))?;
         downcast_udf::<CorrelationCast>(&decoded, "CorrelationCast")?;
         assert_eq!(decoded.name(), "correlation_cast");
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_hmac_udf() -> Result<()> {
+        let decoded = round_trip_udf(ScalarUDF::from(Hmac::new()))?;
+        downcast_udf::<Hmac>(&decoded, "Hmac")?;
+        assert_eq!(decoded.name(), "hmac");
         Ok(())
     }
 
