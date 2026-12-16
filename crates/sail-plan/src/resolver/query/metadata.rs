@@ -359,7 +359,10 @@ impl PlanResolver<'_> {
 }
 
 /// Visit expressions in this scope, without entering subqueries.
-pub(super) fn visit_expression(expr: &spec::Expr, visit: &mut impl FnMut(&spec::Expr)) {
+pub(in crate::resolver) fn visit_expression(
+    expr: &spec::Expr,
+    visit: &mut impl FnMut(&spec::Expr),
+) {
     use spec::Expr;
     visit(expr);
     let mut child = |expr: &spec::Expr| visit_expression(expr, visit);

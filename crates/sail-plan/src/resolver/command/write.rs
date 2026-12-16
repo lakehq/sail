@@ -68,7 +68,7 @@ use crate::shared_cte::exists_in_plan_or_cte_definitions;
 struct ExistingTableWrite<'a> {
     existing: &'a TableInfo,
     table: &'a spec::ObjectName,
-    mode: &'a WriteMode,
+    mode: &'a mut WriteMode,
     column_match: WriteColumnMatch,
     has_table_properties: bool,
 }
@@ -77,7 +77,7 @@ struct ConcurrentCreateContext<'a> {
     manager: &'a CatalogManager,
     catalog_table: &'a [String],
     table: &'a spec::ObjectName,
-    mode: &'a WriteMode,
+    mode: &'a mut WriteMode,
     allow_lake_relation: bool,
     column_match: WriteColumnMatch,
     has_table_properties: bool,
@@ -847,10 +847,6 @@ impl PlanResolver<'_> {
                     )));
                 }
 
-                if let Some(info) = info {
-                    self.resolve_replace_on(&mut mode, input.schema(), &column_match, info, state)
-                        .await?;
-                }
                 // Compute the schema for conditional truncation before potentially consuming info
                 let schema_for_cond = if matches!(mode, WriteMode::TruncateIf { .. }) {
                     info.as_ref().map(|i| i.schema())
@@ -1004,7 +1000,7 @@ impl PlanResolver<'_> {
                             ExistingTableWrite {
                                 existing: info,
                                 table: &table,
-                                mode: &mode,
+                                mode: &mut mode,
                                 column_match,
                                 has_table_properties: !table_properties.is_empty(),
                             },
@@ -1319,7 +1315,7 @@ impl PlanResolver<'_> {
                                             manager: &manager,
                                             catalog_table: &catalog_table,
                                             table: &table,
-                                            mode: &mode,
+                                            mode: &mut mode,
                                             allow_lake_relation,
                                             column_match: column_match.clone(),
                                             has_table_properties,
@@ -1480,7 +1476,7 @@ impl PlanResolver<'_> {
                                                     manager: &manager,
                                                     catalog_table: &catalog_table,
                                                     table: &table,
-                                                    mode: &mode,
+                                                    mode: &mut mode,
                                                     allow_lake_relation,
                                                     column_match: column_match.clone(),
                                                     has_table_properties,
@@ -1985,6 +1981,8 @@ impl PlanResolver<'_> {
             sink_info.sql_insert,
             delta_merge_schema,
         )?;
+        self.resolve_replace_on(mode, input.schema(), &column_match, existing, state)
+            .await?;
         input = self.align_replace_matching_columns(
             input,
             mode,

@@ -4,15 +4,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::DataType;
-use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder};
+use sail_common::spec;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::logical_expr::ExprWithSource;
 
 use super::write::{ReplaceOn, TableInfo, WriteColumnMatch, WriteMode};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::data_type::is_orderable_field;
+use crate::resolver::expression::attribute::FieldResolution;
+use crate::resolver::expression::is_comparison;
+use crate::resolver::query::visit_expression;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -53,6 +58,8 @@ impl PlanResolver<'_> {
             );
             fields.push((target_alias.clone(), Arc::new(field.with_name(id))));
         }
+        let target_schema = Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?);
+        let mut fields = Vec::new();
         let mut originals = Vec::new();
         for (index, (qualifier, field)) in source.iter().enumerate() {
             let assigned = match column_match {
@@ -90,7 +97,29 @@ impl PlanResolver<'_> {
                 Arc::new(field.as_ref().clone().with_name(id)),
             ));
         }
-        let schema = Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?);
+        let source_schema = Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?);
+        // Delta checks each side independently. A qualified column on one side
+        // must not shadow a nested field on the other.
+        let mut ambiguous = None;
+        visit_expression(&condition.expr, &mut |expr| {
+            if let spec::Expr::UnresolvedAttribute { name, .. } = expr
+                && name.parts().len() > 1
+                && [&source_schema, &target_schema].iter().all(|schema| {
+                    matches!(
+                        self.resolve_field_or_nested_field(name, None, schema, state, false),
+                        Ok(FieldResolution::Resolved(..))
+                    )
+                })
+            {
+                ambiguous = Some(name.clone());
+            }
+        });
+        if let Some(name) = ambiguous {
+            return Err(PlanError::analysis(format!(
+                "[DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION] ambiguous attribute: {name:?}"
+            )));
+        }
+        let schema = Arc::new(target_schema.join(&source_schema)?);
         let expr = self
             .resolve_expression(condition.expr.clone(), &schema, state)
             .await
@@ -127,6 +156,26 @@ impl PlanResolver<'_> {
         })? {
             return Err(PlanError::analysis(
                 "REPLACE ON does not support aggregates, windows or subqueries in its condition",
+            ));
+        }
+        if expr.exists(|node| {
+            if !matches!(node, Expr::BinaryExpr(binary) if is_comparison(binary.op))
+                && !matches!(node, Expr::InList(_) | Expr::Between(_))
+            {
+                return Ok(false);
+            }
+            let result = node.apply_children(|operand| {
+                let (_, field) = operand.to_field(&schema)?;
+                Ok(if is_orderable_field(&field) {
+                    TreeNodeRecursion::Continue
+                } else {
+                    TreeNodeRecursion::Stop
+                })
+            })?;
+            Ok(result == TreeNodeRecursion::Stop)
+        })? {
+            return Err(PlanError::analysis(
+                "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] REPLACE ON cannot compare non-orderable values",
             ));
         }
         if expr.get_type(&schema)? != DataType::Boolean {

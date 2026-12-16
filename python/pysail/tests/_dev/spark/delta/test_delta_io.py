@@ -1477,6 +1477,62 @@ def test_delta_io_replace_on_pre_assignment_values(spark, tmp_path, api):
     assert result.orderBy("v").collect() == [(1, 2), (1, 10)]
 
 
+@pytest.mark.parametrize("column", ["s", "t"])
+def test_delta_io_replace_on_ambiguous_nested_field(spark, tmp_path, column):
+    path = tmp_path / "ambiguous_nested"
+    # The same reference can name a qualified column on one side and a struct field on the other.
+    spark.sql(f"SELECT 1 AS k, named_struct('k', 2) AS {column}").write.format("delta").save(str(path))
+    before = _delta_commits(path)
+    files = get_data_files(str(path))
+    incoming = spark.sql(f"SELECT 1 AS k, named_struct('k', 3) AS {column}").alias("s")
+    with pytest.raises(Exception, match="DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION"):
+        incoming.write.format("delta").mode("overwrite").options(targetAlias="t", replaceOn="t.k = s.k").save(str(path))
+    assert _delta_commits(path) == before
+    assert get_data_files(str(path)) == files
+
+
+def test_delta_io_replace_on_map_comparison(spark, tmp_path):
+    path = tmp_path / "map_comparison"
+    spark.sql("SELECT map(1, 1) AS k, 10 AS v").write.format("delta").save(str(path))
+    before = _delta_commits(path)
+    files = get_data_files(str(path))
+    incoming = spark.sql("SELECT map(1, 1) AS k, 20 AS v").alias("s")
+    for condition in ["t.k = s.k", "t.k <=> s.k", "t.k IN (s.k)", "t.k BETWEEN s.k AND s.k"]:
+        with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.INVALID_ORDERING_TYPE"):
+            incoming.write.format("delta").mode("overwrite").options(targetAlias="t", replaceOn=condition).save(
+                str(path)
+            )
+        assert _delta_commits(path) == before
+        assert get_data_files(str(path)) == files
+    incoming.write.format("delta").mode("overwrite").options(targetAlias="t", replaceOn="t.k[1] = s.k[1]").save(
+        str(path)
+    )
+    assert spark.read.format("delta").load(str(path)).collect() == [({1: 1}, 20)]
+
+
+@pytest.mark.parametrize("api", ["save", "saveAsTable"])
+def test_delta_io_replace_on_incompatible_schema(spark, tmp_path, api):
+    path = tmp_path / "incompatible_schema"
+    table = "replace_on_incompatible_schema"
+    spark.sql(f"CREATE TABLE {table} (k INT) USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'")
+    try:
+        before = _delta_commits(path)
+        writer = (
+            spark.sql("SELECT '1' AS k")
+            .alias("s")
+            .write.format("delta")
+            .mode("overwrite")
+            .options(targetAlias="t", replaceOn="k = s.k")
+        )
+        write, destination = (writer.save, str(path)) if api == "save" else (writer.saveAsTable, table)
+        # Delta validates the incoming schema before checking predicate ambiguity.
+        with pytest.raises(Exception, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+            write(destination)
+        assert _delta_commits(path) == before
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_delta_io_replace_on_nested_source_names(spark, tmp_path):
     path = tmp_path / "nested_source"
     target = f"delta.`{escape_sql_identifier(str(path))}`"
