@@ -10,9 +10,9 @@ use chumsky::{IterParser, Parser};
 use crate::ast::data_type::DataType;
 use crate::ast::expression::{Expr, IntervalLiteral, OrderByExpr};
 use crate::ast::identifier::{Ident, ObjectName, QualifiedWildcard};
-use crate::ast::operator::{Comma, Semicolon};
+use crate::ast::operator::Semicolon;
 use crate::ast::query::{NamedExpr, Query, TableWithJoins};
-use crate::ast::statement::Statement;
+use crate::ast::statement::{Statement, TableWriteOrderList};
 use crate::options::ParserOptions;
 use crate::span::TokenSpan;
 use crate::token::{Token, TokenLabel};
@@ -139,10 +139,10 @@ where
     E: ParserExtra<'a, I> + 'a,
     E::Error: LabelError<'a, I, TokenLabel>,
 {
-    OrderByExpr::parser(expression(options), options)
-        .separated_by(Comma::parser((), options))
-        .at_least(1)
-        .collect()
+    TableWriteOrderList::parser(expression(options), options).map(|list| match list {
+        TableWriteOrderList::Delimited { columns, .. }
+        | TableWriteOrderList::NotDelimited { columns } => columns.into_items().collect(),
+    })
 }
 
 fn interval_literal<'a, I, E>(

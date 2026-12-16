@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use datafusion_common::{DataFusionError, Result, plan_datafusion_err, plan_err};
+use datafusion_common::{DataFusionError, Result, not_impl_err, plan_datafusion_err, plan_err};
 use sail_common::spec::{Expr, Literal, NullOrdering, SortDirection as SqlDirection};
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 use sail_sql_analyzer::parser::parse_sort_order;
@@ -78,6 +78,7 @@ pub(super) fn rewrite_sort(
         .map_err(|_| plan_datafusion_err!("Unable to parse sortOrder: {order}"))?;
     let mut fields = Vec::new();
     let mut z_columns = Vec::new();
+    let mut has_hilbert = false;
     for term in terms {
         let (column, transform) = match *term.child {
             Expr::UnresolvedFunction(f) => {
@@ -99,6 +100,16 @@ pub(super) fn rewrite_sort(
                     for arg in &f.arguments {
                         z_columns.push(column_name(arg)?);
                     }
+                    continue;
+                }
+                if name.as_ref().eq_ignore_ascii_case("hilbert") {
+                    if f.arguments.is_empty() {
+                        return plan_err!("Cannot Hilbert sort when no columns are specified");
+                    }
+                    for arg in &f.arguments {
+                        column_name(arg)?;
+                    }
+                    has_hilbert = true;
                     continue;
                 }
                 sort_transform(name.as_ref(), &f.arguments)?
@@ -130,6 +141,17 @@ pub(super) fn rewrite_sort(
             },
             null_order,
         });
+    }
+    if has_hilbert {
+        if !z_columns.is_empty() {
+            return plan_err!("Cannot mix Zorder and Hilbert sort expressions: {order}");
+        }
+        if !fields.is_empty() {
+            return plan_err!(
+                "Cannot mix identity sort columns and a Zorder or Hilbert sort expression: {order}"
+            );
+        }
+        return not_impl_err!("Iceberg Hilbert sort order is not implemented yet");
     }
     if z_columns.is_empty() {
         let order_id = metadata

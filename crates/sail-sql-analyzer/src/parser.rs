@@ -5,7 +5,7 @@ use chumsky::input::Input;
 use chumsky::span::SimpleSpan;
 use sail_common::spec;
 use sail_sql_parser::ast::data_type::DataType;
-use sail_sql_parser::ast::expression::{Expr, IntervalLiteral};
+use sail_sql_parser::ast::expression::{AtomExpr, Expr, FunctionArgument, IntervalLiteral};
 use sail_sql_parser::ast::identifier::{ObjectName, QualifiedWildcard};
 use sail_sql_parser::ast::query::NamedExpr;
 use sail_sql_parser::ast::statement::Statement;
@@ -129,11 +129,37 @@ pub fn parse_qualified_wildcard(s: &str) -> SqlResult<QualifiedWildcard> {
     parse!(s, create_qualified_wildcard_parser)
 }
 
+fn contains_parenthesized_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Atom(AtomExpr::Nested(..) | AtomExpr::Tuple(..)) => true,
+        Expr::Atom(AtomExpr::Function(function)) => {
+            function.arguments.arguments.as_ref().is_some_and(|args| {
+                args.items().any(|arg| match arg {
+                    FunctionArgument::Named(_, _, expr) | FunctionArgument::Unnamed(expr) => {
+                        contains_parenthesized_expr(expr)
+                    }
+                })
+            })
+        }
+        Expr::Field(base, _, _) | Expr::UnaryOperator(_, base) => contains_parenthesized_expr(base),
+        Expr::BinaryOperator(left, _, right) => {
+            contains_parenthesized_expr(left) || contains_parenthesized_expr(right)
+        }
+        _ => false,
+    }
+}
+
 pub fn parse_sort_order(s: &str) -> SqlResult<Vec<spec::SortOrder>> {
-    parse!(s, create_sort_order_parser)?
-        .into_iter()
-        .map(from_ast_order_by)
-        .collect()
+    let orders = parse!(s, create_sort_order_parser)?;
+    if orders
+        .iter()
+        .any(|order| contains_parenthesized_expr(&order.expr))
+    {
+        return Err(SqlError::invalid(
+            "unexpected parenthesized expression in sort order",
+        ));
+    }
+    orders.into_iter().map(from_ast_order_by).collect()
 }
 
 pub fn parse_named_expression(s: &str) -> SqlResult<NamedExpr> {
@@ -942,6 +968,42 @@ mod tests {
                 purge: true,
             }))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_sort_order_parentheses() -> SqlResult<()> {
+        use crate::parser::parse_sort_order;
+
+        assert_eq!(parse_sort_order("x DESC, y ASC")?.len(), 2);
+        assert_eq!(
+            parse_sort_order("(x DESC, y ASC)")?,
+            parse_sort_order("x DESC, y ASC")?
+        );
+        assert_eq!(parse_sort_order("(x DESC)")?, parse_sort_order("x DESC")?);
+        assert_eq!(parse_sort_order("(x, y)")?, parse_sort_order("x, y")?);
+        assert_eq!(
+            parse_sort_order("(zorder(x, y))")?,
+            parse_sort_order("zorder(x, y)")?
+        );
+
+        for invalid in [
+            "",
+            "()",
+            "((x))",
+            "((x, y))",
+            "(x), (y)",
+            "(x), y",
+            "x, (y)",
+            "(x) DESC",
+            "(x, y) DESC",
+            "zorder((x), y)",
+            "bucket(4, (x))",
+            "bucket((4), x)",
+            "(s).a",
+        ] {
+            assert!(parse_sort_order(invalid).is_err(), "{invalid}");
+        }
         Ok(())
     }
 }

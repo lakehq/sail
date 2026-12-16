@@ -10341,6 +10341,71 @@ mod tests {
     }
 
     #[test]
+    fn test_round_trip_iceberg_zorder_expr() -> Result<()> {
+        use datafusion::physical_expr::PhysicalSortExpr;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let inputs: Vec<Arc<dyn PhysicalExpr>> =
+            vec![Arc::new(Column::new("x", 0)), Arc::new(Column::new("s", 1))];
+        let expr =
+            Arc::new(IcebergZOrderExpr::try_new(inputs.clone(), 4, 12)?) as Arc<dyn PhysicalExpr>;
+
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(
+            [PhysicalSortExpr::new_default(Arc::clone(&expr))].into(),
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+        ));
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded_plan = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let sort = decoded_plan
+            .downcast_ref::<SortExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected SortExec after decode"))?;
+        let decoded = sort.expr()[0]
+            .expr
+            .downcast_ref::<IcebergZOrderExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected IcebergZOrderExpr after decode"))?;
+        assert_eq!(decoded.var_length(), 4);
+        assert_eq!(decoded.max_output_size(), 12);
+        assert_eq!(decoded.children().len(), 2);
+        assert_eq!(decoded.to_string(), expr.to_string());
+
+        let context = UnusedPhysicalExprCodecContext;
+        let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
+        let encode_context = PhysicalExprEncodeCtx::new(&context);
+        let mut expr_buf = Vec::new();
+        codec.try_encode_expr(&expr, &mut expr_buf, &encode_context)?;
+        assert!(
+            codec
+                .try_decode_expr(&expr_buf, &[], &decode_context)
+                .is_err()
+        );
+
+        for (var_length, max_output_size) in [(0, 12), (4, 0)] {
+            let invalid = r#gen::ExtendedPhysicalExprNode {
+                expr_kind: Some(r#gen::extended_physical_expr_node::ExprKind::IcebergZorder(
+                    r#gen::IcebergZOrderExprNode {
+                        var_length,
+                        max_output_size,
+                    },
+                )),
+            };
+            let invalid_buf = invalid.encode_to_vec();
+            assert!(
+                codec
+                    .try_decode_expr(&invalid_buf, &inputs, &decode_context)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_round_trip_spark_variant_explode_helper_udf() -> Result<()> {
         let decoded = round_trip_udf(ScalarUDF::from(VariantExplodeUdf::new()))?;
 

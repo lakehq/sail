@@ -1061,6 +1061,22 @@ def test_rewrite_invalid_sort_keeps_table_unchanged(spark, tmp_path):
             ("sort_order => 'zorder(missing)'", "Cannot find column"),
             ("sort_order => 'zorder(amount)'", "Unsupported Iceberg ZOrder type"),
             ("sort_order => 'zorder(id)', options => map('var-length-contribution','0')", "must be positive"),
+            ("sort_order => 'zorder(id)', options => map('max-output-size','0')", "must be positive"),
+            ("sort_order => 'zorder(id)', options => map('max-output-size','-4')", "must be positive"),
+            ("sort_order => 'zorder(id)', options => map('max-output-size','999999999999')", "must be positive"),
+            ("sort_order => '()'", "Unable to parse sortOrder"),
+            ("sort_order => '((id))'", "Unable to parse sortOrder"),
+            ("sort_order => '(id), (p)'", "Unable to parse sortOrder"),
+            ("sort_order => 'id, (p)'", "Unable to parse sortOrder"),
+            ("sort_order => 'zorder((id), p)'", "Unable to parse sortOrder"),
+            ("strategy => 'binpack', options => map('var-length-contribution','4')", "only supported for ZOrder"),
+            (
+                "strategy => 'sort', sort_order => 'id DESC', options => map('max-output-size','16')",
+                "only supported for ZOrder",
+            ),
+            ("sort_order => 'hilbert(id)'", "Hilbert sort order is not implemented yet"),
+            ("sort_order => 'id, hilbert(p)'", "Cannot mix"),
+            ("sort_order => 'zorder(id), hilbert(p)'", "Cannot mix"),
         ]:
             with pytest.raises(Exception, match=error):
                 spark.sql(f"CALL system.rewrite_data_files('{table}', {args})").collect()
@@ -1103,3 +1119,200 @@ def test_rewrite_sort_transforms_and_zorder_types(spark, tmp_path):
             assert pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist() == ids
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rewrite_sort_parenthesized_and_default_order_modes(spark, tmp_path):
+    table = "rewrite_sort_parens_modes"
+    spark.sql(f"""CREATE TABLE {table} (id INT, x INT, y INT) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'""")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1, 2), (2, 2, 1)")
+        spark.sql(f"INSERT INTO {table} VALUES (3, 1, NULL), (4, 2, 3)")
+        spark.sql(f"ALTER TABLE {table} WRITE ORDERED BY x DESC, y ASC NULLS LAST")
+
+        # Parenthesized sort_order matches Apache Iceberg's singleOrder grammar and preserves sort_order_id.
+        for order, expected_ids, expected_soid in [
+            ("(x DESC, y ASC NULLS LAST)", [2, 4, 1, 3], 1),
+            ("(x DESC)", [2, 4, 1, 3], 0),
+            ("(zorder(x, y))", [3, 1, 2, 4], 0),
+        ]:
+            spark.sql(
+                f"CALL system.rewrite_data_files('{table}', sort_order => '{order}', options => map('rewrite-all','true'))"
+            ).collect()
+            (file,) = _data_entries(tmp_path)
+            assert _data_entries(tmp_path)[file].data_file.sort_order_id == expected_soid
+            if order != "(x DESC)":
+                assert pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist() == expected_ids
+            else:
+                assert pq.ParquetFile(_local_file_path(file)).read()["x"].to_pylist() == [2, 2, 1, 1]
+
+        # Binpack on a table with a default sort order still locally sorts by the default sort order.
+        spark.sql(
+            f"CALL system.rewrite_data_files('{table}', strategy => 'binpack', options => map('rewrite-all','true'))"
+        ).collect()
+        (file,) = _data_entries(tmp_path)
+        assert _data_entries(tmp_path)[file].data_file.sort_order_id == 1
+        assert pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist() == [2, 4, 1, 3]
+
+        # Switching to WRITE UNORDERED makes strategy => 'sort' without sort_order fail.
+        spark.sql(f"ALTER TABLE {table} WRITE UNORDERED")
+        with pytest.raises(Exception, match="Cannot sort data without a valid sort order"):
+            spark.sql(
+                f"CALL system.rewrite_data_files('{table}', strategy => 'sort', options => map('rewrite-all','true'))"
+            ).collect()
+        spark.sql(
+            f"CALL system.rewrite_data_files('{table}', strategy => 'sort', sort_order => '(x ASC, y ASC NULLS FIRST)', options => map('rewrite-all','true'))"
+        ).collect()
+        (file,) = _data_entries(tmp_path)
+        assert _data_entries(tmp_path)[file].data_file.sort_order_id == 0
+        assert pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist() == [3, 1, 2, 4]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rewrite_sort_timestamps_floats_and_zorder_width_cap(spark, tmp_path):
+    table = "rewrite_sort_ts_float"
+    previous_tz = spark.conf.get("spark.sql.session.timeZone")
+    spark.sql(f"""CREATE TABLE {table} (id INT, ts TIMESTAMP, ntz TIMESTAMP_NTZ, f FLOAT, s STRING) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'""")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        spark.sql(f"""INSERT INTO {table} VALUES
+            (1, TIMESTAMP '1969-12-31 23:59:59.500000', TIMESTAMP_NTZ '1969-12-31 23:59:59.500000', FLOAT('-0.0'), 'aé'),
+            (2, TIMESTAMP '1969-12-31 23:59:59.000000', TIMESTAMP_NTZ '1969-12-31 23:59:59.000000', FLOAT('0.0'), 'ab'),
+            (3, TIMESTAMP '1970-01-01 00:00:00.000000', TIMESTAMP_NTZ '1970-01-01 00:00:00.000000', FLOAT('NaN'), '😀x'),
+            (4, TIMESTAMP '1970-01-01 00:00:00.500000', TIMESTAMP_NTZ '1970-01-01 00:00:00.500000', FLOAT('-Infinity'), 'éä'),
+            (5, TIMESTAMP '1969-12-31 23:59:58.500000', TIMESTAMP_NTZ '1969-12-31 23:59:58.500000', FLOAT('Infinity'), 'b'),
+            (6, TIMESTAMP '1969-12-31 23:59:59.999999', TIMESTAMP_NTZ '1969-12-31 23:59:59.999999', FLOAT('-1.5'), 'c'),
+            (7, NULL, NULL, NULL, NULL),
+            (8, TIMESTAMP '1970-01-01 00:00:01.000000', TIMESTAMP_NTZ '1970-01-01 00:00:01.000000', FLOAT('1.5'), 'd')""")
+
+        # Z-order timestamp ordering must remain UTC epoch-based under a non-UTC session time zone.
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        for order, expected_ids in [
+            ("zorder(ts, id)", [7, 1, 2, 5, 6, 3, 4, 8]),
+            ("zorder(ntz)", [7, 5, 2, 1, 6, 3, 4, 8]),
+            ("zorder(f)", [7, 4, 6, 1, 2, 8, 5, 3]),
+        ]:
+            spark.sql(
+                f"CALL system.rewrite_data_files('{table}', sort_order => '{order}', options => map('rewrite-all','true'))"
+            ).collect()
+            (file,) = _data_entries(tmp_path)
+            assert pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist() == expected_ids
+
+        # UTF-8 boundary slicing respects var-length-contribution before capping output width to max-output-size.
+        str_table = "rewrite_sort_utf8_cap"
+        str_path = tmp_path / "str_cap"
+        spark.sql(f"""CREATE TABLE {str_table} (id INT, s STRING) USING iceberg
+            LOCATION '{escape_sql_string_literal(str(str_path))}'""")
+        try:
+            spark.sql(f"INSERT INTO {str_table} VALUES (1, 'aé'), (2, 'ab'), (3, '😀x'), (4, 'éä'), (5, 'b')")
+            for opts, expected_ids in [
+                (",'var-length-contribution','2'", [3, 1, 2, 5, 4]),
+                (",'var-length-contribution','6','max-output-size','2'", [2, 1, 5, 4, 3]),
+            ]:
+                spark.sql(
+                    f"CALL system.rewrite_data_files('{str_table}', sort_order => 'zorder(s)', options => map('rewrite-all','true'{opts}))"
+                ).collect()
+                (file,) = _data_entries(str_path)
+                assert pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist() == expected_ids
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {str_table}")
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", previous_tz)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rewrite_sort_multi_group_evolution_and_icezvalue(spark, tmp_path):
+    table = "rewrite_sort_multigroup_evo"
+    path = tmp_path / "mg"
+    spark.sql(f"""CREATE TABLE {table} (id INT, x INT, y INT, p INT) USING iceberg PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(path))}'""")
+    try:
+        for p in (1, 2):
+            for batch in range(4):
+                spark.sql(
+                    f"INSERT INTO {table} SELECT /*+ COALESCE(1) */ * FROM VALUES ({p * 100 + batch * 2}, {10 - batch}, {batch}, {p}), ({p * 100 + batch * 2 + 1}, {batch}, {10 - batch}, {p})"
+                )
+
+        # Multi-group sort across partitions with max-file-group-input-files=2 and concurrent groups.
+        result = spark.sql(
+            f"""CALL system.rewrite_data_files(
+                '{table}',
+                sort_order => 'x DESC, y ASC',
+                options => map('rewrite-all','true','max-file-group-input-files','2','max-concurrent-file-group-rewrites','2')
+            )"""
+        ).first()
+        assert (result.rewritten_data_files_count, result.added_data_files_count) == (8, 4)
+        for file in _data_entries(path):
+            rows = pq.ParquetFile(_local_file_path(file)).read().to_pylist()
+            assert len(rows) == 4
+            assert [(r["x"], r["y"]) for r in rows] == sorted(
+                [(r["x"], r["y"]) for r in rows], key=lambda pair: (-pair[0], pair[1])
+            )
+
+        # Schema evolution: rename column used by default sort order, and add a column missing from older files.
+        spark.sql(f"ALTER TABLE {table} WRITE ORDERED BY x DESC, id ASC")
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN x TO x_renamed")
+        spark.sql(
+            f"CALL system.rewrite_data_files('{table}', strategy => 'sort', options => map('rewrite-all','true'))"
+        ).collect()
+        entries = _data_entries(path)
+        assert len(entries) == 2
+        for file, entry in entries.items():
+            assert entry.data_file.sort_order_id == 1
+            rows = pq.ParquetFile(_local_file_path(file)).read().to_pylist()
+            assert [(r["x_renamed"], r["id"]) for r in rows] == sorted(
+                [(r["x_renamed"], r["id"]) for r in rows], key=lambda pair: (-pair[0], pair[1])
+            )
+
+        spark.sql(f"ALTER TABLE {table} ADD COLUMN extra INT")
+        spark.sql(f"INSERT INTO {table} VALUES (999, 5, 5, 1, 42)")
+        spark.sql(
+            f"CALL system.rewrite_data_files('{table}', sort_order => 'extra DESC NULLS LAST, id ASC', where => 'p = 1', options => map('rewrite-all','true'))"
+        ).collect()
+        p1_files = [f for f, e in _data_entries(path).items() if e.data_file.partition[0] == 1]
+        assert len(p1_files) == 1
+        p1_rows = pq.ParquetFile(_local_file_path(p1_files[0])).read().to_pylist()
+        assert p1_rows[0]["id"] == 999
+        assert p1_rows[0]["extra"] == 42
+        assert all(r["extra"] is None for r in p1_rows[1:])
+
+        # Partition evolution: add a partition field and rewrite sorted into the new spec.
+        spark.sql(f"ALTER TABLE {table} ADD PARTITION FIELD bucket(2, id)")
+        spark.sql(
+            f"CALL system.rewrite_data_files('{table}', sort_order => 'id DESC', options => map('rewrite-all','true'))"
+        ).collect()
+        evolved_entries = _data_entries(path)
+        assert len(evolved_entries) >= 2
+        spec_ids = {r.spec_id for r in spark.sql(f"SELECT spec_id FROM {table}.files WHERE content = 0").collect()}
+        assert spec_ids == {1}
+        for file in evolved_entries:
+            ids = pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist()
+            assert ids == sorted(ids, reverse=True)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+    # ICEZVALUE column collision respects spark.sql.caseSensitive.
+    icez_table = "rewrite_sort_icezvalue"
+    icez_path = tmp_path / "icez"
+    previous_cs = spark.conf.get("spark.sql.caseSensitive")
+    spark.sql(f"""CREATE TABLE {icez_table} (id INT, icezvalue INT) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(icez_path))}'""")
+    try:
+        spark.sql(f"INSERT INTO {icez_table} VALUES (2, 10), (1, 20)")
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        with pytest.raises(Exception, match="ICEZVALUE"):
+            spark.sql(
+                f"CALL system.rewrite_data_files('{icez_table}', sort_order => 'zorder(id)', options => map('rewrite-all','true'))"
+            ).collect()
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        result = spark.sql(
+            f"CALL system.rewrite_data_files('{icez_table}', sort_order => 'zorder(id)', options => map('rewrite-all','true'))"
+        ).first()
+        assert (result.rewritten_data_files_count, result.added_data_files_count) == (1, 1)
+        (file,) = _data_entries(icez_path)
+        assert pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist() == [1, 2]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", previous_cs)
+        spark.sql(f"DROP TABLE IF EXISTS {icez_table}")

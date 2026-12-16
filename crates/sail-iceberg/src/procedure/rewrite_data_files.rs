@@ -622,6 +622,13 @@ fn rewrite_options(
         case_sensitive,
         &mut options,
     )?;
+    const ZORDER_ONLY: &[&str] = &["var-length-contribution", "max-output-size"];
+    if let Some(option) = options
+        .keys()
+        .find(|key| ZORDER_ONLY.contains(&key.as_str()))
+    {
+        return plan_err!("Cannot use option '{option}', it is only supported for ZOrder rewrites");
+    }
     const SUPPORTED: &[&str] = &[
         "rewrite-all",
         "target-file-size-bytes",
