@@ -25,8 +25,8 @@ use crate::datasource::scan::{
     map_statistics_to_schema,
 };
 use crate::datasource::{
-    DeltaMetadataAggregateConfig, DeltaScanConfig, predicate_uses_struct_value,
-    rewrite_predicate_for_column_mapping, simplify_expr,
+    DeltaMetadataAggregateConfig, DeltaScanConfig, RowTrackingScanColumns,
+    predicate_uses_struct_value, rewrite_predicate_for_column_mapping, simplify_expr,
 };
 use crate::delta_log::LogStoreRef;
 use crate::logical::table_source::{DeltaMetadataAggregateSource, DeltaTableSource};
@@ -75,6 +75,15 @@ pub(crate) async fn plan_delta_scan(
             .is_some_and(|columns| !columns.contains(&(full_logical_schema.fields().len() - 1)))
     {
         config.file_metadata.clear();
+    } else if config
+        .file_metadata
+        .iter()
+        .any(|field| field.is_row_tracking())
+    {
+        config.row_tracking_columns = Some(RowTrackingScanColumns::new(
+            snapshot,
+            RowTrackingScanColumns::names(snapshot)?,
+        ));
     }
     let table_partition_cols = snapshot.metadata().partition_columns().clone();
     let logical_schema = if let Some(used_columns) = projection {
@@ -282,6 +291,7 @@ pub(crate) async fn plan_delta_scan(
     let has_row_filter = pushdown_filter.is_some();
     if let DeltaFileSource::Eager(files) = &file_source
         && !row_index_projected
+        && config.row_tracking_columns.is_none()
         // The adds reader materializes block descriptors after file splitting.
         && !config.file_metadata.iter().any(|field| field.is_block())
         && !files.iter().any(|add| add.deletion_vector.is_some())
@@ -407,6 +417,8 @@ pub(crate) async fn plan_delta_metadata_aggregate(
         .ensure_data_read_supported()
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let mut config = table.config().clone();
+    config.file_metadata.clear();
+    config.row_tracking_columns = None;
     config.metadata_aggregate = Some(DeltaMetadataAggregateConfig {
         group_columns: source.group_columns.clone(),
     });

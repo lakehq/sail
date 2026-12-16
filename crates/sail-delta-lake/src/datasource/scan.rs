@@ -37,7 +37,7 @@ use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 
 use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
-use crate::datasource::file_metadata::{METADATA, metadata_field, metadata_value};
+use crate::datasource::file_metadata::{metadata_field, metadata_value};
 use crate::datasource::pruning::{
     arrow_type_contains_timestamp, canonicalize_float_nan_scalar, widen_timestamp_max_scalar,
 };
@@ -99,8 +99,8 @@ pub(crate) fn file_scan_logical_names(
         })
         .collect::<Vec<_>>();
     names.extend(snapshot.metadata().partition_columns().iter().cloned());
-    if !scan_config.file_metadata.is_empty() {
-        names.push(METADATA.to_owned());
+    if !scan_config.file_constants().is_empty() {
+        names.push(scan_config.file_constants_name().to_owned());
     }
     if let Some(file_column_name) = &scan_config.file_column_name {
         names.push(file_column_name.clone());
@@ -294,8 +294,8 @@ pub async fn build_file_scan_config(
             });
         }
 
-        if !config.file_metadata.is_empty() {
-            let metadata = metadata_value(&config.file_metadata, &object_store_url, &part)?;
+        if !config.file_constants().is_empty() {
+            let metadata = metadata_value(config.file_constants(), &object_store_url, &part)?;
             part.partition_values.push(metadata);
         }
         // Add file column if configured
@@ -373,8 +373,11 @@ pub async fn build_file_scan_config(
         ));
     }
 
-    if !config.file_metadata.is_empty() {
-        table_partition_cols_schema.push(metadata_field(&config.file_metadata));
+    if !config.file_constants().is_empty() {
+        table_partition_cols_schema.push(metadata_field(
+            config.file_constants_name(),
+            config.file_constants(),
+        ));
     }
     // Add file column to partition schema if configured
     if let Some(file_column_name) = &config.file_column_name {

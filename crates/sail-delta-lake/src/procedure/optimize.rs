@@ -34,6 +34,7 @@ use super::rewrite_exec::DeltaOptimizeRewriteExec;
 use super::{optional_bool, optional_string};
 use crate::DeltaLakeSource;
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
+use crate::datasource::RowTrackingScanColumns;
 use crate::delta_log::LogStoreRef;
 use crate::options::r#gen::DeltaWriteOptions;
 use crate::physical_plan::{
@@ -42,7 +43,7 @@ use crate::physical_plan::{
 };
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
-    Action, Add, CommitAction, DeltaError, DeltaOperation, RemoveOptions, StructType, TableFeature,
+    Action, Add, CommitAction, DeltaError, DeltaOperation, RemoveOptions, StructType,
     physical_path_eq, selected_stats_physical_paths,
 };
 use crate::table::{
@@ -167,24 +168,9 @@ pub(crate) async fn plan(
     if is_clustered && filter.is_some() {
         return plan_err!("OPTIMIZE WHERE is not supported on liquid-clustered tables");
     }
-    let row_tracking_cols = if snapshot
-        .protocol()
-        .supports_writer_feature(&TableFeature::RowTracking)
-        && crate::spec::row_tracking_enabled(snapshot.metadata().configuration())
-    {
-        let props = snapshot.table_properties();
-        let (Some(row_id_col), Some(commit_ver_col)) = (
-            props.materialized_row_id_column_name(),
-            props.materialized_row_commit_version_column_name(),
-        ) else {
-            return plan_err!(
-                "Row tracking is enabled but materialized row tracking column names are missing from table properties"
-            );
-        };
-        Some((row_id_col.to_string(), commit_ver_col.to_string()))
-    } else {
-        None
-    };
+    let row_tracking_cols = RowTrackingScanColumns::enabled(&snapshot)
+        .then(|| RowTrackingScanColumns::names(&snapshot))
+        .transpose()?;
     let zorder_logical_cols = resolved_zorder
         .iter()
         .map(|col| col.logical_path.clone())
@@ -461,8 +447,8 @@ pub(crate) async fn plan(
         schema.clone()
     };
     let mut scan_config = scan_config;
-    scan_config.row_tracking_columns = row_tracking_cols
-        .map(|columns| crate::datasource::RowTrackingScanColumns::new(&snapshot, columns));
+    scan_config.row_tracking_columns =
+        row_tracking_cols.map(|columns| RowTrackingScanColumns::new(&snapshot, columns));
     let operation = DeltaOperation::Optimize {
         predicate: optional_string(invocation, "predicate")?.map(str::to_string),
         z_order_by: zorder_column_names.clone(),

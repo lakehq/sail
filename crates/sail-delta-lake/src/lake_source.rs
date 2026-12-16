@@ -314,8 +314,10 @@ impl LakeSource for DeltaLakeSource {
         let Some(table) = source.downcast_ref::<crate::logical::DeltaTableSource>() else {
             return Ok(None);
         };
+        let tracked = crate::datasource::RowTrackingScanColumns::enabled(table.snapshot());
         let fields: Vec<_> = FileMetadataField::ALL
             .into_iter()
+            .filter(|field| tracked || !field.is_row_tracking())
             .filter(|field| requested(METADATA, Some(field.name())))
             .collect();
         if fields.is_empty() {
