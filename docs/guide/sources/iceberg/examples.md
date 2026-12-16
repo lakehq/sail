@@ -268,7 +268,21 @@ CALL system.rewrite_data_files(
 );
 ```
 
-`rewrite_data_files` performs main-branch binpack compaction. To preview orphan files eligible for deletion, run:
+By default, `rewrite_data_files` compacts files on `main` using the table's current partition spec. To compact the `audit` branch using an earlier spec, pass the branch name and an existing spec ID. The following example assumes spec 0 still exists.
+
+```sql
+CALL system.rewrite_data_files(
+  table => 'users',
+  branch => 'audit',
+  options => map('rewrite-all', 'true', 'output-spec-id', '0')
+);
+SELECT spec_id, file_path FROM users.files VERSION AS OF 'audit';
+SELECT * FROM users.branch_audit;
+```
+
+Only `audit` advances. The table's default partition spec stays the same. You can also select the branch with `table => 'users.branch_audit'`. An explicit `branch` argument takes precedence.
+
+Use a dry run to preview orphan files eligible for deletion.
 
 ```sql
 CALL system.remove_orphan_files(table => 'users', dry_run => true);

@@ -11,6 +11,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan};
+use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
@@ -331,7 +332,33 @@ impl PlanResolver<'_> {
                             resolved_table.catalog()
                         )));
                     }
-                    let table_status = manager.get_table_by_reference(&resolved_table).await?;
+                    let mut options = Vec::new();
+                    let table_status = match manager.get_table_by_reference(&resolved_table).await {
+                        Ok(status) => status,
+                        Err(
+                            error @ (CatalogError::NotFound(_, _)
+                            | CatalogError::InvalidNamespace(_)),
+                        ) => {
+                            let [base @ .., suffix] = table_reference.as_slice() else {
+                                return Err(error.into());
+                            };
+                            let Some(items) =
+                                provider.table_relation_options(&invocation.procedure.name, suffix)
+                            else {
+                                return Err(error.into());
+                            };
+                            if base.is_empty() {
+                                return Err(error.into());
+                            }
+                            let base = manager.resolve_table_reference_with_default_catalog(
+                                &procedure_catalog,
+                                base,
+                            )?;
+                            options.push(OptionLayer::OptionList { items });
+                            manager.get_table_by_reference(&base).await?
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                     let TableKind::Table {
                         location,
                         format,
@@ -351,6 +378,9 @@ impl PlanResolver<'_> {
                             table_name_for_display(&table_status)
                         )));
                     }
+                    options.push(OptionLayer::TablePropertyList {
+                        items: properties.clone(),
+                    });
                     let mut canonical_table = vec![resolved_table.catalog().to_string()];
                     canonical_table.extend(table_status.database.iter().cloned());
                     canonical_table.push(table_status.name.clone());
@@ -377,9 +407,7 @@ impl PlanResolver<'_> {
                                 partition_by: vec![],
                                 bucket_by: None,
                                 sort_order: vec![],
-                                options: vec![OptionLayer::TablePropertyList {
-                                    items: properties.clone(),
-                                }],
+                                options,
                                 read_case_sensitive: true,
                                 snapshot_pins: None,
                             }),

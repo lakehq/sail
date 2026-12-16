@@ -564,16 +564,21 @@ def test_procedures_on_table_without_snapshots(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-def test_rewrite_branch_name_is_case_sensitive(spark, tmp_path):
+@pytest.mark.parametrize(
+    ("suffix", "branch", "error"),
+    [("", "MAIN", "does not exist"), ("", "checkpoint", "is a tag"), (".branch_missing", "main", "does not exist")],
+)
+def test_rewrite_rejects_unknown_branch_or_tag(spark, tmp_path, suffix, branch, error):
     table = "rewrite_branch_name"
     spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
     try:
         for value in range(2):
             spark.sql(f"INSERT INTO {table} VALUES ({value})")  # noqa: S608
+        spark.sql(f"ALTER TABLE {table} CREATE TAG checkpoint")
         before = _latest_metadata_file(tmp_path)
-        with pytest.raises(Exception, match="branch"):
+        with pytest.raises(Exception, match=error):
             spark.sql(
-                f"CALL system.rewrite_data_files(table => '{table}', branch => 'MAIN', "
+                f"CALL system.rewrite_data_files(table => '{table}{suffix}', branch => '{branch}', "
                 "options => map('rewrite-all', 'true'))"
             ).collect()
         assert _latest_metadata_file(tmp_path) == before

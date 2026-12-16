@@ -100,6 +100,25 @@ impl IcebergWriteContext {
         )?))
     }
 
+    pub(crate) fn select_rewrite_spec(
+        &mut self,
+        spec_id: i32,
+    ) -> Result<Vec<CatalogPartitionField>> {
+        let spec = self
+            .base_table
+            .as_ref()
+            .and_then(|base| {
+                base.partition_specs
+                    .iter()
+                    .find(|spec| spec.spec_id() == spec_id)
+            })
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!("Cannot find partition spec with id {spec_id}"))
+            })?;
+        self.writer_partition_spec = Some(spec.clone());
+        extract_partition_columns(&self.writer_partition_spec, &self.writer_schema)
+    }
+
     pub fn writer_partition_spec_id(&self) -> i32 {
         self.writer_partition_spec
             .as_ref()
