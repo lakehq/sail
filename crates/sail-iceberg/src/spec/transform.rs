@@ -226,15 +226,19 @@ impl Transform {
     /// Returns `None` if it can't be transformed.
     pub fn result_type(&self, input_type: &Type) -> Result<Type, String> {
         match self {
-            Transform::Identity => {
-                if matches!(input_type, Type::Primitive(_)) {
-                    Ok(input_type.clone())
-                } else {
-                    Err(format!(
-                        "{input_type} is not a valid input type of identity transform"
-                    ))
-                }
-            }
+            Transform::Identity => match input_type {
+                Type::Primitive(
+                    PrimitiveType::Variant
+                    | PrimitiveType::Geometry { .. }
+                    | PrimitiveType::Geography { .. },
+                ) => Err(format!(
+                    "{input_type} is not a valid input type of identity transform"
+                )),
+                Type::Primitive(_) => Ok(input_type.clone()),
+                _ => Err(format!(
+                    "{input_type} is not a valid input type of identity transform"
+                )),
+            },
             Transform::Void => Ok(input_type.clone()),
             Transform::Unknown => Ok(Type::Primitive(PrimitiveType::String)),
             Transform::Bucket(_) => {
@@ -459,6 +463,27 @@ mod tests {
         assert_eq!(
             Transform::Month.result_type(&timestamp_type),
             Ok(Type::Primitive(PrimitiveType::Int))
+        );
+    }
+
+    #[test]
+    fn identity_transform_rejects_variant_geometry_and_geography() {
+        for unsupported in [
+            Type::Primitive(PrimitiveType::Variant),
+            Type::Primitive(PrimitiveType::Geometry { crs: None }),
+            Type::Primitive(PrimitiveType::Geography {
+                crs: None,
+                algorithm: None,
+            }),
+        ] {
+            assert!(
+                Transform::Identity.result_type(&unsupported).is_err(),
+                "{unsupported} must not be accepted by identity transform"
+            );
+        }
+        assert_eq!(
+            Transform::Identity.result_type(&Type::Primitive(PrimitiveType::Unknown)),
+            Ok(Type::Primitive(PrimitiveType::Unknown))
         );
     }
 }

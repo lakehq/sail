@@ -1316,3 +1316,93 @@ def test_rewrite_sort_multi_group_evolution_and_icezvalue(spark, tmp_path):
     finally:
         spark.conf.set("spark.sql.caseSensitive", previous_cs)
         spark.sql(f"DROP TABLE IF EXISTS {icez_table}")
+
+
+def test_rewrite_sort_variant_and_nested_field_validation(spark, tmp_path):
+    variant_table = "rewrite_sort_variant"
+    variant_path = tmp_path / "variant"
+    spark.sql(f"""CREATE TABLE {variant_table} (id INT, v VARIANT) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(variant_path))}'
+        TBLPROPERTIES ('format-version'='3')""")
+    try:
+        spark.sql(f"""INSERT INTO {variant_table} VALUES
+            (3, parse_json('{{"a": 1}}')),
+            (1, parse_json('{{"b": "hello"}}')),
+            (2, parse_json(CAST(NULL AS STRING)))""")
+        spark.sql(f"INSERT INTO {variant_table} VALUES (4, parse_json('[1, 2, 3]'))")
+        before = _find_latest_metadata(variant_path)
+        files_before = set(variant_path.rglob("*"))
+
+        for order, error in [
+            ("v ASC", "not a valid input type of identity transform"),
+            ("v DESC", "not a valid input type of identity transform"),
+            ("identity(v)", "not a valid input type of identity transform"),
+            ("bucket(4, v)", "not a valid input type of bucket transform"),
+            ("truncate(4, v)", "not a valid input type of truncate transform"),
+            ("zorder(v)", "Unsupported Iceberg ZOrder type: variant"),
+            ("zorder(v, id)", "Unsupported Iceberg ZOrder type: variant"),
+        ]:
+            with pytest.raises(Exception, match=error):
+                spark.sql(
+                    f"CALL system.rewrite_data_files('{variant_table}', sort_order => '{order}', options => map('rewrite-all','true'))"
+                ).collect()
+
+        assert _find_latest_metadata(variant_path) == before
+        assert set(variant_path.rglob("*")) == files_before
+
+        # Sorting by another column on a table containing VARIANT preserves variant values.
+        result = spark.sql(
+            f"CALL system.rewrite_data_files('{variant_table}', sort_order => 'id ASC', options => map('rewrite-all','true'))"
+        ).first()
+        assert (result.rewritten_data_files_count, result.added_data_files_count) == (2, 1)
+        (file,) = _data_entries(variant_path)
+        assert pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist() == [1, 2, 3, 4]
+        assert [
+            (r.id, r.j) for r in spark.sql(f"SELECT id, to_json(v) AS j FROM {variant_table} ORDER BY id").collect()
+        ] == [(1, '{"b":"hello"}'), (2, None), (3, '{"a":1}'), (4, "[1,2,3]")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {variant_table}")
+
+    nested_table = "rewrite_sort_nested"
+    nested_path = tmp_path / "nested"
+    spark.sql(f"""CREATE TABLE {nested_table} (
+            id INT,
+            s STRUCT<a: INT, b: STRING>,
+            arr ARRAY<INT>,
+            arr_s ARRAY<STRUCT<a: INT>>,
+            mp MAP<STRING, INT>
+        ) USING iceberg LOCATION '{escape_sql_string_literal(str(nested_path))}'""")
+    try:
+        spark.sql(f"""INSERT INTO {nested_table} VALUES
+            (1, named_struct('a', 30, 'b', 'zeta'), array(1, 2), array(named_struct('a', 1)), map('k', 1)),
+            (2, named_struct('a', 10, 'b', 'alpha'), array(3), array(named_struct('a', 2)), map('m', 2)),
+            (3, named_struct('a', CAST(NULL AS INT), 'b', 'mid'), array(), array(), map()),
+            (4, NULL, NULL, NULL, NULL)""")
+
+        for order in [
+            "arr.element ASC",
+            "arr_s.a ASC",
+            "mp.key ASC",
+            "mp.value ASC",
+            "zorder(arr.element, id)",
+            "zorder(arr_s.a, id)",
+            "zorder(mp.key, id)",
+        ]:
+            with pytest.raises(Exception, match="nested inside a list or map"):
+                spark.sql(
+                    f"CALL system.rewrite_data_files('{nested_table}', sort_order => '{order}', options => map('rewrite-all','true'))"
+                ).collect()
+
+        # Nested struct fields remain supported for ordinary, transformed, and Z-order rewrites.
+        for order, expected_ids in [
+            ("s.a DESC NULLS FIRST, id", [3, 4, 1, 2]),
+            ("bucket(4, s.a), id", [3, 4, 2, 1]),
+            ("zorder(s.a, s.b)", [4, 3, 2, 1]),
+        ]:
+            spark.sql(
+                f"CALL system.rewrite_data_files('{nested_table}', sort_order => '{order}', options => map('rewrite-all','true'))"
+            ).collect()
+            (file,) = _data_entries(nested_path)
+            assert pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist() == expected_ids
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {nested_table}")
