@@ -293,6 +293,26 @@ def test_rewrite_failure_preserves_published_groups_and_live_deletes(spark, tmp_
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+@pytest.mark.parametrize("limit", ["partial-progress.max-commits", "partial-progress.max-failed-commits"])
+def test_rewrite_rejects_out_of_range_progress_limits_before_writing(spark, tmp_path, limit):
+    name = "rewrite_progress_limit"
+    spark.sql(f"""CREATE TABLE {name} (id INT) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'""")
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1), (2)")
+        before = _find_latest_metadata(tmp_path)
+        files = set(tmp_path.rglob("*.parquet"))
+        options = {"rewrite-all": "true", "partial-progress.enabled": "true", limit: str(2**31)}
+        with pytest.raises(Exception, match=limit):
+            _rewrite(spark, name, options)
+        assert _find_latest_metadata(tmp_path) == before
+        assert set(tmp_path.rglob("*.parquet")) == files
+        options[limit] = str(2**31 - 1)
+        assert _rewrite(spark, name, options).rewritten_data_files_count == len(files)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
 def test_rewrite_partial_progress_counts_shortfall_from_rounding(spark, tmp_path):
     # Iceberg 1.12.0 compares successful commits with min(groups, max commits).
     # Four groups with a limit of three produce two successful batches and a shortfall of one.

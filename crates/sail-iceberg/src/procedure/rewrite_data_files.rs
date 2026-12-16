@@ -746,12 +746,21 @@ fn rewrite_options(
         option_bool(&options, "remove-dangling-deletes")?.unwrap_or(false);
     let partial_progress_enabled =
         option_bool(&options, "partial-progress.enabled")?.unwrap_or(false);
-    let partial_progress_max_commits = option_u64(&options, "partial-progress.max-commits")?
-        .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+    let progress_limit = |name: &str| {
+        option_i32(&options, name)?
+            .map(|value| {
+                usize::try_from(value).map_err(|_| {
+                    datafusion_common::plan_datafusion_err!(
+                        "Invalid rewrite_data_files option '{name}={value}': must be nonnegative"
+                    )
+                })
+            })
+            .transpose()
+    };
+    let partial_progress_max_commits = progress_limit("partial-progress.max-commits")?
         .unwrap_or(DEFAULT_PARTIAL_PROGRESS_MAX_COMMITS);
     let partial_progress_max_failed_commits =
-        option_u64(&options, "partial-progress.max-failed-commits")?
-            .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+        progress_limit("partial-progress.max-failed-commits")?
             .unwrap_or(partial_progress_max_commits);
 
     if max_file_group_size == 0
