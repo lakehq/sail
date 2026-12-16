@@ -895,6 +895,44 @@ pub(crate) async fn plan_delta_write(
     };
 
     let table_url = DeltaLakeSource::parse_table_url(ctx, vec![path]).await?;
+    // For ErrorIfExists / IgnoreIfExists, Delta checks table existence before
+    // rejecting incompatible replaceUsing option combinations on a new table.
+    let deferred_replace_using_error = if replace_using.is_none()
+        && matches!(
+            mode,
+            PhysicalSinkMode::ErrorIfExists | PhysicalSinkMode::IgnoreIfExists
+        )
+        && find_write_option(&options, "replaceUsing").is_some()
+    {
+        if find_write_option(&options, "replaceWhere").is_some()
+            || find_write_option(&options, "replace_where").is_some()
+        {
+            Some(
+                "[DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceWhere and replaceUsing",
+            )
+        } else if find_write_option(&options, "replaceOn").is_some() {
+            Some(
+                "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing with replaceOn or overwriteSchema",
+            )
+        } else if ["dataChange", "data_change"].iter().any(|key| {
+            find_write_option(&options, key).is_some_and(|v| v.eq_ignore_ascii_case("false"))
+        }) {
+            Some(
+                "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing and dataChange=false",
+            )
+        } else if ["partitionOverwriteMode", "partition_overwrite_mode"]
+            .iter()
+            .any(|key| find_write_option(&options, key).is_some())
+        {
+            Some(
+                "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceUsing and partitionOverwriteMode",
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let required_properties = create_table
         .as_deref()
         .and_then(|table| table.delta_create.as_ref())
@@ -1170,6 +1208,9 @@ pub(crate) async fn plan_delta_write(
             )));
         }
         _ => {}
+    }
+    if let Some(error) = deferred_replace_using_error {
+        return plan_err!("{error}");
     }
     if let Some(snapshot) = &table_snapshot {
         crate::transaction::PROTOCOL

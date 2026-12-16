@@ -370,7 +370,7 @@ impl WritePlanBuilder {
     }
 }
 
-fn same_write_location(format: &str, left: &str, right: &str) -> PlanResult<bool> {
+pub(super) fn same_write_location(format: &str, left: &str, right: &str) -> PlanResult<bool> {
     if left == right {
         return Ok(true);
     }
@@ -1704,7 +1704,17 @@ impl PlanResolver<'_> {
                     "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine dynamic partition overwrite and replaceUsing",
                 ));
             }
-            let _ = super::write_v1::parse_replace_using_option_layers(&sink_info.options, false)?;
+            if matches!(
+                sink_info.mode,
+                SinkMode::IgnoreIfExists
+                    | SinkMode::ErrorIfExists
+                    | SinkMode::CreateStagedTable { .. }
+            ) {
+                let _ = super::write_v1::parse_replace_using_column_names(&sink_info.options)?;
+            } else {
+                let _ =
+                    super::write_v1::parse_replace_using_option_layers(&sink_info.options, false)?;
+            }
         }
         let data_source = registry.get_data_source(&write_format)?;
         if data_source.supports_registered_partitions() {
@@ -2874,9 +2884,12 @@ impl PlanResolver<'_> {
                     || info.has_column_default(c)
             };
             let mut partitions = info.columns.iter().filter(|c| c.is_partition);
-            if let Some(column) = partitions
-                .find(|c| !generated(c) && !supplied.iter().any(|f| matches(f.name(), &c.name)))
-            {
+            if let Some(column) = partitions.find(|c| {
+                !generated(c)
+                    && !supplied
+                        .iter()
+                        .any(|f| spark_case_insensitive_name_eq(f.name(), &c.name))
+            }) {
                 return Err(PlanError::analysis(format!(
                     "[DELTA_PARTITION_COLUMN_NOT_FOUND] Partition column `{}` not found in schema",
                     column.name
@@ -2890,9 +2903,9 @@ impl PlanResolver<'_> {
             }
             if info.columns.iter().any(|c| c.is_partition)
                 && supplied.iter().all(|f| {
-                    info.columns
-                        .iter()
-                        .any(|c| c.is_partition && matches(f.name(), &c.name))
+                    info.columns.iter().any(|c| {
+                        c.is_partition && spark_case_insensitive_name_eq(f.name(), &c.name)
+                    })
                 })
                 && !info.columns.iter().any(|c| !c.is_partition && generated(c))
             {
@@ -2908,7 +2921,10 @@ impl PlanResolver<'_> {
                         field.name()
                     )));
                 }
-                if let Some(column) = info.columns.iter().find(|c| matches(&c.name, field.name()))
+                if let Some(column) = info
+                    .columns
+                    .iter()
+                    .find(|c| spark_case_insensitive_name_eq(&c.name, field.name()))
                     && !super::delta::compatible_delta_write_type(
                         &column.data_type,
                         field.data_type(),

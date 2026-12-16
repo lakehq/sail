@@ -165,8 +165,7 @@ pub(crate) async fn build_replace_using_plan(
             let expr = if let Some((index, from)) =
                 schema.fields().iter().enumerate().find(|(_, f)| {
                     f.name() == field.name()
-                        || (!case_sensitive
-                            && spark_case_insensitive_name_eq(f.name(), field.name()))
+                        || spark_case_insensitive_name_eq(f.name(), field.name())
                 }) {
                 cast_expr_for_union(
                     Arc::new(PhysicalColumn::new(from.name(), index)),

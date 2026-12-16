@@ -2176,10 +2176,37 @@ def test_delta_io_replace_using_writer_v2_and_append_options(spark, tmp_path):
                 incoming.write.format("delta").mode("append").options(**opts).save(str(path))
             with pytest.raises(Exception, match=error):
                 incoming.writeTo(table).options(**opts).append()
+        # Existing table: ignore is a no-op and error reports already-exists before option checks,
+        # while empty replaceUsing column syntax is still rejected.
+        for opts in ({"replaceUsing": "k", "dataChange": "false"}, {"replaceUsing": "k", "replaceWhere": "k = 1"}):
+            incoming.write.format("delta").mode("ignore").options(**opts).save(str(path))
+            incoming.write.format("delta").mode("ignore").options(**opts).saveAsTable(table)
+            with pytest.raises(Exception, match=r"(?i)already exists"):
+                incoming.write.format("delta").mode("error").options(**opts).save(str(path))
+            with pytest.raises(Exception, match=r"(?i)already exists"):
+                incoming.write.format("delta").mode("error").options(**opts).saveAsTable(table)
+        with pytest.raises(Exception, match=r"DELTA_ILLEGAL_OPTION\.NO_EMPTY_COLUMN_NAMES"):
+            incoming.write.format("delta").mode("ignore").option("replaceUsing", "").save(str(path))
+        # Non-existent path/table: incompatible replaceUsing combinations are rejected without creating the table.
         for mode in ("ignore", "error"):
+            for opts, error in [
+                ({"replaceUsing": "k", "dataChange": "false"}, "DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS"),
+                ({"replaceUsing": "k", "replaceWhere": "k = 1"}, "DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE"),
+                ({"replaceUsing": "k", "partitionOverwriteMode": "dynamic"}, "DELTA_DYNAMIC_PARTITION_OVERWRITE"),
+                ({"replaceUsing": "k", "replaceOn": "k = 1"}, "DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS"),
+            ]:
+                with pytest.raises(Exception, match=error):
+                    incoming.write.format("delta").mode(mode).options(**opts).save(str(new_path))
             with pytest.raises(Exception, match="DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS"):
-                incoming.write.format("delta").mode(mode).options(replaceUsing="k", dataChange="false").save(str(path))
+                incoming.write.format("delta").mode(mode).options(
+                    replaceUsing="k", dataChange="false", path=str(new_path)
+                ).saveAsTable(new_table)
+        assert not new_path.exists()
+        assert not spark.catalog.tableExists(new_table)
         assert _delta_commits(path) == before
+
+        incoming.write.format("delta").mode("ignore").option("replaceUsing", "k").save(str(new_path))
+        assert spark.read.format("delta").load(str(new_path)).collect() == [(1, 20)]
 
         incoming.write.format("delta").mode("append").options(replaceUsing="k", overwriteSchema="false").save(str(path))
         incoming.writeTo(table).option("replaceUsing", "k").append()
@@ -2187,6 +2214,113 @@ def test_delta_io_replace_using_writer_v2_and_append_options(spark, tmp_path):
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {new_table}")
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("api", ["save", "saveAsTable"])
+def test_delta_io_replace_using_case_sensitive_non_key_columns(spark, tmp_path, api):
+    previous = spark.conf.get("spark.sql.caseSensitive")
+    path = tmp_path / f"replace_using_case_sensitive_{api}"
+    table = f"delta_replace_using_case_sensitive_{api}"
+    spark.sql(
+        f"CREATE TABLE {table} (p INT, id INT, v INT) USING DELTA PARTITIONED BY (p) "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1, 10), (2, 2, 11)")  # noqa: S608
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        before = _delta_commits(path)
+
+        def write(frame, **opts):
+            writer = frame.write.format("delta").mode("overwrite").options(**opts)
+            if api == "save":
+                writer.save(str(path))
+            else:
+                writer.saveAsTable(table)
+
+        # Key resolution honors spark.sql.caseSensitive=true.
+        with pytest.raises(Exception, match="UNRESOLVED_INSERT_REPLACE_USING_COLUMN"):
+            write(spark.sql("SELECT 1 AS p, 1 AS id, 20 AS v"), replaceUsing="ID")
+        # Incompatible type on a case-differing non-key column must still fail schema merge.
+        with pytest.raises(Exception, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+            write(spark.sql("SELECT 1 AS p, 1 AS id, '20' AS V"), replaceUsing="id")
+        assert _delta_commits(path) == before
+
+        # Non-key and partition columns match Delta's case-insensitive table schema even with mergeSchema=true.
+        write(spark.sql("SELECT 1 AS P, 1 AS id, 20 AS V"), replaceUsing="id")
+        assert spark.table(table).orderBy("id").collect() == [(1, 1, 20), (2, 2, 11)]
+
+        write(spark.sql("SELECT 1 AS P, 1 AS id, 30 AS V, 99 AS extra"), replaceUsing="id", mergeSchema="true")
+        assert spark.table(table).orderBy("id").collect() == [(1, 1, 30, 99), (2, 2, 11, None)]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_io_replace_using_nested_struct_key_order(spark, tmp_path):
+    path = tmp_path / "replace_using_nested_struct_key"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(f"CREATE TABLE {target} (k STRUCT<a: STRUCT<x: INT>, b: STRUCT<y: INT>>, v INT) USING DELTA")
+    spark.sql(
+        f"INSERT INTO {target} VALUES "  # noqa: S608
+        "(named_struct('a', named_struct('x', 1), 'b', named_struct('y', 2)), 10), "
+        "(named_struct('a', named_struct('x', 2), 'b', named_struct('y', 1)), 11)"
+    )
+    incoming = spark.sql("SELECT named_struct('b', named_struct('y', 2), 'a', named_struct('x', 1)) AS k, 20 AS v")
+    incoming.write.format("delta").mode("overwrite").option("replaceUsing", "k").save(str(path))
+    rows = spark.read.format("delta").load(str(path)).select("k.a.x", "k.b.y", "v").orderBy("v").collect()
+    assert rows == [(1, 2, 10), (1, 2, 20)]
+
+    # Mismatched inner field types at swapped positions must still be rejected.
+    bad_path = tmp_path / "replace_using_nested_struct_bad"
+    bad_target = f"delta.`{escape_sql_identifier(str(bad_path))}`"
+    spark.sql(f"CREATE TABLE {bad_target} (k STRUCT<a: STRUCT<x: INT>, b: STRUCT<y: STRING>>, v INT) USING DELTA")
+    spark.sql(
+        f"INSERT INTO {bad_target} VALUES (named_struct('a', named_struct('x', 1), 'b', named_struct('y', 's')), 10)"  # noqa: S608
+    )
+    before = _delta_commits(bad_path)
+    bad = spark.sql("SELECT named_struct('b', named_struct('y', 's'), 'a', named_struct('x', 1)) AS k, 20 AS v")
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.BINARY_OP_DIFF_TYPES"):
+        bad.write.format("delta").mode("overwrite").option("replaceUsing", "k").save(str(bad_path))
+    assert _delta_commits(bad_path) == before
+
+
+def test_delta_io_replace_using_save_as_table_delta_path(spark, tmp_path):
+    path = tmp_path / "replace_using_sat_delta_path"
+    other_path = tmp_path / "replace_using_sat_other"
+    missing_path = tmp_path / "replace_using_sat_missing"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.createDataFrame([(1, "t1"), (2, "t2")], "id INT, v STRING").write.format("delta").save(str(path))
+
+    spark.createDataFrame([(1, "s1"), (3, "s3")], "id INT, v STRING").write.format("delta").mode("overwrite").option(
+        "replaceUsing", "id"
+    ).saveAsTable(target)
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [(1, "s1"), (2, "t2"), (3, "s3")]
+
+    spark.createDataFrame([(2, "s2", 99)], "id INT, v STRING, extra INT").write.format("delta").mode(
+        "overwrite"
+    ).options(replaceUsing="id", mergeSchema="true").saveAsTable(target)
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [
+        (1, "s1", None),
+        (2, "s2", 99),
+        (3, "s3", None),
+    ]
+
+    before = _delta_commits(path)
+    with pytest.raises(Exception, match="DELTA_AMBIGUOUS_PATHS_IN_CREATE_TABLE"):
+        spark.createDataFrame([(1, "x")], "id INT, v STRING").write.format("delta").mode("overwrite").options(
+            replaceUsing="id", path=str(other_path)
+        ).saveAsTable(target)
+    with pytest.raises(Exception, match="TABLE_OR_VIEW_NOT_FOUND"):
+        spark.createDataFrame([(1, "x")], "id INT, v STRING").write.format("parquet").mode("overwrite").option(
+            "replaceUsing", "id"
+        ).saveAsTable(target)
+    with pytest.raises(Exception, match=r"REPLACE USING requires an existing Delta table"):
+        spark.createDataFrame([(1, "x")], "id INT, v STRING").write.format("delta").mode("overwrite").option(
+            "replaceUsing", "id"
+        ).saveAsTable(f"delta.`{escape_sql_identifier(str(missing_path))}`")
+    assert _delta_commits(path) == before
+    assert not other_path.exists()
+    assert not missing_path.exists()
 
 
 def test_delta_io_replace_using_deletion_vectors_and_cdf(spark, tmp_path):

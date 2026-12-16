@@ -1340,7 +1340,7 @@ pub(super) fn replace_using_nested_type(
                     || (by_name
                         && left.iter().zip(right).any(|(l, r)| {
                             !spark_case_insensitive_name_eq(l.name(), r.name())
-                                && !same_delta_column_type(l.data_type(), r.data_type())
+                                && !same_delta_positional_type(l.data_type(), r.data_type())
                         })))
             {
                 return Err(PlanError::analysis(
@@ -1431,6 +1431,33 @@ pub(super) fn compatible_delta_write_type(
                 || same_delta_column_type(target, source)
                 || widening.is_some_and(|delta| delta.supports_type_widening(target, source))
         }
+    }
+}
+
+fn same_delta_positional_type(expected: &DataType, actual: &DataType) -> bool {
+    match (expected, actual) {
+        (DataType::Struct(left), DataType::Struct(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(left, right)| {
+                    same_delta_positional_type(left.data_type(), right.data_type())
+                })
+        }
+        (
+            DataType::List(left) | DataType::LargeList(left),
+            DataType::List(right) | DataType::LargeList(right),
+        )
+        | (DataType::Map(left, _), DataType::Map(right, _)) => {
+            same_delta_positional_type(left.data_type(), right.data_type())
+        }
+        (
+            DataType::Timestamp(left_unit, left_zone),
+            DataType::Timestamp(right_unit, right_zone),
+        ) => left_unit == right_unit && left_zone.is_some() == right_zone.is_some(),
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) => true,
+        _ => expected == actual,
     }
 }
 

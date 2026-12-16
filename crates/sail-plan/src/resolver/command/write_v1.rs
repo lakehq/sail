@@ -8,7 +8,9 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::command::write::{WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget};
+use crate::resolver::command::write::{
+    WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget, same_write_location,
+};
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -49,6 +51,14 @@ impl PlanResolver<'_> {
         let clustering_columns = self.resolve_write_cluster_by_columns(clustering_columns)?;
 
         let partition_by = self.resolve_write_partition_by_expressions(partitioning_columns)?;
+        let is_delta_source = source
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("delta"))
+            .unwrap_or_else(|| {
+                self.config
+                    .default_table_file_format
+                    .eq_ignore_ascii_case("delta")
+            });
         let mut builder = WritePlanBuilder::new()
             .with_partition_by(partition_by)
             .with_bucket_by(bucket_by)
@@ -125,18 +135,48 @@ impl PlanResolver<'_> {
                         });
                 }
                 Some(SaveMode::Overwrite) => {
-                    builder = builder
-                        .with_target(WriteTarget::Table {
-                            table,
-                            column_match: WriteColumnMatch::ByName,
-                        })
-                        .with_mode(match replace_using {
-                            Some(columns) => WriteMode::ReplaceUsing {
-                                columns,
-                                source_keys: vec![],
-                            },
-                            None => WriteMode::SaveAsTableOverwrite { replace_where },
-                        });
+                    if let Some(columns) = replace_using {
+                        if is_delta_source
+                            && let Some(path) = self
+                                .ctx
+                                .extension::<CatalogManager>()?
+                                .delta_table_path(table.parts())
+                                .await?
+                        {
+                            if let Some(requested) = find_write_option(&builder.options, "path")
+                                && !same_write_location("delta", requested, path)?
+                            {
+                                return Err(PlanError::invalid(format!(
+                                    "[DELTA_AMBIGUOUS_PATHS_IN_CREATE_TABLE] Cannot specify conflicting paths `{path}` and `{requested}`"
+                                )));
+                            }
+                            builder = builder
+                                .with_target(WriteTarget::DataSource)
+                                .with_format("delta".to_string())
+                                .with_mode(WriteMode::ReplaceUsing {
+                                    columns,
+                                    source_keys: vec![],
+                                })
+                                .with_options(vec![("path".to_string(), path.to_string())]);
+                        } else {
+                            builder = builder
+                                .with_target(WriteTarget::Table {
+                                    table,
+                                    column_match: WriteColumnMatch::ByName,
+                                })
+                                .with_mode(WriteMode::ReplaceUsing {
+                                    columns,
+                                    source_keys: vec![],
+                                });
+                        }
+                    } else {
+                        builder = builder
+                            .with_target(WriteTarget::Table {
+                                table,
+                                column_match: WriteColumnMatch::ByName,
+                            })
+                            .with_mode(WriteMode::SaveAsTableOverwrite { replace_where });
+                    }
                 }
             },
             SaveType::Table {
@@ -183,6 +223,15 @@ impl PlanResolver<'_> {
         };
         Box::pin(self.resolve_write_with_builder(input, builder, state)).await
     }
+}
+
+pub(super) fn parse_replace_using_column_names(
+    options: &[OptionLayer],
+) -> PlanResult<Option<Vec<String>>> {
+    let Some(value) = find_write_option(options, "replaceUsing") else {
+        return Ok(None);
+    };
+    parse_replace_using_columns(value).map(Some)
 }
 
 pub(super) fn parse_replace_using_option_layers(
@@ -252,6 +301,10 @@ fn parse_replace_using_with_lookup<'a>(
             "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceUsing and partitionOverwriteMode",
         ));
     }
+    parse_replace_using_columns(value).map(Some)
+}
+
+fn parse_replace_using_columns(value: &str) -> PlanResult<Vec<String>> {
     let mut columns = Vec::new();
     for name in value.split(',').map(str::trim) {
         if name.is_empty() {
@@ -280,5 +333,5 @@ fn parse_replace_using_with_lookup<'a>(
             columns.push(name.to_string());
         }
     }
-    Ok(Some(columns))
+    Ok(columns)
 }
