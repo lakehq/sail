@@ -1837,7 +1837,7 @@ async fn binary_search_ict_timestamp(
     target.ok_or(DeltaError::MissingVersion)
 }
 
-fn earliest_searchable_version(
+pub(crate) fn earliest_searchable_version(
     entries: &[ObjectMeta],
     catalog: Option<&CatalogManagedCommitSet>,
     latest_version: i64,

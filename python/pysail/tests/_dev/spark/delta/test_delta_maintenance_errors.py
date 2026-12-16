@@ -18,7 +18,7 @@ from pysail.tests._dev.spark.delta.utils import (
 )
 
 _NATIVE_REJECTION = (
-    r"(?i)(not implemented|not supported|unsupported|FULL mode only|parse error|parser error|syntax error"
+    r"(?i)(not implemented|not supported|unsupported|parse error|parser error|syntax error"
     r"|^invalid argument: found (?:REORG|GENERATE|FEATURE|USING) "
     r"at \d+:\d+ expected [^\n]+$)"
 )
@@ -86,6 +86,7 @@ def test_vacuum_invalid_target_preserves_files(spark, semantic_table, tmp_path, 
     [
         pytest.param("RETAIN -1 HOURS", r"^invalid argument: found - at \d+:\d+ expected number$", id="negative"),
         pytest.param("RETAIN 0 HOURS", "(?i)(retention|retain)", id="zero-guard"),
+        pytest.param("LITE RETAIN 0 HOURS", "(?i)(retention|retain)", id="lite-zero-guard"),
         pytest.param("RETAIN 1 HOURS", "(?i)(retention|retain)", id="short-guard"),
         pytest.param("RETAIN 168 HOURS RETAIN 200 HOURS", "(?i)duplicate", id="duplicate-retain"),
         pytest.param("DRY RUN DRY RUN", "(?i)duplicate", id="duplicate-dry-run"),
@@ -166,7 +167,6 @@ def test_history_invalid_limits_preserve_table(spark, semantic_table, limit, err
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors", id="drop-feature"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors TRUNCATE HISTORY", id="drop-feature-history"),
         pytest.param("OPTIMIZE {target} FULL", id="optimize-full"),
-        pytest.param("VACUUM {target} LITE", id="vacuum-lite"),
         pytest.param("VACUUM {target} USING INVENTORY {target}", id="vacuum-inventory"),
     ],
 )
