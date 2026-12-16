@@ -162,26 +162,25 @@ pub(crate) async fn build_replace_using_plan(
         let schema = plan.schema();
         let mut projection = Vec::with_capacity(target.fields().len() + 1);
         for field in target.fields().iter().chain([&path]) {
-            let matched = if field.name() == PATH_COLUMN {
-                schema
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| f.name() == PATH_COLUMN)
-            } else {
-                schema
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| f.name() == field.name())
-                    .or_else(|| {
-                        schema
-                            .fields()
-                            .iter()
-                            .enumerate()
-                            .find(|(_, f)| spark_case_insensitive_name_eq(f.name(), field.name()))
-                    })
-            };
+            let matched =
+                if field.name() == PATH_COLUMN {
+                    schema
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| f.name() == PATH_COLUMN)
+                } else {
+                    schema
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| f.name() == field.name())
+                        .or_else(|| {
+                            schema.fields().iter().enumerate().find(|(_, f)| {
+                                spark_case_insensitive_name_eq(f.name(), field.name())
+                            })
+                        })
+                };
             let expr = if let Some((index, from)) = matched {
                 cast_expr_for_union(
                     Arc::new(PhysicalColumn::new(from.name(), index)),
