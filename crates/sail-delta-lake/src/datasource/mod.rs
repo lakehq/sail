@@ -6,8 +6,9 @@
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::stats::{ColumnStatistics, Statistics};
 use datafusion::datasource::object_store::ObjectStoreUrl;
 pub use sail_common_datafusion::datasource::MERGE_FILE_COLUMN as PATH_COLUMN;
@@ -276,6 +277,24 @@ pub struct DeltaScanConfig {
 }
 
 impl DeltaScanConfig {
+    /// Rewrites read the effective values under the physical names used by the writer.
+    pub(crate) fn enable_row_tracking(
+        &mut self,
+        snapshot: &DeltaSnapshot,
+        schema: &SchemaRef,
+        columns: &Option<(String, String)>,
+    ) -> SchemaRef {
+        if let Some(names) = columns {
+            let mut tracking = RowTrackingScanColumns::new(snapshot, names.clone());
+            // The DV writer and the default row ID calculation share one physical index.
+            if let Some(index) = &self.row_index_column_name {
+                tracking.row_index.clone_from(index);
+            }
+            self.row_tracking_columns = Some(tracking);
+        }
+        with_row_tracking_fields(schema, columns)
+    }
+
     pub(crate) fn file_constants_name(&self) -> &str {
         self.row_tracking_columns
             .as_ref()
@@ -302,7 +321,27 @@ pub(crate) struct RowTrackingScanColumns {
     pub file_constants: String,
 }
 
+pub(crate) fn with_row_tracking_fields(
+    schema: &SchemaRef,
+    columns: &Option<(String, String)>,
+) -> SchemaRef {
+    let Some((id, version)) = columns else {
+        return Arc::clone(schema);
+    };
+    let mut fields = schema.fields().to_vec();
+    fields.extend([id, version].map(|name| Arc::new(Field::new(name, DataType::Int64, true))));
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
 impl RowTrackingScanColumns {
+    pub(crate) fn rewrite_columns(
+        snapshot: &DeltaSnapshot,
+    ) -> datafusion::common::Result<Option<(String, String)>> {
+        Self::enabled(snapshot)
+            .then(|| Self::names(snapshot))
+            .transpose()
+    }
+
     pub(crate) fn enabled(snapshot: &DeltaSnapshot) -> bool {
         snapshot
             .protocol()
@@ -324,7 +363,7 @@ impl RowTrackingScanColumns {
         Ok((row_id.to_string(), commit_version.to_string()))
     }
 
-    /// OPTIMIZE reads both columns directly. A metadata projection can request either one.
+    /// Rewrites read both columns directly. A metadata projection can request either one.
     pub(crate) fn projected<'a>(
         &'a self,
         metadata: &'a [FileMetadataField],

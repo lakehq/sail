@@ -116,6 +116,14 @@ impl DeltaTableSource {
         })
     }
 
+    pub(super) fn with_row_tracking(&self, columns: &Option<(String, String)>) -> Self {
+        let mut table = self.clone();
+        table.schema = table
+            .config
+            .enable_row_tracking(&self.snapshot, &self.schema, columns);
+        table
+    }
+
     pub(crate) fn with_file_metadata(&self, metadata: Vec<FileMetadataField>) -> Self {
         let mut table = self.clone();
         let mut schema = table.schema.as_ref().clone();

@@ -22,10 +22,12 @@ pub fn expand_update_node(mut info: UpdateInfo) -> Result<LogicalPlan> {
         row_index_deletes: row_index_column.is_some(),
         change_data: super::merge::change_data_enabled(&info.target_plan)?,
     };
+    let tracking = super::merge::row_tracking_columns(&info.target_plan)?;
     info.target_plan = Arc::new(ensure_row_level_metadata_columns(
         info.target_plan.as_ref().clone(),
         MERGE_FILE_COLUMN,
         row_index_column,
+        &tracking,
     )?);
     Ok(LogicalPlan::Extension(Extension {
         node: Arc::new(
@@ -35,7 +37,7 @@ pub fn expand_update_node(mut info: UpdateInfo) -> Result<LogicalPlan> {
                 requirements,
                 MERGE_FILE_COLUMN,
                 row_index_column,
-                &[],
+                &super::merge::tracking_names(&tracking),
             )?
             .with_output(CommandOutput::AffectedRows),
         ),

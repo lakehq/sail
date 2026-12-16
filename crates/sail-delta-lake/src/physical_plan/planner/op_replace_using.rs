@@ -26,7 +26,7 @@ use sail_function::scalar::r#struct::struct_rename::StructRename;
 
 use super::context::PlannerContext;
 use super::utils::{build_log_replay_pipeline, cast_expr_for_union, prepare_delta_writer_input};
-use crate::datasource::{DeltaScanConfig, PATH_COLUMN, df_logical_schema};
+use crate::datasource::{DeltaScanConfig, PATH_COLUMN, RowTrackingScanColumns, df_logical_schema};
 use crate::physical_plan::{
     DeltaCommitExec, DeltaScanByAddsExec, DeltaWriterExec, DeltaWriterExecOptions,
 };
@@ -120,7 +120,8 @@ pub(crate) async fn build_replace_using_plan(
         Some(operation),
         change_data,
     )?;
-    let scan_config = DeltaScanConfig {
+    let tracking = RowTrackingScanColumns::rewrite_columns(snapshot)?;
+    let mut scan_config = DeltaScanConfig {
         file_column_name: Some(PATH_COLUMN.to_string()),
         ..Default::default()
     };
@@ -133,6 +134,7 @@ pub(crate) async fn build_replace_using_plan(
         Some(table_schema.clone()),
     )
     .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let scan_schema = scan_config.enable_row_tracking(snapshot, &scan_schema, &tracking);
     let old = Arc::new(DeltaScanByAddsExec::new(
         build_log_replay_pipeline(ctx, snapshot).await?,
         ctx.table_url().clone(),
@@ -149,7 +151,11 @@ pub(crate) async fn build_replace_using_plan(
     // Cast both sides to the committed schema before comparing keys. New
     // fields added by mergeSchema are null in rows copied from older files.
     let target = write_context.final_schema_ref()?;
-    let path = Arc::new(Field::new(PATH_COLUMN, DataType::Utf8, true));
+    let mut metadata = vec![Arc::new(Field::new(PATH_COLUMN, DataType::Utf8, true))];
+    if let Some((id, version)) = &tracking {
+        metadata
+            .extend([id, version].map(|name| Arc::new(Field::new(name, DataType::Int64, true))));
+    }
     let timezone = ctx
         .session()
         .config()
@@ -160,15 +166,16 @@ pub(crate) async fn build_replace_using_plan(
         .map(|tz| tz.as_str());
     let align = |plan: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
         let schema = plan.schema();
-        let mut projection = Vec::with_capacity(target.fields().len() + 1);
-        for field in target.fields().iter().chain([&path]) {
+        let mut projection = Vec::with_capacity(target.fields().len() + metadata.len());
+        for field in target.fields().iter().chain(&metadata) {
+            let is_metadata = metadata.iter().any(|m| m.name() == field.name());
             let matched =
-                if field.name() == PATH_COLUMN {
+                if is_metadata {
                     schema
                         .fields()
                         .iter()
                         .enumerate()
-                        .find(|(_, f)| f.name() == PATH_COLUMN)
+                        .find(|(_, f)| f.name() == field.name())
                 } else {
                     schema
                         .fields()
@@ -188,7 +195,7 @@ pub(crate) async fn build_replace_using_plan(
                     field.data_type(),
                     timezone,
                 )
-            } else if field.name() == PATH_COLUMN || ctx.options().merge_schema {
+            } else if is_metadata || ctx.options().merge_schema {
                 Arc::new(Literal::new(ScalarValue::try_from(field.data_type())?))
             } else {
                 return plan_err!("Missing REPLACE USING column '{}'", field.name());
@@ -257,7 +264,7 @@ pub(crate) async fn build_replace_using_plan(
     let mut projection = target
         .fields()
         .iter()
-        .chain([&path])
+        .chain(&metadata)
         .enumerate()
         .map(|(index, field)| {
             (
@@ -278,6 +285,7 @@ pub(crate) async fn build_replace_using_plan(
         .with_identity_columns(ctx.identity_columns().clone());
     options.change_data_row_tags = change_data;
     options.replace_using = true;
+    options.materialized_row_tracking_columns = tracking;
     let writer = Arc::new(DeltaWriterExec::new(
         rows.clone(),
         ctx.table_url().clone(),
