@@ -8647,6 +8647,107 @@ mod tests {
     }
 
     #[test]
+    fn test_round_trip_delta_scan_by_adds_preserves_metadata_and_row_tracking() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let table_url = Url::parse("file:///tmp/delta-row-tracking")
+            .map_err(|e| plan_datafusion_err!("invalid test table URL: {e}"))?;
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("value", DataType::Utf8, true),
+        ]));
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new(
+                "_metadata",
+                DataType::Struct(
+                    vec![
+                        Field::new("file_path", DataType::Utf8, false),
+                        Field::new("file_block_start", DataType::Int64, false),
+                        Field::new("row_id", DataType::Int64, false),
+                        Field::new("row_commit_version", DataType::Int64, false),
+                    ]
+                    .into(),
+                ),
+                false,
+            ),
+        ]));
+        let config_json = serde_json::json!({
+            "file_metadata": ["Path", "BlockStart", "RowId", "RowCommitVersion"],
+            "file_column_name": null,
+            "row_index_column_name": null,
+            "hash_partition_files": false,
+            "wrap_partition_values": true,
+            "enable_parquet_pushdown": true,
+            "schema": null,
+            "commit_version_column_name": null,
+            "commit_timestamp_column_name": null,
+            "delta_log_replay_strategy": "auto",
+            "metadata_aggregate": null,
+            "row_tracking_columns": {
+                "row_id": "_row-id-col-abc",
+                "commit_version": "_row-commit-version-col-def",
+                "base_row_id": "__sail_delta_rt_base_row_id",
+                "default_commit_version": "__sail_delta_rt_default_commit_version",
+                "row_index": "__sail_delta_rt_row_index",
+                "file_constants": "_metadata"
+            }
+        });
+        let scan_config: sail_delta_lake::datasource::DeltaScanConfig =
+            serde_json::from_value(config_json)
+                .map_err(|e| plan_datafusion_err!("failed to construct DeltaScanConfig: {e}"))?;
+        let expected_config_json = serde_json::to_value(&scan_config).map_err(|e| {
+            plan_datafusion_err!("failed to serialize expected DeltaScanConfig: {e}")
+        })?;
+
+        let plan = Arc::new(DeltaScanByAddsExec::new(
+            input,
+            table_url.clone(),
+            "table-rt".to_string(),
+            7,
+            table_schema,
+            output_schema.clone(),
+            scan_config,
+            Some(vec![0, 2]),
+            Some(10),
+            None,
+            None,
+        ));
+
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let scan = decoded
+            .downcast_ref::<DeltaScanByAddsExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not DeltaScanByAddsExec"))?;
+
+        assert_eq!(scan.table_url(), &table_url);
+        assert_eq!(scan.table_id(), "table-rt");
+        assert_eq!(scan.version(), 7);
+        assert_eq!(scan.output_schema(), &output_schema);
+        assert_eq!(scan.projection(), Some([0, 2].as_slice()));
+        assert_eq!(scan.limit(), Some(10));
+        let actual_config_json = serde_json::to_value(scan.scan_config()).map_err(|e| {
+            plan_datafusion_err!("failed to serialize decoded DeltaScanConfig: {e}")
+        })?;
+        assert_eq!(actual_config_json, expected_config_json);
+        assert_eq!(
+            actual_config_json["file_metadata"],
+            serde_json::json!(["Path", "BlockStart", "RowId", "RowCommitVersion"])
+        );
+        assert_eq!(
+            actual_config_json["row_tracking_columns"]["row_id"],
+            serde_json::json!("_row-id-col-abc")
+        );
+        assert_eq!(
+            actual_config_json["row_tracking_columns"]["commit_version"],
+            serde_json::json!("_row-commit-version-col-def")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_round_trip_delta_discovery_preserves_state() -> Result<()> {
         use datafusion::physical_plan::empty::EmptyExec;
 

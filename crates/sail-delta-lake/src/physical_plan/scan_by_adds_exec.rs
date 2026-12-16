@@ -247,13 +247,11 @@ impl ScanByAddsStreamState {
                         );
                     }
                     crate::spec::ColumnMappingMode::Id => {
-                        if let Ok(aliases) = serde_json::to_string(&[col_name]) {
-                            metadata.insert(
-                                sail_common_datafusion::schema_evolution::FIELD_ALIASES_METADATA_KEY
-                                    .to_string(),
-                                aliases,
-                            );
-                        }
+                        metadata.insert(
+                            sail_common_datafusion::schema_evolution::FIELD_PHYSICAL_NAME_METADATA_KEY
+                                .to_string(),
+                            col_name.to_string(),
+                        );
                     }
                     crate::spec::ColumnMappingMode::None => {}
                 }

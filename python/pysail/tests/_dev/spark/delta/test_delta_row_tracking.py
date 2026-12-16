@@ -1757,3 +1757,152 @@ def test_optimize_after_row_tracking_suspension(spark, tmp_path, request, clause
     assert pq.ParquetFile(path / add["path"]).schema_arrow.names == ["id"]
     (info,) = [a["commitInfo"] for a in actions if "commitInfo" in a]
     assert (info.get("tags") or {}).get("delta.rowTracking.preserved") is None
+
+
+@pytest.mark.parametrize(
+    ("row_id_fid", "commit_ver_fid"),
+    [
+        pytest.param(2147483540, 2147483539, id="iceberg-compat-v3"),
+        pytest.param(999, 1000, id="arbitrary-field-ids"),
+    ],
+)
+@pytest.mark.parametrize("metadata_as_data", [False, True], ids=["eager", "replay"])
+def test_row_tracking_id_column_mapping_materialized_columns_with_parquet_field_ids(
+    spark, tmp_path, row_id_fid, commit_ver_fid, metadata_as_data
+):
+    path = tmp_path / "rt_id_parquet_field_ids"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, value STRING, info STRUCT<tag: STRING>) USING delta "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.columnMapping.mode' = 'id')"
+    ).collect()
+    spark.sql(
+        f"INSERT INTO {table} VALUES (1, 'a', named_struct('tag', 't1')), (2, 'b', named_struct('tag', 't2'))"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (3, 'c', named_struct('tag', 't3'))").collect()
+    # Compact into a single Parquet file with materialized row tracking columns.
+    assert spark.sql(f"OPTIMIZE {table}").first().metrics.numFilesAdded == 1
+
+    configuration = _effective(path, "metaData")["configuration"]
+    row_id_col = configuration[_ROW_ID_COLUMN]
+    commit_ver_col = configuration[_ROW_COMMIT_VERSION_COLUMN]
+
+    latest_version = max(_commits(path))
+    commit_path = path / "_delta_log" / f"{latest_version:020d}.json"
+    commit_actions = [json.loads(line) for line in commit_path.read_text(encoding="utf-8").splitlines() if line]
+    (add,) = [action["add"] for action in commit_actions if "add" in action]
+
+    # Rewrite the active Parquet file so materialized row tracking columns carry PARQUET:field_id
+    # metadata (as written by Delta IcebergCompatV3 or writers attaching custom field IDs), with
+    # distinct materialized values (plus one NULL row to verify per-row fallback) versus add defaults.
+    original_parquet = path / add["path"]
+    arrow_table = pq.read_table(original_parquet)
+    id_physical = next(
+        field.name
+        for field in arrow_table.schema
+        if field.name not in (row_id_col, commit_ver_col) and pa.types.is_int64(field.type)
+    )
+    row_ids_by_id = {1: 100, 2: None, 3: 300}
+    commit_vers_by_id = {1: 11, 2: None, 3: 33}
+    id_values = arrow_table.column(id_physical).to_pylist()
+    mat_row_ids = pa.array([row_ids_by_id[v] for v in id_values], type=pa.int64())
+    mat_commit_vers = pa.array([commit_vers_by_id[v] for v in id_values], type=pa.int64())
+
+    new_fields = []
+    new_columns = []
+    for i, field in enumerate(arrow_table.schema):
+        if field.name == row_id_col:
+            meta = dict(field.metadata or {})
+            meta[b"PARQUET:field_id"] = str(row_id_fid).encode()
+            new_fields.append(field.with_metadata(meta))
+            new_columns.append(mat_row_ids)
+        elif field.name == commit_ver_col:
+            meta = dict(field.metadata or {})
+            meta[b"PARQUET:field_id"] = str(commit_ver_fid).encode()
+            new_fields.append(field.with_metadata(meta))
+            new_columns.append(mat_commit_vers)
+        else:
+            new_fields.append(field)
+            new_columns.append(arrow_table.column(i))
+
+    rewritten_name = f"part-fid-{row_id_fid}-{commit_ver_fid}.parquet"
+    rewritten_path = path / rewritten_name
+    pq.write_table(pa.Table.from_arrays(new_columns, schema=pa.schema(new_fields)), rewritten_path)
+    original_parquet.unlink()
+
+    # Verify Parquet footer actually persisted PARQUET:field_id on the materialized columns.
+    footer_schema = pq.ParquetFile(rewritten_path).schema_arrow
+    assert footer_schema.field(row_id_col).metadata[b"PARQUET:field_id"] == str(row_id_fid).encode()
+    assert footer_schema.field(commit_ver_col).metadata[b"PARQUET:field_id"] == str(commit_ver_fid).encode()
+
+    base_row_id = 500
+    default_commit_version = 77
+    add["path"] = rewritten_name
+    add["size"] = rewritten_path.stat().st_size
+    add["baseRowId"] = base_row_id
+    add["defaultRowCommitVersion"] = default_commit_version
+    for action in commit_actions:
+        if "domainMetadata" in action and action["domainMetadata"]["domain"] == "delta.rowTracking":
+            action["domainMetadata"]["configuration"] = json.dumps(
+                {"rowIdHighWaterMark": base_row_id + len(id_values) - 1}
+            )
+    commit_path.write_text(
+        "\n".join(json.dumps(action) for action in commit_actions) + "\n",
+        encoding="utf-8",
+    )
+
+    null_row_index = id_values.index(2)
+    expected = [
+        (1, "a", "t1", 100, 11),
+        (2, "b", "t2", base_row_id + null_row_index, default_commit_version),
+        (3, "c", "t3", 300, 33),
+    ]
+
+    df = spark.read.format("delta").option("metadataAsDataRead", str(metadata_as_data).lower()).load(str(path))
+    rows = (
+        df.selectExpr(
+            "id",
+            "value",
+            "info.tag AS tag",
+            "_metadata.row_id AS row_id",
+            "_metadata.row_commit_version AS row_commit_version",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.id, r.value, r.tag, r.row_id, r.row_commit_version) for r in rows] == expected
+
+    # Full _metadata struct projection.
+    full_rows = df.select("id", "_metadata").orderBy("id").collect()
+    assert [(r.id, r["_metadata"].row_id, r["_metadata"].row_commit_version) for r in full_rows] == [
+        (row[0], row[3], row[4]) for row in expected
+    ]
+    assert all(r["_metadata"].file_name == rewritten_name and r["_metadata"].file_size > 0 for r in full_rows)
+
+    # Pushed-down filter on ID-mapped column and unprojected filter column.
+    assert df.where("id = 1").selectExpr(
+        "id", "_metadata.row_id AS row_id", "_metadata.row_commit_version AS row_commit_version"
+    ).collect() == [Row(id=1, row_id=100, row_commit_version=11)]
+    assert df.where("value = 'c'").selectExpr(
+        "_metadata.row_id AS row_id", "_metadata.row_commit_version AS row_commit_version"
+    ).collect() == [Row(row_id=300, row_commit_version=33)]
+
+    # Subsequent OPTIMIZE preserves materialized row IDs and commit versions from the identified columns.
+    if not metadata_as_data:
+        spark.sql(f"INSERT INTO {table} VALUES (4, 'd', named_struct('tag', 't4'))").collect()
+        assert spark.sql(f"OPTIMIZE {table}").first().metrics.numFilesRemoved == 2
+        after_opt = (
+            spark.read.format("delta")
+            .load(str(path))
+            .where("id <= 3")
+            .selectExpr(
+                "id",
+                "value",
+                "info.tag AS tag",
+                "_metadata.row_id AS row_id",
+                "_metadata.row_commit_version AS row_commit_version",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [(r.id, r.value, r.tag, r.row_id, r.row_commit_version) for r in after_opt] == expected

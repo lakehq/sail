@@ -417,6 +417,8 @@ pub(crate) async fn plan_delta_metadata_aggregate(
         .ensure_data_read_supported()
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let mut config = table.config().clone();
+    config.file_metadata.clear();
+    config.row_tracking_columns = None;
     config.metadata_aggregate = Some(DeltaMetadataAggregateConfig {
         group_columns: source.group_columns.clone(),
     });
