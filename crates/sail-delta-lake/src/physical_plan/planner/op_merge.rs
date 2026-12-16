@@ -60,14 +60,6 @@ pub struct RowLevelWriteInfo {
     pub operation: Option<DeltaOperation>,
 }
 
-/// Internal metadata columns stripped before passing rows to DeltaWriterExec.
-///
-/// Operation/metric columns are intentionally preserved for DeltaWriterExec so it
-/// can populate MERGE operationMetrics before dropping them from Parquet output.
-/// TODO: Share this internal-column boundary with future row-level writers so
-/// each sink can consume row intent before stripping Sail metadata.
-const INTERNAL_ROW_LEVEL_COLUMNS: &[&str] = &[PATH_COLUMN, MERGE_ROW_INDEX_COLUMN];
-
 /// Entry point for MERGE execution. Expects the logical MERGE to be fully
 /// expanded during Delta logical MERGE planning and passed down as pre-expanded plans.
 pub async fn build_merge_plan(
@@ -654,11 +646,17 @@ fn prepare_row_level_writer_rows(
         return Ok(input);
     }
     options.materialized_row_tracking_columns = RowTrackingScanColumns::rewrite_columns(snapshot)?;
+    // Only MERGE with extra metadata forwards the DV row index. A COW
+    // UPDATE can have a user column with that name.
+    let strip_index =
+        options.merge_on_read && options.row_level_command == Some(RowLevelCommand::Merge);
     let mut projections = schema
         .fields()
         .iter()
         .enumerate()
-        .filter(|(_, f)| !INTERNAL_ROW_LEVEL_COLUMNS.contains(&f.name().as_str()))
+        .filter(|(_, f)| {
+            f.name() != PATH_COLUMN && !(strip_index && f.name() == MERGE_ROW_INDEX_COLUMN)
+        })
         .map(|(i, f)| {
             (
                 Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
