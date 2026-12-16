@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use datafusion::arrow::array::RecordBatch;
-use datafusion::catalog::Session;
 use datafusion::common::{Result, exec_err, not_impl_err, plan_err};
+use datafusion::execution::TaskContext;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
-use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
+use sail_common_datafusion::lakeprocedure::{LakeProcedureCall, LakeProcedureInvocation};
 use serde_json::json;
 use url::Url;
 
@@ -20,18 +20,23 @@ use crate::delta_log::LogStoreRef;
 use crate::schema::arrow_field_physical_name;
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
-use crate::spec::{DeletionVectorDescriptor, DeltaError, DeltaOperation, TableFeature};
+use crate::spec::{DeletionVectorDescriptor, DeltaError, DeltaOperation};
 use crate::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 
 mod lite;
+mod managed;
+
+use managed::ManagedVacuum;
+pub(super) use managed::validate_catalog;
 
 pub(super) async fn execute(
-    session: &dyn Session,
+    context: &TaskContext,
     snapshot: Arc<DeltaSnapshot>,
     log_store: LogStoreRef,
-    invocation: &LakeProcedureInvocation,
+    call: &LakeProcedureCall,
     options: &BTreeMap<String, String>,
 ) -> Result<RecordBatch> {
+    let invocation = &call.invocation;
     let flag = |key: &str, default| {
         options
             .get(key)
@@ -87,23 +92,44 @@ pub(super) async fn execute(
         .timestamp_millis()
         .checked_sub(retention)
         .ok_or_else(|| DeltaError::generic("VACUUM retention timestamp overflow"))?;
-    let protected = protected_files(&snapshot, cutoff)?;
+    let mut protected = protected_files(&snapshot, cutoff)?;
+    // A ratified change file can be older than the commit that introduced it.
+    if !lite && let Some(catalog) = &snapshot.load_config().catalog_managed_commits {
+        for commit in &catalog.commits {
+            if commit
+                .in_commit_timestamp
+                .is_none_or(|timestamp| timestamp >= cutoff)
+            {
+                lite::protect_commit_range(
+                    &snapshot,
+                    &log_store,
+                    commit.version,
+                    commit.version,
+                    &mut protected,
+                )
+                .await?;
+            }
+        }
+    }
     let store = log_store.object_store(None);
     let root = snapshot.table_url();
-    let concurrency = session.config().target_partitions();
+    let concurrency = context.session_config().target_partitions();
     let mut directories = HashSet::new();
     let mut progress = lite::LastVacuumInfo::default();
     let mut candidates = Vec::new();
+    let mut dry_paths = Vec::new();
     let (count, bytes) = if lite {
         let (files, info) = lite::discover(&snapshot, &log_store, cutoff, &protected).await?;
         if dry_run {
-            return dry_run_result(invocation, root, files.keys());
+            dry_paths.extend(files.into_keys());
+            (0, 0)
+        } else {
+            progress = info;
+            let count = files.len();
+            let bytes = total_bytes(files.values().copied())?;
+            candidates = lite::stat_candidates(store.as_ref(), files, concurrency).await?;
+            (count, bytes)
         }
-        progress = info;
-        let count = files.len();
-        let bytes = total_bytes(files.values().copied())?;
-        candidates = lite::stat_candidates(store.as_ref(), files, concurrency).await?;
-        (count, bytes)
     } else {
         let partition_names = snapshot
             .metadata()
@@ -130,71 +156,106 @@ pub(super) async fn execute(
                 candidates.push(meta);
             }
         }
-        if dry_run {
-            return dry_run_result(
-                invocation,
-                root,
-                candidates.iter().map(|file| &file.location),
-            );
-        }
         (
             candidates.len(),
             total_bytes(candidates.iter().map(|file| file.size))?,
         )
     };
-    let start_metrics = HashMap::from([
-        ("numFilesToDelete".to_string(), json!(count)),
-        ("sizeOfDataToDelete".to_string(), json!(bytes)),
-    ]);
-    if logging {
-        CommitBuilder::from(CommitProperties::default().with_operation_metrics(start_metrics))
-            .build(
-                Some(snapshot.clone()),
-                log_store.clone(),
-                DeltaOperation::VacuumStart {
-                    retention_check_enabled: safety,
-                    specified_retention_millis: specified,
-                    default_retention_millis: default_retention,
-                },
-            )
+    let mut catalog = None;
+    let mut latest = snapshot.clone();
+    if snapshot.protocol().is_catalog_managed() {
+        let managed = ManagedVacuum { context, call };
+        let (lakehouse, refreshed) = managed
+            .refresh(&snapshot, &log_store, cutoff, &mut protected)
             .await?;
+        latest = refreshed;
+        catalog = Some((managed, lakehouse));
     }
-    // Protect references committed while discovery was running, and recheck object identity.
-    let latest = Arc::new(
-        DeltaSnapshot::try_new(
-            log_store.as_ref(),
-            snapshot.load_config().clone(),
-            None,
-            None,
-        )
-        .await?,
-    );
-    PROTOCOL
-        .can_write_to_protocol(latest.protocol())
-        .map_err(DeltaError::from)?;
-    if latest.metadata() != snapshot.metadata() || latest.protocol() != snapshot.protocol() {
-        return exec_err!(
-            "Delta metadata or protocol changed during VACUUM discovery; retry the operation"
+    if dry_run {
+        return dry_run_result(
+            invocation,
+            root,
+            dry_paths
+                .iter()
+                .chain(candidates.iter().map(|file| &file.location))
+                .filter(|path| !protected.contains(*path)),
         );
     }
-    if latest
-        .protocol()
-        .has_writer_feature(&TableFeature::CatalogManaged)
-    {
-        return not_impl_err!("VACUUM cannot delete files after the table becomes catalog-managed");
+
+    if logging {
+        let start_metrics = HashMap::from([
+            ("numFilesToDelete".to_string(), json!(count)),
+            ("sizeOfDataToDelete".to_string(), json!(bytes)),
+        ]);
+        let properties = CommitProperties::default().with_operation_metrics(start_metrics);
+        let operation = DeltaOperation::VacuumStart {
+            retention_check_enabled: safety,
+            specified_retention_millis: specified,
+            default_retention_millis: default_retention,
+        };
+        if let Some((managed, lakehouse)) = &mut catalog {
+            let version = managed
+                .commit(
+                    lakehouse,
+                    latest.clone(),
+                    &log_store,
+                    &operation,
+                    properties,
+                )
+                .await?;
+            (*lakehouse, latest) = managed
+                .refresh(&latest, &log_store, cutoff, &mut protected)
+                .await?;
+            if latest.version() < version {
+                return exec_err!("Delta catalog has not confirmed the VACUUM START version");
+            }
+        } else {
+            CommitBuilder::from(properties)
+                .build(Some(snapshot.clone()), log_store.clone(), operation)
+                .await?;
+        }
     }
-    let mut protected = protected_files(&latest, cutoff)?;
-    if lite && !candidates.is_empty() && latest.version() > snapshot.version() {
-        lite::protect_commit_range(
-            &latest,
-            &log_store,
-            snapshot.version() + 1,
-            latest.version(),
-            &mut protected,
-        )
-        .await?;
+    if catalog.is_none() {
+        // Protect references committed while discovery was running.
+        latest = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                snapshot.load_config().clone(),
+                None,
+                None,
+            )
+            .await?,
+        );
+        PROTOCOL
+            .can_write_to_protocol(latest.protocol())
+            .map_err(DeltaError::from)?;
+        if latest.metadata() != snapshot.metadata() || latest.protocol() != snapshot.protocol() {
+            return exec_err!(
+                "Delta metadata or protocol changed during VACUUM discovery; retry the operation"
+            );
+        }
+        if latest.protocol().is_catalog_managed() {
+            return not_impl_err!(
+                "VACUUM cannot delete files after the table becomes catalog-managed"
+            );
+        }
+        protected = protected_files(&latest, cutoff)?;
+        if lite && !candidates.is_empty() && latest.version() > snapshot.version() {
+            lite::protect_commit_range(
+                &latest,
+                &log_store,
+                snapshot.version() + 1,
+                latest.version(),
+                &mut protected,
+            )
+            .await?;
+        }
     }
-    let deleted = delete_candidates(store.clone(), &candidates, &protected, concurrency).await?;
+    let guard = catalog
+        .as_ref()
+        .map(|(managed, _)| (managed, latest.as_ref()));
+    let deleted =
+        delete_candidates(store.clone(), &candidates, &protected, concurrency, guard).await?;
     if logging {
         let end_metrics = HashMap::from([
             ("numDeletedFiles".to_string(), json!(deleted)),
@@ -203,9 +264,17 @@ pub(super) async fn execute(
                 json!(directories.len() + 1),
             ),
         ]);
-        CommitBuilder::from(CommitProperties::default().with_operation_metrics(end_metrics))
-            .build(Some(latest), log_store, DeltaOperation::VacuumEnd {})
-            .await?;
+        let properties = CommitProperties::default().with_operation_metrics(end_metrics);
+        let operation = DeltaOperation::VacuumEnd {};
+        if let Some((managed, lakehouse)) = catalog {
+            managed
+                .commit(&lakehouse, latest, &log_store, &operation, properties)
+                .await?;
+        } else {
+            CommitBuilder::from(properties)
+                .build(Some(latest), log_store, operation)
+                .await?;
+        }
     }
     // A failed progress write may require a longer scan on the next run.
     let persist_result = if lite {
@@ -258,7 +327,8 @@ async fn delete_candidates(
     candidates: &[ObjectMeta],
     protected: &HashSet<Path>,
     concurrency: usize,
-) -> object_store::Result<u64> {
+    guard: Option<(&ManagedVacuum<'_>, &DeltaSnapshot)>,
+) -> Result<u64> {
     let mut deleted = 0;
     // Bound the interval between identity checks and deletion while allowing backend batching.
     for batch in candidates.chunks(1000) {
@@ -285,12 +355,18 @@ async fn delete_candidates(
             .try_filter_map(|path| futures::future::ready(Ok(path)))
             .try_collect::<Vec<_>>()
             .await?;
+        if let Some((managed, snapshot)) = guard
+            && !locations.is_empty()
+        {
+            // The catalog has no atomic compare-and-delete. Recheck each batch after HEAD.
+            managed.check_before_delete(snapshot).await?;
+        }
         let mut results = store.delete_stream(stream::iter(locations.into_iter().map(Ok)).boxed());
         while let Some(result) = results.next().await {
             match result {
                 Ok(_) => deleted += 1,
                 Err(object_store::Error::NotFound { .. }) => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -466,6 +542,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::spec::TableFeature;
 
     #[test]
     fn vacuum_resolves_relative_object_paths() {
@@ -1995,7 +2072,7 @@ mod tests {
         candidates[1].last_modified = store.head(&changed).await.unwrap().last_modified;
         store.inner.delete(&Path::from("file-0002")).await.unwrap();
         assert_eq!(
-            delete_candidates(store.clone(), &candidates, &protected, 4)
+            delete_candidates(store.clone(), &candidates, &protected, 4, None)
                 .await
                 .unwrap(),
             1002
@@ -2035,12 +2112,12 @@ mod tests {
             });
             store.put(&Path::from("file"), "old".into()).await.unwrap();
             let candidates = store.list(None).try_collect::<Vec<_>>().await.unwrap();
-            let error = delete_candidates(store.clone(), &candidates, &HashSet::new(), 4)
+            let error = delete_candidates(store.clone(), &candidates, &HashSet::new(), 4, None)
                 .await
                 .unwrap_err();
             assert!(matches!(
                 error,
-                object_store::Error::PermissionDenied { .. }
+                datafusion_common::DataFusionError::ObjectStore(error) if matches!(*error, object_store::Error::PermissionDenied { .. })
             ));
             assert_eq!(store.batches.lock().unwrap().len(), usize::from(!fail_head));
             assert_eq!(

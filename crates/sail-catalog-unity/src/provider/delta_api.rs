@@ -616,6 +616,7 @@ impl UnityCatalogProvider {
                 },
                 commits: None,
                 data_reorganization_allowed: false,
+                data_cleanup_allowed: false,
                 registered_before_log,
             }
         };
@@ -636,10 +637,13 @@ impl UnityCatalogProvider {
             .await?;
         match result {
             Ok(response) if is_catalog_managed_load_table(&response) => {
-                let data_reorganization_allowed = response
+                let allowed = response
                     .allowed_maintenance_operations
-                    .as_ref()
-                    .is_some_and(|ops| ops.iter().any(|op| op == "DATA_REORGANIZATION"));
+                    .as_deref()
+                    .unwrap_or_default();
+                let data_reorganization_allowed =
+                    allowed.iter().any(|op| op == "DATA_REORGANIZATION");
+                let data_cleanup_allowed = allowed.iter().any(|op| op == "DATA_CLEANUP");
                 let table_id = resolved.execution.table_identity.table_id.as_deref();
                 let commits = delta_ratified_commits_from_load_table(
                     response,
@@ -650,6 +654,7 @@ impl UnityCatalogProvider {
                     catalog_managed: DeltaCatalogManaged::Yes,
                     commits: Some(commits),
                     data_reorganization_allowed,
+                    data_cleanup_allowed,
                     registered_before_log: false,
                 })
             }
@@ -657,6 +662,7 @@ impl UnityCatalogProvider {
                 catalog_managed: DeltaCatalogManaged::No,
                 commits: None,
                 data_reorganization_allowed: false,
+                data_cleanup_allowed: false,
                 registered_before_log: false,
             }),
             Err(e)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import os
 import shutil
 import time
 import uuid
@@ -57,7 +58,7 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _unity_delta_commit_info,
     _unity_table_info,
 )
-from pysail.tests._dev.spark.delta.utils import _commits, _tree
+from pysail.tests._dev.spark.delta.utils import _commits, _paths, _settings, _tree
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -856,6 +857,123 @@ def test_managed_optimize_requires_data_reorganization(
         assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,)]
     finally:
         unity_fault_proxy.reset()
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1698-L1722
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_managed_vacuum_requires_data_cleanup(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    database: str,
+    dry_run: bool,  # noqa: FBT001
+) -> None:
+    table = f"{database}.cleanup"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    location = _location_to_path(_table_location(spark, table))
+    orphan = location / "expired"
+    orphan.write_bytes(b"expired")
+    os.utime(orphan, (1, 1))
+    before = _tree(location)
+
+    def deny(_record, status, headers, body):
+        data = json.loads(body)
+        data["allowed-maintenance-operations"] = ["DATA_REORGANIZATION", "METADATA_CLEANUP"]
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        _intercept_cleanup_loads(unity_fault_proxy, deny)
+        with pytest.raises(Exception, match="DATA_CLEANUP"):
+            spark.sql(f"VACUUM {table} {'DRY RUN' if dry_run else ''}").collect()
+        assert _tree(location) == before
+        assert all(request.method != "POST" for request in unity_fault_proxy.records("main"))
+    finally:
+        unity_fault_proxy.reset()
+
+
+# SPDX-SnippetEnd
+
+
+def _intercept_cleanup_loads(proxy: UnityFaultProxy, transform) -> None:
+    proxy.add_rule(
+        FaultRule(
+            "main",
+            "GET",
+            lambda p: p.startswith("/delta/v1/") and urlsplit(p).path.endswith("/tables/cleanup"),
+            "response_transform",
+            response_transform=transform,
+            remaining=None,
+        )
+    )
+
+
+@pytest.mark.parametrize("action", ["preview", "delete", "revoked", "unavailable", "late_commit"])
+def test_managed_vacuum_rechecks_catalog_after_listing(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+    action: str,
+) -> None:
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.cleanup"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    spark.sql(f"INSERT INTO {table} VALUES (2)")
+    location = _location_to_path(_table_location(spark, table))
+    added = location / _actions(_delta_commit_actions(location, 2), "add")[0]["path"]
+    _delta_commit_file(location, 2).unlink()
+    orphan = location / "expired"
+    orphan.write_bytes(b"expired")
+    for path in [added, orphan]:
+        os.utime(path, (1, 1))
+    before = _tree(location)
+    loads = 0
+
+    def advance(_record, status, headers, body):
+        nonlocal loads
+        loads += 1
+        data = json.loads(body)
+        data["allowed-maintenance-operations"] = ["DATA_CLEANUP"]
+        # Planning and initial execution see v1. The catalog ratifies v2 during discovery.
+        if loads <= 2 or (action == "late_commit" and loads == 3):
+            data["latest-table-version"] = 1
+            data["commits"] = []
+        elif action == "unavailable":
+            return 403, headers, delta_error_bytes("ForbiddenException", 403, "cleanup denied")
+        elif action == "revoked" and loads >= 4:
+            # Revoke permission between the post-list refresh and deletion.
+            data.pop("allowed-maintenance-operations")
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        _intercept_cleanup_loads(unity_fault_proxy, advance)
+        with _settings(spark, **{"spark.databricks.delta.vacuum.logging.enabled": "false"}):
+            sql = f"VACUUM {table}"
+            if action == "preview":
+                assert _paths(spark.sql(f"{sql} DRY RUN").collect()) == {str(orphan)}
+            elif action == "delete":
+                assert _paths(spark.sql(sql).collect()) == {str(location)}
+                assert not orphan.exists()
+            else:
+                match = {
+                    "revoked": "DATA_CLEANUP",
+                    "unavailable": "403|cleanup denied|Forbidden",
+                    "late_commit": "Delta catalog commits changed",
+                }[action]
+                with pytest.raises(Exception, match=match):
+                    spark.sql(sql).collect()
+        assert loads >= 3
+        assert added.read_bytes() == before[str(added.relative_to(location))]
+        if action != "delete":
+            assert _tree(location) == before
+    finally:
+        unity_fault_proxy.reset()
+    assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,)]
 
 
 def test_catalog_managed_v1_discovery_validation_corrupt_missing_retry_and_checkpoint(
