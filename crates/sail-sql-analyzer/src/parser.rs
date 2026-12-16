@@ -329,6 +329,56 @@ mod tests {
         Ok(())
     }
 
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/io/delta/sql/parser/DeltaSqlParserSuite.scala#L243-L293
+    #[test]
+    fn test_reorg_purge() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        let predicate = "reorg = 1 AND apply = 2 AND purge = 3";
+        for (target, name) in [
+            (
+                "delta.`/path/to/tbl`",
+                ObjectName::from(["delta", "/path/to/tbl"]),
+            ),
+            ("apply", ObjectName::bare("apply")),
+            ("purge", ObjectName::bare("purge")),
+            ("reorg", ObjectName::bare("reorg")),
+        ] {
+            let sql = format!("REORG TABLE {target} WHERE {predicate} APPLY (PURGE)");
+            assert_eq!(
+                from_ast_statement(parse_one_statement(&sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".to_string(),
+                    procedure: "reorg".to_string(),
+                    target: LakehouseCommandTarget::Table(name),
+                    arguments: vec![(
+                        "predicate".into(),
+                        Expr::Literal(Literal::Utf8 {
+                            value: Some(predicate.into()),
+                        })
+                    )],
+                })),
+            );
+        }
+        for sql in [
+            "REORG t APPLY (PURGE)",
+            "REORG TABLE t",
+            "REORG TABLE t APPLY PURGE",
+            "REORG TABLE t APPLY (PURGE) WHERE id = 1",
+            "REORG TABLE t APPLY (UPGRADE UNIFORM)",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+    // SPDX-SnippetEnd
+
     #[test]
     fn test_restore_statement() -> SqlResult<()> {
         use sail_common::spec::{

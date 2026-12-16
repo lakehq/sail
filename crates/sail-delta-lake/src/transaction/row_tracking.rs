@@ -217,6 +217,7 @@ pub(super) fn assign_row_tracking(
                 || matches!(
                     operation,
                     DeltaOperation::DynamicPartitionOverwrite { .. }
+                        | DeltaOperation::Reorg { .. }
                         | DeltaOperation::Optimize { .. }
                 ));
         if let Some(info) = actions.iter_mut().find_map(|action| match action {

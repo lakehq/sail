@@ -7,7 +7,7 @@
 //! TODO: Consider `CALL delta.checkpoint(...)` and `CALL delta.compact_log(...)` for explicit
 //! log maintenance, `CALL delta.upgrade_table_protocol(...)` for validated protocol upgrades,
 //! and `CALL delta.add_feature_support(...)` / `CALL delta.drop_feature(...)` for feature changes.
-//! TODO: Implement native GENERATE and REORG before
+//! TODO: Implement native GENERATE before
 //! considering `CALL delta.restore(...)`, `CALL delta.convert_to_delta(...)`,
 //! `CALL delta.generate(...)`, `CALL delta.clone(...)`, and `CALL delta.reorg(...)` aliases.
 //! Native ALTER TABLE DROP FEATURE also needs feature-removal and history-protection support.
@@ -34,6 +34,7 @@ use crate::spec::inspection::{
 
 mod maintenance;
 pub(crate) mod optimize;
+mod reorg;
 mod restore;
 mod rewrite_exec;
 mod vacuum;
@@ -60,7 +61,7 @@ impl LakeProcedureProvider for DeltaLakeSource {
         call.validate()?;
         if matches!(
             call.invocation.procedure.name.as_str(),
-            "optimize" | "vacuum" | "restore"
+            "optimize" | "reorg" | "vacuum" | "restore"
         ) {
             let LakeProcedurePlanningTarget::Table {
                 info, predicates, ..
@@ -137,6 +138,13 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
             ]);
             optimize_schema()
         }
+        DeltaCommandType::Reorg => {
+            parameters.push(LakeProcedureParameter::optional(
+                "predicate",
+                LakeProcedureDataType::SqlPredicate,
+            ));
+            optimize_schema()
+        }
         DeltaCommandType::Vacuum => {
             parameters.extend([
                 LakeProcedureParameter::optional("retention_hours", LakeProcedureDataType::Utf8),
@@ -172,7 +180,10 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
             .collect(),
         access: if matches!(
             kind,
-            DeltaCommandType::Optimize | DeltaCommandType::Vacuum | DeltaCommandType::Restore
+            DeltaCommandType::Optimize
+                | DeltaCommandType::Reorg
+                | DeltaCommandType::Vacuum
+                | DeltaCommandType::Restore
         ) {
             LakeProcedureAccess::MetadataCommit
         } else {

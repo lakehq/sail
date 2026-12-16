@@ -168,6 +168,18 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             }
             delta_table_procedure("optimize", target, arguments)
         }
+        Statement::ReorgPurge {
+            target, predicate, ..
+        } => {
+            let mut arguments = vec![];
+            if let Some(predicate) = predicate {
+                arguments.push((
+                    "predicate".into(),
+                    lakehouse_string(predicate.condition.text().trim().to_string()),
+                ));
+            }
+            delta_table_procedure("reorg", Either::Right(target), arguments)
+        }
         Statement::Vacuum {
             target, clauses, ..
         } => {
