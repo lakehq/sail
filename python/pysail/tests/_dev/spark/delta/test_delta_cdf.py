@@ -472,6 +472,37 @@ def test_cdf_layout_insert_into_session_dynamic(spark, tmp_path, named):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("named", [False, True], ids=["path", "named"])
+def test_cdf_layout_explicit_partition_case(spark, tmp_path, named):
+    table = "layout_partition_case"
+    path = tmp_path / table
+    source = spark.createDataFrame([(1, 1), (2, 2)], "id INT, p INT")
+
+    def save(writer):
+        if named:
+            writer.option("path", str(path)).saveAsTable(table)
+        else:
+            writer.save(str(path))
+
+    try:
+        save(source.write.format("delta").partitionBy("p").option("delta.enableChangeDataFeed", True))
+        before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+
+        def rewrite(frame):
+            return frame.write.format("delta").mode("overwrite").option("dataChange", False)
+
+        # Delta compares the resolved input field name to the stored partition name.
+        with pytest.raises(Exception, match="DELTA_METADATA_MISMATCH"):
+            save(rewrite(source.selectExpr("id", "p AS P")).partitionBy("p"))
+        assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
+        save(rewrite(source).partitionBy("P"))
+        assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [(1, 1), (2, 2)]
+        assert _feed(spark, path, 1).collect() == []
+    finally:
+        if named:
+            spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 @pytest.mark.parametrize("predicate", ["p = 1", None])
 def test_cdf_layout_path_preserves_column_case(spark, tmp_path, predicate):
     path = tmp_path / "layout_case"

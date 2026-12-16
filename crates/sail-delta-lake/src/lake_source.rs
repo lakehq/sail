@@ -1356,6 +1356,21 @@ pub(crate) async fn plan_delta_write(
         make_query_nullable,
     );
 
+    // Explicit partition columns were resolved against the incoming schema. Compare
+    // their spelling before canonicalization against the writer's stored field names.
+    if !delta_options.data_change
+        && !requested_partition_columns.is_empty()
+        && !(matches!(mode, PhysicalSinkMode::Overwrite) && delta_options.overwrite_schema_enabled())
+        && let Some(snapshot) = &table_snapshot
+        && snapshot.metadata().partition_columns() != &requested_partition_columns
+    {
+        return plan_err!(
+            "[DELTA_METADATA_MISMATCH] Partition columns {:?} do not match the table partition columns {:?}",
+            requested_partition_columns,
+            snapshot.metadata().partition_columns()
+        );
+    }
+
     let canonicalize_against_input = |cols: Vec<String>| -> Result<Vec<String>> {
         let normalized_write_schema = normalize_delta_schema(&effective_write_schema);
         let delta_write_schema = StructType::try_from(normalized_write_schema.as_ref())
