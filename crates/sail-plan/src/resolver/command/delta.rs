@@ -28,6 +28,7 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSource;
 use sail_common_datafusion::rename::schema::rename_schema;
+use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::array::array_transform::ArrayTransform;
@@ -1081,10 +1082,15 @@ impl PlanResolver<'_> {
                 let mut fields = Vec::with_capacity(src.len());
                 for ((s, name), t) in src.iter().zip(source_names).zip(dst) {
                     let child = source.clone().field(name);
-                    let child = match self.replace_using_cast(child.clone(), s, t)? {
+                    let child_source = if from_field.is_nullable() && !s.is_nullable() {
+                        Arc::new(s.as_ref().clone().with_nullable(true))
+                    } else {
+                        Arc::clone(s)
+                    };
+                    let child = match self.replace_using_cast(child.clone(), &child_source, t)? {
                         Some(converted) => {
                             changed = true;
-                            converted
+                            cast(converted, t.data_type().clone())
                         }
                         None if is_variant_storage_field(s) && is_variant_storage_field(t) => {
                             if s.data_type() == t.data_type() {
@@ -1486,12 +1492,14 @@ pub(super) fn replace_using_nested_type(
     let child = |t: &Field, s: &Field| -> PlanResult<Arc<Field>> {
         let data_type =
             replace_using_nested_type(t, s, column_match, key, cast_keys, merge_schema, widening)?;
+        let nullable = s.is_nullable() || t.is_nullable();
         let field = if is_variant_storage_field(t) != is_variant_storage_field(s) {
-            t.clone()
-                .with_nullable(s.is_nullable() || t.is_nullable())
-                .with_data_type(data_type)
+            t.clone().with_nullable(nullable).with_data_type(data_type)
         } else {
-            s.clone().with_name(t.name()).with_data_type(data_type)
+            s.clone()
+                .with_name(t.name())
+                .with_nullable(nullable)
+                .with_data_type(data_type)
         };
         Ok(Arc::new(field))
     };
@@ -1519,7 +1527,7 @@ pub(super) fn replace_using_nested_type(
                     };
                     match t {
                         Some(t) => child(t, s),
-                        None if merge_schema && !key => Ok(s.clone()),
+                        None if merge_schema && !key => Ok(Arc::new(nullable_query_field(s))),
                         None => Err(PlanError::analysis(format!(
                             "[DELTA_METADATA_MISMATCH] Unexpected nested field `{}` for REPLACE USING",
                             s.name()

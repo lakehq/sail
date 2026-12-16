@@ -3094,6 +3094,175 @@ def test_delta_io_replace_using_sql_by_name_omitted_columns(spark, tmp_path, rou
         spark.sql(f"DROP TABLE IF EXISTS {nn_table}")
 
 
+def test_delta_io_replace_using_nullable_struct_casts(spark, tmp_path):
+    path = tmp_path / "replace_nullable_struct_casts"
+    nn_path = tmp_path / "replace_nullable_struct_casts_nn"
+    ms_path = tmp_path / "replace_nullable_struct_casts_ms"
+    table = "delta_replace_nullable_struct_casts"
+    nn_table = "delta_replace_nullable_struct_casts_nn"
+    ms_table = "delta_replace_nullable_struct_casts_ms"
+    spark.sql(
+        f"CREATE TABLE {table} ("
+        "k INT, "
+        "s STRUCT<a: INT, t: TIMESTAMP, v: VARIANT>, "
+        "deep STRUCT<a: INT, inner: STRUCT<t: TIMESTAMP, v: VARIANT>>, "
+        "arr ARRAY<STRUCT<a: INT, v: VARIANT>>, "
+        "m MAP<STRING, STRUCT<a: INT, t: TIMESTAMP>>"
+        f") USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    spark.sql(
+        f"CREATE TABLE {nn_table} ("
+        "k INT, "
+        "s STRUCT<a: INT NOT NULL, t: TIMESTAMP, v: VARIANT>"
+        f") USING DELTA LOCATION '{escape_sql_string_literal(str(nn_path))}'"
+    )
+    spark.sql(
+        f"CREATE TABLE {ms_table} ("
+        "k INT, "
+        "s STRUCT<a: INT, t: TIMESTAMP>"
+        f") USING DELTA LOCATION '{escape_sql_string_literal(str(ms_path))}'"
+    )
+    try:
+        with _settings(spark, **{"spark.sql.session.timeZone": "America/Los_Angeles"}):
+            # Nullable structs (top-level, nested, and inside ARRAY/MAP) with non-null child literals
+            # undergoing TIMESTAMP and VARIANT casts must succeed under non-UTC session time zones.
+            spark.sql(
+                f"INSERT INTO {table} REPLACE USING (k) "  # noqa: S608
+                "SELECT id AS k, "
+                "CASE WHEN id = 1 THEN named_struct('x', 10, 'y', 1704067200L, 'z', 'hello') END AS s, "
+                "CASE WHEN id = 1 THEN named_struct('x', 10, 'y', named_struct('p', 1704067200L, 'q', 'hi')) "
+                "WHEN id = 2 THEN named_struct('x', 20, 'y', CAST(NULL AS STRUCT<p: BIGINT, q: STRING>)) END AS deep, "
+                "CASE WHEN id = 1 THEN array(named_struct('x', 10, 'y', 'a'), NULL) END AS arr, "
+                "CASE WHEN id = 1 THEN map('m1', named_struct('x', 5, 'y', 1704067200L), 'm2', NULL) END AS m "
+                "FROM VALUES (1), (2), (3) AS v(id)"
+            )
+            # Reordered SQL BY NAME REPLACE USING with VARIANT -> TIMESTAMP and BIGINT -> TIMESTAMP casts.
+            spark.sql(
+                f"INSERT INTO {table} BY NAME REPLACE USING (k) "  # noqa: S608
+                "SELECT id AS k, "
+                "CASE WHEN id = 2 THEN named_struct('v', 'world', 't', parse_json('\"2024-01-01T00:01:00Z\"'), 'a', 22) END AS s, "
+                "CASE WHEN id = 2 THEN named_struct('inner', named_struct('v', 'nested', 't', 1704067260L), 'a', 22) END AS deep, "
+                "array(named_struct('v', 'b', 'a', 22), NULL) AS arr, "
+                "map('m1', named_struct('t', 1704067260L, 'a', 22), 'm2', NULL) AS m "
+                "FROM VALUES (2) AS v(id)"
+            )
+            assert spark.sql(
+                f"SELECT k, s IS NULL, s.a, CAST(s.t AS BIGINT), to_json(s.v), "  # noqa: S608
+                "deep IS NULL, deep.a, deep.inner IS NULL, CAST(deep.inner.t AS BIGINT), to_json(deep.inner.v), "
+                "arr IS NULL, get(arr, 0).a, to_json(get(arr, 0).v), get(arr, 1) IS NULL, "
+                "m IS NULL, m['m1'].a, CAST(m['m1'].t AS BIGINT), m['m2'] IS NULL "
+                f"FROM {table} ORDER BY k"
+            ).collect() == [
+                (
+                    1,
+                    False,
+                    10,
+                    1704067200,
+                    '"hello"',
+                    False,
+                    10,
+                    False,
+                    1704067200,
+                    '"hi"',
+                    False,
+                    10,
+                    '"a"',
+                    True,
+                    False,
+                    5,
+                    1704067200,
+                    True,
+                ),
+                (
+                    2,
+                    False,
+                    22,
+                    1704067260,
+                    '"world"',
+                    False,
+                    22,
+                    False,
+                    1704067260,
+                    '"nested"',
+                    False,
+                    22,
+                    '"b"',
+                    True,
+                    False,
+                    22,
+                    1704067260,
+                    True,
+                ),
+                (
+                    3,
+                    True,
+                    None,
+                    None,
+                    None,
+                    True,
+                    None,
+                    True,
+                    None,
+                    None,
+                    True,
+                    None,
+                    None,
+                    True,
+                    True,
+                    None,
+                    None,
+                    True,
+                ),
+            ]
+
+            # Target NOT NULL nested struct field with a statically nullable parent struct succeeds when
+            # all runtime rows are non-null and enforces DELTA_NOT_NULL_CONSTRAINT_VIOLATED on NULL rows.
+            spark.sql(
+                f"INSERT INTO {nn_table} REPLACE USING (k) "  # noqa: S608
+                "SELECT id AS k, CASE WHEN id > 0 THEN named_struct('x', 10, 'y', 1704067200L, 'z', 'ok') END AS s "
+                "FROM VALUES (1), (2) AS v(id)"
+            )
+            assert spark.sql(
+                f"SELECT k, s.a, CAST(s.t AS BIGINT), to_json(s.v) FROM {nn_table} ORDER BY k"  # noqa: S608
+            ).collect() == [
+                (1, 10, 1704067200, '"ok"'),
+                (2, 10, 1704067200, '"ok"'),
+            ]
+            nn_before = _delta_commits(nn_path)
+            with pytest.raises(Exception, match="DELTA_NOT_NULL_CONSTRAINT_VIOLATED"):
+                spark.sql(
+                    f"INSERT INTO {nn_table} REPLACE USING (k) "  # noqa: S608
+                    "SELECT id AS k, CASE WHEN id = 1 THEN named_struct('x', 10, 'y', 1704067200L, 'z', 'ok') END AS s "
+                    "FROM VALUES (1), (2) AS v(id)"
+                )
+            assert _delta_commits(nn_path) == nn_before
+
+            # mergeSchema=true adding a new literal nested field inside a nullable struct keeps the added
+            # field nullable so untouched rows in the rewritten file read NULL without error.
+            spark.sql(
+                f"INSERT INTO {ms_table} SELECT id AS k, "  # noqa: S608
+                "named_struct('a', id, 't', CAST(1704067200L AS TIMESTAMP)) AS s "
+                "FROM VALUES (1), (2) AS v(id)"
+            )
+            spark.sql(
+                "SELECT id AS k, CASE WHEN id = 2 THEN named_struct('a', 20, 't', 1704067260L, 'extra', 99) END AS s "
+                "FROM VALUES (2), (3) AS v(id)"
+            ).write.format("delta").mode("overwrite").option("replaceUsing", "k").option(
+                "mergeSchema", "true"
+            ).insertInto(ms_table)
+            assert spark.sql(
+                f"SELECT k, s IS NULL, s.a, CAST(s.t AS BIGINT), s.extra FROM {ms_table} ORDER BY k"  # noqa: S608
+            ).collect() == [
+                (1, False, 1, 1704067200, None),
+                (2, False, 20, 1704067260, 99),
+                (3, True, None, None, None),
+            ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        spark.sql(f"DROP TABLE IF EXISTS {nn_table}")
+        spark.sql(f"DROP TABLE IF EXISTS {ms_table}")
+
+
 @pytest.mark.integration
 def test_delta_io_replace_using_cross_engine(delta_jvm_spark, spark, tmp_path):
     path = tmp_path / "mapped_replace_using"
