@@ -360,11 +360,14 @@ def test_cdf_layout_rewrite_rejects_incompatible_options(spark, tmp_path):
 
 
 @pytest.mark.parametrize("named", [False, True], ids=["path", "named"])
-def test_cdf_layout_rewrite_unchanged_schema_options(spark, tmp_path, named):
+@pytest.mark.parametrize("partitioned", [True, False], ids=["partitioned", "dynamic-unpartitioned"])
+def test_cdf_layout_rewrite_unchanged_schema_options(spark, tmp_path, named, partitioned):
     path = tmp_path / "layout_schema"
     table = "layout_schema_options"
     source = spark.createDataFrame([(1, 2)], "id INT, p INT")
-    writer = source.write.format("delta").partitionBy("p").option("delta.enableChangeDataFeed", True)
+    writer = source.write.format("delta").option("delta.enableChangeDataFeed", True)
+    if partitioned:
+        writer = writer.partitionBy("p")
     try:
         if named:
             writer.option("path", str(path)).saveAsTable(table)
@@ -373,9 +376,9 @@ def test_cdf_layout_rewrite_unchanged_schema_options(spark, tmp_path, named):
         rewrite = (
             source.write.format("delta")
             .mode("overwrite")
-            .partitionBy("p")
             .options(dataChange=False, overwriteSchema=True, mergeSchema=True)
         )
+        rewrite = rewrite.partitionBy("p") if partitioned else rewrite.option("partitionOverwriteMode", "dynamic")
         if named:
             rewrite.saveAsTable(table)
         else:

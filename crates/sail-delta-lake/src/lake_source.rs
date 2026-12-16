@@ -1351,6 +1351,24 @@ pub(crate) async fn plan_delta_write(
         canonicalize_against_input(requested_partition_columns)?
     };
 
+    let existing_partition_columns = table_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.metadata().partition_columns().clone())
+        .or_else(|| {
+            existing_catalog_schema
+                .as_ref()
+                .map(|catalog_schema| catalog_schema.partition_by.clone())
+        });
+    // Dynamic overwrite on an unpartitioned table is a full overwrite, including
+    // when checking if overwriteSchema would change a layout-only write.
+    let unpartitioned = existing_partition_columns
+        .as_ref()
+        .is_none_or(Vec::is_empty)
+        && partition_by.is_empty();
+    if unpartitioned && matches!(mode, PhysicalSinkMode::OverwritePartitions) {
+        mode = PhysicalSinkMode::Overwrite;
+    }
+
     // An unchanged overwriteSchema is allowed, but must not emit a metadata action.
     if !delta_options.data_change
         && matches!(mode, PhysicalSinkMode::Overwrite)
@@ -1372,14 +1390,6 @@ pub(crate) async fn plan_delta_write(
         delta_options.overwrite_schema = None;
     }
 
-    let existing_partition_columns = table_snapshot
-        .as_ref()
-        .map(|snapshot| snapshot.metadata().partition_columns().clone())
-        .or_else(|| {
-            existing_catalog_schema
-                .as_ref()
-                .map(|catalog_schema| catalog_schema.partition_by.clone())
-        });
     let allows_schema_and_partition_overwrite =
         delta_options.overwrite_schema_enabled() || replaces_metadata;
     let inherits_existing_partitions =
@@ -1445,17 +1455,10 @@ pub(crate) async fn plan_delta_write(
         }
     }
 
-    let partitions_empty_for_dynamic_check = existing_partition_columns
-        .as_ref()
-        .is_none_or(Vec::is_empty)
-        && effective_partitions.is_empty();
-    if partitions_empty_for_dynamic_check {
-        if matches!(mode, PhysicalSinkMode::OverwritePartitions) {
-            mode = PhysicalSinkMode::Overwrite;
-        }
-    } else if delta_options
-        .partition_overwrite_mode
-        .eq_ignore_ascii_case("dynamic")
+    if !unpartitioned
+        && delta_options
+            .partition_overwrite_mode
+            .eq_ignore_ascii_case("dynamic")
         && matches!(mode, PhysicalSinkMode::OverwriteIf { .. })
     {
         return plan_err!("Cannot combine dynamic partition overwrite with replaceWhere");
