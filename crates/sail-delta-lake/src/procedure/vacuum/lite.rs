@@ -218,7 +218,15 @@ async fn find_latest_commit_outside_retention(
                 .table_properties()
                 .in_commit_timestamp_enablement_timestamp(),
         ) {
-            (Some(version), Some(timestamp)) => Some((version, timestamp)),
+            (Some(version), Some(timestamp)) => {
+                if !(0..=latest).contains(&version) {
+                    return Err(DeltaError::generic(format!(
+                        "delta.inCommitTimestampEnablementVersion ({version}) must be within 0..={latest}"
+                    ))
+                    .into());
+                }
+                Some((version, timestamp))
+            }
             (None, None) => None,
             _ => {
                 return Err(DeltaError::generic(
@@ -235,7 +243,6 @@ async fn find_latest_commit_outside_retention(
         let ict_floor = ict_enablement.map_or(0, |(version, _)| version);
         if let Some((version, _)) = ict_enablement
             && version >= anchor
-            && version <= latest
             && !commit_versions.contains(&version)
         {
             return exec_err!("{INSUFFICIENT_HISTORY}");

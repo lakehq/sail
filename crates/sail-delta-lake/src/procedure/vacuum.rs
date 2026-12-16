@@ -883,6 +883,55 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("DELTA_CANNOT_VACUUM_LITE"));
+
+        // An invalid enablementVersion > latest must return a clean error rather than panicking.
+        let future_enablement_metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap(),
+            vec![],
+            0,
+            HashMap::from([
+                (
+                    "delta.enableInCommitTimestamps".to_string(),
+                    "true".to_string(),
+                ),
+                (
+                    "delta.inCommitTimestampEnablementVersion".to_string(),
+                    (latest + 5).to_string(),
+                ),
+                (
+                    "delta.inCommitTimestampEnablementTimestamp".to_string(),
+                    "1000".to_string(),
+                ),
+            ]),
+        )
+        .unwrap();
+        let future_enablement_snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store.as_ref(),
+            Default::default(),
+            latest,
+            Protocol::new(1, 7, None, Some(vec![TableFeature::InCommitTimestamp])),
+            future_enablement_metadata,
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        for cutoff in [500_i64, 50_000_i64] {
+            let err = lite::discover(
+                &future_enablement_snapshot,
+                &log_store,
+                cutoff,
+                &HashSet::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("delta.inCommitTimestampEnablementVersion")
+            );
+        }
     }
 
     #[tokio::test]
@@ -1095,7 +1144,19 @@ mod tests {
         assert!(files.is_empty());
         assert_eq!(progress.latest_version(), Some(2));
 
-        // Without _last_vacuum_info (anchor = 0, so v0 is missing) and without 00001.crc,
+        // A corrupt 00001.crc must be ignored rather than failing with a JSON parse error:
+        // with anchor..=latest (1..=2) still contiguous, v1's recorded ICT still protects v2.
+        store
+            .put(&checksum_path(1), b"{corrupt_json".as_slice().into())
+            .await
+            .unwrap();
+        let (files, progress) = lite::discover(&snapshot, &log_store, cutoff, &HashSet::new())
+            .await
+            .unwrap();
+        assert!(files.is_empty());
+        assert_eq!(progress.latest_version(), Some(1));
+
+        // Without _last_vacuum_info (anchor = 0, so v0 is missing) and with corrupt 00001.crc,
         // history from anchor is incomplete and v1's ICT state cannot be proven -> fail closed.
         store
             .delete(&crate::spec::delta_log_root_path().join("_last_vacuum_info"))

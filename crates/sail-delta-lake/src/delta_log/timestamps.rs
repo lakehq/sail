@@ -263,7 +263,23 @@ pub(crate) async fn read_version_checksum(
         Err(object_store::Error::NotFound { .. }) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    Ok(Some(serde_json::from_slice(&bytes)?))
+    let checksum: VersionChecksum = match serde_json::from_slice(&bytes) {
+        Ok(checksum) => checksum,
+        Err(err) => {
+            log::debug!("ignoring unreadable Delta version checksum at version {version}: {err}");
+            return Ok(None);
+        }
+    };
+    if checksum.num_metadata != 1 || checksum.num_protocol != 1 {
+        log::debug!(
+            "ignoring invalid Delta version checksum at version {version}: \
+             num_metadata={}, num_protocol={}",
+            checksum.num_metadata,
+            checksum.num_protocol
+        );
+        return Ok(None);
+    }
+    Ok(Some(checksum))
 }
 
 async fn read_in_commit_timestamp_from_checksum(
@@ -644,6 +660,71 @@ mod tests {
             assert!(matches!(error, DeltaError::Generic(message) if message ==
                 "commit 1 requires inCommitTimestamp, but neither the checksum nor the commit JSON provided one"));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uncached_in_commit_timestamp_ignores_corrupt_or_invalid_checksum() -> DeltaResult<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = test_log_store(store.clone());
+        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::InCommitTimestamp]));
+        let metadata = test_metadata([("delta.enableInCommitTimestamps", "true")]);
+        put_commit(
+            &store,
+            1,
+            &[Action::CommitInfo(CommitInfo {
+                in_commit_timestamp: Some(456),
+                ..Default::default()
+            })],
+        )
+        .await?;
+
+        // Corrupt JSON checksum must fall back to the authoritative commit JSON.
+        store
+            .put(&checksum_path(1), b"{corrupt_json".as_slice().into())
+            .await?;
+        assert!(
+            read_version_checksum(log_store.as_ref(), 1)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            resolve_version_timestamp(log_store.as_ref(), 1, None, &protocol, &metadata, None)
+                .await?,
+            456
+        );
+
+        // Structurally invalid checksum counts must also be ignored.
+        let invalid = VersionChecksum {
+            txn_id: None,
+            table_size_bytes: 0,
+            num_files: 0,
+            num_metadata: 0,
+            num_protocol: 1,
+            in_commit_timestamp_opt: Some(999),
+            set_transactions: None,
+            domain_metadata: None,
+            metadata: metadata.clone(),
+            protocol: protocol.clone(),
+            file_size_histogram: None,
+            all_files: None,
+        };
+        store
+            .put(
+                &checksum_path(1),
+                serde_json::to_vec(&invalid).unwrap().into(),
+            )
+            .await?;
+        assert!(
+            read_version_checksum(log_store.as_ref(), 1)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            resolve_version_timestamp(log_store.as_ref(), 1, None, &protocol, &metadata, None)
+                .await?,
+            456
+        );
         Ok(())
     }
 

@@ -956,3 +956,73 @@ def test_vacuum_lite_progress_across_engines(spark, delta_jvm_spark, tmp_path):
         # Spark must be able to read Sail's marker after the original history is pruned.
         assert _paths(jvm.sql(f"{command} DRY RUN").collect()) == {str(removed)}
         assert spark.read.format("delta").load(str(path)).collect() == [Row(id=3)]
+
+
+def test_vacuum_lite_ignores_corrupt_checksum_and_invalid_enablement(spark, tmp_path):
+    # Case 1: ICT enabled with a checkpoint at v2 so v1 is uncached, and v1.crc is corrupt;
+    # VACUUM LITE must fall back to the authoritative v1.json.
+    p_ict = tmp_path / "corrupt_crc_ict"
+    t_ict = f"delta.`{p_ict}`"
+    log_ict = p_ict / "_delta_log"
+    (
+        spark.range(3, numPartitions=1)
+        .write.format("delta")
+        .option("delta.enableInCommitTimestamps", "true")
+        .option("delta.checkpointInterval", "2")
+        .save(str(p_ict))
+    )
+    spark.sql(f"INSERT OVERWRITE {t_ict} VALUES (10)").collect()  # noqa: S608
+    spark.sql(f"INSERT OVERWRITE {t_ict} VALUES (20)").collect()  # noqa: S608
+    spark.sql(f"INSERT OVERWRITE {t_ict} VALUES (30)").collect()  # noqa: S608
+    assert (log_ict / f"{2:020}.checkpoint.parquet").is_file()
+    (log_ict / f"{1:020}.crc").write_text("{corrupt")
+    assert spark.sql(f"VACUUM {t_ict} LITE DRY RUN").collect() == []
+
+    # Case 2: Historical ICT disabled at v3, v0 pruned, v1.crc corrupt, v2 checkpoint intact;
+    # Pass 1 must ignore the corrupt .crc so Pass 3 recovers ICT from v2's checkpoint.
+    p_hist = tmp_path / "corrupt_crc_hist"
+    t_hist = f"delta.`{p_hist}`"
+    log_hist = p_hist / "_delta_log"
+    (
+        spark.range(3, numPartitions=1)
+        .write.format("delta")
+        .option("delta.enableInCommitTimestamps", "true")
+        .option("delta.enableChangeDataFeed", "true")
+        .option("delta.checkpointInterval", "2")
+        .save(str(p_hist))
+    )
+    spark.sql(f"UPDATE {t_hist} SET id = 4 WHERE id = 1").collect()  # noqa: S608
+    spark.sql(f"INSERT INTO {t_hist} VALUES (5)").collect()  # noqa: S608
+    spark.sql(f"ALTER TABLE {t_hist} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')").collect()
+    spark.sql(f"UPDATE {t_hist} SET id = 6 WHERE id = 2").collect()  # noqa: S608
+    assert (log_hist / f"{2:020}.checkpoint.parquet").is_file()
+    (log_hist / f"{0:020}.json").unlink()
+    (log_hist / f"{1:020}.crc").write_text("{corrupt")
+    if (log_hist / f"{2:020}.crc").exists():
+        (log_hist / f"{2:020}.crc").unlink()
+    old = time.time() - 8 * 24 * 3600
+    for file in log_hist.glob("*.json"):
+        os.utime(file, (old, old))
+    assert spark.sql(f"VACUUM {t_hist} LITE DRY RUN").collect() == []
+
+    # Case 3: Out-of-range inCommitTimestampEnablementVersion > latest must return a clean error,
+    # not panic the server thread.
+    p_bad = tmp_path / "bad_enablement"
+    t_bad = f"delta.`{p_bad}`"
+    spark.range(2, numPartitions=1).write.format("delta").option("delta.enableInCommitTimestamps", "true").save(
+        str(p_bad)
+    )
+    log_bad = p_bad / "_delta_log"
+    actions = _commits(p_bad)[0]
+    for action in actions:
+        if "metaData" in action:
+            action["metaData"]["configuration"]["delta.inCommitTimestampEnablementVersion"] = "5"
+            action["metaData"]["configuration"]["delta.inCommitTimestampEnablementTimestamp"] = "1000"
+    (log_bad / f"{0:020}.json").write_text("".join(json.dumps(action) + "\n" for action in actions))
+    if (log_bad / f"{0:020}.crc").exists():
+        (log_bad / f"{0:020}.crc").unlink()
+    with (
+        _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}),
+        pytest.raises(Exception, match=r"delta\.inCommitTimestampEnablementVersion"),
+    ):
+        spark.sql(f"VACUUM {t_bad} LITE RETAIN 0 HOURS DRY RUN").collect()
