@@ -9,20 +9,24 @@ use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::{Expr, ScalarUDF, WindowFrame, WindowFunctionDefinition, lit, when};
 use datafusion::physical_expr::expressions::{Column as PhysicalColumn, Literal};
 use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::NestedLoopJoinExec;
+use datafusion::physical_plan::joins::utils::JoinFilter;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::windows::{WindowAggExec, create_window_expr};
-use datafusion_common::ScalarValue;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion_common::{DFSchema, JoinType, ScalarValue, Statistics, TableReference};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
     OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
 };
+use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_physical_plan::shared_cte::{SharedCte, SharedCteScanExec, share_ctes};
 
 use super::context::PlannerContext;
 use super::utils::{build_log_replay_pipeline, cast_expr_for_union, prepare_delta_writer_input};
@@ -36,19 +40,30 @@ const MATCHED: &str = "__sail_replace_matched";
 const ROW_NUM: &str = "__sail_replace_row";
 const TOUCHED: &str = "__sail_replace_touched";
 
-/// Evaluate the source exactly once. Mark target rows by key, then retain only
-/// files with a match. A NULL path identifies an incoming row in both windows.
-pub(crate) async fn build_replace_using_plan(
+pub(crate) enum ReplaceCriteria {
+    Using {
+        columns: Vec<String>,
+        history_columns: String,
+        source_keys: Vec<FieldRef>,
+    },
+    On(Box<ExprWithSource>),
+}
+
+/// Evaluate the source once, mark matching target rows, then retain only
+/// files with a match. A NULL path identifies an incoming row.
+pub(crate) async fn build_replace_plan(
     ctx: &PlannerContext<'_>,
     input: Arc<dyn ExecutionPlan>,
-    columns: Vec<String>,
+    criteria: ReplaceCriteria,
     case_sensitive: bool,
-    history_columns: String,
-    source_keys: Vec<FieldRef>,
     sort_order: Option<LexRequirement>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let Some(snapshot) = ctx.table_snapshot() else {
-        return plan_err!("REPLACE USING requires an existing Delta table");
+        let operation = match criteria {
+            ReplaceCriteria::Using { .. } => "REPLACE USING",
+            ReplaceCriteria::On(_) => "REPLACE ON",
+        };
+        return plan_err!("{operation} requires an existing Delta table");
     };
     crate::transaction::PROTOCOL
         .check_append_only(snapshot)
@@ -57,21 +72,41 @@ pub(crate) async fn build_replace_using_plan(
         .input_schema()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let mut keys = Vec::new();
-    for key in &columns {
-        let Some(field) = table_schema.fields().iter().find(|f| {
-            f.name() == key || (!case_sensitive && spark_case_insensitive_name_eq(f.name(), key))
-        }) else {
-            return plan_err!(
-                "[UNRESOLVED_INSERT_REPLACE_USING_COLUMN] Column `{key}` cannot be resolved in table"
-            );
-        };
-        if !keys.contains(field.name()) {
-            keys.push(field.name().clone());
+    let overwrite_scope = match &criteria {
+        ReplaceCriteria::Using {
+            columns,
+            history_columns,
+            ..
+        } => {
+            for key in columns {
+                let Some(field) = table_schema.fields().iter().find(|f| {
+                    f.name() == key
+                        || (!case_sensitive && spark_case_insensitive_name_eq(f.name(), key))
+                }) else {
+                    return plan_err!(
+                        "[UNRESOLVED_INSERT_REPLACE_USING_COLUMN] Column `{key}` cannot be resolved in table"
+                    );
+                };
+                if !keys.contains(field.name()) {
+                    keys.push(field.name().clone());
+                }
+            }
+            if keys.is_empty() {
+                return plan_err!("REPLACE USING requires at least one key");
+            }
+            WriteOverwriteScope::ReplaceUsing {
+                columns: history_columns.clone(),
+                touched_files: Default::default(),
+            }
         }
-    }
-    if keys.is_empty() {
-        return plan_err!("REPLACE USING requires at least one key");
-    }
+        ReplaceCriteria::On(condition) => WriteOverwriteScope::ReplaceOn {
+            condition: condition
+                .source
+                .clone()
+                .unwrap_or_else(|| condition.expr.to_string()),
+            touched_files: Default::default(),
+        },
+    };
     let input_schema = input.schema();
     let conflicts = |name: &str| {
         input_schema
@@ -85,7 +120,7 @@ pub(crate) async fn build_replace_using_plan(
     };
     for name in [PATH_COLUMN, OPERATION_COLUMN] {
         if conflicts(name) {
-            return plan_err!("REPLACE USING conflicts with internal column '{name}'");
+            return plan_err!("Delta replacement conflicts with internal column '{name}'");
         }
     }
     let window_name = |base: &str| {
@@ -107,10 +142,7 @@ pub(crate) async fn build_replace_using_plan(
         mode: SaveMode::Overwrite,
         partition_by: Some(ctx.partition_columns().to_vec()),
         predicate: None,
-        overwrite_scope: Some(WriteOverwriteScope::ReplaceUsing {
-            columns: history_columns,
-            touched_files: Default::default(),
-        }),
+        overwrite_scope: Some(overwrite_scope),
     };
     let change_data = crate::change_data_feed::enabled(snapshot.metadata());
     let write_context = ctx.prepare_write_context_for_snapshot(
@@ -199,58 +231,64 @@ pub(crate) async fn build_replace_using_plan(
             } else if is_metadata || ctx.options().merge_schema {
                 Arc::new(Literal::new(ScalarValue::try_from(field.data_type())?))
             } else {
-                return plan_err!("Missing REPLACE USING column '{}'", field.name());
+                return plan_err!("Missing Delta replacement column '{}'", field.name());
             };
             projection.push((expr, field.name().clone()));
         }
         Ok(Arc::new(ProjectionExec::try_new(projection, plan)?))
     };
-    let rows = UnionExec::try_new(vec![align(input)?, align(old)?])?;
     let is_source = Expr::Column(Column::from_name(PATH_COLUMN)).is_null();
-    // Window partitioning groups NULL values. Ordinary SQL equality does not.
-    let valid_source = keys.iter().fold(is_source.clone(), |expr, name| {
-        expr.and(Expr::Column(Column::from_name(name)).is_not_null())
-    });
-    // Struct equality uses field positions. For by-name writes, restore the
-    // incoming field order for matching without changing the stored payload.
-    let mut comparisons = Vec::new();
-    for source in source_keys {
-        let Some(key) = keys.iter().find(|k| {
-            *k == source.name()
-                || (!case_sensitive && spark_case_insensitive_name_eq(k, source.name()))
-        }) else {
-            continue;
-        };
-        let field = target.field_with_name(key)?;
-        if struct_order_differs(source.data_type(), field.data_type()) {
-            let comparison_type = nullable_query_field(field).data_type().clone();
-            let original = datafusion::logical_expr::cast(
-                Expr::Column(Column::from_name(key)),
-                nullable_query_field(&source).data_type().clone(),
-            );
-            let value =
-                ScalarUDF::from(StructRename::new(comparison_type.clone())).call(vec![original]);
-            comparisons.push((key.clone(), value, comparison_type));
-        }
-    }
-    let rows = mark_matched_groups(
-        ctx,
-        rows,
-        &keys,
-        &comparisons,
-        valid_source,
-        &matched_name,
-        &row_num_name,
-    )?;
     let matched = Expr::Column(Column::from_name(&matched_name));
-    let rows = mark_touched_files(
-        ctx,
-        rows,
-        &keys,
-        &row_num_name,
-        matched.clone(),
-        &touched_name,
-    )?;
+    let rows = match criteria {
+        ReplaceCriteria::On(condition) => mark_predicate_matches(
+            ctx,
+            align(input)?,
+            align(old)?,
+            condition.expr,
+            &matched_name,
+            &touched_name,
+        )?,
+        ReplaceCriteria::Using { source_keys, .. } => {
+            let rows = UnionExec::try_new(vec![align(input)?, align(old)?])?;
+            // Window partitioning groups NULL values. Ordinary SQL equality does not.
+            let valid_source = keys.iter().fold(is_source.clone(), |expr, name| {
+                expr.and(Expr::Column(Column::from_name(name)).is_not_null())
+            });
+            // Struct equality uses field positions. For by-name writes, restore the
+            // incoming field order for matching without changing the stored payload.
+            let mut comparisons = Vec::new();
+            for source in source_keys {
+                let Some(key) = keys.iter().find(|k| {
+                    *k == source.name()
+                        || (!case_sensitive && spark_case_insensitive_name_eq(k, source.name()))
+                }) else {
+                    continue;
+                };
+                let field = target.field_with_name(key)?;
+                if struct_order_differs(source.data_type(), field.data_type()) {
+                    let comparison_type = nullable_query_field(field).data_type().clone();
+                    let original = datafusion::logical_expr::cast(
+                        Expr::Column(Column::from_name(key)),
+                        nullable_query_field(&source).data_type().clone(),
+                    );
+                    let value = ScalarUDF::from(StructRename::new(comparison_type.clone()))
+                        .call(vec![original]);
+                    comparisons.push((key.clone(), value, comparison_type));
+                }
+            }
+            let rows = mark_matched_groups(
+                ctx,
+                rows,
+                &keys,
+                &comparisons,
+                valid_source,
+                &matched_name,
+                &row_num_name,
+            )?;
+            keys.push(row_num_name);
+            mark_touched_files(ctx, rows, &keys, matched.clone(), &touched_name)?
+        }
+    };
     let schema = rows.schema().to_dfschema()?;
     let keep = ctx.session().create_physical_expr(
         is_source
@@ -285,7 +323,7 @@ pub(crate) async fn build_replace_using_plan(
         .with_generation_expressions(ctx.generation_expressions().clone())
         .with_identity_columns(ctx.identity_columns().clone());
     options.change_data_row_tags = change_data;
-    options.replace_using = true;
+    options.replace_matching = true;
     options.materialized_row_tracking_columns = tracking;
     let writer = Arc::new(DeltaWriterExec::new(
         rows.clone(),
@@ -404,7 +442,6 @@ fn mark_touched_files(
     ctx: &PlannerContext<'_>,
     input: Arc<dyn ExecutionPlan>,
     keys: &[String],
-    row_num_name: &str,
     predicate: Expr,
     touched_name: &str,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -419,10 +456,7 @@ fn mark_touched_files(
         ctx.session()
             .create_physical_expr(Expr::Column(Column::from_name(PATH_COLUMN)), &df_schema)?,
     );
-    for col_name in keys
-        .iter()
-        .chain(std::iter::once(&row_num_name.to_string()))
-    {
+    for col_name in keys {
         let null_lit = lit(ScalarValue::try_from(
             schema.field_with_name(col_name)?.data_type(),
         )?);
@@ -444,4 +478,105 @@ fn mark_touched_files(
         None,
     )?;
     Ok(Arc::new(WindowAggExec::try_new(vec![expr], input, true)?))
+}
+
+/// The mark join implements EXISTS, including the empty-source case. Sharing
+/// its build side with the insert branch also preserves non-deterministic input.
+fn mark_predicate_matches(
+    ctx: &PlannerContext<'_>,
+    source: Arc<dyn ExecutionPlan>,
+    target: Arc<dyn ExecutionPlan>,
+    condition: Expr,
+    matched_name: &str,
+    touched_name: &str,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = source.schema();
+    // Session CTE identifiers count up from zero. Reserve a separate ID
+    // so an input query with its own CTEs keeps independent readers.
+    let cte = Arc::new(
+        SharedCte::new(
+            usize::MAX,
+            "replace_on_source".to_string(),
+            source.output_partitioning().clone(),
+        )
+        .with_plan(source.clone()),
+    );
+    let scan = Arc::new(SharedCteScanExec::new(
+        cte.clone(),
+        schema.clone(),
+        &Statistics::new_unknown(&schema),
+        None,
+    ));
+    // Join filters operate on an intermediate batch of referenced columns.
+    let refs = condition.column_refs();
+    let mut fields = Vec::new();
+    let mut indices = [Vec::new(), Vec::new()];
+    for ((side, input_schema), columns) in [("source", schema.clone()), ("target", target.schema())]
+        .into_iter()
+        .zip(&mut indices)
+    {
+        let qualifier = TableReference::bare(side);
+        for (index, field) in input_schema.fields().iter().enumerate() {
+            let column = Column::new(Some(qualifier.clone()), field.name());
+            if refs.contains(&column) {
+                fields.push((column.relation, field.clone()));
+                columns.push(index);
+            }
+        }
+    }
+    let [left, right] = indices;
+    let filter_schema = DFSchema::new_with_metadata(fields, std::collections::HashMap::new())?;
+    let predicate = ctx
+        .session()
+        .create_physical_expr(condition, &filter_schema)?;
+    let filter = JoinFilter::new(
+        predicate,
+        JoinFilter::build_column_indices(left, right),
+        filter_schema.inner().clone(),
+    );
+    let join = Arc::new(NestedLoopJoinExec::try_new(
+        scan.clone(),
+        target,
+        Some(filter),
+        &JoinType::RightMark,
+        None,
+    )?);
+    let projection = || {
+        schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                (
+                    Arc::new(PhysicalColumn::new(field.name(), i)) as Arc<dyn PhysicalExpr>,
+                    field.name().clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut matched = projection();
+    let mark = schema.fields().len();
+    matched.push((
+        Arc::new(PhysicalColumn::new(join.schema().field(mark).name(), mark)),
+        matched_name.to_string(),
+    ));
+    let targets = mark_touched_files(
+        ctx,
+        Arc::new(ProjectionExec::try_new(matched, join)?),
+        &[],
+        Expr::Column(Column::from_name(matched_name)),
+        touched_name,
+    )?;
+    let mut inserts = projection();
+    for name in [matched_name, touched_name] {
+        inserts.push((
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))),
+            name.to_string(),
+        ));
+    }
+    let inserts = Arc::new(ProjectionExec::try_new(inserts, scan)?);
+    share_ctes(
+        UnionExec::try_new(vec![inserts, targets])?,
+        vec![(cte, source)],
+    )
 }

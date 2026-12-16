@@ -303,6 +303,26 @@ pub enum Statement {
         #[parser(function = |(_, q, _, _), _| q)]
         query: Query,
     },
+    InsertIntoReplaceOn {
+        #[parser(function = |(_, q, _, _), o| compose(q, o))]
+        with: Option<WithClause>,
+        insert: Insert,
+        into: Into,
+        table: Option<Table>,
+        name: ObjectName,
+        // A bare alias must leave BY NAME or REPLACE for the next clause.
+        #[parser(function = |_, o| As::parser((), o).or_not().then(table_ident(o))
+            .then_ignore(By::parser((), o).ignored().or(Replace::parser((), o).ignored()).rewind()).or_not())]
+        target_alias: Option<(Option<As>, Ident)>,
+        by_name: Option<(By, Name)>,
+        replace: Replace,
+        #[parser(function = |(_, _, e, _), o| boxed(unit(o).then(e)))]
+        on: Box<(On, Expr)>,
+        #[parser(function = |(_, q, _, _), _| q)]
+        query: Query,
+        #[parser(function = |_, o| As::parser((), o).or_not().then(table_ident(o)).or_not())]
+        source_alias: Option<(Option<As>, Ident)>,
+    },
     InsertIntoReplaceUsing {
         #[parser(function = |(_, q, _, _), o| compose(q, o))]
         with: Option<WithClause>,

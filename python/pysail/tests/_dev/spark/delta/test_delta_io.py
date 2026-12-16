@@ -1313,6 +1313,200 @@ def test_delta_io_replace_where_cross_engine_lifecycle(delta_jvm_spark, spark, t
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceOnDFWriterTests.scala
+@pytest.mark.parametrize(
+    ("api", "condition", "deleted"),
+    [
+        ("save", "t.k < s.k AND abs(t.v) < 15", [10, 11, 12]),
+        ("table", "t.k <=> s.k", [13, 14]),
+        ("insert", "t.k = s.k", [13]),
+        ("sql", "t.k < s.k AND abs(t.v) < 15", [10, 11, 12]),
+        ("sql_by_name", "t.k <=> s.k", [13, 14]),
+    ],
+)
+def test_delta_io_replace_on(spark, tmp_path, api, condition, deleted):
+    # Writer results and change events checked with Spark 4.3.0 and Delta 4.5.0.
+    path = tmp_path / "replace_on"
+    table = "delta_replace_on"
+    spark.sql(
+        f"CREATE TABLE {table} (k INT, v INT) USING DELTA PARTITIONED BY (k) "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+    )
+    try:
+        initial = [(1, 10), (1, 11), (2, 12), (3, 13), (None, 14), (1, 15), (4, 16)]
+        spark.createDataFrame(initial, "k INT, v INT").coalesce(1).write.format("delta").mode("append").save(str(path))
+        before = _delta_commits(path)
+        incoming = [(3, 20), (3, 20), (None, 21)]
+        frame = spark.sql("SELECT * FROM VALUES (3, 20), (3, 20), (NULL, 21) AS x(k, v)")
+        if api == "sql":
+            spark.sql(
+                f"INSERT INTO {table} AS t REPLACE ON {condition} "  # noqa: S608
+                "SELECT * FROM VALUES (3, 20), (3, 20), (NULL, 21) AS s(k, v)"
+            )
+        elif api == "sql_by_name":
+            spark.sql(
+                f"INSERT INTO {table} t BY NAME REPLACE ON ({condition}) "  # noqa: S608
+                "(SELECT * FROM VALUES (20, 3), (20, 3), (21, NULL) AS src(v, k)) s"
+            )
+        else:
+            if api == "table":
+                frame = frame.select("v", "k")
+            writer = (
+                frame.alias("s").write.format("delta").mode("overwrite").options(replaceOn=condition, targetAlias="T")
+            )
+            if api == "table":
+                writer.saveAsTable(table)
+            elif api == "insert":
+                writer.insertInto(table)
+            else:
+                writer.save(str(path))
+
+        expected = [row for row in initial if row[1] not in deleted] + incoming
+        assert spark.read.format("delta").load(str(path)).orderBy("v").collect() == expected
+        after = _delta_commits(path)
+        assert len(after) == len(before) + 1
+        assert before.items() <= after.items()
+        actions = [json.loads(line) for line in after[f"{len(before):020}.json"].splitlines()]
+        [commit] = [action["commitInfo"] for action in actions if "commitInfo" in action]
+        assert commit["operation"] == "WRITE"
+        params = commit["operationParameters"]
+        assert params["mode"] == "Overwrite"
+        assert "replaceOnCond" in params
+        assert "replaceUsingCols" not in params
+        if api in ("save", "insert", "table"):
+            assert params["replaceOnCond"] == condition
+        changed_partitions = {None if k is None else str(k) for k, v in initial if v in deleted}
+        initial_actions = [json.loads(line) for line in before[f"{len(before) - 1:020}.json"].splitlines()]
+        initial_adds = [action["add"] for action in initial_actions if "add" in action]
+        assert {a["remove"]["path"] for a in actions if "remove" in a} == {
+            add["path"] for add in initial_adds if add["partitionValues"]["k"] in changed_partitions
+        }
+        changes = (
+            spark.read.format("delta")
+            .option("readChangeFeed", "true")
+            .option("startingVersion", len(before))
+            .load(str(path))
+            .select("k", "v", "_change_type")
+            .orderBy("v")
+            .collect()
+        )
+        assert changes == [(k, v, "delete") for k, v in initial if v in deleted] + [
+            (k, v, "insert") for k, v in incoming
+        ]
+        frame.limit(0).write.format("delta").mode("overwrite").option("replaceOn", "true").save(str(path))
+        assert _delta_commits(path) == after
+        assert spark.table(table).orderBy("v").collect() == expected
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_io_replace_on_errors_preserve_target(spark, tmp_path):
+    path = tmp_path / "replace_on"
+    frame = spark.createDataFrame([(1, 10)], "k INT, v INT")
+    frame.write.format("delta").save(str(path))
+    before = _delta_commits(path)
+    files = get_data_files(str(path))
+    for condition, alias, error in [
+        ("s.k = s.k", "s", "DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION"),
+        ("t.k = s.k AND v <> s.v", "t", "DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION"),
+        ("t.k = wrong.k", "t", "DELTA_INSERT_REPLACE_ON_UNRESOLVED_COLUMNS_IN_CONDITION"),
+        ("t.k", "t", "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN"),
+        ("rand() < 0.5", "t", "INVALID_NON_DETERMINISTIC_EXPRESSIONS"),
+    ]:
+        with pytest.raises(Exception, match=error):
+            frame.alias("s").write.format("delta").mode("overwrite").options(
+                replaceOn=condition, targetAlias=alias
+            ).save(str(path))
+    for options, error in [
+        ({"replaceWhere": "k = 1"}, "DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE"),
+        ({"dataChange": False}, "DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS"),
+        ({"overwriteSchema": True}, "DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS"),
+        ({"partitionOverwriteMode": "static"}, "DELTA_DYNAMIC_PARTITION_OVERWRITE"),
+    ]:
+        with pytest.raises(Exception, match=error):
+            frame.write.format("delta").mode("overwrite").options(replaceOn="true", **options).save(str(path))
+    assert _delta_commits(path) == before
+    assert get_data_files(str(path)) == files
+    assert spark.read.format("delta").load(str(path)).collect() == [(1, 10)]
+
+
+# SPDX-SnippetEnd
+
+
+@pytest.mark.parametrize(
+    ("condition", "remaining"), [("true", []), ("false", [1, 2]), ("t.k = 2", [1]), ("s.k = 3", [])]
+)
+def test_delta_io_replace_on_one_sided(spark, tmp_path, condition, remaining):
+    path = tmp_path / "one_sided"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(f"CREATE TABLE {target} (k INT) USING delta")
+    spark.sql(f"INSERT INTO {target} VALUES (1), (2)")  # noqa: S608
+    spark.sql(f"INSERT INTO {target} AS t REPLACE ON {condition} SELECT * FROM VALUES (3) AS s(k)")  # noqa: S608
+    assert spark.table(target).orderBy("k").collect() == [(k,) for k in [*remaining, 3]]
+
+
+def test_delta_io_replace_on_positional_assignment(spark, tmp_path):
+    path = tmp_path / "positional"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.createDataFrame([(1, 10), (2, 11)], "k INT, v INT").write.format("delta").save(str(path))
+    incoming = spark.sql("SELECT 30 AS v, 1 AS k").alias("s")
+    incoming.write.format("delta").mode("overwrite").options(
+        targetAlias="old rows", replaceOn="`old rows`.k = s.k"
+    ).insertInto(target)
+    assert spark.table(target).orderBy("k").collect() == [(2, 11), (30, 1)]
+
+
+def test_delta_io_replace_on_schema_evolution(spark, tmp_path):
+    path = tmp_path / "schema_evolution"
+    # Specify a nullable schema so both engines can fill omitted fields.
+    spark.createDataFrame([(1, 10), (2, 11)], "k INT, v INT").write.format("delta").save(str(path))
+    incoming = spark.sql("SELECT 3 AS k, 13 AS v, 2 AS previous").alias("s")
+    incoming.write.format("delta").mode("overwrite").options(
+        targetAlias="t", replaceOn="t.k = s.previous", mergeSchema=True
+    ).save(str(path))
+    assert spark.read.format("delta").load(str(path)).orderBy("k").collect() == [(1, 10, None), (3, 13, 2)]
+    spark.sql("SELECT 3 AS k").alias("s").write.format("delta").mode("overwrite").options(
+        targetAlias="t", replaceOn="t.k = s.k"
+    ).save(str(path))
+    assert spark.read.format("delta").load(str(path)).orderBy("k").collect() == [(1, 10, None), (3, None, None)]
+
+
+def test_delta_io_replace_on_self_read(spark, tmp_path):
+    path = tmp_path / "self_read"
+    spark.range(8).coalesce(1).write.format("delta").save(str(path))
+
+    def record(key):
+        # Fail if the join and insert evaluate the same source row twice.
+        (tmp_path / f"evaluated-{key}").touch(exist_ok=False)
+        return key
+
+    observe = F.udf(record, "long").asNondeterministic()
+    source = spark.read.format("delta").load(str(path)).where("id < 4").select(observe("id").alias("id"))
+    source.alias("s").write.format("delta").mode("overwrite").options(
+        replaceOn="t.id = s.id + 4", targetAlias="t"
+    ).save(str(path))
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [
+        (i,) for i in range(4) for _ in range(2)
+    ]
+    assert {p.name for p in tmp_path.glob("evaluated-*")} == {f"evaluated-{i}" for i in range(4)}
+
+
+def test_delta_io_replace_on_single_source_evaluation(spark, tmp_path):
+    path = tmp_path / "single_evaluation"
+    # Each random key must delete the corresponding old row and insert exactly one replacement.
+    spark.range(64).selectExpr("id", "false AS fresh").coalesce(1).write.format("delta").save(str(path))
+    incoming = spark.range(32, numPartitions=3).selectExpr("2 * id + CAST(rand() * 2 AS BIGINT) AS id", "true AS fresh")
+    incoming.alias("s").write.format("delta").mode("overwrite").options(replaceOn="t.id = s.id", targetAlias="t").save(
+        str(path)
+    )
+    rows = spark.read.format("delta").load(str(path)).orderBy("id").collect()
+    assert [r.id for r in rows] == list(range(64))
+    assert sum(r.fresh for r in rows) == 32
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L255-L353
 @pytest.mark.parametrize(
     ("api", "keys", "removed", "partitioned"),
@@ -3332,8 +3526,9 @@ def test_delta_io_replace_using_nullable_struct_casts(spark, tmp_path):
 
 
 @pytest.mark.integration
-def test_delta_io_replace_using_cross_engine(delta_jvm_spark, spark, tmp_path):
-    path = tmp_path / "mapped_replace_using"
+@pytest.mark.parametrize("replace", ["using", "on"])
+def test_delta_io_replace_matching_cross_engine(delta_jvm_spark, spark, tmp_path, replace):
+    path = tmp_path / "mapped_replace"
     target = f"delta.`{escape_sql_identifier(str(path))}`"
     delta_jvm_spark.sql(
         f"CREATE TABLE {target} (p INT, k INT, v INT) USING DELTA PARTITIONED BY (p) "
@@ -3341,8 +3536,9 @@ def test_delta_io_replace_using_cross_engine(delta_jvm_spark, spark, tmp_path):
     )
     delta_jvm_spark.sql(f"INSERT INTO {target} VALUES (1, 1, 10), (1, 2, 11), (2, 1, 12)")  # noqa: S608
     before = _delta_commits(path)
+    clause = "REPLACE USING (k)" if replace == "using" else "AS t REPLACE ON t.k <= src.k"
     spark.sql(
-        f"INSERT INTO {target} REPLACE USING (k) SELECT * FROM VALUES (2, 1, 20), (2, 1, 21) AS src(p, k, v)"  # noqa: S608
+        f"INSERT INTO {target} {clause} SELECT * FROM VALUES (2, 1, 20), (2, 1, 21) AS src(p, k, v)"  # noqa: S608
     )
     with classic_spark_mode():
         assert delta_jvm_spark.read.format("delta").load(str(path)).orderBy("v").collect() == [
@@ -3375,12 +3571,12 @@ def test_delta_io_replace_using_cross_engine(delta_jvm_spark, spark, tmp_path):
         (3, 3, 30),
     ]
 
-    # Sail creates & replaces using -> Delta-Spark reads & appends -> Sail reads back
-    sail_path = tmp_path / "sail_created_replace_using"
+    # Sail creates and replaces, Delta Spark reads and appends, then Sail reopens.
+    sail_path = tmp_path / "sail_created_replace"
     spark.createDataFrame([(1, 10), (2, 20), (3, 30)], "k INT, v INT").write.format("delta").save(str(sail_path))
-    spark.createDataFrame([(2, 200), (4, 400)], "k INT, v INT").write.format("delta").mode("overwrite").option(
-        "replaceUsing", "k"
-    ).save(str(sail_path))
+    incoming = spark.createDataFrame([(2, 200), (4, 400)], "k INT, v INT").alias("s")
+    options = {"replaceUsing": "k"} if replace == "using" else {"replaceOn": "t.k = s.k", "targetAlias": "t"}
+    incoming.write.format("delta").mode("overwrite").options(**options).save(str(sail_path))
     with classic_spark_mode():
         assert delta_jvm_spark.read.format("delta").load(str(sail_path)).orderBy("k").collect() == [
             (1, 10),

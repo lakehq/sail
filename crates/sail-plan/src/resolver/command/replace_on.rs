@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use datafusion_common::arrow::datatypes::DataType;
+use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::{Column, DFSchema, TableReference};
+use datafusion_expr::{Expr, ExprSchemable};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::logical_expr::ExprWithSource;
+
+use super::write::{ReplaceOn, TableInfo, WriteColumnMatch, WriteMode};
+use crate::error::{PlanError, PlanResult};
+use crate::resolver::PlanResolver;
+use crate::resolver::state::PlanResolverState;
+
+impl PlanResolver<'_> {
+    /// Resolve against the original inputs. In particular, insertInto matches
+    /// by source name even though the eventual assignment is positional.
+    pub(super) async fn resolve_replace_on(
+        &self,
+        mode: &mut WriteMode,
+        source: &DFSchema,
+        column_match: &WriteColumnMatch,
+        target: &TableInfo,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<()> {
+        let WriteMode::ReplaceOn(on) = mode else {
+            return Ok(());
+        };
+        let ReplaceOn::Unresolved {
+            condition,
+            target_alias,
+        } = on
+        else {
+            return Ok(());
+        };
+        if !target.format.eq_ignore_ascii_case("delta") {
+            return Err(PlanError::unsupported("REPLACE ON requires a Delta table"));
+        }
+        let mut fields = Vec::new();
+        let mut bindings = HashMap::new();
+        let target_alias = target_alias
+            .as_ref()
+            .map(|alias| TableReference::bare(alias.clone()));
+        for column in &target.columns {
+            let field = column.field();
+            let id = state.register_field_name(field.name());
+            bindings.insert(
+                id.clone(),
+                Column::new(Some(TableReference::bare("target")), field.name()),
+            );
+            fields.push((target_alias.clone(), Arc::new(field.with_name(id))));
+        }
+        for (index, (qualifier, field)) in source.iter().enumerate() {
+            let name = match column_match {
+                WriteColumnMatch::ByPosition => target.columns.get(index),
+                _ => target.columns.iter().find(|col| {
+                    col.name == *field.name()
+                        || (!self.config.case_sensitive
+                            && spark_case_insensitive_name_eq(&col.name, field.name()))
+                }),
+            }
+            .map_or(field.name(), |col| &col.name);
+            let id = state.register_field(field);
+            bindings.insert(
+                id.clone(),
+                Column::new(Some(TableReference::bare("source")), name),
+            );
+            fields.push((
+                qualifier.cloned(),
+                Arc::new(field.as_ref().clone().with_name(id)),
+            ));
+        }
+        let schema = Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?);
+        let expr = self
+            .resolve_expression(condition.expr.clone(), &schema, state)
+            .await
+            .map_err(|error| match error {
+                PlanError::AnalysisError(message)
+                    if message.starts_with("ambiguous attribute:") =>
+                {
+                    PlanError::analysis(format!(
+                        "[DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION] {message}"
+                    ))
+                }
+                PlanError::AnalysisError(message) if message.starts_with("attribute ") => {
+                    PlanError::analysis(format!(
+                        "[DELTA_INSERT_REPLACE_ON_UNRESOLVED_COLUMNS_IN_CONDITION] {message}"
+                    ))
+                }
+                other => other,
+            })?;
+        if expr.is_volatile() {
+            return Err(PlanError::analysis(
+                "[INVALID_NON_DETERMINISTIC_EXPRESSIONS] REPLACE ON requires a deterministic condition",
+            ));
+        }
+        if expr.exists(|node| {
+            Ok(matches!(
+                node,
+                Expr::AggregateFunction(_)
+                    | Expr::WindowFunction(_)
+                    | Expr::Exists(_)
+                    | Expr::InSubquery(_)
+                    | Expr::SetComparison(_)
+                    | Expr::ScalarSubquery(_)
+            ))
+        })? {
+            return Err(PlanError::analysis(
+                "REPLACE ON does not support aggregates, windows or subqueries in its condition",
+            ));
+        }
+        let expr = match expr.get_type(&schema)? {
+            DataType::Boolean => expr,
+            DataType::Null => datafusion_expr::cast(expr, DataType::Boolean),
+            _ => {
+                return Err(PlanError::analysis(
+                    "[DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN] REPLACE ON requires a boolean condition",
+                ));
+            }
+        };
+        let expr = expr
+            .transform_up(|expr| match expr {
+                Expr::Column(ref col) if let Some(bound) = bindings.get(&col.name) => {
+                    Ok(Transformed::yes(Expr::Column(bound.clone())))
+                }
+                _ => Ok(Transformed::no(expr)),
+            })?
+            .data;
+        *on = ReplaceOn::Resolved(Box::new(ExprWithSource::new(
+            expr,
+            condition.source.clone(),
+        )));
+        Ok(())
+    }
+}

@@ -66,6 +66,7 @@ use crate::delta_log::{HeaderLoadMode, StorageConfig, has_contiguous_commit_entr
 use crate::options::r#gen::{DeltaReadOptions, DeltaWriteOptions};
 use crate::options::session_replace_where_constraint_check;
 use crate::physical_plan::DeltaStagedCreate;
+use crate::physical_plan::planner::op_replace_matching::{ReplaceCriteria, build_replace_plan};
 use crate::physical_plan::planner::{DeltaPhysicalPlanner, DeltaPlannerConfig, PlannerContext};
 use crate::schema::manager::{
     canonicalize_partition_columns, is_check_constraint_property, protocol_for_existing_table,
@@ -809,7 +810,7 @@ pub(crate) async fn plan_delta_write(
     let mut create_table: Option<Box<LakeSourceCreateTableInfo>> = None;
     let mut staged_ignore_if_exists = false;
     let mut table_definition_replace: Option<TableDefinitionReplace> = None;
-    let mut replace_using = None;
+    let mut replace = None;
     let mut mode = match mode {
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
@@ -834,7 +835,24 @@ pub(crate) async fn plan_delta_write(
             let history_columns = find_write_option(&options, "replaceUsing")
                 .map(str::to_owned)
                 .unwrap_or_else(|| columns.join(", "));
-            replace_using = Some((columns, case_sensitive, history_columns, source_keys));
+            replace = Some((
+                ReplaceCriteria::Using {
+                    columns,
+                    history_columns,
+                    source_keys,
+                },
+                case_sensitive,
+            ));
+            PhysicalSinkMode::OverwriteIf {
+                condition: None,
+                source: None,
+            }
+        }
+        SinkMode::OverwriteOn {
+            condition,
+            case_sensitive,
+        } => {
+            replace = Some((ReplaceCriteria::On(condition), case_sensitive));
             PhysicalSinkMode::OverwriteIf {
                 condition: None,
                 source: None,
@@ -898,21 +916,24 @@ pub(crate) async fn plan_delta_write(
 
     let table_url = DeltaLakeSource::parse_table_url(ctx, vec![path]).await?;
     // For ErrorIfExists / IgnoreIfExists, Delta checks table existence before
-    // rejecting incompatible replaceUsing option combinations on a new table.
-    let deferred_replace_using_error = if replace_using.is_none()
+    // rejecting incompatible replaceOn or replaceUsing option combinations on a new table.
+    let deferred_replace_error = if replace.is_none()
         && matches!(
             mode,
             PhysicalSinkMode::ErrorIfExists | PhysicalSinkMode::IgnoreIfExists
         )
-        && find_write_option(&options, "replaceUsing").is_some()
+        && (find_write_option(&options, "replaceUsing").is_some()
+            || find_write_option(&options, "replaceOn").is_some())
     {
         if find_write_option(&options, "replaceWhere").is_some()
             || find_write_option(&options, "replace_where").is_some()
         {
             Some(
-                "[DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceWhere and replaceUsing",
+                "[DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceWhere and replaceUsing or replaceOn",
             )
-        } else if find_write_option(&options, "replaceOn").is_some() {
+        } else if find_write_option(&options, "replaceOn").is_some()
+            && find_write_option(&options, "replaceUsing").is_some()
+        {
             Some(
                 "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing with replaceOn or overwriteSchema",
             )
@@ -920,14 +941,14 @@ pub(crate) async fn plan_delta_write(
             find_write_option(&options, key).is_some_and(|v| v.eq_ignore_ascii_case("false"))
         }) {
             Some(
-                "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing and dataChange=false",
+                "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing or replaceOn with dataChange=false",
             )
         } else if ["partitionOverwriteMode", "partition_overwrite_mode"]
             .iter()
             .any(|key| find_write_option(&options, key).is_some())
         {
             Some(
-                "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceUsing and partitionOverwriteMode",
+                "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceUsing or replaceOn with partitionOverwriteMode",
             )
         } else {
             None
@@ -1211,7 +1232,7 @@ pub(crate) async fn plan_delta_write(
         }
         _ => {}
     }
-    if let Some(error) = deferred_replace_using_error {
+    if let Some(error) = deferred_replace_error {
         return plan_err!("{error}");
     }
     if let Some(snapshot) = &table_snapshot {
@@ -1444,18 +1465,14 @@ pub(crate) async fn plan_delta_write(
     .with_staged_create(staged_create)
     .with_reads_target_table(reads_target_table);
     let planner_ctx = PlannerContext::new(ctx, table_config);
-    if let Some((columns, case_sensitive, history_columns, source_keys)) = replace_using {
-        return Box::pin(
-            crate::physical_plan::planner::op_replace_using::build_replace_using_plan(
-                &planner_ctx,
-                physical_input,
-                columns,
-                case_sensitive,
-                history_columns,
-                source_keys,
-                physical_sort,
-            ),
-        )
+    if let Some((criteria, case_sensitive)) = replace {
+        return Box::pin(build_replace_plan(
+            &planner_ctx,
+            physical_input,
+            criteria,
+            case_sensitive,
+            physical_sort,
+        ))
         .await;
     }
     let planner = DeltaPhysicalPlanner::new(planner_ctx);

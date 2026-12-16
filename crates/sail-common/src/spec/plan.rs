@@ -1200,6 +1200,11 @@ pub enum InsertMode {
     Replace {
         condition: Box<ExprWithSource>,
     },
+    ReplaceOn {
+        condition: Box<ExprWithSource>,
+        target_alias: Option<Identifier>,
+        by_name: bool,
+    },
     ReplaceUsing {
         columns: Vec<Identifier>,
         by_name: bool,

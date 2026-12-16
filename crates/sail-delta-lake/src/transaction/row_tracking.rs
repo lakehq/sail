@@ -222,6 +222,7 @@ pub(super) fn assign_row_tracking(
                             overwrite_scope: Some(
                                 crate::spec::WriteOverwriteScope::Partial
                                     | crate::spec::WriteOverwriteScope::ReplaceUsing { .. }
+                                    | crate::spec::WriteOverwriteScope::ReplaceOn { .. }
                             ),
                             ..
                         }

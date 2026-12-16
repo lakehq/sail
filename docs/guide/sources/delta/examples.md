@@ -82,7 +82,7 @@ replacement = spark.createDataFrame([(2025, 3.0)], "year INT, value FLOAT")
 replacement.writeTo("metrics").overwritePartitions()
 ```
 
-The 2024 partition remains unchanged. For path-based writes, use `.mode("overwrite").option("partitionOverwriteMode", "dynamic")`. Do not combine the dynamic partition overwrite option with `replaceWhere`, `replaceUsing`, or `overwriteSchema`.
+The 2024 partition remains unchanged. For path-based writes, use `.mode("overwrite").option("partitionOverwriteMode", "dynamic")`. Do not combine the dynamic partition overwrite option with `replaceWhere`, `replaceUsing`, `replaceOn`, or `overwriteSchema`.
 
 ## Replace Rows by Key
 
@@ -108,6 +108,35 @@ Keys can include partition columns, data columns, or both. For multiple columns,
 Each key must exist by name in both the source and target. For positional inserts, supply every target column and keep each key in the same position in both schemas. Sail validates the source schema even when the query returns no rows. A valid empty SQL insert leaves the table unchanged and creates no Delta commit.
 
 SQL inserts and `insertInto` compare keys after casting to the target types. For `save` and `saveAsTable`, supply columns by name with compatible Delta types. Omit the `partitionOverwriteMode` writer option and leave `dataChange` enabled when using `replaceUsing`. For `insertInto` on a partitioned table, keep `spark.sql.sources.partitionOverwriteMode` set to `static`.
+
+## Replace Rows Matching a Source Condition
+
+Use `replaceOn` to compare each target row with incoming rows. For example, the following write replaces a user only when both IDs match and the name has changed. It also inserts every incoming row, including duplicates and rows that match no target.
+
+::: code-group
+
+```python [Python]
+updates = spark.createDataFrame([(2, "Robert"), (3, "Carol")], "id INT, name STRING")
+(
+    updates.alias("s")
+    .write.format("delta")
+    .mode("overwrite")
+    .option("targetAlias", "t")
+    .option("replaceOn", "t.id = s.id AND t.name <> s.name")
+    .save("file:///tmp/sail/users")
+)
+```
+
+```sql [SQL]
+INSERT INTO users AS t REPLACE ON t.id = s.id AND t.name <> s.name
+SELECT * FROM VALUES (2, 'Robert'), (3, 'Carol') AS s(id, name);
+```
+
+:::
+
+Qualify columns that exist on both sides. Use `<=>` when two null values should match. Each matching target row is deleted once, even when several incoming rows match it. An empty source leaves all target rows unchanged.
+
+Use a deterministic condition and leave `dataChange` enabled. Omit `partitionOverwriteMode`, `overwriteSchema`, `replaceWhere`, and `replaceUsing` from this write.
 
 ## Schema Evolution
 
