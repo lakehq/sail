@@ -2869,6 +2869,9 @@ impl PlanResolver<'_> {
                 misaligned.join(", ")
             )));
         }
+        if matches!(column_match, WriteColumnMatch::ByName) {
+            super::delta::validate_no_duplicate_delta_fields(input.schema().as_arrow().fields())?;
+        }
         if !sql_insert && matches!(column_match, WriteColumnMatch::ByName) {
             // Validate the writer's schema before omitted nullable columns
             // are filled with NULLs for the replacement.

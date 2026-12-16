@@ -2112,6 +2112,79 @@ def test_delta_io_replace_using_sql_by_name_struct_key_order(spark, tmp_path, ro
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_delta_io_replace_using_by_name_duplicate_fields_rejected(spark, tmp_path):
+    key_path = tmp_path / "byname_dup_key"
+    key_table = "delta_replace_byname_dup_key"
+    key_view = "v_replace_byname_dup_key"
+    payload_path = tmp_path / "byname_dup_payload"
+    top_path = tmp_path / "byname_dup_top"
+    spark.sql(
+        f"CREATE TABLE {key_table} (k STRUCT<a: INT, b: INT>, v INT) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(key_path))}'"
+    )
+    spark.sql(
+        f"CREATE TABLE delta.`{escape_sql_identifier(str(payload_path))}` "
+        "(k INT, s STRUCT<a: INT, b: INT>, arr ARRAY<STRUCT<a: INT, b: INT>>, "
+        "m MAP<INT, STRUCT<a: INT, b: INT>>) USING DELTA"
+    )
+    spark.sql(f"CREATE TABLE delta.`{escape_sql_identifier(str(top_path))}` (k INT, v INT) USING DELTA")
+    prev_cs = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        spark.sql(f"INSERT INTO {key_table} VALUES (named_struct('a', 1, 'b', 2), 10)")  # noqa: S608
+        spark.sql(
+            f"CREATE OR REPLACE TEMP VIEW {key_view} USING DELTA "
+            f"OPTIONS (path '{escape_sql_string_literal(str(key_path))}')"
+        )
+        key_before = _delta_commits(key_path)
+        for query in [
+            "SELECT named_struct('a', 1, 'a', 2) AS k, 20 AS v",
+            "SELECT named_struct('a', 1, 'A', 2) AS k, 20 AS v",
+        ]:
+            df = spark.sql(query)
+            with pytest.raises(Exception, match="DELTA_DUPLICATE_COLUMNS_FOUND"):
+                df.write.format("delta").mode("overwrite").option("replaceUsing", "k").save(str(key_path))
+            with pytest.raises(Exception, match="DELTA_DUPLICATE_COLUMNS_FOUND"):
+                df.write.format("delta").mode("overwrite").option("replaceUsing", "k").saveAsTable(key_table)
+            for target in [key_table, f"delta.`{escape_sql_identifier(str(key_path))}`", key_view]:
+                with pytest.raises(Exception, match="DELTA_DUPLICATE_COLUMNS_FOUND"):
+                    spark.sql(f"INSERT INTO {target} BY NAME REPLACE USING (k) {query}")
+        assert _delta_commits(key_path) == key_before
+        assert spark.read.format("delta").load(str(key_path)).select("k.a", "k.b", "v").collect() == [(1, 2, 10)]
+
+        spark.sql(
+            f"INSERT INTO delta.`{escape_sql_identifier(str(payload_path))}` VALUES "  # noqa: S608
+            "(1, named_struct('a', 1, 'b', 2), array(named_struct('a', 1, 'b', 2)), "
+            "map(1, named_struct('a', 1, 'b', 2)))"
+        )
+        payload_before = _delta_commits(payload_path)
+        for query in [
+            "SELECT 1 AS k, named_struct('a', 1, 'A', 2) AS s",
+            "SELECT 1 AS k, array(named_struct('a', 1, 'a', 2)) AS arr",
+            "SELECT 1 AS k, map(1, named_struct('a', 1, 'A', 2)) AS m",
+        ]:
+            df = spark.sql(query)
+            for merge_schema in ("false", "true"):
+                with pytest.raises(Exception, match="DELTA_DUPLICATE_COLUMNS_FOUND"):
+                    df.write.format("delta").mode("overwrite").option("replaceUsing", "k").option(
+                        "mergeSchema", merge_schema
+                    ).save(str(payload_path))
+        assert _delta_commits(payload_path) == payload_before
+
+        spark.sql(f"INSERT INTO delta.`{escape_sql_identifier(str(top_path))}` VALUES (1, 10)")  # noqa: S608
+        top_before = _delta_commits(top_path)
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        with pytest.raises(Exception, match="DELTA_DUPLICATE_COLUMNS_FOUND"):
+            spark.sql("SELECT 1 AS k, 20 AS v, 30 AS V").write.format("delta").mode("overwrite").option(
+                "replaceUsing", "k"
+            ).save(str(top_path))
+        assert _delta_commits(top_path) == top_before
+        assert spark.read.format("delta").load(str(top_path)).collect() == [(1, 10)]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", prev_cs)
+        spark.sql(f"DROP VIEW IF EXISTS {key_view}")
+        spark.sql(f"DROP TABLE IF EXISTS {key_table}")
+
+
 def test_delta_io_replace_using_writer_v2_and_append_options(spark, tmp_path):
     path = tmp_path / "replace_using_v2_opts"
     new_path = tmp_path / "replace_using_v2_new"

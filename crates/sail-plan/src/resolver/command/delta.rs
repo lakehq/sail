@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
 use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::expr_fn::{character_length, concat, isnan, lpad, right, to_hex, trunc};
 use datafusion::functions::regex::expr_fn::regexp_replace;
@@ -19,7 +19,7 @@ use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common::spec::{self, SPARK_METADATA_JSON_KEY};
 use sail_common::utils::datetime::MICROS_PER_SECOND;
-use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common::utils::string::{spark_case_insensitive_name_eq, spark_case_insensitive_name_key};
 use sail_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
@@ -1303,6 +1303,54 @@ fn legacy_integer_assignment(value: Expr, from: &DataType, to: &DataType) -> Pla
     Ok(cast(signed, to.clone()))
 }
 // SPDX-SnippetEnd
+
+/// Reject case-insensitive duplicate field names anywhere in `fields` (including nested
+/// structs, lists, and maps) before by-name alignment collapses duplicates and silently
+/// discards values.
+pub(super) fn validate_no_duplicate_delta_fields(fields: &Fields) -> PlanResult<()> {
+    let mut seen = std::collections::HashSet::with_capacity(fields.len());
+    for field in fields {
+        let key = spark_case_insensitive_name_key(field.name());
+        if !seen.insert(key) {
+            return Err(PlanError::analysis(format!(
+                "[DELTA_DUPLICATE_COLUMNS_FOUND] Found duplicate column(s) in schema: {}",
+                field.name()
+            )));
+        }
+        if !is_variant_storage_field(field) {
+            validate_no_duplicate_delta_fields_in_type(field.data_type())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_no_duplicate_delta_fields_in_type(data_type: &DataType) -> PlanResult<()> {
+    match data_type {
+        DataType::Struct(children) => validate_no_duplicate_delta_fields(children),
+        DataType::List(elem)
+        | DataType::LargeList(elem)
+        | DataType::FixedSizeList(elem, _)
+        | DataType::ListView(elem)
+        | DataType::LargeListView(elem) => {
+            if !is_variant_storage_field(elem) {
+                validate_no_duplicate_delta_fields_in_type(elem.data_type())?;
+            }
+            Ok(())
+        }
+        DataType::Map(entries, _) => {
+            if let DataType::Struct(kv) = entries.data_type() {
+                for child in kv {
+                    if !is_variant_storage_field(child) {
+                        validate_no_duplicate_delta_fields_in_type(child.data_type())?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        DataType::Dictionary(_, value) => validate_no_duplicate_delta_fields_in_type(value),
+        _ => Ok(()),
+    }
+}
 
 /// Construct the insertion type in source order. DataFusion struct casts
 /// match by name and can discard extra fields, so check arity before casting.
