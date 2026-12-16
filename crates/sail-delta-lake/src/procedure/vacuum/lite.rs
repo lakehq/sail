@@ -12,16 +12,19 @@ use url::Url;
 use super::{action_path, relative_path};
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::{
-    LogStoreRef, get_actions, list_delta_log_entries_from, monotonize_commit_timestamps,
-    non_ict_timestamps, parse_checksum_version_from_location, parse_commit_version_from_location,
-    read_version_checksum, resolve_historical_timestamps, resolve_historical_timestamps_from_state,
-    resolve_historical_timestamps_with_prior, resolve_version_timestamp,
+    LogStoreRef, complete_checkpoint_file_sets, get_actions, in_commit_timestamp_from_actions,
+    list_delta_log_entries_from, non_ict_timestamps, parse_checkpoint_version_from_location,
+    parse_checksum_version_from_location, parse_commit_version_from_location,
+    read_version_checksum, resolve_effective_protocol_and_metadata, resolve_historical_timestamps,
+    resolve_historical_timestamps_from_state, resolve_historical_timestamps_with_prior,
+    resolve_version_timestamp, version_uses_in_commit_timestamps,
 };
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
-    Action, DELTA_LOG_DIR, DeltaError, DeltaResult, StorageType, TableFeature, delta_log_root_path,
+    Action, DELTA_LOG_DIR, DeltaError, DeltaResult, Metadata, Protocol, StorageType, TableFeature,
+    delta_log_root_path,
 };
-use crate::table::earliest_searchable_version;
+use crate::table::{DeltaTable, earliest_searchable_version};
 
 const INSUFFICIENT_HISTORY: &str = "[DELTA_CANNOT_VACUUM_LITE] VACUUM LITE cannot delete all eligible files as some files are not referenced by the Delta log. Please run VACUUM FULL.";
 
@@ -270,59 +273,61 @@ async fn find_latest_commit_outside_retention(
         .eq(anchor..=max_version);
     if earliest <= anchor || anchor_contiguous {
         let base_start = earliest.min(anchor);
-        let mut contiguous_start = base_start;
-        while contiguous_start > 0 && commit_versions.contains(&(contiguous_start - 1)) {
-            contiguous_start -= 1;
-        }
-        let pre_start_checksums: BTreeSet<i64> = entries
-            .iter()
-            .filter_map(|meta| {
-                let version = parse_checksum_version_from_location(&meta.location)?;
-                (contiguous_start..base_start)
-                    .contains(&version)
-                    .then_some(version)
-            })
-            .collect();
-        let mut pre_start_state = None;
-        for crc_start in pre_start_checksums {
-            if let Some(checksum) = read_version_checksum(log_store.as_ref(), crc_start).await? {
-                pre_start_state = Some((crc_start, checksum.protocol, checksum.metadata));
-                break;
-            }
-        }
-        let timestamps = if let Some((crc_start, protocol, metadata)) = pre_start_state {
-            let prior_mtime = monotonized_commit_mtime_before(&entries, crc_start)?;
+        let prior =
+            resolve_prior_state_before(snapshot, log_store, &entries, commit_versions, base_start)
+                .await?;
+        let timestamps = if base_start == 0 {
             resolve_historical_timestamps_from_state(
                 snapshot,
                 log_store,
                 entries,
-                crc_start..=max_version,
-                Some((protocol, metadata)),
-                prior_mtime,
+                0..=max_version,
+                None,
+                None,
+            )
+            .await?
+        } else if let Some(checksum) = read_version_checksum(log_store.as_ref(), base_start).await?
+        {
+            resolve_historical_timestamps_from_state(
+                snapshot,
+                log_store,
+                entries,
+                base_start..=max_version,
+                Some((checksum.protocol, checksum.metadata)),
+                prior.timestamp,
+            )
+            .await?
+        } else if let Some((prev_protocol, prev_metadata)) = prior.contiguous_state {
+            let bytes = log_store
+                .read_commit_entry(base_start)
+                .await?
+                .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
+            let actions = get_actions(base_start, &bytes)?;
+            let initial_state = resolve_effective_protocol_and_metadata(
+                Some(&prev_protocol),
+                Some(&prev_metadata),
+                &actions,
+            );
+            resolve_historical_timestamps_from_state(
+                snapshot,
+                log_store,
+                entries,
+                base_start..=max_version,
+                initial_state,
+                prior.timestamp,
             )
             .await?
         } else if earliest <= anchor {
-            let prior_mtime = monotonized_commit_mtime_before(&entries, earliest)?;
             resolve_historical_timestamps_with_prior(
                 snapshot,
                 log_store,
                 entries,
                 earliest..=max_version,
-                prior_mtime,
+                prior.timestamp,
             )
             .await?
         } else {
-            let initial_state = initial_protocol_and_metadata(log_store, anchor).await?;
-            let prior_mtime = monotonized_commit_mtime_before(&entries, anchor)?;
-            resolve_historical_timestamps_from_state(
-                snapshot,
-                log_store,
-                entries,
-                anchor..=max_version,
-                initial_state,
-                prior_mtime,
-            )
-            .await?
+            return exec_err!("{INSUFFICIENT_HISTORY}");
         };
         return Ok(latest_version_at_or_before(&timestamps, cutoff));
     }
@@ -368,19 +373,157 @@ async fn find_latest_commit_outside_retention(
     Ok(None)
 }
 
-fn monotonized_commit_mtime_before(
+struct PriorCommitState {
+    timestamp: Option<i64>,
+    contiguous_state: Option<(Protocol, Metadata)>,
+}
+
+async fn resolve_prior_state_before(
+    snapshot: &DeltaSnapshot,
+    log_store: &LogStoreRef,
     entries: &[ObjectMeta],
+    commit_versions: &BTreeSet<i64>,
     before_version: i64,
-) -> DeltaResult<Option<i64>> {
-    let mut timestamps: BTreeMap<i64, i64> = entries
+) -> Result<PriorCommitState> {
+    let pre_versions: Vec<i64> = commit_versions.range(..before_version).copied().collect();
+    if pre_versions.is_empty() {
+        return Ok(PriorCommitState {
+            timestamp: None,
+            contiguous_state: None,
+        });
+    }
+
+    let commit_mtimes: HashMap<i64, i64> = entries
         .iter()
         .filter_map(|meta| {
             let version = parse_commit_version_from_location(&meta.location)?;
             (version < before_version).then_some((version, meta.last_modified.timestamp_millis()))
         })
         .collect();
-    monotonize_commit_timestamps(timestamps.values_mut())?;
-    Ok(timestamps.values().next_back().copied())
+    let checksum_versions: BTreeSet<i64> = entries
+        .iter()
+        .filter_map(|meta| {
+            let version = parse_checksum_version_from_location(&meta.location)?;
+            (version < before_version).then_some(version)
+        })
+        .collect();
+    let checkpoint_entries = entries
+        .iter()
+        .filter(|meta| {
+            parse_checkpoint_version_from_location(&meta.location)
+                .is_some_and(|version| version < before_version)
+        })
+        .cloned();
+    let complete_checkpoints: BTreeSet<i64> = complete_checkpoint_file_sets(checkpoint_entries)
+        .into_iter()
+        .map(|checkpoint| checkpoint.version())
+        .collect();
+
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    for version in pre_versions {
+        if let Some((_, end)) = runs.last_mut()
+            && version == *end + 1
+        {
+            *end = version;
+        } else {
+            runs.push((version, version));
+        }
+    }
+
+    let mut prior_timestamp: Option<i64> = None;
+    let mut contiguous_state = None;
+    let buffer_size = snapshot.load_config().log_buffer_size.max(1);
+
+    for (run_start, run_end) in runs {
+        let mut current_state: Option<(Protocol, Metadata)> = None;
+        let mut commits = stream::iter(run_start..=run_end)
+            .map(|version| async move {
+                let bytes = log_store
+                    .read_commit_entry(version)
+                    .await?
+                    .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
+                Ok::<_, DeltaError>((version, get_actions(version, &bytes)?))
+            })
+            .buffered(buffer_size);
+
+        while let Some((version, actions)) = commits.try_next().await? {
+            let mtime = *commit_mtimes
+                .get(&version)
+                .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
+            let mut seeded_at_version = false;
+            if current_state.is_none() && version > 0 {
+                if checksum_versions.contains(&version)
+                    && let Some(checksum) =
+                        read_version_checksum(log_store.as_ref(), version).await?
+                {
+                    current_state = Some((checksum.protocol, checksum.metadata));
+                    seeded_at_version = true;
+                } else if complete_checkpoints.contains(&version) {
+                    let mut config = snapshot.load_config().clone();
+                    config.require_files = false;
+                    let mut base = DeltaTable::new(log_store.clone(), config);
+                    base.load_version(version).await?;
+                    let base_snapshot = base.snapshot()?;
+                    current_state = Some((
+                        base_snapshot.protocol().clone(),
+                        base_snapshot.metadata().clone(),
+                    ));
+                    seeded_at_version = true;
+                }
+            }
+            if !seeded_at_version
+                && let Some((protocol, metadata)) = resolve_effective_protocol_and_metadata(
+                    current_state.as_ref().map(|(protocol, _)| protocol),
+                    current_state.as_ref().map(|(_, metadata)| metadata),
+                    &actions,
+                )
+            {
+                current_state = Some((protocol, metadata));
+            }
+            let timestamp = if let Some((protocol, metadata)) = &current_state {
+                if version_uses_in_commit_timestamps(version, protocol, metadata) {
+                    in_commit_timestamp_from_actions(&actions).ok_or_else(|| {
+                        DeltaError::generic(format!(
+                            "commit {version} is missing inCommitTimestamp and object metadata fallback is disallowed"
+                        ))
+                    })?
+                } else {
+                    monotonize_step(prior_timestamp, mtime)?
+                }
+            } else {
+                // Without v0, a checkpoint, or a checksum, we cannot prove whether ICT was
+                // enabled at this pre-anchor commit. Bound it above both its monotonized file
+                // mtime and any recorded inCommitTimestamp so later non-ICT commits are never
+                // under-monotonized.
+                let monotonized = monotonize_step(prior_timestamp, mtime)?;
+                match in_commit_timestamp_from_actions(&actions) {
+                    Some(ict) => monotonized.max(ict),
+                    None => monotonized,
+                }
+            };
+            prior_timestamp = Some(timestamp);
+        }
+
+        if run_end + 1 == before_version {
+            contiguous_state = current_state;
+        }
+    }
+
+    Ok(PriorCommitState {
+        timestamp: prior_timestamp,
+        contiguous_state,
+    })
+}
+
+fn monotonize_step(previous: Option<i64>, timestamp: i64) -> DeltaResult<i64> {
+    if let Some(prev) = previous
+        && timestamp <= prev
+    {
+        return prev.checked_add(1).ok_or_else(|| {
+            DeltaError::generic("Delta commit timestamp exceeds millisecond range")
+        });
+    }
+    Ok(timestamp)
 }
 
 fn latest_version_at_or_before(timestamps: &BTreeMap<i64, i64>, cutoff: i64) -> Option<i64> {

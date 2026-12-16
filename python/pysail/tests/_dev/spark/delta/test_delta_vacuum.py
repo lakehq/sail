@@ -550,23 +550,39 @@ def test_vacuum_lite_ict_pruned_history_boundary(spark, tmp_path, case):
 
 @pytest.mark.parametrize(
     "case",
-    ["non-ict", "ict-disabled-at-checkpoint", "ict-enabled-later-without-pre-anchor-crc"],
+    [
+        "non-ict",
+        "ict-disabled-at-checkpoint",
+        "ict-disabled-without-crc",
+        "ict-disabled-with-dv-no-crc",
+        "ict-disabled-v0-survives-gap",
+        "ict-enabled-later-without-pre-anchor-crc",
+    ],
 )
 def test_vacuum_lite_monotonizes_surviving_pre_anchor_commits(spark, tmp_path, case):
     path = tmp_path / f"pre_anchor_{case}"
     target = f"delta.`{path}`"
     log = path / "_delta_log"
+    ict_disabled = case.startswith("ict-disabled-")
     writer = (
         spark.range(3, numPartitions=1)
         .write.format("delta")
         .option("delta.enableChangeDataFeed", "true")
         .option("delta.checkpointInterval", "2")
     )
-    if case == "ict-disabled-at-checkpoint":
+    if ict_disabled:
         writer = writer.option("delta.enableInCommitTimestamps", "true")
+    if case == "ict-disabled-without-crc":
+        writer = writer.option("delta.writeChecksumFile.enabled", "false")
+    if case == "ict-disabled-with-dv-no-crc":
+        writer = writer.option("delta.enableDeletionVectors", "true")
     writer.save(str(path))
-    spark.sql(f"UPDATE {target} SET id = 4 WHERE id = 1").collect()  # noqa: S608
-    if case == "ict-disabled-at-checkpoint":
+    if case == "ict-disabled-with-dv-no-crc":
+        spark.sql(f"DELETE FROM {target} WHERE id = 1").collect()  # noqa: S608
+        assert not (log / f"{1:020}.crc").exists()
+    else:
+        spark.sql(f"UPDATE {target} SET id = 4 WHERE id = 1").collect()  # noqa: S608
+    if ict_disabled:
         spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')").collect()
     else:
         spark.sql(f"INSERT INTO {target} VALUES (9)").collect()  # noqa: S608
@@ -586,10 +602,13 @@ def test_vacuum_lite_monotonizes_surviving_pre_anchor_commits(spark, tmp_path, c
     if case == "ict-enabled-later-without-pre-anchor-crc":
         spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')").collect()
         (log / f"{1:020}.crc").unlink()
-    (log / f"{0:020}.json").unlink()
+    if case == "ict-disabled-v0-survives-gap":
+        (log / f"{1:020}.json").unlink()
+    else:
+        (log / f"{0:020}.json").unlink()
     now = time.time()
     old = now - 8 * 24 * 3600
-    if case == "ict-disabled-at-checkpoint":
+    if ict_disabled:
         for file in log.glob("*.json"):
             os.utime(file, (old, old))
     else:
