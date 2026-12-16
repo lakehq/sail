@@ -29,6 +29,8 @@ pub struct DeltaWriterExecOptions {
     #[serde(default)]
     pub change_data_row_tags: bool,
     #[serde(default)]
+    pub replace_using: bool,
+    #[serde(default)]
     pub merge_on_read: bool,
     #[serde(default)]
     pub overwrite_schema: Option<bool>,
@@ -65,6 +67,7 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             row_level_command: None,
             merge_change_data_preimage: None,
             change_data_row_tags: false,
+            replace_using: false,
             merge_on_read: false,
             overwrite_schema: options.overwrite_schema,
             replace_where: options.replace_where,
@@ -84,7 +87,10 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
 impl DeltaWriterExecOptions {
     pub(super) fn is_metric_column(&self, name: &str) -> bool {
         match name {
-            OPERATION_COLUMN => self.row_level_command.is_some() || self.change_data_row_tags,
+            OPERATION_COLUMN => {
+                self.row_level_command.is_some() || self.change_data_row_tags || self.replace_using
+            }
+            crate::datasource::PATH_COLUMN => self.replace_using,
             MERGE_SOURCE_METRIC_COLUMN => self.row_level_command == Some(RowLevelCommand::Merge),
             _ => false,
         }

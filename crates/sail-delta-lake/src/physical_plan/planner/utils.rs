@@ -352,7 +352,7 @@ pub fn build_standard_write_layers(
     ))
 }
 
-fn cast_expr_for_union(
+pub(super) fn cast_expr_for_union(
     expr: Arc<dyn PhysicalExpr>,
     from_type: &DataType,
     to_type: &DataType,

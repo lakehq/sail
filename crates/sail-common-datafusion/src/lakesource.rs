@@ -466,6 +466,12 @@ pub trait LakeSource: DataSource {
         !self.selects_table_version(options)
     }
 
+    /// Whether the format supports widening a column to the incoming type.
+    /// The writer still validates the table's protocol and properties.
+    fn supports_type_widening(&self, _from: &DataType, _to: &DataType) -> bool {
+        false
+    }
+
     /// Returns whether CTAS writes can be pre-staged in the catalog before physical planning
     /// for the given session and write options.
     fn supports_staged_ctas(&self, _ctx: &dyn Session, _options: &[OptionLayer]) -> Result<bool> {

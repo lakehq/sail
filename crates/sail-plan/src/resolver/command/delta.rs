@@ -2,28 +2,47 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::functions::core::expr_ext::FieldAccessor;
+use datafusion::functions::expr_fn::{character_length, concat, isnan, lpad, right, to_hex, trunc};
+use datafusion::functions::regex::expr_fn::regexp_replace;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue};
-use datafusion_expr::expr::FieldMetadata;
+use datafusion_expr::expr::{FieldMetadata, HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
-    EmptyRelation, Expr, ExprSchemable, Extension, LogicalPlan, LogicalPlanBuilder, ScalarUDF, col,
-    lit, when,
+    EmptyRelation, Expr, ExprSchemable, Extension, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder,
+    ScalarUDF, bitwise_shift_left, bitwise_shift_right, cast, col, lit, try_cast, when,
 };
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common::spec::{self, SPARK_METADATA_JSON_KEY};
+use sail_common::utils::datetime::MICROS_PER_SECOND;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SinkInfo, SourceInfo, find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakesource::LakeSource;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::variant::is_variant_storage_field;
+use sail_function::scalar::array::array_transform::ArrayTransform;
+use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
+use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::{
+    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+};
+use sail_function::scalar::map::map_entries::MapEntries;
+use sail_function::scalar::map::map_from::MapFromEntries;
+use sail_function::scalar::math::unhex::UnHex;
 use sail_function::scalar::misc::raise_error::RaiseError;
+use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_plan::barrier::BarrierNode;
 use sail_logical_plan::check_constraints::{
     DeltaCheckConstraintExpr, DeltaConstraintViolation, apply_delta_check_constraint_filter,
@@ -32,8 +51,10 @@ use sail_logical_plan::check_constraints::{
 use super::merge::merge_disambiguate_unqualified_plan_ids;
 use super::row_level::is_missing_lake_path_error;
 use super::write::{TableInfo, WriteColumnMatch, WriteMode};
+use crate::config::{MapKeyDedupPolicy, StoreAssignmentPolicy};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::cast::cast_struct_positionally;
 use crate::resolver::state::PlanResolverState;
 
 const DELTA_FORMAT: &str = "delta";
@@ -108,7 +129,7 @@ impl PlanResolver<'_> {
             |_, _| {},
         )?;
         for ((field, _), actual) in generated.iter().zip(analyzed.schema().fields()) {
-            if !same_generated_column_type(field.data_type(), actual.data_type()) {
+            if !same_delta_column_type(field.data_type(), actual.data_type()) {
                 return Err(PlanError::invalid(format!(
                     "[DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH] Generated column '{}' has type {}, but its expression has type {}",
                     field.name(),
@@ -348,7 +369,8 @@ impl PlanResolver<'_> {
                 || column.default.is_some()
                 || column.identity.is_some()
         });
-        if !has_column_expressions
+        if !matches!(mode, WriteMode::ReplaceUsing { .. })
+            && !has_column_expressions
             && !Self::plan_has_default_column_value(&input)?
             && constraints.is_empty()
         {
@@ -368,6 +390,21 @@ impl PlanResolver<'_> {
             properties: metadata.properties,
             write_options: vec![],
         };
+        self.validate_replace_using(
+            mode,
+            &input,
+            &WriteColumnMatch::ByName,
+            &table_info,
+            info.sql_insert,
+            merge_schema,
+        )?;
+        let input = self.align_replace_using_columns(
+            input,
+            mode,
+            &WriteColumnMatch::ByName,
+            &table_info,
+            merge_schema,
+        )?;
         if merge_schema && !has_column_expressions && !Self::plan_has_default_column_value(&input)?
         {
             return self
@@ -380,15 +417,35 @@ impl PlanResolver<'_> {
                 )
                 .await;
         }
+        let table_info = if merge_schema && matches!(mode, WriteMode::ReplaceUsing { .. }) {
+            self.extend_replace_using_schema(
+                &table_info,
+                input.schema(),
+                &WriteColumnMatch::ByName,
+            )?
+        } else {
+            table_info
+        };
         info.identity_columns_to_track
             .extend(Self::omitted_identity_columns(
                 &input,
                 &WriteColumnMatch::ByName,
                 &table_info,
             )?);
-        let input = self
-            .rewrite_write_input(input, WriteColumnMatch::ByName, &table_info, state)
-            .await?;
+        let input = if matches!(mode, WriteMode::ReplaceUsing { .. })
+            && input.schema().fields().len() < table_info.columns.len()
+        {
+            self.rewrite_write_input_with_column_expressions(
+                input,
+                WriteColumnMatch::ByName,
+                &table_info,
+                state,
+            )
+            .await?
+        } else {
+            self.rewrite_write_input(input, WriteColumnMatch::ByName, &table_info, state)
+                .await?
+        };
         self.apply_delta_check_constraints_with_table_columns(
             input,
             constraints,
@@ -928,13 +985,430 @@ impl PlanResolver<'_> {
     }
 }
 
-fn same_generated_column_type(expected: &DataType, actual: &DataType) -> bool {
+impl PlanResolver<'_> {
+    /// Return conversions for which an Arrow cast would compare or store a different
+    /// value. Leave ordinary casts to the shared insert alignment.
+    // [CREDIT]: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/DeltaInsertCastSupport.scala#L397-L413
+    pub(super) fn replace_using_cast(
+        &self,
+        value: Expr,
+        from: &DataType,
+        to: &DataType,
+    ) -> PlanResult<Option<Expr>> {
+        if from == to || from.is_null() {
+            return Ok(None);
+        }
+        let policy = self.config.store_assignment_policy;
+        let legacy = policy == StoreAssignmentPolicy::Legacy;
+        let zone = &self.config.session_timezone;
+        let invalid = |kind: &str| {
+            PlanError::analysis(format!(
+                "[DATATYPE_MISMATCH.CAST_{kind}] Cannot cast {from} to {to} for REPLACE USING"
+            ))
+        };
+        let result = match (from, to) {
+            (DataType::Struct(src), DataType::Struct(dst)) => {
+                let mut changed = false;
+                let mut fields = Vec::with_capacity(src.len());
+                for (s, t) in src.iter().zip(dst) {
+                    let child = value.clone().field(s.name().clone());
+                    let child = match self.replace_using_cast(
+                        child.clone(),
+                        s.data_type(),
+                        t.data_type(),
+                    )? {
+                        Some(converted) => {
+                            changed = true;
+                            converted
+                        }
+                        None => {
+                            cast_struct_positionally(child, s.data_type(), t.data_type(), false)
+                        }
+                    };
+                    fields.push(child);
+                }
+                if !changed {
+                    return Ok(None);
+                }
+                let names = dst.iter().map(|f| f.name().clone()).collect();
+                let rebuilt = ScalarUDF::from(StructFromFields::new(names)).call(fields);
+                when(value.is_null(), lit(ScalarValue::try_new_null(to)?))
+                    .otherwise(cast(rebuilt, to.clone()))?
+            }
+            (
+                DataType::List(s) | DataType::LargeList(s),
+                DataType::List(t) | DataType::LargeList(t),
+            ) => {
+                let parameter = "__sail_value".to_string();
+                let element = Expr::LambdaVariable(LambdaVariable::new(
+                    parameter.clone(),
+                    Some(Arc::clone(s)),
+                ));
+                let Some(body) = self.replace_using_cast(element, s.data_type(), t.data_type())?
+                else {
+                    return Ok(None);
+                };
+                let transformed = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                    Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
+                    vec![value, Expr::Lambda(Lambda::new(vec![parameter], body))],
+                ));
+                cast(transformed, to.clone())
+            }
+            (DataType::Map(s, _), DataType::Map(t, _)) => {
+                let entries = ScalarUDF::from(MapEntries::new()).call(vec![value]);
+                let Some(converted) = self.replace_using_cast(
+                    entries,
+                    &DataType::List(Arc::clone(s)),
+                    &DataType::List(Arc::clone(t)),
+                )?
+                else {
+                    return Ok(None);
+                };
+                let last_win = self.config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
+                ScalarUDF::from(MapFromEntries::new(last_win)).call(vec![converted])
+            }
+            _ if policy == StoreAssignmentPolicy::Strict
+                && !super::merge::strict_store_assignment_compatible(from, to) =>
+            {
+                return Err(PlanError::analysis(format!(
+                    "[CANNOT_UP_CAST_DATATYPE] Cannot up cast {from} to {to}"
+                )));
+            }
+            // Arrow can wrap a scalar in a singleton list. Spark rejects that assignment.
+            (_, DataType::List(_) | DataType::LargeList(_)) => {
+                return Err(invalid("WITHOUT_SUGGESTION"));
+            }
+            (DataType::Date32, _) if legacy && (to.is_numeric() || to == &DataType::Boolean) => {
+                lit(ScalarValue::try_new_null(to)?)
+            }
+            (DataType::Date32, _) if to.is_numeric() => {
+                return Err(invalid("WITH_FUNC_SUGGESTION"));
+            }
+            (_, DataType::Date32) if from.is_numeric() => {
+                return Err(invalid(if legacy {
+                    "WITHOUT_SUGGESTION"
+                } else {
+                    "WITH_FUNC_SUGGESTION"
+                }));
+            }
+            (DataType::Timestamp(_, None), _) if to.is_numeric() => {
+                return Err(invalid("WITHOUT_SUGGESTION"));
+            }
+            (_, DataType::Timestamp(_, None)) if from.is_numeric() => {
+                return Err(invalid("WITHOUT_SUGGESTION"));
+            }
+            (_, DataType::Boolean) if from.is_decimal() => {
+                value.not_eq(lit(ScalarValue::new_zero(from)?))
+            }
+            (DataType::Boolean, _) if to.is_decimal() => {
+                let integer = cast(value, DataType::Int8);
+                if legacy {
+                    try_cast(integer, to.clone())
+                } else {
+                    cast(integer, to.clone())
+                }
+            }
+            (DataType::Timestamp(_, Some(_)), DataType::Boolean) if legacy => {
+                cast(value, DataType::Int64).not_eq(lit(0_i64))
+            }
+            (DataType::Boolean, DataType::Timestamp(_, Some(_))) if legacy => {
+                cast(cast(value, DataType::Int64), to.clone())
+            }
+            _ if from.is_signed_integer() && to.is_binary() => {
+                if !legacy {
+                    return Err(invalid("WITH_CONF_SUGGESTION"));
+                }
+                // Spark uses the source width and big-endian byte order.
+                let width = lit(2 * from.primitive_width().unwrap_or_default() as i64);
+                let hex = right(to_hex(value), width.clone());
+                ScalarUDF::from(UnHex::new()).call(vec![lpad(vec![hex, width, lit("0")])])
+            }
+            _ if from.is_numeric() && to.is_binary() => return Err(invalid("WITHOUT_SUGGESTION")),
+            (_, DataType::Date32) if from.is_string() => {
+                ScalarUDF::from(Date::new(legacy)).call(vec![value])
+            }
+            (_, DataType::Timestamp(TimeUnit::Microsecond, tz))
+                if from.is_numeric() || from.is_string() =>
+            {
+                ScalarUDF::from(Timestamp::try_new(
+                    tz.as_ref().map(|_| Arc::clone(zone)),
+                    !legacy,
+                    false,
+                )?)
+                .call(vec![value])
+            }
+            (DataType::Date32 | DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_))) => {
+                cast_timestamp_ntz_to_ltz(value, zone, legacy)
+            }
+            (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
+                cast_timestamp_ltz_to_ntz(value, zone, legacy)
+            }
+            (DataType::Timestamp(TimeUnit::Microsecond, Some(_)), _) if to.is_numeric() => {
+                // Spark casts the instant to epoch seconds, rounding down for integer targets.
+                let micros = cast(value, DataType::Int64);
+                let seconds = if to.is_integer() {
+                    let negative_remainder =
+                        (micros.clone() % lit(MICROS_PER_SECOND)).lt(lit(0_i64));
+                    micros / lit(MICROS_PER_SECOND) - cast(negative_remainder, DataType::Int64)
+                } else if to.is_decimal() {
+                    cast(micros, DataType::Decimal128(19, 0))
+                        * lit(ScalarValue::Decimal128(Some(1), 6, 6))
+                } else {
+                    cast(micros, DataType::Float64) / lit(MICROS_PER_SECOND as f64)
+                };
+                if legacy {
+                    try_cast(seconds, to.clone())
+                } else {
+                    cast(seconds, to.clone())
+                }
+            }
+            (DataType::Float32 | DataType::Float64, DataType::Decimal128(p, s)) => {
+                ScalarUDF::from(FloatToDecimal::new(*p, *s, legacy)).call(vec![value])
+            }
+            (DataType::Decimal128(_, scale), _) if legacy && *scale > 6 && to.is_string() => {
+                legacy_decimal_string(value, *scale)?
+            }
+            _ if to.is_string()
+                && (from.is_nested()
+                    || from.is_floating()
+                    || matches!(from, DataType::Timestamp(_, _))) =>
+            {
+                ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::clone(zone))))
+                    .call(vec![value])
+            }
+            _ if from.is_string() && to.is_floating() => {
+                // Java accepts an optional float or double suffix on numeric literals.
+                let value = regexp_replace(value, lit(r"([0-9.])[dDfF]\s*$"), lit("${1}"), None);
+                if legacy {
+                    try_cast(value, to.clone())
+                } else {
+                    cast(value, to.clone())
+                }
+            }
+            (_, DataType::Int8 | DataType::Int16 | DataType::Int32)
+                if legacy && from.is_string() =>
+            {
+                let integer = ScalarUDF::from(CastStringToInt32::new()).call(vec![value]);
+                try_cast(integer, to.clone())
+            }
+            (_, DataType::Int64) if legacy && from.is_string() => {
+                // A missing integral part, as in "-.5", truncates to zero.
+                let value = regexp_replace(
+                    value,
+                    lit(r"^\s*([+-]?)([0-9]*)\.[0-9]*\s*$"),
+                    lit("${1}0${2}"),
+                    None,
+                );
+                try_cast(value, to.clone())
+            }
+            _ if legacy && from.is_numeric() && to.is_decimal() => try_cast(value, to.clone()),
+            _ if legacy && from.is_string() && (to.is_numeric() || to == &DataType::Boolean) => {
+                try_cast(value, to.clone())
+            }
+            _ if legacy
+                && to.is_signed_integer()
+                && (from.is_signed_integer() || from.is_floating() || from.is_decimal()) =>
+            {
+                legacy_integer_assignment(value, from, to)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(result))
+    }
+}
+
+// Java BigDecimal.toString switches to scientific notation below 1E-6,
+// preserving the scale, including trailing zeros and the scale of zero.
+fn legacy_decimal_string(value: Expr, scale: i8) -> PlanResult<Expr> {
+    let plain = cast(value, DataType::Utf8);
+    let small = plain
+        .clone()
+        .like(lit("0.000000%"))
+        .or(plain.clone().like(lit("-0.000000%")));
+    let digits = regexp_replace(plain.clone(), lit(r"^-?0\.0*([0-9]+)$"), lit("$1"), None);
+    let exponent = character_length(digits.clone()) - lit(i32::from(scale) + 1);
+    let mantissa = regexp_replace(digits, lit(r"^([0-9])([0-9]+)$"), lit("$1.$2"), None);
+    let sign = when(plain.clone().like(lit("-%")), lit("-")).otherwise(lit(""))?;
+    let scientific = concat(vec![
+        sign,
+        mantissa,
+        lit("E"),
+        cast(exponent, DataType::Utf8),
+    ]);
+    Ok(when(small, scientific).otherwise(plain)?)
+}
+
+// Spark narrows floating point values to INT or BIGINT with saturation,
+// then uses the low bits for narrower signed types.
+// [CREDIT]: https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Cast.scala#L1139-L1334
+fn legacy_integer_assignment(value: Expr, from: &DataType, to: &DataType) -> PlanResult<Expr> {
+    let integer = if from.is_floating() {
+        let (min, max) = if *to == DataType::Int64 {
+            (i64::MIN, i64::MAX)
+        } else {
+            (i64::from(i32::MIN), i64::from(i32::MAX))
+        };
+        let value = cast(value, DataType::Float64);
+        when(isnan(value.clone()), lit(0_i64))
+            .when(value.clone().gt_eq(lit(max as f64)), lit(max))
+            .when(value.clone().lt_eq(lit(min as f64)), lit(min))
+            .otherwise(try_cast(value, DataType::Int64))?
+    } else if matches!(from, DataType::Decimal128(p, s) if i16::from(*p) - i16::from(*s) >= 19) {
+        // BigDecimal.longValue truncates towards zero and keeps the low 64 bits.
+        let modulus = lit(ScalarValue::Decimal128(Some(1_i128 << 64), 20, 0));
+        let whole = cast(trunc(vec![value]), DataType::Decimal128(38, 0));
+        let rem = whole % modulus.clone();
+        let signed = when(rem.clone().gt(lit(i64::MAX)), rem.clone() - modulus.clone())
+            .when(rem.clone().lt(lit(i64::MIN)), rem.clone() + modulus)
+            .otherwise(rem)?;
+        cast(signed, DataType::Int64)
+    } else {
+        cast(value, DataType::Int64)
+    };
+    let shift = match to {
+        DataType::Int8 => 56_i64,
+        DataType::Int16 => 48,
+        DataType::Int32 => 32,
+        _ => return Ok(integer),
+    };
+    let signed = bitwise_shift_right(bitwise_shift_left(integer, lit(shift)), lit(shift));
+    Ok(cast(signed, to.clone()))
+}
+
+/// Construct the insertion type in source order. DataFusion struct casts
+/// match by name and can discard extra fields, so check arity before casting.
+pub(super) fn replace_using_nested_type(
+    target: &DataType,
+    source: &DataType,
+    column_match: &WriteColumnMatch,
+    key: bool,
+    merge_schema: bool,
+    widening: Option<&dyn LakeSource>,
+) -> PlanResult<DataType> {
+    let by_name = matches!(column_match, WriteColumnMatch::ByName);
+    let child = |t: &Field, s: &Field| -> PlanResult<Arc<Field>> {
+        let data_type = replace_using_nested_type(
+            t.data_type(),
+            s.data_type(),
+            column_match,
+            key,
+            merge_schema,
+            widening,
+        )?;
+        Ok(Arc::new(
+            s.clone().with_name(t.name()).with_data_type(data_type),
+        ))
+    };
+    match (target, source) {
+        (DataType::Struct(left), DataType::Struct(right)) => {
+            if !by_name && right.len() < left.len() {
+                return Err(PlanError::analysis(
+                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields for REPLACE USING",
+                ));
+            }
+            if key
+                && (left.len() != right.len()
+                    || (by_name
+                        && left.iter().zip(right).any(|(l, r)| {
+                            !spark_case_insensitive_name_eq(l.name(), r.name())
+                                && !same_delta_column_type(l.data_type(), r.data_type())
+                        })))
+            {
+                return Err(PlanError::analysis(
+                    "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot compare struct fields by position",
+                ));
+            }
+            let fields = right.iter().enumerate().map(|(i, s)| {
+                let t = if by_name {
+                    left.iter().find(|t| spark_case_insensitive_name_eq(t.name(), s.name()))
+                } else {
+                    left.get(i)
+                };
+                match t {
+                    Some(t) => child(t, s),
+                    None if merge_schema && !key => Ok(s.clone()),
+                    None => Err(PlanError::analysis(format!(
+                        "[DELTA_METADATA_MISMATCH] Unexpected nested field `{}` for REPLACE USING", s.name()
+                    ))),
+                }
+            }).collect::<PlanResult<Vec<_>>>()?;
+            Ok(DataType::Struct(fields.into()))
+        }
+        (DataType::List(t) | DataType::LargeList(t), DataType::List(s)) => {
+            Ok(DataType::List(child(t, s)?))
+        }
+        (DataType::List(t) | DataType::LargeList(t), DataType::LargeList(s)) => {
+            Ok(DataType::LargeList(child(t, s)?))
+        }
+        (DataType::Map(t, _), DataType::Map(s, sorted)) => Ok(DataType::Map(child(t, s)?, *sorted)),
+        _ if by_name && merge_schema => Ok(source.clone()),
+        _ if widening.is_some_and(|delta| delta.supports_type_widening(target, source)) => {
+            Ok(source.clone())
+        }
+        _ => Ok(target.clone()),
+    }
+}
+
+// Delta can drop untyped fields of structs, but cannot drop elements of arrays or maps.
+// [CREDIT]: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L219-L246
+pub(super) fn has_untyped_collection_element(data_type: &DataType, in_collection: bool) -> bool {
+    match data_type {
+        DataType::Null => in_collection,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| has_untyped_collection_element(field.data_type(), in_collection)),
+        DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) => {
+            has_untyped_collection_element(f.data_type(), true)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn compatible_delta_write_type(
+    target: &DataType,
+    source: &DataType,
+    merge_schema: bool,
+    widening: Option<&dyn LakeSource>,
+) -> bool {
+    match (target, source) {
+        (_, DataType::Null) => true,
+        // Delta stores bytes, shorts, and integers as Parquet INT32.
+        (DataType::Int16 | DataType::Int32, DataType::Int8)
+        | (DataType::Int32, DataType::Int16) => true,
+        (DataType::Struct(left), DataType::Struct(right)) => right.iter().all(|r| {
+            left.iter()
+                .find(|l| spark_case_insensitive_name_eq(l.name(), r.name()))
+                .map_or(merge_schema, |l| {
+                    compatible_delta_write_type(
+                        l.data_type(),
+                        r.data_type(),
+                        merge_schema,
+                        widening,
+                    )
+                })
+        }),
+        (
+            DataType::List(l) | DataType::LargeList(l),
+            DataType::List(r) | DataType::LargeList(r),
+        )
+        | (DataType::Map(l, _), DataType::Map(r, _)) => {
+            compatible_delta_write_type(l.data_type(), r.data_type(), merge_schema, widening)
+        }
+        _ => {
+            target.equals_datatype(source)
+                || same_delta_column_type(target, source)
+                || widening.is_some_and(|delta| delta.supports_type_widening(target, source))
+        }
+    }
+}
+
+fn same_delta_column_type(expected: &DataType, actual: &DataType) -> bool {
     match (expected, actual) {
         (DataType::Struct(left), DataType::Struct(right)) => {
             left.len() == right.len()
                 && left.iter().zip(right).all(|(left, right)| {
                     left.name() == right.name()
-                        && same_generated_column_type(left.data_type(), right.data_type())
+                        && same_delta_column_type(left.data_type(), right.data_type())
                 })
         }
         (
@@ -942,7 +1416,7 @@ fn same_generated_column_type(expected: &DataType, actual: &DataType) -> bool {
             DataType::List(right) | DataType::LargeList(right),
         )
         | (DataType::Map(left, _), DataType::Map(right, _)) => {
-            same_generated_column_type(left.data_type(), right.data_type())
+            same_delta_column_type(left.data_type(), right.data_type())
         }
         (
             DataType::Timestamp(left_unit, left_zone),

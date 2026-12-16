@@ -114,6 +114,16 @@ impl PlanResolver<'_> {
                 Self::insert_write_mode(overwrite),
                 WriteColumnMatch::ByColumns { columns },
             ),
+            InsertMode::ReplaceUsing { columns, by_name } => (
+                WriteMode::ReplaceUsing {
+                    columns: columns.into_iter().map(String::from).collect(),
+                },
+                if by_name {
+                    WriteColumnMatch::ByName
+                } else {
+                    WriteColumnMatch::ByPosition
+                },
+            ),
             InsertMode::Replace { condition } => (
                 WriteMode::TruncateIf { condition },
                 WriteColumnMatch::ByPosition,
@@ -141,7 +151,15 @@ impl PlanResolver<'_> {
         let manager = self.ctx.extension::<CatalogManager>()?;
         if let Some(path) = manager.delta_table_path(table.parts()).await? {
             return self
-                .resolve_insert_into_delta_path(input, path, mode, partition, column_match, state)
+                .resolve_insert_into_delta_path(
+                    input,
+                    path,
+                    mode,
+                    partition,
+                    column_match,
+                    WritePlanBuilder::new().with_sql_insert(),
+                    state,
+                )
                 .await;
         }
 
@@ -525,6 +543,8 @@ impl PlanResolver<'_> {
             properties: vec![],
             write_options: vec![],
         };
+        self.validate_replace_using(&mode, &input, &column_match, &info, true, false)?;
+        let input = self.align_replace_using_columns(input, &mode, &column_match, &info, false)?;
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
         let input = self
             .rewrite_write_input(input, column_match, &info, state)
@@ -539,13 +559,14 @@ impl PlanResolver<'_> {
         self.resolve_write_with_builder(input, builder, state).await
     }
 
-    async fn resolve_insert_into_delta_path(
+    pub(super) async fn resolve_insert_into_delta_path(
         &self,
         input: LogicalPlan,
         path: &str,
         mode: WriteMode,
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         column_match: WriteColumnMatch,
+        builder: WritePlanBuilder,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
@@ -629,6 +650,28 @@ impl PlanResolver<'_> {
             };
             (input, mode, column_match, None)
         };
+        let merge_schema = matches!(mode, WriteMode::ReplaceUsing { .. })
+            && matches!(column_match, WriteColumnMatch::ByPosition)
+            && Self::resolve_boolean_write_option(
+                &builder.options,
+                &["mergeSchema", "merge_schema"],
+            )?
+            .unwrap_or(false);
+        self.validate_replace_using(
+            &mode,
+            &input,
+            &column_match,
+            &info,
+            builder.sql_insert,
+            merge_schema,
+        )?;
+        let input =
+            self.align_replace_using_columns(input, &mode, &column_match, &info, merge_schema)?;
+        let info = if merge_schema {
+            self.extend_replace_using_schema(&info, input.schema(), &column_match)?
+        } else {
+            info
+        };
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
         let input = self
             .rewrite_write_input(input, column_match, &info, state)
@@ -636,9 +679,8 @@ impl PlanResolver<'_> {
         let input = self
             .apply_delta_table_constraints(input, &info, state)
             .await?;
-        let mut builder = WritePlanBuilder::new()
+        let mut builder = builder
             .with_identity_columns_to_track(tracked)
-            .with_sql_insert()
             .with_mode(mode)
             .with_target(WriteTarget::DeltaPath {
                 path: path.to_string(),

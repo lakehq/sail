@@ -1131,6 +1131,9 @@ pub(crate) async fn plan_iceberg_write(
             source: condition.source.clone(),
             condition: Some(condition),
         },
+        SinkMode::OverwriteUsing { .. } => {
+            return plan_err!("REPLACE USING requires a Delta table");
+        }
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
     };
     validate_iceberg_lakehouse_storage_access(lakehouse_table.as_ref())?;

@@ -999,6 +999,26 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
+        Statement::InsertIntoReplaceUsing {
+            with,
+            name,
+            by_name,
+            columns,
+            query,
+            ..
+        } => {
+            let node = spec::CommandNode::InsertInto {
+                input: Box::new(from_ast_with_clause(from_ast_query(query)?, with)?),
+                table: from_ast_object_name(name)?,
+                mode: spec::InsertMode::ReplaceUsing {
+                    columns: from_ast_identifier_list(columns)?,
+                    by_name: by_name.is_some(),
+                },
+                partition: vec![],
+                if_not_exists: false,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::InsertIntoAndReplace {
             with,
             insert: _,

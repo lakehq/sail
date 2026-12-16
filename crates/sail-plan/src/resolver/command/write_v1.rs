@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion_expr::LogicalPlan;
+use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 
-use crate::error::PlanResult;
+use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::command::write::{WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget};
 use crate::resolver::state::PlanResolverState;
@@ -37,6 +39,11 @@ impl PlanResolver<'_> {
             }
         });
 
+        let replace_using = if matches!(mode, Some(SaveMode::Overwrite)) {
+            parse_replace_using(&options, replace_where.is_some())?
+        } else {
+            None
+        };
         let input = self.resolve_write_input(*input, state).await?;
         let clustering_columns = self.resolve_write_cluster_by_columns(clustering_columns)?;
 
@@ -57,9 +64,12 @@ impl PlanResolver<'_> {
                 Some(SaveMode::Append) => WriteMode::Append {
                     error_if_absent: false,
                 },
-                Some(SaveMode::Overwrite) => match replace_where {
-                    Some(ref replace_where) => WriteMode::truncate_where(replace_where.clone())?,
-                    None => WriteMode::Replace {
+                Some(SaveMode::Overwrite) => match (&replace_using, &replace_where) {
+                    (Some(columns), _) => WriteMode::ReplaceUsing {
+                        columns: columns.clone(),
+                    },
+                    (_, Some(replace_where)) => WriteMode::truncate_where(replace_where.clone())?,
+                    (None, None) => WriteMode::Replace {
                         error_if_absent: false,
                     },
                 },
@@ -118,7 +128,10 @@ impl PlanResolver<'_> {
                             table,
                             column_match: WriteColumnMatch::ByName,
                         })
-                        .with_mode(WriteMode::SaveAsTableOverwrite { replace_where });
+                        .with_mode(match replace_using {
+                            Some(columns) => WriteMode::ReplaceUsing { columns },
+                            None => WriteMode::SaveAsTableOverwrite { replace_where },
+                        });
                 }
             },
             SaveType::Table {
@@ -126,11 +139,33 @@ impl PlanResolver<'_> {
                 save_method: TableSaveMethod::InsertInto,
             } => {
                 let mode = match mode {
-                    Some(SaveMode::Overwrite) => WriteMode::Truncate,
+                    Some(SaveMode::Overwrite) => match replace_using {
+                        Some(columns) => WriteMode::ReplaceUsing { columns },
+                        None => WriteMode::Truncate,
+                    },
                     _ => WriteMode::Append {
                         error_if_absent: true,
                     },
                 };
+                if matches!(mode, WriteMode::ReplaceUsing { .. })
+                    && let Some(path) = self
+                        .ctx
+                        .extension::<CatalogManager>()?
+                        .delta_table_path(table.parts())
+                        .await?
+                {
+                    return self
+                        .resolve_insert_into_delta_path(
+                            input,
+                            path,
+                            mode,
+                            vec![],
+                            WriteColumnMatch::ByPosition,
+                            builder,
+                            state,
+                        )
+                        .await;
+                }
                 builder = builder
                     .with_target(WriteTarget::Table {
                         table,
@@ -141,4 +176,79 @@ impl PlanResolver<'_> {
         };
         self.resolve_write_with_builder(input, builder, state).await
     }
+}
+
+fn parse_replace_using(
+    options: &[(String, String)],
+    replace_where: bool,
+) -> PlanResult<Option<Vec<String>>> {
+    let option = |key: &str| {
+        options
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    };
+    let Some(value) = option("replaceUsing") else {
+        return Ok(None);
+    };
+    if replace_where {
+        return Err(PlanError::invalid(
+            "[DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceWhere and replaceUsing",
+        ));
+    }
+    if option("replaceOn").is_some()
+        || ["overwriteSchema", "overwrite_schema"]
+            .iter()
+            .any(|key| option(key).is_some_and(|v| v.eq_ignore_ascii_case("true")))
+    {
+        return Err(PlanError::invalid(
+            "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing with replaceOn or overwriteSchema",
+        ));
+    }
+    if ["dataChange", "data_change"]
+        .iter()
+        .any(|key| option(key).is_some_and(|v| v.eq_ignore_ascii_case("false")))
+    {
+        return Err(PlanError::invalid(
+            "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing and dataChange=false",
+        ));
+    }
+    if ["partitionOverwriteMode", "partition_overwrite_mode"]
+        .iter()
+        .any(|key| option(key).is_some())
+    {
+        return Err(PlanError::invalid(
+            "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceUsing and partitionOverwriteMode",
+        ));
+    }
+    let mut columns = Vec::new();
+    for name in value.split(',').map(str::trim) {
+        if name.is_empty() {
+            return Err(PlanError::invalid(
+                "[DELTA_ILLEGAL_OPTION.NO_EMPTY_COLUMN_NAMES] replaceUsing requires non-empty column names",
+            ));
+        }
+        for part in name.split('.') {
+            // A leading digit is allowed unless the token is a numeric literal.
+            if part.is_empty()
+                || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || (part.starts_with(|c: char| c.is_ascii_digit())
+                    && !matches!(
+                        sail_sql_analyzer::expression::from_ast_expression(
+                            sail_sql_analyzer::parser::parse_expression(part)?
+                        )?,
+                        spec::Expr::UnresolvedAttribute { .. }
+                    ))
+            {
+                return Err(PlanError::analysis(format!(
+                    "[INVALID_IDENTIFIER] Invalid replaceUsing column `{name}`"
+                )));
+            }
+        }
+        if !columns.iter().any(|c| c == name) {
+            columns.push(name.to_string());
+        }
+    }
+    Ok(Some(columns))
 }
