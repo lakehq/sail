@@ -1312,7 +1312,8 @@ def test_delta_io_replace_where_cross_engine_lifecycle(delta_jvm_spark, spark, t
 
 
 # SPDX-SnippetBegin
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L255-L355
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L255-L353
 @pytest.mark.parametrize(
     ("api", "keys", "removed", "partitioned"),
     [
@@ -1399,6 +1400,7 @@ def test_delta_io_replace_using(spark, tmp_path, api, keys, removed, partitioned
 
 
 # SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterV1InsertIntoSuite.scala#L134-L155
 @pytest.mark.parametrize("api", ["sql", "insert", "path"])
 def test_delta_io_replace_using_assignment_casts(spark, tmp_path, api):
@@ -1571,7 +1573,8 @@ def test_delta_io_replace_using_decimal_and_string_casts(spark, tmp_path):
 
 
 # SPDX-SnippetBegin
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L764-L787
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L764-L786
 @pytest.mark.parametrize("api", ["save", "table", "insert", "path"])
 def test_delta_io_replace_using_merge_schema(spark, tmp_path, api):
     path = tmp_path / "replace_using_merge"
@@ -1650,6 +1653,7 @@ def test_delta_io_replace_using_merge_schema_generated_column(spark, tmp_path, a
 
 
 # SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L865-L891
 @pytest.mark.parametrize("api", ["save", "table", "insert", "path"])
 def test_delta_io_replace_using_widens_keys(spark, tmp_path, api):

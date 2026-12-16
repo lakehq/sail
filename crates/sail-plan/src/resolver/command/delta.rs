@@ -986,9 +986,11 @@ impl PlanResolver<'_> {
 }
 
 impl PlanResolver<'_> {
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/DeltaInsertCastSupport.scala#L397-L413
     /// Return conversions for which an Arrow cast would compare or store a different
     /// value. Leave ordinary casts to the shared insert alignment.
-    // [CREDIT]: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/DeltaInsertCastSupport.scala#L397-L413
     pub(super) fn replace_using_cast(
         &self,
         value: Expr,
@@ -1215,6 +1217,7 @@ impl PlanResolver<'_> {
         };
         Ok(Some(result))
     }
+    // SPDX-SnippetEnd
 }
 
 // Java BigDecimal.toString switches to scientific notation below 1E-6,
@@ -1238,9 +1241,11 @@ fn legacy_decimal_string(value: Expr, scale: i8) -> PlanResult<Expr> {
     Ok(when(small, scientific).otherwise(plain)?)
 }
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Cast.scala#L1138-L1334
 // Spark narrows floating point values to INT or BIGINT with saturation,
 // then uses the low bits for narrower signed types.
-// [CREDIT]: https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Cast.scala#L1139-L1334
 fn legacy_integer_assignment(value: Expr, from: &DataType, to: &DataType) -> PlanResult<Expr> {
     let integer = if from.is_floating() {
         let (min, max) = if *to == DataType::Int64 {
@@ -1274,6 +1279,7 @@ fn legacy_integer_assignment(value: Expr, from: &DataType, to: &DataType) -> Pla
     let signed = bitwise_shift_right(bitwise_shift_left(integer, lit(shift)), lit(shift));
     Ok(cast(signed, to.clone()))
 }
+// SPDX-SnippetEnd
 
 /// Construct the insertion type in source order. DataFusion struct casts
 /// match by name and can discard extra fields, so check arity before casting.
@@ -1349,8 +1355,10 @@ pub(super) fn replace_using_nested_type(
     }
 }
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L219-L260
 // Delta can drop untyped fields of structs, but cannot drop elements of arrays or maps.
-// [CREDIT]: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L219-L246
 pub(super) fn has_untyped_collection_element(data_type: &DataType, in_collection: bool) -> bool {
     match data_type {
         DataType::Null => in_collection,
@@ -1363,6 +1371,7 @@ pub(super) fn has_untyped_collection_element(data_type: &DataType, in_collection
         _ => false,
     }
 }
+// SPDX-SnippetEnd
 
 pub(super) fn compatible_delta_write_type(
     target: &DataType,
