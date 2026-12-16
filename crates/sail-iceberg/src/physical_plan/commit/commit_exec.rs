@@ -89,6 +89,7 @@ pub enum CommitOutput {
 #[derive(Default)]
 pub(crate) struct CommitResult {
     pub(crate) snapshot_id: Option<i64>,
+    pub(crate) assigned_legacy_row_ids: bool,
     pub(crate) row_count: u64,
     pub(crate) added_data_files_count: usize,
     pub(crate) removed_delete_files_count: usize,
@@ -1286,6 +1287,10 @@ impl IcebergCommitExec {
                     );
                 }
                 let row_lineage_start_row_id = table_meta.row_lineage_start_row_id();
+                let assigned_legacy_row_ids = row_lineage_start_row_id.is_some()
+                    && maybe_snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.first_row_id.is_none());
 
                 let current_version = metadata_file_version_from_path(&latest_meta).unwrap_or(0);
                 let next_version = current_version + 1;
@@ -1402,6 +1407,7 @@ impl IcebergCommitExec {
                     .unwrap_or(0);
                 let result = CommitResult {
                     snapshot_id,
+                    assigned_legacy_row_ids,
                     row_count: commit_info.row_count,
                     added_data_files_count,
                     removed_delete_files_count,
@@ -2685,13 +2691,15 @@ mod tests {
             .await
             .expect("publish upgrade");
             assert!(matches!(publication, MetadataWriteOutcome::Written));
-            let result = planned
+            let input = planned
+                .input
                 .execute(0, context.task_ctx())
-                .expect("rewrite stream")
-                .try_collect::<Vec<_>>()
+                .expect("writer stream");
+            let result = planned
+                .commit_stream(context.task_ctx(), input, HashSet::new())
                 .await
                 .expect("commit planned V2 rewrite after upgrade");
-            assert_eq!(result[0].num_rows(), 1);
+            assert!(result.assigned_legacy_row_ids);
             let location = crate::table::find_latest_metadata_file(&store, &table_url)
                 .await
                 .expect("rewrite location");

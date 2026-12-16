@@ -115,7 +115,7 @@ impl RewriteCommitter {
         paths: Vec<String>,
         bytes: i64,
         deletes: HashSet<DeleteFileIdentity>,
-    ) -> Result<()> {
+    ) -> Result<CommitResult> {
         let count = i32::try_from(paths.len())
             .map_err(|_| internal_datafusion_err!("Iceberg rewrite count overflow"))?;
         let commit = IcebergCommitExec::new(
@@ -133,24 +133,19 @@ impl RewriteCommitter {
             bytes,
             self.plan.starting_sequence_number,
         );
-        let CommitResult {
-            snapshot_id,
-            added_data_files_count,
-            removed_delete_files_count,
-            ..
-        } = commit
+        let result = commit
             .commit_stream(self.context.clone(), actions, deletes)
             .await?;
-        if let Some(snapshot_id) = snapshot_id {
+        if let Some(snapshot_id) = result.snapshot_id {
             self.head = Some(snapshot_id);
         } else if count != 0 {
             return internal_err!("Iceberg rewrite did not publish a snapshot");
         }
         self.rewritten += count;
         self.bytes += bytes;
-        self.added += added_data_files_count;
-        self.removed_deletes += removed_delete_files_count;
-        Ok(())
+        self.added += result.added_data_files_count;
+        self.removed_deletes += result.removed_delete_files_count;
+        Ok(result)
     }
 
     async fn rewrite_groups(
@@ -225,7 +220,14 @@ impl RewriteCommitter {
                     )
                     .await
                 {
-                    Ok(()) => committed += 1,
+                    // A metadata-only upgrade can race a plan made on v2. Do not
+                    // publish more files whose writers never saw the assigned IDs.
+                    Ok(result) if result.assigned_legacy_row_ids && received < group_count => {
+                        return exec_err!(
+                            "Iceberg table upgraded during rewrite. Rerun rewrite_data_files to preserve newly assigned row IDs"
+                        );
+                    }
+                    Ok(_) => committed += 1,
                     Err(error) if is_fatal_partial_progress_error(&error) => return Err(error),
                     Err(error) => log::warn!("Iceberg rewrite commit failed: {error}"),
                 }
@@ -311,7 +313,8 @@ impl RewriteCommitter {
             ..Default::default()
         })?;
         self.commit(action_stream(vec![meta])?, vec![], 0, dangling)
-            .await
+            .await?;
+        Ok(())
     }
 }
 

@@ -851,6 +851,45 @@ def test_partial_rewrite_respects_shared_global_equality_delete_sequences(spark,
         sql_catalog.drop_table(f"default.{name}")
 
 
+@pytest.mark.parametrize("fail_group", [False, True])
+def test_partial_progress_preserves_row_ids_across_first_v3_rewrite(spark, tmp_path, fail_group):
+    name = "rewrite_progress_upgrade"
+    spark.sql(f"""CREATE TABLE {name} (id INT, p INT) USING iceberg PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}' TBLPROPERTIES ('format-version'='2')""")
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 1), (2, 2), (3, 3)")
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('format-version'='3')")
+        options = {
+            "rewrite-all": "true",
+            "partial-progress.enabled": "true",
+            "partial-progress.max-failed-commits": "0",
+        }
+        before = _find_latest_metadata(tmp_path)
+        data = _local_file_path(next(iter(_data_entries(tmp_path))))
+        if fail_group:
+            saved = data.read_bytes()
+            data.unlink()
+        try:
+            result = _rewrite(spark, name, options)
+        finally:
+            if fail_group:
+                data.write_bytes(saved)
+        assert result.failed_data_files_count == int(fail_group)
+        assert result.rewritten_data_files_count == 3 - int(fail_group)
+        first = _find_latest_metadata(tmp_path)
+        lineage = _current_row_lineage(tmp_path)
+        # The first v3 commit assigns row IDs even to files that it does not replace.
+        # Groups planned without IDs must publish together to avoid reassigning them.
+        assert {row_id for row_id, _ in lineage.values()} == {0, 1, 2}
+        assert len(first["snapshots"]) == len(before["snapshots"]) + 1
+        _rewrite(spark, name, options)
+        assert len(_find_latest_metadata(tmp_path)["snapshots"]) == len(first["snapshots"]) + len(lineage)
+        assert _current_row_lineage(tmp_path) == lineage
+        assert spark.table(name).orderBy("id").collect() == [(1, 1), (2, 2), (3, 3)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
 def test_first_v3_partial_rewrite_assigns_untouched_legacy_lineage_then_preserves_it(spark, tmp_path):
     selected_row_count = 6
     name = "rewrite_partial_upgrade"

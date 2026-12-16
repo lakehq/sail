@@ -449,6 +449,10 @@ pub(super) async fn plan_rewrite_data_files(
             )
         })
     })?;
+    // The first v3 snapshot assigns IDs even to untouched files. All workers read
+    // the same pinned snapshot, so later batches could not preserve those new IDs.
+    let assign_lineage = preserve_lineage
+        && current_snapshot.is_some_and(|snapshot| snapshot.first_row_id.is_none());
     let plan = RewriteDataFilesPlan {
         metadata_root: Some(table.table_url().to_string()),
         commit_target,
@@ -465,7 +469,7 @@ pub(super) async fn plan_rewrite_data_files(
             .partial_progress
             .filter(|_| !groups.is_empty())
             .map(|(max_commits, max_failed_commits)| PartialProgress {
-                max_commits,
+                max_commits: if assign_lineage { 1 } else { max_commits },
                 max_failed_commits,
                 groups: groups
                     .iter()
