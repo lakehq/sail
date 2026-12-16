@@ -136,7 +136,9 @@ SELECT * FROM VALUES (2, 'Robert'), (3, 'Carol') AS s(id, name);
 
 Qualify columns that exist on both sides. Use `<=>` when two null values should match. Each matching target row is deleted once, even when several incoming rows match it. An empty source leaves all target rows unchanged.
 
-Use a deterministic condition and leave `dataChange` enabled. Omit `partitionOverwriteMode`, `overwriteSchema`, `replaceWhere`, and `replaceUsing` from this write.
+The condition uses the original column names from each input. If case-sensitive analysis is enabled, match the spelling on each side, even when Delta assigns the incoming fields by name ignoring case. Use parentheses when calling functions such as `current_date()` so the name cannot be mistaken for a column.
+
+Use a deterministic condition without aggregates, window functions, or subqueries. Leave `dataChange` enabled and omit `partitionOverwriteMode`, `overwriteSchema`, `replaceWhere`, and `replaceUsing` from this write.
 
 ## Schema Evolution
 

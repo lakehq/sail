@@ -65,11 +65,12 @@ impl PlanResolver<'_> {
         for (index, (qualifier, field)) in source.iter().enumerate() {
             let assigned = match column_match {
                 WriteColumnMatch::ByPosition => target.columns.get(index),
-                _ => target.columns.iter().find(|col| {
-                    col.name == *field.name()
-                        || (!self.config.case_sensitive
-                            && spark_case_insensitive_name_eq(&col.name, field.name()))
-                }),
+                // Spark resolves references against original names, but Delta
+                // assigns by name case-insensitively even in case-sensitive sessions.
+                _ => target
+                    .columns
+                    .iter()
+                    .find(|col| spark_case_insensitive_name_eq(&col.name, field.name())),
             };
             let id = state.register_field(field);
             // Match on original values, even when assignment truncates a

@@ -1534,6 +1534,57 @@ def test_delta_io_replace_on_path_validates_syntax(spark, tmp_path, mode):
     assert _delta_commits(path) == before
 
 
+@pytest.mark.parametrize("api", ["save", "saveAsTable"])
+def test_delta_io_replace_on_case_sensitive_assignment(spark, tmp_path, api):
+    path = tmp_path / "case_sensitive"
+    table = "replace_on_case_sensitive"
+    previous = spark.conf.get("spark.sql.caseSensitive")
+    spark.sql(f"CREATE TABLE {table} (k INT, v INT) USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'")
+    try:
+        spark.sql("INSERT INTO replace_on_case_sensitive VALUES (1, 10), (2, 20)")
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        before = _delta_commits(path)
+
+        def replace(condition, merge):
+            source = spark.sql("SELECT 1 AS K, 30 AS V" + (", 40 AS extra" if merge else "")).alias("s")
+            writer = (
+                source.write.format("delta")
+                .mode("overwrite")
+                .options(replaceOn=condition, targetAlias="t", mergeSchema=merge)
+            )
+            if api == "save":
+                writer.save(str(path))
+            else:
+                writer.saveAsTable(table)
+
+        # Delta Spark checks the predicate against original names, then assigns by name ignoring case.
+        with pytest.raises(Exception, match="DELTA_INSERT_REPLACE_ON_UNRESOLVED_COLUMNS_IN_CONDITION"):
+            replace("t.k = s.k", False)
+        assert _delta_commits(path) == before
+        replace("t.k = s.K", False)
+        assert spark.table(table).orderBy("k").collect() == [(1, 30), (2, 20)]
+        replace("t.k = s.K AND t.v = s.V", True)
+        result = spark.read.format("delta").load(str(path))
+        assert result.columns == ["k", "v", "extra"]
+        assert result.orderBy("k").collect() == [(1, 30, 40), (2, 20, None)]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("name", ["current_date", "current_timestamp", "current_user"])
+def test_delta_io_replace_on_sql_literal_names(spark, tmp_path, name):
+    path = tmp_path / "literal_names"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(f"SELECT 1 AS `{name}`").write.format("delta").save(str(path))
+    before = _delta_commits(path)
+    with pytest.raises(Exception, match="DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION"):
+        spark.sql(f"INSERT INTO {target} AS t REPLACE ON {name} IS NOT NULL SELECT 2 AS `{name}`")
+    assert _delta_commits(path) == before
+    spark.sql(f"INSERT INTO {target} AS t REPLACE ON {name}() IS NOT NULL SELECT 2 AS `{name}`")
+    assert spark.table(target).collect() == [(2,)]
+
+
 def test_delta_io_replace_on_lambda_capture(spark, tmp_path):
     path = tmp_path / "lambda_capture"
     spark.sql("SELECT * FROM VALUES (1, 10), (2, 11) AS rows(k, v)").write.format("delta").save(str(path))

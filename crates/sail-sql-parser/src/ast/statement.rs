@@ -316,7 +316,7 @@ pub enum Statement {
         target_alias: Option<(Option<As>, Ident)>,
         by_name: Option<(By, Name)>,
         replace: Replace,
-        #[parser(function = |(_, _, e, _), o| boxed(unit(o).then(e)))]
+        #[parser(function = |_, o| boxed(unit(o).then(crate::parser::replace_on_expression(o))))]
         on: Box<(On, Expr)>,
         #[parser(function = |(_, q, _, _), _| q)]
         query: Query,
@@ -693,7 +693,7 @@ pub enum PartitionByItem {
     /// Hive-style typed partition column definition: `col_name <data_type>`
     ColumnDefinition(#[parser(function = |(_, _, d), o| compose(d, o))] ColumnTypeDefinition),
     /// DataSource partition expression: `years(ts)`, `bucket(16, b)`, `ts`, ...
-    Expression(#[parser(function = |(e, q, d), o| compose((e, q, d), o))] Expr),
+    Expression(#[parser(function = |(e, _, _), _| e)] Expr),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
@@ -833,7 +833,7 @@ pub struct SortColumnList {
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "(Expr, Query, DataType)")]
 pub struct SortColumn {
-    #[parser(function = |(e, q, d), o| compose((e, q, d), o))]
+    #[parser(function = |(e, _, _), _| e)]
     pub column: Expr,
     pub direction: Option<OrderDirection>,
 }
