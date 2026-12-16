@@ -1677,6 +1677,7 @@ message IcebergRewriteExecNode {
   bytes input = 1;
   // Group partition indices assigned to each sequential worker task.
   repeated IcebergRewriteGroupAssignment assignments = 2;
+  bool partial_progress = 3;
 }
 
 message IcebergRewriteGroupAssignment {

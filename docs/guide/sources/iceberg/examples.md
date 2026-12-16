@@ -295,6 +295,27 @@ SELECT * FROM users.branch_audit;
 
 Only `audit` advances. The table's default partition spec stays the same. You can also select the branch with `table => 'users.branch_audit'`. An explicit `branch` argument takes precedence.
 
+By default, Sail commits all rewritten groups together. To keep progress if a later group fails, enable partial progress. Each successful batch creates a snapshot on the selected branch.
+
+```sql
+CALL system.rewrite_data_files(
+  table => 'users',
+  branch => 'audit',
+  options => map(
+    'partial-progress.enabled', 'true',
+    'partial-progress.max-commits', '4',
+    'partial-progress.max-failed-commits', '0',
+    'remove-dangling-deletes', 'true'
+  )
+);
+```
+
+The default limit is 10 rewrite commits. The failure limit defaults to the commit limit. Sail checks it after processing the groups, so earlier snapshots remain readable even if the call raises an error. The result reports input files from failed rewrites in `failed_data_files_count`.
+
+Iceberg counts the difference between the smaller of the group count and the commit limit and the number of successful commits. This can include a shortfall from rounding the batch size up. For example, with four groups and a limit of three commits, Sail creates two batches of two groups. A failure limit of zero raises an error even if both commits succeed.
+
+With `remove-dangling-deletes`, Sail checks all live files on the selected branch, including files outside the `where` predicate. If any delete files no longer apply, Sail removes their references in a separate snapshot. This cleanup also runs when no data files qualify for rewriting.
+
 Preview orphan files eligible for deletion with a dry run.
 
 ```sql
