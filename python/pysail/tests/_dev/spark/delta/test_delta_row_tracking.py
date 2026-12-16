@@ -11,6 +11,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
+from urllib.parse import unquote
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -259,12 +260,28 @@ def test_row_tracking_rewrites_with_change_data(spark, tmp_path, mapping):
     assert _row_tracking_state(path)["preserved"][4] == "true"
     assert spark.table(table).columns == ["id", "value"]
     config = _effective(path, "metaData")["configuration"]
-    changes = list((path / "_change_data").glob("*.parquet"))
-    assert changes
-    for file in changes:
-        names = pq.ParquetFile(file).schema_arrow.names
-        assert config[_ROW_ID_COLUMN] not in names
-        assert config[_ROW_COMMIT_VERSION_COLUMN] not in names
+    commits = _commits(path)
+    for version in (2, 3, 4):
+        changes = [a["cdc"] for a in commits[version] if "cdc" in a]
+        assert changes
+        for change in changes:
+            file = path / unquote(change["path"])
+            assert file.stat().st_size == change["size"]
+            names = pq.ParquetFile(file).schema_arrow.names
+            assert config[_ROW_ID_COLUMN] not in names
+            assert config[_ROW_COMMIT_VERSION_COLUMN] not in names
+    feed = spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", 2).load(str(path))
+    assert sorted(tuple(r) for r in feed.select("_commit_version", "id", "value", "_change_type").collect()) == [
+        (2, 1, "a", "update_preimage"),
+        (2, 1, "x", "update_postimage"),
+        (3, 2, "b", "update_preimage"),
+        (3, 2, "y", "update_postimage"),
+        (3, 3, "c", "update_preimage"),
+        (3, 3, "z", "update_postimage"),
+        (3, 5, "e", "insert"),
+        (4, 2, "replaced", "insert"),
+        (4, 2, "y", "delete"),
+    ]
 
 
 def test_row_tracking_dml_keeps_colliding_data_and_materialized_columns(spark, tmp_path):
