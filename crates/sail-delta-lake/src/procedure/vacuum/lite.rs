@@ -22,7 +22,9 @@ use crate::spec::{
 
 const INSUFFICIENT_HISTORY: &str = "[DELTA_CANNOT_VACUUM_LITE] VACUUM LITE cannot delete all eligible files as some files are not referenced by the Delta log. Please run VACUUM FULL.";
 
-// [CREDIT]: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/commands/VacuumCommand.scala#L1254-L1297
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/commands/VacuumCommand.scala#L1254-L1297
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LastVacuumInfo {
@@ -64,14 +66,17 @@ impl LastVacuumInfo {
         Ok(())
     }
 }
+// SPDX-SnippetEnd
 
-// [CREDIT]: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/commands/VacuumCommand.scala#L444-L496
 pub(super) async fn discover(
     snapshot: &DeltaSnapshot,
     log_store: &LogStoreRef,
     cutoff: i64,
     protected: &HashSet<Path>,
 ) -> Result<(HashMap<Path, u64>, LastVacuumInfo)> {
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/commands/VacuumCommand.scala#L444-L499
     let store = log_store.object_store(None);
     let latest = snapshot.version();
     let previous = LastVacuumInfo::read(store.as_ref())
@@ -131,9 +136,12 @@ pub(super) async fn discover(
             get_actions(version, &bytes)
         })
         .buffered(snapshot.load_config().log_buffer_size.max(1));
+    // SPDX-SnippetEnd
     let root = snapshot.table_url();
     let mut files = HashMap::new();
-    // [CREDIT]: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/commands/VacuumCommand.scala#L863-L919
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/main/scala/org/apache/spark/sql/delta/commands/VacuumCommand.scala#L863-L917
     while let Some(actions) = commits.try_next().await? {
         for action in actions {
             let (path, size, timestamp) = match action {
@@ -156,6 +164,7 @@ pub(super) async fn discover(
             }
         }
     }
+    // SPDX-SnippetEnd
     let files = files
         .into_iter()
         .filter(|(path, (timestamp, _))| {

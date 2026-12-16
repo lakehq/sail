@@ -265,7 +265,9 @@ def _vacuum_tree(path):
     return {key: value for key, value in _tree(path).items() if key not in auxiliary}
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1732-L1793
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1728-L1806
 def test_vacuum_lite_removes_logged_files_only(spark, tmp_path):
     path = tmp_path / "lite"
     target = f"delta.`{path}`"
@@ -330,6 +332,9 @@ def test_vacuum_lite_removes_logged_files_only(spark, tmp_path):
     assert json.loads((path / "_delta_log/_last_vacuum_info").read_bytes()) == {}
 
 
+# SPDX-SnippetEnd
+
+
 def test_vacuum_lite_after_changing_partition_columns(spark, tmp_path):
     path = tmp_path / "partitioned"
     spark.sql("SELECT 1 AS id, 'a' AS _part").write.format("delta").partitionBy("_part").save(str(path))
@@ -382,7 +387,9 @@ def test_vacuum_lite_retains_recent_commit_and_recent_tombstone(spark, semantic_
     assert spark.table(name).collect() == [Row(id=3, part="c")]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1869-L1967
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1869-L1940
 @pytest.mark.parametrize("gap", ["prefix", "middle", "after-progress"])
 def test_vacuum_lite_requires_contiguous_history(spark, tmp_path, gap):
     path = tmp_path / "history"
@@ -418,7 +425,12 @@ def test_vacuum_lite_requires_contiguous_history(spark, tmp_path, gap):
         assert spark.read.format("delta").load(str(path)).collect() == [Row(id=2)]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1326-L1465
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1282-L1475
 def _write_vacuum_dvs(writer, path):
     writer.range(3, numPartitions=1).write.format("delta").option("delta.enableDeletionVectors", "true").save(str(path))
     writer.sql(f"DELETE FROM delta.`{path}` WHERE id = 0").collect()  # noqa: S608
@@ -444,6 +456,9 @@ def test_vacuum_lite_keeps_active_data_and_latest_dv(spark, tmp_path):
     assert _vacuum_tree(path) == {k: v for k, v in before.items() if k != str(obsolete.relative_to(path))}
     assert current.is_file()
     assert spark.read.format("delta").load(str(path)).collect() == [Row(id=2)]
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.integration
