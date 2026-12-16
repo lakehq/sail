@@ -481,9 +481,11 @@ fn jwt_expiry(token: &str) -> Option<Instant> {
     let decoded = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
     let exp_secs = value.get("exp")?.as_u64()?;
-    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let remaining = exp_secs.saturating_sub(now_secs);
-    Instant::now().checked_add(Duration::from_secs(remaining))
+    let exp_time = UNIX_EPOCH.checked_add(Duration::from_secs(exp_secs))?;
+    let remaining = exp_time
+        .duration_since(SystemTime::now())
+        .unwrap_or(Duration::ZERO);
+    Instant::now().checked_add(remaining)
 }
 
 #[cfg(test)]

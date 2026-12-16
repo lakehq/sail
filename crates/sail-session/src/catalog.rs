@@ -89,22 +89,6 @@ pub fn create_catalog_manager(
                             access_delegation.to_string(),
                         );
                     }
-                    let credentials = iceberg_rest_credentials(
-                        uri,
-                        IcebergRestAuthConfig {
-                            bearer_access_token_file: bearer_access_token_file.as_ref(),
-                            bearer_access_token: bearer_access_token.as_ref(),
-                            oauth_client_id: oauth.oauth_client_id.as_ref(),
-                            oauth_client_secret: oauth.oauth_client_secret.as_ref(),
-                            oauth_server_uri: oauth.oauth_server_uri.as_ref(),
-                            oauth_scope: oauth.oauth_scope.as_ref(),
-                            oauth_audience: oauth.oauth_audience.as_ref(),
-                            oauth_resource: oauth.oauth_resource.as_ref(),
-                            username: username.as_ref(),
-                            password: password.as_ref(),
-                        },
-                    )?;
-
                     let sigv4 = sigv4_enabled.unwrap_or(false).then(|| SigV4Options {
                         region: signing_region.clone(),
                         service: signing_name
@@ -118,6 +102,21 @@ pub fn create_catalog_manager(
                         &cache_manager,
                         &runtime,
                         || {
+                            let credentials = iceberg_rest_credentials(
+                                uri,
+                                IcebergRestAuthConfig {
+                                    bearer_access_token_file: bearer_access_token_file.as_ref(),
+                                    bearer_access_token: bearer_access_token.as_ref(),
+                                    oauth_client_id: oauth.oauth_client_id.as_ref(),
+                                    oauth_client_secret: oauth.oauth_client_secret.as_ref(),
+                                    oauth_server_uri: oauth.oauth_server_uri.as_ref(),
+                                    oauth_scope: oauth.oauth_scope.as_ref(),
+                                    oauth_audience: oauth.oauth_audience.as_ref(),
+                                    oauth_resource: oauth.oauth_resource.as_ref(),
+                                    username: username.as_ref(),
+                                    password: password.as_ref(),
+                                },
+                            )?;
                             IcebergRestCatalogProvider::new(
                                 name.to_string(),
                                 IcebergRestCatalogOptions {

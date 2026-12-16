@@ -28,7 +28,14 @@ if TYPE_CHECKING:
 
 @pytest.fixture(scope="module", autouse=True)
 def spark_doctest() -> None:
-    """Skip default `spark` / `remote` autouse fixture; tests manage isolated servers directly."""
+    """Skip default `spark` / `remote` autouse fixture. Tests manage isolated servers directly."""
+
+
+@pytest.fixture(scope="module")
+def warm_iceberg_rest_endpoint(iceberg_rest_endpoint: str) -> str:
+    """Warm up the Iceberg REST container (JVM / JDBC initialization) once per module."""
+    requests.get(f"{iceberg_rest_endpoint}/v1/namespaces", timeout=60).raise_for_status()
+    return iceberg_rest_endpoint
 
 
 @dataclass
@@ -288,14 +295,11 @@ def _make_jwt(exp: int, sub: str) -> str:
 
 
 def test_iceberg_oauth_default_endpoint_caching_and_proactive_refresh(
-    iceberg_rest_endpoint: str,
+    warm_iceberg_rest_endpoint: str,
     seaweedfs_host_endpoint: str,
 ) -> None:
     """Default `<uri>/v1/oauth/tokens` flow caches tokens and proactively refreshes before expiry."""
-    # Warm up the Iceberg REST container (JVM / JDBC initialization) before timing the short TTL.
-    requests.get(f"{iceberg_rest_endpoint}/v1/namespaces", timeout=60).raise_for_status()
-
-    issued_tokens = [("oauth-tok-1", 8), ("oauth-tok-2", 3600)]
+    issued_tokens = [("oauth-tok-1", 12), ("oauth-tok-2", 3600)]
     active_token: list[str] = []
     issued_at: list[float] = []
     lock = threading.Lock()
@@ -312,7 +316,7 @@ def test_iceberg_oauth_default_endpoint_caching_and_proactive_refresh(
         with lock:
             return bool(active_token) and auth == f"Bearer {active_token[0]}"
 
-    proxy = _OAuthCatalogProxy(iceberg_rest_endpoint, token_handler=_issue_token, validate_bearer=_validate)
+    proxy = _OAuthCatalogProxy(warm_iceberg_rest_endpoint, token_handler=_issue_token, validate_bearer=_validate)
     ns = f"oauth_default_{uuid.uuid4().hex[:8]}"
     try:
         catalog_list = (
@@ -344,8 +348,9 @@ def test_iceberg_oauth_default_endpoint_caching_and_proactive_refresh(
                 assert first_oauth.headers.get("accept") == "application/json"
                 assert all(r.authorization == "Bearer oauth-tok-1" for r in proxy.catalog_requests)
 
-                # Wait past the ratio-clamped proactive refresh window (6.0s for expires_in=8).
-                remaining = 6.4 - (time.monotonic() - issued_at[0])
+                # Wait past the ratio-clamped proactive refresh window (9.0s for expires_in=12)
+                # while still leaving margin before expiry.
+                remaining = 10.2 - (time.monotonic() - issued_at[0])
                 if remaining > 0:
                     time.sleep(remaining)
                 proxy.clear_catalog_requests()
@@ -485,7 +490,7 @@ def test_iceberg_oauth_401_invalidation_and_retry(
 
 
 def test_iceberg_oauth_jwt_exp_refresh_without_expires_in(
-    iceberg_rest_endpoint: str,
+    warm_iceberg_rest_endpoint: str,
     seaweedfs_host_endpoint: str,
 ) -> None:
     """When `expires_in` is omitted, Sail extracts the JWT `exp` claim and proactively refreshes before expiry."""
@@ -496,7 +501,7 @@ def test_iceberg_oauth_jwt_exp_refresh_without_expires_in(
     def _issue_token(_req: _OAuthTokenRequest) -> tuple[int, str, bytes, dict[str, str]]:
         with lock:
             idx = len(issued) + 1
-            ttl = 8 if idx == 1 else 3600
+            ttl = 12 if idx == 1 else 3600
             jwt_token = _make_jwt(int(time.time()) + ttl, f"user-{idx}")
             issued.append(jwt_token)
             issued_at.append(time.monotonic())
@@ -508,7 +513,7 @@ def test_iceberg_oauth_jwt_exp_refresh_without_expires_in(
             return bool(issued) and auth == f"Bearer {issued[-1]}"
 
     oauth_server = _MockOAuthServer(_issue_token)
-    proxy = _OAuthCatalogProxy(iceberg_rest_endpoint, validate_bearer=_validate)
+    proxy = _OAuthCatalogProxy(warm_iceberg_rest_endpoint, validate_bearer=_validate)
     try:
         catalog_list = (
             f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
@@ -524,8 +529,9 @@ def test_iceberg_oauth_jwt_exp_refresh_without_expires_in(
             spark.sql("SHOW NAMESPACES IN sail").collect()
             assert len(oauth_server.requests) == 1
 
-            # For ttl=8s, ratio-clamped margin is 2s, so refresh happens by 6s.
-            remaining = 6.4 - (time.monotonic() - issued_at[0])
+            # For ttl=12s, ratio-clamped margin is 3s (refresh at 9s), leaving buffer for
+            # sub-second JWT exp rounding and CI scheduling jitter.
+            remaining = 10.2 - (time.monotonic() - issued_at[0])
             if remaining > 0:
                 time.sleep(remaining)
             proxy.clear_catalog_requests()
@@ -568,19 +574,11 @@ def test_iceberg_oauth_no_redirect_and_secret_redaction(
         finally:
             redirect_oauth.close()
 
-    json_error_oauth = _MockOAuthServer(
-        lambda _req: (
-            400,
-            "application/json",
-            json.dumps(
-                {
-                    "error": "invalid_client",
-                    "error_description": f"Bad client secret {secret} and escaped \\u00733cr3t-oauth-value-xyz",
-                }
-            ).encode("utf-8"),
-            {},
-        )
-    )
+    json_error_body = (
+        f'{{"error":"invalid_client","error_description":"Bad client secret {secret} '
+        r'and escaped \u00733cr3t-oauth-value-xyz"}'
+    ).encode()
+    json_error_oauth = _MockOAuthServer(lambda _req: (400, "application/json", json_error_body, {}))
     try:
         catalog_list = (
             f'[{{name="sail", type="iceberg-rest", uri="{iceberg_rest_endpoint}", '
@@ -596,7 +594,9 @@ def test_iceberg_oauth_no_redirect_and_secret_redaction(
                 spark.sql("SHOW NAMESPACES IN sail").collect()
             msg = str(exc.value)
             assert "invalid_client" in msg
+            assert "[REDACTED]" in msg
             assert secret not in msg
+            assert "3cr3t-oauth-value-xyz" not in msg
     finally:
         json_error_oauth.close()
 

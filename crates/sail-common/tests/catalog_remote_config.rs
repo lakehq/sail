@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use sail_common::config::{AppConfig, CacheType, CatalogType};
+use sail_common::config::{AppConfig, CacheType, CatalogType, IcebergRestOAuthConfig};
 use secrecy::ExposeSecret;
 
 #[test]
@@ -298,4 +298,48 @@ fn test_iceberg_rest_oauth_config_deserializes_and_redacts_secret() {
     );
     let rendered = serialized.to_string();
     assert!(!rendered.contains("super-secret-value"), "{rendered}");
+
+    let with_cache: CatalogType = serde_json::from_str(
+        r#"{
+            "type": "iceberg_rest",
+            "name": "rest",
+            "uri": "http://localhost:8181",
+            "oauth_client_id": "my-client",
+            "oauth_client_secret": "my-secret",
+            "table_cache_type": "session",
+            "table_cache_size": 32
+        }"#,
+    )
+    .expect("OAuth and cache options should deserialize together");
+    match with_cache {
+        CatalogType::IcebergRest { oauth, cache, .. } => {
+            assert_eq!(oauth.oauth_client_id.as_deref(), Some("my-client"));
+            assert!(matches!(cache.table_cache_type, CacheType::Session));
+            assert_eq!(cache.table_cache_size, Some(32));
+        }
+        other => panic!("unexpected catalog type: {other:?}"),
+    }
+
+    let unknown_oauth_err = serde_json::from_str::<IcebergRestOAuthConfig>(
+        r#"{
+            "oauth_client_id": "my-client",
+            "bogus_oauth_field": true
+        }"#,
+    )
+    .unwrap_err();
+    assert!(unknown_oauth_err.to_string().contains("unknown field"));
+    assert!(unknown_oauth_err.to_string().contains("bogus_oauth_field"));
+
+    let unknown_catalog_err = serde_json::from_str::<CatalogType>(
+        r#"{
+            "type": "iceberg_rest",
+            "name": "rest",
+            "uri": "http://localhost:8181",
+            "oauth_client_id": "my-client",
+            "bogus_option": 123
+        }"#,
+    )
+    .unwrap_err();
+    assert!(unknown_catalog_err.to_string().contains("unknown field"));
+    assert!(unknown_catalog_err.to_string().contains("bogus_option"));
 }

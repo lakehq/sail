@@ -919,6 +919,7 @@ pub enum OneLakeApi {
 
 /// OAuth 2.0 client credentials configuration for an Iceberg REST catalog.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IcebergRestOAuthConfig {
     /// OAuth 2.0 client ID for the client credentials flow. Must be set
     /// together with `oauth_client_secret` and cannot be combined with
