@@ -1906,3 +1906,99 @@ def test_row_tracking_id_column_mapping_materialized_columns_with_parquet_field_
             .collect()
         )
         assert [(r.id, r.value, r.tag, r.row_id, r.row_commit_version) for r in after_opt] == expected
+
+
+@pytest.mark.parametrize("mapping", ["none", "name", "id"])
+@pytest.mark.parametrize("metadata_as_data", [False, True], ids=["eager", "replay"])
+def test_row_tracking_in_list_filters_with_projected_and_reordered_columns(spark, tmp_path, mapping, metadata_as_data):
+    path = tmp_path / f"rt_in_list_{mapping}_{int(metadata_as_data)}"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    cm_prop = "" if mapping == "none" else f", 'delta.columnMapping.mode' = '{mapping}'"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, grp BIGINT, val STRING, info STRUCT<tag: STRING>) USING delta "
+        f"TBLPROPERTIES ({_ROW_TRACKING}{cm_prop})"
+    ).collect()
+    spark.sql(
+        f"INSERT INTO {table} VALUES "
+        "(1, 10, 'a', named_struct('tag', 't1')), "
+        "(2, 20, 'b', named_struct('tag', 't2')), "
+        "(3, 30, 'c', named_struct('tag', 't3'))"
+    ).collect()
+    spark.sql(
+        f"INSERT INTO {table} VALUES (4, 40, 'd', named_struct('tag', 't4')), (5, 50, 'e', named_struct('tag', 't5'))"
+    ).collect()
+
+    expected = _effective_row_tracking_from_parquet(path)
+    by_id = {
+        1: (10, "a", "t1", *expected[1]),
+        2: (20, "b", "t2", *expected[2]),
+        3: (30, "c", "t3", *expected[3]),
+        4: (40, "d", "t4", *expected[4]),
+        5: (50, "e", "t5", *expected[5]),
+    }
+
+    df = spark.read.format("delta").option("metadataAsDataRead", str(metadata_as_data).lower()).load(str(path))
+
+    # Non-first column IN (4+ literals) with all earlier columns unprojected.
+    rows = df.where("val IN ('a', 'b', 'c', 'd')").selectExpr("_metadata.row_id AS row_id").orderBy("row_id").collect()
+    assert [r.row_id for r in rows] == sorted(by_id[k][3] for k in (1, 2, 3, 4))
+
+    rows = (
+        df.where("val IN ('a', 'b', 'c', 'd')")
+        .selectExpr("_metadata.row_commit_version AS rcv", "_metadata.row_id AS row_id")
+        .orderBy("row_id")
+        .collect()
+    )
+    assert [(r.row_id, r.rcv) for r in rows] == sorted((by_id[k][3], by_id[k][4]) for k in (1, 2, 3, 4))
+
+    # Non-first column NOT IN (4+ literals) with earlier columns unprojected.
+    rows = (
+        df.where("val NOT IN ('a', 'b', 'c', 'd')")
+        .selectExpr("_metadata.row_id AS row_id", "_metadata.row_commit_version AS rcv")
+        .collect()
+    )
+    assert [(r.row_id, r.rcv) for r in rows] == [(by_id[5][3], by_id[5][4])]
+
+    # Partial projection skipping middle column `grp` alongside `_metadata.row_id`.
+    rows = (
+        df.where("val IN ('a', 'b', 'c', 'd')")
+        .selectExpr("id", "_metadata.row_id AS row_id", "_metadata.row_commit_version AS rcv")
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.id, r.row_id, r.rcv) for r in rows] == [(k, by_id[k][3], by_id[k][4]) for k in (1, 2, 3, 4)]
+
+    # Middle column `grp` IN / NOT IN (4+ literals) with unprojected or reordered projections.
+    rows = df.where("grp IN (10, 20, 30, 40)").selectExpr("_metadata.row_id AS row_id").orderBy("row_id").collect()
+    assert [r.row_id for r in rows] == sorted(by_id[k][3] for k in (1, 2, 3, 4))
+
+    rows = (
+        df.where("grp IN (10, 20, 30, 40)")
+        .selectExpr("val", "_metadata.row_id AS row_id", "_metadata.row_commit_version AS rcv")
+        .orderBy("val")
+        .collect()
+    )
+    assert [(r.val, r.row_id, r.rcv) for r in rows] == [(by_id[k][1], by_id[k][3], by_id[k][4]) for k in (1, 2, 3, 4)]
+
+    rows = (
+        df.where("grp NOT IN (10, 20, 30, 40)")
+        .selectExpr("val", "id", "_metadata.row_id AS row_id", "_metadata.row_commit_version AS rcv")
+        .collect()
+    )
+    assert [(r.val, r.id, r.row_id, r.rcv) for r in rows] == [(by_id[5][1], 5, by_id[5][3], by_id[5][4])]
+
+    # Nested struct field IN (4+ literals) and combined input_file_name() projection.
+    rows = (
+        df.where("info.tag IN ('t1', 't2', 't3', 't4')")
+        .selectExpr(
+            "val",
+            "id",
+            "_metadata.row_id AS row_id",
+            "_metadata.file_name AS file_name",
+            "input_file_name() AS ifn",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.val, r.id, r.row_id) for r in rows] == [(by_id[k][1], k, by_id[k][3]) for k in (1, 2, 3, 4)]
+    assert all(r.ifn.endswith(r.file_name) for r in rows)
