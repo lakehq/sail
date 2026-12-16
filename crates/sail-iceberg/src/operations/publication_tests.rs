@@ -788,3 +788,369 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn rest_branch_rewrite_commit_uses_live_catalog_metadata_after_concurrent_main_advance()
+-> TestResult {
+    use std::sync::Mutex;
+
+    use sail_catalog::error::{CatalogError, CatalogResult};
+    use sail_catalog::lakehouse::{LakehouseCommitOutcome, LakehouseCommitRequest};
+    use sail_catalog::provider::{
+        AlterTableOptions, CreateDatabaseOptions, CreateViewOptions, DropDatabaseOptions,
+        DropTableOptions, DropViewOptions,
+    };
+    use sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY;
+    use sail_common_datafusion::catalog::*;
+
+    use crate::spec::catalog::TableUpdate;
+    use crate::spec::{SnapshotReference, SnapshotRetention};
+    use crate::table::metadata_loader::encode_metadata_file;
+    use crate::wap::SnapshotCommitTarget;
+
+    struct RestBranchCatalog {
+        pointer: Mutex<String>,
+        last_sequence_number: Mutex<i64>,
+        commits: Mutex<Vec<(Vec<TableRequirement>, Vec<TableUpdate>)>>,
+    }
+
+    fn unsupported<T>() -> CatalogResult<T> {
+        Err(CatalogError::NotSupported(
+            "unused test catalog operation".into(),
+        ))
+    }
+
+    #[async_trait::async_trait]
+    impl CatalogProvider for RestBranchCatalog {
+        fn get_name(&self) -> &str {
+            "rest"
+        }
+
+        async fn get_table(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
+            let pointer = self
+                .pointer
+                .lock()
+                .map_err(|_| CatalogError::External("pointer lock poisoned".into()))?
+                .clone();
+            Ok(TableStatus {
+                catalog: Some("rest".into()),
+                database: vec!["db".into()],
+                name: "t".into(),
+                kind: TableKind::Table {
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: None,
+                    format: "iceberg".into(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    properties: vec![(METADATA_LOCATION_UNDERSCORE_KEY.into(), pointer)],
+                    is_external: false,
+                },
+                catalog_metadata: vec![],
+            })
+        }
+
+        async fn commit_lakehouse_table(
+            &self,
+            _: &Namespace,
+            _: &str,
+            request: LakehouseCommitRequest,
+        ) -> CatalogResult<LakehouseCommitOutcome> {
+            let requirements: Vec<TableRequirement> = request
+                .requirements
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect::<Result<_, _>>()
+                .map_err(|e| CatalogError::External(e.to_string()))?;
+            let updates: Vec<TableUpdate> = request
+                .updates
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect::<Result<_, _>>()
+                .map_err(|e| CatalogError::External(e.to_string()))?;
+            let last_seq = *self
+                .last_sequence_number
+                .lock()
+                .map_err(|_| CatalogError::External("seq lock poisoned".into()))?;
+            for update in &updates {
+                if let TableUpdate::AddSnapshot { snapshot } = update
+                    && snapshot.sequence_number() <= last_seq
+                {
+                    return Ok(LakehouseCommitOutcome::Rejected {
+                        message: format!(
+                            "Cannot add snapshot with sequence number {} older than last sequence number {}",
+                            snapshot.sequence_number(),
+                            last_seq
+                        ),
+                    });
+                }
+            }
+            self.commits
+                .lock()
+                .map_err(|_| CatalogError::External("commits lock poisoned".into()))?
+                .push((requirements, updates));
+            Ok(LakehouseCommitOutcome::Committed {
+                context: request.context,
+                payload: None,
+            })
+        }
+
+        async fn create_database(
+            &self,
+            _: &Namespace,
+            _: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            unsupported()
+        }
+        async fn get_database(&self, _: &Namespace) -> CatalogResult<DatabaseStatus> {
+            unsupported()
+        }
+        async fn list_databases(
+            &self,
+            _: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            unsupported()
+        }
+        async fn drop_database(&self, _: &Namespace, _: DropDatabaseOptions) -> CatalogResult<()> {
+            unsupported()
+        }
+        async fn create_table(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            unsupported()
+        }
+        async fn list_tables(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unsupported()
+        }
+        async fn drop_table(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: DropTableOptions,
+        ) -> CatalogResult<()> {
+            unsupported()
+        }
+        async fn alter_table(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            unsupported()
+        }
+        async fn create_view(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            unsupported()
+        }
+        async fn get_view(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
+            unsupported()
+        }
+        async fn list_views(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unsupported()
+        }
+        async fn drop_view(&self, _: &Namespace, _: &str, _: DropViewOptions) -> CatalogResult<()> {
+            unsupported()
+        }
+    }
+
+    // Create v2 with snap_1 on both `main` and branch `audit`.
+    let f = fixture("none", true).await?;
+    f.store.disabled.store(true, Ordering::SeqCst);
+    let snap_1 = f
+        .base
+        .current_snapshot_id
+        .ok_or("missing initial snapshot")?;
+    let mut v2 = f.base.clone();
+    v2.refs.insert(
+        "audit".to_string(),
+        SnapshotReference {
+            snapshot_id: snap_1,
+            retention: SnapshotRetention::Branch {
+                min_snapshots_to_keep: Some(4),
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            },
+        },
+    );
+    let v2_bytes = encode_metadata_file(&f.base_file, &v2.to_json()?)?;
+    f.context
+        .base
+        .put(
+            &Path::from(f.base_file.clone()),
+            Bytes::from(v2_bytes).into(),
+        )
+        .await?;
+    let planned_location = table_metadata_location(&f.url, "metadata/v2.metadata.json")?;
+
+    // Concurrently advance `main` to v3 (last_sequence_number = 2) while `audit` stays at snap_1.
+    append(&f, 1).await?.await?;
+    let v3_file = find_latest_metadata_file(&f.context.base, &f.url).await?;
+    let v3 = TableMetadata::from_json(&load_metadata_file_bytes(&f.context.base, &v3_file).await?)?;
+    assert_eq!(v3.last_sequence_number, 2);
+    let snap_2 = v3.current_snapshot_id.ok_or("missing main snapshot")?;
+    assert_ne!(snap_2, snap_1);
+    assert_eq!(v3.refs.get("audit").map(|r| r.snapshot_id), Some(snap_1));
+    let live_v3_location = table_metadata_location(&f.url, "metadata/v3.metadata.json")?;
+
+    let provider = Arc::new(RestBranchCatalog {
+        pointer: Mutex::new(live_v3_location),
+        last_sequence_number: Mutex::new(v3.last_sequence_number),
+        commits: Mutex::new(Vec::new()),
+    });
+    let manager = Arc::new(CatalogManager::try_new(CatalogManagerOptions {
+        catalogs: HashMap::from([("rest".into(), provider.clone() as Arc<dyn CatalogProvider>)]),
+        default_catalog: "rest".into(),
+        default_database: vec!["db".into()],
+        global_temporary_database: vec!["global_temp".into()],
+    })?);
+    let session = SessionContext::new_with_config(SessionConfig::new().with_extension(manager));
+    session
+        .runtime_env()
+        .register_object_store(&f.url, f.store.clone());
+    let lakehouse_table = LakehouseExecutionContext::catalog_table_context(
+        CatalogProviderId("rest".into()),
+        vec!["rest".into(), "db".into(), "t".into()],
+        CatalogTableIdentity {
+            table_id: v2.table_uuid.map(|id| id.to_string()),
+            table_uri: Some(f.url.to_string()),
+        },
+        LakehouseOperation::Maintenance,
+        LakehouseFormat::Iceberg,
+        LakehouseAuthority::CatalogAuthoritative {
+            lifecycle: TableLifecycle::Managed,
+            pointer: MetadataPointerAuthority::IcebergRest,
+            commit: CommitAuthority::IcebergRestCommit,
+        },
+        ScanAuthority::ClientLakeSource,
+    );
+
+    let run_branch_rewrite = |value: i64| {
+        let session = &session;
+        let lakehouse_table = &lakehouse_table;
+        let planned_location = &planned_location;
+        let f = &f;
+        async move {
+            let file = data_file(&f.context, "old", 1, value).await?;
+            let schema = iceberg_action_schema()?;
+            let actions = datafusion::arrow::compute::concat_batches(
+                &schema,
+                &[
+                    encode_add_data_files(vec![file])?,
+                    encode_commit_meta(CommitMeta {
+                        table_uri: f.url.to_string(),
+                        row_count: 1,
+                        // Plan-time metadata-location points to v2 before `main` advanced to v3.
+                        table_properties: vec![(
+                            "metadata-location".into(),
+                            planned_location.clone(),
+                        )],
+                        lakehouse_table: Some(lakehouse_table.clone()),
+                        ..Default::default()
+                    })?,
+                ],
+            )?;
+            let input = MemorySourceConfig::try_new_exec(&[vec![actions]], schema, None)?;
+            IcebergCommitExec::new(
+                input,
+                f.url.clone(),
+                Some(lakehouse_table.clone()),
+                SnapshotUpdateKind::RewriteDataFiles,
+            )
+            .with_commit_target(SnapshotCommitTarget::branch("audit", false))
+            .with_expected_snapshot_id(Some(Some(snap_1)))
+            .with_removed_data_file_paths(vec!["memory:///table/data/old-0.parquet".into()])
+            .execute(0, session.task_ctx())?
+            .try_collect::<Vec<_>>()
+            .await?;
+            TestResult::Ok(())
+        }
+    };
+
+    // Concurrent `main` advance must NOT fail or send a stale sequence number for branch `audit`.
+    run_branch_rewrite(10).await?;
+    {
+        let commits = provider
+            .commits
+            .lock()
+            .map_err(|_| "commits lock poisoned")?;
+        assert_eq!(commits.len(), 1);
+        let (requirements, updates) = &commits[0];
+        assert!(requirements.iter().any(|r| matches!(
+            r,
+            TableRequirement::RefSnapshotIdMatch { r#ref, snapshot_id }
+                if r#ref == "audit" && *snapshot_id == Some(snap_1)
+        )));
+        assert!(!requirements.iter().any(|r| matches!(
+            r,
+            TableRequirement::RefSnapshotIdMatch { r#ref, .. } if r#ref == "main"
+        )));
+        let added = updates.iter().find_map(|u| match u {
+            TableUpdate::AddSnapshot { snapshot } => Some(snapshot),
+            _ => None,
+        });
+        let added = added.ok_or("missing AddSnapshot update")?;
+        assert_eq!(added.sequence_number(), 3);
+        assert_eq!(added.parent_snapshot_id(), Some(snap_1));
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            TableUpdate::SetSnapshotRef { ref_name, reference }
+                if ref_name == "audit"
+                    && matches!(
+                        reference.retention,
+                        SnapshotRetention::Branch { min_snapshots_to_keep: Some(4), .. }
+                    )
+        )));
+    }
+
+    // If `audit` itself advanced concurrently in the live catalog metadata, commit must fail
+    // before calling commit_lakehouse_table.
+    let mut v4 = v3.clone();
+    v4.refs.insert(
+        "audit".to_string(),
+        SnapshotReference {
+            snapshot_id: snap_2,
+            retention: SnapshotRetention::Branch {
+                min_snapshots_to_keep: Some(4),
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            },
+        },
+    );
+    let v4_file = "table/metadata/v4.metadata.json";
+    let v4_bytes = encode_metadata_file(v4_file, &v4.to_json()?)?;
+    f.context
+        .base
+        .put(&Path::from(v4_file), Bytes::from(v4_bytes).into())
+        .await?;
+    *provider
+        .pointer
+        .lock()
+        .map_err(|_| "pointer lock poisoned")? =
+        table_metadata_location(&f.url, "metadata/v4.metadata.json")?;
+    let err = run_branch_rewrite(11)
+        .await
+        .err()
+        .ok_or("expected conflict when branch audit moved")?;
+    assert!(
+        err.to_string().contains("audit") && err.to_string().contains("expected snapshot"),
+        "{err}"
+    );
+    assert_eq!(
+        provider
+            .commits
+            .lock()
+            .map_err(|_| "commits lock poisoned")?
+            .len(),
+        1
+    );
+    Ok(())
+}

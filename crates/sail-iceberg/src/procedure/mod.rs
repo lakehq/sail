@@ -14,6 +14,9 @@ use sail_common_datafusion::lakeprocedure::{
     LakeProcedureAccess, LakeProcedureCall, LakeProcedureInvocation, LakeProcedurePlan,
     LakeProcedurePlanningTarget, LakeProcedureProvider, LakeProcedureResolution,
 };
+use sail_common_datafusion::lakerelation::{
+    LakeRelationProvider, LakeRelationResolution, LakeRelationWrite,
+};
 
 mod add_files;
 mod arguments;
@@ -70,6 +73,16 @@ impl LakeProcedureProvider for IcebergLakeSource {
         LakeProcedureResolution::Unsupported {
             reason: procedure_type.unsupported_reason(),
         }
+    }
+
+    fn table_relation_write(&self, procedure: &str, suffix: &str) -> Option<LakeRelationWrite> {
+        if IcebergProcedureType::parse(procedure) != Some(IcebergProcedureType::RewriteDataFiles) {
+            return None;
+        }
+        let LakeRelationResolution::Supported(relation) = self.resolve_relation(suffix) else {
+            return None;
+        };
+        Some(relation.write().clone())
     }
 
     async fn plan_procedure(

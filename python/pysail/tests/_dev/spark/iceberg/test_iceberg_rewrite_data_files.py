@@ -19,6 +19,7 @@ from pyiceberg.manifest import (
     FileFormat,
     ManifestContent,
     ManifestEntryStatus,
+    read_manifest_list,
 )
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
@@ -39,7 +40,7 @@ from pysail.tests._dev.spark.iceberg.test_iceberg_equality_delete import (
     _append_equality_delete_snapshot,
     _create_nonfinite_nonkey_equality_delete_table,
 )
-from pysail.tests._dev.spark.iceberg.test_iceberg_merge import _current_manifest_entries, _local_file_path
+from pysail.tests._dev.spark.iceberg.utils import WindowsLocalPyArrowFileIO, _current_manifest_entries, _local_file_path
 
 FORMAT_VERSION_WITH_ROW_LINEAGE = 3
 FRAGMENTED_DELETE_STRIDE = 2
@@ -806,6 +807,126 @@ def test_rewrite_default_delete_ratio(spark, tmp_path, deleted):
         assert spark.sql(f"CALL system.rewrite_data_files('{table}')").collect() == [(0, 0, 0, 0, 0)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# Apache Iceberg 1.12.0 TestRewriteDataFilesProcedure branch isolation and
+# TestRewriteDataFilesAction bin-pack output specs, combined with a branch-only delete.
+@pytest.mark.parametrize(
+    ("version", "spec_id", "suffix", "branch_argument"),
+    [
+        (2, 0, "", "branch => 'audit',"),
+        (2, 1, "", "branch => 'audit',"),
+        (3, 1, "", "branch => 'audit',"),
+        (2, 1, ".branch_audit", ""),
+        (2, 0, ".branch_sibling", "branch => 'audit',"),
+    ],
+)
+def test_rewrite_branch_with_historical_output_spec(spark, tmp_path, version, spec_id, suffix, branch_argument):
+    name = "rewrite_branch"
+    spark.sql(f"""CREATE TABLE {name} (id INT, p INT) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'
+        TBLPROPERTIES ('format-version'='{version}', 'write.delete.mode'='merge-on-read')""")
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 5), (2, 6), (3, 5)")
+        spark.sql(f"ALTER TABLE {name} CREATE BRANCH audit RETAIN 7 DAYS")
+        spark.sql(f"ALTER TABLE {name} CREATE BRANCH sibling")
+        spark.sql(f"DELETE FROM {name}.branch_audit WHERE id = 3")
+        spark.sql(f"INSERT INTO {name}.branch_audit VALUES (4, 5)")
+        spark.sql(f"ALTER TABLE {name} ADD PARTITION FIELD p")
+        spark.sql(f"ALTER TABLE {name} ADD PARTITION FIELD bucket(2, id) AS id_bucket")
+        spark.sql(f"INSERT INTO {name}.branch_audit VALUES (10, 7)")
+        spark.sql(f"INSERT INTO {name} VALUES (5, 8)")
+        before = _find_latest_metadata(tmp_path)
+        before_main_lineage = _current_row_lineage(tmp_path) if version == FORMAT_VERSION_WITH_ROW_LINEAGE else None
+        audit = before["refs"]["audit"]
+        parent = next(s for s in before["snapshots"] if s["snapshot-id"] == audit["snapshot-id"])
+        expected = [(1, 5), (2, 6), (4, 5), (10, 7)]
+        assert spark.table(f"{name}.branch_audit").orderBy("id").collect() == expected
+
+        result = spark.sql(f"""CALL system.rewrite_data_files(
+            table => '{name}{suffix}', {branch_argument} where => 'id < 10',
+            options => map('rewrite-all', 'true', 'output-spec-id', '{spec_id}'))""").first()
+
+        after = _find_latest_metadata(tmp_path)
+        assert after["snapshots"][:-1] == before["snapshots"]
+        snapshot = after["snapshots"][-1]
+        assert snapshot["parent-snapshot-id"] == parent["snapshot-id"]
+        assert snapshot["summary"]["operation"] == "replace"
+        assert snapshot["sequence-number"] == before["last-sequence-number"] + 1
+        assert after["refs"] == {**before["refs"], "audit": {**audit, "snapshot-id": snapshot["snapshot-id"]}}
+        for key in ("snapshot-log", "current-snapshot-id", "default-spec-id", "partition-specs"):
+            assert after[key] == before[key]
+
+        io = WindowsLocalPyArrowFileIO()
+        entries = [
+            entry
+            for manifest in read_manifest_list(_pyarrow_input_file(io, snapshot["manifest-list"]))
+            if manifest.content == ManifestContent.DATA
+            for entry in manifest.fetch_manifest_entry(io)
+        ]
+        added = [e for e in entries if e.snapshot_id == snapshot["snapshot-id"]]
+        retained = [e for e in entries if e.snapshot_id != snapshot["snapshot-id"]]
+        assert [entry.data_file.spec_id for entry in retained] == [before["default-spec-id"]]
+        assert result.rewritten_data_files_count == 2
+        assert result.added_data_files_count == len(added) == (2 if spec_id else 1)
+        physical_rows = []
+        physical_lineage = {}
+        columns = (
+            ["id", "p", "_row_id", "_last_updated_sequence_number"]
+            if version == FORMAT_VERSION_WITH_ROW_LINEAGE
+            else ["id", "p"]
+        )
+        for entry in added:
+            assert entry.sequence_number == (parent if version == 2 else snapshot)["sequence-number"]
+            assert entry.file_sequence_number == snapshot["sequence-number"]
+            file = entry.data_file
+            assert file.spec_id == spec_id
+            for row in pq.ParquetFile(_local_file_path(file.file_path)).read(columns=columns).to_pylist():
+                assert tuple(file.partition) == ((row["p"],) if spec_id else ())
+                physical_rows.append((row["id"], row["p"]))
+                if version == FORMAT_VERSION_WITH_ROW_LINEAGE:
+                    physical_lineage[row["id"]] = (row["_row_id"], row["_last_updated_sequence_number"])
+        assert sorted(physical_rows) == expected[:-1]
+        if before_main_lineage is not None:
+            assert physical_lineage == {1: (0, 1), 2: (1, 1), 4: (3, 3)}
+            assert _current_row_lineage(tmp_path) == before_main_lineage
+        assert spark.table(f"{name}.branch_audit").orderBy("id").collect() == expected
+        original = [(1, 5), (2, 6), (3, 5)]
+        assert spark.table(f"{name}.branch_sibling").orderBy("id").collect() == original
+        assert spark.table(name).orderBy("id").collect() == [*original, (5, 8)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_rewrite_groups_historical_specs_before_applying_threshold(spark, tmp_path):
+    name = "rewrite_historical_groups"
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, p INT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 2)")
+        spark.sql(f"ALTER TABLE {name} CREATE BRANCH audit")
+        spark.sql(f"ALTER TABLE {name} ADD PARTITION FIELD p")
+        spark.sql(f"INSERT INTO {name}.branch_audit VALUES (2, 2), (3, 3), (4, 4), (5, 5)")
+        spark.sql(f"ALTER TABLE {name} ADD PARTITION FIELD bucket(2, id) AS id_bucket")
+        spark.sql(f"INSERT INTO {name}.branch_audit VALUES (6, 6)")
+        before = _find_latest_metadata(tmp_path)
+
+        # Five small files from historical specs qualify together. The current partition stays separate.
+        result = spark.sql(f"""CALL system.rewrite_data_files(
+            table => '{name}', branch => 'audit', options => map('output-spec-id', '1'))""").first()
+
+        assert result.rewritten_data_files_count == 5
+        files = spark.sql(
+            f"SELECT spec_id, partition.p, record_count FROM {name}.files VERSION AS OF 'audit'"
+        ).collect()
+        assert sorted(files) == [(1, 2, 2), (1, 3, 1), (1, 4, 1), (1, 5, 1), (2, 6, 1)]
+        expected = [(1, 2), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)]
+        assert spark.table(f"{name}.branch_audit").orderBy("id").collect() == expected
+        assert _find_latest_metadata(tmp_path)["refs"]["main"] == before["refs"]["main"]
+        assert spark.table(name).collect() == [(1, 2)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
 def test_rewrite_data_files_where_partition_and_metrics_pruning(spark, tmp_path):

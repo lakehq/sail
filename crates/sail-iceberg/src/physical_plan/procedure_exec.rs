@@ -389,6 +389,7 @@ impl ExecutionPlan for IcebergProcedureExec {
                     table.lakehouse_table().cloned(),
                     SnapshotUpdateKind::RewriteDataFiles,
                 )
+                .with_commit_target(rewrite_data_files.commit_target.clone())
                 .with_expected_snapshot_id(Some(rewrite_data_files.expected_snapshot_id()))
                 .with_removed_data_file_paths(rewrite_data_files.removed_data_file_paths().to_vec())
                 .with_rewrite_data_files_output(

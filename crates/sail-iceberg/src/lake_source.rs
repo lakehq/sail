@@ -186,6 +186,7 @@ impl DataSource for IcebergLakeSource {
                     lakehouse_table,
                     planned_metadata_location: None,
                     defer_commit: false,
+                    rewrite_spec_id: None,
                     target_file_size: None,
                     preserve_input_partitions: false,
                     rewrite_lineage: false,
@@ -767,6 +768,8 @@ pub struct IcebergWriteNodeOptions {
     pub planned_metadata_location: Option<String>,
     /// Leaves the writer action stream uncommitted for a coordinator-owned operation.
     pub defer_commit: bool,
+    /// Partition spec for rewritten data files, independent of the table's default spec.
+    pub rewrite_spec_id: Option<i32>,
     /// Operation-specific Parquet target size. Ordinary writes use the writer default.
     pub target_file_size: Option<u64>,
     /// Keep independently planned file groups together through their writers.
@@ -1103,6 +1106,7 @@ pub(crate) async fn plan_iceberg_write(
         lakehouse_table,
         planned_metadata_location,
         defer_commit,
+        rewrite_spec_id,
         target_file_size,
         preserve_input_partitions,
         rewrite_lineage,
@@ -1479,6 +1483,10 @@ pub(crate) async fn plan_iceberg_write(
     )?;
     write_context.rewrite_lineage = rewrite_lineage;
     write_context.rewrite_sort = rewrite_sort;
+    let resolved_partition_columns = match rewrite_spec_id {
+        Some(spec_id) => write_context.select_rewrite_spec(spec_id)?,
+        None => resolved_partition_columns,
+    };
     if replacement.is_none()
         && matches!(
             mode,
@@ -2183,6 +2191,7 @@ mod tests {
                         lakehouse_table: None,
                         planned_metadata_location: None,
                         defer_commit,
+                        rewrite_spec_id: None,
                         target_file_size: None,
                         preserve_input_partitions: false,
                         rewrite_lineage: false,
