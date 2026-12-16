@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import Row
@@ -651,6 +652,76 @@ def _write_crafted_row_tracking_v0(
     )
 
 
+# [CREDIT]: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/test/scala/org/apache/spark/sql/delta/rowtracking/RowTrackingReadWriteSuite.scala#L147-L205
+@pytest.mark.parametrize("replay", [False, True], ids=["eager", "replay"])
+def test_row_tracking_reads_mixed_materialized_columns(spark, tmp_path, replay):
+    path = tmp_path / "mixed"
+    _write_crafted_row_tracking_v0(path, '{"rowIdHighWaterMark":99}')
+    config = _effective(path, "metaData")["configuration"]
+    data = {
+        "id": [10, 11, 12, 13],
+        config[_ROW_ID_COLUMN]: [7, None, 8, None],
+        config[_ROW_COMMIT_VERSION_COLUMN]: [0, 0, None, None],
+    }
+    actions = []
+    for base, columns in [(100, data), (104, {"id": [14, 15]})]:
+        file = path / f"part-{base}.parquet"
+        pq.write_table(pa.table(columns), file, row_group_size=2)
+        actions.append(
+            {
+                "add": {
+                    "path": file.name,
+                    "partitionValues": {},
+                    "size": file.stat().st_size,
+                    "modificationTime": 0,
+                    "dataChange": True,
+                    "baseRowId": base,
+                    "defaultRowCommitVersion": 1,
+                    "stats": json.dumps({"numRecords": len(columns["id"])}),
+                }
+            }
+        )
+    actions.append(
+        {
+            "domainMetadata": {
+                "domain": "delta.rowTracking",
+                "configuration": '{"rowIdHighWaterMark":105}',
+                "removed": False,
+            }
+        }
+    )
+    (path / "_delta_log" / "00000000000000000001.json").write_text(
+        "".join(json.dumps(action) + "\n" for action in actions), encoding="utf-8"
+    )
+
+    df = spark.read.format("delta").option("metadataAsDataRead", replay).load(str(path))
+    assert df.columns == ["id"]
+    expected = [(10, 7, 0), (11, 101, 0), (12, 8, 1), (13, 103, 1), (14, 104, 1), (15, 105, 1)]
+    assert df.select("id", "_metadata.row_id", "_metadata.row_commit_version").orderBy("id").collect() == expected
+    assert df.select("_metadata.row_id").orderBy("row_id").collect() == [(7,), (8,), (101,), (103,), (104,), (105,)]
+    assert df.select("_metadata.row_commit_version").orderBy("row_commit_version").collect() == [
+        (0,),
+        (0,),
+        (1,),
+        (1,),
+        (1,),
+        (1,),
+    ]
+    assert df.where("_metadata.row_id >= 100 AND _metadata.row_commit_version = 1").orderBy("id").collect() == [
+        (13,),
+        (14,),
+        (15,),
+    ]
+    filtered = df.where("id >= 12").selectExpr(
+        "id", "_metadata.row_id", "_metadata.file_name", "input_file_name() AS path"
+    )
+    rows = filtered.orderBy("id").collect()
+    assert [(row.id, row.row_id) for row in rows] == [(12, 8), (13, 103), (14, 104), (15, 105)]
+    for row in rows:
+        assert row.file_name == ("part-100.parquet" if row.id < 14 else "part-104.parquet")
+        assert row.path.endswith(row.file_name)
+
+
 def test_row_tracking_parses_numeric_and_string_high_water_mark_and_rejects_malformed(spark, tmp_path):
     # String-encoded `"rowIdHighWaterMark": "42"` in crafted v0 JSON -> SQL INSERT assigns baseRowId == 43.
     str_path = tmp_path / "hwm_string_42"
@@ -1103,8 +1174,8 @@ def test_row_tracking_is_retained_when_replacing_a_table(spark, tmp_path, kind, 
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-def _jvm_row_tracking(delta_jvm_spark: SparkSession, path: Path) -> list[Row]:
-    return delta_jvm_spark.sql(
+def _read_row_tracking(spark: SparkSession, path: Path) -> list[Row]:
+    return spark.sql(
         "SELECT id, value, _metadata.row_id AS row_id, _metadata.row_commit_version AS row_commit_version "
         f"FROM delta.`{escape_sql_identifier(str(path))}` ORDER BY id"
     ).collect()
@@ -1121,7 +1192,7 @@ def test_delta_spark_reads_row_tracking_written_by_sail(spark, delta_jvm_spark: 
     try:
         spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b'), (3, 'c')").collect()
         spark.sql(f"INSERT INTO {name} VALUES (4, 'd')").collect()
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert [(row.id, row.value, row.row_commit_version) for row in rows] == [
             (1, "a", 1),
             (2, "b", 1),
@@ -1137,7 +1208,7 @@ def test_delta_spark_reads_row_tracking_written_by_sail(spark, delta_jvm_spark: 
             "ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.value WHEN NOT MATCHED THEN INSERT *"
         ).collect()
         state = _row_tracking_state(path)
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert [(row.id, row.value) for row in rows] == [(1, "x"), (3, "c"), (4, "y"), (5, "e")]
         assert len({row.row_id for row in rows}) == len(rows)
         assert max(row.row_id for row in rows) <= state["high_water_mark"]
@@ -1147,7 +1218,7 @@ def test_delta_spark_reads_row_tracking_written_by_sail(spark, delta_jvm_spark: 
         table = f"delta.`{escape_sql_identifier(str(path))}`"
         delta_jvm_spark.sql(f"UPDATE {table} SET value = 'z' WHERE id = 3")
         delta_jvm_spark.sql(f"INSERT INTO {table} VALUES (6, 'f')")
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert [(row.id, row.value) for row in rows] == [(1, "x"), (3, "z"), (4, "y"), (5, "e"), (6, "f")]
         assert {row.id: row.row_id for row in rows if row.id in before} == before
         assert len({row.row_id for row in rows}) == len(rows)
@@ -1175,7 +1246,8 @@ def test_sail_writes_row_tracking_table_of_delta_spark(
     # The update of Delta Spark writes the materialized row tracking columns to the data file.
     delta_jvm_spark.sql(f"UPDATE {table} SET value = 'x' WHERE id = 1")
     delta_jvm_spark.sql(f"INSERT INTO {table} VALUES (4, 'd')")
-    before = _jvm_row_tracking(delta_jvm_spark, path)
+    before = _read_row_tracking(delta_jvm_spark, path)
+    assert _read_row_tracking(spark, path) == before
     high_water_mark = _row_tracking_state(path)["high_water_mark"]
 
     name = _table_name("row_tracking_interop")
@@ -1188,8 +1260,9 @@ def test_sail_writes_row_tracking_table_of_delta_spark(
             Row(id=4, value="d"),
         ]
         spark.sql(f"INSERT INTO {name} VALUES (5, 'e'), (6, 'f')").collect()
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert rows[:4] == before
+        assert _read_row_tracking(spark, path) == rows
         assert sorted(row.row_id for row in rows[4:]) == [high_water_mark + 1, high_water_mark + 2]
 
         spark.sql(f"UPDATE {name} SET value = 'y' WHERE id = 2").collect()
@@ -1200,14 +1273,14 @@ def test_sail_writes_row_tracking_table_of_delta_spark(
         ).collect()
         state = _row_tracking_state(path)
         expected = [(1, "x"), (2, "y"), (4, "d"), (5, "e"), (6, "z"), (7, "g")]
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert [(row.id, row.value) for row in rows] == expected
         assert len({row.row_id for row in rows}) == len(rows)
         assert max(row.row_id for row in rows) <= state["high_water_mark"]
         assert [(row.id, row.value) for row in spark.table(name).orderBy("id").collect()] == expected
 
         delta_jvm_spark.sql(f"INSERT INTO {table} VALUES (8, 'h')")
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert rows[-1].row_id == state["high_water_mark"] + 1
         assert len({row.row_id for row in rows}) == len(rows)
     finally:
@@ -1506,6 +1579,7 @@ def test_row_tracking_optimize_preserves_row_ids_and_commit_versions(spark, tmp_
         before_second = _effective_row_tracking_from_parquet(path)
         assert {k: before_second[k] for k in before_rt} == before_rt
         assert before_second[30][1] == opt_version + 1
+        assert {r.id: (r.row_id, r.row_commit_version) for r in _read_row_tracking(spark, path)} == before_second
 
         metrics2 = spark.sql(opt_sql).first().metrics
         assert metrics2.numFilesRemoved == 2
@@ -1536,6 +1610,10 @@ def test_row_tracking_optimize_with_deletion_vectors_preserves_row_ids(spark, tm
         # Delete row id=2 using a Deletion Vector (keeps original file with DV).
         spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()
         expected_surviving = {k: v for k, v in before_delete.items() if k != 2}
+        assert {r.id: (r.row_id, r.row_commit_version) for r in _read_row_tracking(spark, path)} == expected_surviving
+        assert spark.sql(f"SELECT _metadata.row_id FROM {name} WHERE id >= 3 ORDER BY id").collect() == [
+            (before_delete[key][0],) for key in (3, 4, 5)
+        ]
 
         opt_sql = f"OPTIMIZE {name} ZORDER BY (value, id)" if zorder else f"OPTIMIZE {name}"
         metrics = spark.sql(opt_sql).first().metrics
@@ -1573,7 +1651,7 @@ def test_row_tracking_optimize_delta_spark_interop(spark, delta_jvm_spark: Spark
     # Trigger Delta Spark materialized row tracking + DV before Sail runs OPTIMIZE.
     delta_jvm_spark.sql(f"UPDATE {jvm_table} SET value = 'x' WHERE id = 1")
     delta_jvm_spark.sql(f"DELETE FROM {jvm_table} WHERE id = 2")
-    before = _jvm_row_tracking(delta_jvm_spark, path)
+    before = _read_row_tracking(delta_jvm_spark, path)
 
     name = _table_name(f"row_tracking_opt_interop_{int(zorder)}")
     spark.sql(f"CREATE TABLE {name} USING delta LOCATION '{escape_sql_string_literal(str(path))}'").collect()
@@ -1588,12 +1666,12 @@ def test_row_tracking_optimize_delta_spark_interop(spark, delta_jvm_spark: Spark
         assert state["preserved"][opt_version] == "true"
 
         # Delta Spark must observe identical _metadata.row_id and _metadata.row_commit_version.
-        after = _jvm_row_tracking(delta_jvm_spark, path)
+        after = _read_row_tracking(delta_jvm_spark, path)
         assert after == before
 
         # Delta Spark continues writing after Sail's OPTIMIZE.
         delta_jvm_spark.sql(f"INSERT INTO {jvm_table} VALUES (6, 'f')")
-        after_insert = _jvm_row_tracking(delta_jvm_spark, path)
+        after_insert = _read_row_tracking(delta_jvm_spark, path)
         assert after_insert[:-1] == before
         assert after_insert[-1].row_id == state["high_water_mark"] + 1
     finally:
@@ -1606,9 +1684,10 @@ def test_row_tracking_optimize_delta_spark_interop(spark, delta_jvm_spark: Spark
     [
         ("__sail_operation_type", "__sail_merge_source_metric"),
         ("__sail_merge_source_metric", "__sail_operation_type"),
+        ("_metadata", "_metadata_"),
     ],
 )
-def test_optimize_row_tracking_keeps_materialized_columns_named_like_metrics(
+def test_optimize_row_tracking_keeps_materialized_columns_with_reserved_names(
     spark, tmp_path, clause, row_id, commit_version
 ):
     path = tmp_path / "materialized"
@@ -1624,6 +1703,11 @@ def test_optimize_row_tracking_keeps_materialized_columns_named_like_metrics(
     assert (metrics.numFilesRemoved, metrics.numFilesAdded) == (2, 1)
     assert spark.table(table).orderBy("id").collect() == [(1,), (2,), (3,)]
     assert _effective_row_tracking_from_parquet(path) == original
+    rows = spark.sql(f"SELECT id, _metadata FROM {table} ORDER BY id").collect()
+    assert [(r.id, r["_metadata"].row_id, r["_metadata"].row_commit_version) for r in rows] == [
+        (key, *original[key]) for key in sorted(original)
+    ]
+    assert all(r["_metadata"].file_size > 0 for r in rows)
 
 
 @pytest.mark.parametrize("mapping", ["none", "name", "id"])

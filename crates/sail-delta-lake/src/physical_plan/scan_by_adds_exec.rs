@@ -4,8 +4,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::arrow::array::Int64Array;
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::array::{Array, ArrayRef, Int64Array, Int64Builder, StructArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource};
 use datafusion::execution::SessionStateBuilder;
@@ -35,7 +35,9 @@ use sail_common_datafusion::input_file::{
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use url::Url;
 
-use crate::datasource::file_metadata::metadata_value;
+use crate::datasource::file_metadata::{
+    FileMetadataField, METADATA, metadata_field, metadata_value,
+};
 use crate::datasource::scan::{
     FileScanParams, TableStatsMode, file_scan_projection_for_schema, map_statistics_to_schema,
     sanitize_statistics_for_schema,
@@ -233,7 +235,7 @@ impl ScanByAddsStreamState {
             .cloned()
             .collect::<Vec<_>>();
         if let Some(tracking) = &scan_config.row_tracking_columns {
-            for col_name in [&tracking.row_id, &tracking.commit_version] {
+            for (_, col_name) in tracking.projected(&scan_config.file_metadata) {
                 let mut metadata = std::collections::HashMap::new();
                 match kmode {
                     crate::spec::ColumnMappingMode::Name => {
@@ -241,11 +243,11 @@ impl ScanByAddsStreamState {
                             crate::spec::ColumnMetadataKey::ColumnMappingPhysicalName
                                 .as_ref()
                                 .to_string(),
-                            col_name.clone(),
+                            col_name.to_string(),
                         );
                     }
                     crate::spec::ColumnMappingMode::Id => {
-                        if let Ok(aliases) = serde_json::to_string(&[col_name.as_str()]) {
+                        if let Ok(aliases) = serde_json::to_string(&[col_name]) {
                             metadata.insert(
                                 sail_common_datafusion::schema_evolution::FIELD_ALIASES_METADATA_KEY
                                     .to_string(),
@@ -413,35 +415,8 @@ impl ScanByAddsStreamState {
         scan_metrics: &ScanMetrics,
         context: &Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let effective_file_output_schema: SchemaRef =
-            if let Some(tracking) = &scan_config.row_tracking_columns {
-                let mut fields = file_output_schema
-                    .fields()
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
-                    &tracking.base_row_id,
-                    DataType::Int64,
-                    true,
-                )));
-                fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
-                    &tracking.default_commit_version,
-                    DataType::Int64,
-                    true,
-                )));
-                fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
-                    &tracking.row_index,
-                    DataType::Int64,
-                    false,
-                )));
-                Arc::new(Schema::new_with_metadata(
-                    fields,
-                    file_output_schema.metadata().clone(),
-                ))
-            } else {
-                Arc::clone(file_output_schema)
-            };
+        let effective_file_output_schema =
+            row_tracking_scan_schema(scan_config, file_output_schema);
         let file_projection = file_scan_projection_for_schema(
             snapshot,
             scan_config,
@@ -508,7 +483,7 @@ impl ScanByAddsStreamState {
                     let file = &mut group[i];
                     if file.range.is_some() {
                         file.partition_values[index] = metadata_value(
-                            &scan_config.file_metadata,
+                            scan_config.file_constants(),
                             &file_scan_config.object_store_url,
                             file,
                         )?;
@@ -516,17 +491,27 @@ impl ScanByAddsStreamState {
                 }
             }
         }
-        let (scan_schema, projector) = match input_file_projection {
+        let (scan_schema, target_output_schema, projector) = match input_file_projection {
             Some(projection) => {
+                // Bind expressions to the restored metadata struct. Append input_file_*
+                // fields after the physical inputs used to assemble that struct.
                 let (config, schema, projector) = materialize_input_file_metadata(
                     file_scan_config,
-                    &effective_file_output_schema,
+                    file_output_schema,
                     projection,
                 )?;
                 file_scan_config = config;
-                (schema, Some(projector))
+                let mut fields = effective_file_output_schema.fields().to_vec();
+                fields.extend_from_slice(&schema.fields()[file_output_schema.fields().len()..]);
+                let scan_schema =
+                    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+                (scan_schema, schema, Some(projector))
             }
-            None => (Arc::clone(&effective_file_output_schema), None),
+            None => (
+                effective_file_output_schema,
+                Arc::clone(file_output_schema),
+                None,
+            ),
         };
         scan_metrics
             .lock()
@@ -542,7 +527,7 @@ impl ScanByAddsStreamState {
         let scan_exec = rename_physical_plan(scan_exec, &file_logical_names)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let row_tracking_cols = scan_config.row_tracking_columns.clone();
-        let target_output_schema = Arc::clone(file_output_schema);
+        let metadata = scan_config.file_metadata.clone();
         let output_schema = projector
             .as_ref()
             .map(|projector| Arc::clone(projector.output_schema()))
@@ -551,7 +536,7 @@ impl ScanByAddsStreamState {
         let stream = execute_stream(scan_exec, Arc::clone(context))?.map(move |batch| {
             let batch = restore_logical_record_batch(&batch?, &scan_schema, column_mapping_mode)?;
             let batch = if let Some(tracking) = &row_tracking_cols {
-                materialize_row_tracking_batch(&batch, &target_output_schema, tracking)?
+                materialize_row_tracking_batch(&batch, &target_output_schema, tracking, &metadata)?
             } else {
                 batch
             };
@@ -583,15 +568,49 @@ impl ScanByAddsStreamState {
     }
 }
 
+/// OPTIMIZE projects the materialized columns directly. Queries project a
+/// metadata struct, whose row-dependent children need separate Parquet inputs.
+fn row_tracking_scan_schema(config: &DeltaScanConfig, output: &SchemaRef) -> SchemaRef {
+    let Some(tracking) = &config.row_tracking_columns else {
+        return Arc::clone(output);
+    };
+    let mut fields = output.fields().to_vec();
+    if !config.file_metadata.is_empty() {
+        fields.retain(|field| field.name() != METADATA);
+        if !config.file_constants().is_empty() {
+            fields.push(metadata_field(
+                &tracking.file_constants,
+                config.file_constants(),
+            ));
+        }
+    }
+    for (field, name) in tracking.projected(&config.file_metadata) {
+        if !config.file_metadata.is_empty() {
+            fields.push(Arc::new(Field::new(name, DataType::Int64, true)));
+        }
+        let default = if field == FileMetadataField::RowId {
+            fields.push(Arc::new(Field::new(
+                &tracking.row_index,
+                DataType::Int64,
+                false,
+            )));
+            &tracking.base_row_id
+        } else {
+            &tracking.default_commit_version
+        };
+        fields.push(Arc::new(Field::new(default, DataType::Int64, true)));
+    }
+    Arc::new(Schema::new_with_metadata(fields, output.metadata().clone()))
+}
+
 fn materialize_row_tracking_batch(
     batch: &RecordBatch,
     target_schema: &SchemaRef,
     tracking: &RowTrackingScanColumns,
+    metadata: &[FileMetadataField],
 ) -> Result<RecordBatch> {
-    use datafusion::arrow::array::{Array, Int64Builder};
-
-    fn get_i64<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int64Array> {
-        let idx = batch.schema().index_of(name)?;
+    let get_i64 = |name: &str| -> Result<&Int64Array> {
+        let idx = batch.schema_ref().index_of(name)?;
         batch
             .column(idx)
             .as_any()
@@ -599,60 +618,81 @@ fn materialize_row_tracking_batch(
             .ok_or_else(|| {
                 DataFusionError::Internal(format!("row tracking column '{name}' is not Int64"))
             })
-    }
+    };
 
-    let num_rows = batch.num_rows();
-    let mat_row_ids = get_i64(batch, &tracking.row_id)?;
-    let mat_commit_vers = get_i64(batch, &tracking.commit_version)?;
-    let base_row_ids = get_i64(batch, &tracking.base_row_id)?;
-    let default_commit_vers = get_i64(batch, &tracking.default_commit_version)?;
-    let row_indices = get_i64(batch, &tracking.row_index)?;
-
-    let mut out_row_ids = Int64Builder::with_capacity(num_rows);
-    let mut out_commit_vers = Int64Builder::with_capacity(num_rows);
-
-    for i in 0..num_rows {
-        let row_id = if mat_row_ids.is_valid(i) {
-            mat_row_ids.value(i)
-        } else {
-            if !base_row_ids.is_valid(i) {
+    let row_ids = || -> Result<ArrayRef> {
+        let stored = get_i64(&tracking.row_id)?;
+        let base = get_i64(&tracking.base_row_id)?;
+        let indices = get_i64(&tracking.row_index)?;
+        let mut ids = Int64Builder::with_capacity(batch.num_rows());
+        for i in 0..batch.num_rows() {
+            let value = if stored.is_valid(i) {
+                stored.value(i)
+            } else if base.is_valid(i) {
+                base.value(i).checked_add(indices.value(i)).ok_or_else(|| {
+                    DataFusionError::Execution("Row ID overflow during Delta scan".to_string())
+                })?
+            } else {
                 return Err(DataFusionError::Execution(
                     "Row tracking file is missing baseRowId for non-materialized row".to_string(),
                 ));
-            }
-            base_row_ids
-                .value(i)
-                .checked_add(row_indices.value(i))
-                .ok_or_else(|| {
-                    DataFusionError::Execution("Row ID overflow during OPTIMIZE".to_string())
-                })?
-        };
-        let commit_ver = if mat_commit_vers.is_valid(i) {
-            mat_commit_vers.value(i)
-        } else {
-            if !default_commit_vers.is_valid(i) {
+            };
+            ids.append_value(value);
+        }
+        Ok(Arc::new(ids.finish()))
+    };
+    let commit_versions = || -> Result<ArrayRef> {
+        let stored = get_i64(&tracking.commit_version)?;
+        let defaults = get_i64(&tracking.default_commit_version)?;
+        let mut versions = Int64Builder::with_capacity(batch.num_rows());
+        for i in 0..batch.num_rows() {
+            if stored.is_valid(i) {
+                versions.append_value(stored.value(i));
+            } else if defaults.is_valid(i) {
+                versions.append_value(defaults.value(i));
+            } else {
                 return Err(DataFusionError::Execution(
                     "Row tracking file is missing defaultRowCommitVersion for non-materialized row"
                         .to_string(),
                 ));
             }
-            default_commit_vers.value(i)
-        };
-        out_row_ids.append_value(row_id);
-        out_commit_vers.append_value(commit_ver);
-    }
-
-    let final_row_ids: Arc<dyn Array> = Arc::new(out_row_ids.finish());
-    let final_commit_vers: Arc<dyn Array> = Arc::new(out_commit_vers.finish());
+        }
+        Ok(Arc::new(versions.finish()))
+    };
 
     let mut columns = Vec::with_capacity(target_schema.fields().len());
     for field in target_schema.fields() {
-        if field.name() == &tracking.row_id {
-            columns.push(Arc::clone(&final_row_ids));
-        } else if field.name() == &tracking.commit_version {
-            columns.push(Arc::clone(&final_commit_vers));
+        if !metadata.is_empty() && field.name() == METADATA {
+            let DataType::Struct(children) = field.data_type() else {
+                return internal_err!("Expected a struct for Delta file metadata");
+            };
+            let constants = batch
+                .column_by_name(&tracking.file_constants)
+                .and_then(|array| array.as_any().downcast_ref::<StructArray>());
+            let values = metadata
+                .iter()
+                .map(|child| match child {
+                    FileMetadataField::RowId => row_ids(),
+                    FileMetadataField::RowCommitVersion => commit_versions(),
+                    _ => constants
+                        .and_then(|array| array.column_by_name(child.name()))
+                        .cloned()
+                        .ok_or_else(|| {
+                            DataFusionError::Internal(format!(
+                                "Missing Delta metadata field {}",
+                                child.name()
+                            ))
+                        }),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            columns
+                .push(Arc::new(StructArray::try_new(children.clone(), values, None)?) as ArrayRef);
+        } else if metadata.is_empty() && field.name() == &tracking.row_id {
+            columns.push(row_ids()?);
+        } else if metadata.is_empty() && field.name() == &tracking.commit_version {
+            columns.push(commit_versions()?);
         } else {
-            let idx = batch.schema().index_of(field.name())?;
+            let idx = batch.schema_ref().index_of(field.name())?;
             columns.push(Arc::clone(batch.column(idx)));
         }
     }
