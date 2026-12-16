@@ -755,6 +755,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-lakeformation"
+version = "1.126.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "272abe9c6b6118c160572354173600610855de69739437f5ec1e77627b77f2b8"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand",
+ "http",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-sso"
 version = "1.118.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7010,6 +7035,7 @@ dependencies = [
  "datafusion",
  "datafusion-common",
  "datafusion-expr",
+ "flate2",
  "lazy_static",
  "log",
  "moka",
@@ -7039,10 +7065,13 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-glue",
+ "aws-sdk-lakeformation",
  "regex",
  "sail-catalog",
+ "sail-common",
  "sail-common-datafusion",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -7534,10 +7563,12 @@ dependencies = [
  "futures",
  "half",
  "hashbrown 0.17.2",
+ "hmac",
  "itertools 0.15.0",
  "jiter",
  "lazy_static",
  "log",
+ "md-5",
  "memchr",
  "num",
  "ordered-float 5.5.1",
@@ -7558,6 +7589,8 @@ dependencies = [
  "sail-sql-analyzer",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
+ "sha2",
  "thiserror",
  "tokio",
  "url",

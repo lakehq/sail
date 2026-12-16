@@ -30,7 +30,7 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
-from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 
 @pytest.fixture
@@ -343,6 +343,38 @@ def test_delta_schema_evolution_with_merge_schema(spark, tmp_path):
     pd.testing.assert_frame_equal(
         result_pandas.sort_values("id").reset_index(drop=True), expected_data, check_dtype=False
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("creator", ["sail", "delta-spark"])
+def test_delta_merge_schema_literal_fields_across_files(spark, delta_jvm_spark, tmp_path, creator):
+    path = tmp_path / "table"
+    first, second = (spark, delta_jvm_spark) if creator == "sail" else (delta_jvm_spark, spark)
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    first.sql(f"CREATE TABLE {table} (id INT NOT NULL, s STRUCT<a: INT>) USING DELTA").collect()
+    first.sql("SELECT 1 AS id, named_struct('a', 10) AS s").write.format("delta").mode("append").save(str(path))
+    second.sql("SELECT 2 AS id, named_struct('a', 20, 'b', 30) AS s, 'new' AS extra").write.format("delta").mode(
+        "append"
+    ).option("mergeSchema", "true").save(str(path))
+
+    schema = _latest_delta_schema(path)
+    assert _delta_field(schema, "id")["nullable"] is False
+    assert _delta_field(schema, "extra")["nullable"] is True
+    assert _delta_field(_delta_field(schema, "s")["type"], "b")["nullable"] is True
+    actions = _delta_log_actions(path)
+    assert not any("remove" in action for action in actions)
+    old, new = [pq.ParquetFile(path / a["add"]["path"]).read().to_pylist() for a in actions if "add" in a]
+    assert old == [{"id": 1, "s": {"a": 10}}]
+    assert new == [{"id": 2, "s": {"a": 20, "b": 30}, "extra": "new"}]
+    for engine in (first, second):
+        rows = sorted(engine.read.format("delta").load(str(path)).collect(), key=lambda row: row.id)
+        assert rows == [(1, Row(a=10, b=None), None), (2, Row(a=20, b=30), "new")]
+
+    first.sql(f"UPDATE {table} SET s.b = s.a + 5 WHERE id = 1").collect()  # noqa: S608
+    second.sql(f"UPDATE {table} SET s = NULL WHERE id = 2").collect()  # noqa: S608
+    for engine in (first, second):
+        rows = sorted(engine.read.format("delta").load(str(path)).collect(), key=lambda row: row.id)
+        assert rows == [(1, Row(a=10, b=15), None), (2, None, "new")]
 
 
 def test_delta_schema_enforcement_without_merge_schema(spark, tmp_path):

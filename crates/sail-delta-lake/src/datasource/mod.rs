@@ -14,6 +14,7 @@ pub use sail_common_datafusion::datasource::MERGE_FILE_COLUMN as PATH_COLUMN;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::datasource::file_metadata::FileMetadataField;
 use crate::options::DeltaLogReplayStrategy;
 use crate::snapshot::SnapshotPruningStats;
 use crate::spec::{Add, DeltaError as DeltaTableError, DeltaResult};
@@ -24,6 +25,7 @@ pub const COMMIT_TIMESTAMP_COLUMN: &str = "_commit_timestamp";
 pub mod actions;
 pub(crate) mod deletion_vector;
 pub mod expressions;
+pub(crate) mod file_metadata;
 pub mod pruning;
 pub mod scan;
 pub mod schema;
@@ -226,6 +228,7 @@ impl DeltaScanConfigBuilder {
 
         Ok(DeltaScanConfig {
             file_column_name,
+            file_metadata: vec![],
             row_index_column_name: None,
             hash_partition_files: false,
             wrap_partition_values: self.wrap_partition_values,
@@ -235,6 +238,7 @@ impl DeltaScanConfigBuilder {
             commit_timestamp_column_name,
             delta_log_replay_strategy: self.delta_log_replay_strategy,
             metadata_aggregate: None,
+            row_tracking_columns: None,
         })
     }
 }
@@ -242,6 +246,9 @@ impl DeltaScanConfigBuilder {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 /// Include additional metadata columns during a [`DeltaScan`]
 pub struct DeltaScanConfig {
+    /// Selected children of Spark's hidden file metadata struct.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) file_metadata: Vec<FileMetadataField>,
     /// Include the source path for each record
     pub file_column_name: Option<String>,
     /// Include the file-local row index for each record.
@@ -263,6 +270,102 @@ pub struct DeltaScanConfig {
     pub delta_log_replay_strategy: DeltaLogReplayStrategy,
     /// Emit file-level group values and row-count weights for metadata aggregation.
     pub metadata_aggregate: Option<DeltaMetadataAggregateConfig>,
+    /// Materialize stable row tracking columns during scan.
+    #[serde(default)]
+    pub(crate) row_tracking_columns: Option<RowTrackingScanColumns>,
+}
+
+impl DeltaScanConfig {
+    pub(crate) fn file_constants_name(&self) -> &str {
+        self.row_tracking_columns
+            .as_ref()
+            .map_or(file_metadata::METADATA, |tracking| &tracking.file_constants)
+    }
+
+    /// The scan preserves FileMetadataField::ALL order. Row-dependent fields
+    /// follow the file constants and are assembled after reading Parquet.
+    pub(crate) fn file_constants(&self) -> &[FileMetadataField] {
+        let end = self
+            .file_metadata
+            .partition_point(|field| !field.is_row_tracking());
+        &self.file_metadata[..end]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RowTrackingScanColumns {
+    pub row_id: String,
+    pub commit_version: String,
+    pub base_row_id: String,
+    pub default_commit_version: String,
+    pub row_index: String,
+    pub file_constants: String,
+}
+
+impl RowTrackingScanColumns {
+    pub(crate) fn enabled(snapshot: &DeltaSnapshot) -> bool {
+        snapshot
+            .protocol()
+            .supports_writer_feature(&crate::spec::TableFeature::RowTracking)
+            && snapshot.table_properties().enable_row_tracking()
+            && !snapshot.table_properties().row_tracking_suspended()
+    }
+
+    pub(crate) fn names(snapshot: &DeltaSnapshot) -> datafusion::common::Result<(String, String)> {
+        let props = snapshot.table_properties();
+        let (Some(row_id), Some(commit_version)) = (
+            props.materialized_row_id_column_name(),
+            props.materialized_row_commit_version_column_name(),
+        ) else {
+            return datafusion::common::plan_err!(
+                "Row tracking is enabled but materialized row tracking column names are missing from table properties"
+            );
+        };
+        Ok((row_id.to_string(), commit_version.to_string()))
+    }
+
+    /// OPTIMIZE reads both columns directly. A metadata projection can request either one.
+    pub(crate) fn projected<'a>(
+        &'a self,
+        metadata: &'a [FileMetadataField],
+    ) -> impl Iterator<Item = (FileMetadataField, &'a str)> {
+        [
+            (FileMetadataField::RowId, self.row_id.as_str()),
+            (
+                FileMetadataField::RowCommitVersion,
+                self.commit_version.as_str(),
+            ),
+        ]
+        .into_iter()
+        .filter(move |(field, _)| metadata.is_empty() || metadata.contains(field))
+    }
+
+    pub fn new(snapshot: &DeltaSnapshot, (row_id, commit_version): (String, String)) -> Self {
+        // Scan projection matches physical and logical names. Both namespaces must
+        // keep user data distinct from the file metadata used to compute row IDs.
+        let mode = snapshot.effective_column_mapping_mode();
+        let unique = |base: &str| {
+            let mut name = base.to_string();
+            while name == row_id
+                || name == commit_version
+                || snapshot.schema().fields().iter().any(|field| {
+                    field.name() == &name
+                        || crate::schema::arrow_field_physical_name(field, mode) == name
+                })
+            {
+                name.push('_');
+            }
+            name
+        };
+        Self {
+            base_row_id: unique("__sail_delta_rt_base_row_id"),
+            default_commit_version: unique("__sail_delta_rt_default_commit_version"),
+            row_index: unique("__sail_delta_rt_row_index"),
+            file_constants: unique(file_metadata::METADATA),
+            row_id,
+            commit_version,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -338,6 +338,10 @@ pub enum CommandNode {
         table: ObjectName,
         property: Option<String>,
     },
+    ShowCreateTable {
+        table: ObjectName,
+        as_serde: bool,
+    },
     ShowTables {
         database: Option<ObjectName>,
         pattern: Option<String>,
@@ -390,9 +394,16 @@ pub enum CommandNode {
         #[serde(flatten)]
         definition: TableDefinition,
     },
+    CreateTableLike {
+        table: ObjectName,
+        source: ObjectName,
+        #[serde(flatten)]
+        definition: TableDefinition,
+    },
     CloneTable {
         table: ObjectName,
         source: ObjectName,
+        temporal: Option<Box<TableTemporal>>,
         #[serde(flatten)]
         definition: TableDefinition,
     },
@@ -468,6 +479,7 @@ pub enum CommandNode {
     },
     TruncateTable {
         table: ObjectName,
+        partition: Vec<(Identifier, Option<Expr>)>,
     },
     CreateView {
         view: ObjectName,
@@ -1187,6 +1199,10 @@ pub enum InsertMode {
     },
     Replace {
         condition: Box<ExprWithSource>,
+    },
+    ReplaceUsing {
+        columns: Vec<Identifier>,
+        by_name: bool,
     },
 }
 

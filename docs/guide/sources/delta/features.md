@@ -24,7 +24,7 @@ The Delta protocol defines separate requirements for readers and writers. Older 
 | --------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Table creation and CTAS                       | :white_check_mark: | SQL and the DataFrame writer APIs. The Memory catalog also supports table replacement. See [Table DDL](#table-ddl).                                                                                           |
 | Snapshot reads, append, and full overwrite    | :white_check_mark: | Both partitioned and non-partitioned tables.                                                                                                                                                                  |
-| Conditional overwrite                         | :white_check_mark: | `replaceWhere` and SQL `REPLACE WHERE`.                                                                                                                                                                       |
+| Conditional overwrite                         | :white_check_mark: | Use `replaceWhere` or SQL `REPLACE WHERE` for a predicate. Use `replaceUsing` or SQL `REPLACE USING` to match incoming keys. Omit the `partitionOverwriteMode` option with `replaceUsing`.                    |
 | Partition clauses on INSERT                   | :white_check_mark: | Static, dynamic, and mixed partition assignments.                                                                                                                                                             |
 | Dynamic partition overwrite                   | :white_check_mark: | `overwritePartitions()`, the `partitionOverwriteMode=dynamic` writer option, or SQL `INSERT OVERWRITE` with dynamic partition overwrite enabled. Cannot be combined with `replaceWhere` or `overwriteSchema`. |
 | Partition pruning and file-statistics pruning | :white_check_mark: | Uses partition values and statistics recorded in the log. MERGE can also prune target files using source keys.                                                                                                |
@@ -140,8 +140,8 @@ See the [batch example](./examples#change-data-feed).
 | `DESCRIBE DETAIL`           | :white_check_mark: | Table metadata and current file statistics.                  |
 | `DESCRIBE HISTORY`          | :white_check_mark: | Retained commit information with an optional `LIMIT`.        |
 | `VACUUM FULL`               | :white_check_mark: | FULL-mode file discovery, retention controls, and `DRY RUN`. |
+| `VACUUM LITE`               | :white_check_mark: | Log-based file discovery, retention controls, and `DRY RUN`. |
 | `OPTIMIZE` file compaction  | :white_check_mark: | File compaction with optional partition-column filters.      |
-| `VACUUM LITE`               | :construction:     | —                                                            |
 | `OPTIMIZE FULL` / `ZORDER`  | :construction:     | —                                                            |
 | `RESTORE`                   | :construction:     | —                                                            |
 | Structured Streaming reads  | :construction:     | —                                                            |

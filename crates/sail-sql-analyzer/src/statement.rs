@@ -9,12 +9,14 @@ use sail_common::utils::datetime::{
     MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_SECOND,
     get_system_timezone,
 };
-use sail_sql_parser::ast::expression::{BooleanLiteral, Expr, IntervalExpr, OrderDirection};
+use sail_sql_parser::ast::expression::{
+    AtomExpr, BooleanLiteral, Expr, IntervalExpr, OrderDirection, UnaryOperator,
+};
 use sail_sql_parser::ast::identifier::{Ident, ObjectName};
 use sail_sql_parser::ast::keywords::{Cascade, Overwrite, Restrict};
 use sail_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use sail_sql_parser::ast::operator::{Minus, Plus};
-use sail_sql_parser::ast::query::{IdentList, WhereClause};
+use sail_sql_parser::ast::query::{IdentList, TemporalClause, WhereClause};
 use sail_sql_parser::ast::statement::{
     AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
     AsQueryClause, Assignment, AssignmentList, ClusterBySpec, ColumnAlteration,
@@ -189,6 +191,40 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             }
             delta_table_procedure("vacuum", target, arguments)
         }
+        Statement::Restore {
+            target, temporal, ..
+        } => {
+            let (key, value) = match temporal {
+                TemporalClause::Version { as_of: None, .. }
+                | TemporalClause::Timestamp { as_of: None, .. } => {
+                    return Err(SqlError::invalid(
+                        "RESTORE requires AS OF after VERSION or TIMESTAMP",
+                    ));
+                }
+                TemporalClause::Version { value, .. } => {
+                    // The procedure binder casts its arguments, which could truncate a fractional version.
+                    match &value {
+                        Expr::Atom(AtomExpr::NumberLiteral(number))
+                            if number.suffix.is_none() && number.value.parse::<i64>().is_ok() => {}
+                        Expr::UnaryOperator(UnaryOperator::Minus(_), _) => {
+                            return Err(SqlError::invalid(
+                                "Cannot restore table to negative version",
+                            ));
+                        }
+                        _ => {
+                            return Err(SqlError::invalid(
+                                "RESTORE VERSION AS OF requires an integer literal",
+                            ));
+                        }
+                    }
+                    ("version", from_ast_expression(value)?)
+                }
+                TemporalClause::Timestamp { value, .. } => {
+                    ("timestamp", from_ast_expression(value)?)
+                }
+            };
+            delta_table_procedure(RESTORE_PROCEDURE, target, vec![(key.into(), value)])
+        }
         Statement::ConvertToDelta {
             convert: _,
             to: _,
@@ -362,8 +398,32 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             clauses,
             r#as,
         } => {
+            if like.is_some() && clone.is_some() {
+                return Err(SqlError::invalid(
+                    "CREATE TABLE cannot specify both LIKE and SHALLOW CLONE",
+                ));
+            }
             if like.is_some() {
-                return Err(SqlError::todo("LIKE in CREATE TABLE"));
+                if temporary.is_some() {
+                    return Err(SqlError::invalid(
+                        "CREATE TABLE ... LIKE cannot create a temporary table",
+                    ));
+                }
+                if or_replace.is_some() {
+                    return Err(SqlError::invalid(
+                        "OR REPLACE is not allowed with CREATE TABLE ... LIKE",
+                    ));
+                }
+                if columns.is_some() {
+                    return Err(SqlError::invalid(
+                        "Columns cannot be specified with CREATE TABLE ... LIKE",
+                    ));
+                }
+                if r#as.is_some() {
+                    return Err(SqlError::invalid(
+                        "AS SELECT cannot be specified with CREATE TABLE ... LIKE",
+                    ));
+                }
             }
             if clone.is_some() && temporary.is_some() {
                 return Err(SqlError::invalid(
@@ -380,15 +440,48 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 clauses: clauses.try_into()?,
                 query: r#as,
             };
+            if let Some((_, source)) = like {
+                if definition.external {
+                    return Err(SqlError::invalid(
+                        "EXTERNAL is not allowed with CREATE TABLE ... LIKE",
+                    ));
+                }
+                if definition.clauses.options.is_some() {
+                    return Err(SqlError::invalid(
+                        "OPTIONS is not allowed with CREATE TABLE ... LIKE",
+                    ));
+                }
+                if definition.clauses.comment.is_some() {
+                    return Err(SqlError::invalid(
+                        "COMMENT is not allowed with CREATE TABLE ... LIKE",
+                    ));
+                }
+                let node = spec::CommandNode::CreateTableLike {
+                    table: from_ast_object_name(name)?,
+                    source: from_ast_object_name(source)?,
+                    definition: from_ast_table_definition(definition)?.0,
+                };
+                return Ok(spec::Plan::Command(spec::CommandPlan::new(node)));
+            }
+
             let table = from_ast_object_name(name)?;
             let (definition, query) = from_ast_table_definition(definition)?;
-            let node = if let Some((_, _, source)) = clone {
+            let node = if let Some(sail_sql_parser::ast::statement::CloneTableClause {
+                source,
+                temporal,
+                ..
+            }) = clone
+            {
                 if query.is_some() {
                     return Err(SqlError::invalid("SHALLOW CLONE cannot have AS SELECT"));
                 }
+                let temporal = temporal
+                    .map(|temporal| crate::query::from_ast_temporal(*temporal).map(Box::new))
+                    .transpose()?;
                 spec::CommandNode::CloneTable {
                     table,
                     source: from_ast_object_name(source)?,
+                    temporal,
                     definition,
                 }
             } else if let Some(query) = query {
@@ -425,13 +518,22 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             let table = from_ast_object_name(name)?;
             let (definition, query) = from_ast_table_definition(definition)?;
-            let node = if let Some((_, _, source)) = clone {
+            let node = if let Some(sail_sql_parser::ast::statement::CloneTableClause {
+                source,
+                temporal,
+                ..
+            }) = clone
+            {
                 if query.is_some() {
                     return Err(SqlError::invalid("SHALLOW CLONE cannot have AS SELECT"));
                 }
+                let temporal = temporal
+                    .map(|temporal| crate::query::from_ast_temporal(*temporal).map(Box::new))
+                    .transpose()?;
                 spec::CommandNode::CloneTable {
                     table,
                     source: from_ast_object_name(source)?,
+                    temporal,
                     definition,
                 }
             } else if let Some(query) = query {
@@ -486,9 +588,23 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             truncate: _,
             table: _,
             name,
+            partition,
         } => {
+            let partition = partition
+                .map(from_ast_partition)
+                .transpose()?
+                .unwrap_or_default();
+            for (col, val) in &partition {
+                if val.is_none() {
+                    return Err(SqlError::invalid(format!(
+                        "TRUNCATE TABLE PARTITION requires a value for partition column `{}`",
+                        col.as_ref()
+                    )));
+                }
+            }
             let node = spec::CommandNode::TruncateTable {
                 table: from_ast_object_name(name)?,
+                partition,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -533,7 +649,19 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let node = spec::CommandNode::ShowTableExtended { database, pattern };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
-        Statement::ShowCreateTable { .. } => Err(SqlError::todo("SHOW CREATE TABLE")),
+        Statement::ShowCreateTable {
+            show: _,
+            create: _,
+            table: _,
+            name,
+            as_serde,
+        } => {
+            let node = spec::CommandNode::ShowCreateTable {
+                table: from_ast_object_name(name)?,
+                as_serde: as_serde.is_some(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::ShowColumns {
             show: _,
             columns: _,
@@ -868,6 +996,26 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 file_format,
                 row_format,
                 options,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::InsertIntoReplaceUsing {
+            with,
+            name,
+            by_name,
+            columns,
+            query,
+            ..
+        } => {
+            let node = spec::CommandNode::InsertInto {
+                input: Box::new(from_ast_with_clause(from_ast_query(query)?, with)?),
+                table: from_ast_object_name(name)?,
+                mode: spec::InsertMode::ReplaceUsing {
+                    columns: from_ast_identifier_list(columns)?,
+                    by_name: by_name.is_some(),
+                },
+                partition: vec![],
+                if_not_exists: false,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -2995,6 +3143,20 @@ fn lakehouse_string(value: String) -> spec::Expr {
     spec::Expr::Literal(spec::Literal::Utf8 { value: Some(value) })
 }
 
+const DELTA_FORMAT: &str = "delta";
+const RESTORE_PROCEDURE: &str = "restore";
+
+// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaAnalysis.scala#L527-L533
+pub fn omit_schema_on_empty_result(command: &spec::CommandPlan) -> bool {
+    match &command.node {
+        spec::CommandNode::WithRelations { root, .. } => omit_schema_on_empty_result(root),
+        spec::CommandNode::CallTableProcedure {
+            format, procedure, ..
+        } => format == DELTA_FORMAT && procedure == RESTORE_PROCEDURE,
+        _ => false,
+    }
+}
+
 fn delta_table_procedure(
     procedure: &str,
     target: Either<
@@ -3009,7 +3171,7 @@ fn delta_table_procedure(
     };
     Ok(spec::Plan::Command(spec::CommandPlan::new(
         spec::CommandNode::CallTableProcedure {
-            format: "delta".to_string(),
+            format: DELTA_FORMAT.to_string(),
             procedure: procedure.to_string(),
             target,
             arguments,

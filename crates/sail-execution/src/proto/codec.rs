@@ -262,6 +262,7 @@ use sail_function::scalar::math::uniform::Uniform;
 use sail_function::scalar::math::utils::partition_random::PartitionSeed;
 use sail_function::scalar::misc::aes::{AESDecrypt, AESEncrypt, TryAESDecrypt, TryAESEncrypt};
 use sail_function::scalar::misc::hll_sketch::{HllSketchEstimate, HllUnion};
+use sail_function::scalar::misc::hmac::Hmac;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use sail_function::scalar::misc::theta_sketch::{
@@ -334,7 +335,7 @@ use sail_iceberg::physical_plan::{
     IcebergEqualityDeleteWriterExec, IcebergFileTasksExec, IcebergManifestScanExec,
     IcebergMergeMetadataExec, IcebergMetadataRelationExec, IcebergMetadataScanExec,
     IcebergPartitionTransformExpr, IcebergProcedureExec, IcebergRewriteExec,
-    IcebergScanByDataFilesExec, IcebergWriterExec,
+    IcebergScanByDataFilesExec, IcebergWriterExec, IcebergZOrderExpr,
 };
 use sail_iceberg::spec::Transform as IcebergTransform;
 use sail_iceberg::{IcebergWriteContext, IcebergWriterExecOptions, SnapshotUpdateKind};
@@ -391,7 +392,8 @@ use crate::plan::r#gen::extended_window_udf::UdwfKind;
 use crate::plan::r#gen::{
     CastColumnExprNode, ExtendedAggregateUdf, ExtendedPhysicalExprNode, ExtendedPhysicalPlanNode,
     ExtendedScalarUdf, ExtendedStreamUdf, ExtendedWindowUdf, HilbertColumnPath, HilbertKeyExprNode,
-    IcebergPartitionTransformExprNode, LambdaExprNode, LambdaVariableExprNode,
+    IcebergPartitionTransformExprNode, LambdaExprNode, LambdaVariableExprNode, ZOrderColumnPath,
+    ZOrderKeyExprNode,
 };
 use crate::plan::{StageInputExec, r#gen};
 use crate::proto::converter::MAX_EMPTY_GROUPING_SETS;
@@ -1413,12 +1415,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .transpose()
                     .map_err(|_| plan_datafusion_err!("invalid limit for DeltaScanByAddsExec"))?;
                 let pushdown_filter = if let Some(pred_bytes) = pushdown_filter {
+                    let filter_schema =
+                        Self::delta_pushdown_filter_schema(&table_schema, &scan_config);
                     let predicate = try_decode_physical_expr_with_converter(
                         ctx,
                         self,
                         proto_converter,
                         &pred_bytes,
-                        &output_schema,
+                        filter_schema.as_ref(),
                     )?;
                     Some(predicate)
                 } else {
@@ -5102,6 +5106,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_xxhash64" | "xxhash64" => Ok(Arc::new(ScalarUDF::from(SparkXxhash64::new()))),
             "hll_sketch_estimate" => Ok(Arc::new(ScalarUDF::from(HllSketchEstimate::new()))),
             "hll_union" => Ok(Arc::new(ScalarUDF::from(HllUnion::new()))),
+            "hmac" => Ok(Arc::new(ScalarUDF::from(Hmac::new()))),
             "input_file_block_length" => {
                 Ok(Arc::new(ScalarUDF::from(InputFileBlockLengthFunc::new())))
             }
@@ -5372,6 +5377,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<TryToBinary>()
             || node_inner.is::<HllSketchEstimate>()
             || node_inner.is::<HllUnion>()
+            || node_inner.is::<Hmac>()
             || node_inner.is::<InputFileBlockLengthFunc>()
             || node_inner.is::<InputFileBlockStartFunc>()
             || node_inner.is::<InputFileNameFunc>()
@@ -6168,6 +6174,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 })?;
                 Ok(Arc::new(LambdaVariable::new(index, field)))
             }
+            ExprKind::IcebergZorder(node) => Ok(Arc::new(IcebergZOrderExpr::try_new(
+                inputs.to_vec(),
+                node.var_length,
+                node.max_output_size,
+            )?)),
             ExprKind::IcebergPartitionTransform(node) => {
                 if inputs.len() != 1 {
                     return plan_err!(
@@ -6211,6 +6222,32 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     )?,
                 ))
             }
+            ExprKind::ZorderKey(node) => {
+                if !inputs.is_empty() {
+                    return plan_err!("ZOrderKeyExpr has no inputs, got {}", inputs.len());
+                }
+                let mut column_paths = Vec::with_capacity(node.column_paths.len());
+                let mut string_boundaries = Vec::with_capacity(node.column_paths.len());
+                let mut coord_bounds = Vec::with_capacity(node.column_paths.len());
+                for p in node.column_paths {
+                    column_paths.push(p.segments);
+                    string_boundaries.push(p.string_boundaries);
+                    coord_bounds.push(match (p.min_bound, p.max_bound) {
+                        (Some(lo), Some(hi)) => Some((
+                            (i128::from(p.min_bound_high) << 64) | i128::from(lo),
+                            (i128::from(p.max_bound_high) << 64) | i128::from(hi),
+                        )),
+                        _ => None,
+                    });
+                }
+                Ok(Arc::new(
+                    sail_delta_lake::clustering::zorder::ZOrderKeyExpr::try_new_with_stats(
+                        column_paths,
+                        string_boundaries,
+                        coord_bounds,
+                    )?,
+                ))
+            }
             other => plan_err!("Unsupported physical expr node: {other:?}"),
         }
     }
@@ -6244,6 +6281,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })?;
             let field = try_encode_field_ref(var.field())?;
             ExprKind::LambdaVariable(LambdaVariableExprNode { index, field })
+        } else if let Some(expr) = node.downcast_ref::<IcebergZOrderExpr>() {
+            ExprKind::IcebergZorder(r#gen::IcebergZOrderExprNode {
+                var_length: expr.var_length(),
+                max_output_size: expr.max_output_size(),
+            })
         } else if let Some(transform) = node.downcast_ref::<IcebergPartitionTransformExpr>() {
             if transform.transform() == IcebergTransform::Unknown {
                 return plan_err!("cannot encode unknown Iceberg partition transform");
@@ -6262,6 +6304,25 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .map(|(segments, string_boundaries)| HilbertColumnPath {
                         segments: segments.clone(),
                         string_boundaries: string_boundaries.clone(),
+                    })
+                    .collect(),
+            })
+        } else if let Some(zorder) =
+            node.downcast_ref::<sail_delta_lake::clustering::zorder::ZOrderKeyExpr>()
+        {
+            ExprKind::ZorderKey(ZOrderKeyExprNode {
+                column_paths: zorder
+                    .column_paths()
+                    .iter()
+                    .zip(zorder.string_boundaries().iter())
+                    .zip(zorder.coord_bounds().iter())
+                    .map(|((segments, string_boundaries), bounds)| ZOrderColumnPath {
+                        segments: segments.clone(),
+                        string_boundaries: string_boundaries.clone(),
+                        min_bound: bounds.map(|(lo, _)| lo as u64),
+                        max_bound: bounds.map(|(_, hi)| hi as u64),
+                        min_bound_high: bounds.map_or(0, |(lo, _)| (lo >> 64) as i64),
+                        max_bound_high: bounds.map_or(0, |(_, hi)| (hi >> 64) as i64),
                     })
                     .collect(),
             })
@@ -7086,6 +7147,34 @@ impl RemoteExecutionCodec {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(projection)
+    }
+
+    fn delta_pushdown_filter_schema<'a>(
+        table_schema: &'a Schema,
+        scan_config: &'a sail_delta_lake::datasource::DeltaScanConfig,
+    ) -> std::borrow::Cow<'a, Schema> {
+        let base = scan_config.schema.as_deref().unwrap_or(table_schema);
+        if scan_config.file_column_name.is_none()
+            && scan_config.commit_version_column_name.is_none()
+            && scan_config.commit_timestamp_column_name.is_none()
+            && scan_config.row_index_column_name.is_none()
+        {
+            return std::borrow::Cow::Borrowed(base);
+        }
+        let mut fields = base.fields().to_vec();
+        if let Some(name) = &scan_config.file_column_name {
+            fields.push(Arc::new(Field::new(name, DataType::Utf8, true)));
+        }
+        if let Some(name) = &scan_config.commit_version_column_name {
+            fields.push(Arc::new(Field::new(name, DataType::Int64, true)));
+        }
+        if let Some(name) = &scan_config.commit_timestamp_column_name {
+            fields.push(Arc::new(Field::new(name, DataType::Int64, true)));
+        }
+        if let Some(name) = &scan_config.row_index_column_name {
+            fields.push(Arc::new(Field::new(name, DataType::Int64, false)));
+        }
+        std::borrow::Cow::Owned(Schema::new(fields))
     }
 
     fn try_decode_physical_projection_exprs(
@@ -8585,6 +8674,7 @@ mod tests {
             optimized_partitions: 0,
             num_bins: 4,
             parallelism: 2,
+            zorder_columns: vec![],
             clustering_columns: vec!["id".to_string()],
         };
         let maintenance = DeltaMaintenanceExec::try_new(call.clone(), Default::default(), None)?
@@ -8620,6 +8710,361 @@ mod tests {
         assert_eq!(scan.version(), 42);
         assert_eq!(scan.properties().output_partitioning().partition_count(), 4);
         assert_eq!(scan.benefits_from_input_partitioning(), vec![false]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_delta_scan_by_adds_preserves_metadata_and_row_tracking() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let table_url = Url::parse("file:///tmp/delta-row-tracking")
+            .map_err(|e| plan_datafusion_err!("invalid test table URL: {e}"))?;
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("value", DataType::Utf8, true),
+        ]));
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new(
+                "_metadata",
+                DataType::Struct(
+                    vec![
+                        Field::new("file_path", DataType::Utf8, false),
+                        Field::new("file_block_start", DataType::Int64, false),
+                        Field::new("row_id", DataType::Int64, false),
+                        Field::new("row_commit_version", DataType::Int64, false),
+                    ]
+                    .into(),
+                ),
+                false,
+            ),
+        ]));
+        let config_json = serde_json::json!({
+            "file_metadata": ["Path", "BlockStart", "RowId", "RowCommitVersion"],
+            "file_column_name": null,
+            "row_index_column_name": null,
+            "hash_partition_files": false,
+            "wrap_partition_values": true,
+            "enable_parquet_pushdown": true,
+            "schema": null,
+            "commit_version_column_name": null,
+            "commit_timestamp_column_name": null,
+            "delta_log_replay_strategy": "auto",
+            "metadata_aggregate": null,
+            "row_tracking_columns": {
+                "row_id": "_row-id-col-abc",
+                "commit_version": "_row-commit-version-col-def",
+                "base_row_id": "__sail_delta_rt_base_row_id",
+                "default_commit_version": "__sail_delta_rt_default_commit_version",
+                "row_index": "__sail_delta_rt_row_index",
+                "file_constants": "_metadata"
+            }
+        });
+        let scan_config: sail_delta_lake::datasource::DeltaScanConfig =
+            serde_json::from_value(config_json)
+                .map_err(|e| plan_datafusion_err!("failed to construct DeltaScanConfig: {e}"))?;
+        let expected_config_json = serde_json::to_value(&scan_config).map_err(|e| {
+            plan_datafusion_err!("failed to serialize expected DeltaScanConfig: {e}")
+        })?;
+
+        let plan = Arc::new(DeltaScanByAddsExec::new(
+            input,
+            table_url.clone(),
+            "table-rt".to_string(),
+            7,
+            table_schema,
+            output_schema.clone(),
+            scan_config,
+            Some(vec![0, 2]),
+            Some(10),
+            None,
+            None,
+        ));
+
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let scan = decoded
+            .downcast_ref::<DeltaScanByAddsExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not DeltaScanByAddsExec"))?;
+
+        assert_eq!(scan.table_url(), &table_url);
+        assert_eq!(scan.table_id(), "table-rt");
+        assert_eq!(scan.version(), 7);
+        assert_eq!(scan.output_schema(), &output_schema);
+        assert_eq!(scan.projection(), Some([0, 2].as_slice()));
+        assert_eq!(scan.limit(), Some(10));
+        let actual_config_json = serde_json::to_value(scan.scan_config()).map_err(|e| {
+            plan_datafusion_err!("failed to serialize decoded DeltaScanConfig: {e}")
+        })?;
+        assert_eq!(actual_config_json, expected_config_json);
+        assert_eq!(
+            actual_config_json["file_metadata"],
+            serde_json::json!(["Path", "BlockStart", "RowId", "RowCommitVersion"])
+        );
+        assert_eq!(
+            actual_config_json["row_tracking_columns"]["row_id"],
+            serde_json::json!("_row-id-col-abc")
+        );
+        assert_eq!(
+            actual_config_json["row_tracking_columns"]["commit_version"],
+            serde_json::json!("_row-commit-version-col-def")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_delta_scan_by_adds_pushdown_filter_uses_table_schema() -> Result<()> {
+        use datafusion::physical_expr::expressions::{InListExpr, Literal};
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let table_url = Url::parse("file:///tmp/delta-pushdown")
+            .map_err(|e| plan_datafusion_err!("invalid test table URL: {e}"))?;
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("grp", DataType::Int64, true),
+            Field::new("val", DataType::Utf8, true),
+        ]));
+        let metadata_field = Field::new(
+            "_metadata",
+            DataType::Struct(
+                vec![
+                    Field::new("row_id", DataType::Int64, false),
+                    Field::new("row_commit_version", DataType::Int64, false),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        let utf8_literals = |values: &[&str]| -> Vec<Arc<dyn PhysicalExpr>> {
+            values
+                .iter()
+                .map(|value| {
+                    Arc::new(Literal::new(ScalarValue::Utf8(Some((*value).to_string()))))
+                        as Arc<dyn PhysicalExpr>
+                })
+                .collect()
+        };
+        let i64_literals = |values: &[i64]| -> Vec<Arc<dyn PhysicalExpr>> {
+            values
+                .iter()
+                .map(|value| {
+                    Arc::new(Literal::new(ScalarValue::Int64(Some(*value))))
+                        as Arc<dyn PhysicalExpr>
+                })
+                .collect()
+        };
+
+        let codec = RemoteExecutionCodec;
+
+        // 1. Filter column index exceeds narrowed output_schema length, with input_file_projection
+        //    still bound to output_schema.
+        let narrowed_output_schema = Arc::new(Schema::new(vec![
+            Field::new("val", DataType::Utf8, true),
+            metadata_field.clone(),
+        ]));
+        let val_in_filter: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
+            Arc::new(Column::new("val", 2)),
+            utf8_literals(&["a", "b", "c", "d"]),
+            false,
+            table_schema.as_ref(),
+        )?);
+        let input_file_projection = ProjectionExprs::new(vec![
+            ProjectionExpr::new(Arc::new(Column::new("_metadata", 1)), "_metadata"),
+            ProjectionExpr::new(Arc::new(Column::new("val", 0)), "val"),
+        ]);
+        let plan = Arc::new(
+            DeltaScanByAddsExec::new(
+                Arc::clone(&input),
+                table_url.clone(),
+                "table-pd-1".to_string(),
+                1,
+                Arc::clone(&table_schema),
+                Arc::clone(&narrowed_output_schema),
+                sail_delta_lake::datasource::DeltaScanConfig::default(),
+                Some(vec![2, 3]),
+                None,
+                Some(Arc::clone(&val_in_filter)),
+                None,
+            )
+            .with_input_file_projection(Some(input_file_projection.clone()))?,
+        );
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let scan = decoded
+            .downcast_ref::<DeltaScanByAddsExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not DeltaScanByAddsExec"))?;
+        let decoded_filter = scan
+            .pushdown_filter()
+            .ok_or_else(|| plan_datafusion_err!("expected pushdown_filter"))?;
+        assert!(decoded_filter.eq(&val_in_filter));
+        let in_list = decoded_filter
+            .downcast_ref::<InListExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected InListExpr"))?;
+        let col = in_list
+            .expr()
+            .downcast_ref::<Column>()
+            .ok_or_else(|| plan_datafusion_err!("expected Column"))?;
+        assert_eq!(col.name(), "val");
+        assert_eq!(col.index(), 2);
+        assert!(!in_list.negated());
+        assert_eq!(in_list.list().len(), 4);
+        assert_eq!(scan.scan_output_schema(), &narrowed_output_schema);
+        let decoded_proj = scan
+            .input_file_projection()
+            .ok_or_else(|| plan_datafusion_err!("expected input_file_projection"))?;
+        assert_eq!(decoded_proj.iter().count(), 2);
+        assert_eq!(
+            scan.output_schema()
+                .fields()
+                .iter()
+                .map(|f| f.name())
+                .collect::<Vec<_>>(),
+            vec!["_metadata", "val"]
+        );
+
+        // 2. Filter column index collides in-bounds with a different output_schema column type
+        //    (index 2 = _metadata Struct for physical column name, index 1 = val Utf8 for grp Int64).
+        let reordered_output_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("val", DataType::Utf8, true),
+            metadata_field.clone(),
+        ]));
+        let phys_val_not_in_filter: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
+            Arc::new(Column::new("col-val-phys", 2)),
+            utf8_literals(&["w", "x", "y", "z"]),
+            true,
+            table_schema.as_ref(),
+        )?);
+        let grp_in_filter: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
+            Arc::new(Column::new("grp", 1)),
+            i64_literals(&[10, 20, 30, 40]),
+            false,
+            table_schema.as_ref(),
+        )?);
+        for (filter, expected_name, expected_index, expected_negated) in [
+            (phys_val_not_in_filter, "col-val-phys", 2, true),
+            (grp_in_filter, "grp", 1, false),
+        ] {
+            let plan = Arc::new(DeltaScanByAddsExec::new(
+                Arc::clone(&input),
+                table_url.clone(),
+                "table-pd-2".to_string(),
+                2,
+                Arc::clone(&table_schema),
+                Arc::clone(&reordered_output_schema),
+                sail_delta_lake::datasource::DeltaScanConfig::default(),
+                Some(vec![0, 2, 3]),
+                None,
+                Some(Arc::clone(&filter)),
+                None,
+            ));
+            let bytes = try_encode_physical_plan(&codec, plan)?;
+            let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            let scan = decoded
+                .downcast_ref::<DeltaScanByAddsExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not DeltaScanByAddsExec"))?;
+            let decoded_filter = scan
+                .pushdown_filter()
+                .ok_or_else(|| plan_datafusion_err!("expected pushdown_filter"))?;
+            assert!(decoded_filter.eq(&filter));
+            let in_list = decoded_filter
+                .downcast_ref::<InListExpr>()
+                .ok_or_else(|| plan_datafusion_err!("expected InListExpr"))?;
+            let col = in_list
+                .expr()
+                .downcast_ref::<Column>()
+                .ok_or_else(|| plan_datafusion_err!("expected Column"))?;
+            assert_eq!(col.name(), expected_name);
+            assert_eq!(col.index(), expected_index);
+            assert_eq!(in_list.negated(), expected_negated);
+        }
+
+        // 3. Reordered scan_config.schema (e.g. catalog/explicit read schema differing from snapshot
+        //    column order) binds pushdown_filter against scan_config.schema indices.
+        let requested_schema = Arc::new(Schema::new(vec![
+            Field::new("val", DataType::Utf8, true),
+            Field::new("grp", DataType::Int64, true),
+            Field::new("id", DataType::Int64, true),
+        ]));
+        let id_only_output_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            metadata_field,
+        ]));
+        let requested_val_filter: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
+            Arc::new(Column::new("val", 0)),
+            utf8_literals(&["a", "b", "c", "d"]),
+            false,
+            requested_schema.as_ref(),
+        )?);
+        let mut requested_scan_config = sail_delta_lake::datasource::DeltaScanConfig::default();
+        requested_scan_config.schema = Some(Arc::clone(&requested_schema));
+        let plan = Arc::new(DeltaScanByAddsExec::new(
+            Arc::clone(&input),
+            table_url.clone(),
+            "table-pd-3".to_string(),
+            3,
+            Arc::clone(&table_schema),
+            id_only_output_schema,
+            requested_scan_config,
+            Some(vec![2, 3]),
+            None,
+            Some(Arc::clone(&requested_val_filter)),
+            None,
+        ));
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let scan = decoded
+            .downcast_ref::<DeltaScanByAddsExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not DeltaScanByAddsExec"))?;
+        let decoded_filter = scan
+            .pushdown_filter()
+            .ok_or_else(|| plan_datafusion_err!("expected pushdown_filter"))?;
+        assert!(decoded_filter.eq(&requested_val_filter));
+        let in_list = decoded_filter
+            .downcast_ref::<InListExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected InListExpr"))?;
+        let col = in_list
+            .expr()
+            .downcast_ref::<Column>()
+            .ok_or_else(|| plan_datafusion_err!("expected Column"))?;
+        assert_eq!(col.name(), "val");
+        assert_eq!(col.index(), 0);
+
+        // 4. Virtual file/row-index columns configured (e.g. DV delete scan) still decode
+        //    pushdown_filter against table_schema indices.
+        let dv_output_schema = Arc::new(Schema::new(vec![
+            Field::new("val", DataType::Utf8, true),
+            Field::new("__sail_file_path", DataType::Utf8, true),
+            Field::new("__sail_merge_row_index", DataType::Int64, false),
+        ]));
+        let mut dv_scan_config = sail_delta_lake::datasource::DeltaScanConfig::default();
+        dv_scan_config.file_column_name = Some("__sail_file_path".to_string());
+        dv_scan_config.row_index_column_name = Some("__sail_merge_row_index".to_string());
+        let plan = Arc::new(DeltaScanByAddsExec::new(
+            input,
+            table_url,
+            "table-pd-4".to_string(),
+            4,
+            table_schema,
+            dv_output_schema,
+            dv_scan_config,
+            Some(vec![2, 3, 4]),
+            None,
+            Some(Arc::clone(&val_in_filter)),
+            None,
+        ));
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let scan = decoded
+            .downcast_ref::<DeltaScanByAddsExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not DeltaScanByAddsExec"))?;
+        let decoded_filter = scan
+            .pushdown_filter()
+            .ok_or_else(|| plan_datafusion_err!("expected pushdown_filter"))?;
+        assert!(decoded_filter.eq(&val_in_filter));
         Ok(())
     }
 
@@ -10265,6 +10710,114 @@ mod tests {
     }
 
     #[test]
+    fn test_round_trip_zorder_key_expr() -> Result<()> {
+        let column_paths = vec![
+            vec!["amount".to_string()],
+            vec!["a".to_string()],
+            vec!["nested".to_string(), "x".to_string()],
+        ];
+        let string_boundaries = vec![
+            vec![],
+            vec!["customer0001".to_string(), "customer9999".to_string()],
+            vec![],
+        ];
+        let coord_bounds = vec![
+            Some((-10_i128.pow(37), 10_i128.pow(37) + 1)),
+            Some((10, 1000)),
+            None,
+        ];
+        let expression = Arc::new(
+            sail_delta_lake::clustering::zorder::ZOrderKeyExpr::try_new_with_stats(
+                column_paths.clone(),
+                string_boundaries.clone(),
+                coord_bounds.clone(),
+            )?,
+        ) as Arc<dyn PhysicalExpr>;
+        let context = UnusedPhysicalExprCodecContext;
+        let encode_context = PhysicalExprEncodeCtx::new(&context);
+        let mut buf = Vec::new();
+        RemoteExecutionCodec.try_encode_expr(&expression, &mut buf, &encode_context)?;
+        let schema = Schema::empty();
+        let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
+        let decoded = RemoteExecutionCodec.try_decode_expr(&buf, &[], &decode_context)?;
+        let decoded_zorder = decoded
+            .downcast_ref::<sail_delta_lake::clustering::zorder::ZOrderKeyExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected ZOrderKeyExpr after decode"))?;
+        assert_eq!(decoded_zorder.column_paths(), column_paths.as_slice());
+        assert_eq!(
+            decoded_zorder.string_boundaries(),
+            string_boundaries.as_slice()
+        );
+        assert_eq!(decoded_zorder.coord_bounds(), coord_bounds.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_iceberg_zorder_expr() -> Result<()> {
+        use datafusion::physical_expr::PhysicalSortExpr;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let inputs: Vec<Arc<dyn PhysicalExpr>> =
+            vec![Arc::new(Column::new("x", 0)), Arc::new(Column::new("s", 1))];
+        let expr =
+            Arc::new(IcebergZOrderExpr::try_new(inputs.clone(), 4, 12)?) as Arc<dyn PhysicalExpr>;
+
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(
+            [PhysicalSortExpr::new_default(Arc::clone(&expr))].into(),
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+        ));
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded_plan = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let sort = decoded_plan
+            .downcast_ref::<SortExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected SortExec after decode"))?;
+        let decoded = sort.expr()[0]
+            .expr
+            .downcast_ref::<IcebergZOrderExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected IcebergZOrderExpr after decode"))?;
+        assert_eq!(decoded.var_length(), 4);
+        assert_eq!(decoded.max_output_size(), 12);
+        assert_eq!(decoded.children().len(), 2);
+        assert_eq!(decoded.to_string(), expr.to_string());
+
+        let context = UnusedPhysicalExprCodecContext;
+        let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
+        let encode_context = PhysicalExprEncodeCtx::new(&context);
+        let mut expr_buf = Vec::new();
+        codec.try_encode_expr(&expr, &mut expr_buf, &encode_context)?;
+        assert!(
+            codec
+                .try_decode_expr(&expr_buf, &[], &decode_context)
+                .is_err()
+        );
+
+        for (var_length, max_output_size) in [(0, 12), (4, 0)] {
+            let invalid = r#gen::ExtendedPhysicalExprNode {
+                expr_kind: Some(r#gen::extended_physical_expr_node::ExprKind::IcebergZorder(
+                    r#gen::IcebergZOrderExprNode {
+                        var_length,
+                        max_output_size,
+                    },
+                )),
+            };
+            let invalid_buf = invalid.encode_to_vec();
+            assert!(
+                codec
+                    .try_decode_expr(&invalid_buf, &inputs, &decode_context)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_round_trip_spark_variant_explode_helper_udf() -> Result<()> {
         let decoded = round_trip_udf(ScalarUDF::from(VariantExplodeUdf::new()))?;
 
@@ -10341,6 +10894,14 @@ mod tests {
         let decoded = round_trip_udf(ScalarUDF::from(CorrelationCast::new()))?;
         downcast_udf::<CorrelationCast>(&decoded, "CorrelationCast")?;
         assert_eq!(decoded.name(), "correlation_cast");
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_hmac_udf() -> Result<()> {
+        let decoded = round_trip_udf(ScalarUDF::from(Hmac::new()))?;
+        downcast_udf::<Hmac>(&decoded, "Hmac")?;
+        assert_eq!(decoded.name(), "hmac");
         Ok(())
     }
 

@@ -110,9 +110,31 @@ pub fn build_data_source_options(name: &str, kind: &str) -> Result<(), Box<dyn s
 
     let read_tokens = generate_data_source_options(name, OptionScope::Read, &entries)?;
     let write_tokens = generate_data_source_options(name, OptionScope::Write, &entries)?;
+    let is_table_option = format_ident!("is_{kind}_table_option");
+    let conditions: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.supported)
+        .flat_map(|entry| &entry.origins)
+        .filter_map(|origin| match origin {
+            OptionOrigin::TableProperty {
+                keys,
+                case_sensitive,
+                ..
+            } => Some(build_key_condition(keys, *case_sensitive)),
+            _ => None,
+        })
+        .collect();
+    let table_option = (!conditions.is_empty()).then(|| {
+        quote! {
+            pub fn #is_table_option(key: &str) -> bool {
+                #(#conditions)||*
+            }
+        }
+    });
     let tokens = quote! {
         #read_tokens
         #write_tokens
+        #table_option
     };
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR")?).join("options");

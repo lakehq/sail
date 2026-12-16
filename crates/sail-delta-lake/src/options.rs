@@ -29,20 +29,28 @@ const REPLACE_WHERE_CHECK_CONFIG: &str =
 pub(crate) fn session_replace_where_constraint_check(
     config: &SessionConfig,
 ) -> datafusion_common::Result<bool> {
+    session_bool(config, REPLACE_WHERE_CHECK_CONFIG, true)
+}
+
+pub(crate) fn session_bool(
+    config: &SessionConfig,
+    key: &str,
+    default: bool,
+) -> datafusion_common::Result<bool> {
     let value = match config.get_extension::<SessionConfigService>() {
-        Some(service) => service.get_option(REPLACE_WHERE_CHECK_CONFIG)?,
+        Some(service) => service.get_option(key)?,
         None => None,
     };
     value
         .map(|value| {
             value.to_ascii_lowercase().parse::<bool>().map_err(|_| {
                 datafusion_common::DataFusionError::Plan(format!(
-                    "{REPLACE_WHERE_CHECK_CONFIG} must be a boolean, got: {value}"
+                    "{key} must be a boolean, got: {value}"
                 ))
             })
         })
         .transpose()
-        .map(|value| value.unwrap_or(true))
+        .map(|value| value.unwrap_or(default))
 }
 
 pub(crate) fn session_user_metadata(
@@ -99,6 +107,16 @@ pub fn parse_delta_log_replay_strategy(
             cause: None,
         }),
     }
+}
+
+/// Parse the persisted options that will be applied to subsequent catalog reads and writes.
+pub(crate) fn validate_table_options(properties: &[(String, String)]) -> DataSourceResult<()> {
+    let layer = OptionLayer::TablePropertyList {
+        items: properties.to_vec(),
+    };
+    let _: r#gen::DeltaReadPartialOptions = layer.clone().build_partial_options()?;
+    let _: r#gen::DeltaWritePartialOptions = layer.build_partial_options()?;
+    Ok(())
 }
 
 impl r#gen::DeltaReadOptions {

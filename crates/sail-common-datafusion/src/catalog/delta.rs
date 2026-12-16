@@ -103,7 +103,7 @@ pub struct DeltaCatalogCommitInfo {
 pub struct DeltaCommitActions {
     #[serde(rename = "metaData", default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<DeltaMetadataInfo>,
-    /// The metadata of the base snapshot, for a commit with a metadata action.
+    /// The metadata of the base snapshot when the commit changes the table definition.
     #[serde(
         rename = "baseMetaData",
         default,
@@ -112,11 +112,14 @@ pub struct DeltaCommitActions {
     pub base_metadata: Option<DeltaMetadataInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<DeltaProtocolInfo>,
-    /// The protocol of the base snapshot, for a commit with a protocol action.
+    /// The protocol of the base snapshot when the commit changes the table definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_protocol: Option<DeltaProtocolInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domain_metadata: Vec<DeltaDomainMetadataInfo>,
+    /// Domains of the base snapshot used by catalogs that replace the entire property map.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_domain_metadata: Vec<DeltaDomainMetadataInfo>,
 }
 
 /// A commit of a catalog-managed Delta table that a catalog ratified.
@@ -156,6 +159,9 @@ pub enum DeltaCatalogManaged {
 #[derive(Debug, Clone, Default, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct DeltaCatalogState {
     pub catalog_managed: DeltaCatalogManaged,
+    /// Whether the catalog explicitly permits data file layout changes.
+    #[serde(default)]
+    pub data_reorganization_allowed: bool,
     /// All the ratified commits of the table when it was resolved, for a catalog that
     /// returned them with the table. They are requested from the catalog otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]

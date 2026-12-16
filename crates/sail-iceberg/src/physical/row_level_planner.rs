@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -11,10 +12,13 @@ use datafusion::logical_expr::utils::conjunction;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::PhysicalPlanner;
+use sail_common_datafusion::catalog::CatalogPartitionField;
 use sail_common_datafusion::datasource::{PhysicalSinkMode, RowLevelCommand, RowLevelWriteMode};
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_data_source::options::ResolveOptions;
-use sail_logical_plan::row_level::{RowLevelWriteNode, rewrite_row_level_target_condition};
+use sail_logical_plan::row_level::{
+    RowLevelWriteNode, evolved_new_field, rewrite_row_level_target_condition,
+};
 
 use crate::datasource::predicate::Predicate;
 use crate::lake_source::{
@@ -23,11 +27,13 @@ use crate::lake_source::{
 };
 use crate::operations::SnapshotUpdateKind;
 use crate::operations::conflict::RowLevelConflictValidation;
+use crate::operations::helpers::format_version_for_schema;
 use crate::options::r#gen::IcebergWriteOptions;
 use crate::physical_plan::action_schema::{CommitMeta, encode_commit_meta};
 use crate::physical_plan::merge_row_projection::IcebergMergeRowProjection;
 use crate::physical_plan::{
-    IcebergCommitExec, IcebergWriterExec, IcebergWriterExecOptions, prepare_iceberg_write_context,
+    IcebergCommitExec, IcebergWriteContext, IcebergWriterExec, IcebergWriterExecOptions,
+    prepare_iceberg_write_context,
 };
 use crate::table::Table;
 
@@ -95,27 +101,14 @@ async fn plan_iceberg_merge_on_read(
     let (writer_options, commit_target) =
         resolve_row_level_writer_options(session, node, table.metadata())?;
 
-    let merge_projection = IcebergMergeRowProjection::try_new(write_plan.schema())?;
-    let data_rows_schema = merge_projection.data_schema();
-    let mut write_context = prepare_iceberg_write_context(
-        &table_url,
-        Some(table.metadata()),
+    let (write_context, commit_expected_snapshot_id) = prepare_row_level_write_context(
+        node,
+        write_plan.schema(),
+        &table,
         &writer_options,
         &partition_columns,
-        &PhysicalSinkMode::Append,
-        data_rows_schema.as_ref(),
-    )?;
-    let commit_expected_snapshot_id = apply_row_level_expected_snapshot_requirements(
-        table.metadata(),
         &commit_target,
-        node.expected_snapshot_id(),
-        &mut write_context.requirements,
-    );
-    if let Some(base_table) = write_context.base_table.as_mut() {
-        base_table.current_snapshot_id = node.expected_snapshot_id().flatten();
-    }
-    write_context.operation =
-        crate::operation_metrics::IcebergOperation::from_row_level(node.command());
+    )?;
     let writer: Arc<dyn ExecutionPlan> = Arc::new(IcebergWriterExec::new_merge(
         Arc::clone(write_plan),
         table_url.clone(),
@@ -194,26 +187,14 @@ async fn plan_iceberg_copy_on_write(
         }
         _ => return plan_err!("Unknown Iceberg write distribution mode: {mode}"),
     };
-    let data_schema = IcebergMergeRowProjection::try_new(input.schema())?.data_schema();
-    let mut write_context = prepare_iceberg_write_context(
-        &table_url,
-        Some(table.metadata()),
+    let (write_context, commit_expected_snapshot_id) = prepare_row_level_write_context(
+        node,
+        input.schema(),
+        &table,
         &writer_options,
         &partition_columns,
-        &PhysicalSinkMode::Append,
-        data_schema.as_ref(),
-    )?;
-    let commit_expected_snapshot_id = apply_row_level_expected_snapshot_requirements(
-        table.metadata(),
         &commit_target,
-        node.expected_snapshot_id(),
-        &mut write_context.requirements,
-    );
-    if let Some(base_table) = write_context.base_table.as_mut() {
-        base_table.current_snapshot_id = node.expected_snapshot_id().flatten();
-    }
-    write_context.operation =
-        crate::operation_metrics::IcebergOperation::from_row_level(node.command());
+    )?;
     let writer = Arc::new(IcebergWriterExec::new_copy_on_write(
         Arc::clone(input),
         table_url.clone(),
@@ -412,6 +393,261 @@ fn ensure_current_row_level_mode(table: &Table, node: &RowLevelWriteNode) -> Res
     Ok(())
 }
 
+fn prepare_row_level_write_context(
+    node: &RowLevelWriteNode,
+    input: SchemaRef,
+    table: &Table,
+    options: &IcebergWriterExecOptions,
+    partition_columns: &[CatalogPartitionField],
+    commit_target: &crate::wap::SnapshotCommitTarget,
+) -> Result<(IcebergWriteContext, Option<Option<i64>>)> {
+    let data_schema = row_level_write_schema(node, input, table, options)?;
+    let mut context = prepare_iceberg_write_context(
+        table.table_url(),
+        Some(table.metadata()),
+        options,
+        partition_columns,
+        &PhysicalSinkMode::Append,
+        data_schema.as_ref(),
+    )?;
+    // The writer chooses position deletes or deletion vectors using the existing format version.
+    // MERGE schema evolution must not upgrade the table after those files have been written.
+    if node.with_schema_evolution() && context.commit_writer_schema {
+        let required = format_version_for_schema(&context.writer_schema);
+        let current = table.metadata().format_version;
+        if required > current {
+            return plan_err!(
+                "Iceberg MERGE schema evolution requires format-version {}, but the table uses format-version {}",
+                required as u8,
+                current as u8
+            );
+        }
+    }
+    let expected_snapshot_id = apply_row_level_expected_snapshot_requirements(
+        table.metadata(),
+        commit_target,
+        node.expected_snapshot_id(),
+        &mut context.requirements,
+    );
+    if let Some(base_table) = context.base_table.as_mut() {
+        base_table.current_snapshot_id = node.expected_snapshot_id().flatten();
+    }
+    context.operation = crate::operation_metrics::IcebergOperation::from_row_level(node.command());
+    Ok((context, expected_snapshot_id))
+}
+
+fn row_level_write_schema(
+    node: &RowLevelWriteNode,
+    input: SchemaRef,
+    table: &Table,
+    options: &IcebergWriterExecOptions,
+) -> Result<SchemaRef> {
+    let data = IcebergMergeRowProjection::try_new(input)?.data_schema();
+    if !options.merge_schema {
+        return Ok(data);
+    }
+    // Outer joins and CASE expressions make MERGE output nullable even for required columns
+    // and drop top-level Arrow extension metadata (e.g., arrow.uuid).
+    // Preserve table nullability constraints and logical-type metadata from evolved write_fields,
+    // while ensuring newly added fields never inherit source-owned defaults or field IDs.
+    let current = table.metadata().current_schema().ok_or_else(|| {
+        datafusion_common::plan_datafusion_err!("Iceberg table metadata is missing current schema")
+    })?;
+    let write_fields = node
+        .merge_options()
+        .map(|options| options.write_fields.as_ref())
+        .unwrap_or(&[]);
+    let fields = data
+        .fields()
+        .iter()
+        .map(|field| {
+            let existing = current.field_by_name(field.name()).map(|f| f.as_ref());
+            let evolved = write_fields
+                .iter()
+                .find(|f| f.name() == field.name())
+                .map(|f| f.as_ref());
+            row_level_write_field(field, existing, evolved, true)
+        })
+        .collect::<Vec<_>>();
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        data.metadata().clone(),
+    )))
+}
+
+fn row_level_write_field(
+    field: &Field,
+    existing: Option<&crate::spec::NestedField>,
+    evolved: Option<&Field>,
+    preserve_existing_nullability: bool,
+) -> Field {
+    match existing {
+        None => {
+            let merged = merge_evolved_field_metadata(field, evolved);
+            evolved_new_field(&merged)
+        }
+        Some(existing) => {
+            let data_type = match (existing.field_type.as_ref(), field.data_type()) {
+                (crate::spec::Type::Struct(existing_struct), DataType::Struct(input_fields)) => {
+                    let evolved_fields = evolved.and_then(|f| match f.data_type() {
+                        DataType::Struct(fields) => Some(fields.as_ref()),
+                        _ => None,
+                    });
+                    let sanitized = input_fields
+                        .iter()
+                        .map(|child| {
+                            let existing_child = existing_struct
+                                .field_by_name(child.name())
+                                .map(|f| f.as_ref());
+                            let evolved_child = evolved_fields
+                                .and_then(|fields| fields.iter().find(|f| f.name() == child.name()))
+                                .map(|f| f.as_ref());
+                            Arc::new(row_level_write_field(
+                                child,
+                                existing_child,
+                                evolved_child,
+                                false,
+                            ))
+                        })
+                        .collect();
+                    DataType::Struct(sanitized)
+                }
+                (
+                    crate::spec::Type::List(existing_list),
+                    DataType::List(child)
+                    | DataType::LargeList(child)
+                    | DataType::ListView(child)
+                    | DataType::LargeListView(child),
+                ) => {
+                    let evolved_elem = evolved.and_then(|f| match f.data_type() {
+                        DataType::List(elem)
+                        | DataType::LargeList(elem)
+                        | DataType::ListView(elem)
+                        | DataType::LargeListView(elem) => Some(elem.as_ref()),
+                        _ => None,
+                    });
+                    let sanitized = Arc::new(row_level_write_field(
+                        child,
+                        Some(existing_list.element_field.as_ref()),
+                        evolved_elem,
+                        false,
+                    ));
+                    match field.data_type() {
+                        DataType::List(_) => DataType::List(sanitized),
+                        DataType::LargeList(_) => DataType::LargeList(sanitized),
+                        DataType::ListView(_) => DataType::ListView(sanitized),
+                        DataType::LargeListView(_) => DataType::LargeListView(sanitized),
+                        _ => unreachable!(),
+                    }
+                }
+                (crate::spec::Type::Map(existing_map), DataType::Map(entries, sorted)) => {
+                    if let DataType::Struct(entry_fields) = entries.data_type()
+                        && entry_fields.len() == 2
+                    {
+                        let evolved_value = evolved.and_then(|f| match f.data_type() {
+                            DataType::Map(ev_entries, _) => match ev_entries.data_type() {
+                                DataType::Struct(ev_kv) if ev_kv.len() == 2 => {
+                                    Some(ev_kv[1].as_ref())
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        });
+                        let sanitized_value = Arc::new(row_level_write_field(
+                            &entry_fields[1],
+                            Some(existing_map.value_field.as_ref()),
+                            evolved_value,
+                            false,
+                        ));
+                        let sanitized_entries =
+                            Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(
+                                vec![Arc::clone(&entry_fields[0]), sanitized_value].into(),
+                            )));
+                        DataType::Map(sanitized_entries, *sorted)
+                    } else {
+                        field.data_type().clone()
+                    }
+                }
+                _ => field.data_type().clone(),
+            };
+            let mut updated = field.clone().with_data_type(data_type);
+            if preserve_existing_nullability {
+                updated = updated.with_nullable(!existing.required);
+            }
+            updated
+        }
+    }
+}
+
+fn merge_evolved_field_metadata(field: &Field, evolved: Option<&Field>) -> Field {
+    let Some(evolved) = evolved else {
+        return field.clone();
+    };
+    let mut metadata = evolved.metadata().clone();
+    for (key, value) in field.metadata() {
+        if !metadata.contains_key(key) {
+            metadata.insert(key.clone(), value.clone());
+        }
+    }
+    let data_type = match (field.data_type(), evolved.data_type()) {
+        (DataType::Struct(input_fields), DataType::Struct(evolved_fields)) => DataType::Struct(
+            input_fields
+                .iter()
+                .map(|child| {
+                    let evolved_child = evolved_fields
+                        .iter()
+                        .find(|f| f.name() == child.name())
+                        .map(|f| f.as_ref());
+                    Arc::new(merge_evolved_field_metadata(child, evolved_child))
+                })
+                .collect(),
+        ),
+        (
+            DataType::List(child)
+            | DataType::LargeList(child)
+            | DataType::ListView(child)
+            | DataType::LargeListView(child),
+            DataType::List(evolved_elem)
+            | DataType::LargeList(evolved_elem)
+            | DataType::ListView(evolved_elem)
+            | DataType::LargeListView(evolved_elem),
+        ) => {
+            let merged_elem = Arc::new(merge_evolved_field_metadata(child, Some(evolved_elem)));
+            match field.data_type() {
+                DataType::List(_) => DataType::List(merged_elem),
+                DataType::LargeList(_) => DataType::LargeList(merged_elem),
+                DataType::ListView(_) => DataType::ListView(merged_elem),
+                DataType::LargeListView(_) => DataType::LargeListView(merged_elem),
+                _ => unreachable!(),
+            }
+        }
+        (DataType::Map(entries, sorted), DataType::Map(evolved_entries, _)) => {
+            if let (DataType::Struct(kv), DataType::Struct(ev_kv)) =
+                (entries.data_type(), evolved_entries.data_type())
+                && kv.len() == 2
+                && ev_kv.len() == 2
+            {
+                let merged_key = Arc::new(merge_evolved_field_metadata(&kv[0], Some(&ev_kv[0])));
+                let merged_val = Arc::new(merge_evolved_field_metadata(&kv[1], Some(&ev_kv[1])));
+                let merged_entries = Arc::new(
+                    entries
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::Struct(vec![merged_key, merged_val].into())),
+                );
+                DataType::Map(merged_entries, *sorted)
+            } else {
+                field.data_type().clone()
+            }
+        }
+        _ => field.data_type().clone(),
+    };
+    field
+        .clone()
+        .with_data_type(data_type)
+        .with_metadata(metadata)
+}
+
 fn resolve_row_level_writer_options(
     session: &dyn Session,
     node: &RowLevelWriteNode,
@@ -429,6 +665,13 @@ fn resolve_row_level_writer_options(
         iceberg_options.branch.as_deref(),
     )?;
     let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
+    let auto_evolution_enabled = table_meta
+        .properties
+        .get("write.spark.auto-schema-evolution.enabled")
+        .is_none_or(|value| !value.eq_ignore_ascii_case("false"));
+    if node.with_schema_evolution() && auto_evolution_enabled {
+        writer_options.merge_schema = true;
+    }
     writer_options.apply_variant_shredding_option_presence(variant_presence);
     writer_options.table_properties = table_properties;
     writer_options.lakehouse_table = node.target_lakehouse_table().cloned();
@@ -469,4 +712,188 @@ fn apply_row_level_expected_snapshot_requirements(
         return node_expected_snapshot_id;
     }
     node_expected_snapshot_id
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::common::{Result, plan_err};
+
+    use super::row_level_write_field;
+    use crate::spec::{ListType, MapType, NestedField, PrimitiveType, StructType, Type};
+
+    fn source_default_metadata() -> HashMap<String, String> {
+        HashMap::from([
+            ("iceberg.field.initial-default".to_string(), "7".to_string()),
+            ("iceberg.field.write-default".to_string(), "7".to_string()),
+            ("PARQUET:field_id".to_string(), "99".to_string()),
+            ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+        ])
+    }
+
+    #[test]
+    fn row_level_write_field_strips_defaults_from_new_nested_struct_fields() -> Result<()> {
+        let existing = NestedField::required(
+            1,
+            "v",
+            Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                2,
+                "a",
+                Type::Primitive(PrimitiveType::Int),
+            ))])),
+        );
+        let existing_a_meta = HashMap::from([
+            ("iceberg.field.initial-default".to_string(), "1".to_string()),
+            ("PARQUET:field_id".to_string(), "2".to_string()),
+        ]);
+        let input = Field::new(
+            "v",
+            DataType::Struct(
+                vec![
+                    Arc::new(Field::new("a", DataType::Int32, true).with_metadata(existing_a_meta)),
+                    Arc::new(
+                        Field::new("b", DataType::FixedSizeBinary(16), false)
+                            .with_metadata(source_default_metadata()),
+                    ),
+                ]
+                .into(),
+            ),
+            true,
+        );
+
+        let sanitized = row_level_write_field(&input, Some(&existing), None, true);
+        assert!(!sanitized.is_nullable());
+        let DataType::Struct(children) = sanitized.data_type() else {
+            return plan_err!("expected struct");
+        };
+        assert_eq!(
+            children[0].metadata().get("iceberg.field.initial-default"),
+            Some(&"1".to_string())
+        );
+        assert!(children[1].is_nullable());
+        assert!(
+            !children[1]
+                .metadata()
+                .contains_key("iceberg.field.initial-default")
+        );
+        assert!(
+            !children[1]
+                .metadata()
+                .contains_key("iceberg.field.write-default")
+        );
+        assert!(!children[1].metadata().contains_key("PARQUET:field_id"));
+        assert_eq!(
+            children[1].metadata().get("ARROW:extension:name"),
+            Some(&"arrow.uuid".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn row_level_write_field_strips_defaults_from_new_list_and_map_nested_fields() -> Result<()> {
+        let existing_struct = Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+            10,
+            "a",
+            Type::Primitive(PrimitiveType::Int),
+        ))]));
+        let input_struct = DataType::Struct(
+            vec![
+                Arc::new(Field::new("a", DataType::Int32, true)),
+                Arc::new(
+                    Field::new("b", DataType::Int32, false)
+                        .with_metadata(source_default_metadata()),
+                ),
+            ]
+            .into(),
+        );
+
+        let existing_list = NestedField::optional(
+            1,
+            "items",
+            Type::List(ListType::new(Arc::new(NestedField::optional(
+                2,
+                "element",
+                existing_struct.clone(),
+            )))),
+        );
+        let input_list = Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("element", input_struct.clone(), true))),
+            true,
+        );
+        let sanitized_list = row_level_write_field(&input_list, Some(&existing_list), None, true);
+        let DataType::List(elem) = sanitized_list.data_type() else {
+            return plan_err!("expected list");
+        };
+        let DataType::Struct(list_fields) = elem.data_type() else {
+            return plan_err!("expected struct element");
+        };
+        assert!(list_fields[1].is_nullable());
+        assert!(
+            !list_fields[1]
+                .metadata()
+                .contains_key("iceberg.field.initial-default")
+        );
+        assert!(
+            !list_fields[1]
+                .metadata()
+                .contains_key("iceberg.field.write-default")
+        );
+
+        let existing_map = NestedField::optional(
+            3,
+            "entries",
+            Type::Map(MapType::new(
+                Arc::new(NestedField::required(
+                    4,
+                    "key",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+                Arc::new(NestedField::optional(5, "value", existing_struct)),
+            )),
+        );
+        let input_map = Field::new(
+            "entries",
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            Arc::new(Field::new("key", DataType::Utf8, false)),
+                            Arc::new(Field::new("value", input_struct, true)),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )),
+                false,
+            ),
+            true,
+        );
+        let sanitized_map = row_level_write_field(&input_map, Some(&existing_map), None, true);
+        let DataType::Map(entries, _) = sanitized_map.data_type() else {
+            return plan_err!("expected map");
+        };
+        let DataType::Struct(kv) = entries.data_type() else {
+            return plan_err!("expected map entries struct");
+        };
+        let DataType::Struct(val_fields) = kv[1].data_type() else {
+            return plan_err!("expected struct map value");
+        };
+        assert!(val_fields[1].is_nullable());
+        assert!(
+            !val_fields[1]
+                .metadata()
+                .contains_key("iceberg.field.initial-default")
+        );
+        assert!(
+            !val_fields[1]
+                .metadata()
+                .contains_key("iceberg.field.write-default")
+        );
+        Ok(())
+    }
 }

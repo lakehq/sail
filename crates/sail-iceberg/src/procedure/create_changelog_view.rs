@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono::NaiveDate;
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference, plan_err};
@@ -29,12 +29,14 @@ use super::arguments::{
     optional_bool, optional_string, optional_string_array, optional_string_map, required_string,
     table_name,
 };
+use super::snapshot::operation::main_snapshot_id;
 use super::table::{ProcedureTable, load_current_metadata};
 use crate::datasource::changelog::{
     CHANGE_ORDINAL_COLUMN, CHANGE_TYPE_COLUMN, CHANGE_TYPE_DELETE, CHANGE_TYPE_INSERT,
     CHANGE_TYPE_UPDATE_AFTER, CHANGE_TYPE_UPDATE_BEFORE, ChangelogSnapshot, IcebergChangelogScan,
 };
 use crate::logical::IcebergChangelogTableSource;
+use crate::options::{parse_timestamp_millis, snapshot_selector};
 use crate::spec::types::{NestedFieldRef, Type};
 use crate::spec::{Operation, Schema, TableMetadata};
 
@@ -59,10 +61,15 @@ impl ChangelogOptions {
                         parsed.end_snapshot_id = Some(parse_snapshot_id(&key, &value)?);
                     }
                     "start-timestamp" => {
-                        parsed.start_timestamp = Some(parse_timestamp_millis(&key, &value)?);
+                        parsed.start_timestamp = Some(parse_changelog_timestamp(&key, &value)?);
                     }
                     "end-timestamp" => {
-                        parsed.end_timestamp = Some(parse_timestamp_millis(&key, &value)?);
+                        parsed.end_timestamp = Some(parse_changelog_timestamp(&key, &value)?);
+                    }
+                    name if snapshot_selector(name).is_some() => {
+                        return plan_err!(
+                            "Cannot use snapshot selector '{key}' for changelog scans"
+                        );
                     }
                     _ => {}
                 }
@@ -79,10 +86,10 @@ impl ChangelogOptions {
             );
         }
         if let (Some(start_ts), Some(end_ts)) = (parsed.start_timestamp, parsed.end_timestamp)
-            && start_ts > end_ts
+            && start_ts >= end_ts
         {
             return plan_err!(
-                "Invalid timestamp range: start-timestamp ({start_ts}) must not be greater than end-timestamp ({end_ts})"
+                "Invalid timestamp range: start-timestamp ({start_ts}) must be earlier than end-timestamp ({end_ts})"
             );
         }
         Ok(parsed)
@@ -95,23 +102,13 @@ fn parse_snapshot_id(key: &str, value: &str) -> Result<i64> {
     })
 }
 
-fn parse_timestamp_millis(key: &str, value: &str) -> Result<i64> {
+fn parse_changelog_timestamp(key: &str, value: &str) -> Result<i64> {
     let trimmed = value.trim();
     if let Ok(millis) = trimmed.parse::<i64>() {
         return Ok(millis);
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Ok(dt.timestamp_millis());
-    }
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-    ] {
-        if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Ok(dt.and_utc().timestamp_millis());
-        }
+    if let Some(millis) = parse_timestamp_millis(trimmed) {
+        return Ok(millis);
     }
     if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
         && let Some(dt) = date.and_hms_opt(0, 0, 0)
@@ -185,7 +182,12 @@ pub(super) async fn execute(
     }
 
     let snapshots = resolve_changelog_snapshots(&metadata, &options)?;
-    let scan = IcebergChangelogScan::try_new(table_url.as_str(), &metadata, snapshots)?;
+    let root = crate::table::metadata_root_on_other_authority(table_url, &metadata.location);
+    let scan = IcebergChangelogScan::try_new(
+        root.as_ref().unwrap_or(table_url).as_str(),
+        &metadata,
+        snapshots,
+    )?;
     let data_column_names: Vec<String> = current_schema
         .fields()
         .iter()
@@ -373,42 +375,63 @@ fn resolve_changelog_snapshots(
         .map(|snapshot| (snapshot.snapshot_id, snapshot))
         .collect();
 
-    let end_snapshot_id = if let Some(end_id) = options.end_snapshot_id {
-        if !snapshots_by_id.contains_key(&end_id) {
-            return plan_err!("Cannot find snapshot with ID {end_id}");
+    for id in [options.start_snapshot_id, options.end_snapshot_id]
+        .into_iter()
+        .flatten()
+    {
+        if !snapshots_by_id.contains_key(&id) {
+            return plan_err!("Cannot find snapshot with ID {id}");
         }
-        Some(end_id)
-    } else if let Some(end_ts) = options.end_timestamp {
-        let Some(current_id) = metadata.current_snapshot_id else {
-            return plan_err!("Cannot find a snapshot older than {end_ts}");
+    }
+
+    // Changelog bounds follow the current ancestry, not the time-travel snapshot log.
+    let current_snapshot_id = main_snapshot_id(metadata);
+    let mut start_snapshot_id = options.start_snapshot_id;
+    let mut end_snapshot_id = options.end_snapshot_id.or(current_snapshot_id);
+    if options.start_timestamp.is_some() || options.end_timestamp.is_some() {
+        let Some(current_id) = current_snapshot_id else {
+            return Ok(Vec::new());
         };
-        let chain = ancestor_snapshots(&snapshots_by_id, current_id)?;
-        let found = chain
-            .into_iter()
-            .find(|snapshot| snapshot.timestamp_ms <= end_ts)
-            .map(|snapshot| snapshot.snapshot_id);
-        let Some(found_id) = found else {
-            return plan_err!("Cannot find a snapshot older than {end_ts}");
+        let ancestors = ancestor_snapshots(&snapshots_by_id, current_id)?;
+        let Some(current) = ancestors.first() else {
+            return plan_err!("Cannot find snapshot with ID {current_id}");
         };
-        Some(found_id)
-    } else {
-        metadata.current_snapshot_id
-    };
+        let at_or_before = |ts| {
+            ancestors
+                .iter()
+                .find(|s| s.timestamp_ms <= ts)
+                .map(|s| s.snapshot_id)
+        };
+        if let Some(start_ts) = options.start_timestamp {
+            if start_ts > current.timestamp_ms {
+                return Ok(Vec::new());
+            }
+            start_snapshot_id = at_or_before(start_ts);
+            if start_snapshot_id.is_none()
+                && ancestors
+                    .last()
+                    .is_some_and(|s| s.parent_snapshot_id().is_some())
+            {
+                return plan_err!("Cannot find a snapshot older than {start_ts}");
+            }
+        }
+        if let Some(end_ts) = options.end_timestamp {
+            end_snapshot_id = at_or_before(end_ts);
+        } else if options.start_timestamp.is_some() && start_snapshot_id == end_snapshot_id {
+            return plan_err!(
+                "Starting snapshot (exclusive) must be a parent ancestor of the ending snapshot"
+            );
+        }
+    }
 
     let Some(end_snapshot_id) = end_snapshot_id else {
-        if let Some(start_id) = options.start_snapshot_id {
-            return plan_err!("Cannot find snapshot with ID {start_id}");
-        }
         return Ok(Vec::new());
     };
 
     // Ancestry chain ordered newest -> oldest: [end_snapshot, parent, ..., root]
     let chain = ancestor_snapshots(&snapshots_by_id, end_snapshot_id)?;
 
-    let selected: Vec<&crate::spec::Snapshot> = if let Some(start_id) = options.start_snapshot_id {
-        if !snapshots_by_id.contains_key(&start_id) {
-            return plan_err!("Cannot find snapshot with ID {start_id}");
-        }
+    let selected: Vec<&crate::spec::Snapshot> = if let Some(start_id) = start_snapshot_id {
         let Some(pos) = chain.iter().position(|s| s.snapshot_id == start_id) else {
             return plan_err!(
                 "Starting snapshot ({start_id}) is not an ancestor of ending snapshot ({end_snapshot_id})"
@@ -416,14 +439,6 @@ fn resolve_changelog_snapshots(
         };
         // Exclusive of start_id, inclusive of end_snapshot_id -> oldest to newest
         chain[..pos].iter().rev().copied().collect()
-    } else if let Some(start_ts) = options.start_timestamp {
-        // Inclusive of snapshots with timestamp_ms >= start_ts -> oldest to newest
-        chain
-            .iter()
-            .rev()
-            .copied()
-            .filter(|snapshot| snapshot.timestamp_ms >= start_ts)
-            .collect()
     } else {
         // Full ancestry from oldest to end_snapshot_id
         chain.iter().rev().copied().collect()

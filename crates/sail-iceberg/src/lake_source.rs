@@ -186,9 +186,11 @@ impl DataSource for IcebergLakeSource {
                     lakehouse_table,
                     planned_metadata_location: None,
                     defer_commit: false,
+                    rewrite_spec_id: None,
                     target_file_size: None,
                     preserve_input_partitions: false,
                     rewrite_lineage: false,
+                    rewrite_sort: None,
                 },
             )?),
         }))
@@ -232,11 +234,16 @@ fn parse_iceberg_table_selector(name: &str) -> Option<IcebergTableSelector<'_>> 
 impl LakeRelationProvider for IcebergLakeSource {
     fn resolve_relation(&self, name: &str) -> LakeRelationResolution {
         if let Some(relation_type) = IcebergMetadataRelationType::parse(name) {
+            let time_travel = if relation_type.supports_time_travel() {
+                LakeRelationTimeTravel::Supported
+            } else {
+                LakeRelationTimeTravel::Unsupported
+            };
             return if relation_type.is_supported() {
                 LakeRelationResolution::Supported(LakeRelation::new(
                     relation_type.name(),
                     LakeRelationAccess::MetadataRead,
-                    LakeRelationTimeTravel::Unsupported,
+                    time_travel,
                 ))
             } else {
                 LakeRelationResolution::Unsupported {
@@ -326,16 +333,44 @@ impl LakeRelationProvider for IcebergLakeSource {
         if !relation_type.is_supported() {
             return not_impl_err!("{}", relation_type.unsupported_reason());
         }
-        let read = resolve_iceberg_read(ctx, info, IcebergReadPurpose::MetadataRelation).await?;
+        let read_purpose = if relation_type == IcebergMetadataRelationType::PositionDeletes {
+            IcebergReadPurpose::DataScan
+        } else {
+            IcebergReadPurpose::MetadataRelation
+        };
+        let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
         Ok(datafusion::datasource::provider_as_source(
-            metadata_relation_provider(ctx, read.table_url, read.metadata_location, relation_type)
-                .await?,
+            metadata_relation_provider(
+                ctx,
+                read.table_url,
+                read.metadata_location,
+                relation_type,
+                &read.options,
+            )
+            .await?,
         ))
     }
 }
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    fn with_metadata_columns(
+        &self,
+        source: &dyn TableSource,
+        requested: &dyn Fn(&str, Option<&str>) -> bool,
+    ) -> Result<Option<sail_common_datafusion::lakesource::MetadataScan>> {
+        let Some(table) = source.downcast_ref::<IcebergTableSource>() else {
+            return Ok(None);
+        };
+        let Some(scan) = table.scan().with_read_metadata(requested)? else {
+            return Ok(None);
+        };
+        Ok(Some(sail_common_datafusion::lakesource::MetadataScan {
+            source: Arc::new(IcebergTableSource::new(Arc::new(scan))),
+            through_projection: false,
+        }))
+    }
+
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         Some(self)
     }
@@ -405,12 +440,17 @@ impl LakeSource for IcebergLakeSource {
         metadata_location: Option<String>,
         request: TableMetadataRequest,
     ) -> Result<Option<LakeSourceMetadata>> {
-        let Some(context) =
-            lakehouse_table.filter(|c| c.pointer == MetadataPointerAuthority::CatalogPropertyCas)
-        else {
+        let path_properties =
+            lakehouse_table.is_none() && request == TableMetadataRequest::Properties;
+        if !path_properties
+            && !lakehouse_table.as_ref().is_some_and(|c| {
+                request.is_definition() || c.pointer == MetadataPointerAuthority::CatalogPropertyCas
+            })
+        {
             return Ok(None);
-        };
-        let pointer = resolve_iceberg_metadata_location(Some(&context), metadata_location, true)?;
+        }
+        let pointer =
+            resolve_iceberg_metadata_location(lakehouse_table.as_ref(), metadata_location, false)?;
         let url = Self::parse_table_url(vec![path.to_owned()]).await?;
         let table = Table::load_with_task_context(ctx, url, pointer).await?;
         let metadata = table.metadata();
@@ -426,8 +466,22 @@ impl LakeSource for IcebergLakeSource {
             (ArrowSchema::empty(), None)
         };
         Ok(Some(LakeSourceMetadata {
+            cluster_by: None,
             schema: Arc::new(schema),
-            properties: if matches!(request, TableMetadataRequest::Schema { extended: true }) {
+            properties: if path_properties {
+                metadata.properties.clone().into_iter().collect()
+            } else if request.is_definition() {
+                metadata
+                    .properties
+                    .iter()
+                    .filter(|(key, _)| !crate::properties::is_reserved_iceberg_table_property(key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .chain(std::iter::once((
+                        "format-version".to_string(),
+                        (metadata.format_version as i32).to_string(),
+                    )))
+                    .collect()
+            } else if matches!(request, TableMetadataRequest::Schema { extended: true }) {
                 spark_table_properties(metadata)?
             } else {
                 metadata
@@ -455,10 +509,12 @@ impl LakeSource for IcebergLakeSource {
         let current_schema = table.metadata().current_schema().ok_or_else(|| {
             DataFusionError::Plan("No current schema found in table metadata".to_string())
         })?;
+        let partition_by = partition_columns_from_table_metadata(table.metadata())?;
         Ok(LakeSourceMetadata {
+            cluster_by: None,
             schema: Arc::new(iceberg_schema_to_arrow(current_schema)?),
             properties: vec![],
-            partition_by: None,
+            partition_by: Some(partition_by),
         })
     }
 
@@ -614,10 +670,7 @@ impl LakeSource for IcebergLakeSource {
             )
             .await?
         };
-        let metadata_location = table_url
-            .join(&bootstrap.metadata_file)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .to_string();
+        let metadata_location = bootstrap.metadata_location;
 
         Ok(LakeSourceCreateTableResult {
             iceberg_display: Some(Box::new(crate::catalog_support::table_display(
@@ -715,12 +768,15 @@ pub struct IcebergWriteNodeOptions {
     pub planned_metadata_location: Option<String>,
     /// Leaves the writer action stream uncommitted for a coordinator-owned operation.
     pub defer_commit: bool,
+    /// Partition spec for rewritten data files, independent of the table's default spec.
+    pub rewrite_spec_id: Option<i32>,
     /// Operation-specific Parquet target size. Ordinary writes use the writer default.
     pub target_file_size: Option<u64>,
     /// Keep independently planned file groups together through their writers.
     pub preserve_input_partitions: bool,
     /// Carry reserved lineage columns physically, excluding them from schema evolution.
     pub rewrite_lineage: bool,
+    pub(crate) rewrite_sort: Option<crate::procedure::RewriteSort>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1050,9 +1106,11 @@ pub(crate) async fn plan_iceberg_write(
         lakehouse_table,
         planned_metadata_location,
         defer_commit,
+        rewrite_spec_id,
         target_file_size,
         preserve_input_partitions,
         rewrite_lineage,
+        rewrite_sort,
     } = node.options().clone();
 
     let replacement = match &mode {
@@ -1080,6 +1138,9 @@ pub(crate) async fn plan_iceberg_write(
             source: condition.source.clone(),
             condition: Some(condition),
         },
+        SinkMode::OverwriteUsing { .. } => {
+            return plan_err!("REPLACE USING requires a Delta table");
+        }
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
     };
     validate_iceberg_lakehouse_storage_access(lakehouse_table.as_ref())?;
@@ -1424,6 +1485,11 @@ pub(crate) async fn plan_iceberg_write(
         writer_input_schema.as_ref(),
     )?;
     write_context.rewrite_lineage = rewrite_lineage;
+    write_context.rewrite_sort = rewrite_sort;
+    let resolved_partition_columns = match rewrite_spec_id {
+        Some(spec_id) => write_context.select_rewrite_spec(spec_id)?,
+        None => resolved_partition_columns,
+    };
     if replacement.is_none()
         && matches!(
             mode,
@@ -1617,6 +1683,9 @@ pub(crate) enum IcebergReadPurpose {
 }
 
 fn iceberg_options_select_table_version(options: &IcebergReadOptions) -> bool {
+    if options.start_snapshot_id.is_some() {
+        return options.end_snapshot_id.is_some();
+    }
     options.version_as_of.is_some()
         || options.timestamp_as_of.is_some()
         || options.snapshot_id.is_some()
@@ -1798,11 +1867,15 @@ impl IcebergLakeSource {
         }
 
         let path = &paths[0];
-        sail_data_source::parse_absolute_directory_url(path).ok_or_else(|| {
+        let mut url = sail_data_source::parse_absolute_directory_url(path).ok_or_else(|| {
             DataFusionError::Plan(format!(
                 "Iceberg table location must be an absolute path or URL: {path}"
             ))
-        })
+        })?;
+        if url.path().ends_with("//") {
+            url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
+        }
+        Ok(url)
     }
 
     pub(crate) fn partition_columns_from_metadata(
@@ -2121,9 +2194,11 @@ mod tests {
                         lakehouse_table: None,
                         planned_metadata_location: None,
                         defer_commit,
+                        rewrite_spec_id: None,
                         target_file_size: None,
                         preserve_input_partitions: false,
                         rewrite_lineage: false,
+                        rewrite_sort: None,
                     },
                 )?;
                 let expected = if defer_commit {
@@ -2158,7 +2233,7 @@ mod tests {
             LakeRelationResolution::Supported(LakeRelation::new(
                 "manifests",
                 LakeRelationAccess::MetadataRead,
-                LakeRelationTimeTravel::Unsupported,
+                LakeRelationTimeTravel::Supported,
             ))
         );
         assert_eq!(
@@ -2166,7 +2241,23 @@ mod tests {
             LakeRelationResolution::Supported(LakeRelation::new(
                 "files",
                 LakeRelationAccess::MetadataRead,
+                LakeRelationTimeTravel::Supported,
+            ))
+        );
+        assert_eq!(
+            relation_provider.resolve_relation("all_manifests"),
+            LakeRelationResolution::Supported(LakeRelation::new(
+                "all_manifests",
+                LakeRelationAccess::MetadataRead,
                 LakeRelationTimeTravel::Unsupported,
+            ))
+        );
+        assert_eq!(
+            relation_provider.resolve_relation("position_deletes"),
+            LakeRelationResolution::Supported(LakeRelation::new(
+                "position_deletes",
+                LakeRelationAccess::MetadataRead,
+                LakeRelationTimeTravel::Supported,
             ))
         );
         assert_eq!(
@@ -2374,6 +2465,16 @@ mod tests {
     }
 
     #[test]
+    fn parse_table_url_normalizes_repeated_trailing_separators() -> Result<()> {
+        let url = futures::executor::block_on(IcebergLakeSource::parse_table_url(vec![
+            "s3://bucket/table///".to_string(),
+        ]))?;
+        assert_eq!(url.as_str(), "s3://bucket/table/");
+        assert_eq!(crate::utils::url_to_object_path(&url)?.as_ref(), "table");
+        Ok(())
+    }
+
+    #[test]
     fn parse_table_url_accepts_windows_drive_paths() -> Result<()> {
         let url = futures::executor::block_on(IcebergLakeSource::parse_table_url(vec![
             r"C:\Users\runneradmin\AppData\Local\Temp\iceberg_table".to_string(),
@@ -2492,12 +2593,66 @@ mod tests {
         };
         assert!(source.pins_snapshot(&opts(&[])));
         assert!(source.pins_snapshot(&opts(&[("branch", "main")])));
+        assert!(source.pins_snapshot(&opts(&[("start-snapshot-id", "101")])));
+        assert!(source.pins_snapshot(&opts(&[
+            ("start-snapshot-id", "101"),
+            ("versionAsOf", "audit")
+        ])));
+        let bounded = opts(&[("start-snapshot-id", "101"), ("end-snapshot-id", "102")]);
+        assert!(!source.pins_snapshot(&bounded));
+        assert!(source.selects_table_version(&bounded));
         assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "t1")])));
         assert!(!source.pins_snapshot(&opts(&[("ref", "t1")])));
         assert!(!source.pins_snapshot(&opts(&[("snapshot-id", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(!source.pins_snapshot(&opts(&[("as-of-timestamp", "1000")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
+    }
+
+    #[tokio::test]
+    async fn position_deletes_relation_rejects_rest_server_side_scan_authority() -> Result<()> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("rest".to_string()),
+            vec!["rest".to_string(), "db".to_string(), "tbl".to_string()],
+            CatalogTableIdentity {
+                table_id: Some("12345678-1234-1234-1234-123456789012".to_string()),
+                table_uri: Some("s3://bucket/table".to_string()),
+            },
+            LakehouseOperation::Read,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::IcebergRestServerSide,
+        );
+        let info = SourceInfo {
+            paths: vec!["s3://bucket/table".to_string()],
+            lakehouse_table: Some(context),
+            schema: None,
+            constraints: datafusion::common::Constraints::default(),
+            partition_by: vec![],
+            bucket_by: None,
+            sort_order: vec![],
+            options: vec![],
+            read_case_sensitive: false,
+            snapshot_pins: None,
+        };
+        let source = IcebergLakeSource;
+        let LakeRelationResolution::Supported(relation) =
+            source.resolve_relation("position_deletes")
+        else {
+            return plan_err!("expected supported position_deletes relation");
+        };
+        let result = source.create_relation(&ctx.state(), info, relation).await;
+        assert!(matches!(
+            &result,
+            Err(err) if format!("{err}").contains("requires server-side scan planning")
+        ));
+        Ok(())
     }
 }

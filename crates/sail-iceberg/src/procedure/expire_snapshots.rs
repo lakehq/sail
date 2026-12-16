@@ -12,6 +12,7 @@ use datafusion::execution::TaskContext;
 use futures::{StreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
+pub(super) use sail_common_datafusion::catalog::iceberg::strip_trailing_slashes;
 use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 use url::Url;
 
@@ -469,6 +470,21 @@ pub(super) fn checked_metadata_path(store: &StoreContext, table: &Url, raw: &str
     }
 }
 
+pub(super) fn checked_metadata_pointer(
+    store: &StoreContext,
+    table: &Url,
+    raw: &str,
+) -> Result<Path> {
+    let path = checked_metadata_path(store, table, raw)?;
+    // Registered metadata uses bucket-relative keys and URL-encoded paths. The
+    // reachability inventory treats relative paths as table-relative and URIs as
+    // literal keys. Both must identify the same object before cleanup can proceed.
+    if path != crate::table::metadata_loader::metadata_location_to_object_path(raw)? {
+        return plan_err!("Ambiguous Iceberg metadata pointer for garbage collection: {raw}");
+    }
+    Ok(path)
+}
+
 impl Inventory {
     fn insert(
         &mut self,
@@ -774,6 +790,10 @@ pub(crate) fn output(schema: SchemaRef, counts: [i64; 6]) -> Result<RecordBatch>
     )?)
 }
 
+pub(super) fn same_table_location(left: &str, right: &str) -> bool {
+    strip_trailing_slashes(left) == strip_trailing_slashes(right)
+}
+
 impl Expiration {
     /// Called only after confirmed publication, with freshly loaded authoritative metadata.
     pub(crate) async fn finish(
@@ -786,7 +806,8 @@ impl Expiration {
     ) -> Result<RecordBatch> {
         let reachable = match current {
             Ok(metadata)
-                if metadata.table_uuid == self.table_uuid && metadata.location == self.location =>
+                if metadata.table_uuid == self.table_uuid
+                    && same_table_location(&metadata.location, &self.location) =>
             {
                 if !gc_enabled(&metadata) {
                     log::warn!(

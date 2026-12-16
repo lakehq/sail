@@ -639,6 +639,7 @@ pub(crate) async fn prepare(
             return Ok(LakeSourceConvertToDelta {
                 already_delta: true,
                 metadata: LakeSourceMetadata {
+                    cluster_by: None,
                     schema: snapshot.logical_arrow_schema()?,
                     properties: snapshot
                         .metadata()
@@ -830,6 +831,7 @@ pub(crate) async fn prepare(
     let stats_columns = table_properties.data_skipping_stats_columns;
 
     let result_metadata = LakeSourceMetadata {
+        cluster_by: None,
         schema: normalized_schema,
         properties: metadata
             .configuration()

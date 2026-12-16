@@ -38,13 +38,18 @@ pub enum SaveMode {
 ///
 /// Decouples overwrite semantics (row-tracking preservation, enablement safety, clustering
 /// resets) from whether a human-readable SQL `predicate` string happened to be captured.
-#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum WriteOverwriteScope {
     /// Unconditionally replaces the entire table (`INSERT OVERWRITE`, `df.write.mode("overwrite")`).
     FullTable,
     /// Replaces only a subset of rows (`replaceWhere`, `DataFrameWriterV2.overwrite(condition)`).
     Partial,
+    /// Replaces matching keys. Each writer reports the files it rewrote to the committer.
+    ReplaceUsing {
+        columns: String,
+        touched_files: std::collections::HashSet<String>,
+    },
 }
 
 impl std::str::FromStr for SaveMode {
@@ -80,6 +85,8 @@ pub enum DeltaOperation {
     },
     Optimize {
         predicate: Option<String>,
+        #[serde(default)]
+        z_order_by: Vec<String>,
         #[serde(default)]
         cluster_by: Vec<String>,
     },
@@ -144,7 +151,7 @@ pub enum DeltaOperation {
         #[serde(skip_serializing_if = "Option::is_none")]
         version: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        datetime: Option<i64>,
+        timestamp: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     SetTableProperties {
@@ -250,6 +257,7 @@ impl DeltaOperation {
             }
             Self::Optimize {
                 predicate,
+                z_order_by,
                 cluster_by,
             } => {
                 insert_json(
@@ -257,7 +265,7 @@ impl DeltaOperation {
                     "predicate",
                     &predicate.iter().collect::<Vec<_>>(),
                 )?;
-                insert_json(&mut parameters, "zOrderBy", &Vec::<String>::new())?;
+                insert_json(&mut parameters, "zOrderBy", z_order_by)?;
                 insert_json(&mut parameters, "clusterBy", cluster_by)?;
                 insert_opt(&mut parameters, "auto", Some(false));
             }
@@ -319,8 +327,11 @@ impl DeltaOperation {
                 mode,
                 partition_by,
                 predicate,
-                overwrite_scope: _,
+                overwrite_scope,
             } => {
+                if let Some(WriteOverwriteScope::ReplaceUsing { columns, .. }) = overwrite_scope {
+                    parameters.insert("replaceUsingCols".to_string(), format!("({columns})"));
+                }
                 parameters.insert("mode".to_string(), format!("{mode:?}"));
                 if let Some(partition_by) = partition_by {
                     insert_json(&mut parameters, "partitionBy", partition_by)?;
@@ -355,9 +366,9 @@ impl DeltaOperation {
                 )?;
             }
             Self::Truncate {} | Self::FileSystemCheck {} => {}
-            Self::Restore { version, datetime } => {
+            Self::Restore { version, timestamp } => {
                 insert_opt(&mut parameters, "version", *version);
-                insert_opt(&mut parameters, "datetime", *datetime);
+                insert_opt(&mut parameters, "timestamp", timestamp.as_deref());
             }
             Self::SetTableProperties { properties } => {
                 insert_json(&mut parameters, "properties", properties)?;

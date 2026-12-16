@@ -234,22 +234,22 @@ impl TryFrom<adt::DataType> for DataType {
             }
             adt::DataType::Interval(adt::IntervalUnit::YearMonth) => {
                 Kind::YearMonthInterval(sdt::YearMonthInterval {
-                    start_field: None,
-                    end_field: None,
+                    start_field: Some(spec::YearMonthIntervalField::Year as i32),
+                    end_field: Some(spec::YearMonthIntervalField::Month as i32),
                     type_variation_reference: 0,
                 })
             }
             adt::DataType::Interval(adt::IntervalUnit::DayTime) => {
                 Kind::DayTimeInterval(sdt::DayTimeInterval {
-                    start_field: None,
-                    end_field: None,
+                    start_field: Some(spec::DayTimeIntervalField::Day as i32),
+                    end_field: Some(spec::DayTimeIntervalField::Second as i32),
                     type_variation_reference: 0,
                 })
             }
             adt::DataType::Duration(adt::TimeUnit::Microsecond) => {
                 Kind::DayTimeInterval(sdt::DayTimeInterval {
-                    start_field: None,
-                    end_field: None,
+                    start_field: Some(spec::DayTimeIntervalField::Day as i32),
+                    end_field: Some(spec::DayTimeIntervalField::Second as i32),
                     type_variation_reference: 0,
                 })
             }

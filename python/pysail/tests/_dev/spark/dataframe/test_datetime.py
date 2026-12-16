@@ -49,6 +49,23 @@ def test_datetime_literal(spark, session_timezone, local_timezone, data):  # noq
         assert spark.range(1).select(lit(dt)).collect() == [strict(Row(**{f"TIMESTAMP '{k}'": v}))]
 
 
+@pytest.mark.parametrize(
+    ("session_timezone", "local_timezone", "expected"),
+    [
+        ("IST", "UTC", datetime(2024, 3, 10, 17, 15, 30)),  # noqa: DTZ001
+        ("GMT+8", "UTC", datetime(2024, 3, 10, 14, 45, 30)),  # noqa: DTZ001
+    ],
+    indirect=["session_timezone", "local_timezone"],
+)
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="JVM Spark labels timestamps with the zone id as set, which the PySpark client cannot convert",
+)
+def test_collect_timestamp_with_spark_zone_id(spark, session_timezone, local_timezone, expected):  # noqa: ARG001
+    df = spark.sql("SELECT TIMESTAMP '2024-03-10 22:45:30' AS ts")
+    assert df.collect() == [Row(ts=expected)]
+
+
 def test_coalesce_mixed_string_temporal(spark):
     original = spark.conf.get("spark.sql.ansi.enabled")
     spark.conf.set("spark.sql.ansi.enabled", "false")

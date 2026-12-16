@@ -40,8 +40,9 @@ use crate::schema::{
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
-    ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata, MetadataValue, SaveMode,
-    StructField, StructType, WriteOverwriteScope, update_materialized_row_tracking_column_names,
+    ColumnMappingMode, ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata,
+    MetadataValue, SaveMode, StructField, StructType, WriteOverwriteScope,
+    update_materialized_row_tracking_column_names,
 };
 use crate::table::{
     create_delta_table_with_object_store, open_catalog_table, open_table_error,
@@ -615,6 +616,7 @@ impl ExecutionPlan for DeltaCommitExec {
             let mut operation: Option<DeltaOperation> = None;
             let mut operation_metrics = OperationMetrics::default();
             let mut identity_evidence = Vec::new();
+            let mut replaced_files = std::collections::HashSet::new();
             let mut unknown_touched_rows = false;
             let mut data = input_stream;
 
@@ -644,7 +646,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     }
                     for ExecCommitMeta {
                         row_count,
-                        operation: op,
+                        operation: mut op,
                         operation_metrics: metrics,
                         identity_high_water_marks,
                     } in decoded_meta
@@ -654,6 +656,14 @@ impl ExecutionPlan for DeltaCommitExec {
                         })?;
                         unknown_touched_rows |= metrics.num_removed_files.unwrap_or_default() > 0
                             && metrics.num_touched_rows.is_none();
+                        if let Some(DeltaOperation::Write {
+                            overwrite_scope:
+                                Some(WriteOverwriteScope::ReplaceUsing { touched_files, .. }),
+                            ..
+                        }) = &mut op
+                        {
+                            replaced_files.extend(touched_files.drain());
+                        }
                         if operation.is_none() {
                             operation = op;
                         }
@@ -911,6 +921,38 @@ impl ExecutionPlan for DeltaCommitExec {
                 None
             };
 
+            // Use the authoritative Add actions, including any deletion vectors and encoded paths.
+            if !replaced_files.is_empty() {
+                let snapshot = reference.as_ref().ok_or_else(|| {
+                    DataFusionError::Internal("REPLACE USING requires a base snapshot".into())
+                })?;
+                let mut removed = Vec::with_capacity(replaced_files.len());
+                let mut matched_paths =
+                    std::collections::HashSet::with_capacity(replaced_files.len());
+                for add in snapshot.adds() {
+                    let path = crate::spec::utils::decode_path(&add.path)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    if replaced_files.contains(&path) {
+                        matched_paths.insert(path);
+                        removed.push(add.clone());
+                    }
+                }
+                if matched_paths.len() != replaced_files.len() {
+                    return internal_err!("REPLACE USING found files outside the write snapshot");
+                }
+                operation_metrics.num_removed_files = Some(removed.len() as u64);
+                operation_metrics.num_removed_bytes = Some(
+                    removed
+                        .iter()
+                        .map(|a| u64::try_from(a.size).unwrap_or_default())
+                        .sum(),
+                );
+                final_actions.extend(
+                    crate::datasource::actions::adds_to_remove_actions(removed)
+                        .into_iter()
+                        .map(CommitAction::Remove),
+                );
+            }
             let mut explicit_read_scope: Option<CommitReadScope> = None;
             if matches!(sink_mode, PhysicalSinkMode::OverwritePartitions)
                 && let Some(snapshot) = &reference
@@ -1343,6 +1385,43 @@ fn collect_identity_writer_candidates(
         );
     }
     Ok(candidates)
+}
+
+/// Carry forward identity values already issued by the destination. Match physical
+/// names across renames and round to the incoming column's start and step.
+pub(crate) fn merge_identity_high_water_marks(
+    incoming: &Metadata,
+    incoming_mode: ColumnMappingMode,
+    current: &Metadata,
+    current_mode: ColumnMappingMode,
+) -> Result<Metadata> {
+    let current_schema = current.parse_schema()?;
+    let marks = current_schema
+        .fields()
+        .filter_map(|field| {
+            let mark = metadata_i64(field, &ColumnMetadataKey::IdentityHighWaterMark)?;
+            Some((field.physical_name(current_mode), mark))
+        })
+        .collect::<HashMap<_, _>>();
+    if marks.is_empty() {
+        return Ok(incoming.clone());
+    }
+    let schema = incoming.parse_schema()?;
+    let identities = collect_identity_columns_for_commit(&schema)?;
+    let candidates = schema
+        .fields()
+        .filter_map(|field| {
+            let mark = marks.get(field.physical_name(incoming_mode))?;
+            Some((field.name.clone(), *mark))
+        })
+        .collect();
+    let (schema, changed) =
+        update_identity_high_water_marks_in_schema(schema, &identities, &candidates)?;
+    if changed {
+        Ok(incoming.clone().with_schema(&schema)?)
+    } else {
+        Ok(incoming.clone())
+    }
 }
 
 fn update_identity_high_water_marks_in_schema(

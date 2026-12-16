@@ -8,14 +8,16 @@ use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::Session;
-use datafusion::common::{Result, not_impl_err, plan_err};
+use datafusion::common::{Result, plan_err};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion_physical_expr::LexOrdering;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion_physical_expr::expressions::PhysicalSortExpr;
 use datafusion_physical_expr::utils::reassign_expr_columns;
+use datafusion_physical_expr::{LexOrdering, PhysicalExpr};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -32,6 +34,7 @@ use super::rewrite_exec::DeltaOptimizeRewriteExec;
 use super::{optional_bool, optional_string};
 use crate::DeltaLakeSource;
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
+use crate::datasource::RowTrackingScanColumns;
 use crate::delta_log::LogStoreRef;
 use crate::options::r#gen::DeltaWriteOptions;
 use crate::physical_plan::{
@@ -40,7 +43,8 @@ use crate::physical_plan::{
 };
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
-    Action, Add, CommitAction, DeltaError, DeltaOperation, RemoveOptions, TableFeature,
+    Action, Add, CommitAction, DeltaError, DeltaOperation, RemoveOptions, StructType,
+    physical_path_eq, selected_stats_physical_paths,
 };
 use crate::table::{
     DeltaPinAccess, is_catalog_managed_commit, load_delta_read_state,
@@ -58,6 +62,8 @@ pub struct DeltaOptimizePlan {
     pub optimized_partitions: usize,
     pub num_bins: usize,
     pub parallelism: usize,
+    #[serde(default)]
+    pub zorder_columns: Vec<String>,
     #[serde(default)]
     pub clustering_columns: Vec<String>,
 }
@@ -84,27 +90,95 @@ pub(crate) async fn plan(
     .await?;
     super::maintenance::validate_snapshot(&snapshot, invocation, node.lakehouse_table.as_ref())?;
     let is_full = optional_bool(invocation, "full")?.unwrap_or(false);
-    let has_zorder = optional_string(invocation, "zorder")?.is_some();
+    let zorder_clause = optional_string(invocation, "zorder")?;
     let is_clustered = crate::clustering::is_liquid_clustered(&snapshot);
-    if has_zorder {
+    let (resolved_zorder, zorder_column_names) = if let Some(clause) = zorder_clause {
         if is_clustered {
             return plan_err!("ZORDER BY is not supported on liquid-clustered tables");
         }
-        return not_impl_err!("OPTIMIZE ZORDER is not implemented");
-    }
+        let parsed = crate::clustering::zorder::parse_zorder_clause(clause)?;
+        let delta_schema = StructType::try_from(snapshot.schema())?;
+        let partition_columns = snapshot.metadata().partition_columns();
+        let mode = snapshot.effective_column_mapping_mode();
+        let option = |key: &str, default| -> Result<bool> {
+            options
+                .get(key)
+                .map(|value| value.trim().to_ascii_lowercase().parse::<bool>())
+                .transpose()
+                .map_err(|e| DeltaError::generic(format!("{key}: {e}")).into())
+                .map(|v| v.unwrap_or(default))
+        };
+        let columns = crate::clustering::zorder::resolve_and_validate_zorder_columns(
+            &delta_schema,
+            mode,
+            partition_columns,
+            &parsed,
+            option("spark.sql.caseSensitive", false)?,
+        )?;
+        const CHECK_STATS: &str =
+            "spark.databricks.delta.optimize.zorder.checkStatsCollection.enabled";
+        if option(CHECK_STATS, true)? {
+            let fields = delta_schema
+                .fields()
+                .filter(|field| {
+                    !partition_columns
+                        .iter()
+                        .any(|part| spark_case_insensitive_name_eq(field.name(), part))
+                })
+                .cloned();
+            let data_schema = StructType::try_new(fields)?;
+            let selected =
+                selected_stats_physical_paths(&data_schema, snapshot.table_properties(), mode, &[]);
+            let missing = columns
+                .iter()
+                .filter(|column| {
+                    !selected.iter().any(|stat| {
+                        physical_path_eq(stat.physical_path.path(), &column.physical_path)
+                    })
+                })
+                .map(|column| crate::clustering::format_logical_column_path(&column.logical_path))
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                return plan_err!(
+                    "[DELTA_ZORDERING_ON_COLUMN_WITHOUT_STATS] ZORDER BY requires statistics collection on [{}]. Set {CHECK_STATS}=false to disable this check.",
+                    missing.join(", ")
+                );
+            }
+        }
+        // Delta history uses Spark's UnresolvedAttribute.name, which quotes only path
+        // segments containing dots. Sort expressions still use the resolved schema names.
+        let names = parsed
+            .into_iter()
+            .map(|mut path| {
+                for part in &mut path {
+                    if part.contains('.') {
+                        *part = format!("`{part}`");
+                    }
+                }
+                path.join(".")
+            })
+            .collect::<Vec<_>>();
+        (columns, names)
+    } else {
+        (vec![], vec![])
+    };
     if is_full && !is_clustered {
         return plan_err!("OPTIMIZE FULL is not supported on non-liquid-clustered tables");
     }
     if is_clustered && filter.is_some() {
         return plan_err!("OPTIMIZE WHERE is not supported on liquid-clustered tables");
     }
-    if snapshot
-        .protocol()
-        .supports_writer_feature(&TableFeature::RowTracking)
-    {
-        // TODO: Preserve row IDs and row commit versions across OPTIMIZE rewrites.
-        return not_impl_err!("OPTIMIZE row-tracking preservation is not implemented");
-    }
+    let row_tracking_cols = RowTrackingScanColumns::enabled(&snapshot)
+        .then(|| RowTrackingScanColumns::names(&snapshot))
+        .transpose()?;
+    let zorder_logical_cols = resolved_zorder
+        .iter()
+        .map(|col| col.logical_path.clone())
+        .collect::<Vec<_>>();
+    let zorder_physical_cols = resolved_zorder
+        .iter()
+        .map(|col| col.physical_path.clone())
+        .collect::<Vec<_>>();
     let physical_clustering_cols = if is_clustered {
         crate::clustering::extract_physical_clustering_columns(&snapshot)?
     } else {
@@ -246,6 +320,41 @@ pub(crate) async fn plan(
         if !bins.is_empty() {
             optimized_partitions = 1;
         }
+    } else if !resolved_zorder.is_empty() {
+        let partition_columns = snapshot.physical_partition_columns();
+        let mut partitions: BTreeMap<BTreeMap<String, Option<String>>, Vec<Add>> = BTreeMap::new();
+        for add in candidates {
+            let mut key = add
+                .partition_values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<BTreeMap<_, _>>();
+            for column in &partition_columns {
+                let Some(value) = key.get_mut(&column.physical_name) else {
+                    continue;
+                };
+                if value.as_deref() == Some("") {
+                    let field = snapshot.schema().field_with_name(&column.logical_name)?;
+                    if crate::conversion::parse_optional_partition_value(
+                        value.as_deref(),
+                        field.data_type(),
+                    )?
+                    .is_null()
+                    {
+                        *value = None;
+                    }
+                }
+            }
+            partitions.entry(key).or_default().push(add);
+        }
+        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.0.0/spark/src/main/scala/org/apache/spark/sql/delta/commands/OptimizeTableStrategy.scala#L161-L189
+        for mut files in partitions.into_values() {
+            files.sort_by(|a, b| a.size.cmp(&b.size).then(a.path.cmp(&b.path)));
+            if !files.is_empty() {
+                bins.push(files);
+                optimized_partitions += 1;
+            }
+        }
     } else {
         let partition_columns = snapshot.physical_partition_columns();
         let mut partitions: BTreeMap<BTreeMap<String, Option<String>>, Vec<Add>> = BTreeMap::new();
@@ -319,9 +428,30 @@ pub(crate) async fn plan(
                 .map_err(|e| DeltaError::generic(e.to_string()))?,
         );
     }
+    writer_options.materialized_row_tracking_columns = row_tracking_cols.clone();
     let schema = snapshot.input_schema()?;
+    let scan_output_schema = if let Some((ref row_id_col, ref commit_ver_col)) = row_tracking_cols {
+        let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+        fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
+            row_id_col,
+            datafusion::arrow::datatypes::DataType::Int64,
+            true,
+        )));
+        fields.push(Arc::new(datafusion::arrow::datatypes::Field::new(
+            commit_ver_col,
+            datafusion::arrow::datatypes::DataType::Int64,
+            true,
+        )));
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    } else {
+        schema.clone()
+    };
+    let mut scan_config = scan_config;
+    scan_config.row_tracking_columns =
+        row_tracking_cols.map(|columns| RowTrackingScanColumns::new(&snapshot, columns));
     let operation = DeltaOperation::Optimize {
         predicate: optional_string(invocation, "predicate")?.map(str::to_string),
+        z_order_by: zorder_column_names.clone(),
         cluster_by: clustering_column_names.clone(),
     };
     let write_context = prepare_delta_write_context(
@@ -354,6 +484,7 @@ pub(crate) async fn plan(
         optimized_partitions,
         num_bins,
         parallelism,
+        zorder_columns: zorder_column_names,
         clustering_columns: clustering_column_names,
     };
     let mut assignments = vec![Vec::new(); parallelism];
@@ -371,50 +502,60 @@ pub(crate) async fn plan(
         assignments[task].push(index);
         assigned_bytes[task] = assigned_bytes[task].saturating_add(bytes);
     }
-    let mut partitions = bins
-        .into_iter()
-        .map(|files| {
-            encode_actions(files.into_iter().map(Action::Add).collect(), None)
-                .map(|batch| vec![batch])
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if partitions.is_empty() {
-        partitions.push(vec![]);
+    if bins.is_empty() {
+        bins.push(vec![]);
         assignments[0].push(0);
     }
-    let files = DataSourceExec::from_data_source(MemorySourceConfig::try_new(
-        &partitions,
-        delta_action_schema()?,
-        None,
-    )?);
-    let scan: Arc<dyn ExecutionPlan> = Arc::new(
-        DeltaScanByAddsExec::new(
-            files,
+    let scan = |groups: Vec<Vec<Add>>| -> Result<Arc<dyn ExecutionPlan>> {
+        let partitions = groups
+            .into_iter()
+            .map(|files| {
+                if files.is_empty() {
+                    return Ok(vec![]);
+                }
+                encode_actions(files.into_iter().map(Action::Add).collect(), None)
+                    .map(|batch| vec![batch])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let files = DataSourceExec::from_data_source(MemorySourceConfig::try_new(
+            &partitions,
+            delta_action_schema()?,
+            None,
+        )?);
+        Ok(Arc::new(
+            DeltaScanByAddsExec::new(
+                files,
+                snapshot.table_url().clone(),
+                snapshot.metadata().id().to_string(),
+                snapshot.version(),
+                scan_output_schema.clone(),
+                scan_output_schema.clone(),
+                scan_config.clone(),
+                None,
+                None,
+                None,
+                snapshot.load_config().catalog_managed_commits.clone(),
+            )
+            .preserve_file_groups(),
+        ))
+    };
+    let writer = |input: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(DeltaWriterExec::new(
+            input,
             snapshot.table_url().clone(),
-            snapshot.metadata().id().to_string(),
-            snapshot.version(),
+            writer_options.clone(),
+            snapshot.metadata().configuration().clone(),
+            snapshot.metadata().partition_columns().clone(),
+            PhysicalSinkMode::Append,
+            true,
             schema.clone(),
-            schema.clone(),
-            scan_config,
-            None,
-            None,
-            None,
-            snapshot.load_config().catalog_managed_commits.clone(),
-        )
-        .preserve_file_groups(),
-    );
-    let writer_input: Arc<dyn ExecutionPlan> = if !logical_clustering_cols.is_empty() {
-        let hilbert_expr = Arc::new(
-            crate::clustering::hilbert::HilbertKeyExpr::try_new_with_boundaries(
-                logical_clustering_cols.clone(),
-                clustering_string_boundaries,
-            )?,
-        );
-        let mut sort_exprs = vec![PhysicalSortExpr::new(hilbert_expr, SortOptions::default())];
-        // Append full-value clustering column expressions (both top-level and nested struct
-        // paths) as tie-breakers so identical Hilbert keys remain fully ordered.
-        let df_schema = datafusion_common::DFSchema::try_from(schema.clone())?;
-        for path in &logical_clustering_cols {
+            write_context.clone(),
+        )?))
+    };
+    let tie_breakers = |columns: &[Vec<String>]| -> Result<Vec<PhysicalSortExpr>> {
+        let df_schema = datafusion_common::DFSchema::try_from(scan_output_schema.clone())?;
+        let mut exprs = vec![];
+        for path in columns {
             if let Some((first, rest)) = path.split_first() {
                 let mut logical_expr = datafusion::logical_expr::Expr::Column(
                     datafusion_common::Column::from_name(first),
@@ -426,26 +567,54 @@ pub(crate) async fn plan(
                     ]);
                 }
                 let tie_breaker = session.create_physical_expr(logical_expr, &df_schema)?;
-                sort_exprs.push(PhysicalSortExpr::new(tie_breaker, SortOptions::default()));
+                exprs.push(PhysicalSortExpr::new(tie_breaker, SortOptions::default()));
             }
         }
+        Ok(exprs)
+    };
+    let sorted_writer = |groups, key: Arc<dyn PhysicalExpr>, ties: &[PhysicalSortExpr]| {
+        let mut sort_exprs = vec![PhysicalSortExpr::new(key, SortOptions::default())];
+        sort_exprs.extend_from_slice(ties);
         let ordering = LexOrdering::new(sort_exprs)
             .ok_or_else(|| DeltaError::generic("OPTIMIZE clustering requires a sort expression"))?;
-        Arc::new(SortExec::new(ordering, scan).with_preserve_partitioning(true))
-    } else {
-        scan
+        writer(Arc::new(
+            SortExec::new(ordering, scan(groups)?).with_preserve_partitioning(true),
+        ))
     };
-    let writer = Arc::new(DeltaWriterExec::new(
-        writer_input,
-        snapshot.table_url().clone(),
-        writer_options,
-        snapshot.metadata().configuration().clone(),
-        snapshot.metadata().partition_columns().clone(),
-        PhysicalSinkMode::Append,
-        true,
-        schema,
-        write_context,
-    )?);
+    let writer = if !logical_clustering_cols.is_empty() {
+        let ties = tie_breakers(&logical_clustering_cols)?;
+        let key = crate::clustering::hilbert::HilbertKeyExpr::try_new_with_boundaries(
+            logical_clustering_cols,
+            clustering_string_boundaries,
+        )?;
+        sorted_writer(bins, Arc::new(key), &ties)?
+    } else if !zorder_logical_cols.is_empty() {
+        let ties = tie_breakers(&zorder_logical_cols)?;
+        // ZORDER has one bin per table partition. Keep each bin's sort and writer
+        // together so its numeric range and string boundaries stay local to that bin.
+        // Union concatenates the output partitions in bin order for the task assignments.
+        let writers = bins
+            .into_iter()
+            .map(|files| {
+                let boundaries =
+                    extract_clustering_string_boundaries(&files, &zorder_physical_cols);
+                let bounds = crate::clustering::zorder::extract_zorder_coord_bounds(
+                    &files,
+                    &resolved_zorder,
+                    &boundaries,
+                );
+                let key = crate::clustering::zorder::ZOrderKeyExpr::try_new_with_stats(
+                    zorder_logical_cols.clone(),
+                    boundaries,
+                    bounds,
+                )?;
+                sorted_writer(vec![files], Arc::new(key), &ties)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        UnionExec::try_new(writers)?
+    } else {
+        writer(scan(bins)?)?
+    };
     let input = Arc::new(DeltaOptimizeRewriteExec::try_new(writer, assignments)?);
     DeltaMaintenanceExec::try_new(node.call.clone(), node.options.clone(), filter)?
         .with_optimize(input, rewrite_plan)
@@ -470,12 +639,14 @@ where
         optimized_partitions,
         num_bins,
         parallelism,
+        zorder_columns,
         clustering_columns,
         ..
     } = plan;
     let schema = snapshot.input_schema()?;
     let operation = DeltaOperation::Optimize {
         predicate: optional_string(invocation, "predicate")?.map(str::to_string),
+        z_order_by: zorder_columns.clone(),
         cluster_by: clustering_columns.clone(),
     };
     let finished = Utc::now().timestamp_millis();
@@ -614,10 +785,24 @@ where
     } else {
         Value::Null
     };
+    let zorder_stats = if !zorder_columns.is_empty() {
+        let removed_size = total_size(removed)?;
+        json!({
+            "strategyName": "all",
+            "inputCubeFiles": {"num": 0, "size": 0},
+            "inputOtherFiles": {"num": removed.len() as i64, "size": removed_size},
+            "inputNumCubes": 0,
+            "mergedFiles": {"num": removed.len() as i64, "size": removed_size},
+            "numOutputCubes": *optimized_partitions as i64,
+            "mergedNumCubes": Value::Null
+        })
+    } else {
+        Value::Null
+    };
     let row = json!({"path": snapshot.table_url().as_str().trim_end_matches('/'), "metrics": {
         "numFilesAdded": added.len(), "numFilesRemoved": removed.len(),
         "filesAdded": sizes(&added)?, "filesRemoved": sizes(removed)?, "partitionsOptimized": optimized_partitions,
-        "zOrderStats": null, "clusteringStats": clustering_stats, "numBins": num_bins, "numBatches": 1,
+        "zOrderStats": zorder_stats, "clusteringStats": clustering_stats, "numBins": num_bins, "numBatches": 1,
         "totalConsideredFiles": considered, "totalFilesSkipped": considered - removed.len(),
         "preserveInsertionOrder": false, "numFilesSkippedToReduceWriteAmplification": 0,
         "numBytesSkippedToReduceWriteAmplification": 0, "startTimeMs": started, "endTimeMs": finished,
@@ -1051,6 +1236,7 @@ mod tests {
                 optimized_partitions: 1,
                 num_bins: 1,
                 parallelism: 1,
+                zorder_columns: vec![],
                 clustering_columns: vec![],
             };
             let concurrent_action = match concurrent_change {

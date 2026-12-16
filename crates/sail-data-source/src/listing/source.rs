@@ -214,17 +214,12 @@ pub struct ListingDataSource<T: FormatFactory> {
     phantom: PhantomData<T>,
 }
 
-#[async_trait]
-impl<T: FormatFactory> DataSource for ListingDataSource<T> {
-    fn name(&self) -> &str {
-        T::name()
-    }
-
-    async fn create_source(
+impl<T: FormatFactory> ListingDataSource<T> {
+    async fn create_listing_source(
         &self,
         ctx: &dyn Session,
         info: SourceInfo,
-    ) -> Result<Arc<dyn TableSource>> {
+    ) -> Result<ListingTableSource> {
         let SourceInfo {
             paths,
             lakehouse_table,
@@ -445,7 +440,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
-        let source = ListingTableSource::try_new(ListingTableSourceConfig {
+        ListingTableSource::try_new(ListingTableSourceConfig {
             output_projection,
             table_paths: urls.into_iter().flatten().map(|url| (url, None)).collect(),
             recursive_file_lookup: recursive,
@@ -460,8 +455,49 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             partition_directories_only,
             partition_time_zone,
             compression,
-        })?;
-        Ok(Arc::new(source))
+        })
+    }
+}
+
+#[async_trait]
+impl<T: FormatFactory> DataSource for ListingDataSource<T> {
+    fn name(&self) -> &str {
+        T::name()
+    }
+
+    async fn create_source(
+        &self,
+        ctx: &dyn Session,
+        info: SourceInfo,
+    ) -> Result<Arc<dyn TableSource>> {
+        Ok(Arc::new(self.create_listing_source(ctx, info).await?))
+    }
+
+    async fn infer_file_table_schema(
+        &self,
+        ctx: &dyn Session,
+        info: SourceInfo,
+    ) -> Result<Option<(SchemaRef, Vec<String>)>> {
+        let source = self.create_listing_source(ctx, info).await?;
+        let partitions = source
+            .config()
+            .schema
+            .table_partition_cols()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        Ok(Some((source.schema(), partitions)))
+    }
+
+    fn parse_partition_value(
+        &self,
+        value: &str,
+        field: &Field,
+        time_zone: Option<&str>,
+    ) -> Result<Option<datafusion_common::ScalarValue>> {
+        Ok(Some(crate::listing::partition::parse_partition_value(
+            value, field, time_zone,
+        )?))
     }
 
     fn supports_registered_partitions(&self) -> bool {
@@ -564,6 +600,8 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         } else {
             resolve_listing_writer_url(path.clone())?
         };
+        // TODO: Support CTAS destination checks with vended credentials. These checks
+        // run before table creation, so a new Glue table still needs ambient S3 list access.
         match mode {
             SinkMode::ErrorIfExists => {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)

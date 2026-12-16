@@ -56,6 +56,8 @@ pub struct DeltaLoadTableResponse {
     pub commits: Option<Vec<DeltaCommit>>,
     #[serde(rename = "latest-table-version", default)]
     pub latest_table_version: Option<i64>,
+    #[serde(rename = "allowed-maintenance-operations", default)]
+    pub allowed_maintenance_operations: Option<Vec<String>>,
 }
 
 // The storage credentials are defined manually so that servers that issue no

@@ -663,6 +663,31 @@ async fn guard_checks_authority_before_resolving_but_allows_external_same_store(
 }
 
 #[tokio::test]
+async fn catalog_pointer_must_identify_the_same_object_as_a_table_scan() {
+    let (store, url, _) = fixture().await;
+    for raw in [
+        "table/metadata/v1.metadata.json",
+        "memory://bucket/table/new metadata/v1.metadata.json",
+        "memory://other/table/new metadata/v1.metadata.json",
+    ] {
+        assert!(
+            checked_metadata_pointer(&store, &url, raw).is_err(),
+            "{raw}"
+        );
+    }
+    for raw in [
+        "/table/metadata/v1.metadata.json",
+        "memory://bucket/table/new%20metadata/v1.metadata.json",
+        "memory://other/table/metadata/v1.metadata.json",
+    ] {
+        assert_eq!(
+            checked_metadata_pointer(&store, &url, raw).expect("pointer"),
+            crate::table::metadata_loader::metadata_location_to_object_path(raw).expect("reader")
+        );
+    }
+}
+
+#[tokio::test]
 async fn shared_manifests_refresh_and_missing_files_are_safe() {
     let (store, url, metadata) = fixture().await;
     let schema = IcebergProcedureType::ExpireSnapshots
@@ -1449,4 +1474,24 @@ async fn external_statistics_reachability_uses_the_store_and_key() {
         assert_eq!(other.head(&key).await.is_ok(), shared);
         assert!(store.base.head(&key).await.is_ok());
     }
+}
+
+#[test]
+fn same_table_location_ignores_trailing_slashes() {
+    assert!(same_table_location(
+        "s3://bucket/warehouse/table/",
+        "s3://bucket/warehouse/table"
+    ));
+    assert!(same_table_location(
+        "s3://bucket/warehouse/table///",
+        "s3://bucket/warehouse/table"
+    ));
+    assert_eq!(strip_trailing_slashes("/"), "/");
+    assert_eq!(strip_trailing_slashes("///"), "/");
+    assert_eq!(strip_trailing_slashes("file:///"), "file:///");
+    assert_eq!(strip_trailing_slashes(""), "");
+    assert!(!same_table_location(
+        "s3://bucket/warehouse/table1",
+        "s3://bucket/warehouse/table2"
+    ));
 }

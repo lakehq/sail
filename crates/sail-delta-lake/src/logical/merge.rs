@@ -106,6 +106,7 @@ pub fn expand_merge_node(mut info: MergeInfo) -> Result<LogicalPlan> {
         &[],
         MergePlanRequirements {
             preserve_unmodified_target_rows: matches!(mode, RowLevelWriteMode::CopyOnWrite),
+            reserved_write_columns: &[],
             source_metrics: true,
             effects: RowLevelEffectRequirements {
                 // Delta resolves both COW removals and MOR DV updates from touched paths.

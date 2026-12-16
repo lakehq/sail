@@ -26,10 +26,10 @@ use crate::ast::keywords::{
     Lazy, Like, Limit, Lines, Lite, Load, Local, Location, Map, Matched, Merge, Name, Namespace,
     Namespaces, No, Noscan, Not, Null, On, Optimize, Options, Or, Outputformat, Overwrite,
     Partition, Partitioned, Partitions, Properties, Purge, Recover, Refresh, Rename, Replace,
-    Reset, Restrict, Retain, Row, Run, Schema, Schemas, Serde, Serdeproperties, Set, Shallow, Show,
-    Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target, Tblproperties, Temp,
-    Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset, Update, Use, User,
-    Using, Vacuum, Values, Verbose, View, Views, When, With, Zone, Zorder,
+    Reset, Restore, Restrict, Retain, Row, Run, Schema, Schemas, Serde, Serdeproperties, Set,
+    Shallow, Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target,
+    Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset,
+    Update, Use, User, Using, Vacuum, Values, Verbose, View, Views, When, With, Zone, Zorder,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -38,7 +38,7 @@ use crate::ast::operator::{
     LessThan, LessThanEquals, LessThanGreaterThan, Minus, NotEquals, Percent, Plus,
     RightParenthesis, Semicolon, Slash, Spaceship, Tilde, TripleGreaterThan, VerticalBar,
 };
-use crate::ast::query::{AliasClause, IdentList, Query, WhereClause, WithClause};
+use crate::ast::query::{AliasClause, IdentList, Query, TemporalClause, WhereClause, WithClause};
 use crate::combinator::{boxed, compose, sequence, unit};
 use crate::common::Sequence;
 use crate::options::ParserOptions;
@@ -81,6 +81,14 @@ pub enum Statement {
         vacuum: Vacuum,
         target: Either<StringLiteral, ObjectName>,
         clauses: Vec<VacuumClause>,
+    },
+    Restore {
+        restore: Restore,
+        table: Option<Table>,
+        target: Either<StringLiteral, ObjectName>,
+        to: Option<To>,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        temporal: TemporalClause,
     },
     ConvertToDelta {
         convert: Convert,
@@ -154,7 +162,8 @@ pub enum Statement {
         #[parser(function = |(_, _, e, d), o| compose((e, d), o))]
         columns: Option<ColumnDefinitionList>,
         like: Option<(Like, ObjectName)>,
-        clone: Option<(Shallow, crate::ast::keywords::Clone, ObjectName)>,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        clone: Option<CloneTableClause>,
         using: Option<(Using, Ident)>,
         #[parser(function = |(_, q, e, d), o| compose((e, q, d), o))]
         clauses: Vec<CreateTableClause>,
@@ -166,7 +175,8 @@ pub enum Statement {
         external: Option<External>,
         table: Table,
         name: ObjectName,
-        clone: Option<(Shallow, crate::ast::keywords::Clone, ObjectName)>,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        clone: Option<CloneTableClause>,
         #[parser(function = |(_, _, e, d), o| compose((e, d), o))]
         columns: Option<ColumnDefinitionList>,
         using: Option<(Using, Ident)>,
@@ -198,6 +208,8 @@ pub enum Statement {
         truncate: Truncate,
         table: Table,
         name: ObjectName,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        partition: Option<PartitionClause>,
     },
     ShowTableProperties {
         show: Show,
@@ -288,6 +300,20 @@ pub enum Statement {
         local: Option<Local>,
         directory: Directory,
         destination: InsertDirectoryDestination,
+        #[parser(function = |(_, q, _, _), _| q)]
+        query: Query,
+    },
+    InsertIntoReplaceUsing {
+        #[parser(function = |(_, q, _, _), o| compose(q, o))]
+        with: Option<WithClause>,
+        insert: Insert,
+        into: Into,
+        table: Option<Table>,
+        name: ObjectName,
+        by_name: Option<(By, Name)>,
+        replace: Replace,
+        using: Using,
+        columns: IdentList,
         #[parser(function = |(_, q, _, _), _| q)]
         query: Query,
     },
@@ -1456,4 +1482,14 @@ pub struct ZOrderClause {
         ),
         Sequence<ObjectName, Comma>,
     >,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "Expr")]
+pub struct CloneTableClause {
+    pub shallow: Shallow,
+    pub clone: crate::ast::keywords::Clone,
+    pub source: ObjectName,
+    #[parser(function = |e, o| boxed(compose(e, o)).or_not())]
+    pub temporal: Option<Box<TemporalClause>>,
 }

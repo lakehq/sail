@@ -163,6 +163,8 @@ message ExtendedPhysicalExprNode {
     Float16LiteralExprNode float16_literal = 7;
     HilbertKeyExprNode hilbert_key = 8;
     ScalarUdfMetadataExprNode scalar_udf_metadata = 9;
+    ZOrderKeyExprNode zorder_key = 10;
+    IcebergZOrderExprNode iceberg_zorder = 11;
   }
 }
 
@@ -179,6 +181,20 @@ message HilbertColumnPath {
   repeated string string_boundaries = 2;
 }
 
+message ZOrderKeyExprNode {
+  repeated ZOrderColumnPath column_paths = 1;
+}
+
+message ZOrderColumnPath {
+  repeated string segments = 1;
+  repeated string string_boundaries = 2;
+  optional uint64 min_bound = 3;
+  optional uint64 max_bound = 4;
+  // Signed upper halves for unscaled decimal bounds, zero for u64 coordinates.
+  sint64 min_bound_high = 5;
+  sint64 max_bound_high = 6;
+}
+
 message Float16LiteralExprNode {
   // Absent means null; otherwise the raw IEEE 754 binary16 bits (0..65535).
   optional uint32 bits = 1;
@@ -187,6 +203,11 @@ message Float16LiteralExprNode {
 
 message SchemaEvolutionDefaultExprNode {
   bytes field = 1;
+}
+
+message IcebergZOrderExprNode {
+  uint32 var_length = 1;
+  uint32 max_output_size = 2;
 }
 
 message IcebergPartitionTransformExprNode {

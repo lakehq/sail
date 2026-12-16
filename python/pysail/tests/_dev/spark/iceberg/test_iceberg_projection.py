@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import re
+
 import pyarrow as pa
+import pytest
 from pyiceberg.schema import Schema
 from pyiceberg.types import IntegerType, NestedField, StringType, StructType
 
@@ -71,3 +74,45 @@ def test_nested_struct_projection_and_nulls(spark, tmp_path):
         assert result == [(1, None), (2, 7)]
     finally:
         catalog.drop_table(identifier)
+
+
+def _scan_projections(spark, query):
+    plan = spark.sql(f"EXPLAIN {query}").collect()[0][0]
+    return [line.split("projection=[", 1)[1].split("]", 1)[0] for line in plan.splitlines() if "DataSourceExec" in line]
+
+
+@pytest.mark.parametrize("partitioned", [False, True], ids=["unpartitioned", "partitioned"])
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "SELECT id, s.a, s.inner.x, dt FROM t",
+            [(1, None, None, "d1"), (2, None, None, "d1"), (3, 3, 30, "d2"), (4, 4, None, "d2")],
+        ),
+        ("SELECT id, s.a FROM t WHERE id > 1", [(2, None), (3, 3), (4, 4)]),
+        ("SELECT id, s.inner.x FROM t WHERE s.a > 3", [(4, None)]),
+    ],
+)
+def test_struct_field_access_reads_only_the_leaf(spark, tmp_path, partitioned, query, expected):
+    path = tmp_path / "struct_fields"
+    writer = (
+        spark.createDataFrame(
+            [(1, "d1", None), (2, "d1", (None, "b2", None)), (3, "d2", (3, "b3", (30,))), (4, "d2", (4, "b4", None))],
+            "id INT, dt STRING, s STRUCT<a: INT, b: STRING, inner: STRUCT<x: INT>>",
+        )
+        .coalesce(1)
+        .write.format("iceberg")
+    )
+    if partitioned:
+        writer = writer.partitionBy("dt")
+    writer.save(path.as_uri())
+    spark.read.format("iceberg").load(path.as_uri()).createOrReplaceTempView("t")
+
+    assert sorted(tuple(row) for row in spark.sql(query).collect()) == expected
+    # Partition columns turn the scan into a union of scans, and the filter stays above
+    # the scan. Neither may keep the scan from decoding only the accessed leaves.
+    projections = _scan_projections(spark, query)
+    assert projections
+    for projection in projections:
+        assert "get_field(s@" in projection, projections
+        assert not re.search(r"(^|, )s(@\d+)?( as [^,]+)?(, |$)", projection), projections

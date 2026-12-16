@@ -533,6 +533,7 @@ pub(super) fn delta_catalog_state(
     DeltaCatalogState {
         catalog_managed,
         commits,
+        data_reorganization_allowed: false,
         registered_before_log,
     }
 }

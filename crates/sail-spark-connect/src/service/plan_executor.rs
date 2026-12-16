@@ -258,8 +258,12 @@ pub(crate) async fn handle_execute_sql_command(
     let plan: spec::Plan = relation.clone().try_into()?;
     match plan {
         spec::Plan::Command(command) => {
+            let omit_schema = sail_sql_analyzer::statement::omit_schema_on_empty_result(&command);
             let mode = ExecutorMode::command_with_completion(move |schema, data| {
-                let data = concat_batches(&schema, data.iter())?;
+                let mut data = concat_batches(&schema, data.iter())?;
+                if omit_schema && data.num_rows() == 0 {
+                    data = data.project(&[])?;
+                }
                 let relation = Relation {
                     common: None,
                     rel_type: Some(relation::RelType::LocalRelation(LocalRelation {
@@ -368,7 +372,8 @@ pub(crate) async fn handle_execute_streaming_query_command(
             }))
         }
         Command::Stop(true) => {
-            spark.stop_streaming_query(&query_id.clone().into())?;
+            let handle = spark.stop_streaming_query(&query_id.clone().into())?;
+            handle.terminated(None).await?;
             None
         }
         Command::ProcessAllAvailable(true) => None,

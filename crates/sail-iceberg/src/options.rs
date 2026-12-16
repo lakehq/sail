@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, NaiveDateTime};
 use datafusion::catalog::Session;
 use datafusion::prelude::SessionConfig;
 use sail_common_datafusion::datasource::OptionLayer;
@@ -11,6 +12,7 @@ pub(crate) use sail_data_source::options::{
 };
 
 use crate::error::{DataSourceError, DataSourceResult};
+use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::snapshots::summary::validate_snapshot_properties;
 
 const SNAPSHOT_PROPERTY_PREFIX: &str = "snapshot-property.";
@@ -69,11 +71,45 @@ pub(crate) fn session_snapshot_properties(
     Ok(properties)
 }
 
+pub(crate) fn parse_timestamp_millis(value: &str) -> Option<i64> {
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
+        return Some(timestamp.timestamp_millis());
+    }
+    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+        .map(|timestamp| timestamp.and_utc().timestamp_millis())
+}
+
+fn parse_timestamp_as_of(key: &str, value: &str) -> DataSourceResult<Option<i64>> {
+    parse_timestamp_millis(value)
+        .map(Some)
+        .ok_or_else(|| DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(
+                "Invalid timestamp. Expected RFC3339 or 'yyyy-MM-dd HH:mm:ss.SSS'".to_string(),
+            ),
+        })
+}
+
 pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/options/iceberg.rs"));
 }
 
 impl r#gen::IcebergReadOptions {
+    pub(crate) fn has_snapshot_selector(&self) -> bool {
+        self.snapshot_id.is_some()
+            || self.version_as_of.is_some()
+            || self.timestamp_as_of.is_some()
+            || self.tag.is_some()
+            || self.use_ref.is_some()
+            || self
+                .branch
+                .as_deref()
+                .is_some_and(|name| name != MAIN_BRANCH)
+    }
+
     pub(crate) fn resolve_option_layers(options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         validate_snapshot_selectors(&options)?;
         let mut partial = r#gen::IcebergReadPartialOptions::initialize();
@@ -90,22 +126,47 @@ impl ResolveOptions for r#gen::IcebergReadOptions {
     }
 }
 
+pub(crate) fn snapshot_selector(lowercase_key: &str) -> Option<&'static str> {
+    match lowercase_key {
+        "versionasof" | "version_as_of" => Some("versionAsOf"),
+        "snapshotid" | "snapshot_id" | "snapshot-id" => Some("snapshotId"),
+        "timestampasof" | "timestamp_as_of" => Some("timestampAsOf"),
+        "as-of-timestamp" => Some("as-of-timestamp"),
+        "ref" | "use_ref" | "iceberg.ref" => Some("ref"),
+        "branch" => Some("branch"),
+        "tag" => Some("tag"),
+        _ => None,
+    }
+}
+
 // Validate before merging so that contradictory aliases cannot overwrite one another.
 fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> {
     let mut selected: Option<(&str, &str)> = None;
+    let mut start = None;
+    let mut end = None;
     for layer in options {
         let OptionLayer::OptionList { items } = layer else {
             continue;
         };
         for (key, value) in items {
-            let selector = match key.to_ascii_lowercase().as_str() {
-                "versionasof" | "version_as_of" => "versionAsOf",
-                "snapshotid" | "snapshot_id" | "snapshot-id" => "snapshotId",
-                "timestampasof" | "timestamp_as_of" => "timestampAsOf",
-                "ref" | "use_ref" | "iceberg.ref" => "ref",
-                "branch" => "branch",
-                "tag" => "tag",
-                _ => continue,
+            let lowercase_key = key.to_ascii_lowercase();
+            if matches!(lowercase_key.as_str(), "start-timestamp" | "end-timestamp") {
+                return Err(DataSourceError::InvalidOption {
+                    key: key.clone(),
+                    value: value.clone(),
+                    cause: Some(
+                        "Only changelog scans support 'start-timestamp' and 'end-timestamp'"
+                            .to_string(),
+                    ),
+                });
+            }
+            let (slot, selector) = match lowercase_key.as_str() {
+                "start-snapshot-id" => (&mut start, "start-snapshot-id"),
+                "end-snapshot-id" => (&mut end, "end-snapshot-id"),
+                _ => match snapshot_selector(&lowercase_key) {
+                    Some(selector) => (&mut selected, selector),
+                    None => continue,
+                },
             };
             if value.trim().is_empty() {
                 return Err(DataSourceError::InvalidOption {
@@ -114,7 +175,7 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
                     cause: Some("Iceberg snapshot selector must not be empty".to_string()),
                 });
             }
-            if let Some((previous, previous_value)) = selected
+            if let Some((previous, previous_value)) = *slot
                 && (previous != selector || previous_value != value)
             {
                 return Err(DataSourceError::InvalidOption {
@@ -126,8 +187,25 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
                     )),
                 });
             }
-            selected = Some((selector, value));
+            *slot = Some((selector, value));
         }
+    }
+    if let Some((key, value)) = start.or(end) {
+        // A version may name a branch. Resolve it against the table before rejecting time travel.
+        let cause = if selected
+            .is_some_and(|(selector, _)| !matches!(selector, "branch" | "versionAsOf"))
+        {
+            "Cannot use time travel in incremental scan"
+        } else if start.is_none() {
+            "Cannot set only `end-snapshot-id` for incremental scans. Please, set `start-snapshot-id` too."
+        } else {
+            return Ok(());
+        };
+        return Err(DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(cause.to_string()),
+        });
     }
     Ok(())
 }
@@ -337,5 +415,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn incremental_bounds_reject_time_travel_selectors_and_allow_version_as_of()
+    -> DataSourceResult<()> {
+        for items in [
+            vec![
+                ("start-snapshot-id".into(), "1".into()),
+                ("as-of-timestamp".into(), "1000".into()),
+            ],
+            vec![
+                ("end-snapshot-id".into(), "2".into()),
+                ("snapshot-id".into(), "1".into()),
+            ],
+            vec![
+                ("start-snapshot-id".into(), "1".into()),
+                ("tag".into(), "frozen".into()),
+            ],
+        ] {
+            let result =
+                r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+                    items,
+                }]);
+            assert!(
+                matches!(
+                    &result,
+                    Err(DataSourceError::InvalidOption { cause: Some(cause), .. })
+                        if cause == "Cannot use time travel in incremental scan"
+                ),
+                "unexpected result: {result:?}"
+            );
+        }
+
+        let named =
+            r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+                items: vec![
+                    ("start-snapshot-id".into(), "1".into()),
+                    ("versionAsOf".into(), "audit".into()),
+                ],
+            }])?;
+        assert_eq!(named.start_snapshot_id, Some(1));
+        assert_eq!(named.version_as_of.as_deref(), Some("audit"));
+
+        let plain =
+            r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+                items: vec![("versionAsOf".into(), "audit".into())],
+            }])?;
+        assert_eq!(plain.start_snapshot_id, None);
+        Ok(())
     }
 }

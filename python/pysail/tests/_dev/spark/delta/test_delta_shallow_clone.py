@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 from pyspark.errors import AnalysisException, PySparkException
 
+from pysail.testing.spark.session import spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/bb1057f4367f555b01e299fd1690d85aafc0ac4c/spark/src/test/scala/org/apache/spark/sql/delta/CloneTableSuiteBase.scala#L100-L255
@@ -141,8 +142,6 @@ def test_shallow_clone_rejections_preserve_destination(spark, tmp_path):
     _append(spark, source_path, [(1, "source")])
     _create_delta_table(spark, destination_path, "id BIGINT, p STRING")
     _append(spark, destination_path, [(2, "destination")])
-    advanced = _identifier(tmp_path / "mapped")
-    _create_delta_table(spark, tmp_path / "mapped", "id BIGINT", "TBLPROPERTIES ('delta.columnMapping.mode'='name')")
     parquet_path = tmp_path / "parquet"
     spark.range(1).write.parquet(str(parquet_path))
     before = _logs(destination_path)
@@ -150,15 +149,11 @@ def test_shallow_clone_rejections_preserve_destination(spark, tmp_path):
     for sql in [
         f"CREATE TABLE {destination} SHALLOW CLONE {source}",
         f"CREATE OR REPLACE TABLE {destination} SHALLOW CLONE {_identifier(tmp_path / 'missing')}",
-        f"CREATE OR REPLACE TABLE {destination} SHALLOW CLONE {advanced}",
         f"CREATE OR REPLACE TABLE {destination} SHALLOW CLONE parquet.`{escape_sql_identifier(str(parquet_path))}`",
-        f"CREATE OR REPLACE TABLE {destination} SHALLOW CLONE {source} TBLPROPERTIES ('delta.enableDeletionVectors'='true')",
         f"CREATE OR REPLACE TABLE {source} SHALLOW CLONE {source}",
         f"CREATE OR REPLACE TABLE {source} SHALLOW CLONE {_identifier(source_path / '..' / 'source')}",
         f"CREATE TABLE {_identifier(parquet_path)} SHALLOW CLONE {source}",
         f"REPLACE TABLE {_identifier(tmp_path / 'absent')} SHALLOW CLONE {source}",
-        f"CREATE TABLE {_identifier(tmp_path / 'deep')} DEEP CLONE {source}",
-        f"CREATE TABLE {_identifier(tmp_path / 'historical')} SHALLOW CLONE {source} VERSION AS OF 0",
     ]:
         with pytest.raises(PySparkException):
             spark.sql(sql).collect()
@@ -302,9 +297,53 @@ def test_clone_reusing_renamed_table_name_preserves_archived_rows(spark, tmp_pat
             spark.range(value, value + 1).write.format("delta").save(str(tmp_path / name))
         spark.sql(f"CREATE TABLE {original} SHALLOW CLONE {_identifier(tmp_path / 'first')}")
         spark.sql(f"ALTER TABLE {original} RENAME TO {archived}")
+        old_path = tmp_path / "warehouse" / "original"
+        before = _logs(old_path)
+        assert before
+        source = _identifier(tmp_path / "second")
         with pytest.raises(AnalysisException, match="destination already exists"):
-            spark.sql(f"CREATE OR REPLACE TABLE {original} SHALLOW CLONE {_identifier(tmp_path / 'second')}").collect()
+            spark.sql(
+                f"CREATE TABLE {original} SHALLOW CLONE {source} LOCATION '{escape_sql_string_literal(str(old_path))}'"
+            ).collect()
+        assert not spark.catalog.tableExists(original)
+
+        spark.sql(f"CREATE OR REPLACE TABLE {original} SHALLOW CLONE {source}")
+        spark.sql(f"INSERT INTO {original} VALUES (3)")
+        assert [row.id for row in spark.table(original).orderBy("id").collect()] == [2, 3]
         assert [row.id for row in spark.table(archived).collect()] == [1]
+        assert _logs(old_path) == before
+    finally:
+        spark.sql(f"DROP DATABASE {database} CASCADE")
+
+
+def test_clone_occupied_default_location_allows_explicit_destination(spark, tmp_path):
+    database = f"clone_{uuid.uuid4().hex}"
+    warehouse = tmp_path / "warehouse"
+    spark.sql(f"CREATE DATABASE {database} LOCATION '{escape_sql_string_literal(str(warehouse))}'")
+    target = f"{database}.occupied"
+    source = _identifier(tmp_path / "source")
+    try:
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        occupied = warehouse / "occupied"
+        occupied.mkdir(parents=True)
+        sentinel = occupied / "sentinel"
+        sentinel.write_bytes(b"unrelated")
+        with pytest.raises(AnalysisException, match="LOCATION_ALREADY_EXISTS"):
+            spark.sql(f"CREATE OR REPLACE TABLE {target} SHALLOW CLONE {source}").collect()
+        assert not spark.catalog.tableExists(target)
+        location = escape_sql_string_literal(str(tmp_path / "destination"))
+        spark.sql(f"CREATE OR REPLACE TABLE {target} SHALLOW CLONE {source} LOCATION '{location}'")
+        assert [row.id for row in spark.table(target).collect()] == [0]
+        before = _logs(tmp_path / "destination")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {target} SHALLOW CLONE {source}")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {target} (id BIGINT) USING DELTA")
+        assert _logs(tmp_path / "destination") == before
+        spark.sql(f"INSERT INTO {source} VALUES (1)")
+        spark.sql(f"REPLACE TABLE {target} SHALLOW CLONE {source}")
+        assert [row.id for row in spark.table(target).orderBy("id").collect()] == [0, 1]
+        assert [row.id for row in spark.table(_identifier(tmp_path / "destination")).orderBy("id").collect()] == [0, 1]
+        assert list(occupied.iterdir()) == [sentinel]
+        assert sentinel.read_bytes() == b"unrelated"
     finally:
         spark.sql(f"DROP DATABASE {database} CASCADE")
 
@@ -393,3 +432,146 @@ def test_existing_path_clone_skips_source(spark, tmp_path, source_kind):
     result = spark.sql(f"CREATE TABLE IF NOT EXISTS {_identifier(destination)} SHALLOW CLONE {source}")
     assert result.collect() == []
     assert _logs(destination) == before
+
+
+@pytest.mark.parametrize("alias", ["path", "uri", "symlink", "table-symlink", "dangling-symlink", "cwd"])
+def test_clone_avoids_empty_table_in_shared_warehouse(spark, tmp_path, monkeypatch, alias):
+    first, second = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
+    source = _identifier(tmp_path / "source")
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir()
+    other = warehouse
+    if alias == "symlink":
+        other = tmp_path / "alias"
+        other.symlink_to(warehouse, target_is_directory=True)
+    table_location = ""
+    if alias in ("table-symlink", "dangling-symlink"):
+        target = warehouse / "item"
+        if alias == "table-symlink":
+            target.mkdir()
+        link = tmp_path / "external"
+        link.symlink_to(target.relative_to(tmp_path), target_is_directory=True)
+        table_location = f" LOCATION '{escape_sql_string_literal(str(link))}/'"
+    elif alias == "cwd":
+        (warehouse / "item").mkdir()
+        monkeypatch.chdir(warehouse / "item")
+        table_location = " LOCATION ''"
+    location = other.as_uri() if alias == "uri" else str(other)
+    spark.sql(f"CREATE DATABASE {first} LOCATION '{escape_sql_string_literal(str(warehouse))}'")
+    try:
+        spark.sql(f"CREATE DATABASE {second} LOCATION '{escape_sql_string_literal(location)}'")
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        spark.sql(f"CREATE TABLE {first}.item (id BIGINT) USING PARQUET{table_location}")
+        spark.sql(f"CREATE TABLE {second}.item SHALLOW CLONE {source}")
+        spark.sql(f"INSERT INTO {second}.item VALUES (2)")
+        assert not (warehouse / "item" / "_delta_log").exists()
+        if alias == "dangling-symlink":
+            (warehouse / "item").mkdir()
+        if alias == "cwd":
+            assert spark.table(f"{first}.item").collect() == []
+        else:
+            spark.sql(f"INSERT INTO {first}.item VALUES (3)")
+            assert [row.id for row in spark.table(f"{first}.item").collect()] == [3]
+        assert [row.id for row in spark.table(f"{second}.item").orderBy("id").collect()] == [0, 2]
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {second} CASCADE")
+        spark.sql(f"DROP DATABASE IF EXISTS {first} CASCADE")
+
+
+@pytest.mark.parametrize("location", ["file://otherhost/bad", ""], ids=["remote-host", "empty"])
+def test_clone_ignores_unrelated_invalid_location(spark, tmp_path, location):
+    first, second = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
+    source = _identifier(tmp_path / "source")
+    warehouse = tmp_path / "warehouse"
+    spark.sql(f"CREATE DATABASE {first} LOCATION '{escape_sql_string_literal(str(warehouse))}'")
+    try:
+        spark.sql(f"CREATE DATABASE {second}")
+        spark.sql(f"CREATE TABLE {second}.unrelated (id BIGINT) USING PARQUET LOCATION '{location}'")
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        spark.sql(f"CREATE TABLE {first}.item SHALLOW CLONE {source}")
+        assert [row.id for row in spark.table(f"{first}.item").collect()] == [0]
+        assert (warehouse / "item" / "_delta_log").is_dir()
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {second} CASCADE")
+        spark.sql(f"DROP DATABASE IF EXISTS {first} CASCADE")
+
+
+@pytest.mark.parametrize("alias", ["missing", "symlink", "encoded", "database"])
+def test_clone_resolves_dot_segments_before_warehouse_symlinks(spark, tmp_path, alias):
+    database, owner = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
+    source = _identifier(tmp_path / "source")
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir()
+    if alias in ("symlink", "database"):
+        nested = tmp_path / "other" / "nested"
+        nested.mkdir(parents=True)
+        (warehouse / "nested").symlink_to(nested, target_is_directory=True)
+    base = warehouse / "nested" / ".."
+    db_location = base if alias == "database" else warehouse
+    table_location = str((warehouse if alias == "database" else base) / "item")
+    if alias == "encoded":
+        table_location = f"{warehouse.as_uri()}/nested/%2e%2E/%69tem"
+    spark.sql(f"CREATE DATABASE {database} LOCATION '{escape_sql_string_literal(str(db_location))}'")
+    try:
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        spark.sql(
+            f"CREATE TABLE {owner} (id BIGINT) USING PARQUET LOCATION '{escape_sql_string_literal(table_location)}'"
+        )
+        spark.sql(f"CREATE TABLE {database}.item SHALLOW CLONE {source}")
+        spark.sql(f"INSERT INTO {database}.item VALUES (2)")
+        assert spark.table(owner).collect() == []
+        assert not (warehouse / "item" / "_delta_log").exists()
+        spark.sql(f"INSERT INTO {owner} VALUES (42)")
+        assert [row.id for row in spark.table(owner).collect()] == [42]
+        assert [row.id for row in spark.table(f"{database}.item").orderBy("id").collect()] == [0, 2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {owner}")
+        spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+def test_unrelated_uncertain_clone_does_not_block_managed_tables(remote, tmp_path):
+    # A directory in place of the first commit fails publication after the
+    # catalog reservation. Keep the uncertain table in a separate session.
+    denied = tmp_path / "denied"
+    (denied / "_delta_log" / "00000000000000000000.json").mkdir(parents=True)
+    source = _identifier(tmp_path / "source")
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        spark.sql(f"CREATE DATABASE clones LOCATION '{escape_sql_string_literal(str(tmp_path / 'warehouse'))}'")
+        spark.sql(f"CREATE TABLE clones.present SHALLOW CLONE {source}")
+        with pytest.raises(PySparkException, match="commit state unknown"):
+            spark.sql(
+                f"CREATE TABLE clones.failed SHALLOW CLONE {source} LOCATION '{escape_sql_string_literal(str(denied))}'"
+            ).collect()
+        spark.sql(f"CREATE TABLE IF NOT EXISTS clones.present SHALLOW CLONE {source}")
+        spark.sql(f"CREATE TABLE clones.other SHALLOW CLONE {source}")
+        spark.sql("CREATE TABLE clones.regular (id INT) USING PARQUET")
+        assert [row.id for row in spark.table("clones.other").collect()] == [0]
+        with pytest.raises(PySparkException, match="storage reconciliation"):
+            spark.sql(f"CREATE TABLE IF NOT EXISTS clones.failed SHALLOW CLONE {source}").collect()
+
+
+@pytest.mark.parametrize("alias", ["uri", "symlink"])
+def test_clone_rejects_occupied_table_in_shared_warehouse_alias(spark, tmp_path, alias):
+    first, second = [f"clone_{uuid.uuid4().hex}" for _ in range(2)]
+    source = _identifier(tmp_path / "source")
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir()
+    other = warehouse
+    if alias == "symlink":
+        other = tmp_path / "alias"
+        other.symlink_to(warehouse, target_is_directory=True)
+    location = other.as_uri() if alias == "uri" else str(other)
+    spark.sql(f"CREATE DATABASE {first} LOCATION '{escape_sql_string_literal(str(warehouse))}'")
+    try:
+        spark.sql(f"CREATE DATABASE {second} LOCATION '{escape_sql_string_literal(location)}'")
+        spark.range(1).write.format("delta").save(str(tmp_path / "source"))
+        spark.sql(f"CREATE TABLE {first}.item (id BIGINT) USING PARQUET")
+        spark.sql(f"INSERT INTO {first}.item VALUES (10)")
+        with pytest.raises(AnalysisException, match="LOCATION_ALREADY_EXISTS"):
+            spark.sql(f"CREATE TABLE {second}.item SHALLOW CLONE {source}").collect()
+        assert [row.id for row in spark.table(f"{first}.item").collect()] == [10]
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {second} CASCADE")
+        spark.sql(f"DROP DATABASE IF EXISTS {first} CASCADE")
