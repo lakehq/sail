@@ -6,7 +6,8 @@ rank: 3
 # Unified Query Plan Design
 
 This proposal gives Sail one plan representation from SQL or Spark Connect input to distributed tasks.
-It targets compatibility with [Sail v0.8.0](https://github.com/lakehq/sail/tree/2880211d67f8e95eba23636080d06e23dcc3efb7) and DataFusion 56.
+Code links in this document reference [Sail v0.8.0](https://github.com/lakehq/sail/tree/2880211d67f8e95eba23636080d06e23dcc3efb7) and DataFusion 56.
+Migration milestones target compatibility with the latest `main` branch and catch up whenever the existing planner is updated.
 The Rust examples sketch the proposed interfaces. The verification section describes work still to do.
 
 In the [current planner](/concepts/query-planning/), Sail translates a [query specification](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-common/src/spec/plan.rs) into a DataFusion logical plan.
@@ -16,11 +17,11 @@ Some decisions depend on information spread across these representations.
 For example, the job planner must decide whether tasks can safely recompute a join input or need to read one materialized result.
 
 The proposal keeps those decisions in a Sail `PlanGraph`.
-Analysis assigns column identities. Logical optimization rewrites the query while preserving its meaning.
-Physical planning selects algorithms and makes data movement explicit.
+Analysis assigns column identities. Logical planning lowers subqueries and rewrites the query while preserving its meaning.
+Physical planning plans reads, formats, and algorithms and makes data movement explicit.
 The scheduler cuts the graph at exchanges. Only task execution builds a DataFusion `ExecutionPlan`.
 
-## A Query Through the Planner
+## A Query Walkthrough
 
 Consider a self-join that gives both result columns the same name.
 
@@ -45,7 +46,7 @@ The sorted join produces four `(1, 1)` rows and one `(2, 2)` row. The query skip
 4. **Plan execution.** One legal plan shuffles both inputs by key for a partitioned hash join.
    Each partition can return its first three sorted rows. After an ordered merge, a global limit skips one row and takes two.
    Skipping a row in every partition could discard rows that belong in the result.
-5. **Bind and dispatch.** Both join keys now occupy slot 0, each on a different input port.
+5. **Bind and dispatch.** Both join keys now occupy slot 0, each on a different input.
    The scheduler sends each task its [fragment](#from-exchanges-to-jobgraph) and the bindings it needs to run.
 
 Three distinctions make this possible. A column has an identity independent of its name and position.
@@ -58,16 +59,16 @@ A **rule** transforms a graph synchronously. A **schedule** composes rules and c
 The engine owns the schedule, the service performs I/O, and the backend holds live resources.
 This split lets the same planning code run against recorded answers in tests.
 
-| Proposed crate        | Responsibility                                                                                       |
-| --------------------- | ---------------------------------------------------------------------------------------------------- |
-| `sail-plan-core`      | Graph, constraints, rule composition, property checks, fragment extraction, and reference evaluation |
-| `sail-plan-macros`    | Generate rule contracts from `#[rule]` declarations                                                  |
-| `sail-plan-analyzer`  | Resolve names, functions, scopes, types, and commands                                                |
-| `sail-plan-optimizer` | Lower subqueries, rewrite relations, prepare operators, select strategies, and validate rewrites     |
-| `sail-plan-engine`    | Track rule guarantees, run schedules, and suspend or resume planning                                 |
-| `sail-plan-service`   | Expose async APIs, fulfill requests, manage caches, and coordinate execution                         |
-| `sail-plan-backend`   | Admit plans, manage leases, bind kernels, and build task-local DataFusion plans                      |
-| `sail-plan-function`  | Register primitive contracts and matching kernel factories                                           |
+| Proposed crate        | Responsibility                                                                                        |
+| --------------------- | ----------------------------------------------------------------------------------------------------- |
+| `sail-plan-core`      | Graph, constraints, rule contracts, property checks, fragment extraction, and reference evaluation    |
+| `sail-plan-macros`    | Generate rule contracts from `#[rule]` declarations                                                   |
+| `sail-plan-analyzer`  | Resolve names, functions, scopes, types, and commands                                                 |
+| `sail-plan-optimizer` | Lower subqueries, rewrite relations, plan reads and formats, select strategies, and validate rewrites |
+| `sail-plan-engine`    | Track rule guarantees, run schedules, and suspend or resume planning                                  |
+| `sail-plan-service`   | Expose async APIs, fulfill requests, manage caches, and coordinate execution                          |
+| `sail-plan-backend`   | Admit plans, manage leases, bind kernels, and build task-local DataFusion plans                       |
+| `sail-plan-function`  | Register primitive contracts and matching kernel factories                                            |
 
 The diagram and dependency table show the target architecture after [migration](#migration-and-acceptance).
 Arrows point from each planner crate to its direct dependencies. Dashed arrows mark compile-time dependencies.
@@ -107,20 +108,20 @@ The [CLI](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dc
 ::: details Module layout
 
 Use `mod.rs` for directory modules. Keep construction, validation, and interpretation separate.
-For example, the core defines joins in `graph/operator/join.rs` and checks their strategies in `constraint/strategies.rs`.
+For example, the core defines joins in `graph/relation/join.rs` and checks their strategies in `constraint/strategies.rs`.
 The optimizer selects a strategy in `physical/join_strategy.rs` and enforces properties in `physical/enforcement.rs`.
 The backend instantiates it in `kernel/join.rs`.
 
 | Crate                 | Modules                                                                                                                                              |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sail-plan-core`      | `graph/` (including `resources/` and `fragment.rs`), `rule/combinator/`, `constraint/`, `boundary/`, `properties/`, `rewrite/`, `evaluation/`        |
+| `sail-plan-core`      | `graph/` (including `resources/` and `fragment.rs`), `error.rs`, `rule/`, `constraint/`, `boundary/`, `properties/`, `rewrite/`, `evaluation/`       |
 | `sail-plan-macros`    | `parse.rs` and `expand.rs`                                                                                                                           |
 | `sail-plan-analyzer`  | `analysis/`, including the function resolver registry                                                                                                |
 | `sail-plan-function`  | `registry/` and one module per function family, including `scalar/`, `aggregate/`, and `window/`                                                     |
-| `sail-plan-optimizer` | `logical/`, `preparation/`, `physical/` (including `join_reorder/` and `scan_partitions.rs`), and `statistics/`                                      |
+| `sail-plan-optimizer` | `logical/`, `physical/` (including reads, formats, streaming, `join_reorder/`, and `scan_partitions.rs`), and `statistics/`                          |
 | `sail-plan-engine`    | Private `computation/` for composition, `runtime/` for batches, IDs, and budgets, and `schedule/` for typed plans, worklists, feedback, and dispatch |
-| `sail-plan-service`   | `compile.rs`, `execute.rs`, `explain.rs`, `config.rs`, `diagnostics.rs`, `services/`, and temporary `migration/` adapters                            |
-| `sail-plan-backend`   | `job.rs` (`JobRunner` and `JobService`), `admission/`, `datafusion.rs`, `registry/`, `arrow/`, and `kernel/`                                         |
+| `sail-plan-service`   | `compile.rs`, `execute.rs`, `explain.rs`, `config.rs`, `error.rs`, `diagnostics.rs`, `services/`, and temporary `migration/` adapters                |
+| `sail-plan-backend`   | `error.rs`, `job.rs` (`JobRunner` and `JobService`), `admission/`, `datafusion.rs`, `registry/`, `arrow/`, and `kernel/`                             |
 | `sail-execution`      | `job_graph/` for scheduling and exchanges, `proto/` for fragment and payload codecs                                                                  |
 
 Use _plan_ for a relation or command and _graph_ for its storage. Avoid “IR” in code and diagnostics.
@@ -140,7 +141,7 @@ A relation root returns rows. `Relation.schema` resolves to a `RelationSchema` t
 `Command.schema` resolves to the client-facing result `Schema`, even when the command returns no rows.
 If a relation uses the command result as input, it assigns a fresh `AttributeId` to each field.
 
-`CommandOperator` records the input edges. For example, `EXPLAIN` references the plan being explained, and a write references the relation to write.
+`CommandKind` records the input edges. For example, `EXPLAIN` references the plan being explained, and a write references the relation to write.
 The command also declares its [preconditions and effects](#formats-and-commands), including the publication policy for a write.
 
 ::: details Graph storage and root selection
@@ -156,7 +157,7 @@ pub enum PlanRoot {
 
 pub struct PlanGraph {
     root: PlanRoot,
-    context: OperationContext,
+    context: PlanContext,
     symbols: SymbolTable,
     types: Vec<DataType>,
     values: ValueStore,
@@ -167,16 +168,23 @@ pub struct PlanGraph {
 }
 
 pub struct Relation {
-    operator: Operator,
-    schema: Resolution<RelationSchema>,
+    kind: RelationKind,
+    schema: Deferred<RelationSchema>,
     origin: Origin,
 }
 
 pub struct Command {
-    operator: CommandOperator,
-    schema: Resolution<Schema>,
+    kind: CommandKind,
+    schema: Deferred<Schema>,
     origin: Origin,
     // Preconditions and effects omitted.
+}
+
+pub struct Expression {
+    kind: ExpressionKind,
+    field: Deferred<Field>,
+    properties: Deferred<ExpressionProperties>,
+    origin: Origin,
 }
 
 pub struct Field {
@@ -201,9 +209,9 @@ pub struct RelationSchema {
     pub metadata: Metadata,
 }
 
-pub enum Resolution<T, U = ()> {
+pub enum Deferred<T, U = ()> {
     Pending(U),
-    Resolved(T),
+    Ready(T),
 }
 
 pub enum ColumnReference {
@@ -213,13 +221,13 @@ pub enum ColumnReference {
 }
 
 pub struct InputSlot {
-    port: InputPort,
+    input: InputIndex,
     position: u32,
 }
 ```
 
 Start from a valid leaf such as `PlanGraph::from_scan`, `Values`, or a leaf command.
-Relation operator methods accept explicit input IDs in port order and return `PlanResult<RelationId>`.
+Relation operator methods accept explicit input IDs in input order and return `PlanResult<RelationId>`.
 `prepare_relation` checks edges and limits before the append reserves space.
 Adding an expression, type, value, or resource leaves the root unchanged.
 Use `select_relation_root` or its command counterpart to restore an enclosing root after constructing a subquery.
@@ -231,7 +239,7 @@ Existing indices survive suspension and remain valid until compaction.
 
 A `Schema` describes an ordered list of fields and carries schema-level metadata. It has no column bindings.
 A `RelationSchema` lists the attributes of a relation in column order. Each `Attribute` pairs a field with its binding identity.
-In the [self-join](#a-query-through-the-planner), the two scans share a `Schema` but have distinct `RelationSchema` values.
+In the [self-join](#a-query-walkthrough), the two scans share a `Schema` but have distinct `RelationSchema` values.
 
 `Field.metadata` describes one field. `Schema.metadata` and `RelationSchema.metadata` describe the collection as a whole.
 Removing binding IDs from a `RelationSchema` yields a `Schema` with the same field order and both levels of metadata.
@@ -255,7 +263,7 @@ Two parents that point to the same arena entry share storage. To guarantee a sin
 ### Operators and Expressions
 
 Keep each decision on the operator that owns it.
-`Resolution<T, U = ()>` holds either `Pending(U)`, with any syntax needed later, or `Resolved(T)`.
+`Deferred<T, U = ()>` holds either `Pending(U)`, with any syntax needed later, or `Ready(T)`.
 For example, analysis can resolve a join condition while its strategy is still pending.
 
 ```rust
@@ -263,8 +271,8 @@ pub struct Join {
     pub left: RelationId,
     pub right: RelationId,
     pub kind: JoinKind,
-    pub condition: Resolution<JoinPredicate, JoinSyntax>,
-    pub strategy: Resolution<JoinStrategy>,
+    pub condition: Deferred<JoinPredicate, JoinSyntax>,
+    pub strategy: Deferred<JoinStrategy>,
 }
 
 pub enum JoinStrategy {
@@ -324,13 +332,13 @@ Store child values before their parents in `ValueStore`. Normalize only where a 
 - **Analyzed expressions** include literals, columns, outer references, Boolean and comparison operators, `BETWEEN`, patterns, casts, `CASE`, `IN`, lambdas, subqueries, scalar results, and file metadata.
   Represent negation explicitly. For example, `IS DISTINCT FROM` negates null-safe equality.
 - **Calls** use one variant throughout resolution. Keep the spelling and argument display names for diagnostics and output naming.
-  Analysis replaces the expression or resolves `Pending(FunctionSyntax)` to `Resolved(FunctionId)`.
+  Analysis replaces the expression or resolves `Pending(FunctionSyntax)` to `Ready(FunctionId)`.
   The enclosing expression holds the result field and properties. Coerced children supply the parameter types.
 
 ```rust
 pub struct FunctionCall {
     pub site: SiteId,
-    pub function: Resolution<FunctionId, FunctionSyntax>,
+    pub function: Deferred<FunctionId, FunctionSyntax>,
     pub arguments: Vec<CallArgument>,
     // Family-specific clauses and call options omitted.
 }
@@ -354,7 +362,7 @@ pub struct FunctionCall {
 | Streaming              | Source wrapper, batch adapter, flow projection/filter/limit, collector, and supported sinks. Watermark and incremental state contracts are reserved separately.                                                           |
 
 Swapping join inputs, changing a state-producing aggregate call, or shortening a sort prefix can invalidate a strategy or layout.
-If the rewrite cannot reestablish a legal choice, reset the affected field to `Pending(())` and drop `ImplementationsSelected`.
+If the rewrite cannot reestablish a legal choice, reset the affected field to `Pending(())` and drop `PhysicalStrategiesSelected`.
 `CoalescePartitions` reduces the partition count without a shuffle. `GatherPartitions` brings all rows into one partition.
 A partial sort records the prefix length.
 
@@ -397,18 +405,18 @@ pub struct SnapshotDefinition {
 In the self-join, each `Scan` has its own `SiteId`, projection, pushed predicates, and residual filters.
 Both scans refer to the same `SourceId` and `SnapshotId`.
 A checked lookup verifies that the snapshot belongs to the source. A pending selector must be resolved before execution.
-`Resolved(None)` is reserved for sources that need no snapshot.
+`Ready(None)` is reserved for sources that need no snapshot.
 Calls likewise share a function definition while keeping their own arguments, options, and result fields.
 
-`snapshot_for(source, id)` rejects mismatched sources. Failed lookups make predicates return false and produce diagnostics at admission.
+`snapshot(source, id)` rejects mismatched sources. Failed lookups make predicates return false and produce diagnostics at admission.
 Keep the source, selector, and read choices independent on each scan.
 
 ```rust
 pub struct Scan {
     pub site: SiteId,
-    pub source: Resolution<SourceId, SourceSyntax>,
-    pub snapshot: Resolution<Option<SnapshotId>, SnapshotSelector>,
-    pub read: Resolution<ScanRead>,
+    pub source: Deferred<SourceId, SourceSyntax>,
+    pub snapshot: Deferred<Option<SnapshotId>, SnapshotSelector>,
+    pub read: Deferred<ScanRead>,
 }
 ```
 
@@ -419,49 +427,49 @@ A published graph is immutable. A rule takes ownership of one plan version and b
 1. **Validate storage.** Check the root, arena sizes, and indices before dereferencing them.
    Every structural edge must decrease a checked topological rank, including edges from exchange readers to writers.
    Check subqueries, command inputs, defaults, windows, pushed filters, extensions, samples, type and value children, and resource definitions.
-   Validate fragment input leaves against their ports.
+   Validate fragment input leaves against their fragment inputs.
    Check lexical references against their binders separately and reject unsupported cycles.
-2. **Build.** Start with a leaf. Appending a relation checks its inputs in port order and reserves space before changing the root.
+2. **Build.** Start with a leaf. Appending a relation checks its inputs in order and reserves space before changing the root.
    Failure leaves the prior entries and root intact. A second branch can become the root temporarily without invalidating the first branch.
 3. **Rewrite.** Walk the original entries bottom up with an explicit stack. Append replacements and recompute affected fields and strategies.
-   Reuse a result only in the same lexical scope, port layout, demand, and evaluation site.
+   Reuse a result only in the same lexical scope, input layout, demand, and evaluation site.
    Process new work in a later bounded pass.
    Charge graph growth and visits in distinct contexts separately.
 4. **Import and compact.** Label each edge by role and use the same enumeration for traversal, import, validation, and serialization.
    Views, format fragments, and execution fragments share one checked import operation.
-   Import dependencies first, remap each arena separately, give local binders fresh identities, and check free input ports.
+   Import dependencies first, remap each arena separately, give local binders fresh identities, and check free fragment inputs.
    Merge external definitions only when their keys and decoded contents agree. Reject conflicting schemas or capabilities under one key.
    Compact only at publication and discard caches tied to the previous plan version.
    Retain all entries reachable from the root and its contracts, including expressions used only for routing.
 
 ## Rule Contracts
 
-The private engine type `Plan<C>` pairs a graph with compile-time evidence `C` about that plan version.
-`Plan<Initial>` wraps a storage-checked, compacted graph with no semantic guarantees. Each successful application returns `Plan<After<R, C>>`.
-A consumer states exactly which facts it needs. Reaching a named stage of the schedule confers no evidence.
+The private engine type `Plan<M>` pairs a graph with a compile-time marker `M` about that plan version.
+`Plan<Initial>` wraps a storage-checked, compacted graph with no semantic guarantees. Each successful application returns `Plan<After<R, M>>`.
+A consumer states exactly which constraints it needs. Reaching a named stage of the schedule confers no marker.
 
 ```rust
 // sail-plan-core (re-exported by sail-plan-engine)
 pub struct Initial;
 
 // sail-plan-engine/src/schedule/mod.rs
-pub struct Plan<C = Initial> {
+pub struct Plan<M = Initial> {
     graph: PlanGraph,
-    evidence: PhantomData<fn(C) -> C>,
+    marker: PhantomData<fn(M) -> M>,
 }
 
-impl<C> Plan<C> {
-    fn apply<R: Applicable<C>>(self, rule: &R) -> PlanResult<Plan<After<R, C>>> {
+impl<M> Plan<M> {
+    fn apply<R: Applicable<M>>(self, rule: &R) -> PlanResult<Plan<After<R, M>>> {
         let graph = <R as Rule>::apply(rule, self.graph)?;
-        Ok(Plan { graph, evidence: PhantomData })
+        Ok(Plan { graph, marker: PhantomData })
     }
 }
 ```
 
-Only the private schedule module can construct a typed plan, apply rules to it, or erase evidence for dispatch.
-The invariant `PhantomData` marker prevents implicit conversions between evidence types.
-Public entry points select fixed schedules and accept no caller-supplied rules, evidence, or callbacks.
-`into_graph()` discards the evidence. Deserializing a graph or calling `Rule::apply` directly yields no evidence.
+Only the private schedule module can construct a typed plan, apply rules to it, or erase its marker for dispatch.
+The invariant `PhantomData` field prevents implicit conversions between marker types.
+Public entry points select fixed schedules and accept no caller-supplied rules, markers, or callbacks.
+`into_graph()` discards the marker. Deserializing a graph or calling `Rule::apply` directly yields no marker.
 
 ### Constraints
 
@@ -472,20 +480,20 @@ The [meaning of external definitions](#verification) requires a separate check.
 `InputSyntaxValid` applies at entry. It checks frontend syntax and rejects injected catalog answers, exchanges, fragment inputs, and task state.
 Dispatch requires the following twelve facts.
 
-| Constraint                | Guarantee                                                                                                                     |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `Desugared`               | All surface syntax, including placeholders and `HAVING`, has been lowered.                                                    |
-| `ColumnsResolved`         | Each column refers to a visible input or lexical binding.                                                                     |
-| `FunctionsResolved`       | Each remaining call has a definition, canonical arguments, and explicit coercions.                                            |
-| `WellTyped`               | Fields, schemas, nullability, collation, and metadata agree.                                                                  |
-| `Decorrelated`            | No outer references or unresolved subqueries remain. Every scalar result has a producer that runs before its use.             |
-| `SourcesPrepared`         | Scans have valid sources, snapshot decisions, and read specifications.                                                        |
-| `EffectsPlanned`          | Commands, writes, checkpoints, and barriers declare their dependencies and execution policies.                                |
-| `DomainsConsistent`       | Batch and flow inputs match their consumers, with explicit conversions.                                                       |
-| `ImplementationsSelected` | Every required strategy and state layout is locally legal.                                                                    |
-| `PhysicalRequirementsMet` | Inputs meet ordering, distribution, and alignment requirements. Writer and root requirements hold. Temporary guards are gone. |
-| `ExchangesValid`          | Exchange endpoints agree on routing, placement, sharing, blocking, and range parameters within deployment limits.             |
-| `ColumnSlotsBound`        | Every physical reference identifies the correct input port, position, and field.                                              |
+| Constraint                   | Guarantee                                                                                                                     |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `Desugared`                  | All surface syntax, including placeholders and `HAVING`, has been lowered.                                                    |
+| `ColumnsResolved`            | Each column refers to a visible input or lexical binding.                                                                     |
+| `FunctionsResolved`          | Each remaining call has a definition, canonical arguments, and explicit coercions.                                            |
+| `WellTyped`                  | Fields, schemas, nullability, collation, and metadata agree.                                                                  |
+| `Decorrelated`               | No outer references or unresolved subqueries remain. Every scalar result has a producer that runs before its use.             |
+| `SourcesPrepared`            | Scans have valid sources, snapshot decisions, and read specifications.                                                        |
+| `EffectsPlanned`             | Commands, writes, checkpoints, and barriers declare their dependencies and execution policies.                                |
+| `DomainsConsistent`          | Batch and flow inputs match their consumers, with explicit conversions.                                                       |
+| `PhysicalStrategiesSelected` | Every required strategy and state layout is locally legal.                                                                    |
+| `PhysicalRequirementsMet`    | Inputs meet ordering, distribution, and alignment requirements. Writer and root requirements hold. Temporary guards are gone. |
+| `ExchangesValid`             | Exchange endpoints agree on routing, placement, sharing, blocking, and range parameters within deployment limits.             |
+| `ColumnSlotsBound`           | Every physical reference identifies the correct input index, position, and field.                                             |
 
 `FragmentClosed` and `ParametersBound` apply separately to execution fragments and worker tasks. Neither is a full-graph constraint.
 
@@ -509,21 +517,22 @@ impl SimplifyPredicates {
 
 `SimplifyPredicates` requires a well-typed input and guarantees a well-typed result.
 It preserves column resolution if that fact held on entry.
-It makes no promise about column slots, so a later consumer that needs `ColumnSlotsBound` must obtain that evidence again.
+It makes no promise about column slots, so a later consumer that needs `ColumnSlotsBound` must establish it again.
 
 | Clause         | Generated bound                            | Obligation on success                                  |
 | -------------- | ------------------------------------------ | ------------------------------------------------------ |
-| `requires(K)`  | `Applicable<C>` requires `C: Satisfies<K>` | The caller establishes `K` on entry.                   |
-| `ensures(K)`   | `Provides<C, K>`                           | Establish `K` on every output.                         |
-| `preserves(K)` | `Provides<C, K>` when `C: Satisfies<K>`    | If `K` held before the rule, it still holds afterward. |
+| `requires(C)`  | `Applicable<M>` requires `M: Satisfies<C>` | The caller establishes `C` on entry.                   |
+| `ensures(C)`   | `Provides<M, C>`                           | Establish `C` on every output.                         |
+| `preserves(C)` | `Provides<M, C>` when `M: Satisfies<C>`    | If `C` held before the rule, it still holds afterward. |
 
-The macro generates the rule adapter and the `PrimitiveRule` predicates used in contract tests and proofs.
-The core defines a single implementation of `Satisfies<K>` for `After<R, C>` that delegates to `R: Provides<C, K>`.
+The macro generates the `Rule` implementation and the contract predicates used in contract tests and proofs.
+The core defines a single implementation of `Satisfies<C>` for `After<R, M>` that delegates to `R: Provides<M, C>`.
 This lets other crates implement `Provides` on their own rule types under Rust orphan rules.
 Production schedules call the transformation once. They rely on the declared contracts between rules and recheck predicates at untrusted boundaries.
 
-A rule can rely on a fact only when the input evidence supplies it. A required fact that must survive belongs in `ensures`.
+A rule can rely on a constraint only when the input marker supplies it. A required constraint that must survive belongs in `ensures`.
 Omitting a fact from both output clauses forgets it. A successor cannot look through `After` to recover it.
+For available input facts `X`, a successful application of rule `R` yields the transfer function `T(R, X) = ensures(R) ∪ (preserves(R) ∩ X)`.
 
 ::: details Rule traits and macro checks
 
@@ -533,32 +542,23 @@ pub trait Constraint {
     fn holds(graph: &PlanGraph) -> bool;
 }
 
-pub trait Satisfies<K: Constraint> {}
+pub trait Satisfies<C: Constraint> {}
 
 pub trait Rule {
     fn apply(&self, graph: PlanGraph) -> PlanResult<PlanGraph>;
-    fn then<B: Rule>(self, next: B) -> Then<Self, B> where Self: Sized {
-        Then::new(self, next)
-    }
-}
-
-pub trait PrimitiveRule: Rule {
     fn requires(graph: &PlanGraph) -> bool;
     fn ensures(graph: &PlanGraph) -> bool;
     fn preserves(before: &PlanGraph, after: &PlanGraph) -> bool;
-    fn carries(before: &PlanGraph, after: &PlanGraph) -> bool;
 }
 
-pub trait Applicable<C>: Rule {}
-pub trait Provides<C, K: Constraint>: Rule {}
-pub trait Carries<K: Constraint>: Rule {}
-pub trait Skippable: Rule {}
+pub trait Applicable<M>: Rule {}
+pub trait Provides<M, C: Constraint>: Rule {}
 
-pub struct After<R, C>(PhantomData<fn() -> (R, C)>);
+pub struct After<R, M>(PhantomData<fn() -> (R, M)>);
 
-impl<R, C, K: Constraint> Satisfies<K> for After<R, C>
+impl<R, M, C: Constraint> Satisfies<C> for After<R, M>
 where
-    R: Provides<C, K>,
+    R: Provides<M, C>,
 {
 }
 ```
@@ -567,75 +567,18 @@ Apply `#[rule]` once to a non-generic unit or named-field struct.
 The macro delegates to the named inherent method with signature `(&self, PlanGraph) -> PlanResult<PlanGraph>`.
 Generate traits and constraint keys through `::sail_plan_core` to avoid local shadowing.
 Reject missing or repeated clauses, duplicate keys within a clause, and any `preserves` key also listed in `requires` or `ensures`.
-Deny unconditional recursion and check that the analyzer and optimizer have no handwritten primitive trait implementations.
+Deny unconditional recursion and check that the analyzer and optimizer have no handwritten rule trait implementations.
 
-The four `PrimitiveRule` predicates are static. Every instance of a rule type shares one contract.
-Freeze behavior-changing settings in `OperationContext`.
-`requires` and `ensures` each check a conjunction. `preserves` checks each implication independently, even when the caller lacks static evidence for a true input fact.
-Generate `Carries<K>` and the corresponding `carries` implications for the union of `ensures` and `preserves`.
-
-:::
-
-### Composing Rules
-
-Let `X` be the available facts and `T(R, X)` the facts available after a successful application of `R`.
-
-```text
-T(primitive, X)            = ensures ∪ (preserves ∩ X)
-T(Then<A, B>, X)           = T(B, T(A, X))
-T(Optional<R>, X)          = X ∩ T(R, X)
-T(BoundedFixedPoint<R>, X) = X ∩ T(R, X)
-```
-
-- `Then<A, B>` checks `B` against the output of `A`. A sequence can restore a fact that its first rule dropped.
-- `Optional<R>` may skip the rule. `BoundedFixedPoint<R>` may run zero rounds. Both require `R: Skippable` and expose only facts guaranteed on both paths.
-- `BoundedFixedPoint<R>` checks applicability on entry and after the first round. Each rule adds, retains, or drops each fact independently.
-  Composing these operations preserves that property, so `T(R, T(R, X)) = T(R, X)`.
-  The evidence stabilizes after one round even if the graph keeps changing.
-
-The core computes `Carries<K>` by asking whether `K ∈ T(R, {K})`.
-A private `Assumed<K>` represents the single fact `K` for this calculation. It cannot admit a graph.
-`Skippable` requires a separate semantic justification for the identity path. Mandatory rules such as `CoerceTypes` and `LowerSubqueries` cannot implement it.
-
-Stop iteration when the canonical graph, including effects and evaluation sites, is unchanged.
-Verify equality after a hash match. At the round limit, return the last valid graph without claiming convergence.
-Mandatory work such as [subquery lowering](#subquery-lowering) runs outside this loop.
-
-::: details Rust bounds for rule composition
-
-```rust
-// sail-plan-core/src/rule/combinator/
-pub struct Then<A, B> { first: A, second: B }
-pub struct Optional<R> { rule: R, enabled: bool }
-pub struct BoundedFixedPoint<R> { rule: R, max_iterations: usize }
-
-impl<A, B, C> Applicable<C> for Then<A, B>
-where A: Applicable<C>, B: Applicable<After<A, C>> {}
-
-impl<A: Rule, B: Rule, C, K: Constraint> Provides<C, K> for Then<A, B>
-where After<B, After<A, C>>: Satisfies<K> {}
-
-struct Assumed<K: Constraint>(PhantomData<K>);
-impl<K: Constraint> Satisfies<K> for Assumed<K> {}
-
-impl<A: Rule, B: Rule, K: Constraint> Carries<K> for Then<A, B>
-where After<B, After<A, Assumed<K>>>: Satisfies<K> {}
-
-impl<R: Skippable + Applicable<C>, C> Applicable<C> for Optional<R> {}
-impl<R: Skippable + Applicable<C> + Applicable<After<R, C>>, C> Applicable<C> for BoundedFixedPoint<R> {}
-
-impl<R: Skippable + Carries<K>, C: Satisfies<K>, K: Constraint> Provides<C, K> for Optional<R> {}
-impl<R: Skippable + Carries<K>, C: Satisfies<K>, K: Constraint> Provides<C, K> for BoundedFixedPoint<R> {}
-```
-
-Keep orchestration generic over `C` small. Specialize combinator control flow on the rule type and keep transformations in non-generic methods.
+The three `Rule` predicates are static. Every instance of a rule type shares one contract.
+Freeze behavior-changing settings in `PlanContext`.
+`requires` and `ensures` each check a conjunction. `preserves` checks each implication independently, even when the caller lacks a static marker for a true input fact.
 
 :::
 
-## Resumable Planning
+## Resumable Planner
 
 The service freezes the effective [session settings](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-plan/src/config.rs) for each operation after preceding `SET` or `RESET` commands.
-`OperationContext` records the operation ID and registry versions.
+`PlanContext` records the operation ID and registry versions.
 `SemanticOptions` captures user, namespace, operation start time, time zone, locale, ANSI and legacy behavior, identifier matching, and collation.
 `PlanningOptions` captures batch and partition sizes, limits on join inputs and candidate orders, CTE sharing, memory and spill, writer settings, transport, and deployment capabilities.
 Credentials stay in the backend.
@@ -652,22 +595,27 @@ enum Progress<O, S> {
     Suspended(S),
 }
 
-trait Computation<I> {
+trait Runtime {
+    type Responses;
+    type Error;
+}
+
+trait Computation<I, R: Runtime> {
     type Output;
     type Suspension;
 
     fn start(
         &self,
         input: I,
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Progress<Self::Output, Self::Suspension>>;
+        runtime: &mut R,
+    ) -> Result<Progress<Self::Output, Self::Suspension>, R::Error>;
 
     fn resume(
         &self,
         suspension: Self::Suspension,
-        responses: &ResponseBatch,
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Progress<Self::Output, Self::Suspension>>;
+        responses: &R::Responses,
+        runtime: &mut R,
+    ) -> Result<Progress<Self::Output, Self::Suspension>, R::Error>;
 }
 
 enum Either<L, R> {
@@ -679,29 +627,46 @@ enum LoopControl<S, O> {
     Continue(S),
     Break(O),
 }
+
+enum LoopOutcome<S, O> {
+    Completed(O),
+    LimitReached(S),
+}
 ```
 
-A computation runs synchronously until it completes, fails, or returns `Progress::Suspended`.
+The computation layer is agnostic to query planning, budgets, and diagnostics.
+A computation runs synchronously against a `Runtime` until it completes, fails, or returns `Progress::Suspended`.
 Its suspension owns the data needed to resume that invocation. A resumed computation can suspend again.
 
 Write `A: I → M` for a computation with input `I` and output `M`, and `SA` for its suspension type.
 
-| Computation      | Input → Output                                | Suspension                           | Behavior                                                                                                |
-| ---------------- | --------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `Pure<T>`        | `I → O`                                       | Uninhabited `Never`                  | Run a synchronous transform once.                                                                       |
-| External lookup  | `I → O`                                       | Saved input and request slot         | Queue a request, then check and interpret its answer.                                                   |
-| `Then<A, B>`     | `I → O` for `A: I → M`, `B: M → O`            | `Either<SA, SB>`                     | Start `B` as soon as `A` completes, including on resume.                                                |
-| `Branch<A, B>`   | `Either<I, J> → O` for `A: I → O`, `B: J → O` | `Either<SA, SB>`                     | A preceding decision selects one arm. Resume only that arm.                                             |
-| `WithContext<A>` | `(T, I) → (T, M)`                             | `(T, SA)`                            | Carry an owned value past a child that has no access to it.                                             |
-| `Traverse<A>`    | `Vec<I> → Vec<M>`                             | `Vec<Progress<M, SA>>`               | Advance independent children in input order. Save completed outputs and resume only suspended children. |
-| `Loop<A>`        | `S → O` for `A: S → LoopControl<S, O>`        | `LoopSuspension<SA>`                 | Feed `Continue(s)` back into the body and return on `Break(o)`.                                         |
-| `Both<A, B>`     | `(I, J) → (M, N)`                             | `(Progress<M, SA>, Progress<N, SB>)` | Retain progress for two children of different types.                                                    |
+| Computation      | Input → Output                                         | Suspension                           | Behavior                                                                                                     |
+| ---------------- | ------------------------------------------------------ | ------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| `Pure<T>`        | `I → O`                                                | Uninhabited `Never`                  | Run a synchronous transform once.                                                                            |
+| External lookup  | `I → O`                                                | Saved input and request slot         | Queue a request, then check and interpret its answer.                                                        |
+| `Then<A, B>`     | `I → O` for `A: I → M`, `B: M → O`                     | `Either<SA, SB>`                     | Start `B` as soon as `A` completes, including on resume.                                                     |
+| `Branch<A, B>`   | `Either<I, J> → O` for `A: I → O`, `B: J → O`          | `Either<SA, SB>`                     | A preceding decision selects one arm. Resume only that arm.                                                  |
+| `WithContext<A>` | `(T, I) → (T, M)`                                      | `(T, SA)`                            | Carry an owned value past a child that has no access to it.                                                  |
+| `Traverse<A>`    | `Vec<I> → Vec<M>`                                      | `Vec<Progress<M, SA>>`               | Advance independent children in input order. Save completed outputs and resume only suspended children.      |
+| `Loop<A>`        | `S → LoopOutcome<S, O>` for `A: S → LoopControl<S, O>` | `LoopSuspension<SA>`                 | Feed `Continue(s)` back into the body up to `max_iterations`, returning `Completed(o)` or `LimitReached(s)`. |
+| `Both<A, B>`     | `(I, J) → (M, N)`                                      | `(Progress<M, SA>, Progress<N, SB>)` | Retain progress for two children of different types.                                                         |
 
-The private `Pure(Apply(rule))` adapter lifts a rule into a computation from `Plan<C>` to `Plan<After<R, C>>` when `R: Applicable<C>`.
-It calls `plan.apply(&rule)` once.
+`PlanningRuntime` implements `Runtime` with `ResponseBatch` and `PlanError` and owns the shared operation budget, request sequence, and scope tracking.
+Small planning adapters connect `Plan<M>`, `Rule`, and `PlanningRuntime` to the generic combinators and enforce budget accounting in one place.
+The private `Apply(rule)` adapter lifts a rule into a computation from `Plan<M>` to `Plan<After<R, M>>` when `R: Applicable<M>`, charging the rewrite budget and calling `plan.apply(&rule)` once.
+All rule composition happens at the computation layer, so synchronous groups and suspending steps share one set of combinators.
+
+- `Then<A, B>` sequences rules and computations. A later step can restore a fact that an earlier rule dropped.
+- `Optional<A>` runs a computation `A: Plan<M> → Plan<N>` when enabled, otherwise passes `Plan<M>` through, and joins both paths into `Plan<Intersection<M, N>>`. Because `Intersection<M, N>` exposes only facts guaranteed on both paths, skipping a mandatory rule such as `CoerceTypes` or `LowerSubqueries` fails to satisfy downstream requirements.
+- When two branches produce `Plan<M1>` and `Plan<M2>`, a common successor uses `Plan<Intersection<M1, M2>>`. This conversion leaves the graph unchanged and exposes only facts both branches guarantee. Both arms must preserve the meaning of the same input.
+- To bound type growth or express a loop invariant, the engine summarizes a marker at a checkpoint. For each constraint `C` exposed by the summary, the conversion requires `M: Satisfies<C>` and leaves the graph unchanged.
+- Planning loop adapters wrap a round body with a shared-budget step charge inside generic `Loop`. Mandatory loops map `LoopOutcome::LimitReached` to `PlanError::ResourceLimit`, while best-effort fixed-point optimization maps `LoopOutcome::LimitReached(plan)` to the last valid graph without claiming convergence.
+- Bounded fixed-point optimization runs over a checkpointed `Plan<Inv>` and a round body whose output reestablishes `Inv`. Stop iteration when the canonical graph, including effects and evaluation sites, is unchanged (verify equality after a hash match). Mandatory work such as [subquery lowering](#subquery-lowering) runs outside this loop.
+
+Keep orchestration generic over `M` small. Specialize combinator control flow on the computation type and keep transformations in non-generic methods.
 
 For example, a metadata lookup can return an exact answer or decline the shortcut.
-Both branches below produce a read description. A decline starts normal scan preparation. An authorization failure ends planning.
+Both branches below produce a read description. A decline starts normal scan planning. An authorization failure ends planning.
 
 ```rust
 let prepare_read = Then(
@@ -718,14 +683,6 @@ let prepare_reads = Then(
 `import_reads` receives the graph and the ordered descriptions together.
 Only one computation owns the graph under construction at a time.
 
-Use `rule::Then` for synchronous groups and `computation::Then` to sequence computations that may suspend.
-When two branches produce `Plan<A>` and `Plan<B>`, a common successor can use `Plan<Intersection<A, B>>`.
-This conversion leaves the graph unchanged and exposes only facts both branches guarantee.
-Both arms must also preserve the meaning of the same input.
-
-If long chains of `After` and `Intersection` make compilation expensive, the engine can summarize evidence at a checkpoint.
-For each fact `K` exposed by the summary, the conversion must require `C: Satisfies<K>` and leave the graph unchanged.
-
 ### Requests and Responses
 
 ```rust
@@ -736,7 +693,7 @@ pub enum PlanningStep {
         requests: Vec<Request>,
         retired_scopes: Vec<ScopeId>,
     },
-    Failed(Diagnostic),
+    Failed(PlanError),
 }
 
 pub fn start(operation: PlanningOperation, input: PlanGraph) -> PlanningStep;
@@ -755,7 +712,7 @@ loop {
             step = engine::resume(continuation, responses);
         }
         PlanningStep::Complete(output) => return statement.finish(output).await,
-        PlanningStep::Failed(error) => return Err(error),
+        PlanningStep::Failed(error) => return Err(error.into()),
     }
 }
 ```
@@ -790,15 +747,15 @@ impl ResponseBatch {
     pub(crate) fn get(&self, slot: RequestSlot) -> PlanResult<&Response> {
         match self.0.get(slot.index) {
             Some(response) if response.id == slot.id => Ok(response),
-            _ => Err(Diagnostic::InvalidResponse),
+            _ => Err(PlanError::InvalidResponse),
         }
     }
 }
 ```
 
-Group requests by purpose. Names and metadata, SQL and type inference, external function declarations, read-only auxiliary evaluation, and provider preparation each have their own response contracts.
+Group requests by purpose. Names and metadata, SQL and type inference, external function declarations, read-only auxiliary evaluation, and provider planning each have their own response contracts.
 Cache by canonical content and authorization scope. Invalidate positive and negative entries when dependencies change.
-For example, a new projection may require another scan preparation using the same pinned snapshot.
+For example, a new projection may require another scan lookup using the same pinned snapshot.
 
 Box large values such as the analyzed checkpoint when first saving them in a suspension.
 Measure stack use during both `start` and `resume`, including values built before the continuation is boxed.
@@ -808,10 +765,10 @@ Measure stack use during both `start` and `resume`, including values built befor
 Use explicit worklists for nested scopes, views, and subqueries. Detect view cycles on the active expansion path so sibling references remain legal.
 One operation budget covers work items, requests, imports, rewrites, and retries. Reserve allowances for synchronous rule groups, join enumeration, and nested queries before starting them.
 
-`Loop` charges both its local limit and the shared budget before each new body invocation, including the first and every `Continue`.
-Use an iterative loop with checked subtraction. If either charge fails, return `ResourceLimit` before entering the body.
-A zero limit therefore prevents entry. Resuming a suspended body continues the same iteration with the saved allowance.
-Mandatory work that exhausts its budget returns `ResourceLimit`. `ReorderJoins` can stop enumeration early and keep a validated join order.
+Generic `Loop` uses an iterative loop with checked subtraction on its local `max_iterations` before each new body invocation, including the first and every `Continue`.
+A zero limit returns `LoopOutcome::LimitReached` without entering the body. Resuming a suspended body continues the same iteration with the saved allowance.
+Planning loop adapters prepend a shared-budget step charge before each new body entry so exhausting the operation budget returns `ResourceLimit` before entering the body, and either map `LimitReached` to `ResourceLimit` for mandatory work or return the last valid graph for best-effort optimization.
+`ReorderJoins` can stop enumeration early and keep a validated join order.
 
 ### Snapshots and Leases
 
@@ -922,8 +879,8 @@ pub trait ScalarFunctionPrimitive: Send + Sync {
     fn create_kernel(
         &self,
         definition: &FunctionDefinition,
-        context: &ScalarKernelContext,
-    ) -> BackendResult<ScalarKernel>;
+        context: &ScalarFunctionKernelContext,
+    ) -> PlanBackendResult<ScalarFunctionKernel>;
 }
 
 // sail-plan-core
@@ -975,7 +932,7 @@ Plan comparison serves two purposes.
 
 Two plans with different canonical forms may still be related by [refinement](#verification), which is the criterion for a legal rewrite.
 
-## Logical Optimization
+## Logical Planning
 
 ### Subquery Lowering
 
@@ -999,8 +956,8 @@ Two cases constrain how these rewrites work.
 
 ### Optional Rewrites
 
-Run simplification, join elimination, predicate and limit pushdown, aggregate rewrites, and projection pruning in a `BoundedFixedPoint` loop.
-Each round must carry `Decorrelated`.
+Run simplification, join elimination, predicate and limit pushdown, aggregate rewrites, and projection pruning in a bounded fixed-point `Loop`.
+Each round must preserve `Decorrelated`.
 Remove redundant sorts before limit pushdown turns them into top-k operations.
 Prune unused seeded random columns after projection optimization and refresh lambda fields after folding changes their types or nullability.
 Retain the [session exclusion of leaf projection pushdown](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-session/src/optimizer.rs) until a replacement can preserve the same behavior.
@@ -1009,7 +966,7 @@ Retain the [session exclusion of leaf projection pushdown](https://github.com/la
 
 The table uses the proposed rule names and preserves the ordering dependencies of the baseline optimizer.
 `LowerSubqueries` runs the required normalization and decorrelation steps before any optional rounds.
-Only skippable rewrites belong in the bounded loop.
+Only optional rewrites belong in the bounded loop.
 
 | Order                   | Rules and Constraints                                                                                                                                                                                                                                              |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -1028,7 +985,7 @@ Only skippable rewrites belong in the bounded loop.
 A CTE can be evaluated once for all readers or inlined at each use.
 The [CTE coordinator](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-plan/src/shared_cte.rs) can revisit that decision during logical optimization, and [physical planning](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-session/src/planner.rs) can reveal that retaining a shared result is too expensive.
 The proposed schedule handles both cases with the same `Loop`.
-Each iteration starts from an analyzed checkpoint with evidence `C` and either requests a change or accepts a physical candidate with evidence `P`.
+Each iteration starts from an analyzed checkpoint with marker `M` and either requests a change or accepts a physical candidate with marker `P`.
 
 ```rust
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1037,8 +994,8 @@ struct CteField {
     position: FieldPosition,
 }
 
-struct CtePlanningState<C> {
-    analyzed: Box<Plan<C>>,
+struct CtePlanningState<M> {
+    analyzed: Box<Plan<M>>,
     excluded: BTreeSet<SiteId>,
     narrowed: BTreeSet<CteField>,
 }
@@ -1051,19 +1008,19 @@ enum CteDecision<P> {
 }
 ```
 
-The loop body maps `CtePlanningState<C>` to `LoopControl<CtePlanningState<C>, Plan<P>>`.
+The loop body maps `CtePlanningState<M>` to `LoopControl<CtePlanningState<M>, Plan<P>>`.
 The `decide` step turns a `CteDecision<P>` into `Continue(updated_state)` or `Break(plan)`.
 This keeps CTE-specific decisions out of the generic loop.
 
 ```rust
 let candidate = Then(
     optimize_readers_and_bodies,
-    Branch(return_logical_feedback, prepare_and_plan_physical),
+    Branch(return_logical_feedback, plan_physical),
 );
-let attempts = Loop {
-    body: Then(begin_attempt, Then(WithContext(candidate), decide)),
-    max_iterations: attempt_limit,
-};
+let attempts = bounded_loop(
+    Then(begin_attempt, Then(WithContext(candidate), decide)),
+    attempt_limit,
+);
 let plan_execution = Then(attempts, Then(try_restriction_once, finalize));
 let compile = Then(analyze, Then(checkpoint, Then(plan_execution, dispatch)));
 ```
@@ -1092,7 +1049,7 @@ let compile = Then(analyze, Then(checkpoint, Then(plan_execution, dispatch)));
 The [empty CTE regression](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/python/pysail/tests/_dev/spark/dataframe/test_shared_cte.py#L461) illustrates a failure that inlining can resolve.
 The baseline retries optimization with references inlined. The proposal uses a typed result to distinguish an unsupported sharing choice from a fatal error.
 Only the former can trigger `InlineAllOptional` during optimization of the query or a shared body, including after resumption.
-Skip preparation and physical planning, exclude every remaining optional site, and preserve mandatory sharing.
+Skip physical planning, exclude every remaining optional site, and preserve mandatory sharing.
 This fallback can run only once. If no optional choice remains, propagate the error.
 If the conservative attempt fails, report its diagnostic. Authorization failures, cancellation, invalid responses, and resource exhaustion propagate immediately.
 
@@ -1110,7 +1067,10 @@ Request 1 can finish before request 0. The service still returns responses in is
 The service may reuse cached data for A in batch 3, but must validate it against request 3.
 Replaying response 0 fails even though it occupies the same batch position.
 
-## Preparation
+## Physical Planning
+
+Physical planning starts with asynchronous provider and format lookups for reads, pushdown, commands, and streaming (`SourcesPrepared`, `EffectsPlanned`, and `DomainsConsistent`).
+Once those answers are imported into the graph, strategy selection, physical rewrites, exchange planning, and column binding run synchronously.
 
 ### Reads and Pushdown
 
@@ -1148,13 +1108,13 @@ Keep fallible or effectful predicates at their original site unless the provider
 
 Split the planning and execution responsibilities of [data sources](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-common-datafusion/src/datasource.rs), [lake sources](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-common-datafusion/src/lakesource.rs), [procedures](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-common-datafusion/src/lakeprocedure.rs), and streaming sources.
 In `sail-plan-service`, `FormatPlanner` accepts typed requests for reads, writes, row-level operations, and procedures.
-It returns an inline `PlanFragment`, port mappings, and immutable payload descriptions.
+It returns an inline `PlanFragment`, input mappings, and immutable payload descriptions.
 The engine validates arity, expressions, schemas, domains, snapshots, effects, and placement during import.
 At execution, `KernelFactory` in `sail-plan-backend` builds the selected implementation without calling the server adapters.
 
 Prefer ordinary relational, exchange, barrier, and writer nodes.
 A format-specific operator declares its versioned kind, expression slots, payload type, and required worker capabilities.
-Each port declaration uses `schema: Schema` to specify the expected fields independently of any plan bindings.
+Each input declaration uses `schema: Schema` to specify the expected fields independently of any plan bindings.
 Its contract specifies required and guaranteed properties, ordering barriers, replay policy, effects, and placement.
 For example, [Iceberg delete application](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-iceberg/src/physical_plan/delete_apply_exec.rs) requires a single partition and can depend on physical file order.
 Moving a sort below it could change which rows a positional delete removes.
@@ -1180,7 +1140,7 @@ Abort unpublished work on failure. Report failures after commit without replayin
 | Writes                    | `Write`, `WriteTo`, `WriteStream`, insert, overwrite directory, load data, CTAS (preserving layered options, assignment policy, partitioning, bucketing, sort, modes)           |
 | Row-level and maintenance | Update, delete, merge (ordered matched/unmatched clauses, schema evolution), clone, convert, and format-owned procedures                                                        |
 
-Keep file enumeration, partition filters, schema adaptation, log or manifest reads, and post-scan checks visible during preparation.
+Keep file enumeration, partition filters, schema adaptation, log or manifest reads, and post-scan checks visible during read and format planning.
 Row-level plans must identify copy-on-write or merge-on-read work, deletion vectors, and change feed output where applicable.
 Maintenance and checkpoint plans distinguish worker results from coordinator actions such as file rewrites, optimization, and vacuum.
 
@@ -1202,17 +1162,15 @@ The [streaming limit](https://github.com/lakehq/sail/blob/2880211d67f8e95eba2363
 Passing barriers through unchanged also leaves recovery unspecified.
 Stateful operators, watermarks, and checkpoint recovery need separate contracts.
 
-## Physical Planning
-
 ### Strategies and Input Requirements
 
 A partitioned hash join may be a legal algorithm even if neither input is partitioned by the join key.
-`ImplementationsSelected` checks the algorithm locally, including supported key types and build side.
+`PhysicalStrategiesSelected` checks the algorithm locally, including supported key types and build side.
 `PhysicalRequirementsMet` checks that the actual inputs satisfy its requirements.
 The optimizer inserts exchanges, sorts, or merges to close the gap. If no legal arrangement exists, it must revisit the choice or report an error.
 
 Check every reachable operator and primitive call. Reject pending choices, incompatible aggregate layouts, invalid sort prefixes, and unsafe eager evaluation.
-Compute `provided(relation)` bottom up and `required(relation, port, demand)` top down.
+Compute `provided(relation)` bottom up and `required(relation, input, demand)` top down.
 For partitioned hash joins, check that both sides route matching keys to the same partition.
 `satisfies(provided, required)` may miss a valid match but must never accept an invalid one.
 When enforcement is necessary, choose the least disruptive legal change that preserves user partition boundaries.
@@ -1327,17 +1285,17 @@ Bind the splits in a new plan version and validate it before releasing dependent
 
 `bind_columns` is the last structural rewrite of the connected plan.
 It turns each physical reference into `Bound { attribute, slot }`.
-The slot identifies a port and column position. Check the binding against the expected `AttributeId` and the field against the expected type, nullability, and storage layout.
+The slot identifies an input index and column position. Check the binding against the expected `AttributeId` and the field against the expected type, nullability, and storage layout.
 
 | Expression                                                | Binding environment                                                                                          |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | Projection, filter, sort, exchange, writer                | Child output                                                                                                 |
-| Join keys                                                 | Each key reads its own input port.                                                                           |
-| Join residual                                             | Both ports before output reordering and outer null extension                                                 |
+| Join keys                                                 | Each key reads its own input.                                                                                |
+| Join residual                                             | Both inputs before output reordering and outer null extension                                                |
 | Scan predicate                                            | Source schema (`SourceDefinition.schema`) for provider filters, returned projection for residual filters     |
 | Aggregate or window                                       | Input attributes for arguments, filters, and ordering. Final aggregation reads the fields in `state_schema`. |
 | Scalar result, CTE reader, lambda                         | Dedicated lexical slots                                                                                      |
-| Fragment inputs, imported format plans, and range samples | Bound port attributes, including hidden attributes, rechecked after import                                   |
+| Fragment inputs, imported format plans, and range samples | Bound fragment input attributes, including hidden attributes, rechecked after import                         |
 
 Window results follow the child attributes. An empty scalar result binds a nullable field.
 Map each scan output attribute to its position in the returned projection.
@@ -1346,7 +1304,7 @@ Map each scan output attribute to its position in the returned projection.
 
 ### Plan Admission
 
-The engine checks that the schedule supplies all [dispatch constraints](#constraints) and command-specific guarantees before erasing `C` into an opaque `DispatchPlan`.
+The engine checks that the schedule supplies all [dispatch constraints](#constraints) and command-specific guarantees before erasing `M` into an opaque `DispatchPlan`.
 The service pairs the plan with its `ExecutionLease`. Public execution APIs cannot accept raw graphs.
 In the backend, `AdmittedPlan::try_new` rechecks storage, dispatch predicates, command guards, and lease scope before handing the admitted plan to the [job runner](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-common-datafusion/src/session/job.rs).
 
@@ -1357,12 +1315,12 @@ Reject mismatches. A display name or a fresh catalog lookup cannot substitute fo
 
 ### From Exchanges to JobGraph
 
-A `PlanFragment` contains a local graph, typed input ports, an output contract, and parameter declarations.
-Each bound input port carries `schema: RelationSchema`, including hidden attributes.
-For an imported format fragment, check that removing the binding IDs yields the declared port `Schema`.
+A `PlanFragment` contains a local graph, typed fragment inputs, an output contract, and parameter declarations.
+Each bound fragment input carries `schema: RelationSchema`, including hidden attributes.
+For an imported format fragment, check that removing the binding IDs yields the declared input `Schema`.
 A format provider returns an `Inline` fragment. An execution fragment produces either an `Exchange` output or the final `Result`.
 
-The [self-join](#a-query-through-the-planner) illustrates how two hash shuffles and an ordered merge divide one graph into four stages.
+The [self-join](#a-query-walkthrough) illustrates how two hash shuffles and an ordered merge divide one graph into four stages.
 
 | Stage | Inputs               | Work                                                                          | Output                      |
 | ----- | -------------------- | ----------------------------------------------------------------------------- | --------------------------- |
@@ -1374,16 +1332,16 @@ The [self-join](#a-query-through-the-planner) illustrates how two hash shuffles 
 The pure core operation `PlanGraph::extract_fragment` takes either `FragmentRoot::Result` or `FragmentRoot::Producer(RelationId)`.
 
 1. Start at the plan root or a writer input. Copy the writer routing and output mode into the fragment contract.
-2. Replace each `ExchangeRead` with a `FragmentInput(port)` leaf and record `ExchangeDependency { producer, mode }` for that port.
+2. Replace each `ExchangeRead` with a `FragmentInput(input_id)` leaf and record `ExchangeDependency { producer, mode }` for that fragment input.
    Keep scalar results, range splits, and barriers as explicit control dependencies.
 3. Compact from the fragment root **and its contracts**. For example, `Hash(a + b)` can be the only reference to `a + b`.
    Remap all indices and include transitive resource and payload dependencies in the manifest.
 4. Check `FragmentClosed`. An execution fragment has no exchange nodes, free captures, or pending choices.
-   Its ports, parameters, and manifest account for all external dependencies.
+   Its fragment inputs, parameters, and manifest account for all external dependencies.
 
 To assemble `JobGraph`, `sail-execution` walks producer dependencies in postorder and creates one producer stage per writer identity.
 Each stage holds an `Arc<PlanFragment>`. Identical payloads on distinct writers do not imply shared evaluation.
-Reject cycles and verify each producer against its consumer ports.
+Reject cycles and verify each producer against its consumer inputs.
 
 ### Worker Admission and Task Execution
 
@@ -1398,7 +1356,7 @@ A worker-local registry binds pinned files, byte ranges, projections, residuals,
 Check primitive versions and call contracts before creating kernels.
 Missing payloads and unsupported specializations fail admission. Workers cannot consult the catalog or replan a query.
 
-During [task preparation](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-execution/src/task_runner/preparation.rs), create a fresh `ShuffleReadExec` for each input port.
+During [task preparation](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-execution/src/task_runner/preparation.rs), create a fresh `ShuffleReadExec` for each fragment input.
 The backend checks the input contracts in `build_execution_plan(task, inputs, context)`.
 It builds an `Arc<dyn ExecutionPlan>` bottom up, substitutes `inputs[i]` for `FragmentInput(i)`, and builds expressions from bound slots.
 A kernel factory receives the pinned definition, coerced fields, result field, call options, and execution resources.
@@ -1424,6 +1382,12 @@ Release unused readers on early exit or cancellation.
 
 `sail-plan-service` exposes async `analyze`, `compile`, `input_files`, `explain`, `resolve_type`, and `execute` operations.
 They share option capture, authorization, resource cleanup, and error reporting.
+
+Error types follow the crate boundaries.
+`sail-plan-core` defines a pure, closed `PlanError` enum and `PlanResult<T> = Result<T, PlanError>` using only `core` and `alloc` (unlike the legacy `sail-plan` error type that wraps DataFusion, Arrow, and catalog errors).
+`sail-plan-core`, `sail-plan-analyzer`, `sail-plan-optimizer`, `sail-plan-engine`, and the contract resolution path in `sail-plan-function` all share `PlanResult<T>` with structured, Lean-extractable error variants and `Origin` references.
+`sail-plan-backend` defines `PlanBackendError` and `PlanBackendResult<T>` for Arrow, DataFusion, Python UDF, kernel, and lease errors, converting from `PlanError` during plan admission.
+`sail-plan-service` defines `PlanServiceError` and `PlanServiceResult<T>` combining `PlanError`, `PlanBackendError`, and async catalog, provider, and cancellation errors, and `diagnostics.rs` renders redacted, client-facing diagnostics using `OriginMap`.
 Redact secrets in diagnostics, traces, and explain output.
 
 [Connect execution](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-spark-connect/src/service/plan_executor.rs) retains separate paths for queries, commands, writes, streaming starts, checkpoints, and cancellation.
@@ -1436,16 +1400,16 @@ Preserve query streams and ticket lifetimes. Fetching a ticket must never run th
 Preserve the distinctions in the baseline [`AnalyzePlan` handlers](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-spark-connect/src/service/plan_analyzer.rs).
 `IsLocal` and `IsStreaming` inspect syntax without I/O.
 
-| Request                            | Behavior                                                                                                                                                                                                                                                                               |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `IsLocal`                          | Inspect the root. Commands, local relations, and cached local relations count as local.                                                                                                                                                                                                |
-| `IsStreaming`                      | Follow relational inputs to streaming reads, including CTEs, `WithRelations` references, and grouped-map initial inputs. Commands return false.                                                                                                                                        |
-| `Schema` and `TreeString`          | Run analysis, including CTEs and function rewrites. Return visible fields and honor the requested tree depth.                                                                                                                                                                          |
-| `InputFiles`                       | [List files](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-data-source/src/listing/input_files.rs) from surviving listing scans after logical optimization and before metadata or format rewrites. Deduplicate and percent-encode the URIs. |
-| `DdlParse` and `JsonToDdl`         | Parse a type from DDL or render DDL from a JSON type.                                                                                                                                                                                                                                  |
-| `SparkVersion`                     | Return the PySpark version.                                                                                                                                                                                                                                                            |
-| `Persist` and `Unpersist`          | Preserve the baseline no-op behavior. `GetStorageLevel` returns a placeholder.                                                                                                                                                                                                         |
-| `SameSemantics` and `SemanticHash` | Both are unimplemented in the baseline. Verify Spark compatibility before exposing the proposed comparisons.                                                                                                                                                                           |
+| Request                            | Behavior                                                                                                                                                                                                                                                                                |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `IsLocal`                          | Inspect the root. Commands, local relations, and cached local relations count as local.                                                                                                                                                                                                 |
+| `IsStreaming`                      | Follow relational inputs to streaming reads, including CTEs, `WithRelations` references, and grouped-map initial inputs. Commands return false.                                                                                                                                         |
+| `Schema` and `TreeString`          | Run analysis, including CTEs and function rewrites. Return visible fields and honor the requested tree depth.                                                                                                                                                                           |
+| `InputFiles`                       | [List files](https://github.com/lakehq/sail/blob/2880211d67f8e95eba23636080d06e23dcc3efb7/crates/sail-data-source/src/listing/input_files.rs) from surviving listing scans after logical planning and before physical read or format rewrites. Deduplicate and percent-encode the URIs. |
+| `DdlParse` and `JsonToDdl`         | Parse a type from DDL or render DDL from a JSON type.                                                                                                                                                                                                                                   |
+| `SparkVersion`                     | Return the PySpark version.                                                                                                                                                                                                                                                             |
+| `Persist` and `Unpersist`          | Preserve the baseline no-op behavior. `GetStorageLevel` returns a placeholder.                                                                                                                                                                                                          |
+| `SameSemantics` and `SemanticHash` | Both are unimplemented in the baseline. Verify Spark compatibility before exposing the proposed comparisons.                                                                                                                                                                            |
 
 ### EXPLAIN Across Attempts
 
@@ -1515,7 +1479,7 @@ Include multiplicities for joins and set operations, empty-group results, window
 
 Interpret logical operators independently of their strategy fields.
 For each strategy, prove that it implements the logical operation assuming its input requirements hold.
-Then show that enforcement, exchange validation, and binding establish those assumptions on the actual ports.
+Then show that enforcement, exchange validation, and binding establish those assumptions on the actual inputs.
 For supported flows, prove prefix preservation and progress under fair scheduling.
 Recovery and future incremental operators require additional proofs.
 
@@ -1525,12 +1489,12 @@ Follow the repository [Lean verification workflow](/development/recipes/lean-ver
 Use hax, Charon, and Aeneas to extract the actual Rust implementations and macro expansions in dependency order.
 Extract the rule adapters, inherent methods, predicates, combinators, and `Plan::apply` directly. Avoid alternate Rust implementations or duplicate lists of contracts in Lean.
 
-| Proposed scenario | Library         | Scope                                                                                     |
-| ----------------- | --------------- | ----------------------------------------------------------------------------------------- |
-| `plan-core`       | `PlanCore`      | Graph, predicates, combinators, fragment extraction, and reference evaluation             |
-| `plan-analyzer`   | `PlanAnalyzer`  | Analysis rules and expanded contracts                                                     |
-| `plan-optimizer`  | `PlanOptimizer` | Lowering, rewrites, preparation, physical rules, and checked replay of candidate rewrites |
-| `plan-engine`     | `PlanEngine`    | Typed plan construction, schedules, requests, budgets, continuations, and dispatch        |
+| Proposed scenario | Library         | Scope                                                                                                                      |
+| ----------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `plan-core`       | `PlanCore`      | Graph, rule contracts, predicates, fragment extraction, and reference evaluation                                           |
+| `plan-analyzer`   | `PlanAnalyzer`  | Analysis rules and expanded contracts                                                                                      |
+| `plan-optimizer`  | `PlanOptimizer` | Logical lowering and rewrites, physical read and format planning, physical rules, and checked replay of candidate rewrites |
+| `plan-engine`     | `PlanEngine`    | Typed plan construction, computation combinators, schedules, requests, budgets, continuations, dispatch                    |
 
 Register each scenario in `hax.toml` and its library in `lakefile.toml`.
 Link consumers to the extracted provider definitions. Check generated signatures and mappings in CI so a consumer cannot silently redeclare a provider type.
@@ -1579,53 +1543,52 @@ Document the assumptions for legal coercions, accurate fields, sound properties,
 A rewrite can reuse a contract decision only if all inputs agree after decoding, including primitive version, definition, options, fields, constants, and family-specific facts.
 Kernel conformance is a separate obligation.
 
-::: details Evidence and schedule laws
+::: details Marker and schedule laws
 
 Use `World`, `Holds`, and `transfer` in Lean for the world `W`, predicate `H`, and transfer function `T` in the equations.
 
-Let `H(K, g)` mean that `K::holds(g)` terminates normally and returns true.
+Let `H(C, g)` mean that `C::holds(g)` terminates normally and returns true.
 A panic or divergence violates totality.
-Let `OK(R, X)` denote applicability with facts `X` and use the [transfer function](#composing-rules) `T` for successful outputs.
+Let `OK(R, X)` denote applicability with facts `X` and use the [transfer function](#declaring-a-rule) `T(R, X) = ensures(R) ∪ (preserves(R) ∩ X)` for successful outputs.
 
-- `Initial` starts with the empty set. A primitive is applicable when `requires(R) ⊆ X`.
-  `After<R, C>` satisfies `K` when `K ∈ T(R, X)` for the facts `X` of `C`.
-- Sequencing requires `OK(A, X) ∧ OK(B, T(A, X))`.
-  Both wrappers require `Skippable` and `OK(R, X)`. Iteration additionally requires `OK(R, T(R, X))`.
+- `Initial` starts with the empty set. A rule `R` is applicable when `requires(R) ⊆ X`.
+  `After<R, M>` satisfies `C` when `C ∈ T(R, X)` for the facts `X` of `M`.
+- Sequencing `Then<A, B>` checks `B` against the output facts of `A`.
+  `Optional<A>` runs `A: Plan<M> → Plan<N>` or the identity path and exposes `Intersection<M, N>`, which yields only facts guaranteed on both paths (for a single rule `R`, `X ∩ T(R, X)`).
+  A bounded fixed-point `Loop` summarizes entry facts into a checkpoint invariant `Inv`, requires the round body to preserve `Inv` on `Continue`, and uses decreasing fuel (`Aeneas.Std.loop.spec_decr_nat`) for termination.
 - Prove that adding input facts preserves applicability and can only add output facts.
-  In particular, `K ∈ T(R, {K})` and `K ∈ X` imply `K ∈ T(R, X)`.
-  Establish idempotence for reentry and use decreasing fuel (`Aeneas.Std.loop.spec_decr_nat`) for loop termination.
   A separate lemma must justify diagnostics from intermediate graphs against the original request.
 - Prove each computation from its input, suspension, and output invariants for all responses allowed in the same world.
   Relate each saved slot to its issuing child. Permuting I/O completion times must preserve results given the same ordered responses.
-  Branches must keep their selected arm and expose only common facts. Check that evidence summaries cannot introduce facts.
+  Branches must keep their selected arm and expose only common facts. Check that marker summaries cannot introduce facts.
 - Show that every new loop entry decreases both allowances, including after suspension.
-  CTE retries must restore checkpoint evidence, preserve mandatory sharing, and strictly grow the exclusions or justified refinements.
+  CTE retries must restore the checkpoint marker, preserve mandatory sharing, and strictly grow the exclusions or justified refinements.
 
 :::
 
 ::: details Named proof targets
 
-| Proof Target                        | Obligation                                                                                                                                |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `constraint_reflects_specification` | Every `Constraint::holds` terminates normally and matches its independent mathematical definition.                                        |
-| `contract_matches_declaration`      | Generated `PrimitiveRule` functions return normally and match their attribute clauses (including empty conjunctions).                     |
-| `rule_composition_sound`            | Composition transfers facts correctly, handles skipped paths and reentry, terminates, and preserves refinement and justified diagnostics. |
-| `schedule_sound`                    | Suspension preserves refinement. Branches converge safely, collection preserves order, and retries restore checkpoints and make progress. |
-| `schedule_compatible`               | Every schedule edge discharges consumer bounds from unconditional outputs and carried input facts (including loops and restarts).         |
-| `append_preserves_prefix`           | Start from a valid leaf. Appends preserve earlier entries, failure is atomic, and the selected root survives suspension.                  |
-| `rebuild_preserves_bindings`        | Rebuilding restores lexical frames and edges. Compaction maps reachable entries bijectively to new indices.                               |
-| `resource_import_sound`             | Lookups check types and snapshot ownership. Remapping and encoding preserve reachable definitions and their meanings.                     |
-| `resume_sound`                      | Responses match the pending operation and scope generation. Restarts preserve saved state and remaining budget.                           |
-| `dispatch_sound`                    | Authorized schedules discharge all dispatch bounds, erasure preserves the graph, and backend admission checks identical predicates.       |
-| `extract_fragment_sound`            | All contract roots are closed and remapped. Substituting producers at ports recovers the connected plan semantics.                        |
-| `materialization_sound`             | Local and worker bindings resolve every required definition to an authorized, compatible object or fail before use.                       |
-| `analyze_sound`                     | Elaboration matches the independent judgment, errors are justified, and valid supported inputs succeed given adequate budget.             |
-| `plan_apply_sound`                  | `Plan::apply` invokes `Rule::apply` once, preserving diagnostics on error and attaching one `After` layer on success.                     |
-| `rule_refines`                      | Rules return normally, preserve `ValidInWorld`, establish `ensures`/`preserves`, refine semantics, and justify failures.                  |
-| `compile_terminates`                | Induction on remaining compiler budget and local traversal measure proves bounded work under finite responses or cancellation.            |
-| `execute_sound`                     | Reference execution of supported finite plans terminates in a valid outcome or permitted SQL error (no stuck states).                     |
-| `strategy_refines`                  | Strategy changes preserve logical meaning. Exhaustive checks and enforcement establish the simulation assumptions on actual ports.        |
-| `compile_refines`                   | Every execution observation is allowed by the analyzed plan in the same world `W`.                                                        |
+| Proof Target                        | Obligation                                                                                                                                      |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `constraint_reflects_specification` | Every `Constraint::holds` terminates normally and matches its independent mathematical definition.                                              |
+| `contract_matches_declaration`      | Generated `Rule` predicates return normally and match their attribute clauses (including empty conjunctions).                                   |
+| `computation_composition_sound`     | Composition transfers facts correctly, handles skipped paths and bounded loops, terminates, and preserves refinement and justified diagnostics. |
+| `schedule_sound`                    | Suspension preserves refinement. Branches converge safely, collection preserves order, and retries restore checkpoints and make progress.       |
+| `schedule_compatible`               | Every schedule edge discharges consumer bounds from unconditional outputs and carried input facts (including loops and restarts).               |
+| `append_preserves_prefix`           | Start from a valid leaf. Appends preserve earlier entries, failure is atomic, and the selected root survives suspension.                        |
+| `rebuild_preserves_bindings`        | Rebuilding restores lexical frames and edges. Compaction maps reachable entries bijectively to new indices.                                     |
+| `resource_import_sound`             | Lookups check types and snapshot ownership. Remapping and encoding preserve reachable definitions and their meanings.                           |
+| `resume_sound`                      | Responses match the pending operation and scope generation. Restarts preserve saved state and remaining budget.                                 |
+| `dispatch_sound`                    | Authorized schedules discharge all dispatch bounds, erasure preserves the graph, and backend admission checks identical predicates.             |
+| `extract_fragment_sound`            | All contract roots are closed and remapped. Substituting producers at fragment inputs recovers the connected plan semantics.                    |
+| `materialization_sound`             | Local and worker bindings resolve every required definition to an authorized, compatible object or fail before use.                             |
+| `analyze_sound`                     | Elaboration matches the independent judgment, errors are justified, and valid supported inputs succeed given adequate budget.                   |
+| `plan_apply_sound`                  | `Plan::apply` invokes `Rule::apply` once, preserving diagnostics on error and attaching one `After` layer on success.                           |
+| `rule_refines`                      | Rules return normally, preserve `ValidInWorld`, establish `ensures`/`preserves`, refine semantics, and justify failures.                        |
+| `compile_terminates`                | Induction on remaining compiler budget and local traversal measure proves bounded work under finite responses or cancellation.                  |
+| `execute_sound`                     | Reference execution of supported finite plans terminates in a valid outcome or permitted SQL error (no stuck states).                           |
+| `strategy_refines`                  | Strategy changes preserve logical meaning. Exhaustive checks and enforcement establish the simulation assumptions on actual inputs.             |
+| `compile_refines`                   | Every execution observation is allowed by the analyzed plan in the same world `W`.                                                              |
 
 :::
 
@@ -1636,6 +1599,8 @@ Test the boundaries that remain trusted, including the macro expansion, Rust tra
 Track implementation coverage, test parity, and proof coverage separately.
 
 ## Migration and Acceptance
+
+Each migration milestone uses the latest `main` branch as its compatibility reference and catches up whenever the existing planner is updated on `main`.
 
 ### Planner Dispatch During Milestones 1 and 2
 
@@ -1652,7 +1617,6 @@ Never retry a partially executed operation with the other planner.
 
 Both paths accept the Sail spec and submit a DataFusion `ExecutionPlan` to the existing job runner for execution.
 Keep temporary conversions in `sail-plan-service/src/migration/` and use the same resource leases as the final path.
-Use a versioned catalog representation for shared global views so captured bindings and provider identities survive a rollback.
 
 ### Milestone 1. End-to-End Proof of Concept
 
@@ -1670,7 +1634,7 @@ Test exact and inexact pushdown, distributed reads, and rejection of an invalid 
 
 ### Milestone 2. Planner Coverage
 
-Keep both conversions from milestone 1 while expanding coverage against the v0.8.0 baseline.
+Keep both conversions from milestone 1 while expanding coverage against the latest `main` baseline and catching up with updates to the existing planner.
 Check that the conversion steps never cause a logical pass to run twice.
 
 | Milestone | Scope                                                                                                | Acceptance checks                                                                                                                                                                        |
@@ -1696,7 +1660,7 @@ Verify local and cluster parity, failure handling, and shuffle round trips with 
 Move shared `Range` and `ShowStringFormat` definitions out of `sail-logical-plan` before retiring it.
 Retire `sail-plan`, `sail-logical-plan`, `sail-logical-optimizer`, and `sail-physical-optimizer` once their consumers have migrated.
 Keep the `sail-physical-plan` name until only kernels remain. Keep low-level access leases and snapshot pins in `sail-common-datafusion`.
-Wait for legacy views and workers to migrate or expire before removing old codecs, format callbacks, and job rewrites.
+Remove the old DataFusion codecs, legacy format planning callbacks, and old job rewrites once their callers have migrated.
 
 ### Milestone 4. Direct Input
 
@@ -1708,7 +1672,7 @@ Remove the Sail spec, its input adapter, and any remaining migration adapters. K
 
 ### Coverage and Tests
 
-Freeze a machine-readable inventory of v0.8.0 inputs, public APIs, analyzer and optimizer rules, physical strategies, and work outside registered rule lists.
+Maintain a machine-readable inventory of the inputs, public APIs, analyzer and optimizer rules, physical strategies, and work outside registered rule lists on the latest `main` branch, and update it whenever the existing planner changes.
 Match `QueryNode`, `CommandNode`, `Expr`, `DataType`, `Literal`, and nested slots exhaustively without wildcards.
 Record each rule occurrence with feature flags on and off, ordering dependencies, CTE restarts, metadata shortcuts, range planning, and cluster rewrites.
 Inventory surface function mappings and primitive versions separately.
@@ -1717,7 +1681,7 @@ Representing a [query](https://github.com/lakehq/sail/blob/2880211d67f8e95eba236
 Preserve diagnostics for intentionally unsupported cases. Any pending entry blocks retirement.
 
 - **Core and contracts.** Test invalid indices, cycles, scope capture, colliding imports, and routing-only expressions.
-  Add compile-failure tests for forged evidence, invalid macro clauses, missing prerequisites, and `Optional<LowerSubqueries>`.
+  Add compile-failure tests for forged markers, invalid macro clauses, missing prerequisites, and feeding `Optional<LowerSubqueries>` into a consumer that requires `Decorrelated`.
   Check generated predicates against mutations and verify that each transformation runs once.
 - **Schedules and resources.** Replay the [three request batches](#example-across-three-request-batches) with reordered completion, stale responses, and failed siblings.
   Test zero iteration limits, repeated suspension, no-progress feedback, concurrent snapshot acquisition, and cancellation.
@@ -1738,16 +1702,16 @@ Compare deterministic rows by multiplicity or tie policy, nondeterministic resul
 
 ::: details Boundary and regression tests
 
-| Boundary               | Required tests                                                                                                                                                                                                         |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Dependencies           | Reject dependencies between analyzer and optimizer, from service to optimizer, from engine to service or backend, and from backend or execution to analyzer, optimizer, engine, or service.                            |
-| Evidence               | Compile-fail forged plans, unchecked retagging, private field access, forged continuations or dispatch plans, and summaries that expose absent facts. Test the blanket `Satisfies` implementation across crates.       |
-| Macros and composition | Snapshot unit and stateful expansions under name shadowing. Test overlap, missing methods, all four predicates, single invocation without production rescans, reentry, early stability, and fuel exhaustion.           |
-| Requests and feedback  | Reject forged and reused slots. Test a stale ID at the same index, empty traversal, synchronous and resumed retries, budget exhaustion, empty CTE fallback, failed conservative retry, and fatal errors without retry. |
-| Providers              | Race acquisition against commit and cancellation. Test exact pushdown downgraded to inexact with nulls, floating-point edge cases, collations, schema changes, deletion vectors, and positional deletes.               |
-| Functions              | Reject duplicate keys, missing factories, forged fields and effects. Test opaque contracts, inline and catalog UDFs, native field access, and async execution locally and in cluster mode.                             |
-| Execution              | Round-trip two shuffles with no DataFusion payloads on the wire. Test every join build side before and after enforcement, range binding, writer order, spill, duplicate attempts, and cancellation.                    |
-| Effects and flow       | Check that ordinary `EXPLAIN` never submits the target job. Test stale handles, ordered markers, retractions, bounded collection, and cleanup before and after commit.                                                 |
+| Boundary               | Required tests                                                                                                                                                                                                              |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dependencies           | Reject dependencies between analyzer and optimizer, from service to optimizer, from engine to service or backend, and from backend or execution to analyzer, optimizer, engine, or service.                                 |
+| Markers                | Compile-fail forged plans, unchecked retagging, private field access, forged continuations or dispatch plans, and summaries that expose absent constraints. Test the blanket `Satisfies` implementation across crates.      |
+| Macros and composition | Snapshot unit and stateful expansions under name shadowing. Test overlap, missing methods, all three predicates, single invocation without production rescans, checkpoint invariants, early stability, and fuel exhaustion. |
+| Requests and feedback  | Reject forged and reused slots. Test a stale ID at the same index, empty traversal, synchronous and resumed retries, budget exhaustion, empty CTE fallback, failed conservative retry, and fatal errors without retry.      |
+| Providers              | Race acquisition against commit and cancellation. Test exact pushdown downgraded to inexact with nulls, floating-point edge cases, collations, schema changes, deletion vectors, and positional deletes.                    |
+| Functions              | Reject duplicate keys, missing factories, forged fields and effects. Test opaque contracts, inline and catalog UDFs, native field access, and async execution locally and in cluster mode.                                  |
+| Execution              | Round-trip two shuffles with no DataFusion payloads on the wire. Test every join build side before and after enforcement, range binding, writer order, spill, duplicate attempts, and cancellation.                         |
+| Effects and flow       | Check that ordinary `EXPLAIN` never submits the target job. Test stale handles, ordered markers, retractions, bounded collection, and cleanup before and after commit.                                                      |
 
 :::
 
