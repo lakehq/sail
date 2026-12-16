@@ -99,4 +99,14 @@ def test_managed_vacuum_rejects_truncated_commit(
                     assert _tree(location) == before
     finally:
         staged.write_bytes(original)
+    # Retry without recent-commit protection or a new audit version refreshing the snapshot.
+    settings = {
+        "spark.databricks.delta.retentionDurationCheck.enabled": "false",
+        "spark.databricks.delta.vacuum.logging.enabled": "false",
+    }
+    with _settings(spark, **settings):
+        sql = f"VACUUM {table} FULL RETAIN 0 HOURS"
+        assert spark.sql(f"{sql} DRY RUN").collect() == []
+        spark.sql(sql).collect()
+        assert active.is_file()
     assert _rows(spark, f"SELECT id FROM {table}") == [(1,)]

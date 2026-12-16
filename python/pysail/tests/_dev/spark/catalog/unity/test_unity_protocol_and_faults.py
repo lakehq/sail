@@ -910,14 +910,16 @@ def _intercept_cleanup_loads(proxy: UnityFaultProxy, transform) -> None:
     )
 
 
-@pytest.mark.parametrize("missing", ["latest-table-version", "commits", "latest-commit"])
+@pytest.mark.parametrize(
+    "fault", ["latest-table-version", "commits", "latest-commit", "wrong-location", "external", "published-filename"]
+)
 def test_managed_vacuum_requires_complete_catalog_state(
     spark: SparkSession,
     unity_fault_proxy: UnityFaultProxy,
     unity_rest_url: str,
     unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
-    missing: str,
+    fault: str,
 ) -> None:
     _require_v1(unity_uses_delta_api)
     table = f"{database}.cleanup"
@@ -928,15 +930,30 @@ def test_managed_vacuum_requires_complete_catalog_state(
     location = _location_to_path(_table_location(spark, table))
     added = location / _actions(_delta_commit_actions(location, 2), "add")[0]["path"]
     os.utime(added, (1, 1))
+    orphan = location / "expired"
+    orphan.write_bytes(b"expired")
+    os.utime(orphan, (1, 1))
+    if fault == "published-filename":
+        # A published copy with the right byte count can still omit an active file.
+        published = _delta_commit_file(location, 2)
+        published.write_bytes(published.read_bytes().replace(added.name.encode(), b"x" * len(added.name)))
     before = _tree(location)
 
     def incomplete(_record, status, headers, body):
         data = json.loads(body)
-        if missing != "commits":
-            # A truncated list omits the commit that added the old file.
-            data["commits"] = previous
-        if missing != "latest-commit":
-            data.pop(missing)
+        if fault == "wrong-location":
+            data["metadata"]["location"] += "/different"
+        elif fault == "external":
+            data["metadata"]["table-type"] = "EXTERNAL"
+        elif fault == "published-filename":
+            latest = next(commit for commit in data["commits"] if commit["version"] == 2)
+            latest["file-name"] = _delta_commit_file(location, 2).name
+        else:
+            if fault != "commits":
+                # A truncated list omits the commit that added the old file.
+                data["commits"] = previous
+            if fault != "latest-commit":
+                data.pop(fault)
         return status, headers, json.dumps(data).encode()
 
     unity_fault_proxy.reset()

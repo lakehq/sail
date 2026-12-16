@@ -837,6 +837,24 @@ pub(crate) async fn replay_commit_actions(
 
 const COMMIT_FETCH_CONCURRENCY: usize = 16;
 
+// Check the bytes that enter replay. A truncated staged commit may parse successfully
+// and otherwise leave an incomplete snapshot cached even after the file is restored.
+fn replay_actions(version: i64, meta: &ObjectMeta, bytes: &Bytes) -> DeltaResult<Vec<Action>> {
+    if meta.size != bytes.len() as u64
+        && meta
+            .location
+            .as_ref()
+            .starts_with("_delta_log/_staged_commits/")
+    {
+        return Err(DeltaTableError::generic(format!(
+            "Delta catalog commit size mismatch for version {version}: expected {} bytes, found {}",
+            meta.size,
+            bytes.len()
+        )));
+    }
+    get_actions(version, bytes)
+}
+
 async fn replay_commit_actions_for_state<S: ReplayActionState>(
     state: &mut S,
     root_store: Arc<dyn ObjectStore>,
@@ -888,7 +906,7 @@ async fn replay_commit_actions_for_state<S: ReplayActionState>(
 
     while let Some((idx, bytes)) = fetched.try_next().await? {
         let (version, meta) = selected[idx];
-        let actions = get_actions(version, &bytes)?;
+        let actions = replay_actions(version, meta, &bytes)?;
         let commit_timestamp = resolve_commit_timestamp_from_actions(
             version,
             meta,
@@ -1295,7 +1313,7 @@ async fn replay_commit_actions_with_compactions_for_state<S: ReplayActionState>(
     while let Some((idx, bytes)) = fetched.try_next().await? {
         match &replay_sequence[idx] {
             ReplayEntry::Commit(version, meta) => {
-                let actions = get_actions(*version, &bytes)?;
+                let actions = replay_actions(*version, meta, &bytes)?;
                 let commit_timestamp = resolve_commit_timestamp_from_actions(
                     *version,
                     meta,

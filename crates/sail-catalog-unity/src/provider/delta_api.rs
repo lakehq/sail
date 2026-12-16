@@ -15,6 +15,7 @@ use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, DeltaMetadataInfo, DeltaProtocolInfo,
 };
+use sail_common_datafusion::catalog::same_storage_location;
 use sail_common_datafusion::utils::retry::parse_retry_after;
 use tokio::sync::OnceCell;
 
@@ -643,18 +644,37 @@ impl UnityCatalogProvider {
                     .unwrap_or_default();
                 let data_reorganization_allowed =
                     allowed.iter().any(|op| op == "DATA_REORGANIZATION");
-                // Reads can infer a missing head from the commit list. Cleanup needs both
-                // fields from the same response and a contiguous suffix ending at that head.
+                // Bind the grant to the same managed location as the table API.
+                let identity = &resolved.execution.table_identity;
                 let cleanup_granted = allowed.iter().any(|op| op == "DATA_CLEANUP")
-                    && response.latest_table_version.is_some()
+                    && response.metadata.table_type.as_deref() == Some("MANAGED")
+                    && identity
+                        .table_uri
+                        .as_deref()
+                        .zip(response.metadata.location.as_ref())
+                        .is_some_and(|(uri, location)| {
+                            same_storage_location(uri, &self.normalize_location(location.clone()))
+                        })
+                    && response
+                        .latest_table_version
+                        .is_some_and(|version| version >= 0)
                     && response.commits.is_some();
-                let table_id = resolved.execution.table_identity.table_id.as_deref();
+                let table_id = identity.table_id.as_deref();
                 let commits = delta_ratified_commits_from_load_table(
                     response,
                     table,
                     table_id.unwrap_or_default(),
                 )?;
+                // The Delta API returns a contiguous suffix of staged file names. A
+                // published <version>.json is never authoritative for a listed commit.
                 let data_cleanup_allowed = cleanup_granted
+                    && commits.commits.iter().all(|commit| {
+                        !commit.file_name.contains('/')
+                            && commit
+                                .file_name
+                                .strip_suffix(".json")
+                                .is_some_and(|stem| stem.contains('.'))
+                    })
                     && commits
                         .commits
                         .iter()
