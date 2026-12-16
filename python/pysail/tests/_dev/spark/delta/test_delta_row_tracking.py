@@ -303,6 +303,24 @@ def test_row_tracking_dml_keeps_colliding_data_and_materialized_columns(spark, t
     assert spark.table(table).orderBy("id").collect() == [(1, 12, 11), (2, 20, 22), (3, 30, 31)]
 
 
+@pytest.mark.parametrize("deletion_vectors", ["false", "true"])
+def test_row_tracking_dml_with_materialized_file_metadata_names(spark, tmp_path, deletion_vectors):
+    path = tmp_path / "tracked_file_metadata"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, value STRING) USING delta TBLPROPERTIES ({_ROW_TRACKING}, "
+        f"'delta.enableDeletionVectors' = '{deletion_vectors}', '{_ROW_ID_COLUMN}' = '__sail_file_path', "
+        f"'{_ROW_COMMIT_VERSION_COLUMN}' = '__sail_file_row_index')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')").collect()
+    first, second = _read_row_tracking(spark, path)
+    spark.sql(f"UPDATE {table} SET value = 'x' WHERE id = 1").collect()
+    spark.sql(
+        f"MERGE INTO {table} AS t USING (SELECT 1L AS id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = 'y'"
+    ).collect()
+    assert _read_row_tracking(spark, path) == [(1, "y", first.row_id, 3), second]
+
+
 def test_row_tracking_dml_keeps_new_columns_during_schema_evolution(spark, tmp_path):
     path = tmp_path / "evolving_dml"
     table = f"delta.`{escape_sql_identifier(str(path))}`"
