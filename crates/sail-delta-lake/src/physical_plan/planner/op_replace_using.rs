@@ -162,11 +162,27 @@ pub(crate) async fn build_replace_using_plan(
         let schema = plan.schema();
         let mut projection = Vec::with_capacity(target.fields().len() + 1);
         for field in target.fields().iter().chain([&path]) {
-            let expr = if let Some((index, from)) =
-                schema.fields().iter().enumerate().find(|(_, f)| {
-                    f.name() == field.name()
-                        || spark_case_insensitive_name_eq(f.name(), field.name())
-                }) {
+            let matched = if field.name() == PATH_COLUMN {
+                schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| f.name() == PATH_COLUMN)
+            } else {
+                schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| f.name() == field.name())
+                    .or_else(|| {
+                        schema
+                            .fields()
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| spark_case_insensitive_name_eq(f.name(), field.name()))
+                    })
+            };
+            let expr = if let Some((index, from)) = matched {
                 cast_expr_for_union(
                     Arc::new(PhysicalColumn::new(from.name(), index)),
                     from.data_type(),
@@ -200,13 +216,14 @@ pub(crate) async fn build_replace_using_plan(
         };
         let field = target.field_with_name(key)?;
         if struct_order_differs(source.data_type(), field.data_type()) {
+            let comparison_type = nullable_query_field(field).data_type().clone();
             let original = datafusion::logical_expr::cast(
                 Expr::Column(Column::from_name(key)),
                 nullable_query_field(&source).data_type().clone(),
             );
             let value =
-                ScalarUDF::from(StructRename::new(field.data_type().clone())).call(vec![original]);
-            comparisons.push((key.clone(), value));
+                ScalarUDF::from(StructRename::new(comparison_type.clone())).call(vec![original]);
+            comparisons.push((key.clone(), value, comparison_type));
         }
     }
     let rows = mark_matched_groups(
@@ -310,7 +327,7 @@ fn mark_matched_groups(
     ctx: &PlannerContext<'_>,
     input: Arc<dyn ExecutionPlan>,
     keys: &[String],
-    source_keys: &[(String, Expr)],
+    source_keys: &[(String, Expr, DataType)],
     predicate: Expr,
     matched_name: &str,
     row_num_name: &str,
@@ -321,12 +338,19 @@ fn mark_matched_groups(
         .iter()
         .map(|key| {
             let mut expr = Expr::Column(Column::from_name(key));
-            if let Some((_, source)) = source_keys.iter().find(|(name, _)| name == key) {
+            if let Some((_, source, comparison_type)) =
+                source_keys.iter().find(|(name, _, _)| name == key)
+            {
+                let target_expr = if schema.field_with_name(key)?.data_type() == comparison_type {
+                    expr
+                } else {
+                    datafusion::logical_expr::cast(expr, comparison_type.clone())
+                };
                 expr = when(
                     Expr::Column(Column::from_name(PATH_COLUMN)).is_null(),
                     source.clone(),
                 )
-                .otherwise(expr)?;
+                .otherwise(target_expr)?;
             }
             // Spark equality folds signed zero and NaN payloads. Only normalize
             // partition keys so the source and copied rows keep their values.

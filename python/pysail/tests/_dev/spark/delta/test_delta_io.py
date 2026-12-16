@@ -2109,6 +2109,74 @@ def test_delta_io_replace_using_user_columns(spark, tmp_path):
     assert result.orderBy("__sail_replace_matched").collect() == [(1, 20, 21, 22), (2, 13, 14, 15)]
 
 
+def test_delta_io_replace_using_case_sensitive_synthetic_path_column(spark, tmp_path):
+    path = tmp_path / "case_sensitive_sail_file_path"
+    with _settings(spark, **{"spark.sql.caseSensitive": "true"}):
+        schema = "id INT, __SAIL_FILE_PATH STRING, v STRING"
+        spark.createDataFrame([(1, "f1", "old1"), (2, "f2", "old2")], schema).write.format("delta").save(str(path))
+        incoming = spark.createDataFrame([(1, "f1_new", "new1"), (3, "f3_new", "new3")], schema)
+        incoming.write.format("delta").mode("overwrite").option("replaceUsing", "id").save(str(path))
+        result = spark.read.format("delta").load(str(path)).orderBy("id").collect()
+        assert result == [
+            Row(id=1, __SAIL_FILE_PATH="f1_new", v="new1"),
+            Row(id=2, __SAIL_FILE_PATH="f2", v="old2"),
+            Row(id=3, __SAIL_FILE_PATH="f3_new", v="new3"),
+        ]
+
+
+def test_delta_io_replace_using_by_name_not_null_struct_key(spark, tmp_path):
+    path = tmp_path / "by_name_not_null_struct_key"
+    table = "delta_replace_by_name_not_null_struct_key"
+    spark.sql(
+        f"CREATE TABLE {table} (k STRUCT<a: INT NOT NULL, b: INT>, v STRING) "
+        f"USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (named_struct('a', 1, 'b', 2), 'orig')")  # noqa: S608
+        # Reordered BY NAME source puts NULL in positional slot 0 (which is NOT NULL `a` in target)
+        # while the stored payload (a=1, b=NULL) is valid.
+        spark.sql(
+            f"INSERT INTO {table} BY NAME REPLACE USING (k) "
+            "SELECT named_struct('b', CAST(NULL AS INT), 'a', 1) AS k, 'new' AS v"
+        )
+        rows = spark.sql(f"SELECT k.a, k.b, v FROM {table} ORDER BY v").collect()  # noqa: S608
+        assert rows == [Row(a=1, b=None, v="new"), Row(a=1, b=2, v="orig")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_io_replace_using_duplicate_decoded_add_uris(spark, tmp_path):
+    path = tmp_path / "dup_decoded_add_uris"
+    spark.createDataFrame([(1, "orig")], "id INT, v STRING").write.format("delta").save(str(path))
+    log_dir = path / "_delta_log"
+    commit0 = log_dir / "00000000000000000000.json"
+    lines = [json.loads(line) for line in commit0.read_text(encoding="utf-8").splitlines() if line.strip()]
+    add_entry = next(entry["add"] for entry in lines if "add" in entry)
+    orig_file = path / add_entry["path"]
+    utf8_name = "café.parquet"
+    encoded_name = "caf%C3%A9.parquet"
+    orig_file.rename(path / utf8_name)
+    add_utf8 = dict(add_entry, path=utf8_name)
+    add_encoded = dict(add_entry, path=encoded_name)
+    rewritten = [entry for entry in lines if "add" not in entry]
+    rewritten.append({"add": add_utf8})
+    rewritten.append({"add": add_encoded})
+    commit0.write_text("\n".join(json.dumps(entry) for entry in rewritten) + "\n", encoding="utf-8")
+
+    spark.createDataFrame([(1, "updated")], "id INT, v STRING").write.format("delta").mode("overwrite").option(
+        "replaceUsing", "id"
+    ).save(str(path))
+
+    commit1 = log_dir / "00000000000000000001.json"
+    removed_paths = {
+        entry["remove"]["path"]
+        for line in commit1.read_text(encoding="utf-8").splitlines()
+        if line.strip() and "remove" in (entry := json.loads(line))
+    }
+    assert removed_paths == {utf8_name, encoded_name}
+    assert spark.read.format("delta").load(str(path)).collect() == [Row(id=1, v="updated")]
+
+
 def test_delta_io_replace_using_duplicate_source_struct_field_names(spark, tmp_path):
     path = tmp_path / "replace_dup_struct_names"
     target = f"delta.`{escape_sql_identifier(str(path))}`"

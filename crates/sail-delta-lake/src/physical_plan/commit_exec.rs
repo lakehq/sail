@@ -927,14 +927,17 @@ impl ExecutionPlan for DeltaCommitExec {
                     DataFusionError::Internal("REPLACE USING requires a base snapshot".into())
                 })?;
                 let mut removed = Vec::with_capacity(replaced_files.len());
+                let mut matched_paths =
+                    std::collections::HashSet::with_capacity(replaced_files.len());
                 for add in snapshot.adds() {
                     let path = crate::spec::utils::decode_path(&add.path)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    if replaced_files.remove(&path) {
+                    if replaced_files.contains(&path) {
+                        matched_paths.insert(path);
                         removed.push(add.clone());
                     }
                 }
-                if !replaced_files.is_empty() {
+                if matched_paths.len() != replaced_files.len() {
                     return internal_err!("REPLACE USING found files outside the write snapshot");
                 }
                 operation_metrics.num_removed_files = Some(removed.len() as u64);
