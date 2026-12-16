@@ -1478,17 +1478,37 @@ def test_delta_io_replace_on_pre_assignment_values(spark, tmp_path, api):
 
 
 @pytest.mark.parametrize("column", ["s", "t"])
-def test_delta_io_replace_on_ambiguous_nested_field(spark, tmp_path, column):
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        ("named_struct('k', 2)", "DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION"),
+        ("array(1, 2)", "DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION"),
+        ("named_struct('other', 2)", "cannot resolve attribute"),
+        ("2", "cannot resolve attribute"),
+    ],
+)
+def test_delta_io_replace_on_alias_matching_column(spark, tmp_path, column, value, error):
     path = tmp_path / "ambiguous_nested"
-    # The same reference can name a qualified column on one side and a struct field on the other.
-    spark.sql(f"SELECT 1 AS k, named_struct('k', 2) AS {column}").write.format("delta").save(str(path))
+    # Delta Spark resolves the nested path on the opposite side even when a qualifier matches.
+    spark.sql(f"SELECT 1 AS k, {value} AS {column}").write.format("delta").save(str(path))
     before = _delta_commits(path)
     files = get_data_files(str(path))
-    incoming = spark.sql(f"SELECT 1 AS k, named_struct('k', 3) AS {column}").alias("s")
-    with pytest.raises(Exception, match="DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION"):
+    incoming = spark.sql(f"SELECT 1 AS k, {value} AS {column}").alias("s")
+    with pytest.raises(Exception, match=error):
         incoming.write.format("delta").mode("overwrite").options(targetAlias="t", replaceOn="t.k = s.k").save(str(path))
     assert _delta_commits(path) == before
     assert get_data_files(str(path)) == files
+
+
+def test_delta_io_replace_on_lambda_scope(spark, tmp_path):
+    path = tmp_path / "lambda_scope"
+    # The lambda variable shadows a struct with the same name on both sides.
+    query = "SELECT array(named_struct('x', 1)) AS k, named_struct('x', 2) AS p"
+    spark.sql(query).write.format("delta").save(str(path))
+    spark.sql(query).alias("s").write.format("delta").mode("overwrite").options(
+        targetAlias="t", replaceOn="exists(t.k, p -> p.x = 1)"
+    ).save(str(path))
+    assert spark.read.format("delta").load(str(path)).selectExpr("k[0].x", "p.x").collect() == [(1, 2)]
 
 
 def test_delta_io_replace_on_map_comparison(spark, tmp_path):

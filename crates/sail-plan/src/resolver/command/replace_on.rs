@@ -18,7 +18,7 @@ use crate::resolver::PlanResolver;
 use crate::resolver::data_type::is_orderable_field;
 use crate::resolver::expression::attribute::FieldResolution;
 use crate::resolver::expression::is_comparison;
-use crate::resolver::query::visit_expression;
+use crate::resolver::query::visit_expression_in_scope;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -99,27 +99,27 @@ impl PlanResolver<'_> {
             ));
         }
         let source_schema = Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?);
-        // Delta checks each side independently. A qualified column on one side
-        // must not shadow a nested field on the other.
-        let mut ambiguous = None;
-        visit_expression(&condition.expr, &mut |expr| {
-            if let spec::Expr::UnresolvedAttribute { name, .. } = expr
+        // Delta resolves each side independently, including extraction errors.
+        // Spark binds references inside lambda bodies later, in the lambda scope.
+        let mut validation = Ok(());
+        visit_expression_in_scope(&condition.expr, &mut |expr| {
+            if validation.is_ok()
+                && let spec::Expr::UnresolvedAttribute { name, .. } = expr
                 && name.parts().len() > 1
-                && [&source_schema, &target_schema].iter().all(|schema| {
-                    matches!(
-                        self.resolve_field_or_nested_field(name, None, schema, state, false),
-                        Ok(FieldResolution::Resolved(..))
-                    )
-                })
             {
-                ambiguous = Some(name.clone());
+                let resolve =
+                    |schema| self.resolve_field_or_nested_field(name, None, schema, state, false);
+                validation = match (resolve(&target_schema), resolve(&source_schema)) {
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                    (Ok(FieldResolution::Missing), _) | (_, Ok(FieldResolution::Missing)) => Ok(()),
+                    // A matching root still counts when Sail cannot extract the value.
+                    _ => Err(PlanError::analysis(format!(
+                        "[DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION] ambiguous attribute: {name:?}"
+                    ))),
+                };
             }
         });
-        if let Some(name) = ambiguous {
-            return Err(PlanError::analysis(format!(
-                "[DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION] ambiguous attribute: {name:?}"
-            )));
-        }
+        validation?;
         let schema = Arc::new(target_schema.join(&source_schema)?);
         let expr = self
             .resolve_expression(condition.expr.clone(), &schema, state)
