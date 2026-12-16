@@ -2464,6 +2464,252 @@ def test_delta_io_replace_using_self_read(spark, tmp_path):
     assert _delta_commits(path) == before
 
 
+def test_delta_io_replace_using_variant(spark, tmp_path):
+    # Top-level VARIANT across SQL positional/BY NAME, DataFrameWriter save/insertInto, NULL,
+    # self-read, mergeSchema, and shredded Variant tables.
+    path = tmp_path / "replace_using_variant"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(f"CREATE TABLE {target} (k INT, v VARIANT) USING DELTA")
+    spark.sql(f"INSERT INTO {target} SELECT 1, parse_json('{{\"a\":1}}') UNION ALL SELECT 2, parse_json('[1,2]')")
+
+    spark.sql(f"INSERT INTO {target} REPLACE USING (k) SELECT 1 AS k, parse_json('{{\"a\":10}}')")
+    assert spark.sql(f"SELECT k, to_json(v) FROM {target} ORDER BY k").collect() == [  # noqa: S608
+        (1, '{"a":10}'),
+        (2, "[1,2]"),
+    ]
+
+    spark.sql(f"INSERT INTO {target} BY NAME REPLACE USING (k) SELECT parse_json('{{\"a\":20}}') AS v, 1 AS k")
+    assert spark.sql(f"SELECT k, to_json(v) FROM {target} ORDER BY k").collect() == [  # noqa: S608
+        (1, '{"a":20}'),
+        (2, "[1,2]"),
+    ]
+
+    spark.sql("SELECT 1 AS k, parse_json('{\"a\":30}') AS v").write.mode("overwrite").option(
+        "replaceUsing", "k"
+    ).insertInto(target)
+    spark.sql("SELECT 2 AS k, parse_json('[9,8]') AS v").write.format("delta").mode("overwrite").option(
+        "replaceUsing", "k"
+    ).save(str(path))
+    assert spark.sql(f"SELECT k, to_json(v) FROM {target} ORDER BY k").collect() == [  # noqa: S608
+        (1, '{"a":30}'),
+        (2, "[9,8]"),
+    ]
+
+    spark.sql(f"INSERT INTO {target} REPLACE USING (k) SELECT k, v FROM {target} WHERE k = 1")  # noqa: S608
+    spark.sql("SELECT 2 AS k, NULL AS v").write.mode("overwrite").option("replaceUsing", "k").insertInto(target)
+    assert spark.sql(f"SELECT k, to_json(v) FROM {target} ORDER BY k").collect() == [  # noqa: S608
+        (1, '{"a":30}'),
+        (2, None),
+    ]
+
+    spark.sql("SELECT 1 AS k, parse_json('{\"a\":40}') AS v, parse_json('\"extra\"') AS w").write.mode(
+        "overwrite"
+    ).option("replaceUsing", "k").option("mergeSchema", "true").insertInto(target)
+    assert spark.sql(f"SELECT k, to_json(v), to_json(w) FROM {target} ORDER BY k").collect() == [  # noqa: S608
+        (1, '{"a":40}', '"extra"'),
+        (2, None, None),
+    ]
+
+    # Shredded Variant table
+    shred_path = tmp_path / "replace_using_variant_shredded"
+    shred_target = f"delta.`{escape_sql_identifier(str(shred_path))}`"
+    spark.sql(
+        f"CREATE TABLE {shred_target} (k INT, v VARIANT) USING DELTA "
+        "TBLPROPERTIES ('delta.enableVariantShredding' = 'true')"
+    )
+    spark.sql(
+        f"INSERT INTO {shred_target} SELECT 1, parse_json('{{\"a\":1}}') UNION ALL SELECT 2, parse_json('{{\"a\":2}}')"
+    )
+    spark.sql(f"INSERT INTO {shred_target} REPLACE USING (k) SELECT 1 AS k, parse_json('{{\"a\":99}}')")
+    assert spark.sql(f"SELECT k, to_json(v) FROM {shred_target} ORDER BY k").collect() == [  # noqa: S608
+        (1, '{"a":99}'),
+        (2, '{"a":2}'),
+    ]
+
+    # Nested VARIANT in STRUCT (renamed fields + sibling cast in ANSI/LEGACY + NULL), ARRAY, and MAP
+    nested_path = tmp_path / "replace_using_variant_nested"
+    nested_target = f"delta.`{escape_sql_identifier(str(nested_path))}`"
+    spark.sql(
+        f"CREATE TABLE {nested_target} ("
+        "k INT, "
+        "s STRUCT<a: TIMESTAMP, v: VARIANT>, "
+        "arr ARRAY<VARIANT>, "
+        "m MAP<STRING, VARIANT>"
+        ") USING DELTA"
+    )
+    spark.sql(
+        f"INSERT INTO {nested_target} SELECT 1, "
+        "named_struct('a', TIMESTAMP '2024-01-01 00:00:00', 'v', parse_json('{\"x\":1}')), "
+        "array(parse_json('1')), map('m1', parse_json('true'))"
+    )
+    for policy, expected_x in [("ANSI", 2), ("LEGACY", 3)]:
+        with _settings(spark, **{"spark.sql.storeAssignmentPolicy": policy}):
+            spark.sql(
+                f"SELECT 1 AS k, named_struct('p', 1704067200L, 'q', parse_json('{{\"x\":{expected_x}}}')) AS s, "
+                "array(parse_json('2'), CAST(NULL AS VARIANT)) AS arr, "
+                "map('m1', parse_json('false')) AS m"
+            ).write.mode("overwrite").option("replaceUsing", "k").insertInto(nested_target)
+        assert spark.sql(
+            f"SELECT k, CAST(s.a AS STRING), to_json(s.v), "  # noqa: S608
+            "transform(arr, x -> to_json(x)), transform_values(m, (mk, mv) -> to_json(mv)) "
+            f"FROM {nested_target} ORDER BY k"
+        ).collect() == [(1, "2024-01-01 00:00:00", f'{{"x":{expected_x}}}', ["2", None], {"m1": "false"})]
+
+    spark.sql(
+        f"INSERT INTO {nested_target} REPLACE USING (k) SELECT 1 AS k, "
+        "named_struct('p', TIMESTAMP '2024-01-02 00:00:00', 'q', NULL), "
+        "array(CAST(NULL AS VARIANT)), map('m1', CAST(NULL AS VARIANT))"
+    )
+    assert spark.sql(
+        f"SELECT k, to_json(s.v), transform(arr, x -> to_json(x)), "  # noqa: S608
+        f"transform_values(m, (mk, mv) -> to_json(mv)) FROM {nested_target} ORDER BY k"
+    ).collect() == [(1, None, [None], {"m1": None})]
+
+    # Store-assignment casts between VARIANT and scalar columns in positional insertInto
+    cast_str_path = tmp_path / "replace_using_variant_to_str"
+    cast_str_target = f"delta.`{escape_sql_identifier(str(cast_str_path))}`"
+    spark.sql(f"CREATE TABLE {cast_str_target} (k INT, v STRING, s STRUCT<a: INT, v: STRING>) USING DELTA")
+    spark.sql(f"INSERT INTO {cast_str_target} VALUES (1, 'init', named_struct('a', 1, 'v', 'init'))")  # noqa: S608
+    for policy in ["ANSI", "LEGACY"]:
+        with _settings(spark, **{"spark.sql.storeAssignmentPolicy": policy}):
+            spark.sql(
+                "SELECT 1 AS k, parse_json('{\"a\":1}') AS v, named_struct('p', 2, 'q', parse_json('{\"b\":2}')) AS s"
+            ).write.mode("overwrite").option("replaceUsing", "k").insertInto(cast_str_target)
+        assert spark.read.format("delta").load(str(cast_str_path)).collect() == [
+            Row(k=1, v='{"a":1}', s=Row(a=2, v='{"b":2}'))
+        ]
+    with (
+        _settings(spark, **{"spark.sql.storeAssignmentPolicy": "STRICT"}),
+        pytest.raises(Exception, match="CANNOT_UP_CAST_DATATYPE"),
+    ):
+        spark.sql("SELECT 1 AS k, parse_json('{\"a\":1}') AS v, named_struct('p', 2, 'q', 'ok') AS s").write.mode(
+            "overwrite"
+        ).option("replaceUsing", "k").insertInto(cast_str_target)
+
+    cast_var_path = tmp_path / "replace_using_scalar_to_variant"
+    cast_var_target = f"delta.`{escape_sql_identifier(str(cast_var_path))}`"
+    spark.sql(f"CREATE TABLE {cast_var_target} (k INT, v VARIANT, s STRUCT<a: INT, v: VARIANT>) USING DELTA")
+    spark.sql(f"INSERT INTO {cast_var_target} SELECT 1, parse_json('0'), named_struct('a', 0, 'v', parse_json('0'))")
+    with _settings(spark, **{"spark.sql.storeAssignmentPolicy": "ANSI"}):
+        spark.sql("SELECT 1 AS k, 42 AS v, named_struct('p', 5, 'q', 'hello') AS s").write.mode("overwrite").option(
+            "replaceUsing", "k"
+        ).insertInto(cast_var_target)
+    assert spark.sql(f"SELECT k, to_json(v), s.a, to_json(s.v) FROM {cast_var_target}").collect() == [  # noqa: S608
+        (1, "42", 5, '"hello"')
+    ]
+    with (
+        _settings(spark, **{"spark.sql.storeAssignmentPolicy": "STRICT"}),
+        pytest.raises(Exception, match="CANNOT_UP_CAST_DATATYPE"),
+    ):
+        spark.sql("SELECT 1 AS k, 42 AS v, named_struct('p', 5, 'q', parse_json('1')) AS s").write.mode(
+            "overwrite"
+        ).option("replaceUsing", "k").insertInto(cast_var_target)
+
+
+def test_delta_io_replace_using_variant_rejected(spark, tmp_path):
+    path = tmp_path / "replace_using_variant_rejected"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {target} ("
+        "k INT, v VARIANT, s STRUCT<a: INT, v: VARIANT>, arr ARRAY<VARIANT>, m MAP<STRING, VARIANT>"
+        ") USING DELTA"
+    )
+    spark.sql(
+        f"INSERT INTO {target} SELECT 1, parse_json('{{\"orig\":1}}'), "
+        "named_struct('a', 1, 'v', parse_json('1')), array(parse_json('1')), map('a', parse_json('1'))"
+    )
+    before = _delta_commits(path)
+
+    # Plain STRUCT<metadata: BINARY, value: BINARY> (either field order) must never write into VARIANT.
+    for fake_struct in [
+        "named_struct('metadata', X'010000', 'value', X'00')",
+        "named_struct('value', X'00', 'metadata', X'010000')",
+    ]:
+        top_df = spark.sql(
+            f"SELECT 1 AS k, {fake_struct} AS v, named_struct('a', 1, 'v', parse_json('1')) AS s, "
+            "array(parse_json('1')) AS arr, map('a', parse_json('1')) AS m"
+        )
+        for merge in ["false", "true"]:
+            with pytest.raises(Exception, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+                top_df.write.format("delta").mode("overwrite").option("replaceUsing", "k").option(
+                    "mergeSchema", merge
+                ).save(str(path))
+        with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION"):
+            top_df.write.mode("overwrite").option("replaceUsing", "k").insertInto(target)
+
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION"):
+        spark.sql(
+            f"INSERT INTO {target} REPLACE USING (k) SELECT 1 AS k, "
+            "named_struct('metadata', X'010000', 'value', X'00'), "
+            "named_struct('a', 1, 'v', parse_json('1')), array(parse_json('1')), map('a', parse_json('1'))"
+        )
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION"):
+        spark.sql(
+            f"INSERT INTO {target} BY NAME REPLACE USING (k) "
+            "SELECT 1 AS k, named_struct('metadata', X'010000', 'value', X'00') AS v, "
+            "named_struct('a', 1, 'v', parse_json('1')) AS s, array(parse_json('1')) AS arr, map('a', parse_json('1')) AS m"
+        )
+
+    # Nested STRUCT / ARRAY / MAP plain struct into VARIANT must reject on both save and insertInto.
+    nested_fake = spark.sql(
+        "SELECT 1 AS k, parse_json('1') AS v, "
+        "named_struct('a', 1, 'v', named_struct('metadata', X'010000', 'value', X'00')) AS s, "
+        "array(parse_json('1')) AS arr, map('a', parse_json('1')) AS m"
+    )
+    with pytest.raises(Exception, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+        nested_fake.write.format("delta").mode("overwrite").option("replaceUsing", "k").option(
+            "mergeSchema", "true"
+        ).save(str(path))
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION"):
+        nested_fake.write.mode("overwrite").option("replaceUsing", "k").insertInto(target)
+
+    arr_fake = spark.sql(
+        "SELECT 1 AS k, parse_json('1') AS v, named_struct('a', 1, 'v', parse_json('1')) AS s, "
+        "array(named_struct('metadata', X'010000', 'value', X'00')) AS arr, map('a', parse_json('1')) AS m"
+    )
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION"):
+        arr_fake.write.mode("overwrite").option("replaceUsing", "k").insertInto(target)
+
+    map_fake = spark.sql(
+        "SELECT 1 AS k, parse_json('1') AS v, named_struct('a', 1, 'v', parse_json('1')) AS s, "
+        "array(parse_json('1')) AS arr, map('a', named_struct('metadata', X'010000', 'value', X'00')) AS m"
+    )
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION"):
+        map_fake.write.mode("overwrite").option("replaceUsing", "k").insertInto(target)
+
+    # Scalar into VARIANT on save must reject with DELTA_FAILED_TO_MERGE_FIELDS.
+    with pytest.raises(Exception, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+        spark.sql(
+            "SELECT 1 AS k, 42 AS v, named_struct('a', 1, 'v', parse_json('1')) AS s, "
+            "array(parse_json('1')) AS arr, map('a', parse_json('1')) AS m"
+        ).write.format("delta").mode("overwrite").option("replaceUsing", "k").save(str(path))
+
+    # VARIANT or nested VARIANT columns cannot be REPLACE USING keys.
+    valid_df = spark.sql(
+        "SELECT 1 AS k, parse_json('1') AS v, named_struct('a', 1, 'v', parse_json('1')) AS s, "
+        "array(parse_json('1')) AS arr, map('a', parse_json('1')) AS m"
+    )
+    for key_col in ["v", "s", "arr", "m"]:
+        with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.INVALID_ORDERING_TYPE"):
+            valid_df.write.format("delta").mode("overwrite").option("replaceUsing", key_col).save(str(path))
+
+    assert _delta_commits(path) == before
+    assert spark.sql(f"SELECT k, to_json(v) FROM {target}").collect() == [(1, '{"orig":1}')]  # noqa: S608
+
+    # VARIANT into plain STRUCT<metadata: BINARY, value: BINARY> or STRING via save must reject.
+    struct_path = tmp_path / "replace_using_var_to_struct_rejected"
+    struct_target = f"delta.`{escape_sql_identifier(str(struct_path))}`"
+    spark.sql(f"CREATE TABLE {struct_target} (k INT, v STRUCT<metadata: BINARY, value: BINARY>) USING DELTA")
+    spark.sql(f"INSERT INTO {struct_target} SELECT 1, named_struct('metadata', X'01', 'value', X'02')")
+    struct_before = _delta_commits(struct_path)
+    var_df = spark.sql("SELECT 1 AS k, parse_json('{\"a\":1}') AS v")
+    with pytest.raises(Exception, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+        var_df.write.format("delta").mode("overwrite").option("replaceUsing", "k").save(str(struct_path))
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION"):
+        var_df.write.mode("overwrite").option("replaceUsing", "k").insertInto(struct_target)
+    assert _delta_commits(struct_path) == struct_before
+
+
 @pytest.mark.integration
 def test_delta_io_replace_using_cross_engine(delta_jvm_spark, spark, tmp_path):
     path = tmp_path / "mapped_replace_using"

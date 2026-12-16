@@ -45,6 +45,7 @@ use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::job::AccessCleanupNode;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::listing::format_partition_scalar_value;
 use sail_data_source::options::parsers::parse_bool;
@@ -2679,8 +2680,8 @@ impl PlanResolver<'_> {
                 // Keep the source order with resolved field names. With
                 // mergeSchema the final table order is only known to Delta.
                 let key_type = super::delta::replace_using_nested_type(
-                    target.data_type(),
-                    field.data_type(),
+                    target.as_ref(),
+                    field.as_ref(),
                     &WriteColumnMatch::ByName,
                     true,
                     false,
@@ -2726,9 +2727,10 @@ impl PlanResolver<'_> {
             let key = columns
                 .iter()
                 .any(|name| spark_case_insensitive_name_eq(name, &target.name));
+            let target_field = target.field();
             let assigned = super::delta::replace_using_nested_type(
-                &target.data_type,
-                field.data_type(),
+                &target_field,
+                field.as_ref(),
                 column_match,
                 key,
                 merge_schema,
@@ -2737,23 +2739,39 @@ impl PlanResolver<'_> {
             if &assigned == field.data_type() {
                 continue;
             }
-            // Legacy casts can introduce nulls even for non-null input children.
-            let assigned = if self.config.store_assignment_policy == StoreAssignmentPolicy::Legacy
-                && assigned.is_nested()
+            let assigned_field = if is_variant_storage_field(&target_field)
+                && is_variant_storage_field(field.as_ref())
             {
-                nullable_query_field(&field.as_ref().clone().with_data_type(assigned))
-                    .data_type()
+                field.as_ref().clone().with_data_type(assigned)
+            } else if is_variant_storage_field(&target_field) {
+                target_field
                     .clone()
+                    .with_name(field.name())
+                    .with_data_type(assigned)
             } else {
-                assigned
+                Field::new(field.name(), assigned, field.is_nullable())
+            };
+            // Legacy casts can introduce nulls even for non-null input children.
+            let assigned_field = if self.config.store_assignment_policy
+                == StoreAssignmentPolicy::Legacy
+                && assigned_field.data_type().is_nested()
+            {
+                nullable_query_field(&assigned_field)
+            } else {
+                assigned_field
             };
             if let Some(value) =
-                self.replace_using_cast(expr.clone(), field.data_type(), &assigned)?
+                self.replace_using_cast(expr.clone(), field.as_ref(), &assigned_field)?
             {
                 *expr = value.alias(field.name());
-            } else if field.data_type().is_nested() {
-                *expr = cast_struct_positionally(expr.clone(), field.data_type(), &assigned, false)
-                    .alias(field.name());
+            } else if field.data_type().is_nested() && !is_variant_storage_field(field.as_ref()) {
+                *expr = cast_struct_positionally(
+                    expr.clone(),
+                    field.data_type(),
+                    assigned_field.data_type(),
+                    false,
+                )
+                .alias(field.name());
             } else {
                 continue;
             }
@@ -2929,8 +2947,8 @@ impl PlanResolver<'_> {
                     .iter()
                     .find(|c| spark_case_insensitive_name_eq(&c.name, field.name()))
                     && !super::delta::compatible_delta_write_type(
-                        &column.data_type,
-                        field.data_type(),
+                        &column.field(),
+                        field.as_ref(),
                         merge_schema,
                         widening.as_deref(),
                     )

@@ -28,6 +28,7 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSource;
 use sail_common_datafusion::rename::schema::rename_schema;
+use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
@@ -44,6 +45,8 @@ use sail_function::scalar::math::unhex::UnHex;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_function::scalar::variant::cast_to_variant::CastToVariant;
+use sail_function::scalar::variant::variant_get::VariantGet;
 use sail_logical_plan::barrier::BarrierNode;
 use sail_logical_plan::check_constraints::{
     DeltaCheckConstraintExpr, DeltaConstraintViolation, apply_delta_check_constraint_filter,
@@ -995,10 +998,17 @@ impl PlanResolver<'_> {
     pub(super) fn replace_using_cast(
         &self,
         value: Expr,
-        from: &DataType,
-        to: &DataType,
+        from_field: &Field,
+        to_field: &Field,
     ) -> PlanResult<Option<Expr>> {
-        if from == to || from.is_null() {
+        let (from, to) = (from_field.data_type(), to_field.data_type());
+        let from_variant = is_variant_storage_field(from_field);
+        let to_variant = is_variant_storage_field(to_field);
+        if from_variant && to_variant {
+            // Variant storage fields (`value`, `metadata`) must not be cast positionally.
+            return Ok(None);
+        }
+        if from.is_null() || (!from_variant && !to_variant && from == to) {
             return Ok(None);
         }
         let policy = self.config.store_assignment_policy;
@@ -1009,6 +1019,39 @@ impl PlanResolver<'_> {
                 "[DATATYPE_MISMATCH.CAST_{kind}] Cannot cast {from} to {to} for REPLACE USING"
             ))
         };
+        if to_variant {
+            if matches!(from, DataType::Struct(_) | DataType::Map(_, _)) {
+                return Err(invalid("WITHOUT_SUGGESTION"));
+            }
+            if policy == StoreAssignmentPolicy::Strict {
+                return Err(PlanError::analysis(format!(
+                    "[CANNOT_UP_CAST_DATATYPE] Cannot up cast {from} to VARIANT"
+                )));
+            }
+            return Ok(Some(
+                ScalarUDF::new_from_impl(CastToVariant::new()).call(vec![value]),
+            ));
+        }
+        if from_variant {
+            if to.is_nested() {
+                return Err(invalid("WITHOUT_SUGGESTION"));
+            }
+            if policy == StoreAssignmentPolicy::Strict {
+                return Err(PlanError::analysis(format!(
+                    "[CANNOT_UP_CAST_DATATYPE] Cannot up cast VARIANT to {to}"
+                )));
+            }
+            let service = self.ctx.extension::<PlanService>()?;
+            let data_type_string = service.plan_formatter().data_type_to_simple_string(to)?;
+            let session_timezone = self.config.session_timezone_label();
+            return Ok(Some(
+                ScalarUDF::new_from_impl(VariantGet::new(legacy, session_timezone)).call(vec![
+                    value,
+                    lit("$"),
+                    lit(data_type_string),
+                ]),
+            ));
+        }
         let result = match (from, to) {
             (DataType::Struct(src), DataType::Struct(dst)) => {
                 let mut seen = std::collections::HashSet::with_capacity(src.len());
@@ -1037,14 +1080,17 @@ impl PlanResolver<'_> {
                 let mut fields = Vec::with_capacity(src.len());
                 for ((s, name), t) in src.iter().zip(source_names).zip(dst) {
                     let child = source.clone().field(name);
-                    let child = match self.replace_using_cast(
-                        child.clone(),
-                        s.data_type(),
-                        t.data_type(),
-                    )? {
+                    let child = match self.replace_using_cast(child.clone(), s, t)? {
                         Some(converted) => {
                             changed = true;
                             converted
+                        }
+                        None if is_variant_storage_field(s) && is_variant_storage_field(t) => {
+                            if s.data_type() == t.data_type() {
+                                child
+                            } else {
+                                cast(child, t.data_type().clone())
+                            }
                         }
                         None => {
                             cast_struct_positionally(child, s.data_type(), t.data_type(), false)
@@ -1069,8 +1115,7 @@ impl PlanResolver<'_> {
                     parameter.clone(),
                     Some(Arc::clone(s)),
                 ));
-                let Some(body) = self.replace_using_cast(element, s.data_type(), t.data_type())?
-                else {
+                let Some(body) = self.replace_using_cast(element, s, t)? else {
                     return Ok(None);
                 };
                 let transformed = Expr::HigherOrderFunction(HigherOrderFunction::new(
@@ -1081,12 +1126,17 @@ impl PlanResolver<'_> {
             }
             (DataType::Map(s, _), DataType::Map(t, _)) => {
                 let entries = ScalarUDF::from(MapEntries::new()).call(vec![value]);
-                let Some(converted) = self.replace_using_cast(
-                    entries,
-                    &DataType::List(Arc::clone(s)),
-                    &DataType::List(Arc::clone(t)),
-                )?
-                else {
+                let s_list = Field::new(
+                    "entries",
+                    DataType::List(Arc::clone(s)),
+                    from_field.is_nullable(),
+                );
+                let t_list = Field::new(
+                    "entries",
+                    DataType::List(Arc::clone(t)),
+                    to_field.is_nullable(),
+                );
+                let Some(converted) = self.replace_using_cast(entries, &s_list, &t_list)? else {
                     return Ok(None);
                 };
                 let last_win = self.config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
@@ -1355,28 +1405,48 @@ fn validate_no_duplicate_delta_fields_in_type(data_type: &DataType) -> PlanResul
 /// Construct the insertion type in source order. DataFusion struct casts
 /// match by name and can discard extra fields, so check arity before casting.
 pub(super) fn replace_using_nested_type(
-    target: &DataType,
-    source: &DataType,
+    target: &Field,
+    source: &Field,
     column_match: &WriteColumnMatch,
     key: bool,
     merge_schema: bool,
     widening: Option<&dyn LakeSource>,
 ) -> PlanResult<DataType> {
+    let (target_type, source_type) = (target.data_type(), source.data_type());
+    match (
+        is_variant_storage_field(target),
+        is_variant_storage_field(source),
+    ) {
+        // Keep Variant's storage field order (`value`, `metadata`) so positional
+        // struct casts never swap them; downstream by-name alignment handles Variant.
+        (true, true) => return Ok(source_type.clone()),
+        (true, false) if matches!(source_type, DataType::Struct(_) | DataType::Map(_, _)) => {
+            return Err(PlanError::analysis(format!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {source_type} to VARIANT for REPLACE USING"
+            )));
+        }
+        (true, false) => return Ok(target_type.clone()),
+        (false, true) if target_type.is_nested() => {
+            return Err(PlanError::analysis(format!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast VARIANT to {target_type} for REPLACE USING"
+            )));
+        }
+        (false, true) => return Ok(target_type.clone()),
+        (false, false) => {}
+    }
     let by_name = matches!(column_match, WriteColumnMatch::ByName);
     let child = |t: &Field, s: &Field| -> PlanResult<Arc<Field>> {
-        let data_type = replace_using_nested_type(
-            t.data_type(),
-            s.data_type(),
-            column_match,
-            key,
-            merge_schema,
-            widening,
-        )?;
-        Ok(Arc::new(
-            s.clone().with_name(t.name()).with_data_type(data_type),
-        ))
+        let data_type = replace_using_nested_type(t, s, column_match, key, merge_schema, widening)?;
+        let field = if is_variant_storage_field(t) != is_variant_storage_field(s) {
+            t.clone()
+                .with_nullable(s.is_nullable() || t.is_nullable())
+                .with_data_type(data_type)
+        } else {
+            s.clone().with_name(t.name()).with_data_type(data_type)
+        };
+        Ok(Arc::new(field))
     };
-    match (target, source) {
+    match (target_type, source_type) {
         (DataType::Struct(left), DataType::Struct(right)) => {
             if !by_name && right.len() < left.len() {
                 return Err(PlanError::analysis(
@@ -1418,11 +1488,13 @@ pub(super) fn replace_using_nested_type(
             Ok(DataType::LargeList(child(t, s)?))
         }
         (DataType::Map(t, _), DataType::Map(s, sorted)) => Ok(DataType::Map(child(t, s)?, *sorted)),
-        _ if by_name && merge_schema => Ok(source.clone()),
-        _ if widening.is_some_and(|delta| delta.supports_type_widening(target, source)) => {
-            Ok(source.clone())
+        _ if by_name && merge_schema => Ok(source_type.clone()),
+        _ if widening
+            .is_some_and(|delta| delta.supports_type_widening(target_type, source_type)) =>
+        {
+            Ok(source_type.clone())
         }
-        _ => Ok(target.clone()),
+        _ => Ok(target_type.clone()),
     }
 }
 
@@ -1445,12 +1517,22 @@ pub(super) fn has_untyped_collection_element(data_type: &DataType, in_collection
 // SPDX-SnippetEnd
 
 pub(super) fn compatible_delta_write_type(
-    target: &DataType,
-    source: &DataType,
+    target: &Field,
+    source: &Field,
     merge_schema: bool,
     widening: Option<&dyn LakeSource>,
 ) -> bool {
-    match (target, source) {
+    let (target_type, source_type) = (target.data_type(), source.data_type());
+    match (
+        is_variant_storage_field(target),
+        is_variant_storage_field(source),
+    ) {
+        (true, true) => return true,
+        (true, false) => return source_type.is_null(),
+        (false, true) => return false,
+        (false, false) => {}
+    }
+    match (target_type, source_type) {
         (_, DataType::Null) => true,
         // Delta stores bytes, shorts, and integers as Parquet INT32.
         (DataType::Int16 | DataType::Int32, DataType::Int8)
@@ -1459,12 +1541,7 @@ pub(super) fn compatible_delta_write_type(
             left.iter()
                 .find(|l| spark_case_insensitive_name_eq(l.name(), r.name()))
                 .map_or(merge_schema, |l| {
-                    compatible_delta_write_type(
-                        l.data_type(),
-                        r.data_type(),
-                        merge_schema,
-                        widening,
-                    )
+                    compatible_delta_write_type(l, r, merge_schema, widening)
                 })
         }),
         (
@@ -1472,12 +1549,13 @@ pub(super) fn compatible_delta_write_type(
             DataType::List(r) | DataType::LargeList(r),
         )
         | (DataType::Map(l, _), DataType::Map(r, _)) => {
-            compatible_delta_write_type(l.data_type(), r.data_type(), merge_schema, widening)
+            compatible_delta_write_type(l, r, merge_schema, widening)
         }
         _ => {
-            target.equals_datatype(source)
-                || same_delta_column_type(target, source)
-                || widening.is_some_and(|delta| delta.supports_type_widening(target, source))
+            target_type.equals_datatype(source_type)
+                || same_delta_column_type(target_type, source_type)
+                || widening
+                    .is_some_and(|delta| delta.supports_type_widening(target_type, source_type))
         }
     }
 }
