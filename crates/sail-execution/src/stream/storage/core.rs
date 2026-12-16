@@ -292,6 +292,11 @@ impl StorageStreamSink {
                 return Err(DataFusionError::External(Box::new(error)));
             }
         };
+        if let Err(error) = self.reservation.try_resize(bytes.capacity()) {
+            drop(bytes);
+            self.reservation.free();
+            return Err(error);
+        }
         let path = self
             .prefix
             .clone()
@@ -615,5 +620,69 @@ mod tests {
             "expected ResourcesExhausted, got: {error}"
         );
         assert_eq!(tiny_pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn flush_updates_reservation_when_finish_reallocates_buffer() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use object_store::memory::InMemory;
+
+        let store = Arc::new(InMemory::new());
+        let schema = test_schema();
+        let batch = test_batch((0..64).collect());
+        let options = ShuffleCompression::None.ipc_write_options().unwrap();
+
+        // Measure the exact tight buffer size after writing one batch.
+        let probe_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut probe_sink = StorageStreamSink::new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Path::from("shuffle/session-1/job-1/stage-2/partition-3/attempt-0/channel-20"),
+            Arc::clone(&schema),
+            options.clone(),
+            1024 * 1024,
+            MemoryConsumer::new("StorageStreamSink").register(&probe_pool),
+        );
+        probe_sink.write(batch.clone()).await.unwrap();
+        let tight_cap = {
+            let buf = probe_sink.writer.as_mut().unwrap().get_mut();
+            buf.shrink_to_fit();
+            buf.capacity()
+        };
+        drop(probe_sink);
+        assert_eq!(probe_pool.reserved(), 0);
+
+        // Cap the pool at the exact pre-finish capacity: `finish()` appends the IPC EOS
+        // marker and reallocates the Vec, so `try_resize` must reject and free all memory.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_cap));
+        let mut sink = StorageStreamSink::new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Path::from("shuffle/session-1/job-1/stage-2/partition-3/attempt-0/channel-21"),
+            Arc::clone(&schema),
+            options,
+            1024 * 1024,
+            MemoryConsumer::new("StorageStreamSink").register(&tight_pool),
+        );
+        let mut writer = StreamWriter::try_new_with_options(
+            Vec::with_capacity(tight_cap),
+            &schema,
+            sink.options.clone(),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.get_mut().shrink_to_fit();
+        let pre_finish_cap = writer.get_ref().capacity();
+        assert_eq!(pre_finish_cap, tight_cap);
+        assert_eq!(writer.get_ref().len(), pre_finish_cap);
+        sink.writer = Some(writer);
+        sink.has_batches = true;
+        sink.reservation.try_resize(pre_finish_cap).unwrap();
+        assert_eq!(tight_pool.reserved(), pre_finish_cap);
+
+        let error = Box::new(sink).commit().await.unwrap_err();
+        assert!(
+            matches!(error, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted when finish() reallocates beyond pool limit, got: {error}"
+        );
+        assert_eq!(tight_pool.reserved(), 0);
     }
 }
