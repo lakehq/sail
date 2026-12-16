@@ -1544,6 +1544,25 @@ def test_delta_io_replace_on_nested_source_names(spark, tmp_path):
     assert spark.table(target).select("k.a", "k.b", "v").collect() == [(1, 3, 20)]
 
 
+@pytest.mark.parametrize(
+    ("condition", "remaining"),
+    [
+        ("sqrt(-t.k) < s.k", [1, 2, 3]),
+        ("sqrt(-t.k) <=> double('NaN')", []),
+        ("sqrt(-t.k) IN (double('NaN'), 1D)", []),
+        ("array(sqrt(-t.k)) = array(double('NaN'))", []),
+    ],
+)
+def test_delta_io_replace_on_nan_comparisons(spark, tmp_path, condition, remaining):
+    path = tmp_path / "nan_comparisons"
+    # Delta Spark 4.5.0 compares computed NaNs as equal and greater than all numbers.
+    spark.sql("SELECT * FROM VALUES (1), (2), (3) AS t(k)").write.format("delta").save(str(path))
+    spark.sql("SELECT 4 AS k").alias("s").write.format("delta").mode("overwrite").options(
+        targetAlias="t", replaceOn=condition
+    ).save(str(path))
+    assert spark.read.format("delta").load(str(path)).orderBy("k").collect() == [(k,) for k in [*remaining, 4]]
+
+
 def test_delta_io_replace_on_statement_time(spark, tmp_path):
     path = tmp_path / "statement_time"
     spark.sql("SELECT 1 AS k, TIMESTAMP '2020-01-01' AS ts").write.format("delta").save(str(path))

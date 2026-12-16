@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::DataType;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder};
 use sail_common::spec;
@@ -13,6 +13,7 @@ use sail_common_datafusion::logical_expr::ExprWithSource;
 
 use super::write::{ReplaceOn, TableInfo, WriteColumnMatch, WriteMode};
 use crate::error::{PlanError, PlanResult};
+use crate::function::common::normalize_range_floats;
 use crate::resolver::PlanResolver;
 use crate::resolver::data_type::is_orderable_field;
 use crate::resolver::expression::attribute::FieldResolution;
@@ -158,22 +159,27 @@ impl PlanResolver<'_> {
                 "REPLACE ON does not support aggregates, windows or subqueries in its condition",
             ));
         }
-        if expr.exists(|node| {
-            if !matches!(node, Expr::BinaryExpr(binary) if is_comparison(binary.op))
-                && !matches!(node, Expr::InList(_) | Expr::Between(_))
-            {
-                return Ok(false);
-            }
-            let result = node.apply_children(|operand| {
-                let (_, field) = operand.to_field(&schema)?;
-                Ok(if is_orderable_field(&field) {
-                    TreeNodeRecursion::Continue
-                } else {
-                    TreeNodeRecursion::Stop
+        let mut invalid_ordering = false;
+        let expr = expr
+            .transform_up(|node| {
+                if !matches!(&node, Expr::BinaryExpr(binary) if is_comparison(binary.op))
+                    && !matches!(node, Expr::InList(_) | Expr::Between(_))
+                {
+                    return Ok(Transformed::no(node));
+                }
+                node.map_children(|operand| {
+                    let (_, field) = operand.to_field(&schema)?;
+                    invalid_ordering |= !is_orderable_field(&field);
+                    // Normalize computed operands such as sqrt(-1), whose NaN
+                    // sign bit would otherwise sort it before finite numbers.
+                    Ok(Transformed::yes(normalize_range_floats(
+                        operand,
+                        field.data_type(),
+                    )))
                 })
-            })?;
-            Ok(result == TreeNodeRecursion::Stop)
-        })? {
+            })?
+            .data;
+        if invalid_ordering {
             return Err(PlanError::analysis(
                 "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] REPLACE ON cannot compare non-orderable values",
             ));
