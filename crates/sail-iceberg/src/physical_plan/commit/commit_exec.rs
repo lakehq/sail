@@ -949,9 +949,13 @@ impl ExecutionPlan for IcebergCommitExec {
                 &catalog_table_info,
                 &commit_info.table_properties,
             )?;
-            let catalog_recorded_metadata_location =
+            let planned_metadata_location =
                 metadata_location_from_properties(&commit_info.table_properties)
                     .or_else(|| catalog_table_info.metadata_location.clone());
+            let catalog_recorded_metadata_location = catalog_table_info
+                .metadata_location
+                .clone()
+                .or_else(|| metadata_location_from_properties(&commit_info.table_properties));
             // A catalog entry can precede the first metadata commit for a write planned without
             // a base table. Only that plan may initialize the catalog pointer with a CAS update.
             let initializes_catalog_metadata_pointer = initializes_catalog_metadata_pointer(
@@ -1050,7 +1054,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         Self::publish_filesystem_metadata_location(
                             &context,
                             catalog_table,
-                            catalog_recorded_metadata_location.as_deref(),
+                            planned_metadata_location.as_deref(),
                             &new_metadata_location,
                         )
                         .await
@@ -1519,7 +1523,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         Self::publish_filesystem_metadata_location(
                             &context,
                             catalog_table,
-                            catalog_recorded_metadata_location.as_deref(),
+                            planned_metadata_location.as_deref(),
                             metadata_location,
                         )
                         .await
