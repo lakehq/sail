@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use datafusion::common::{Result, exec_err, plan_err};
 use datafusion::execution::TaskContext;
+use futures::{StreamExt, TryStreamExt, stream};
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::catalog::delta::{
-    DeltaCatalogManaged, DeltaRatifiedCommits, unity_table_id_value,
+    DeltaCatalogManaged, DeltaCatalogState, DeltaRatifiedCommits, unity_table_id_value,
 };
 use sail_common_datafusion::lakeprocedure::{LakeProcedureCall, LakeProcedureExecutionTarget};
 use sail_data_source::resolve_table_url;
@@ -17,10 +19,31 @@ use sail_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 use super::{lite, protected_files};
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
 use crate::delta_log::LogStoreRef;
-use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshot};
+use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshot, catalog_managed_commit_path};
 use crate::spec::{DeltaError, DeltaOperation};
 use crate::table::{catalog_managed_commit_context, load_catalog_managed_commits};
 use crate::transaction::{CommitProperties, PROTOCOL};
+
+fn require_cleanup(state: Option<&DeltaCatalogState>) -> Result<&DeltaCatalogState> {
+    let Some(state) = state.filter(|state| {
+        state.catalog_managed == DeltaCatalogManaged::Yes && state.data_cleanup_allowed
+    }) else {
+        return plan_err!(
+            "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] VACUUM requires DATA_CLEANUP permission and complete catalog commit state from the managing catalog"
+        );
+    };
+    Ok(state)
+}
+
+pub(in crate::procedure) fn prepare_catalog_read(state: &mut DeltaCatalogState) -> Result<()> {
+    if state.catalog_managed == DeltaCatalogManaged::Yes {
+        require_cleanup(Some(state))?;
+    }
+    // Legacy catalogs may leave the protocol undetermined. VACUUM can inspect an
+    // existing log to resolve it, but must never bootstrap version zero.
+    state.registered_before_log = false;
+    Ok(())
+}
 
 pub(in crate::procedure) fn validate_catalog<'a>(
     snapshot: &DeltaSnapshot,
@@ -29,13 +52,7 @@ pub(in crate::procedure) fn validate_catalog<'a>(
     let Some(lakehouse) = catalog_managed_commit_context(lakehouse) else {
         return plan_err!("catalog-managed Delta writes require a managed catalog table reference");
     };
-    let Some(state) = lakehouse.delta.as_ref().filter(|state| {
-        state.catalog_managed == DeltaCatalogManaged::Yes && state.data_cleanup_allowed
-    }) else {
-        return plan_err!(
-            "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] VACUUM requires DATA_CLEANUP permission and complete catalog commit state from the managing catalog"
-        );
-    };
+    let state = require_cleanup(lakehouse.delta.as_ref())?;
     let identity = &lakehouse.table_identity;
     let (Some(id), Some(uri)) = (&identity.table_id, &identity.table_uri) else {
         return plan_err!("Missing catalog table identity for catalog-managed Delta VACUUM");
@@ -66,6 +83,41 @@ pub(in crate::procedure) fn validate_catalog<'a>(
         return exec_err!("Invalid or stale catalog commit state for Delta VACUUM");
     }
     Ok(commits)
+}
+
+/// A truncated staged commit can still parse as valid JSON while omitting live files.
+/// Check even cached snapshots and commits outside the retention window before cleanup.
+pub(super) async fn verify_commit_sizes(
+    snapshot: &DeltaSnapshot,
+    log_store: &LogStoreRef,
+) -> Result<()> {
+    let Some(catalog) = &snapshot.load_config().catalog_managed_commits else {
+        return Ok(());
+    };
+    let store = log_store.object_store(None);
+    let checks = catalog
+        .commits
+        .iter()
+        .map(|commit| {
+            let store = store.clone();
+            async move {
+                let path = catalog_managed_commit_path(&commit.file_name);
+                let size = store.head(&path).await?.size;
+                if size == 0 || u64::try_from(commit.file_size) != Ok(size) {
+                    return exec_err!(
+                        "Delta VACUUM cannot verify catalog commit size for version {}: expected {} bytes, found {size}",
+                        commit.version,
+                        commit.file_size
+                    );
+                }
+                Ok(())
+            }
+        })
+        .collect::<Vec<_>>();
+    stream::iter(checks)
+        .buffered(snapshot.load_config().log_buffer_size.max(1))
+        .try_collect()
+        .await
 }
 
 /// Reacquire permission and the ratified head together, bound to the same table as the plan.
@@ -117,6 +169,7 @@ impl ManagedVacuum<'_> {
                 "Delta metadata or protocol changed during VACUUM discovery; retry the operation"
             );
         }
+        verify_commit_sizes(&latest, log_store).await?;
         protected.extend(protected_files(&latest, cutoff)?);
         if latest.version() > snapshot.version() {
             // The latest snapshot alone can omit intervening removes and change data.

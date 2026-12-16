@@ -1675,6 +1675,11 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
                 "delta.enableInCommitTimestamps": "true",
             },
         ).raise_for_status()
+        # Rejected maintenance must not initialize a legacy table, even for a preview.
+        for suffix in (" DRY RUN", ""):
+            with pytest.raises(Exception, match="DATA_CLEANUP"):
+                spark.sql(f"VACUUM {leg_boot}{suffix}").collect()
+            assert not (boot_path / "_delta_log").exists()
         assert _rows(spark, f"SELECT id FROM {leg_boot}") == []
         assert _delta_commit_file(boot_path, 0).is_file()
 

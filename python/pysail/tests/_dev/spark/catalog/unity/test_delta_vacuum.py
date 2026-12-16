@@ -17,6 +17,7 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _delta_commit_file,
     _location_to_path,
     _rows,
+    _staged_delta_commit_files,
     _table_location,
     _unity_delta_commit_info,
 )
@@ -68,3 +69,34 @@ def test_managed_vacuum_ratified_history(
     end, start = spark.sql(f"DESCRIBE HISTORY {table} LIMIT 2").collect()
     assert [end.operation, start.operation] == ["VACUUM END", "VACUUM START"]
     assert end.operationMetrics["numDeletedFiles"] == str(len(expected))
+
+
+def test_managed_vacuum_rejects_truncated_commit(
+    spark: SparkSession,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    if not unity_uses_delta_api:
+        pytest.skip("The legacy Unity Catalog API does not grant DATA_CLEANUP")
+    table = f"{database}.truncated_commit"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    location = _location_to_path(_table_location(spark, table))
+    active = location / _actions(_delta_commit_actions(location, 1), "add")[0]["path"]
+    os.utime(active, (1, 1))
+    _delta_commit_file(location, 1).unlink()
+    (staged,) = _staged_delta_commit_files(location, 1)
+    original = staged.read_bytes()
+    # Keep a valid commitInfo but lose the add at a JSON line boundary.
+    staged.write_bytes(original.splitlines(keepends=True)[0])
+    before = _tree(location)
+    try:
+        with _settings(spark, **{"spark.databricks.delta.vacuum.logging.enabled": "false"}):
+            for mode in ("FULL", "LITE"):
+                for suffix in (" DRY RUN", ""):
+                    with pytest.raises(Exception, match="catalog commit size"):
+                        spark.sql(f"VACUUM {table} {mode}{suffix}").collect()
+                    assert _tree(location) == before
+    finally:
+        staged.write_bytes(original)
+    assert _rows(spark, f"SELECT id FROM {table}") == [(1,)]

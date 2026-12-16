@@ -276,7 +276,7 @@ async fn execute(
     optimize: Option<DeltaOptimizePlan>,
 ) -> Result<RecordBatch> {
     let started = chrono::Utc::now().timestamp_millis();
-    let LakeProcedureExecutionTarget::Table(info) =
+    let LakeProcedureExecutionTarget::Table(mut info) =
         prepare_lake_procedure_execution(context.as_ref(), &call).await?
     else {
         return plan_err!("Delta maintenance requires a table");
@@ -298,6 +298,14 @@ async fn execute(
         && table_url.as_str() != plan.table_url
     {
         return plan_err!("OPTIMIZE table location changed after planning");
+    }
+    if call.invocation.procedure.name == "vacuum"
+        && let Some(state) = info
+            .lakehouse_table
+            .as_mut()
+            .and_then(|table| table.delta.as_mut())
+    {
+        vacuum::prepare_catalog_read(state)?;
     }
     let (snapshot, log_store, _) = load_delta_read_state(
         &session,
