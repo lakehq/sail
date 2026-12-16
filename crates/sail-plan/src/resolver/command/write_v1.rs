@@ -59,6 +59,17 @@ impl PlanResolver<'_> {
                     .default_table_file_format
                     .eq_ignore_ascii_case("delta")
             });
+        // Delta path writes parse replaceOn before checking the save mode
+        // or table existence. Append still inserts without matching rows.
+        if is_delta_source
+            && matches!(save_type, SaveType::Path(_) | SaveType::Sink)
+            && !matches!(mode, Some(SaveMode::Overwrite))
+            && let Some((_, value)) = options
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("replaceOn"))
+        {
+            parse_replace_on_expression(value)?;
+        }
         let mut builder = WritePlanBuilder::new()
             .with_partition_by(partition_by)
             .with_bucket_by(bucket_by)
@@ -300,9 +311,7 @@ fn parse_replace_matching_with_lookup<'a>(
     let Some(value) = on.filter(|_| is_overwrite) else {
         return Ok(None);
     };
-    let expr = sail_sql_analyzer::parser::parse_expression(value)
-        .and_then(sail_sql_analyzer::expression::from_ast_expression)
-        .map_err(|e| PlanError::invalid(format!("invalid replaceOn expression: {value} ({e})")))?;
+    let expr = parse_replace_on_expression(value)?;
     Ok(Some(WriteMode::ReplaceOn(
         super::write::ReplaceOn::Unresolved {
             condition: Box::new(spec::ExprWithSource {
@@ -312,6 +321,12 @@ fn parse_replace_matching_with_lookup<'a>(
             target_alias: option("targetAlias").map(str::to_owned),
         },
     )))
+}
+
+fn parse_replace_on_expression(value: &str) -> PlanResult<spec::Expr> {
+    sail_sql_analyzer::parser::parse_replace_on_expression(value)
+        .and_then(sail_sql_analyzer::expression::from_ast_expression)
+        .map_err(|e| PlanError::invalid(format!("invalid replaceOn expression: {value} ({e})")))
 }
 
 fn parse_replace_using_columns(value: &str) -> PlanResult<Vec<String>> {

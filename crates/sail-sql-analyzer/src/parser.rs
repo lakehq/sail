@@ -16,7 +16,7 @@ use sail_sql_parser::parser::{
     create_named_expression_parser, create_object_name_parser, create_parser,
     create_qualified_wildcard_parser, create_sort_order_parser,
 };
-use sail_sql_parser::token::{Punctuation, Token};
+use sail_sql_parser::token::{Keyword, Punctuation, Token};
 
 use crate::error::{SqlError, SqlResult};
 use crate::expression::{from_ast_expression, from_ast_order_by};
@@ -41,10 +41,15 @@ fn tokenize<'a>(
 }
 
 macro_rules! parse {
-    ($input:ident, $parser:ident $(,)?) => {{
+    ($input:ident, $parser:ident $(, |$items:ident| $prepare:block)? $(,)?) => {{
         let options = ParserOptions::default();
         let length = $input.len();
         let tokens = tokenize($input, &options)?;
+        $(let tokens = {
+            let mut $items = tokens;
+            $prepare
+            $items
+        };)?
         let tokens = tokens
             .as_slice()
             .map((length..length).into(), map_parser_input);
@@ -85,6 +90,23 @@ pub fn parse_data_type(s: &str) -> SqlResult<DataType> {
 
 pub fn parse_expression(s: &str) -> SqlResult<Expr> {
     parse!(s, create_expression_parser)
+}
+
+/// Delta checks bare literal function names against both inputs before
+/// resolving the expression. Keep calls with parentheses as ordinary functions.
+pub fn parse_replace_on_expression(s: &str) -> SqlResult<Expr> {
+    parse!(s, create_expression_parser, |tokens| {
+        for (token, _) in &mut tokens {
+            if let Token::Word { keyword, .. } = token
+                && matches!(
+                    keyword,
+                    Some(Keyword::CurrentDate | Keyword::CurrentTimestamp | Keyword::CurrentUser)
+                )
+            {
+                *keyword = None;
+            }
+        }
+    })
 }
 
 /// Ignores SQL comments and decodes string literals for native configuration settings.

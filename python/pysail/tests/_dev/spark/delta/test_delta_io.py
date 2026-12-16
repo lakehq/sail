@@ -1500,6 +1500,50 @@ def test_delta_io_replace_on_alias_matching_column(spark, tmp_path, column, valu
     assert get_data_files(str(path)) == files
 
 
+@pytest.mark.parametrize(
+    ("condition", "error"),
+    [
+        ("s.* IS NOT NULL", "INVALID_USAGE_OF_STAR_OR_REGEX"),
+        ("* IS NULL", "INVALID_USAGE_OF_STAR_OR_REGEX"),
+        ("user IS NOT NULL", "DELTA_INSERT_REPLACE_ON_UNRESOLVED_COLUMNS_IN_CONDITION"),
+        ("current_date IS NOT NULL", "DELTA_INSERT_REPLACE_ON_UNRESOLVED_COLUMNS_IN_CONDITION"),
+        ("wrong IS NULL OR k = s.k", "DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION"),
+    ],
+)
+def test_delta_io_replace_on_invalid_references(spark, tmp_path, condition, error):
+    path = tmp_path / "invalid_references"
+    spark.sql("SELECT 1 AS k").write.format("delta").save(str(path))
+    before = _delta_commits(path)
+    files = get_data_files(str(path))
+    with pytest.raises(Exception, match=error):
+        spark.sql("SELECT 2 AS k").alias("s").write.format("delta").mode("overwrite").options(
+            targetAlias="t", replaceOn=condition
+        ).save(str(path))
+    assert _delta_commits(path) == before
+    assert get_data_files(str(path)) == files
+
+
+@pytest.mark.parametrize("mode", ["append", "ignore", "error"])
+def test_delta_io_replace_on_path_validates_syntax(spark, tmp_path, mode):
+    path = tmp_path / "invalid_syntax"
+    frame = spark.sql("SELECT 1 AS k")
+    frame.write.format("delta").save(str(path))
+    before = _delta_commits(path)
+    with pytest.raises(Exception, match="invalid replaceOn expression"):
+        frame.write.format("delta").mode(mode).option("replaceOn", "t.k =").save(str(path))
+    assert _delta_commits(path) == before
+
+
+def test_delta_io_replace_on_lambda_capture(spark, tmp_path):
+    path = tmp_path / "lambda_capture"
+    spark.sql("SELECT * FROM VALUES (1, 10), (2, 11) AS rows(k, v)").write.format("delta").save(str(path))
+    # Delta Spark 4.5 resolves the captured k in the source before looking at the target.
+    spark.sql("SELECT 2 AS k, 20 AS v").alias("s").write.format("delta").mode("overwrite").options(
+        targetAlias="t", replaceOn="exists(array(t.k), x -> x = k)"
+    ).save(str(path))
+    assert spark.read.format("delta").load(str(path)).orderBy("k").collect() == [(1, 10), (2, 20)]
+
+
 def test_delta_io_replace_on_lambda_scope(spark, tmp_path):
     path = tmp_path / "lambda_scope"
     # The lambda variable shadows a struct with the same name on both sides.

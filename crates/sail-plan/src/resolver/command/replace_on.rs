@@ -99,18 +99,22 @@ impl PlanResolver<'_> {
             ));
         }
         let source_schema = Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?);
-        // Delta resolves each side independently, including extraction errors.
-        // Spark binds references inside lambda bodies later, in the lambda scope.
+        // Delta validates references before Spark can turn a bare name such as
+        // `user` into a literal function. Ambiguity takes priority over missing names.
         let mut validation = Ok(());
+        let mut missing = None;
         visit_expression_in_scope(&condition.expr, &mut |expr| {
             if validation.is_ok()
                 && let spec::Expr::UnresolvedAttribute { name, .. } = expr
-                && name.parts().len() > 1
             {
                 let resolve =
                     |schema| self.resolve_field_or_nested_field(name, None, schema, state, false);
                 validation = match (resolve(&target_schema), resolve(&source_schema)) {
                     (Err(error), _) | (_, Err(error)) => Err(error),
+                    (Ok(FieldResolution::Missing), Ok(FieldResolution::Missing)) => {
+                        missing.get_or_insert_with(|| name.clone());
+                        Ok(())
+                    }
                     (Ok(FieldResolution::Missing), _) | (_, Ok(FieldResolution::Missing)) => Ok(()),
                     // A matching root still counts when Sail cannot extract the value.
                     _ => Err(PlanError::analysis(format!(
@@ -120,25 +124,24 @@ impl PlanResolver<'_> {
             }
         });
         validation?;
-        let schema = Arc::new(target_schema.join(&source_schema)?);
-        let expr = self
-            .resolve_expression(condition.expr.clone(), &schema, state)
-            .await
-            .map_err(|error| match error {
-                PlanError::AnalysisError(message)
-                    if message.starts_with("ambiguous attribute:") =>
-                {
-                    PlanError::analysis(format!(
-                        "[DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION] {message}"
-                    ))
-                }
-                PlanError::AnalysisError(message) if message.starts_with("attribute ") => {
-                    PlanError::analysis(format!(
-                        "[DELTA_INSERT_REPLACE_ON_UNRESOLVED_COLUMNS_IN_CONDITION] {message}"
-                    ))
-                }
-                other => other,
-            })?;
+        if let Some(name) = missing {
+            return Err(PlanError::analysis(format!(
+                "[DELTA_INSERT_REPLACE_ON_UNRESOLVED_COLUMNS_IN_CONDITION] cannot resolve attribute {name:?}"
+            )));
+        }
+        // Spark resolves the predicate in EXISTS (SELECT 1 FROM source WHERE ...).
+        // In particular, lambda captures look in the source before the outer target.
+        let expr = {
+            let mut scope = state.enter_query_scope(target_schema);
+            self.resolve_expression(condition.expr.clone(), &source_schema, scope.state())
+                .await?
+        };
+        #[expect(deprecated)]
+        if expr.exists(|node| Ok(matches!(node, Expr::Wildcard { .. })))? {
+            return Err(PlanError::analysis(
+                "[INVALID_USAGE_OF_STAR_OR_REGEX] Invalid wildcard in REPLACE ON condition",
+            ));
+        }
         if expr.is_volatile() {
             return Err(PlanError::analysis(
                 "[INVALID_NON_DETERMINISTIC_EXPRESSIONS] REPLACE ON requires a deterministic condition",
@@ -168,7 +171,7 @@ impl PlanResolver<'_> {
                     return Ok(Transformed::no(node));
                 }
                 node.map_children(|operand| {
-                    let (_, field) = operand.to_field(&schema)?;
+                    let (_, field) = operand.to_field(&source_schema)?;
                     invalid_ordering |= !is_orderable_field(&field);
                     // Normalize computed operands such as sqrt(-1), whose NaN
                     // sign bit would otherwise sort it before finite numbers.
@@ -184,14 +187,16 @@ impl PlanResolver<'_> {
                 "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] REPLACE ON cannot compare non-orderable values",
             ));
         }
-        if expr.get_type(&schema)? != DataType::Boolean {
+        if expr.get_type(&source_schema)? != DataType::Boolean {
             return Err(PlanError::analysis(
                 "[DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN] REPLACE ON requires a boolean condition",
             ));
         }
         let expr = expr
             .transform_up(|expr| match expr {
-                Expr::Column(ref col) if let Some(bound) = bindings.get(&col.name) => {
+                Expr::Column(ref col) | Expr::OuterReferenceColumn(_, ref col)
+                    if let Some(bound) = bindings.get(&col.name) =>
+                {
                     Ok(Transformed::yes(Expr::Column(bound.clone())))
                 }
                 _ => Ok(Transformed::no(expr)),
