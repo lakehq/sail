@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
 use datafusion::common::{Column, DataFusionError, Result, ToDFSchema, plan_err};
 use datafusion::functions_aggregate::bool_and_or::bool_or_udaf;
 use datafusion::functions_window::row_number::row_number_udwf;
+use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{Expr, ScalarUDF, WindowFrame, WindowFunctionDefinition, lit, when};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::expressions::{Column as PhysicalColumn, Literal};
 use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -54,6 +56,7 @@ pub(crate) enum ReplaceCriteria {
 pub(crate) async fn build_replace_plan(
     ctx: &PlannerContext<'_>,
     input: Arc<dyn ExecutionPlan>,
+    input_schema: SchemaRef,
     criteria: ReplaceCriteria,
     case_sensitive: bool,
     sort_order: Option<LexRequirement>,
@@ -107,7 +110,6 @@ pub(crate) async fn build_replace_plan(
             touched_files: Default::default(),
         },
     };
-    let input_schema = input.schema();
     let conflicts = |name: &str| {
         input_schema
             .fields()
@@ -197,7 +199,7 @@ pub(crate) async fn build_replace_plan(
         .time_zone
         .as_ref()
         .map(|tz| tz.as_str());
-    let align = |plan: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+    let align = |plan: Arc<dyn ExecutionPlan>, source: bool| -> Result<Arc<dyn ExecutionPlan>> {
         let schema = plan.schema();
         let mut projection = Vec::with_capacity(target.fields().len() + metadata.len());
         for field in target.fields().iter().chain(&metadata) {
@@ -235,6 +237,19 @@ pub(crate) async fn build_replace_plan(
             };
             projection.push((expr, field.name().clone()));
         }
+        if source {
+            for (index, field) in schema
+                .fields()
+                .iter()
+                .enumerate()
+                .skip(input_schema.fields().len())
+            {
+                projection.push((
+                    Arc::new(PhysicalColumn::new(field.name(), index)),
+                    field.name().clone(),
+                ));
+            }
+        }
         Ok(Arc::new(ProjectionExec::try_new(projection, plan)?))
     };
     let is_source = Expr::Column(Column::from_name(PATH_COLUMN)).is_null();
@@ -242,14 +257,14 @@ pub(crate) async fn build_replace_plan(
     let rows = match criteria {
         ReplaceCriteria::On(condition) => mark_predicate_matches(
             ctx,
-            align(input)?,
-            align(old)?,
+            align(input, true)?,
+            align(old, false)?,
             condition.expr,
             &matched_name,
             &touched_name,
         )?,
         ReplaceCriteria::Using { source_keys, .. } => {
-            let rows = UnionExec::try_new(vec![align(input)?, align(old)?])?;
+            let rows = UnionExec::try_new(vec![align(input, true)?, align(old, false)?])?;
             // Window partitioning groups NULL values. Ordinary SQL equality does not.
             let valid_source = keys.iter().fold(is_source.clone(), |expr, name| {
                 expr.and(Expr::Column(Column::from_name(name)).is_not_null())
@@ -526,14 +541,23 @@ fn mark_predicate_matches(
     }
     let [left, right] = indices;
     let filter_schema = DFSchema::new_with_metadata(fields, std::collections::HashMap::new())?;
-    let predicate = ctx
-        .session()
-        .create_physical_expr(condition, &filter_schema)?;
+    // The condition lives outside the logical plan, so fold statement-time
+    // functions with the same execution clock as the source query.
+    let session = ctx.session();
+    let context = SimplifyContext::builder()
+        .with_schema(Arc::new(filter_schema.clone()))
+        .with_config_options(Arc::new(session.config_options().clone()))
+        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+        .build();
+    let simplifier = ExprSimplifier::new(context);
+    let condition = simplifier.simplify(simplifier.coerce(condition, &filter_schema)?)?;
+    let predicate = session.create_physical_expr(condition, &filter_schema)?;
     let filter = JoinFilter::new(
         predicate,
         JoinFilter::build_column_indices(left, right),
         filter_schema.inner().clone(),
     );
+    let schema = target.schema();
     let join = Arc::new(NestedLoopJoinExec::try_new(
         scan.clone(),
         target,

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, DFSchema, TableReference};
-use datafusion_expr::{Expr, ExprSchemable};
+use datafusion_common::{Column, DFSchema, DFSchemaRef, TableReference};
+use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::logical_expr::ExprWithSource;
 
@@ -21,7 +21,7 @@ impl PlanResolver<'_> {
     pub(super) async fn resolve_replace_on(
         &self,
         mode: &mut WriteMode,
-        source: &DFSchema,
+        source: &DFSchemaRef,
         column_match: &WriteColumnMatch,
         target: &TableInfo,
         state: &mut PlanResolverState,
@@ -53,17 +53,34 @@ impl PlanResolver<'_> {
             );
             fields.push((target_alias.clone(), Arc::new(field.with_name(id))));
         }
+        let mut originals = Vec::new();
         for (index, (qualifier, field)) in source.iter().enumerate() {
-            let name = match column_match {
+            let assigned = match column_match {
                 WriteColumnMatch::ByPosition => target.columns.get(index),
                 _ => target.columns.iter().find(|col| {
                     col.name == *field.name()
                         || (!self.config.case_sensitive
                             && spark_case_insensitive_name_eq(&col.name, field.name()))
                 }),
-            }
-            .map_or(field.name(), |col| &col.name);
+            };
             let id = state.register_field(field);
+            // Match on original values, even when assignment truncates a
+            // decimal, parses a string or renames nested fields by position.
+            let name = if assigned.is_some_and(|col| &col.data_type != field.data_type()) {
+                let mut name = format!("__sail_replace_source_{index}");
+                while source.has_column_with_unqualified_name(&name)
+                    || target
+                        .columns
+                        .iter()
+                        .any(|c| spark_case_insensitive_name_eq(&c.name, &name))
+                {
+                    name.push('_');
+                }
+                originals.push((Column::new(qualifier.cloned(), field.name()), name.clone()));
+                name
+            } else {
+                assigned.map_or(field.name(), |col| &col.name).clone()
+            };
             bindings.insert(
                 id.clone(),
                 Column::new(Some(TableReference::bare("source")), name),
@@ -112,15 +129,11 @@ impl PlanResolver<'_> {
                 "REPLACE ON does not support aggregates, windows or subqueries in its condition",
             ));
         }
-        let expr = match expr.get_type(&schema)? {
-            DataType::Boolean => expr,
-            DataType::Null => datafusion_expr::cast(expr, DataType::Boolean),
-            _ => {
-                return Err(PlanError::analysis(
-                    "[DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN] REPLACE ON requires a boolean condition",
-                ));
-            }
-        };
+        if expr.get_type(&schema)? != DataType::Boolean {
+            return Err(PlanError::analysis(
+                "[DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN] REPLACE ON requires a boolean condition",
+            ));
+        }
         let expr = expr
             .transform_up(|expr| match expr {
                 Expr::Column(ref col) if let Some(bound) = bindings.get(&col.name) => {
@@ -129,10 +142,55 @@ impl PlanResolver<'_> {
                 _ => Ok(Transformed::no(expr)),
             })?
             .data;
-        *on = ReplaceOn::Resolved(Box::new(ExprWithSource::new(
-            expr,
-            condition.source.clone(),
-        )));
+        let refs = expr.column_refs();
+        originals.retain(|(_, name)| {
+            refs.contains(&Column::new(Some(TableReference::bare("source")), name))
+        });
+        *on = ReplaceOn::Resolved {
+            condition: Box::new(ExprWithSource::new(expr, condition.source.clone())),
+            source: Arc::clone(source),
+            originals,
+        };
         Ok(())
     }
+}
+
+/// Carry referenced pre-cast columns through the write projections and
+/// constraint filters. Both consumers still read a single source evaluation.
+pub(super) fn preserve_replace_on_columns(
+    input: &LogicalPlan,
+    source: &DFSchemaRef,
+    originals: &[(Column, String)],
+) -> PlanResult<LogicalPlan> {
+    if Arc::ptr_eq(input.schema(), source) {
+        let mut exprs = source
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .collect::<Vec<_>>();
+        exprs.extend(
+            originals
+                .iter()
+                .map(|(column, name)| Expr::Column(column.clone()).alias(name)),
+        );
+        return Ok(LogicalPlanBuilder::new(input.clone())
+            .project(exprs)?
+            .build()?);
+    }
+    let children = input.inputs();
+    let [child] = children.as_slice() else {
+        return Err(PlanError::internal(
+            "missing REPLACE ON source before assignment",
+        ));
+    };
+    let child = preserve_replace_on_columns(child, source, originals)?;
+    let mut exprs = input.expressions();
+    if matches!(input, LogicalPlan::Projection(_)) {
+        exprs.extend(
+            originals
+                .iter()
+                .map(|(_, name)| Expr::Column(Column::from_name(name))),
+        );
+    }
+    Ok(input.with_new_exprs(exprs, vec![child])?)
 }

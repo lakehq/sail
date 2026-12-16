@@ -228,6 +228,8 @@ pub enum SinkMode {
     OverwriteOn {
         condition: Box<ExprWithSource>,
         case_sensitive: bool,
+        /// Trailing original source columns used only by the predicate.
+        predicate_columns: usize,
     },
     OverwriteUsing {
         columns: Vec<String>,

@@ -811,6 +811,7 @@ pub(crate) async fn plan_delta_write(
     let mut staged_ignore_if_exists = false;
     let mut table_definition_replace: Option<TableDefinitionReplace> = None;
     let mut replace = None;
+    let mut predicate_columns = 0;
     let mut mode = match mode {
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
@@ -851,7 +852,9 @@ pub(crate) async fn plan_delta_write(
         SinkMode::OverwriteOn {
             condition,
             case_sensitive,
+            predicate_columns: count,
         } => {
+            predicate_columns = count;
             replace = Some((ReplaceCriteria::On(condition), case_sensitive));
             PhysicalSinkMode::OverwriteIf {
                 condition: None,
@@ -1257,12 +1260,27 @@ pub(crate) async fn plan_delta_write(
         return plan_err!("Cannot set reserved table property '{key}'");
     }
 
-    let logical_schema = logical_input.schema();
+    // Predicate-only source values must never enter the table schema.
+    let mut logical_schema = logical_input.schema().clone();
+    let mut write_schema = physical_input.schema();
+    if predicate_columns > 0 {
+        let width = write_schema
+            .fields()
+            .len()
+            .checked_sub(predicate_columns)
+            .ok_or_else(|| DataFusionError::Internal("Missing REPLACE ON input columns".into()))?;
+        let indices = (0..width).collect::<Vec<_>>();
+        logical_schema = Arc::new(DFSchema::try_from(
+            logical_schema.as_arrow().project(&indices)?,
+        )?);
+        write_schema = Arc::new(write_schema.project(&indices)?);
+    }
+    let logical_schema = logical_schema.as_ref();
     let mut target_nullability = extract_target_nullability(Some(logical_schema));
     let metadata_schema = extract_metadata_schema(Some(logical_schema));
     let make_query_nullable = (!table_exists || replaces_metadata) && metadata_schema.is_none();
     let effective_write_schema = build_effective_write_schema(
-        metadata_schema.as_ref().unwrap_or(&physical_input.schema()),
+        metadata_schema.as_ref().unwrap_or(&write_schema),
         &target_nullability,
         make_query_nullable,
     );
@@ -1469,6 +1487,7 @@ pub(crate) async fn plan_delta_write(
         return Box::pin(build_replace_plan(
             &planner_ctx,
             physical_input,
+            write_schema,
             criteria,
             case_sensitive,
             physical_sort,

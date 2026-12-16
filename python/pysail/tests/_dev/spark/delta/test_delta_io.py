@@ -1412,6 +1412,7 @@ def test_delta_io_replace_on_errors_preserve_target(spark, tmp_path):
         ("t.k = s.k AND v <> s.v", "t", "DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION"),
         ("t.k = wrong.k", "t", "DELTA_INSERT_REPLACE_ON_UNRESOLVED_COLUMNS_IN_CONDITION"),
         ("t.k", "t", "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN"),
+        ("NULL", "t", "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN"),
         ("rand() < 0.5", "t", "INVALID_NON_DETERMINISTIC_EXPRESSIONS"),
     ]:
         with pytest.raises(Exception, match=error):
@@ -1455,6 +1456,48 @@ def test_delta_io_replace_on_positional_assignment(spark, tmp_path):
         targetAlias="old rows", replaceOn="`old rows`.k = s.k"
     ).insertInto(target)
     assert spark.table(target).orderBy("k").collect() == [(2, 11), (30, 1)]
+
+
+@pytest.mark.parametrize("api", ["sql", "insertInto"])
+def test_delta_io_replace_on_pre_assignment_values(spark, tmp_path, api):
+    path = tmp_path / "pre_assignment"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.createDataFrame([(1, 10), (2, 11)], "k INT, v INT").write.format("delta").save(str(path))
+    # Delta Spark 4.5.0 compares the original decimal and string, then stores integers.
+    source = "SELECT 1.75 AS k, '02' AS v"
+    condition = "t.k = s.k OR (t.k = 2 AND length(s.v) = 2)"
+    if api == "sql":
+        spark.sql(f"INSERT INTO {target} AS t REPLACE ON {condition} ({source}) AS s")
+    else:
+        spark.sql(source).alias("s").write.format("delta").mode("overwrite").options(
+            targetAlias="t", replaceOn=condition
+        ).insertInto(target)
+    result = spark.table(target)
+    assert result.schema.simpleString() == "struct<k:int,v:int>"
+    assert result.orderBy("v").collect() == [(1, 2), (1, 10)]
+
+
+def test_delta_io_replace_on_nested_source_names(spark, tmp_path):
+    path = tmp_path / "nested_source"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql("SELECT named_struct('a', 1, 'b', 2) AS k, 10 AS v").write.format("delta").save(str(path))
+    source = spark.sql("SELECT named_struct('c', 1, 'd', 3) AS k, 20 AS v")
+    source.alias("s").write.format("delta").mode("overwrite").options(
+        targetAlias="t", replaceOn="t.k.a = s.k.c"
+    ).insertInto(target)
+    assert spark.table(target).select("k.a", "k.b", "v").collect() == [(1, 3, 20)]
+
+
+def test_delta_io_replace_on_statement_time(spark, tmp_path):
+    path = tmp_path / "statement_time"
+    spark.sql("SELECT 1 AS k, TIMESTAMP '2020-01-01' AS ts").write.format("delta").save(str(path))
+    source = spark.sql("SELECT 1 AS k, current_timestamp() AS ts")
+    source.alias("s").write.format("delta").mode("overwrite").options(
+        targetAlias="t", replaceOn="t.k = s.k AND s.ts = current_timestamp()"
+    ).save(str(path))
+    rows = spark.read.format("delta").load(str(path)).collect()
+    assert len(rows) == 1
+    assert rows[0].ts.year > 2020
 
 
 def test_delta_io_replace_on_schema_evolution(spark, tmp_path):

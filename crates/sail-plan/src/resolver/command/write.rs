@@ -205,7 +205,11 @@ pub(super) enum ReplaceOn {
         condition: Box<spec::ExprWithSource>,
         target_alias: Option<String>,
     },
-    Resolved(Box<ExprWithSource>),
+    Resolved {
+        condition: Box<ExprWithSource>,
+        source: Arc<DFSchema>,
+        originals: Vec<(Column, String)>,
+    },
 }
 
 impl WriteMode {
@@ -541,7 +545,7 @@ impl PlanResolver<'_> {
                 let schema_for_cond =
                     matches!(mode, WriteMode::TruncateIf { .. }).then_some(input_schema.as_ref());
                 sink_info.mode = self
-                    .resolve_write_mode(mode, schema_for_cond, state)
+                    .resolve_write_mode(mode, schema_for_cond, &mut input, state)
                     .await?;
             }
             WriteTarget::DeltaPath {
@@ -620,7 +624,7 @@ impl PlanResolver<'_> {
                     other => {
                         let schema_for_cond = matches!(other, WriteMode::TruncateIf { .. })
                             .then_some(input_schema.as_ref());
-                        self.resolve_write_mode(other, schema_for_cond, state)
+                        self.resolve_write_mode(other, schema_for_cond, &mut input, state)
                             .await?
                     }
                 };
@@ -1666,7 +1670,7 @@ impl PlanResolver<'_> {
                         condition: Box::new(ExprWithSource::new(predicate, None)),
                     }
                 } else {
-                    self.resolve_write_mode(mode, schema_for_cond.as_ref(), state)
+                    self.resolve_write_mode(mode, schema_for_cond.as_ref(), &mut input, state)
                         .await?
                 };
             }
@@ -2141,6 +2145,7 @@ impl PlanResolver<'_> {
         &self,
         mode: WriteMode,
         schema: Option<&Schema>,
+        input: &mut LogicalPlan,
         state: &mut PlanResolverState,
     ) -> PlanResult<SinkMode> {
         match mode {
@@ -2166,10 +2171,21 @@ impl PlanResolver<'_> {
                     condition: Box::new(ExprWithSource::new(expr, condition.source)),
                 })
             }
-            WriteMode::ReplaceOn(ReplaceOn::Resolved(condition)) => Ok(SinkMode::OverwriteOn {
+            WriteMode::ReplaceOn(ReplaceOn::Resolved {
                 condition,
-                case_sensitive: self.config.case_sensitive,
-            }),
+                source,
+                originals,
+            }) => {
+                if !originals.is_empty() {
+                    *input =
+                        super::replace_on::preserve_replace_on_columns(input, &source, &originals)?;
+                }
+                Ok(SinkMode::OverwriteOn {
+                    condition,
+                    case_sensitive: self.config.case_sensitive,
+                    predicate_columns: originals.len(),
+                })
+            }
             WriteMode::ReplaceOn(ReplaceOn::Unresolved { .. }) => Err(PlanError::analysis(
                 "REPLACE ON requires an existing Delta table",
             )),
