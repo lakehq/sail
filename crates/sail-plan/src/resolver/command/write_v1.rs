@@ -89,6 +89,30 @@ impl PlanResolver<'_> {
             Ok(write_mode)
         };
 
+        let save_type = if is_delta_source
+            && (replace_using.is_some() || Self::is_delta_layout_write(&builder.options))
+            && let SaveType::Table {
+                table,
+                save_method: TableSaveMethod::SaveAsTable,
+            } = &save_type
+            && let Some(path) = self
+                .ctx
+                .extension::<CatalogManager>()?
+                .delta_table_path(table.parts())
+                .await?
+        {
+            if let Some(requested) = find_write_option(&builder.options, "path")
+                && !same_write_location("delta", requested, path)?
+            {
+                return Err(PlanError::invalid(format!(
+                    "[DELTA_AMBIGUOUS_PATHS_IN_CREATE_TABLE] Cannot specify conflicting paths `{path}` and `{requested}`"
+                )));
+            }
+            SaveType::Path(path.to_string())
+        } else {
+            save_type
+        };
+
         match save_type {
             SaveType::Path(location) => {
                 let mode = to_write_mode(mode)?;
@@ -135,48 +159,20 @@ impl PlanResolver<'_> {
                         });
                 }
                 Some(SaveMode::Overwrite) => {
-                    if let Some(columns) = replace_using {
-                        if is_delta_source
-                            && let Some(path) = self
-                                .ctx
-                                .extension::<CatalogManager>()?
-                                .delta_table_path(table.parts())
-                                .await?
-                        {
-                            if let Some(requested) = find_write_option(&builder.options, "path")
-                                && !same_write_location("delta", requested, path)?
-                            {
-                                return Err(PlanError::invalid(format!(
-                                    "[DELTA_AMBIGUOUS_PATHS_IN_CREATE_TABLE] Cannot specify conflicting paths `{path}` and `{requested}`"
-                                )));
-                            }
-                            builder = builder
-                                .with_target(WriteTarget::DataSource)
-                                .with_format("delta".to_string())
-                                .with_mode(WriteMode::ReplaceUsing {
-                                    columns,
-                                    source_keys: vec![],
-                                })
-                                .with_options(vec![("path".to_string(), path.to_string())]);
-                        } else {
-                            builder = builder
-                                .with_target(WriteTarget::Table {
-                                    table,
-                                    column_match: WriteColumnMatch::ByName,
-                                })
-                                .with_mode(WriteMode::ReplaceUsing {
-                                    columns,
-                                    source_keys: vec![],
-                                });
+                    let mode = if let Some(columns) = replace_using {
+                        WriteMode::ReplaceUsing {
+                            columns,
+                            source_keys: vec![],
                         }
                     } else {
-                        builder = builder
-                            .with_target(WriteTarget::Table {
-                                table,
-                                column_match: WriteColumnMatch::ByName,
-                            })
-                            .with_mode(WriteMode::SaveAsTableOverwrite { replace_where });
-                    }
+                        WriteMode::SaveAsTableOverwrite { replace_where }
+                    };
+                    builder = builder
+                        .with_target(WriteTarget::Table {
+                            table,
+                            column_match: WriteColumnMatch::ByName,
+                        })
+                        .with_mode(mode);
                 }
             },
             SaveType::Table {

@@ -45,7 +45,7 @@ use sail_common_datafusion::lakesource::{
     TableMetadataRequest,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_common_datafusion::schema::nullable_query_field;
+use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -71,7 +71,7 @@ use crate::physical_plan::DeltaStagedCreate;
 use crate::physical_plan::planner::{DeltaPhysicalPlanner, DeltaPlannerConfig, PlannerContext};
 use crate::schema::manager::{
     canonicalize_partition_columns, is_check_constraint_property, protocol_for_existing_table,
-    strip_protocol_properties,
+    strip_implicit_write_column_feature_metadata, strip_protocol_properties,
 };
 use crate::schema::type_widening::alter_column_type as alter_delta_column_type;
 use crate::schema::{
@@ -1360,7 +1360,8 @@ pub(crate) async fn plan_delta_write(
     // their spelling before canonicalization against the writer's stored field names.
     if !delta_options.data_change
         && !requested_partition_columns.is_empty()
-        && !(matches!(mode, PhysicalSinkMode::Overwrite) && delta_options.overwrite_schema_enabled())
+        && !(matches!(mode, PhysicalSinkMode::Overwrite)
+            && delta_options.overwrite_schema_enabled())
         && let Some(snapshot) = &table_snapshot
         && snapshot.metadata().partition_columns() != &requested_partition_columns
     {
@@ -1408,13 +1409,13 @@ pub(crate) async fn plan_delta_write(
         && delta_options.overwrite_schema_enabled()
         && let Some(snapshot) = &table_snapshot
     {
-        let input = normalize_delta_schema(&effective_write_schema);
-        let fields = snapshot.schema().fields();
-        if !partition_columns_match(snapshot.metadata().partition_columns(), &partition_by)
-            || fields.len() != input.fields().len()
-            || !fields.iter().zip(input.fields()).all(|(existing, field)| {
-                delta_create_table_fields_match(existing, &nullable_query_field(field), true)
-            })
+        // Compare the proposed Delta fields in the same Arrow representation as
+        // the snapshot, including nested field order and persisted column metadata.
+        let input = strip_column_mapping_metadata(&normalize_delta_schema(&effective_write_schema));
+        let schema = StructType::try_from(&nullable_query_schema(&input))?;
+        let candidate = Schema::try_from(&strip_implicit_write_column_feature_metadata(&schema))?;
+        if snapshot.metadata().partition_columns() != &partition_by
+            || snapshot.schema().fields() != candidate.fields()
         {
             return plan_err!(
                 "[DELTA_DATA_CHANGE_FALSE] Cannot overwrite the Delta table schema or change the partition schema with dataChange=false"

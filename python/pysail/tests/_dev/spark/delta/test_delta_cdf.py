@@ -394,6 +394,68 @@ def test_cdf_layout_rewrite_unchanged_schema_options(spark, tmp_path, named, par
             spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("named", [False, True], ids=["path", "named"])
+def test_cdf_layout_overwrite_schema_field_metadata(spark, tmp_path, named):
+    path = tmp_path / "layout_metadata"
+    table = "layout_metadata"
+    source = spark.createDataFrame([(1, 2)], "id INT, p INT")
+
+    def with_comment(comment):
+        return source.select(source.id.alias("id", metadata={"comment": comment}), "p")
+
+    def save(writer):
+        if named:
+            writer.option("path", str(path)).saveAsTable(table)
+        else:
+            writer.save(str(path))
+
+    def rewrite(frame):
+        save(frame.write.format("delta").mode("overwrite").options(dataChange=False, overwriteSchema=True))
+
+    original = with_comment("original")
+    try:
+        save(original.write.format("delta").option("delta.enableChangeDataFeed", True))
+        before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+        for changed in (with_comment("changed"), source):
+            with pytest.raises(Exception, match="DELTA_DATA_CHANGE_FALSE"):
+                rewrite(changed)
+            assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
+
+        rewrite(original)
+        assert {key for action in _actions(path, 1) for key in action} == {"commitInfo", "add", "remove"}
+        assert _feed(spark, path, 1).collect() == []
+    finally:
+        if named:
+            spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_cdf_layout_save_as_table_delta_path(spark, tmp_path):
+    path = tmp_path / "layout_path"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    source = spark.createDataFrame([(11, 1), (22, 2)], "id INT, p INT")
+    source.write.format("delta").partitionBy("p").option("delta.enableChangeDataFeed", True).save(str(path))
+    partial = source.where("p = 1")
+    before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+    other = tmp_path / "other"
+    with pytest.raises(Exception, match="DELTA_AMBIGUOUS_PATHS_IN_CREATE_TABLE"):
+        partial.write.format("delta").mode("overwrite").options(dataChange=False, path=str(other)).saveAsTable(target)
+    assert not other.exists()
+    source.write.format("delta").mode("ignore").option("dataChange", False).saveAsTable(target)
+    assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
+
+    partial.write.format("delta").mode("overwrite").options(dataChange=False, replaceWhere="p = 1").saveAsTable(target)
+    initial = [a["add"] for a in _actions(path, 0) if "add" in a]
+    actions = _actions(path, 1)
+    assert {a["remove"]["path"] for a in actions if "remove" in a} == {
+        a["path"] for a in initial if a["partitionValues"]["p"] == "1"
+    }
+    assert all(action[key]["dataChange"] is False for action in actions for key in action)
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [(11, 1), (22, 2)]
+    partial.write.format("delta").mode("append").option("dataChange", False).saveAsTable(target)
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [(11, 1), (11, 1), (22, 2)]
+    assert _feed(spark, path, 1).collect() == []
+
+
 @pytest.mark.parametrize("api", ["named", "path", "dynamic-path", "full-path", "v2-filter", "v2-dynamic"])
 def test_cdf_layout_insert_into(spark, tmp_path, api):
     table = "layout_insert"
