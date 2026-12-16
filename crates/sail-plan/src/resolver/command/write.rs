@@ -674,10 +674,22 @@ impl PlanResolver<'_> {
                         .default_table_file_format
                         .eq_ignore_ascii_case("delta")
                 };
-                if write_v2_create_replace
-                    && effective_is_delta
-                    && (find_write_option(&sink_info.options, "replaceUsing").is_some()
-                        || find_write_option(&sink_info.options, "replaceOn").is_some())
+                // Non-overwrite saveAsTable uses CREATE TABLE when the target is
+                // absent. Reject replaceOn before reserving or publishing a table.
+                let creates_missing_table = info.is_none()
+                    && matches!(
+                        mode,
+                        WriteMode::ErrorIfExists
+                            | WriteMode::IgnoreIfExists
+                            | WriteMode::Append {
+                                error_if_absent: false
+                            }
+                    );
+                if effective_is_delta
+                    && ((write_v2_create_replace
+                        && find_write_option(&sink_info.options, "replaceUsing").is_some())
+                        || ((write_v2_create_replace || creates_missing_table)
+                            && find_write_option(&sink_info.options, "replaceOn").is_some()))
                 {
                     return Err(PlanError::analysis(
                         "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] DataFrame Writer V2 create()/replace()/createOrReplace() cannot be used with the `replaceOn` or `replaceUsing` option for Delta tables.",

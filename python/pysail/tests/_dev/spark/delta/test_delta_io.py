@@ -1547,6 +1547,28 @@ def test_delta_io_replace_on_invalid_references(spark, tmp_path, condition, erro
     assert get_data_files(str(path)) == files
 
 
+@pytest.mark.parametrize("mode", ["append", "ignore", "error", None])
+def test_delta_io_replace_on_save_as_table_cannot_create(spark, tmp_path, mode):
+    table = "replace_on_missing_table"
+    path = tmp_path / "missing"
+    writer = (
+        spark.sql("SELECT 1 AS k")
+        .alias("s")
+        .write.format("delta")
+        .options(path=str(path), targetAlias="t", replaceOn="t.k = s.k")
+    )
+    if mode is not None:
+        writer = writer.mode(mode)
+    try:
+        # Delta Spark 4.5.0 routes these saveAsTable modes through table creation.
+        with pytest.raises(Exception, match="DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING"):
+            writer.saveAsTable(table)
+        assert not spark.catalog.tableExists(table)
+        assert not path.exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 @pytest.mark.parametrize("mode", ["append", "ignore", "error"])
 def test_delta_io_replace_on_path_validates_syntax(spark, tmp_path, mode):
     path = tmp_path / "invalid_syntax"
