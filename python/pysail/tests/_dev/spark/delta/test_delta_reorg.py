@@ -10,7 +10,8 @@ from urllib.parse import unquote
 import pyarrow.parquet as pq
 import pytest
 
-from pysail.tests._dev.spark.delta.utils import _active_files, _commits, _effective, _settings, _tree
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.tests._dev.spark.delta.utils import _active_files, _commits, _effective, _settings, _table_name, _tree
 
 
 def _parquet(path, add):
@@ -103,9 +104,9 @@ def test_reorg_purge_deletion_vectors_by_partition(spark, tmp_path):
 
 @pytest.mark.parametrize("mapping", ["name", "id"])
 @pytest.mark.parametrize("nested", [False, True])
-def test_reorg_purge_dropped_columns(spark, tmp_path, mapping, nested):
+def test_reorg_purge_dropped_columns(spark, tmp_path, request, mapping, nested):
     path = tmp_path / "mapped"
-    table = f"delta.`{path}`"
+    table = _table_name("mapped")
     fields = "kept STRING, secret STRING"
     value = "'first', 'removed'"
     if nested:
@@ -113,8 +114,9 @@ def test_reorg_purge_dropped_columns(spark, tmp_path, mapping, nested):
         value = "named_struct('kept', 'first', 'secret', 'removed')"
     spark.sql(
         f"CREATE TABLE {table} (id BIGINT, {fields}) USING delta "
-        f"TBLPROPERTIES ('delta.columnMapping.mode' = '{mapping}')"
+        f"LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ('delta.columnMapping.mode' = '{mapping}')"
     )
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {table}"))
     spark.sql(f"INSERT INTO {table} VALUES (1, {value})")
     prefix = "s." if nested else ""
     [old] = _active_files(path)
