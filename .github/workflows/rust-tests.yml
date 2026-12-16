@@ -14,6 +14,7 @@ jobs:
       # Coverage environment variables
       RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/.github/scripts/rustc-workspace-wrapper.sh
       LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-unit/sail-%p-%m.profraw
+      RUSTFLAGS: "-C linker-features=-lld -C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v7
 
@@ -27,7 +28,10 @@ jobs:
 
       - uses: $/.github/actions/setup-rust
         with:
-          cache-key: rust-tests
+          cache-key: rust-tests-mold
+
+      - name: Install mold
+        uses: taiki-e/install-action@mold
 
       - name: Prepare coverage directories
         run: mkdir -p target/llvm-profiles/rust-unit
