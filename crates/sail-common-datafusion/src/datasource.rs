@@ -224,6 +224,12 @@ pub enum SinkMode {
     OverwriteIf {
         condition: Box<ExprWithSource>,
     },
+    OverwriteUsing {
+        columns: Vec<String>,
+        case_sensitive: bool,
+        /// Original field order for struct keys in by-name writes.
+        source_keys: Vec<FieldRef>,
+    },
     OverwritePartitions,
 }
 

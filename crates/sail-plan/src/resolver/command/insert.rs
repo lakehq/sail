@@ -15,7 +15,9 @@ use sail_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
 };
 use sail_common_datafusion::column_features::ColumnFeatures;
-use sail_common_datafusion::datasource::{DataSourceRegistry, SourceInfo};
+use sail_common_datafusion::datasource::{
+    DataSourceRegistry, OptionLayer, SourceInfo, find_path_in_options,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
@@ -114,6 +116,17 @@ impl PlanResolver<'_> {
                 Self::insert_write_mode(overwrite),
                 WriteColumnMatch::ByColumns { columns },
             ),
+            InsertMode::ReplaceUsing { columns, by_name } => (
+                WriteMode::ReplaceUsing {
+                    columns: columns.into_iter().map(String::from).collect(),
+                    source_keys: vec![],
+                },
+                if by_name {
+                    WriteColumnMatch::ByName
+                } else {
+                    WriteColumnMatch::ByPosition
+                },
+            ),
             InsertMode::Replace { condition } => (
                 WriteMode::TruncateIf { condition },
                 WriteColumnMatch::ByPosition,
@@ -126,23 +139,29 @@ impl PlanResolver<'_> {
             .resolve_temporary_view_insert_target(&table, !partition.is_empty())
             .await?
         {
-            return self
-                .resolve_insert_into_temporary_view(
-                    input,
-                    source,
-                    columns,
-                    mode,
-                    column_match,
-                    state,
-                )
-                .await;
+            return Box::pin(self.resolve_insert_into_temporary_view(
+                input,
+                source,
+                columns,
+                mode,
+                column_match,
+                state,
+            ))
+            .await;
         }
 
         let manager = self.ctx.extension::<CatalogManager>()?;
         if let Some(path) = manager.delta_table_path(table.parts()).await? {
-            return self
-                .resolve_insert_into_delta_path(input, path, mode, partition, column_match, state)
-                .await;
+            return Box::pin(self.resolve_insert_into_delta_path(
+                input,
+                path,
+                mode,
+                partition,
+                column_match,
+                WritePlanBuilder::new().with_sql_insert(),
+                state,
+            ))
+            .await;
         }
 
         let builder = WritePlanBuilder::new()
@@ -153,7 +172,7 @@ impl PlanResolver<'_> {
                 table,
                 column_match,
             });
-        self.resolve_write_with_builder(input, builder, state).await
+        Box::pin(self.resolve_write_with_builder(input, builder, state)).await
     }
 
     pub(super) async fn resolve_insert_partition(
@@ -512,6 +531,34 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let TemporaryViewSource { format, options } = source;
+        if matches!(mode, WriteMode::ReplaceUsing { .. }) {
+            if !format.eq_ignore_ascii_case("delta") {
+                return Err(PlanError::unsupported(
+                    "REPLACE USING requires a Delta table",
+                ));
+            }
+            let option_layers = [OptionLayer::OptionList {
+                items: options.clone(),
+            }];
+            let Some(path) = find_path_in_options(&option_layers) else {
+                return Err(PlanError::invalid(
+                    "missing path for Delta temporary view REPLACE USING",
+                ));
+            };
+            let builder = WritePlanBuilder::new()
+                .with_sql_insert()
+                .with_options(options);
+            return Box::pin(self.resolve_insert_into_delta_path(
+                input,
+                &path,
+                mode,
+                vec![],
+                column_match,
+                builder,
+                state,
+            ))
+            .await;
+        }
         let info = TableInfo {
             catalog_table: None,
             lakehouse_table: None,
@@ -526,9 +573,7 @@ impl PlanResolver<'_> {
             write_options: vec![],
         };
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
-        let input = self
-            .rewrite_write_input(input, column_match, &info, state)
-            .await?;
+        let input = Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?;
         let builder = WritePlanBuilder::new()
             .with_identity_columns_to_track(tracked)
             .with_sql_insert()
@@ -536,16 +581,17 @@ impl PlanResolver<'_> {
             .with_target(WriteTarget::DataSource)
             .with_format(format)
             .with_options(options);
-        self.resolve_write_with_builder(input, builder, state).await
+        Box::pin(self.resolve_write_with_builder(input, builder, state)).await
     }
 
-    async fn resolve_insert_into_delta_path(
+    pub(super) async fn resolve_insert_into_delta_path(
         &self,
         input: LogicalPlan,
         path: &str,
         mode: WriteMode,
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         column_match: WriteColumnMatch,
+        builder: WritePlanBuilder,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
@@ -595,7 +641,7 @@ impl PlanResolver<'_> {
         };
         let use_session_overwrite_mode =
             self.config.dynamic_partition_overwrite && matches!(mode, WriteMode::Truncate);
-        let (input, mode, column_match, overwrite_predicate) = if !partition.is_empty() {
+        let (input, mut mode, column_match, overwrite_predicate) = if !partition.is_empty() {
             let static_values = self
                 .resolve_insert_partition(partition, &info, state)
                 .await?;
@@ -629,16 +675,69 @@ impl PlanResolver<'_> {
             };
             (input, mode, column_match, None)
         };
+        let original_input_schema = input.schema().inner().clone();
+        let by_name = matches!(column_match, WriteColumnMatch::ByName);
+        let merge_schema = matches!(mode, WriteMode::ReplaceUsing { .. })
+            && matches!(column_match, WriteColumnMatch::ByPosition)
+            && Self::resolve_boolean_write_option(
+                &builder.options,
+                &["mergeSchema", "merge_schema"],
+            )?
+            .unwrap_or(false);
+        self.validate_replace_using(
+            &mode,
+            &input,
+            &column_match,
+            &info,
+            builder.sql_insert,
+            merge_schema,
+        )?;
+        let input = self.align_replace_using_columns(
+            input,
+            &mode,
+            &column_match,
+            &info,
+            builder.sql_insert,
+            merge_schema,
+        )?;
+        let info = if merge_schema {
+            self.extend_replace_using_schema(&info, input.schema(), &column_match)?
+        } else {
+            info
+        };
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
-        let input = self
-            .rewrite_write_input(input, column_match, &info, state)
-            .await?;
+        let input = if by_name
+            && matches!(mode, WriteMode::ReplaceUsing { .. })
+            && input.schema().fields().len() < info.columns.len()
+        {
+            Box::pin(self.rewrite_write_input_with_column_expressions(
+                input,
+                column_match,
+                &info,
+                state,
+            ))
+            .await?
+        } else {
+            Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?
+        };
+        if by_name
+            && let WriteMode::ReplaceUsing {
+                columns,
+                source_keys,
+            } = &mut mode
+        {
+            self.capture_replace_using_source_keys(
+                columns,
+                source_keys,
+                &original_input_schema,
+                input.schema(),
+            )?;
+        }
         let input = self
             .apply_delta_table_constraints(input, &info, state)
             .await?;
-        let mut builder = WritePlanBuilder::new()
+        let mut builder = builder
             .with_identity_columns_to_track(tracked)
-            .with_sql_insert()
             .with_mode(mode)
             .with_target(WriteTarget::DeltaPath {
                 path: path.to_string(),
@@ -648,6 +747,6 @@ impl PlanResolver<'_> {
         if !partition_by.is_empty() {
             builder = builder.with_partition_by(partition_by);
         }
-        self.resolve_write_with_builder(input, builder, state).await
+        Box::pin(self.resolve_write_with_builder(input, builder, state)).await
     }
 }

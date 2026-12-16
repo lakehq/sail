@@ -2307,7 +2307,10 @@ fn ansi_store_assignment_compatible(write_type: &DataType, target_type: &DataTyp
         || (is_datetime_type(write_type) && is_datetime_type(target_type))
 }
 
-fn strict_store_assignment_compatible(write_type: &DataType, target_type: &DataType) -> bool {
+pub(super) fn strict_store_assignment_compatible(
+    write_type: &DataType,
+    target_type: &DataType,
+) -> bool {
     write_type == target_type
         || decimal_wider_than(target_type, write_type)
         || decimal_tighter_than(write_type, target_type)

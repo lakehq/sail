@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::{Column, DataFusionError, Result, ToDFSchema, plan_err};
+use datafusion::functions_aggregate::bool_and_or::bool_or_udaf;
+use datafusion::functions_window::row_number::row_number_udwf;
+use datafusion::logical_expr::{Expr, ScalarUDF, WindowFrame, WindowFunctionDefinition, lit, when};
+use datafusion::physical_expr::expressions::{Column as PhysicalColumn, Literal};
+use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::windows::{WindowAggExec, create_window_expr};
+use datafusion_common::ScalarValue;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::datasource::{
+    OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
+};
+use sail_common_datafusion::schema::nullable_query_field;
+use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
+use sail_function::scalar::r#struct::struct_rename::StructRename;
+
+use super::context::PlannerContext;
+use super::utils::{build_log_replay_pipeline, cast_expr_for_union, prepare_delta_writer_input};
+use crate::datasource::{DeltaScanConfig, PATH_COLUMN, df_logical_schema};
+use crate::physical_plan::{
+    DeltaCommitExec, DeltaScanByAddsExec, DeltaWriterExec, DeltaWriterExecOptions,
+};
+use crate::spec::{DeltaOperation, SaveMode, WriteOverwriteScope};
+
+const MATCHED: &str = "__sail_replace_matched";
+const ROW_NUM: &str = "__sail_replace_row";
+const TOUCHED: &str = "__sail_replace_touched";
+
+/// Evaluate the source exactly once. Mark target rows by key, then retain only
+/// files with a match. A NULL path identifies an incoming row in both windows.
+pub(crate) async fn build_replace_using_plan(
+    ctx: &PlannerContext<'_>,
+    input: Arc<dyn ExecutionPlan>,
+    columns: Vec<String>,
+    case_sensitive: bool,
+    history_columns: String,
+    source_keys: Vec<FieldRef>,
+    sort_order: Option<LexRequirement>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let Some(snapshot) = ctx.table_snapshot() else {
+        return plan_err!("REPLACE USING requires an existing Delta table");
+    };
+    crate::transaction::PROTOCOL
+        .check_append_only(snapshot)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let table_schema = snapshot
+        .input_schema()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let mut keys = Vec::new();
+    for key in &columns {
+        let Some(field) = table_schema.fields().iter().find(|f| {
+            f.name() == key || (!case_sensitive && spark_case_insensitive_name_eq(f.name(), key))
+        }) else {
+            return plan_err!(
+                "[UNRESOLVED_INSERT_REPLACE_USING_COLUMN] Column `{key}` cannot be resolved in table"
+            );
+        };
+        if !keys.contains(field.name()) {
+            keys.push(field.name().clone());
+        }
+    }
+    if keys.is_empty() {
+        return plan_err!("REPLACE USING requires at least one key");
+    }
+    let input_schema = input.schema();
+    let conflicts = |name: &str| {
+        input_schema
+            .fields()
+            .iter()
+            .chain(table_schema.fields())
+            .any(|field| {
+                field.name() == name
+                    || (!case_sensitive && spark_case_insensitive_name_eq(field.name(), name))
+            })
+    };
+    for name in [PATH_COLUMN, OPERATION_COLUMN] {
+        if conflicts(name) {
+            return plan_err!("REPLACE USING conflicts with internal column '{name}'");
+        }
+    }
+    let window_name = |base: &str| {
+        let mut name = base.to_owned();
+        while conflicts(&name) {
+            name.push('_');
+        }
+        name
+    };
+    let matched_name = window_name(MATCHED);
+    let row_num_name = window_name(ROW_NUM);
+    let touched_name = window_name(TOUCHED);
+
+    let mode = PhysicalSinkMode::OverwriteIf {
+        condition: None,
+        source: None,
+    };
+    let operation = DeltaOperation::Write {
+        mode: SaveMode::Overwrite,
+        partition_by: Some(ctx.partition_columns().to_vec()),
+        predicate: None,
+        overwrite_scope: Some(WriteOverwriteScope::ReplaceUsing {
+            columns: history_columns,
+            touched_files: Default::default(),
+        }),
+    };
+    let change_data = crate::change_data_feed::enabled(snapshot.metadata());
+    let write_context = ctx.prepare_write_context_for_snapshot(
+        Some(snapshot),
+        &input_schema,
+        &mode,
+        Some(operation),
+        change_data,
+    )?;
+    let scan_config = DeltaScanConfig {
+        file_column_name: Some(PATH_COLUMN.to_string()),
+        ..Default::default()
+    };
+    let scan_schema = df_logical_schema(
+        snapshot,
+        &scan_config.file_column_name,
+        &None,
+        &None,
+        &None,
+        Some(table_schema.clone()),
+    )
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let old = Arc::new(DeltaScanByAddsExec::new(
+        build_log_replay_pipeline(ctx, snapshot).await?,
+        ctx.table_url().clone(),
+        snapshot.metadata().id().to_string(),
+        snapshot.version(),
+        table_schema,
+        scan_schema,
+        scan_config,
+        None,
+        None,
+        None,
+        snapshot.load_config().catalog_managed_commits.clone(),
+    ));
+    // Cast both sides to the committed schema before comparing keys. New
+    // fields added by mergeSchema are null in rows copied from older files.
+    let target = write_context.final_schema_ref()?;
+    let path = Arc::new(Field::new(PATH_COLUMN, DataType::Utf8, true));
+    let timezone = ctx
+        .session()
+        .config()
+        .options()
+        .execution
+        .time_zone
+        .as_ref()
+        .map(|tz| tz.as_str());
+    let align = |plan: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = plan.schema();
+        let mut projection = Vec::with_capacity(target.fields().len() + 1);
+        for field in target.fields().iter().chain([&path]) {
+            let matched =
+                if field.name() == PATH_COLUMN {
+                    schema
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| f.name() == PATH_COLUMN)
+                } else {
+                    schema
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| f.name() == field.name())
+                        .or_else(|| {
+                            schema.fields().iter().enumerate().find(|(_, f)| {
+                                spark_case_insensitive_name_eq(f.name(), field.name())
+                            })
+                        })
+                };
+            let expr = if let Some((index, from)) = matched {
+                cast_expr_for_union(
+                    Arc::new(PhysicalColumn::new(from.name(), index)),
+                    from.data_type(),
+                    field.data_type(),
+                    timezone,
+                )
+            } else if field.name() == PATH_COLUMN || ctx.options().merge_schema {
+                Arc::new(Literal::new(ScalarValue::try_from(field.data_type())?))
+            } else {
+                return plan_err!("Missing REPLACE USING column '{}'", field.name());
+            };
+            projection.push((expr, field.name().clone()));
+        }
+        Ok(Arc::new(ProjectionExec::try_new(projection, plan)?))
+    };
+    let rows = UnionExec::try_new(vec![align(input)?, align(old)?])?;
+    let is_source = Expr::Column(Column::from_name(PATH_COLUMN)).is_null();
+    // Window partitioning groups NULL values. Ordinary SQL equality does not.
+    let valid_source = keys.iter().fold(is_source.clone(), |expr, name| {
+        expr.and(Expr::Column(Column::from_name(name)).is_not_null())
+    });
+    // Struct equality uses field positions. For by-name writes, restore the
+    // incoming field order for matching without changing the stored payload.
+    let mut comparisons = Vec::new();
+    for source in source_keys {
+        let Some(key) = keys.iter().find(|k| {
+            *k == source.name()
+                || (!case_sensitive && spark_case_insensitive_name_eq(k, source.name()))
+        }) else {
+            continue;
+        };
+        let field = target.field_with_name(key)?;
+        if struct_order_differs(source.data_type(), field.data_type()) {
+            let comparison_type = nullable_query_field(field).data_type().clone();
+            let original = datafusion::logical_expr::cast(
+                Expr::Column(Column::from_name(key)),
+                nullable_query_field(&source).data_type().clone(),
+            );
+            let value =
+                ScalarUDF::from(StructRename::new(comparison_type.clone())).call(vec![original]);
+            comparisons.push((key.clone(), value, comparison_type));
+        }
+    }
+    let rows = mark_matched_groups(
+        ctx,
+        rows,
+        &keys,
+        &comparisons,
+        valid_source,
+        &matched_name,
+        &row_num_name,
+    )?;
+    let matched = Expr::Column(Column::from_name(&matched_name));
+    let rows = mark_touched_files(
+        ctx,
+        rows,
+        &keys,
+        &row_num_name,
+        matched.clone(),
+        &touched_name,
+    )?;
+    let schema = rows.schema().to_dfschema()?;
+    let keep = ctx.session().create_physical_expr(
+        is_source
+            .clone()
+            .or(Expr::Column(Column::from_name(touched_name))),
+        &schema,
+    )?;
+    let rows = Arc::new(FilterExec::try_new(keep, rows)?);
+    let tag = when(is_source, lit(RowLevelOperationType::Insert.as_i32()))
+        .when(matched, lit(RowLevelOperationType::MatchedDelete.as_i32()))
+        .otherwise(lit(RowLevelOperationType::Copy.as_i32()))?;
+    let mut projection = target
+        .fields()
+        .iter()
+        .chain([&path])
+        .enumerate()
+        .map(|(index, field)| {
+            (
+                Arc::new(PhysicalColumn::new(field.name(), index)) as Arc<dyn PhysicalExpr>,
+                field.name().clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    projection.push((
+        ctx.session().create_physical_expr(tag, &schema)?,
+        OPERATION_COLUMN.to_string(),
+    ));
+    let rows = Arc::new(ProjectionExec::try_new(projection, rows)?);
+    let rows = prepare_delta_writer_input(rows, ctx.partition_columns(), sort_order)?;
+
+    let mut options = DeltaWriterExecOptions::from(ctx.options().clone())
+        .with_generation_expressions(ctx.generation_expressions().clone())
+        .with_identity_columns(ctx.identity_columns().clone());
+    options.change_data_row_tags = change_data;
+    options.replace_using = true;
+    let writer = Arc::new(DeltaWriterExec::new(
+        rows.clone(),
+        ctx.table_url().clone(),
+        options,
+        ctx.metadata_configuration().clone(),
+        ctx.partition_columns().to_vec(),
+        mode.clone(),
+        true,
+        rows.schema(),
+        write_context.clone(),
+    )?);
+    Ok(Arc::new(
+        DeltaCommitExec::new(
+            Arc::new(CoalescePartitionsExec::new(writer)),
+            ctx.table_url().clone(),
+            ctx.partition_columns().to_vec(),
+            true,
+            input_schema,
+            mode,
+            ctx.options().user_metadata.clone(),
+            write_context.commit_context,
+            ctx.lakehouse_table().cloned(),
+        )
+        .with_output(ctx.config().output),
+    ))
+}
+
+// Compare names only. A change in nullability or a widened leaf type
+// does not change the order of the matching key.
+fn struct_order_differs(source: &DataType, target: &DataType) -> bool {
+    match (source, target) {
+        (DataType::Struct(left), DataType::Struct(right)) => {
+            left.iter().zip(right).any(|(l, r)| {
+                l.name() != r.name() || struct_order_differs(l.data_type(), r.data_type())
+            })
+        }
+        (
+            DataType::List(l) | DataType::LargeList(l),
+            DataType::List(r) | DataType::LargeList(r),
+        ) => struct_order_differs(l.data_type(), r.data_type()),
+        _ => false,
+    }
+}
+
+fn mark_matched_groups(
+    ctx: &PlannerContext<'_>,
+    input: Arc<dyn ExecutionPlan>,
+    keys: &[String],
+    source_keys: &[(String, Expr, DataType)],
+    predicate: Expr,
+    matched_name: &str,
+    row_num_name: &str,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let df_schema = schema.clone().to_dfschema()?;
+    let partition_keys = keys
+        .iter()
+        .map(|key| {
+            let mut expr = Expr::Column(Column::from_name(key));
+            if let Some((_, source, comparison_type)) =
+                source_keys.iter().find(|(name, _, _)| name == key)
+            {
+                let target_expr = if schema.field_with_name(key)?.data_type() == comparison_type {
+                    expr
+                } else {
+                    datafusion::logical_expr::cast(expr, comparison_type.clone())
+                };
+                expr = when(
+                    Expr::Column(Column::from_name(PATH_COLUMN)).is_null(),
+                    source.clone(),
+                )
+                .otherwise(target_expr)?;
+            }
+            // Spark equality folds signed zero and NaN payloads. Only normalize
+            // partition keys so the source and copied rows keep their values.
+            if NormalizeFloatKeys::has_float(schema.field_with_name(key)?.data_type()) {
+                expr = ScalarUDF::from(NormalizeFloatKeys::nan_and_zero()).call(vec![expr]);
+            }
+            ctx.session().create_physical_expr(expr, &df_schema)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let predicate = ctx.session().create_physical_expr(predicate, &df_schema)?;
+    let matched_expr = create_window_expr(
+        &WindowFunctionDefinition::AggregateUDF(bool_or_udaf()),
+        matched_name.to_string(),
+        &[predicate],
+        &partition_keys,
+        &[],
+        Arc::new(WindowFrame::new(None)),
+        schema.clone(),
+        false,
+        false,
+        None,
+    )?;
+    let row_num_expr = create_window_expr(
+        &WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        row_num_name.to_string(),
+        &[],
+        &partition_keys,
+        &[],
+        Arc::new(WindowFrame::new(None)),
+        schema,
+        false,
+        false,
+        None,
+    )?;
+    Ok(Arc::new(WindowAggExec::try_new(
+        vec![matched_expr, row_num_expr],
+        input,
+        true,
+    )?))
+}
+
+fn mark_touched_files(
+    ctx: &PlannerContext<'_>,
+    input: Arc<dyn ExecutionPlan>,
+    keys: &[String],
+    row_num_name: &str,
+    predicate: Expr,
+    touched_name: &str,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let df_schema = schema.clone().to_dfschema()?;
+    let is_source = Expr::Column(Column::from_name(PATH_COLUMN)).is_null();
+    // Target rows group strictly by their non-null file path, while source rows
+    // (NULL path) shard by their key values and per-key row number so distributed
+    // writes do not funnel all incoming rows through a single partition.
+    let mut partition_keys = Vec::with_capacity(keys.len() + 2);
+    partition_keys.push(
+        ctx.session()
+            .create_physical_expr(Expr::Column(Column::from_name(PATH_COLUMN)), &df_schema)?,
+    );
+    for col_name in keys
+        .iter()
+        .chain(std::iter::once(&row_num_name.to_string()))
+    {
+        let null_lit = lit(ScalarValue::try_from(
+            schema.field_with_name(col_name)?.data_type(),
+        )?);
+        let shard_expr = when(is_source.clone(), Expr::Column(Column::from_name(col_name)))
+            .otherwise(null_lit)?;
+        partition_keys.push(ctx.session().create_physical_expr(shard_expr, &df_schema)?);
+    }
+    let predicate = ctx.session().create_physical_expr(predicate, &df_schema)?;
+    let expr = create_window_expr(
+        &WindowFunctionDefinition::AggregateUDF(bool_or_udaf()),
+        touched_name.to_string(),
+        &[predicate],
+        &partition_keys,
+        &[],
+        Arc::new(WindowFrame::new(None)),
+        schema,
+        false,
+        false,
+        None,
+    )?;
+    Ok(Arc::new(WindowAggExec::try_new(vec![expr], input, true)?))
+}

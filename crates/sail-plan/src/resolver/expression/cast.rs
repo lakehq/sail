@@ -405,7 +405,7 @@ impl PlanResolver<'_> {
 
 /// DataFusion's nested casts retrieve children by name, even when names repeat.
 /// Use unique names during conversion, then restore the requested SQL names.
-fn cast_struct_positionally(
+pub(in crate::resolver) fn cast_struct_positionally(
     expr: expr::Expr,
     from: &DataType,
     to: &DataType,

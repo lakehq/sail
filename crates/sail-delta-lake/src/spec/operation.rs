@@ -38,13 +38,18 @@ pub enum SaveMode {
 ///
 /// Decouples overwrite semantics (row-tracking preservation, enablement safety, clustering
 /// resets) from whether a human-readable SQL `predicate` string happened to be captured.
-#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum WriteOverwriteScope {
     /// Unconditionally replaces the entire table (`INSERT OVERWRITE`, `df.write.mode("overwrite")`).
     FullTable,
     /// Replaces only a subset of rows (`replaceWhere`, `DataFrameWriterV2.overwrite(condition)`).
     Partial,
+    /// Replaces matching keys. Each writer reports the files it rewrote to the committer.
+    ReplaceUsing {
+        columns: String,
+        touched_files: std::collections::HashSet<String>,
+    },
 }
 
 impl std::str::FromStr for SaveMode {
@@ -322,8 +327,11 @@ impl DeltaOperation {
                 mode,
                 partition_by,
                 predicate,
-                overwrite_scope: _,
+                overwrite_scope,
             } => {
+                if let Some(WriteOverwriteScope::ReplaceUsing { columns, .. }) = overwrite_scope {
+                    parameters.insert("replaceUsingCols".to_string(), format!("({columns})"));
+                }
                 parameters.insert("mode".to_string(), format!("{mode:?}"));
                 if let Some(partition_by) = partition_by {
                     insert_json(&mut parameters, "partitionBy", partition_by)?;

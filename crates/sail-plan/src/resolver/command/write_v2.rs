@@ -55,6 +55,7 @@ impl PlanResolver<'_> {
             }
             WriteToMode::Create => {
                 builder = builder
+                    .with_write_v2_create_replace()
                     .with_target(WriteTarget::Table {
                         table,
                         column_match: WriteColumnMatch::ByName,
@@ -63,6 +64,7 @@ impl PlanResolver<'_> {
             }
             WriteToMode::CreateOrReplace => {
                 builder = builder
+                    .with_write_v2_create_replace()
                     .with_target(WriteTarget::Table {
                         table,
                         column_match: WriteColumnMatch::ByName,
@@ -94,6 +96,7 @@ impl PlanResolver<'_> {
             }
             WriteToMode::Replace => {
                 builder = builder
+                    .with_write_v2_create_replace()
                     .with_target(WriteTarget::Table {
                         table,
                         column_match: WriteColumnMatch::ByName,
@@ -103,6 +106,6 @@ impl PlanResolver<'_> {
                     });
             }
         };
-        self.resolve_write_with_builder(input, builder, state).await
+        Box::pin(self.resolve_write_with_builder(input, builder, state)).await
     }
 }

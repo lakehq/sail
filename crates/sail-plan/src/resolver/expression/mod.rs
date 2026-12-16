@@ -13,7 +13,7 @@ use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
 pub(super) mod attribute;
-mod cast;
+pub(super) mod cast;
 mod function;
 mod grouping;
 mod lambda;

@@ -652,7 +652,7 @@ impl DeltaWriterExec {
 
             let schema_actions = write_context.schema_actions.clone();
             let initial_actions = write_context.initial_actions.clone();
-            let operation = write_context.operation.clone();
+            let mut operation = write_context.operation.clone();
             let kernel_mode = write_context.effective_column_mapping_mode;
             let writer_schema = write_context.writer_schema()?;
             let writer_schema = if options.change_data {
@@ -886,6 +886,21 @@ impl DeltaWriterExec {
             while let Some(batch_result) = data.next().await {
                 let batch_start = Instant::now();
                 let batch = batch_result?;
+                if let Some(DeltaOperation::Write {
+                    overwrite_scope:
+                        Some(crate::spec::WriteOverwriteScope::ReplaceUsing { touched_files, .. }),
+                    ..
+                }) = &mut operation
+                {
+                    let paths = datafusion_common::cast::as_string_array(
+                        batch.column(batch.schema().index_of(crate::datasource::PATH_COLUMN)?),
+                    )?;
+                    for path in paths.iter().flatten() {
+                        if !touched_files.contains(path) {
+                            touched_files.insert(path.to_owned());
+                        }
+                    }
+                }
                 let batch = if integrated_change_data {
                     let (main, changes) = super::merge_change_data::split_merge_change_data(
                         batch,
@@ -1048,7 +1063,7 @@ impl DeltaWriterExec {
                         })
                     })
                     .collect();
-                if cdc_actions.is_empty() {
+                if cdc_actions.is_empty() && !options.replace_using {
                     // Suppress Add/Remove inference for a rewrite with no change events.
                     let file_name = format!("cdc-{}.parquet", uuid::Uuid::new_v4());
                     let properties = parquet::file::properties::WriterProperties::builder()
@@ -1128,7 +1143,8 @@ impl DeltaWriterExec {
             {
                 operation_metrics.num_updated_rows = Some(merge_row_metrics.updated);
                 operation_metrics.num_copied_rows = Some(merge_row_metrics.copied);
-            } else if matches!(operation.as_ref(), Some(DeltaOperation::Delete { .. }))
+            } else if (matches!(operation.as_ref(), Some(DeltaOperation::Delete { .. }))
+                || options.replace_using)
                 && merge_row_metrics.uses_operation
             {
                 operation_metrics.num_deleted_rows = Some(merge_row_metrics.deleted);

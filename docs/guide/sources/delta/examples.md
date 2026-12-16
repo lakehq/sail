@@ -82,7 +82,32 @@ replacement = spark.createDataFrame([(2025, 3.0)], "year INT, value FLOAT")
 replacement.writeTo("metrics").overwritePartitions()
 ```
 
-The 2024 partition remains unchanged. For path-based writes, use `.mode("overwrite").option("partitionOverwriteMode", "dynamic")`. Do not combine dynamic partition overwrite with `replaceWhere` or `overwriteSchema`.
+The 2024 partition remains unchanged. For path-based writes, use `.mode("overwrite").option("partitionOverwriteMode", "dynamic")`. Do not combine the dynamic partition overwrite option with `replaceWhere`, `replaceUsing`, or `overwriteSchema`.
+
+## Replace Rows by Key
+
+To update Bob's name and add Carol to the `users` table from the basic example, match on `id`. Sail removes every row with `id = 2` or `id = 3` and inserts both incoming rows in one Delta commit.
+
+::: code-group
+
+```python [Python]
+path = "file:///tmp/sail/users"
+updates = spark.createDataFrame([(2, "Robert"), (3, "Carol")], "id INT, name STRING")
+updates.write.format("delta").mode("overwrite").option("replaceUsing", "id").save(path)
+```
+
+```sql [SQL]
+INSERT INTO users REPLACE USING (id)
+SELECT * FROM VALUES (2, 'Robert'), (3, 'Carol') AS updates(id, name);
+```
+
+:::
+
+Keys can include partition columns, data columns, or both. For multiple columns, use a comma-separated list. All key columns must compare equal for a match. A null in any key column prevents a match, even when both rows have null there. Sail inserts every incoming row, including duplicates.
+
+Each key must exist by name in both the source and target. For positional inserts, supply every target column and keep each key in the same position in both schemas. Sail validates the source schema even when the query returns no rows. A valid empty SQL insert leaves the table unchanged and creates no Delta commit.
+
+SQL inserts and `insertInto` compare keys after casting to the target types. For `save` and `saveAsTable`, supply columns by name with compatible Delta types. Omit the `partitionOverwriteMode` writer option and leave `dataChange` enabled when using `replaceUsing`. For `insertInto` on a partitioned table, keep `spark.sql.sources.partitionOverwriteMode` set to `static`.
 
 ## Schema Evolution
 
