@@ -3,6 +3,7 @@
 mod data_type;
 mod hive;
 mod iceberg;
+mod lake_formation;
 mod managed_table;
 mod provider;
 

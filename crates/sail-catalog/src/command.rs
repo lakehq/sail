@@ -1212,6 +1212,8 @@ impl CatalogCommand {
                     }
                     if !is_lakehouse_format(&format) {
                         manager.alter_table(&table, options).await?;
+                        // TODO: Evict credentials for the previous path after SET LOCATION
+                        // so direct path reads cannot keep using them until the next table lookup.
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                     let registry = ctx.extension::<DataSourceRegistry>().map_err(|e| {
