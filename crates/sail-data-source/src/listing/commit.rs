@@ -2576,7 +2576,7 @@ mod tests {
                 local_fs_root: false,
                 cache_invalidation: None,
                 meta_fetch_concurrency: 32,
-            runtime: RuntimeHandle::current(),
+                runtime: RuntimeHandle::current(),
             }
         }
 
@@ -3464,7 +3464,7 @@ mod tests {
                     local_fs_root: true,
                     cache_invalidation: None,
                     meta_fetch_concurrency: 32,
-            runtime: RuntimeHandle::current(),
+                    runtime: RuntimeHandle::current(),
                 };
                 let assert_intact = || {
                     assert!(dir.path().join("_SUCCESS").is_file());
