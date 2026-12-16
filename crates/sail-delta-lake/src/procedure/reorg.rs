@@ -7,10 +7,11 @@ use datafusion::common::{DataFusionError, Result};
 use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
+use sail_common_datafusion::variant::is_marked_variant_storage_type;
 
 use crate::datasource::scan::rewrite_data_file_location;
 use crate::delta_log::LogStoreRef;
-use crate::schema::paths::{parquet_path_key, physical_paths};
+use crate::schema::paths::{parquet_path_key, physical_paths_with_leaves};
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{Add, ColumnMappingMode, TableFeature};
 
@@ -25,7 +26,21 @@ pub(super) async fn files_to_purge(
     log_store: &LogStoreRef,
     candidates: Vec<Add>,
 ) -> Result<Vec<Add>> {
-    let mut current = physical_paths(snapshot.schema(), snapshot.effective_column_mapping_mode());
+    // Shredding adds file-specific fields below a Variant. Use the table schema
+    // to distinguish these from dropped fields even if the footer lacks Arrow metadata.
+    let mut variants = HashSet::new();
+    let mut current = physical_paths_with_leaves(
+        snapshot.schema(),
+        snapshot.effective_column_mapping_mode(),
+        |path, data_type| {
+            if !is_marked_variant_storage_type(data_type) {
+                return false;
+            }
+            variants.insert(parquet_path_key(path));
+            true
+        },
+    );
+    let variants = &variants;
     if snapshot
         .protocol()
         .supports_writer_feature(&TableFeature::RowTracking)
@@ -65,7 +80,10 @@ pub(super) async fn files_to_purge(
                 options.parquet.metadata_size_hint,
             );
             let footer = ParquetRecordBatchStreamBuilder::new(reader).await?;
-            let dropped = physical_paths(footer.schema(), ColumnMappingMode::None)
+            let dropped =
+                physical_paths_with_leaves(footer.schema(), ColumnMappingMode::None, |path, _| {
+                    !variants.is_empty() && variants.contains(&parquet_path_key(path))
+                })
                 .iter()
                 .any(|path| !current.contains(&parquet_path_key(path)));
             Ok::<_, DataFusionError>(dropped.then_some(file))

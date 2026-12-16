@@ -10,18 +10,31 @@ use crate::spec::ColumnMappingMode;
 // Delta paths use element/key/value for collection members. Parquet wrapper
 // field names vary by writer, so only use physical names for actual struct fields.
 pub(crate) fn physical_paths(schema: &Schema, mode: ColumnMappingMode) -> HashSet<Vec<String>> {
+    physical_paths_with_leaves(schema, mode, |_, _| false)
+}
+
+/// Stop at logical leaves whose physical representation can contain nested fields.
+pub(crate) fn physical_paths_with_leaves(
+    schema: &Schema,
+    mode: ColumnMappingMode,
+    mut is_leaf: impl FnMut(&[String], &DataType) -> bool,
+) -> HashSet<Vec<String>> {
     fn visit(
         data_type: &DataType,
         mode: ColumnMappingMode,
         path: &mut Vec<String>,
         paths: &mut HashSet<Vec<String>>,
+        is_leaf: &mut impl FnMut(&[String], &DataType) -> bool,
     ) {
+        if !path.is_empty() && is_leaf(path, data_type) {
+            return;
+        }
         match data_type {
             DataType::Struct(fields) => {
                 for field in fields {
                     path.push(arrow_field_physical_name(field, mode).to_owned());
                     paths.insert(path.clone());
-                    visit(field.data_type(), mode, path, paths);
+                    visit(field.data_type(), mode, path, paths, is_leaf);
                     path.pop();
                 }
             }
@@ -29,14 +42,14 @@ pub(crate) fn physical_paths(schema: &Schema, mode: ColumnMappingMode) -> HashSe
             | DataType::LargeList(entry)
             | DataType::FixedSizeList(entry, _) => {
                 path.push("element".into());
-                visit(entry.data_type(), mode, path, paths);
+                visit(entry.data_type(), mode, path, paths, is_leaf);
                 path.pop();
             }
             DataType::Map(entries, _) => {
                 if let DataType::Struct(fields) = entries.data_type() {
                     for (name, field) in ["key", "value"].into_iter().zip(fields) {
                         path.push(name.into());
-                        visit(field.data_type(), mode, path, paths);
+                        visit(field.data_type(), mode, path, paths, is_leaf);
                         path.pop();
                     }
                 }
@@ -50,6 +63,7 @@ pub(crate) fn physical_paths(schema: &Schema, mode: ColumnMappingMode) -> HashSe
         mode,
         &mut Vec::new(),
         &mut paths,
+        &mut is_leaf,
     );
     paths
 }

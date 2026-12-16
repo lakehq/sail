@@ -232,3 +232,17 @@ def test_reorg_purge_delta_spark_interop(spark, delta_jvm_spark, tmp_path):
     assert jvm.sql(purge).first().metrics.numFilesRemoved == 1
     assert spark.sql(query).collect() == expected
     assert spark.sql(purge).first().metrics.numFilesRemoved == 0
+
+
+def test_reorg_purge_preserves_shredded_variant_files(spark, tmp_path):
+    table = f"delta.`{tmp_path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, payload VARIANT) USING delta "
+        "TBLPROPERTIES ('delta.enableVariantShredding'='true')"
+    )
+    spark.sql(f"""INSERT INTO {table} SELECT 1, parse_json('{{"x":2}}')""")
+    [file] = _active_files(tmp_path)
+    assert "typed_value" in _parquet(tmp_path, file).schema.field("payload").type.names
+    before = _tree(tmp_path)
+    assert spark.sql(f"REORG TABLE {table} APPLY (PURGE)").first().metrics.numFilesRemoved == 0
+    assert _tree(tmp_path) == before
