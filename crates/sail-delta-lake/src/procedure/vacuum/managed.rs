@@ -19,8 +19,10 @@ use sail_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 use super::{lite, protected_files};
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
 use crate::delta_log::LogStoreRef;
-use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshot, catalog_managed_commit_path};
-use crate::spec::{DeltaError, DeltaOperation};
+use crate::snapshot::{
+    CatalogManagedCommitFile, CatalogManagedCommitSet, DeltaSnapshot, catalog_managed_commit_path,
+};
+use crate::spec::{DeltaError, DeltaOperation, DeltaResult};
 use crate::table::{catalog_managed_commit_context, load_catalog_managed_commits};
 use crate::transaction::{CommitProperties, PROTOCOL};
 
@@ -85,6 +87,16 @@ pub(in crate::procedure) fn validate_catalog<'a>(
     Ok(commits)
 }
 
+pub(super) fn verify_commit_size(commit: &CatalogManagedCommitFile, size: u64) -> DeltaResult<()> {
+    if size == 0 || u64::try_from(commit.file_size) != Ok(size) {
+        return Err(DeltaError::generic(format!(
+            "Delta VACUUM cannot verify catalog commit size for version {}: expected {} bytes, found {size}",
+            commit.version, commit.file_size
+        )));
+    }
+    Ok(())
+}
+
 /// A truncated staged commit can still parse as valid JSON while omitting live files.
 /// Check even cached snapshots and commits outside the retention window before cleanup.
 pub(super) async fn verify_commit_sizes(
@@ -103,21 +115,15 @@ pub(super) async fn verify_commit_sizes(
             async move {
                 let path = catalog_managed_commit_path(&commit.file_name);
                 let size = store.head(&path).await?.size;
-                if size == 0 || u64::try_from(commit.file_size) != Ok(size) {
-                    return exec_err!(
-                        "Delta VACUUM cannot verify catalog commit size for version {}: expected {} bytes, found {size}",
-                        commit.version,
-                        commit.file_size
-                    );
-                }
-                Ok(())
+                verify_commit_size(commit, size)
             }
         })
         .collect::<Vec<_>>();
     stream::iter(checks)
         .buffered(snapshot.load_config().log_buffer_size.max(1))
-        .try_collect()
-        .await
+        .try_collect::<()>()
+        .await?;
+    Ok(())
 }
 
 /// Reacquire permission and the ratified head together, bound to the same table as the plan.

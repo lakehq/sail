@@ -780,6 +780,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vacuum_protection_requires_the_complete_ratified_commit_after_head() {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::snapshot::{
+            CatalogManagedCommitFile, CatalogManagedCommitSet, DeltaSnapshotConfig,
+            catalog_managed_commit_path,
+        };
+        use crate::spec::{DataType, Metadata, Protocol, StructField, StructType, commit_path};
+
+        let store = Arc::new(InMemory::new());
+        let root = Url::parse("memory:///table/").unwrap();
+        let log_store = default_logstore(store.clone(), store.clone(), &root, &StorageConfig);
+        let info =
+            r#"{"commitInfo":{"timestamp":1000,"inCommitTimestamp":1000,"operation":"UPDATE"}}"#;
+        let cdc = r#"{"cdc":{"path":"_change_data/a","size":42,"partitionValues":{},"dataChange":false}}"#;
+        let actions = format!("{info}\n{cdc}");
+        let file_name = "00000000000000000001.staged.json".to_string();
+        let staged = catalog_managed_commit_path(&file_name);
+        let config = DeltaSnapshotConfig {
+            catalog_managed_commits: Some(CatalogManagedCommitSet {
+                latest_table_version: 1,
+                commits: vec![CatalogManagedCommitFile {
+                    version: 1,
+                    file_name,
+                    file_size: actions.len() as i64,
+                    file_modification_timestamp: 1000,
+                    in_commit_timestamp: Some(1000),
+                }],
+            }),
+            ..Default::default()
+        };
+        let snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store.as_ref(),
+            config,
+            1,
+            Protocol::new(
+                3,
+                7,
+                Some(vec![TableFeature::CatalogManaged]),
+                Some(vec![
+                    TableFeature::CatalogManaged,
+                    TableFeature::InCommitTimestamp,
+                ]),
+            ),
+            Metadata::try_new(
+                None,
+                None,
+                StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap(),
+                vec![],
+                0,
+                HashMap::new(),
+            )
+            .unwrap(),
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        store.put(&commit_path(1), info.into()).await.unwrap();
+        store.put(&staged, actions.into()).await.unwrap();
+        managed::verify_commit_sizes(&snapshot, &log_store)
+            .await
+            .unwrap();
+        let mut protected = HashSet::new();
+        lite::protect_commit_range(&snapshot, &log_store, 1, 1, &mut protected)
+            .await
+            .unwrap();
+        assert!(protected.contains(&Path::from("_change_data/a")));
+
+        // After HEAD, neither an incomplete staged file nor a published copy can
+        // certify that the change file is safe to delete.
+        store.put(&staged, info.into()).await.unwrap();
+        let truncated =
+            lite::protect_commit_range(&snapshot, &log_store, 1, 1, &mut HashSet::new()).await;
+        store.delete(&staged).await.unwrap();
+        let missing =
+            lite::protect_commit_range(&snapshot, &log_store, 1, 1, &mut HashSet::new()).await;
+        assert_eq!((truncated.is_err(), missing.is_err()), (true, true));
+    }
+
+    #[tokio::test]
     async fn vacuum_lite_discovers_files_with_only_log_access() {
         use crate::delta_log::{StorageConfig, default_logstore};
         use crate::spec::{DataType, Metadata, Protocol, StructField, StructType, commit_path};

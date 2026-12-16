@@ -10,7 +10,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, UpdateVersi
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::{action_path, protect, relative_path};
+use super::{action_path, managed, protect, relative_path};
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::{
     LogStoreRef, complete_checkpoint_file_sets, get_actions, in_commit_timestamp_from_actions,
@@ -18,7 +18,7 @@ use crate::delta_log::{
     parse_checksum_version_from_location, parse_commit_version_from_location,
     read_version_checksum, resolve_version_timestamp, version_uses_in_commit_timestamps,
 };
-use crate::snapshot::DeltaSnapshot;
+use crate::snapshot::{DeltaSnapshot, catalog_managed_commit_path};
 use crate::spec::{
     Action, DELTA_LOG_DIR, DeltaError, DeltaResult, Metadata, Protocol, StorageType, TableFeature,
     TableProperties, delta_log_root_path,
@@ -365,18 +365,23 @@ async fn read_actions(
     log_store: &LogStoreRef,
     version: i64,
 ) -> DeltaResult<Vec<Action>> {
-    if let Some(path) = snapshot
+    if let Some(commit) = snapshot
         .load_config()
         .catalog_managed_commits
         .as_ref()
-        .and_then(|catalog| catalog.commit_path(version))
+        .and_then(|catalog| catalog.commit_file(version))
     {
-        // Only the catalog may select a staged commit. It can be published while we read.
-        match log_store.object_store(None).get(&path).await {
-            Ok(result) => return get_actions(version, &result.bytes().await?),
-            Err(object_store::Error::NotFound { .. }) => {}
-            Err(err) => return Err(err.into()),
-        }
+        // A published copy cannot replace the commit selected by the catalog.
+        // Check the bytes read here even if the earlier HEAD reported the expected size.
+        let path = catalog_managed_commit_path(&commit.file_name);
+        let bytes = log_store
+            .object_store(None)
+            .get(&path)
+            .await?
+            .bytes()
+            .await?;
+        managed::verify_commit_size(commit, bytes.len() as u64)?;
+        return get_actions(version, &bytes);
     }
     let bytes = log_store
         .read_commit_entry(version)
