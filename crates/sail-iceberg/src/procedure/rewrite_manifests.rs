@@ -99,6 +99,9 @@ impl RewriteManifests {
             return plan_err!("sort_by must not be empty when provided");
         }
 
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: Apache-2.0
+        // SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/RewriteManifestsSparkAction.java#L181-L202
         let mut ordinals = Vec::new();
         let mut missing = Vec::new();
         for name in names {
@@ -118,6 +121,7 @@ impl RewriteManifests {
                 spec.spec_id()
             );
         }
+        // SPDX-SnippetEnd
         Ok(ordinals)
     }
 
