@@ -168,7 +168,9 @@ async fn build_overwrite_if_plan(
         .create_physical_expr(condition_expr.clone().is_not_true(), &table_df_schema)?;
     let predicate_source = source.or(condition.source);
 
-    let tracking = RowTrackingScanColumns::rewrite_columns(&snapshot_state)?;
+    let input_schema = input.schema();
+    let tracking =
+        RowTrackingScanColumns::rewrite_columns_for_write(&snapshot_state, input_schema.fields())?;
     let old_data_plan = build_old_data_plan(
         ctx,
         condition_expr.clone(),
@@ -180,7 +182,6 @@ async fn build_overwrite_if_plan(
     )
     .await?;
 
-    let input_schema = input.schema();
     let single_stream_cdf = crate::change_data_feed::enabled(snapshot_state.metadata())
         && !ctx.config().identity_columns_to_track.is_empty();
     let operation_override = Some(DeltaOperation::Write {

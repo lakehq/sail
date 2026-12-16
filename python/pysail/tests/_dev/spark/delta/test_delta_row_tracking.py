@@ -365,6 +365,28 @@ def test_row_tracking_dataframe_writes(spark, tmp_path):
     ]
 
 
+@pytest.mark.parametrize("column", ["__sail_delta_row_id", "__sail_delta_row_commit_version"])
+def test_row_tracking_replace_where_rejects_unsupported_schema_change(spark, tmp_path, column):
+    path = tmp_path / "tracked_replace_where"
+    df = spark.createDataFrame([(1, "a"), (2, "b")], "id BIGINT, value STRING").coalesce(1)
+    df.write.format("delta").option("delta.enableRowTracking", "true").save(str(path))
+    before = _read_row_tracking(spark, path)
+    state = _row_tracking_state(path)
+    # Replacing a field keeps the input width unchanged. Neither tracking alias
+    # may stand in for the missing user field during schema alignment.
+    with pytest.raises(Exception, match=f"Field '{column}' not found in old data schema"):
+        (
+            spark.sql(f"SELECT 1L AS id, 23L AS {column}")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("replaceWhere", "id = 1")
+            .option("mergeSchema", "true")
+            .save(str(path))
+        )
+    assert _row_tracking_state(path) == state
+    assert _read_row_tracking(spark, path) == before
+
+
 def test_row_tracking_replace_where(spark, tmp_path):
     path = tmp_path / "row_tracking"
     df = spark.createDataFrame([(1, "a"), (2, "b")], "id BIGINT, value STRING").coalesce(1)
