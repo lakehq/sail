@@ -15,7 +15,9 @@ use sail_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
 };
 use sail_common_datafusion::column_features::ColumnFeatures;
-use sail_common_datafusion::datasource::{DataSourceRegistry, SourceInfo};
+use sail_common_datafusion::datasource::{
+    DataSourceRegistry, OptionLayer, SourceInfo, find_path_in_options,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
@@ -524,11 +526,39 @@ impl PlanResolver<'_> {
         input: LogicalPlan,
         source: TemporaryViewSource,
         columns: Vec<TableColumnStatus>,
-        mut mode: WriteMode,
+        mode: WriteMode,
         column_match: WriteColumnMatch,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let TemporaryViewSource { format, options } = source;
+        if matches!(mode, WriteMode::ReplaceUsing { .. }) {
+            if !format.eq_ignore_ascii_case("delta") {
+                return Err(PlanError::unsupported(
+                    "REPLACE USING requires a Delta table",
+                ));
+            }
+            let option_layers = [OptionLayer::OptionList {
+                items: options.clone(),
+            }];
+            let Some(path) = find_path_in_options(&option_layers) else {
+                return Err(PlanError::invalid(
+                    "missing path for Delta temporary view REPLACE USING",
+                ));
+            };
+            let builder = WritePlanBuilder::new()
+                .with_sql_insert()
+                .with_options(options);
+            return Box::pin(self.resolve_insert_into_delta_path(
+                input,
+                &path,
+                mode,
+                vec![],
+                column_match,
+                builder,
+                state,
+            ))
+            .await;
+        }
         let info = TableInfo {
             catalog_table: None,
             lakehouse_table: None,
@@ -542,40 +572,8 @@ impl PlanResolver<'_> {
             properties: vec![],
             write_options: vec![],
         };
-        let original_input_schema = input.schema().inner().clone();
-        let by_name = matches!(column_match, WriteColumnMatch::ByName);
-        self.validate_replace_using(&mode, &input, &column_match, &info, true, false)?;
-        let input =
-            self.align_replace_using_columns(input, &mode, &column_match, &info, true, false)?;
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
-        let input = if by_name
-            && info.format.eq_ignore_ascii_case("delta")
-            && matches!(mode, WriteMode::ReplaceUsing { .. })
-            && input.schema().fields().len() < info.columns.len()
-        {
-            Box::pin(self.rewrite_write_input_with_column_expressions(
-                input,
-                column_match,
-                &info,
-                state,
-            ))
-            .await?
-        } else {
-            Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?
-        };
-        if by_name
-            && let WriteMode::ReplaceUsing {
-                columns,
-                source_keys,
-            } = &mut mode
-        {
-            self.capture_replace_using_source_keys(
-                columns,
-                source_keys,
-                &original_input_schema,
-                input.schema(),
-            )?;
-        }
+        let input = Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?;
         let builder = WritePlanBuilder::new()
             .with_identity_columns_to_track(tracked)
             .with_sql_insert()

@@ -2597,19 +2597,9 @@ impl PlanResolver<'_> {
         } else {
             expr
         };
-        let expr_type = expr.get_type(schema)?;
-        Ok(match (&expr_type, data_type) {
+        Ok(match (expr.get_type(schema)?, data_type) {
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
                 session_wall_clock(expr, data_type, &self.config.session_timezone_label())
-            }
-            (from, to)
-                if from != to
-                    && !matches!(expr, Expr::ScalarSubquery(_))
-                    && requires_nested_struct_cast(from, to)
-                    && nested_struct_fields_subset(from, to)
-                    && validate_data_type_compatibility(field.name(), from, to).is_ok() =>
-            {
-                datafusion_expr::cast(expr, data_type.clone())
             }
             _ => expr.cast_to(data_type, schema)?,
         })
@@ -2753,46 +2743,73 @@ impl PlanResolver<'_> {
                 merge_schema,
                 widening.as_deref(),
             )?;
-            if &assigned == field.data_type() {
-                continue;
+            let mut value = expr.clone();
+            let mut current_type = field.data_type().clone();
+            let mut col_changed = false;
+            if &assigned != field.data_type() {
+                let assigned_field = if is_variant_storage_field(&target_field)
+                    && is_variant_storage_field(field.as_ref())
+                {
+                    field.as_ref().clone().with_data_type(assigned)
+                } else if is_variant_storage_field(&target_field) {
+                    target_field
+                        .clone()
+                        .with_name(field.name())
+                        .with_data_type(assigned)
+                } else {
+                    Field::new(field.name(), assigned, field.is_nullable())
+                };
+                // Legacy casts can introduce nulls even for non-null input children.
+                let assigned_field = if self.config.store_assignment_policy
+                    == StoreAssignmentPolicy::Legacy
+                    && assigned_field.data_type().is_nested()
+                {
+                    nullable_query_field(&assigned_field)
+                } else {
+                    assigned_field
+                };
+                if let Some(converted) =
+                    self.replace_using_cast(value.clone(), field.as_ref(), &assigned_field)?
+                {
+                    current_type = assigned_field.data_type().clone();
+                    value = converted;
+                    col_changed = true;
+                } else if field.data_type().is_nested() && !is_variant_storage_field(field.as_ref())
+                {
+                    current_type = assigned_field.data_type().clone();
+                    value = cast_struct_positionally(
+                        value,
+                        field.data_type(),
+                        assigned_field.data_type(),
+                        false,
+                    );
+                    col_changed = true;
+                }
             }
-            let assigned_field = if is_variant_storage_field(&target_field)
-                && is_variant_storage_field(field.as_ref())
-            {
-                field.as_ref().clone().with_data_type(assigned)
-            } else if is_variant_storage_field(&target_field) {
-                target_field
-                    .clone()
-                    .with_name(field.name())
-                    .with_data_type(assigned)
-            } else {
-                Field::new(field.name(), assigned, field.is_nullable())
-            };
-            // Legacy casts can introduce nulls even for non-null input children.
-            let assigned_field = if self.config.store_assignment_policy
-                == StoreAssignmentPolicy::Legacy
-                && assigned_field.data_type().is_nested()
-            {
-                nullable_query_field(&assigned_field)
-            } else {
-                assigned_field
-            };
-            if let Some(value) =
-                self.replace_using_cast(expr.clone(), field.as_ref(), &assigned_field)?
-            {
-                *expr = value.alias(field.name());
-            } else if field.data_type().is_nested() && !is_variant_storage_field(field.as_ref()) {
-                *expr = cast_struct_positionally(
-                    expr.clone(),
-                    field.data_type(),
-                    assigned_field.data_type(),
-                    false,
+            // By-name REPLACE USING already enforced nested field arity rules above:
+            // SQL BY NAME requires all target struct fields, while DataFrameWriter
+            // save()/saveAsTable() allows omitting nullable nested struct fields.
+            // Align container-nested structs by name here without relaxing shared write casts.
+            if matches!(column_match, WriteColumnMatch::ByName)
+                && !merge_schema
+                && &current_type != target_field.data_type()
+                && !is_variant_storage_field(&target_field)
+                && requires_nested_struct_cast(&current_type, target_field.data_type())
+                && nested_struct_fields_subset(&current_type, target_field.data_type())
+                && validate_data_type_compatibility(
+                    target_field.name(),
+                    &current_type,
+                    target_field.data_type(),
                 )
-                .alias(field.name());
-            } else {
-                continue;
+                .is_ok()
+            {
+                value = datafusion_expr::cast(value, target_field.data_type().clone());
+                col_changed = true;
             }
-            changed = true;
+            if col_changed {
+                *expr = value.alias(field.name());
+                changed = true;
+            }
         }
         if !changed {
             return Ok(input);
