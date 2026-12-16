@@ -31,5 +31,6 @@ pub(crate) use timestamps::{
     monotonize_commit_timestamps, non_ict_timestamps, read_version_checksum,
     resolve_commit_timestamp_from_actions, resolve_effective_protocol_and_metadata,
     resolve_historical_timestamps, resolve_historical_timestamps_from_state,
-    resolve_version_timestamp, version_uses_in_commit_timestamps,
+    resolve_historical_timestamps_with_prior, resolve_version_timestamp,
+    version_uses_in_commit_timestamps,
 };

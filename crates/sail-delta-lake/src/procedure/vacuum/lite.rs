@@ -12,9 +12,10 @@ use url::Url;
 use super::{action_path, relative_path};
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::{
-    LogStoreRef, get_actions, list_delta_log_entries_from, non_ict_timestamps,
-    parse_commit_version_from_location, read_version_checksum, resolve_historical_timestamps,
-    resolve_historical_timestamps_from_state, resolve_version_timestamp,
+    LogStoreRef, get_actions, list_delta_log_entries_from, monotonize_commit_timestamps,
+    non_ict_timestamps, parse_checksum_version_from_location, parse_commit_version_from_location,
+    read_version_checksum, resolve_historical_timestamps, resolve_historical_timestamps_from_state,
+    resolve_historical_timestamps_with_prior, resolve_version_timestamp,
 };
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
@@ -248,13 +249,7 @@ async fn find_latest_commit_outside_retention(
         .protocol()
         .supports_writer_feature(&TableFeature::InCommitTimestamp)
     {
-        let ts_start = if commit_versions.contains(&0) {
-            0
-        } else {
-            anchor
-        };
-        let timestamps =
-            non_ict_timestamps(snapshot, log_store, entries, ts_start..=latest).await?;
+        let timestamps = non_ict_timestamps(snapshot, log_store, entries, 0..=latest).await?;
         return Ok(latest_version_at_or_before(&timestamps, cutoff));
     }
 
@@ -273,22 +268,62 @@ async fn find_latest_commit_outside_retention(
         .range(anchor..=max_version)
         .copied()
         .eq(anchor..=max_version);
-    if earliest <= anchor {
-        let timestamps =
-            resolve_historical_timestamps(snapshot, log_store, entries, earliest..=max_version)
-                .await?;
-        return Ok(latest_version_at_or_before(&timestamps, cutoff));
-    }
-    if anchor_contiguous {
-        let initial_state = initial_protocol_and_metadata(log_store, anchor).await?;
-        let timestamps = resolve_historical_timestamps_from_state(
-            snapshot,
-            log_store,
-            entries,
-            anchor..=max_version,
-            initial_state,
-        )
-        .await?;
+    if earliest <= anchor || anchor_contiguous {
+        let base_start = earliest.min(anchor);
+        let mut contiguous_start = base_start;
+        while contiguous_start > 0 && commit_versions.contains(&(contiguous_start - 1)) {
+            contiguous_start -= 1;
+        }
+        let pre_start_checksums: BTreeSet<i64> = entries
+            .iter()
+            .filter_map(|meta| {
+                let version = parse_checksum_version_from_location(&meta.location)?;
+                (contiguous_start..base_start)
+                    .contains(&version)
+                    .then_some(version)
+            })
+            .collect();
+        let mut pre_start_state = None;
+        for crc_start in pre_start_checksums {
+            if let Some(checksum) = read_version_checksum(log_store.as_ref(), crc_start).await? {
+                pre_start_state = Some((crc_start, checksum.protocol, checksum.metadata));
+                break;
+            }
+        }
+        let timestamps = if let Some((crc_start, protocol, metadata)) = pre_start_state {
+            let prior_mtime = monotonized_commit_mtime_before(&entries, crc_start)?;
+            resolve_historical_timestamps_from_state(
+                snapshot,
+                log_store,
+                entries,
+                crc_start..=max_version,
+                Some((protocol, metadata)),
+                prior_mtime,
+            )
+            .await?
+        } else if earliest <= anchor {
+            let prior_mtime = monotonized_commit_mtime_before(&entries, earliest)?;
+            resolve_historical_timestamps_with_prior(
+                snapshot,
+                log_store,
+                entries,
+                earliest..=max_version,
+                prior_mtime,
+            )
+            .await?
+        } else {
+            let initial_state = initial_protocol_and_metadata(log_store, anchor).await?;
+            let prior_mtime = monotonized_commit_mtime_before(&entries, anchor)?;
+            resolve_historical_timestamps_from_state(
+                snapshot,
+                log_store,
+                entries,
+                anchor..=max_version,
+                initial_state,
+                prior_mtime,
+            )
+            .await?
+        };
         return Ok(latest_version_at_or_before(&timestamps, cutoff));
     }
     if earliest <= max_version {
@@ -323,6 +358,7 @@ async fn find_latest_commit_outside_retention(
             entries.clone(),
             run_start..=run_end,
             initial_state,
+            None,
         )
         .await?;
         if let Some(found) = latest_version_at_or_before(&timestamps, cutoff) {
@@ -330,6 +366,21 @@ async fn find_latest_commit_outside_retention(
         }
     }
     Ok(None)
+}
+
+fn monotonized_commit_mtime_before(
+    entries: &[ObjectMeta],
+    before_version: i64,
+) -> DeltaResult<Option<i64>> {
+    let mut timestamps: BTreeMap<i64, i64> = entries
+        .iter()
+        .filter_map(|meta| {
+            let version = parse_commit_version_from_location(&meta.location)?;
+            (version < before_version).then_some((version, meta.last_modified.timestamp_millis()))
+        })
+        .collect();
+    monotonize_commit_timestamps(timestamps.values_mut())?;
+    Ok(timestamps.values().next_back().copied())
 }
 
 fn latest_version_at_or_before(timestamps: &BTreeMap<i64, i64>, cutoff: i64) -> Option<i64> {

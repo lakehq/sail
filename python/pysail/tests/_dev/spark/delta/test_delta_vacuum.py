@@ -548,6 +548,65 @@ def test_vacuum_lite_ict_pruned_history_boundary(spark, tmp_path, case):
         assert _tree(path) == before
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["non-ict", "ict-disabled-at-checkpoint", "ict-enabled-later-without-pre-anchor-crc"],
+)
+def test_vacuum_lite_monotonizes_surviving_pre_anchor_commits(spark, tmp_path, case):
+    path = tmp_path / f"pre_anchor_{case}"
+    target = f"delta.`{path}`"
+    log = path / "_delta_log"
+    writer = (
+        spark.range(3, numPartitions=1)
+        .write.format("delta")
+        .option("delta.enableChangeDataFeed", "true")
+        .option("delta.checkpointInterval", "2")
+    )
+    if case == "ict-disabled-at-checkpoint":
+        writer = writer.option("delta.enableInCommitTimestamps", "true")
+    writer.save(str(path))
+    spark.sql(f"UPDATE {target} SET id = 4 WHERE id = 1").collect()  # noqa: S608
+    if case == "ict-disabled-at-checkpoint":
+        spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')").collect()
+    else:
+        spark.sql(f"INSERT INTO {target} VALUES (9)").collect()  # noqa: S608
+    assert (log / f"{2:020}.checkpoint.parquet").is_file()
+    with _settings(
+        spark,
+        **{
+            "spark.databricks.delta.retentionDurationCheck.enabled": "false",
+            "spark.databricks.delta.vacuum.logging.enabled": "false",
+        },
+    ):
+        spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+    assert json.loads((log / "_last_vacuum_info").read_bytes()) == {"latestCommitVersionOutsideOfRetentionWindow": 2}
+    spark.sql(f"UPDATE {target} SET id = 5 WHERE id = 2").collect()  # noqa: S608
+    cdc3 = {path / unquote(action["cdc"]["path"]) for action in _commits(path)[3] if "cdc" in action}
+    assert cdc3
+    if case == "ict-enabled-later-without-pre-anchor-crc":
+        spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')").collect()
+        (log / f"{1:020}.crc").unlink()
+    (log / f"{0:020}.json").unlink()
+    now = time.time()
+    old = now - 8 * 24 * 3600
+    if case == "ict-disabled-at-checkpoint":
+        for file in log.glob("*.json"):
+            os.utime(file, (old, old))
+    else:
+        os.utime(log / f"{1:020}.json", (now, now))
+        for version in (2, 3):
+            os.utime(log / f"{version:020}.json", (old, old))
+
+    assert spark.sql(f"VACUUM {target} LITE DRY RUN").collect() == []
+    with _settings(spark, **{"spark.databricks.delta.vacuum.logging.enabled": "false"}):
+        spark.sql(f"VACUUM {target} LITE").collect()
+    assert all(file.is_file() for file in cdc3)
+    assert json.loads((log / "_last_vacuum_info").read_bytes()) == {"latestCommitVersionOutsideOfRetentionWindow": 2}
+    with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+        spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+    assert all(not file.exists() for file in cdc3)
+
+
 @pytest.mark.parametrize("case", ["no-boundary", "earlier-boundary"])
 def test_vacuum_lite_preserves_progress_with_longer_retention(spark, tmp_path, case):
     path = tmp_path / f"progress_{case}"

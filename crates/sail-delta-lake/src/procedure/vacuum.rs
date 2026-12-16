@@ -1318,6 +1318,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vacuum_lite_monotonizes_surviving_pre_anchor_historical_ict() {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::spec::{
+            DataType, Metadata, Protocol, StructField, StructType, VersionChecksum, checksum_path,
+            commit_path,
+        };
+
+        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::InCommitTimestamp]));
+        let schema = StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap();
+        let make_metadata = |enabled: &str| {
+            Metadata::try_new(
+                None,
+                None,
+                schema.clone(),
+                vec![],
+                0,
+                HashMap::from([(
+                    "delta.enableInCommitTimestamps".to_string(),
+                    enabled.to_string(),
+                )]),
+            )
+            .unwrap()
+        };
+        let ict_metadata = make_metadata("true");
+        let disabled_metadata = make_metadata("false");
+        let make_crc = |metadata: Metadata, ict: Option<i64>| VersionChecksum {
+            txn_id: None,
+            table_size_bytes: 0,
+            num_files: 0,
+            num_metadata: 1,
+            num_protocol: 1,
+            in_commit_timestamp_opt: ict,
+            set_transactions: None,
+            domain_metadata: None,
+            metadata,
+            protocol: protocol.clone(),
+            file_size_histogram: None,
+            all_files: None,
+        };
+        let future_ict = Utc::now().timestamp_millis() + 3_600_000;
+        let cutoff = Utc::now().timestamp_millis() + 60_000;
+        let root = Url::parse("memory:///table/").unwrap();
+
+        // Check both checkpoint at anchor (v2, earliest == anchor) and checkpoint after anchor (v3, earliest > anchor).
+        for checkpoint_version in [2_i64, 3_i64] {
+            let store = Arc::new(VacuumStore {
+                fail_head: true,
+                log_only: true,
+                ..Default::default()
+            });
+            let log_store = default_logstore(store.clone(), store.clone(), &root, &StorageConfig);
+            let v1_json = format!(
+                r#"{{"commitInfo":{{"timestamp":{future_ict},"inCommitTimestamp":{future_ict},"operation":"UPDATE"}}}}"#
+            );
+            let v2_json = format!(
+                r#"{{"metaData":{}}}
+{{"commitInfo":{{"timestamp":1000,"operation":"SET TBLPROPERTIES"}}}}"#,
+                serde_json::to_string(&disabled_metadata).unwrap()
+            );
+            let v3_json = r#"{"commitInfo":{"timestamp":1000,"operation":"UPDATE"}}
+{"cdc":{"path":"_change_data/c3.parquet","partitionValues":{},"size":15,"dataChange":false}}"#;
+            store.put(&commit_path(1), v1_json.into()).await.unwrap();
+            store.put(&commit_path(2), v2_json.into()).await.unwrap();
+            store.put(&commit_path(3), v3_json.into()).await.unwrap();
+            store
+                .put(
+                    &checksum_path(1),
+                    serde_json::to_vec(&make_crc(ict_metadata.clone(), Some(future_ict)))
+                        .unwrap()
+                        .into(),
+                )
+                .await
+                .unwrap();
+            store
+                .put(
+                    &checksum_path(2),
+                    serde_json::to_vec(&make_crc(disabled_metadata.clone(), None))
+                        .unwrap()
+                        .into(),
+                )
+                .await
+                .unwrap();
+            store
+                .put(
+                    &crate::spec::delta_log_root_path()
+                        .join(format!("{checkpoint_version:020}.checkpoint.parquet")),
+                    b"placeholder-checkpoint".as_slice().into(),
+                )
+                .await
+                .unwrap();
+            store
+                .put(
+                    &crate::spec::delta_log_root_path().join("_last_vacuum_info"),
+                    br#"{"latestCommitVersionOutsideOfRetentionWindow":2}"#
+                        .as_slice()
+                        .into(),
+                )
+                .await
+                .unwrap();
+            let snapshot = DeltaSnapshot::from_metadata_only_parts(
+                log_store.as_ref(),
+                Default::default(),
+                3,
+                protocol.clone(),
+                disabled_metadata.clone(),
+                HashMap::new(),
+                HashMap::new(),
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let (files, progress) = lite::discover(&snapshot, &log_store, cutoff, &HashSet::new())
+                .await
+                .unwrap();
+            assert!(
+                files.is_empty(),
+                "checkpoint at v{checkpoint_version} should protect v3 CDC using v1's ICT"
+            );
+            assert_eq!(progress.latest_version(), Some(2));
+        }
+    }
+
+    #[tokio::test]
     async fn vacuum_batches_deletes_and_rechecks_candidates() {
         let store = Arc::new(VacuumStore::default());
         for i in 0..1005 {
