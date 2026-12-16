@@ -1981,7 +1981,8 @@ impl PlanResolver<'_> {
             sink_info.sql_insert,
             delta_merge_schema,
         )?;
-        self.resolve_replace_on(mode, input.schema(), &column_match, existing, state)
+        input = self
+            .resolve_replace_on(mode, input, &column_match, existing, state)
             .await?;
         input = self.align_replace_matching_columns(
             input,

@@ -403,14 +403,9 @@ impl PlanResolver<'_> {
             info.sql_insert,
             merge_schema,
         )?;
-        self.resolve_replace_on(
-            mode,
-            input.schema(),
-            &WriteColumnMatch::ByName,
-            &table_info,
-            state,
-        )
-        .await?;
+        let input = self
+            .resolve_replace_on(mode, input, &WriteColumnMatch::ByName, &table_info, state)
+            .await?;
         let input = self.align_replace_matching_columns(
             input,
             mode,

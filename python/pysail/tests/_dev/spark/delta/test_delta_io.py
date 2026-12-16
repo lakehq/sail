@@ -1459,6 +1459,30 @@ def test_delta_io_replace_on_positional_assignment(spark, tmp_path):
 
 
 @pytest.mark.parametrize("api", ["sql", "insertInto"])
+def test_delta_io_replace_on_duplicate_positional_names(spark, tmp_path, api):
+    path = tmp_path / "duplicate_names"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql("SELECT 1 AS k, 10 AS v, 11 AS w").write.format("delta").save(str(path))
+    source = "SELECT 1 AS k, 2 AS x, 3 AS x"
+
+    def replace(condition):
+        if api == "sql":
+            spark.sql(f"INSERT INTO {target} AS t REPLACE ON {condition} ({source}) AS s")
+        else:
+            spark.sql(source).alias("s").write.format("delta").mode("overwrite").options(
+                targetAlias="t", replaceOn=condition
+            ).insertInto(target)
+
+    # Delta Spark 4.5.0 permits repeated names unless the predicate refers to them.
+    before = _delta_commits(path)
+    with pytest.raises(Exception, match="ambiguous attribute"):
+        replace("t.k = s.x")
+    assert _delta_commits(path) == before
+    replace("t.k = s.k")
+    assert spark.table(target).collect() == [(1, 2, 3)]
+
+
+@pytest.mark.parametrize("api", ["sql", "insertInto"])
 def test_delta_io_replace_on_pre_assignment_values(spark, tmp_path, api):
     path = tmp_path / "pre_assignment"
     target = f"delta.`{escape_sql_identifier(str(path))}`"

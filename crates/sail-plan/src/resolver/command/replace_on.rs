@@ -10,6 +10,7 @@ use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder};
 use sail_common::spec;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 
 use super::write::{ReplaceOn, TableInfo, WriteColumnMatch, WriteMode};
 use crate::error::{PlanError, PlanResult};
@@ -27,24 +28,38 @@ impl PlanResolver<'_> {
     pub(super) async fn resolve_replace_on(
         &self,
         mode: &mut WriteMode,
-        source: &DFSchemaRef,
+        mut input: LogicalPlan,
         column_match: &WriteColumnMatch,
         target: &TableInfo,
         state: &mut PlanResolverState,
-    ) -> PlanResult<()> {
+    ) -> PlanResult<LogicalPlan> {
         let WriteMode::ReplaceOn(on) = mode else {
-            return Ok(());
+            return Ok(input);
         };
         let ReplaceOn::Unresolved {
             condition,
             target_alias,
         } = on
         else {
-            return Ok(());
+            return Ok(input);
         };
         if !target.format.eq_ignore_ascii_case("delta") {
             return Err(PlanError::unsupported("REPLACE ON requires a Delta table"));
         }
+        // Positional inserts keep the query's field IDs until the target is known.
+        // Names may repeat in the query, but only references to them are ambiguous.
+        let positional = if matches!(column_match, WriteColumnMatch::ByPosition) {
+            let schema = Arc::clone(input.schema());
+            let mut names = Self::get_field_names(&schema, state)?;
+            for (name, column) in names.iter_mut().zip(&target.columns) {
+                name.clone_from(&column.name);
+            }
+            input = rename_logical_plan(input, &names)?;
+            Some(schema)
+        } else {
+            None
+        };
+        let source = input.schema();
         let mut fields = Vec::new();
         let mut bindings = HashMap::new();
         let target_alias = target_alias
@@ -72,7 +87,10 @@ impl PlanResolver<'_> {
                     .iter()
                     .find(|col| spark_case_insensitive_name_eq(&col.name, field.name())),
             };
-            let id = state.register_field(field);
+            let id = match &positional {
+                Some(schema) => schema.field(index).name().clone(),
+                None => state.register_field(field),
+            };
             // Match on original values, even when assignment truncates a
             // decimal, parses a string or renames nested fields by position.
             let name = if assigned.is_some_and(|col| &col.data_type != field.data_type()) {
@@ -212,7 +230,7 @@ impl PlanResolver<'_> {
             source: Arc::clone(source),
             originals,
         };
-        Ok(())
+        Ok(input)
     }
 }
 

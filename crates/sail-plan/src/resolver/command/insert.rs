@@ -102,7 +102,11 @@ impl PlanResolver<'_> {
             ));
         }
 
-        let input = self.resolve_write_input(input, state).await?;
+        let input = if matches!(&mode, InsertMode::ReplaceOn { by_name: false, .. }) {
+            self.resolve_query_plan(input, state).await?
+        } else {
+            self.resolve_write_input(input, state).await?
+        };
 
         let (mode, column_match) = match mode {
             InsertMode::InsertByPosition { overwrite } => (
@@ -695,7 +699,8 @@ impl PlanResolver<'_> {
             };
             (input, mode, column_match, None)
         };
-        self.resolve_replace_on(&mut mode, input.schema(), &column_match, &info, state)
+        let input = self
+            .resolve_replace_on(&mut mode, input, &column_match, &info, state)
             .await?;
         let original_input_schema = input.schema().inner().clone();
         let by_name = matches!(column_match, WriteColumnMatch::ByName);
