@@ -198,6 +198,15 @@ def test_row_tracking_writes(spark, row_tracking_table):
         Row(id=6, value="f"),
     ]
 
+    # An ambiguous match must leave the old IDs, versions and allocation state intact.
+    with pytest.raises(Exception, match="MERGE_CARDINALITY_VIOLATION"):
+        spark.sql(
+            f"MERGE INTO {name} AS t USING (SELECT 5 AS id, 'x' AS value UNION ALL SELECT 5, 'z') AS s "
+            "ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.value"
+        ).collect()
+    assert _row_tracking_state(path) == state
+    assert _read_row_tracking(spark, path) == rows
+
     # The rows of an overwrite are new rows.
     spark.sql(f"INSERT OVERWRITE {name} VALUES (7, 'g'), (8, 'h')").collect()
     state = _row_tracking_state(path)
@@ -238,7 +247,10 @@ def test_row_tracking_rewrites_with_change_data(spark, tmp_path, mapping):
     assert before[5][0] > max(rid for rid, _ in original.values())
     assert before[5][1] == 3
     high_water_mark = _row_tracking_state(path)["high_water_mark"]
-    spark.sql(f"INSERT INTO {table} REPLACE USING (id) SELECT 2L AS id, 'replaced' AS value").collect()
+    # Spark 4.3.0 with Delta 4.5.0 accepts replaceUsing on a path via DataFrameWriter.
+    spark.sql("SELECT 2L AS id, 'replaced' AS value").write.format("delta").mode("overwrite").option(
+        "replaceUsing", "id"
+    ).save(str(path))
     after = _effective_row_tracking_from_parquet(path)
     assert after[2][0] > high_water_mark
     assert after[2][1] == 4
@@ -253,6 +265,25 @@ def test_row_tracking_rewrites_with_change_data(spark, tmp_path, mapping):
         names = pq.ParquetFile(file).schema_arrow.names
         assert config[_ROW_ID_COLUMN] not in names
         assert config[_ROW_COMMIT_VERSION_COLUMN] not in names
+
+
+def test_row_tracking_dml_keeps_colliding_data_and_materialized_columns(spark, tmp_path):
+    path = tmp_path / "colliding_dml"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, __sail_delta_row_id BIGINT, __sail_delta_row_commit_version BIGINT) "
+        f"USING delta TBLPROPERTIES ({_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = '__sail_operation_type', "
+        f"'{_ROW_COMMIT_VERSION_COLUMN}' = '__sail_merge_source_metric')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, 10, 11), (2, 20, 21), (3, 30, 31)").collect()
+    before = _effective_row_tracking_from_parquet(path)
+    spark.sql(f"UPDATE {table} SET __sail_delta_row_id = 12 WHERE id = 1").collect()
+    spark.sql(
+        f"MERGE INTO {table} AS t USING (SELECT 2L AS id) AS s ON t.id = s.id "
+        "WHEN MATCHED THEN UPDATE SET __sail_delta_row_commit_version = 22"
+    ).collect()
+    assert _effective_row_tracking_from_parquet(path) == {1: (before[1][0], 2), 2: (before[2][0], 3), 3: before[3]}
+    assert spark.table(table).orderBy("id").collect() == [(1, 12, 11), (2, 20, 22), (3, 30, 31)]
 
 
 def test_row_tracking_dataframe_writes(spark, tmp_path):

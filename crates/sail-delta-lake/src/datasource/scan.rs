@@ -87,7 +87,16 @@ pub(crate) fn file_scan_logical_names(
     scan_config: &DeltaScanConfig,
     file_schema: &SchemaRef,
 ) -> Vec<String> {
-    let physical_to_logical = physical_to_logical_name_map(snapshot);
+    let mut physical_to_logical = physical_to_logical_name_map(snapshot);
+    if let Some(tracking) = &scan_config.row_tracking_columns {
+        let properties = snapshot.table_properties();
+        if let Some(id) = properties.materialized_row_id_column_name() {
+            physical_to_logical.insert(id.to_owned(), tracking.row_id.clone());
+        }
+        if let Some(version) = properties.materialized_row_commit_version_column_name() {
+            physical_to_logical.insert(version.to_owned(), tracking.commit_version.clone());
+        }
+    }
     let mut names = file_schema
         .fields()
         .iter()

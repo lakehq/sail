@@ -235,7 +235,13 @@ impl ScanByAddsStreamState {
             .cloned()
             .collect::<Vec<_>>();
         if let Some(tracking) = &scan_config.row_tracking_columns {
-            for (_, col_name) in tracking.projected(&scan_config.file_metadata) {
+            let (row_id, version) = RowTrackingScanColumns::names(&snapshot_state)?;
+            for (field, _) in tracking.projected(&scan_config.file_metadata) {
+                let col_name = if field == FileMetadataField::RowId {
+                    &row_id
+                } else {
+                    &version
+                };
                 let mut metadata = std::collections::HashMap::new();
                 match kmode {
                     crate::spec::ColumnMappingMode::Name => {

@@ -45,7 +45,7 @@ use sail_common_datafusion::datasource::{
 use url::Url;
 
 use crate::conversion::DeltaTypeConverter;
-use crate::datasource::with_row_tracking_fields;
+use crate::datasource::{RowTrackingScanColumns, with_row_tracking_fields};
 use crate::delta_log::get_object_store_from_context;
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
@@ -661,21 +661,25 @@ impl DeltaWriterExec {
             } else {
                 writer_schema
             };
-            let mut stats_excluded_columns = variant_top_level_columns(&data_schema);
-            if let Some((id, version)) = &options.materialized_row_tracking_columns {
-                stats_excluded_columns.extend([id.clone(), version.clone()]);
-            }
-            let writer_schema =
-                with_row_tracking_fields(&data_schema, &options.materialized_row_tracking_columns);
-            let variant_shredding =
-                Self::variant_shredding_config(&write_context, !stats_excluded_columns.is_empty())?;
-            let physical_partition_columns = write_context.physical_partition_columns.clone();
-            let logical_kernel_for_mapping = write_context.logical_kernel_for_mapping.clone();
             let (effective_protocol, effective_metadata) =
                 write_context.effective_protocol_and_metadata();
             let table_properties = effective_metadata
                 .map(|metadata| TableProperties::from(metadata.configuration().iter()))
                 .unwrap_or_default();
+            let physical_tracking = options
+                .materialized_row_tracking_columns
+                .as_ref()
+                .map(|_| RowTrackingScanColumns::physical_names(&table_properties))
+                .transpose()?;
+            let mut stats_excluded_columns = variant_top_level_columns(&data_schema);
+            if let Some((id, version)) = &physical_tracking {
+                stats_excluded_columns.extend([id.clone(), version.clone()]);
+            }
+            let writer_schema = with_row_tracking_fields(&data_schema, &physical_tracking);
+            let variant_shredding =
+                Self::variant_shredding_config(&write_context, !stats_excluded_columns.is_empty())?;
+            let physical_partition_columns = write_context.physical_partition_columns.clone();
+            let logical_kernel_for_mapping = write_context.logical_kernel_for_mapping.clone();
             let logical_stats_schema = logical_kernel_for_mapping
                 .as_ref()
                 .unwrap_or(&write_context.final_schema);
@@ -807,9 +811,14 @@ impl DeltaWriterExec {
                         schema
                     }
                 });
-            let logical_writer_schema = logical_schema_for_mapping.as_ref().map(|schema| {
-                with_row_tracking_fields(schema, &options.materialized_row_tracking_columns)
-            });
+            let logical_writer_schema = if options.materialized_row_tracking_columns.is_some() {
+                Some(with_row_tracking_fields(
+                    logical_schema_for_mapping.as_ref().unwrap_or(&data_schema),
+                    &options.materialized_row_tracking_columns,
+                ))
+            } else {
+                logical_schema_for_mapping.clone()
+            };
 
             let mut identity_candidates = write_context
                 .commit_context

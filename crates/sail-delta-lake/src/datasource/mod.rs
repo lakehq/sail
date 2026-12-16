@@ -277,7 +277,7 @@ pub struct DeltaScanConfig {
 }
 
 impl DeltaScanConfig {
-    /// Rewrites read the effective values under the physical names used by the writer.
+    /// Rewrites carry the effective tracking values alongside the data columns.
     pub(crate) fn enable_row_tracking(
         &mut self,
         snapshot: &DeltaSnapshot,
@@ -337,9 +337,17 @@ impl RowTrackingScanColumns {
     pub(crate) fn rewrite_columns(
         snapshot: &DeltaSnapshot,
     ) -> datafusion::common::Result<Option<(String, String)>> {
-        Self::enabled(snapshot)
-            .then(|| Self::names(snapshot))
-            .transpose()
+        if !Self::enabled(snapshot) {
+            return Ok(None);
+        }
+        // Physical names can coincide with operation tags and other internal
+        // fields, or contain dots. Keep them out of expression resolution.
+        Self::names(snapshot)?;
+        let unique = |base| Self::unique_column(snapshot, base);
+        Ok(Some((
+            unique("__sail_delta_row_id"),
+            unique("__sail_delta_row_commit_version"),
+        )))
     }
 
     pub(crate) fn enabled(snapshot: &DeltaSnapshot) -> bool {
@@ -351,7 +359,12 @@ impl RowTrackingScanColumns {
     }
 
     pub(crate) fn names(snapshot: &DeltaSnapshot) -> datafusion::common::Result<(String, String)> {
-        let props = snapshot.table_properties();
+        Self::physical_names(snapshot.table_properties())
+    }
+
+    pub(crate) fn physical_names(
+        props: &crate::spec::TableProperties,
+    ) -> datafusion::common::Result<(String, String)> {
         let (Some(row_id), Some(commit_version)) = (
             props.materialized_row_id_column_name(),
             props.materialized_row_commit_version_column_name(),
@@ -379,23 +392,26 @@ impl RowTrackingScanColumns {
         .filter(move |(field, _)| metadata.is_empty() || metadata.contains(field))
     }
 
-    pub fn new(snapshot: &DeltaSnapshot, (row_id, commit_version): (String, String)) -> Self {
-        // Scan projection matches physical and logical names. Both namespaces must
-        // keep user data distinct from the file metadata used to compute row IDs.
+    // Scan projection matches physical and logical names. Keep temporary
+    // columns distinct from both user data and the materialized columns.
+    fn unique_column(snapshot: &DeltaSnapshot, base: &str) -> String {
         let mode = snapshot.effective_column_mapping_mode();
-        let unique = |base: &str| {
-            let mut name = base.to_string();
-            while name == row_id
-                || name == commit_version
-                || snapshot.schema().fields().iter().any(|field| {
-                    field.name() == &name
-                        || crate::schema::arrow_field_physical_name(field, mode) == name
-                })
-            {
-                name.push('_');
-            }
-            name
-        };
+        let props = snapshot.table_properties();
+        let mut name = base.to_string();
+        while props.materialized_row_id_column_name() == Some(name.as_str())
+            || props.materialized_row_commit_version_column_name() == Some(name.as_str())
+            || snapshot.schema().fields().iter().any(|field| {
+                field.name().eq_ignore_ascii_case(&name)
+                    || crate::schema::arrow_field_physical_name(field, mode) == name
+            })
+        {
+            name.push('_');
+        }
+        name
+    }
+
+    pub fn new(snapshot: &DeltaSnapshot, (row_id, commit_version): (String, String)) -> Self {
+        let unique = |base| Self::unique_column(snapshot, base);
         Self {
             base_row_id: unique("__sail_delta_rt_base_row_id"),
             default_commit_version: unique("__sail_delta_rt_default_commit_version"),
