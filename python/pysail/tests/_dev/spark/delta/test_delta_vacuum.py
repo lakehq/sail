@@ -1026,3 +1026,52 @@ def test_vacuum_lite_ignores_corrupt_checksum_and_invalid_enablement(spark, tmp_
         pytest.raises(Exception, match=r"delta\.inCommitTimestampEnablementVersion"),
     ):
         spark.sql(f"VACUUM {t_bad} LITE RETAIN 0 HOURS DRY RUN").collect()
+
+
+def test_vacuum_lite_protects_restored_and_re_removed_file(spark, tmp_path):
+    path = tmp_path / "restore_re_remove"
+    target = f"delta.`{path}`"
+    log = path / "_delta_log"
+    spark.sql("SELECT 0 AS id").write.format("delta").save(str(path))
+    restored_file = path / unquote(_active_files(path)[0].path)
+    spark.sql(f"INSERT OVERWRITE {target} VALUES (1)").collect()  # noqa: S608
+    v1_file = path / unquote(_active_files(path)[0].path)
+    spark.sql(f"RESTORE TABLE {target} TO VERSION AS OF 0").collect()
+    spark.sql(f"INSERT OVERWRITE {target} VALUES (2)").collect()  # noqa: S608
+
+    # Age v0 and v1 outside the default retention window while keeping v2 and v3 inside retention,
+    # and give v3's remove a stale deletionTimestamp so snapshot tombstone retention does not hide
+    # the need to reconcile post-end commits.
+    old_sec = time.time() - 10 * 24 * 3600
+    old_ms = int(old_sec * 1000)
+    for version in (0, 1):
+        commit = log / f"{version:020}.json"
+        actions = [json.loads(line) for line in commit.read_text().splitlines() if line.strip()]
+        for action in actions:
+            if "remove" in action:
+                action["remove"]["deletionTimestamp"] = old_ms
+        commit.write_text("".join(json.dumps(action) + "\n" for action in actions))
+        os.utime(commit, (old_sec, old_sec))
+
+    v3 = log / f"{3:020}.json"
+    v3_actions = [json.loads(line) for line in v3.read_text().splitlines() if line.strip()]
+    for action in v3_actions:
+        if "remove" in action:
+            action["remove"]["deletionTimestamp"] = old_ms
+    v3.write_text("".join(json.dumps(action) + "\n" for action in v3_actions))
+
+    assert spark.sql(f"VACUUM {target} LITE DRY RUN").collect() == []
+    spark.sql(f"VACUUM {target} LITE").collect()
+    assert restored_file.exists()
+    assert spark.read.format("delta").option("versionAsOf", 2).load(str(path)).collect() == [Row(id=0)]
+    assert json.loads((log / "_last_vacuum_info").read_bytes()) == {"latestCommitVersionOutsideOfRetentionWindow": 1}
+
+    with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+        assert _paths(spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS DRY RUN").collect()) == {
+            str(restored_file),
+            str(v1_file),
+        }
+        spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+    assert not restored_file.exists()
+    assert not v1_file.exists()
+    assert spark.read.format("delta").load(str(path)).collect() == [Row(id=2)]

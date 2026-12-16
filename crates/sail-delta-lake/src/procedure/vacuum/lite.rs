@@ -6,11 +6,11 @@ use std::sync::Arc;
 use datafusion::common::{Result, exec_err};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::{action_path, relative_path};
+use super::{action_path, protect, relative_path};
 use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::delta_log::{
     LogStoreRef, complete_checkpoint_file_sets, get_actions, in_commit_timestamp_from_actions,
@@ -42,7 +42,7 @@ impl LastVacuumInfo {
         delta_log_root_path().join("_last_vacuum_info")
     }
 
-    async fn read(store: &dyn ObjectStore) -> Result<Option<i64>> {
+    pub(super) async fn read(store: &dyn ObjectStore) -> Result<Option<i64>> {
         let bytes = match store.get(&Self::path()).await {
             Ok(result) => result.bytes().await?,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
@@ -55,26 +55,171 @@ impl LastVacuumInfo {
     }
 
     #[cfg(test)]
+    pub(super) fn with_version(version: Option<i64>) -> Self {
+        Self {
+            latest_commit_version_outside_of_retention_window: version,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn latest_version(&self) -> Option<i64> {
         self.latest_commit_version_outside_of_retention_window
     }
 
     pub(super) async fn persist(&self, store: &dyn ObjectStore, root: &Url) -> DeltaResult<()> {
-        // Hadoop's local filesystem verifies this sidecar when Spark reads the marker.
-        // The object store writes raw bytes, so an old checksum would invalidate our update.
         if root.scheme() == "file" {
-            let checksum = delta_log_root_path().join("._last_vacuum_info.crc");
-            match store.get_range(&checksum, 0..4).await {
-                Ok(header) if header.as_ref() == b"crc\0" => store.delete(&checksum).await?,
-                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+            return self.persist_local(store, root).await;
+        }
+        const MAX_ATTEMPTS: usize = 16;
+        let path = Self::path();
+        for _ in 0..MAX_ATTEMPTS {
+            match store.get(&path).await {
+                Ok(result) => {
+                    let meta = result.meta.clone();
+                    let bytes = result.bytes().await?;
+                    let existing = serde_json::from_slice::<Self>(&bytes).ok();
+                    let existing_version = existing
+                        .as_ref()
+                        .and_then(|info| info.latest_commit_version_outside_of_retention_window);
+                    let merged_version = existing_version
+                        .max(self.latest_commit_version_outside_of_retention_window);
+                    if existing.is_some() && existing_version == merged_version {
+                        return Ok(());
+                    }
+                    let merged = Self {
+                        latest_commit_version_outside_of_retention_window: merged_version,
+                    };
+                    let update = UpdateVersion {
+                        e_tag: meta.e_tag,
+                        version: meta.version,
+                    };
+                    match store
+                        .put_opts(
+                            &path,
+                            serde_json::to_vec(&merged)?.into(),
+                            PutMode::Update(update).into(),
+                        )
+                        .await
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(
+                            object_store::Error::Precondition { .. }
+                            | object_store::Error::NotFound { .. },
+                        ) => continue,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Err(object_store::Error::NotFound { .. }) => {
+                    match store
+                        .put_opts(
+                            &path,
+                            serde_json::to_vec(self)?.into(),
+                            PutMode::Create.into(),
+                        )
+                        .await
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(object_store::Error::AlreadyExists { .. }) => continue,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
                 Err(err) => return Err(err.into()),
             }
         }
+        Err(DeltaError::generic(
+            "Exceeded retry limit updating Delta _last_vacuum_info",
+        ))
+    }
+
+    pub(super) async fn persist_reset(store: &dyn ObjectStore, root: &Url) -> DeltaResult<()> {
+        let _guard = if root.scheme() == "file" {
+            Some(acquire_local_lock(root).await?)
+        } else {
+            None
+        };
+        if root.scheme() == "file" {
+            delete_local_crc(store).await?;
+        }
         store
-            .put(&Self::path(), serde_json::to_vec(self)?.into())
+            .put(&Self::path(), serde_json::to_vec(&Self::default())?.into())
             .await?;
         Ok(())
     }
+
+    async fn persist_local(&self, store: &dyn ObjectStore, root: &Url) -> DeltaResult<()> {
+        let _guard = acquire_local_lock(root).await?;
+        let path = Self::path();
+        let existing = match store.get(&path).await {
+            Ok(result) => {
+                let bytes = result.bytes().await?;
+                serde_json::from_slice::<Self>(&bytes).ok()
+            }
+            Err(object_store::Error::NotFound { .. }) => None,
+            Err(err) => return Err(err.into()),
+        };
+        let existing_version = existing
+            .as_ref()
+            .and_then(|info| info.latest_commit_version_outside_of_retention_window);
+        let merged_version =
+            existing_version.max(self.latest_commit_version_outside_of_retention_window);
+        if existing.is_some() && existing_version == merged_version {
+            return Ok(());
+        }
+        delete_local_crc(store).await?;
+        let merged = Self {
+            latest_commit_version_outside_of_retention_window: merged_version,
+        };
+        store
+            .put(&path, serde_json::to_vec(&merged)?.into())
+            .await?;
+        Ok(())
+    }
+}
+
+async fn delete_local_crc(store: &dyn ObjectStore) -> DeltaResult<()> {
+    // Hadoop's local filesystem verifies this sidecar when Spark reads the marker.
+    // The object store writes raw bytes, so an old checksum would invalidate our update.
+    let checksum = delta_log_root_path().join("._last_vacuum_info.crc");
+    match store.get_range(&checksum, 0..4).await {
+        Ok(header) if header.as_ref() == b"crc\0" => store.delete(&checksum).await?,
+        Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+async fn acquire_local_lock(root: &Url) -> DeltaResult<std::fs::File> {
+    let table_dir = root
+        .to_file_path()
+        .map_err(|()| DeltaError::generic(format!("Invalid local Delta table URL: {root}")))?;
+    let log_dir = table_dir.join(DELTA_LOG_DIR);
+    tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        #[cfg(unix)]
+        let file = std::fs::File::open(&log_dir)?;
+        #[cfg(not(unix))]
+        let file = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+
+            let canonical = std::fs::canonicalize(&log_dir).unwrap_or(log_dir);
+            let mut hasher = DefaultHasher::new();
+            canonical.hash(&mut hasher);
+            let lock_path = std::env::temp_dir().join(format!(
+                "sail-delta-vacuum-info-{:016x}.lock",
+                hasher.finish()
+            ));
+            std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(lock_path)?
+        };
+        file.lock()?;
+        Ok(file)
+    })
+    .await
+    .map_err(DeltaError::generic_err)?
+    .map_err(DeltaError::generic_err)
 }
 // SPDX-SnippetEnd
 
@@ -181,11 +326,23 @@ pub(super) async fn discover(
         }
     }
     // SPDX-SnippetEnd
-    let files = files
+    let mut files = files
         .into_iter()
         .filter(|(path, (timestamp, _))| *timestamp < cutoff && !protected.contains(path))
         .map(|(path, (_, size))| Ok((path, u64::try_from(size).map_err(DeltaError::generic_err)?)))
         .collect::<Result<HashMap<_, _>>>()?;
+    if !files.is_empty() && end < latest {
+        let mut post_end_protected = HashSet::new();
+        protect_commit_range(
+            snapshot,
+            log_store,
+            end + 1,
+            latest,
+            &mut post_end_protected,
+        )
+        .await?;
+        files.retain(|path, _| !post_end_protected.contains(path));
+    }
     let completed = match earliest_deferred {
         Some(version) => (version > 0).then_some(version - 1),
         None => Some(end),
@@ -196,6 +353,47 @@ pub(super) async fn discover(
             latest_commit_version_outside_of_retention_window: previous.max(completed),
         },
     ))
+}
+
+pub(super) async fn protect_commit_range(
+    snapshot: &DeltaSnapshot,
+    log_store: &LogStoreRef,
+    start: i64,
+    end: i64,
+    protected: &mut HashSet<Path>,
+) -> Result<()> {
+    if start > end {
+        return Ok(());
+    }
+    let root = snapshot.table_url();
+    let mut commits = stream::iter(start..=end)
+        .map(|version| async move {
+            let bytes = log_store
+                .read_commit_entry(version)
+                .await?
+                .ok_or_else(|| DeltaError::generic(INSUFFICIENT_HISTORY))?;
+            get_actions(version, &bytes)
+        })
+        .buffered(snapshot.load_config().log_buffer_size.max(1));
+    while let Some(actions) = commits.try_next().await? {
+        for action in actions {
+            match action {
+                Action::Add(add) => {
+                    protect(protected, root, &add.path, add.deletion_vector.as_ref())?;
+                }
+                Action::Remove(remove) => {
+                    protect(
+                        protected,
+                        root,
+                        &remove.path,
+                        remove.deletion_vector.as_ref(),
+                    )?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn find_latest_commit_outside_retention(

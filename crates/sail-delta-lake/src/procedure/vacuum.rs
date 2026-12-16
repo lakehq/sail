@@ -183,7 +183,17 @@ pub(super) async fn execute(
     {
         return not_impl_err!("VACUUM cannot delete files after the table becomes catalog-managed");
     }
-    let protected = protected_files(&latest, cutoff)?;
+    let mut protected = protected_files(&latest, cutoff)?;
+    if lite && !candidates.is_empty() && latest.version() > snapshot.version() {
+        lite::protect_commit_range(
+            &latest,
+            &log_store,
+            snapshot.version() + 1,
+            latest.version(),
+            &mut protected,
+        )
+        .await?;
+    }
     let deleted = delete_candidates(store.clone(), &candidates, &protected, concurrency).await?;
     if logging {
         let end_metrics = HashMap::from([
@@ -198,7 +208,12 @@ pub(super) async fn execute(
             .await?;
     }
     // A failed progress write may require a longer scan on the next run.
-    if let Err(err) = progress.persist(store.as_ref(), root).await {
+    let persist_result = if lite {
+        progress.persist(store.as_ref(), root).await
+    } else {
+        lite::LastVacuumInfo::persist_reset(store.as_ref(), root).await
+    };
+    if let Err(err) = persist_result {
         log::warn!("Failed to save Delta VACUUM progress: {err}");
     }
     result(
@@ -790,13 +805,14 @@ mod tests {
         )
         .unwrap();
 
-        // Cutoff at 10_000 selects commit 9 out of 64 commits without reading commits 10..63 linearly.
+        // Cutoff at 9_000 selects commit 8 (which has no removals) out of 64 commits without
+        // reading commits 9..63 linearly.
         store.gets.lock().unwrap().clear();
-        let (files, progress) = lite::discover(&snapshot, &log_store, 10_000, &HashSet::new())
+        let (files, progress) = lite::discover(&snapshot, &log_store, 9_000, &HashSet::new())
             .await
             .unwrap();
-        assert_eq!(files, HashMap::from([(Path::from("expired.parquet"), 10)]));
-        assert_eq!(progress.latest_version(), Some(9));
+        assert!(files.is_empty());
+        assert_eq!(progress.latest_version(), Some(8));
         let boundary_gets = store
             .gets
             .lock()
@@ -805,13 +821,20 @@ mod tests {
             .filter(|path| path.as_ref().ends_with(".json"))
             .filter(|path| {
                 crate::delta_log::parse_commit_version_from_location(path)
-                    .is_some_and(|version| version > 9)
+                    .is_some_and(|version| version > 8)
             })
             .count();
         assert!(
             boundary_gets <= 8,
             "expected logarithmic ICT boundary probes, saw {boundary_gets}"
         );
+
+        // Cutoff at 10_000 selects commit 9 and discovers its expired removal.
+        let (files, progress) = lite::discover(&snapshot, &log_store, 10_000, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(files, HashMap::from([(Path::from("expired.parquet"), 10)]));
+        assert_eq!(progress.latest_version(), Some(9));
 
         // With saved progress at 50 and a longer retention cutoff before commit 50,
         // boundary search stays within 50..=63 and preserves progress.
@@ -2078,5 +2101,345 @@ mod tests {
         let mut different_version = current;
         different_version.version = Some("v2".to_string());
         assert!(!same_listed_object(&versioned_listed, &different_version));
+    }
+
+    #[tokio::test]
+    async fn vacuum_lite_reconciles_post_end_restore_and_stale_re_remove() {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::spec::{DataType, Metadata, Protocol, StructField, StructType, commit_path};
+
+        let store = Arc::new(VacuumStore {
+            fail_head: true,
+            log_only: true,
+            ..Default::default()
+        });
+        let root = Url::parse("memory:///table/").unwrap();
+        let log_store = default_logstore(store.clone(), store.clone(), &root, &StorageConfig);
+        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::InCommitTimestamp]));
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap(),
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.enableInCommitTimestamps".to_string(),
+                "true".to_string(),
+            )]),
+        )
+        .unwrap();
+
+        // v0 (t=1000): add restored, restored_no_ts, and expired_only.
+        store
+            .put(
+                &commit_path(0),
+                concat!(
+                    r#"{"commitInfo":{"timestamp":1000,"inCommitTimestamp":1000,"operation":"WRITE"}}"#,
+                    "\n",
+                    r#"{"add":{"path":"restored.parquet","partitionValues":{},"size":10,"modificationTime":1000,"dataChange":true}}"#,
+                    "\n",
+                    r#"{"add":{"path":"restored_no_ts.parquet","partitionValues":{},"size":15,"modificationTime":1000,"dataChange":true}}"#,
+                    "\n",
+                    r#"{"add":{"path":"expired_only.parquet","partitionValues":{},"size":20,"modificationTime":1000,"dataChange":true}}"#
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        // v1 (t=2000): expired commit removes all three files.
+        store
+            .put(
+                &commit_path(1),
+                concat!(
+                    r#"{"commitInfo":{"timestamp":2000,"inCommitTimestamp":2000,"operation":"DELETE"}}"#,
+                    "\n",
+                    r#"{"remove":{"path":"restored.parquet","deletionTimestamp":2000,"size":10,"dataChange":true}}"#,
+                    "\n",
+                    r#"{"remove":{"path":"restored_no_ts.parquet","deletionTimestamp":2000,"size":15,"dataChange":true}}"#,
+                    "\n",
+                    r#"{"remove":{"path":"expired_only.parquet","deletionTimestamp":2000,"size":20,"dataChange":true}}"#
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        // v2 (t=6000): recent RESTORE re-adds restored.parquet and restored_no_ts.parquet.
+        store
+            .put(
+                &commit_path(2),
+                concat!(
+                    r#"{"commitInfo":{"timestamp":6000,"inCommitTimestamp":6000,"operation":"RESTORE"}}"#,
+                    "\n",
+                    r#"{"add":{"path":"restored.parquet","partitionValues":{},"size":10,"modificationTime":1000,"dataChange":true}}"#,
+                    "\n",
+                    r#"{"add":{"path":"restored_no_ts.parquet","partitionValues":{},"size":15,"modificationTime":1000,"dataChange":true}}"#
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        // v3 (t=7000): recent DELETE removes them again with stale/missing deletionTimestamp.
+        store
+            .put(
+                &commit_path(3),
+                concat!(
+                    r#"{"commitInfo":{"timestamp":7000,"inCommitTimestamp":7000,"operation":"DELETE"}}"#,
+                    "\n",
+                    r#"{"remove":{"path":"restored.parquet","deletionTimestamp":3000,"size":10,"dataChange":true}}"#,
+                    "\n",
+                    r#"{"remove":{"path":"restored_no_ts.parquet","size":15,"dataChange":true}}"#
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+
+        let snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store.as_ref(),
+            Default::default(),
+            3,
+            protocol,
+            metadata,
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        // At cutoff=5000 (end=1), v2 and v3 are within retention. Even though the snapshot has no
+        // active adds or in-retention tombstones for the restored files, post-end reconciliation
+        // must protect them while still deleting expired_only.parquet.
+        let (files, progress) = lite::discover(&snapshot, &log_store, 5_000, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            files,
+            HashMap::from([(Path::from("expired_only.parquet"), 20)])
+        );
+        assert_eq!(progress.latest_version(), Some(1));
+        progress.persist(store.as_ref(), &root).await.unwrap();
+
+        // Once cutoff advances past v3 (cutoff=8000, end=3), the next LITE run starts at v2,
+        // rediscovers the v3 removals, and deletes both restored files.
+        let (files, progress) = lite::discover(&snapshot, &log_store, 8_000, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            files,
+            HashMap::from([
+                (Path::from("restored.parquet"), 10),
+                (Path::from("restored_no_ts.parquet"), 15),
+            ])
+        );
+        assert_eq!(progress.latest_version(), Some(3));
+
+        // Verify post-snapshot reconciliation helper also protects concurrent post-snapshot commits.
+        let mut post_snapshot_protected = HashSet::new();
+        lite::protect_commit_range(&snapshot, &log_store, 2, 3, &mut post_snapshot_protected)
+            .await
+            .unwrap();
+        assert!(post_snapshot_protected.contains(&Path::from("restored.parquet")));
+        assert!(post_snapshot_protected.contains(&Path::from("restored_no_ts.parquet")));
+        assert!(!post_snapshot_protected.contains(&Path::from("expired_only.parquet")));
+    }
+
+    #[tokio::test]
+    async fn vacuum_lite_progress_persist_is_atomic_and_monotonic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use object_store::PutMode;
+        use object_store::local::LocalFileSystem;
+
+        #[derive(Debug)]
+        struct RacyStore {
+            inner: Arc<InMemory>,
+            inject_on_put: Mutex<Option<Vec<u8>>>,
+            injected: AtomicBool,
+        }
+
+        impl fmt::Display for RacyStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "RacyStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for RacyStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                options: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                if matches!(options.mode, PutMode::Create | PutMode::Update(_)) {
+                    let injected = self.inject_on_put.lock().unwrap().take();
+                    if let Some(bytes) = injected {
+                        self.injected.store(true, Ordering::SeqCst);
+                        self.inner.put(location, bytes.into()).await?;
+                    }
+                }
+                self.inner.put_opts(location, payload, options).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                options: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, options).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let root = Url::parse("memory:///table/").unwrap();
+        let inner = Arc::new(InMemory::new());
+        let store = Arc::new(RacyStore {
+            inner: inner.clone(),
+            inject_on_put: Mutex::new(Some(
+                br#"{"latestCommitVersionOutsideOfRetentionWindow":100}"#.to_vec(),
+            )),
+            injected: AtomicBool::new(false),
+        });
+
+        // Concurrent Create race: another LITE run commits 100 while this run attempts Create(50).
+        // Retry must observe 100 and never regress the marker to 50.
+        lite::LastVacuumInfo::with_version(Some(50))
+            .persist(store.as_ref(), &root)
+            .await
+            .unwrap();
+        assert!(store.injected.load(Ordering::SeqCst));
+        assert_eq!(
+            lite::LastVacuumInfo::read(store.as_ref()).await.unwrap(),
+            Some(100)
+        );
+
+        // Persisting None must not erase 100.
+        lite::LastVacuumInfo::with_version(None)
+            .persist(store.as_ref(), &root)
+            .await
+            .unwrap();
+        assert_eq!(
+            lite::LastVacuumInfo::read(store.as_ref()).await.unwrap(),
+            Some(100)
+        );
+
+        // Concurrent Update race: another LITE run advances 100 -> 150 while this run attempts Update(120).
+        store.injected.store(false, Ordering::SeqCst);
+        *store.inject_on_put.lock().unwrap() =
+            Some(br#"{"latestCommitVersionOutsideOfRetentionWindow":150}"#.to_vec());
+        lite::LastVacuumInfo::with_version(Some(120))
+            .persist(store.as_ref(), &root)
+            .await
+            .unwrap();
+        assert!(store.injected.load(Ordering::SeqCst));
+        assert_eq!(
+            lite::LastVacuumInfo::read(store.as_ref()).await.unwrap(),
+            Some(150)
+        );
+
+        // Concurrent Update race where our version is higher: 150 -> 180 injected while we write 200.
+        store.injected.store(false, Ordering::SeqCst);
+        *store.inject_on_put.lock().unwrap() =
+            Some(br#"{"latestCommitVersionOutsideOfRetentionWindow":180}"#.to_vec());
+        lite::LastVacuumInfo::with_version(Some(200))
+            .persist(store.as_ref(), &root)
+            .await
+            .unwrap();
+        assert!(store.injected.load(Ordering::SeqCst));
+        assert_eq!(
+            lite::LastVacuumInfo::read(store.as_ref()).await.unwrap(),
+            Some(200)
+        );
+
+        // Local filesystem: concurrent overlapping LITE persists stay monotonic and clear .crc.
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "sail-vacuum-lite-persist-test-{}",
+            uuid::Uuid::new_v4()
+        )));
+        let log_dir = dir.0.join("_delta_log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let crc = log_dir.join("._last_vacuum_info.crc");
+        std::fs::write(&crc, b"crc\0stale").unwrap();
+        let local_root = Url::from_directory_path(&dir.0).unwrap();
+        let local_store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(&dir.0).unwrap());
+
+        let handles: Vec<_> = [Some(10), Some(100), Some(50), None, Some(75)]
+            .into_iter()
+            .map(|version| {
+                let store = local_store.clone();
+                let root = local_root.clone();
+                tokio::spawn(async move {
+                    lite::LastVacuumInfo::with_version(version)
+                        .persist(store.as_ref(), &root)
+                        .await
+                        .unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(
+            lite::LastVacuumInfo::read(local_store.as_ref())
+                .await
+                .unwrap(),
+            Some(100)
+        );
+        assert!(!crc.exists());
+
+        // VACUUM FULL reset intentionally clears the marker to {}.
+        lite::LastVacuumInfo::persist_reset(local_store.as_ref(), &local_root)
+            .await
+            .unwrap();
+        assert_eq!(
+            lite::LastVacuumInfo::read(local_store.as_ref())
+                .await
+                .unwrap(),
+            None
+        );
     }
 }
