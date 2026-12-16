@@ -199,18 +199,39 @@ impl PlanResolver<'_> {
         }
     }
 
-    pub(super) fn effective_delta_overwrite_schema(
+    pub(super) fn delta_schema_options(
         options: &[OptionLayer],
         mode: &WriteMode,
-    ) -> PlanResult<bool> {
+    ) -> PlanResult<(bool, bool)> {
+        let merge = Self::resolve_boolean_write_option(options, &["mergeSchema", "merge_schema"])?
+            .unwrap_or(false);
         let overwrite =
             Self::resolve_boolean_write_option(options, &["overwriteSchema", "overwrite_schema"])?
                 .unwrap_or(false);
-        // A rearrangement cannot change metadata. Delta ignores overwriteSchema on append.
-        let layout_append = matches!(mode, WriteMode::Append { .. })
-            && Self::resolve_boolean_write_option(options, &["dataChange", "data_change"])?
-                == Some(false);
-        Ok(overwrite && !layout_append && !matches!(mode, WriteMode::TruncateIf { .. }))
+        if !overwrite
+            || matches!(
+                mode,
+                WriteMode::TruncateIf { .. }
+                    | WriteMode::SaveAsTableOverwrite {
+                        replace_where: Some(_)
+                    }
+            )
+        {
+            return Ok((merge, false));
+        }
+        // Layout writes can specify both options because the Delta planner rejects
+        // any actual schema change. Append ignores overwriteSchema altogether.
+        if Self::resolve_boolean_write_option(options, &["dataChange", "data_change"])?
+            == Some(false)
+        {
+            return Ok((merge, !matches!(mode, WriteMode::Append { .. })));
+        }
+        if merge {
+            return Err(PlanError::invalid(
+                "Cannot specify both mergeSchema and overwriteSchema options",
+            ));
+        }
+        Ok((false, true))
     }
 
     pub(super) async fn rewrite_data_source_delta_table_features(
@@ -224,16 +245,8 @@ impl PlanResolver<'_> {
         if !is_delta_format(format) {
             return Ok(input);
         }
-        let merge_schema =
-            Self::resolve_boolean_write_option(&info.options, &["mergeSchema", "merge_schema"])?
-                .unwrap_or(false);
-        let effective_overwrite_schema =
-            Self::effective_delta_overwrite_schema(&info.options, mode)?;
-        if merge_schema && effective_overwrite_schema {
-            return Err(PlanError::invalid(
-                "Cannot specify both mergeSchema and overwriteSchema options",
-            ));
-        }
+        let (merge_schema, effective_overwrite_schema) =
+            Self::delta_schema_options(&info.options, mode)?;
         if effective_overwrite_schema
             && !matches!(
                 mode,

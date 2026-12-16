@@ -277,6 +277,7 @@ def test_cdf_noop_rewrite_and_replace_where(spark, tmp_path):
     [
         pytest.param({"dataChange": "FaLsE", "mergeSchema": "true"}, id="full"),
         pytest.param({"data_change": "false", "replaceWhere": "p = 1"}, id="partition"),
+        pytest.param({"dataChange": False, "replaceWhere": "abs(t.p) = 1", "targetAlias": "t"}, id="aliased"),
         pytest.param({"dataChange": "false", "partitionOverwriteMode": "dynamic"}, id="dynamic"),
     ],
 )
@@ -342,14 +343,51 @@ def test_cdf_layout_rewrite_rejects_incompatible_options(spark, tmp_path):
     for frame, options, error in [
         (source, {"dataChange": "1"}, "invalid option"),
         (source, {"replaceWhere": "p = 2 AND id = 1"}, "DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"),
+        (
+            source,
+            {"targetAlias": "t", "replaceWhere": "t.p = 2 AND t.id = 1"},
+            "DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET",
+        ),
         (source, {"replaceOn": "target.id = source.id"}, "DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS"),
         (changed, {"mergeSchema": "true"}, "DELTA_DATA_CHANGE_FALSE"),
         (changed, {"overwriteSchema": "true"}, "DELTA_DATA_CHANGE_FALSE"),
+        (changed, {"mergeSchema": True, "overwriteSchema": True}, "DELTA_DATA_CHANGE_FALSE"),
         (source, {"overwriteSchema": "true"}, "DELTA_DATA_CHANGE_FALSE"),
     ]:
         with pytest.raises(Exception, match=error):
             frame.write.format("delta").mode("overwrite").options(**{"dataChange": "false", **options}).save(str(path))
         assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["path", "named"])
+def test_cdf_layout_rewrite_unchanged_schema_options(spark, tmp_path, named):
+    path = tmp_path / "layout_schema"
+    table = "layout_schema_options"
+    source = spark.createDataFrame([(1, 2)], "id INT, p INT")
+    writer = source.write.format("delta").partitionBy("p").option("delta.enableChangeDataFeed", True)
+    try:
+        if named:
+            writer.option("path", str(path)).saveAsTable(table)
+        else:
+            writer.save(str(path))
+        rewrite = (
+            source.write.format("delta")
+            .mode("overwrite")
+            .partitionBy("p")
+            .options(dataChange=False, overwriteSchema=True, mergeSchema=True)
+        )
+        if named:
+            rewrite.saveAsTable(table)
+        else:
+            rewrite.save(str(path))
+        actions = _actions(path, 1)
+        assert {key for action in actions for key in action} == {"commitInfo", "add", "remove"}
+        assert all(action[key]["dataChange"] is False for action in actions for key in action)
+        assert _feed(spark, path, 1).collect() == []
+        assert spark.read.format("delta").load(str(path)).collect() == [(1, 2)]
+    finally:
+        if named:
+            spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
 def test_cdf_layout_rewrite_append_only(spark, tmp_path):
