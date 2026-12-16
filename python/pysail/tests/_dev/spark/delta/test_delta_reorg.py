@@ -59,7 +59,11 @@ def test_reorg_purge_deletion_vectors_by_partition(spark, tmp_path):
     assert set(vectors) == {"x", "y"}
     before = _tree(path)
     purge = f"REORG TABLE {table} WHERE part = 'x' APPLY (PURGE)"
-    with _settings(spark, **{"spark.databricks.delta.optimize.maxDeletedRowsRatio": "1"}):
+    thresholds = {
+        "spark.databricks.delta.optimize.minFileSize": "0",
+        "spark.databricks.delta.optimize.maxDeletedRowsRatio": "1",
+    }
+    with _settings(spark, **thresholds):
         metrics = spark.sql(purge).first().metrics
     assert (metrics.totalConsideredFiles, metrics.totalFilesSkipped) == (2, 1)
     assert (metrics.numFilesAdded, metrics.numFilesRemoved) == (1, 1)

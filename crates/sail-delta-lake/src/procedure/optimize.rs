@@ -194,25 +194,31 @@ pub(crate) async fn plan(
         .iter()
         .map(|p| crate::clustering::format_logical_column_path(p))
         .collect::<Vec<_>>();
-    let min_size = positive_size(
-        options,
-        "spark.databricks.delta.optimize.minFileSize",
-        1 << 30,
-    )?;
+    // PURGE selects files by their contents, independent of OPTIMIZE thresholds.
+    let (min_size, ratio) = if purge {
+        (0, 0.0)
+    } else {
+        let min_size = positive_size(
+            options,
+            "spark.databricks.delta.optimize.minFileSize",
+            1 << 30,
+        )?;
+        let ratio = options
+            .get("spark.databricks.delta.optimize.maxDeletedRowsRatio")
+            .map(|value| value.parse::<f64>())
+            .transpose()
+            .map_err(|e| DeltaError::generic(e.to_string()))?
+            .unwrap_or(0.05);
+        if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+            return plan_err!("OPTIMIZE maxDeletedRowsRatio must be between zero and one");
+        }
+        (min_size, ratio)
+    };
     let max_size = positive_size(
         options,
         "spark.databricks.delta.optimize.maxFileSize",
         1 << 30,
     )?;
-    let ratio = options
-        .get("spark.databricks.delta.optimize.maxDeletedRowsRatio")
-        .map(|value| value.parse::<f64>())
-        .transpose()
-        .map_err(|e| DeltaError::generic(e.to_string()))?
-        .unwrap_or(0.05);
-    if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
-        return plan_err!("OPTIMIZE maxDeletedRowsRatio must be between zero and one");
-    }
     let candidates = select_files(&snapshot, filter.as_ref())?;
     let considered = candidates.len();
     let candidates = if purge {
