@@ -83,3 +83,30 @@ def test_enabling_cleanup_only_removes_files_evicted_by_this_commit(spark, table
         "v5.metadata.json",
         "v6.metadata.json",
     ]
+
+
+def test_path_cleanup_preserves_independent_catalog_pointer(spark, sql_catalog):
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import LongType, NestedField
+
+    from pysail.tests._dev.spark.iceberg.utils import _local_file_path
+
+    name = "default.path_retention"
+    catalog_table = sql_catalog.create_table(
+        name,
+        schema=Schema(NestedField(1, "id", LongType(), required=False)),
+        properties={MAX: "1", DELETE: "true"},
+    )
+    try:
+        pointer = _local_file_path(catalog_table.metadata_location)
+        original = pointer.read_bytes()
+        location = catalog_table.location()
+        for value in (1, 2, 3):
+            spark.createDataFrame([(value,)], "id long").write.format("iceberg").mode("append").save(location)
+
+        assert pointer.read_bytes() == original
+        assert sql_catalog.load_table(name).current_snapshot() is None
+        assert sorted(spark.read.format("iceberg").load(location).collect()) == [(1,), (2,), (3,)]
+        assert {p.name for p in pointer.parent.glob("v*.metadata.json")} == {"v2.metadata.json", "v3.metadata.json"}
+    finally:
+        sql_catalog.drop_table(name)

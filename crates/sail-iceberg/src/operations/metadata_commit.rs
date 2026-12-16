@@ -121,7 +121,12 @@ pub(crate) struct ExpiredMetadata {
 impl ExpiredMetadata {
     /// The candidate already includes its immediate predecessor. Always keep it,
     /// even when the configured limit is zero or negative.
-    fn trim(table_url: &Url, metadata: &mut TableMetadata, version: i32) -> Result<Self> {
+    fn trim(
+        table_url: &Url,
+        metadata: &mut TableMetadata,
+        version: i32,
+        style: MetadataFileStyle,
+    ) -> Result<Self> {
         const MAX: &str = "write.metadata.previous-versions-max";
         const DELETE: &str = "write.metadata.delete-after-commit.enabled";
         if metadata.metadata_log.is_empty() {
@@ -150,6 +155,14 @@ impl ExpiredMetadata {
             metadata.metadata_log.drain(..count);
             return Ok(Self::default());
         }
+        // Path writes can start from a catalog file without advancing its pointer.
+        // Registering a Hadoop table also leaves its versioned files discoverable.
+        let versioned_directory = match style {
+            MetadataFileStyle::Versioned(_) => {
+                Some(crate::utils::url_to_object_path(table_url)?.join("metadata"))
+            }
+            MetadataFileStyle::Unique => None,
+        };
         // Distinct URI spellings can refer to the same retained object.
         let retained = metadata.metadata_log[count..]
             .iter()
@@ -170,7 +183,13 @@ impl ExpiredMetadata {
                     return None;
                 }
                 let path = metadata_location_to_object_path(location).ok()?;
-                (!retained.as_ref().ok()?.contains(&path)).then_some((path, entry.timestamp_ms))
+                let versioned = path.filename()?.starts_with('v');
+                let owned = match &versioned_directory {
+                    Some(dir) => versioned && path.parent().as_ref() == Some(dir),
+                    None => !versioned,
+                };
+                (owned && !retained.as_ref().ok()?.contains(&path))
+                    .then_some((path, entry.timestamp_ms))
             })
             .collect();
         Ok(Self {
@@ -219,7 +238,7 @@ impl MetadataFileCommit {
         version: i32,
         style: MetadataFileStyle,
     ) -> Result<(Self, ExpiredMetadata)> {
-        let expired = ExpiredMetadata::trim(table_url, metadata, version)?;
+        let expired = ExpiredMetadata::trim(table_url, metadata, version, style)?;
         let publication = Self::prepare(table_url, metadata, version, style)?;
         Ok((publication, expired))
     }
@@ -610,7 +629,8 @@ mod tests {
                 metadata_file: format!("memory:///table/metadata/v{n}.metadata.json"),
             })
             .collect();
-        let expired = ExpiredMetadata::trim(&url, &mut metadata, 102)?;
+        let style = MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?);
+        let expired = ExpiredMetadata::trim(&url, &mut metadata, 102, style)?;
         assert!(expired.files.is_empty());
         assert_eq!(metadata.metadata_log.len(), 100);
         assert_eq!(metadata.metadata_log[0].timestamp_ms, 2);
@@ -645,12 +665,15 @@ mod tests {
             let stored = if n == 1 { &foreign } else { &metadata };
             base.put(&path, stored.to_json()?.into()).await?;
         }
+        let external = Path::from("another/metadata/v3.metadata.json");
+        base.put(&external, metadata.to_json()?.into()).await?;
         metadata.metadata_log = [
-            "memory://bucket/table/metadata/v1.metadata.json", // another table
-            "memory://other/table/metadata/v2.metadata.json",  // same key on a different store
-            "memory://bucket/table/metadata/v3.metadata.json", // expired
-            "memory://bucket/table/metadata/v4.metadata.json", // alias of the retained file
-            "memory://bucket/table/metadata/v5.metadata.json", // current version
+            "memory://bucket/another/metadata/v3.metadata.json", // outside this table root
+            "memory://bucket/table/metadata/v1.metadata.json",   // another table
+            "memory://other/table/metadata/v2.metadata.json",    // same key on a different store
+            "memory://bucket/table/metadata/v3.metadata.json",   // expired
+            "memory://bucket/table/metadata/v4.metadata.json",   // alias of the retained file
+            "memory://bucket/table/metadata/v5.metadata.json",   // current version
             "memory://bucket/table/./metadata/v4.metadata.json",
         ]
         .map(|location| MetadataLog {
@@ -658,7 +681,11 @@ mod tests {
             timestamp_ms: metadata.last_updated_ms,
         })
         .to_vec();
-        ExpiredMetadata::trim(&table, &mut metadata, 5)?
+        let catalog =
+            ExpiredMetadata::trim(&table, &mut metadata.clone(), 5, MetadataFileStyle::Unique)?;
+        assert!(catalog.files.is_empty());
+        let style = MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?);
+        ExpiredMetadata::trim(&table, &mut metadata, 5, style)?
             .delete(&store)
             .await;
         assert_eq!(
