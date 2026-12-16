@@ -470,6 +470,84 @@ def test_vacuum_lite_preserves_historical_in_commit_timestamps(spark, tmp_path, 
         assert all(not file.exists() for file in post_changes)
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["pruned-prefix-after-disable", "gap-after-progress-disable", "pruned-prefix-recent-before-enable"],
+)
+def test_vacuum_lite_ict_pruned_history_boundary(spark, tmp_path, case):
+    path = tmp_path / f"ict_pruned_{case}"
+    target = f"delta.`{path}`"
+    log = path / "_delta_log"
+
+    if case == "pruned-prefix-recent-before-enable":
+        spark.range(2, numPartitions=1).write.format("delta").option("delta.checkpointInterval", "2").save(str(path))
+        spark.sql(f"INSERT INTO {target} VALUES (10)").collect()  # noqa: S608
+        spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')").collect()
+        assert (log / f"{2:020}.checkpoint.parquet").is_file()
+        (log / f"{0:020}.json").unlink()
+        assert spark.sql(f"VACUUM {target} LITE DRY RUN").collect() == []
+        (log / f"{1:020}.crc").unlink()
+        with pytest.raises(Exception, match="DELTA_CANNOT_VACUUM_LITE"):
+            spark.sql(f"VACUUM {target} LITE DRY RUN").collect()
+        return
+
+    checkpoint_interval = "2" if case == "pruned-prefix-after-disable" else "3"
+    (
+        spark.range(2, numPartitions=1)
+        .write.format("delta")
+        .option("delta.enableInCommitTimestamps", "true")
+        .option("delta.checkpointInterval", checkpoint_interval)
+        .save(str(path))
+    )
+    spark.sql(f"INSERT OVERWRITE {target} VALUES (10)").collect()  # noqa: S608
+    if case == "gap-after-progress-disable":
+        with _settings(
+            spark,
+            **{
+                "spark.databricks.delta.retentionDurationCheck.enabled": "false",
+                "spark.databricks.delta.vacuum.logging.enabled": "false",
+            },
+        ):
+            spark.sql(f"VACUUM {target} LITE RETAIN 0 HOURS").collect()
+        assert json.loads((log / "_last_vacuum_info").read_bytes()) == {
+            "latestCommitVersionOutsideOfRetentionWindow": 1
+        }
+        spark.sql(f"INSERT OVERWRITE {target} VALUES (20)").collect()  # noqa: S608
+    old_versions = (0, 1) if case == "pruned-prefix-after-disable" else (0, 1, 2)
+    old_s = time.time() - 9 * 24 * 3600
+    for offset, version in enumerate(old_versions):
+        ts_ms = int((old_s + offset) * 1000)
+        actions = _commits(path)[version]
+        for action in actions:
+            if "commitInfo" in action and "inCommitTimestamp" in action["commitInfo"]:
+                action["commitInfo"]["inCommitTimestamp"] = ts_ms
+                action["commitInfo"]["timestamp"] = ts_ms
+            if "remove" in action:
+                action["remove"]["deletionTimestamp"] = ts_ms
+        commit_file = log / f"{version:020}.json"
+        commit_file.write_text("".join(json.dumps(action) + "\n" for action in actions))
+        os.utime(commit_file, (old_s + offset, old_s + offset))
+        crc_file = log / f"{version:020}.crc"
+        if crc_file.is_file():
+            crc_data = json.loads(crc_file.read_text())
+            crc_data["inCommitTimestampOpt"] = ts_ms
+            crc_file.write_text(json.dumps(crc_data))
+
+    spark.sql(f"ALTER TABLE {target} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')").collect()
+    spark.sql(f"INSERT INTO {target} VALUES (30)").collect()  # noqa: S608
+    checkpoint_version = 2 if case == "pruned-prefix-after-disable" else 3
+    assert (log / f"{checkpoint_version:020}.checkpoint.parquet").is_file()
+    (log / f"{0:020}.json").unlink()
+    if case == "gap-after-progress-disable":
+        (log / f"{2:020}.json").unlink()
+
+    before = _tree(path)
+    for suffix in (" DRY RUN", ""):
+        with pytest.raises(Exception, match="DELTA_CANNOT_VACUUM_LITE"):
+            spark.sql(f"VACUUM {target} LITE{suffix}").collect()
+        assert _tree(path) == before
+
+
 @pytest.mark.parametrize("case", ["no-boundary", "earlier-boundary"])
 def test_vacuum_lite_preserves_progress_with_longer_retention(spark, tmp_path, case):
     path = tmp_path / f"progress_{case}"

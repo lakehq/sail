@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use datafusion::common::{Result, exec_err};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -255,11 +255,7 @@ async fn find_latest_commit_outside_retention(
         };
         let timestamps =
             non_ict_timestamps(snapshot, log_store, entries, ts_start..=latest).await?;
-        return Ok(timestamps
-            .into_iter()
-            .rev()
-            .find(|(_, timestamp)| *timestamp <= cutoff)
-            .map(|(version, _)| version));
+        return Ok(latest_version_at_or_before(&timestamps, cutoff));
     }
 
     let max_version = match ict_enablement {
@@ -277,65 +273,11 @@ async fn find_latest_commit_outside_retention(
         .range(anchor..=max_version)
         .copied()
         .eq(anchor..=max_version);
-    if earliest <= max_version {
-        if anchor < earliest && anchor_contiguous {
-            let initial_state = initial_protocol_and_metadata(log_store, anchor).await?;
-            let timestamps = resolve_historical_timestamps_from_state(
-                snapshot,
-                log_store,
-                entries,
-                anchor..=max_version,
-                initial_state,
-            )
-            .await?;
-            return Ok(timestamps
-                .into_iter()
-                .rev()
-                .find(|(_, timestamp)| *timestamp <= cutoff)
-                .map(|(version, _)| version));
-        }
-        let timestamps = resolve_historical_timestamps(
-            snapshot,
-            log_store,
-            entries.clone(),
-            earliest..=max_version,
-        )
-        .await?;
-        if let Some(found) = timestamps
-            .into_iter()
-            .rev()
-            .find(|(_, timestamp)| *timestamp <= cutoff)
-            .map(|(version, _)| version)
-        {
-            return Ok(Some(found));
-        }
-        if earliest > anchor && commit_versions.contains(&0) {
-            let mut prefix_end = 0;
-            while prefix_end + 1 < earliest
-                && prefix_end < max_version
-                && commit_versions.contains(&(prefix_end + 1))
-            {
-                prefix_end += 1;
-            }
-            let prefix_timestamps = resolve_historical_timestamps_from_state(
-                snapshot,
-                log_store,
-                entries,
-                0..=prefix_end,
-                None,
-            )
-            .await?;
-            return Ok(prefix_timestamps
-                .into_iter()
-                .rev()
-                .find(|(_, timestamp)| *timestamp <= cutoff)
-                .map(|(version, _)| version));
-        }
-        return Ok(None);
-    }
-
-    if commit_versions.range(anchor..=max_version).next().is_none() {
-        return Ok(None);
+    if earliest <= anchor {
+        let timestamps =
+            resolve_historical_timestamps(snapshot, log_store, entries, earliest..=max_version)
+                .await?;
+        return Ok(latest_version_at_or_before(&timestamps, cutoff));
     }
     if anchor_contiguous {
         let initial_state = initial_protocol_and_metadata(log_store, anchor).await?;
@@ -347,13 +289,55 @@ async fn find_latest_commit_outside_retention(
             initial_state,
         )
         .await?;
-        return Ok(timestamps
-            .into_iter()
-            .rev()
-            .find(|(_, timestamp)| *timestamp <= cutoff)
-            .map(|(version, _)| version));
+        return Ok(latest_version_at_or_before(&timestamps, cutoff));
     }
-    exec_err!("{INSUFFICIENT_HISTORY}")
+    if earliest <= max_version {
+        let timestamps = resolve_historical_timestamps(
+            snapshot,
+            log_store,
+            entries.clone(),
+            earliest..=max_version,
+        )
+        .await?;
+        if let Some(found) = latest_version_at_or_before(&timestamps, cutoff) {
+            return Ok(Some(found));
+        }
+    }
+
+    let unreplayable_end = max_version.min(earliest - 1);
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    for &version in commit_versions.range(anchor..=unreplayable_end) {
+        if let Some((_, end)) = runs.last_mut()
+            && version == *end + 1
+        {
+            *end = version;
+        } else {
+            runs.push((version, version));
+        }
+    }
+    for (run_start, run_end) in runs.into_iter().rev() {
+        let initial_state = initial_protocol_and_metadata(log_store, run_start).await?;
+        let timestamps = resolve_historical_timestamps_from_state(
+            snapshot,
+            log_store,
+            entries.clone(),
+            run_start..=run_end,
+            initial_state,
+        )
+        .await?;
+        if let Some(found) = latest_version_at_or_before(&timestamps, cutoff) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+fn latest_version_at_or_before(timestamps: &BTreeMap<i64, i64>, cutoff: i64) -> Option<i64> {
+    timestamps
+        .iter()
+        .rev()
+        .find(|(_, timestamp)| **timestamp <= cutoff)
+        .map(|(version, _)| *version)
 }
 
 async fn initial_protocol_and_metadata(

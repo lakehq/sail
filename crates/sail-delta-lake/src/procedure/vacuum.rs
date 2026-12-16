@@ -1088,6 +1088,236 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vacuum_lite_checks_unreplayable_runs_for_historical_ict() {
+        use crate::delta_log::{StorageConfig, default_logstore};
+        use crate::spec::{
+            DataType, Metadata, Protocol, StructField, StructType, VersionChecksum, checksum_path,
+            commit_path,
+        };
+
+        let store = Arc::new(VacuumStore {
+            fail_head: true,
+            log_only: true,
+            ..Default::default()
+        });
+        let root = Url::parse("memory:///table/").unwrap();
+        let log_store = default_logstore(store.clone(), store.clone(), &root, &StorageConfig);
+        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::InCommitTimestamp]));
+        let schema = StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap();
+        let make_metadata = |props: &[(&str, &str)]| {
+            Metadata::try_new(
+                None,
+                None,
+                schema.clone(),
+                vec![],
+                0,
+                props
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let ict_metadata = make_metadata(&[("delta.enableInCommitTimestamps", "true")]);
+        let disabled_metadata = make_metadata(&[("delta.enableInCommitTimestamps", "false")]);
+        let make_crc = |metadata: Metadata, ict: Option<i64>| VersionChecksum {
+            txn_id: None,
+            table_size_bytes: 0,
+            num_files: 0,
+            num_metadata: 1,
+            num_protocol: 1,
+            in_commit_timestamp_opt: ict,
+            set_transactions: None,
+            domain_metadata: None,
+            metadata,
+            protocol: protocol.clone(),
+            file_size_histogram: None,
+            all_files: None,
+        };
+
+        // Case 1: v0 pruned, v1 expired (ICT = 1_000 <= cutoff), v2 disabled ICT + checkpoint (recent mtime > cutoff).
+        let cutoff = Utc::now().timestamp_millis() - 60_000;
+        let v1_json = r#"{"commitInfo":{"timestamp":1000,"inCommitTimestamp":1000,"operation":"DELETE"}}
+{"remove":{"path":"old.parquet","deletionTimestamp":1000,"size":10,"dataChange":true}}"#;
+        let v2_json = format!(
+            r#"{{"metaData":{}}}
+{{"commitInfo":{{"timestamp":2000,"operation":"SET TBLPROPERTIES"}}}}"#,
+            serde_json::to_string(&disabled_metadata).unwrap()
+        );
+        store.put(&commit_path(1), v1_json.into()).await.unwrap();
+        store.put(&commit_path(2), v2_json.into()).await.unwrap();
+        store
+            .put(
+                &checksum_path(1),
+                serde_json::to_vec(&make_crc(ict_metadata.clone(), Some(1_000)))
+                    .unwrap()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &checksum_path(2),
+                serde_json::to_vec(&make_crc(disabled_metadata.clone(), None))
+                    .unwrap()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &crate::spec::delta_log_root_path().join("00000000000000000002.checkpoint.parquet"),
+                b"placeholder-checkpoint".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        let disabled_snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store.as_ref(),
+            Default::default(),
+            2,
+            protocol.clone(),
+            disabled_metadata.clone(),
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let err = lite::discover(&disabled_snapshot, &log_store, cutoff, &HashSet::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("DELTA_CANNOT_VACUUM_LITE"));
+
+        // Case 2: _last_vacuum_info = 1, v0 pruned, v1 expired, v2 missing, v3 disabled ICT + checkpoint (recent).
+        store.delete(&commit_path(2)).await.unwrap();
+        store.delete(&checksum_path(2)).await.unwrap();
+        store
+            .delete(
+                &crate::spec::delta_log_root_path().join("00000000000000000002.checkpoint.parquet"),
+            )
+            .await
+            .unwrap();
+        let v3_json = format!(
+            r#"{{"metaData":{}}}
+{{"commitInfo":{{"timestamp":3000,"operation":"SET TBLPROPERTIES"}}}}"#,
+            serde_json::to_string(&disabled_metadata).unwrap()
+        );
+        store.put(&commit_path(3), v3_json.into()).await.unwrap();
+        store
+            .put(
+                &checksum_path(3),
+                serde_json::to_vec(&make_crc(disabled_metadata.clone(), None))
+                    .unwrap()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &crate::spec::delta_log_root_path().join("00000000000000000003.checkpoint.parquet"),
+                b"placeholder-checkpoint".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &crate::spec::delta_log_root_path().join("_last_vacuum_info"),
+                br#"{"latestCommitVersionOutsideOfRetentionWindow":1}"#
+                    .as_slice()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        let gap_snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store.as_ref(),
+            Default::default(),
+            3,
+            protocol.clone(),
+            disabled_metadata,
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let err = lite::discover(&gap_snapshot, &log_store, cutoff, &HashSet::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("DELTA_CANNOT_VACUUM_LITE"));
+
+        // Case 3: v0 pruned, v1 recent non-ICT (with 00001.crc), v2 enables ICT + checkpoint (cutoff < enablement_ts).
+        let store3 = Arc::new(VacuumStore {
+            fail_head: true,
+            log_only: true,
+            ..Default::default()
+        });
+        let log_store3 = default_logstore(store3.clone(), store3.clone(), &root, &StorageConfig);
+        let enable_ts = Utc::now().timestamp_millis() + 60_000;
+        let enable_ts_str = enable_ts.to_string();
+        let enabled_v2_metadata = make_metadata(&[
+            ("delta.enableInCommitTimestamps", "true"),
+            ("delta.inCommitTimestampEnablementVersion", "2"),
+            ("delta.inCommitTimestampEnablementTimestamp", &enable_ts_str),
+        ]);
+        let plain_metadata = make_metadata(&[]);
+        store3
+            .put(
+                &commit_path(1),
+                r#"{"commitInfo":{"timestamp":1000,"operation":"WRITE"}}"#.into(),
+            )
+            .await
+            .unwrap();
+        store3
+            .put(
+                &commit_path(2),
+                format!(
+                    r#"{{"commitInfo":{{"timestamp":{enable_ts},"inCommitTimestamp":{enable_ts},"operation":"SET TBLPROPERTIES"}}}}"#
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        store3
+            .put(
+                &checksum_path(1),
+                serde_json::to_vec(&make_crc(plain_metadata, None))
+                    .unwrap()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        store3
+            .put(
+                &crate::spec::delta_log_root_path().join("00000000000000000002.checkpoint.parquet"),
+                b"placeholder-checkpoint".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        let enabled_snapshot = DeltaSnapshot::from_metadata_only_parts(
+            log_store3.as_ref(),
+            Default::default(),
+            2,
+            protocol,
+            enabled_v2_metadata,
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let (files, progress) =
+            lite::discover(&enabled_snapshot, &log_store3, cutoff, &HashSet::new())
+                .await
+                .unwrap();
+        assert!(files.is_empty());
+        assert_eq!(progress.latest_version(), None);
+
+        // Removing 00001.crc prevents verifying v1's ICT state -> fail closed.
+        store3.delete(&checksum_path(1)).await.unwrap();
+        let err = lite::discover(&enabled_snapshot, &log_store3, cutoff, &HashSet::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("DELTA_CANNOT_VACUUM_LITE"));
+    }
+
+    #[tokio::test]
     async fn vacuum_batches_deletes_and_rechecks_candidates() {
         let store = Arc::new(VacuumStore::default());
         for i in 0..1005 {
