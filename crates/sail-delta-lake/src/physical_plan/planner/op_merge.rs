@@ -30,19 +30,20 @@ use super::commit::{
 };
 use super::context::PlannerContext;
 use super::utils::{LogReplayOptions, prepare_delta_writer_input};
-use crate::datasource::{PATH_COLUMN, RowTrackingScanColumns};
+use crate::datasource::PATH_COLUMN;
 use crate::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeltaCommitExec,
     DeltaDecodePath, DeltaWriteContext, DeltaWriterExec, prepare_delta_write_context,
 };
 use crate::spec::DeltaOperation;
-use crate::table::DeltaSnapshot;
 
 /// Unified information for Delta row-level write operations (DELETE, UPDATE, MERGE).
 #[derive(Debug, Clone)]
 pub struct RowLevelWriteInfo {
     pub command: RowLevelCommand,
     pub target: RowLevelTarget,
+    /// Logical aliases selected by the target scan, including any schema evolution.
+    pub row_tracking_columns: Option<(String, String)>,
     /// Condition for DELETE/UPDATE. `None` for MERGE.
     pub condition: Option<ExprWithSource>,
     /// Pre-expanded physical plan carrying row intent for MERGE and UPDATE.
@@ -151,8 +152,12 @@ pub(crate) async fn build_row_level_rewrite_plan(
 
     // DeltaWriterExec consumes operation/metric columns for MERGE metrics. Drop only
     // metadata already used for targeted rewrite before handing rows to the writer.
-    let writer_input: Arc<dyn ExecutionPlan> =
-        prepare_row_level_writer_rows(ctx, &snapshot_state, writer_input, &mut options)?;
+    let writer_input: Arc<dyn ExecutionPlan> = prepare_row_level_writer_rows(
+        ctx,
+        row_level_info.row_tracking_columns,
+        writer_input,
+        &mut options,
+    )?;
     let writer_input = prepare_delta_writer_input(writer_input, &partition_columns, None)?;
 
     // Build the remove source from the touched files, if any.
@@ -290,8 +295,12 @@ pub(crate) async fn assemble_row_level_mor_plan(
     let deletion_vector_plan = row_level_info.deletion_vector_plan.clone();
     let deletion_vector_operation_mode = row_level_info.deletion_vector_operation_mode;
     let touched_file_plan = row_level_info.touched_file_plan.clone();
-    let writer_input =
-        prepare_row_level_writer_rows(ctx, &snapshot_state, writer_input, &mut options)?;
+    let writer_input = prepare_row_level_writer_rows(
+        ctx,
+        row_level_info.row_tracking_columns,
+        writer_input,
+        &mut options,
+    )?;
     let writer_input = prepare_delta_writer_input(writer_input, &partition_columns, None)?;
     let writer_schema = writer_input.schema();
     let mut write_context = prepare_delta_write_context(
@@ -636,7 +645,7 @@ fn build_merge_mor_changed_rows_input(
 /// inherits the successful commit's default, including after a retry.
 fn prepare_row_level_writer_rows(
     ctx: &PlannerContext<'_>,
-    snapshot: &DeltaSnapshot,
+    tracking: Option<(String, String)>,
     input: Arc<dyn ExecutionPlan>,
     options: &mut DeltaWriterExecOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -645,7 +654,7 @@ fn prepare_row_level_writer_rows(
     if schema.column_with_name(PATH_COLUMN).is_none() {
         return Ok(input);
     }
-    options.materialized_row_tracking_columns = RowTrackingScanColumns::rewrite_columns(snapshot)?;
+    options.materialized_row_tracking_columns = tracking;
     // Only MERGE with extra metadata forwards the DV row index. A COW
     // UPDATE can have a user column with that name.
     let strip_index =

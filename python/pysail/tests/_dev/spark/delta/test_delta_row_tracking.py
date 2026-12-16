@@ -303,6 +303,33 @@ def test_row_tracking_dml_keeps_colliding_data_and_materialized_columns(spark, t
     assert spark.table(table).orderBy("id").collect() == [(1, 12, 11), (2, 20, 22), (3, 30, 31)]
 
 
+def test_row_tracking_dml_keeps_new_columns_during_schema_evolution(spark, tmp_path):
+    path = tmp_path / "evolving_dml"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ({_ROW_TRACKING})").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1), (2), (3)").collect()
+    before = _effective_row_tracking_from_parquet(path)
+    spark.sql(
+        f"MERGE WITH SCHEMA EVOLUTION INTO {table} AS t USING "
+        "(SELECT 1L AS id, 11L AS __sail_delta_row_id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *"
+    ).collect()
+    assert _effective_row_tracking_from_parquet(path) == {**before, 1: (before[1][0], 2)}
+    high_water_mark = _row_tracking_state(path)["high_water_mark"]
+    (
+        spark.sql("SELECT 2L AS id, 22L AS __sail_delta_row_id, 23L AS __sail_delta_row_commit_version")
+        .write.format("delta")
+        .mode("overwrite")
+        .option("mergeSchema", "true")
+        .option("replaceUsing", "id")
+        .save(str(path))
+    )
+    after = _effective_row_tracking_from_parquet(path)
+    assert after[2][0] > high_water_mark
+    assert after[2][1] == 3
+    assert after == {1: (before[1][0], 2), 2: after[2], 3: before[3]}
+    assert spark.table(table).orderBy("id").collect() == [(1, 11, None), (2, 22, 23), (3, None, None)]
+
+
 def test_row_tracking_dataframe_writes(spark, tmp_path):
     path = tmp_path / "row_tracking"
     df = spark.createDataFrame([(1, "a"), (2, "b")], "id BIGINT, value STRING")

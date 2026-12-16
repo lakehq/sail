@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::FieldRef;
 use datafusion::logical_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result, plan_err};
@@ -34,7 +35,7 @@ pub fn expand_merge_node(mut info: MergeInfo) -> Result<LogicalPlan> {
     let row_index_column = ((merge_has_delete_actions(&info) || merge_has_update_actions(&info))
         && matches!(mode, RowLevelWriteMode::MergeOnRead))
     .then_some(MERGE_ROW_INDEX_COLUMN);
-    let tracking = row_tracking_columns(&info.target)?;
+    let tracking = row_tracking_columns(&info.target, &info.options.write_fields)?;
     let mut target_plan = ensure_row_level_metadata_columns(
         info.target.as_ref().clone(),
         MERGE_FILE_COLUMN,
@@ -279,13 +280,17 @@ fn merge_target_partition_columns(plan: &LogicalPlan) -> Result<Option<Vec<Strin
     Ok(partition_columns)
 }
 
-pub(super) fn row_tracking_columns(plan: &LogicalPlan) -> Result<Option<(String, String)>> {
+pub(super) fn row_tracking_columns(
+    plan: &LogicalPlan,
+    write_fields: &[FieldRef],
+) -> Result<Option<(String, String)>> {
     let mut columns = None;
     plan.apply(|node| {
         if let LogicalPlan::TableScan(scan) = node
             && let Some(source) = scan.source.downcast_ref::<DeltaTableSource>()
         {
-            columns = RowTrackingScanColumns::rewrite_columns(source.snapshot())?;
+            columns =
+                RowTrackingScanColumns::rewrite_columns_for_write(source.snapshot(), write_fields)?;
             return Ok(TreeNodeRecursion::Stop);
         }
         Ok(TreeNodeRecursion::Continue)

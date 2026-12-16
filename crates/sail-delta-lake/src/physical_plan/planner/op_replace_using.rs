@@ -120,7 +120,8 @@ pub(crate) async fn build_replace_using_plan(
         Some(operation),
         change_data,
     )?;
-    let tracking = RowTrackingScanColumns::rewrite_columns(snapshot)?;
+    let tracking =
+        RowTrackingScanColumns::rewrite_columns_for_write(snapshot, input_schema.fields())?;
     let mut scan_config = DeltaScanConfig {
         file_column_name: Some(PATH_COLUMN.to_string()),
         ..Default::default()
