@@ -1565,11 +1565,7 @@ impl IcebergCommitExec {
                         Self::publish_filesystem_metadata_location(
                             &context,
                             catalog_table,
-                            if snapshot_update_kind == SnapshotUpdateKind::RewriteDataFiles {
-                                catalog_recorded_metadata_location.as_deref()
-                            } else {
-                                planned_metadata_location.as_deref()
-                            },
+                            planned_metadata_location.as_deref(),
                             metadata_location,
                         )
                         .await

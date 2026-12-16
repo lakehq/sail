@@ -643,7 +643,7 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
         ))
     };
 
-    let commit = |value: i64| {
+    let commit = |value: i64, kind: SnapshotUpdateKind| {
         let session = &session;
         let lakehouse_table = &lakehouse_table;
         let f = &f;
@@ -664,8 +664,13 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
                 ],
             )?;
             let input = MemorySourceConfig::try_new_exec(&[vec![actions]], schema, None)?;
-            IcebergCommitExec::new(input, f.url.clone(), None, SnapshotUpdateKind::FastAppend)
-                .execute(0, session.task_ctx())?
+            let mut exec = IcebergCommitExec::new(input, f.url.clone(), None, kind);
+            if kind == SnapshotUpdateKind::RewriteDataFiles {
+                exec = exec.with_removed_data_file_paths(vec![
+                    "memory:///table/data/old-0.parquet".into(),
+                ]);
+            }
+            exec.execute(0, session.task_ctx())?
                 .try_collect::<Vec<_>>()
                 .await?;
             TestResult::Ok(())
@@ -688,7 +693,7 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
                 )
                 .await?;
         }
-        commit(value).await?;
+        commit(value, SnapshotUpdateKind::FastAppend).await?;
 
         let latest = find_latest_metadata_file(&f.context.base, &f.url).await?;
         assert_eq!(metadata_file_version_from_path(&latest), Some(committed));
@@ -703,20 +708,22 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
     // one under the same name, or that no longer records a location although the write was
     // planned with one, is left unchanged and the commit state is unknown.
     let other = "file:///other/metadata/v1.metadata.json".to_string();
-    let replacements = [
-        AlterTableOptions::SetTableProperties {
-            properties: vec![("metadata-location".into(), other.clone())],
-        },
-        AlterTableOptions::UnsetTableProperties {
-            keys: vec!["metadata-location".into()],
-            if_exists: false,
-        },
-    ];
-    for (value, (replacement, expected)) in
-        (3..).zip(replacements.into_iter().zip([Some(other), None]))
-    {
+    for (value, kind, expected) in [
+        (3, SnapshotUpdateKind::FastAppend, Some(other.clone())),
+        (4, SnapshotUpdateKind::RewriteDataFiles, Some(other)),
+        (5, SnapshotUpdateKind::FastAppend, None),
+    ] {
+        let replacement = match &expected {
+            Some(location) => AlterTableOptions::SetTableProperties {
+                properties: vec![("metadata-location".into(), location.clone())],
+            },
+            None => AlterTableOptions::UnsetTableProperties {
+                keys: vec!["metadata-location".into()],
+                if_exists: false,
+            },
+        };
         provider.alter_table(&namespace, "t", replacement).await?;
-        let error = commit(value)
+        let error = commit(value, kind)
             .await
             .err()
             .ok_or("commit into a replaced entry")?;
