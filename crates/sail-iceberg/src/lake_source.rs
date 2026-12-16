@@ -189,6 +189,7 @@ impl DataSource for IcebergLakeSource {
                     target_file_size: None,
                     preserve_input_partitions: false,
                     rewrite_lineage: false,
+                    rewrite_sort: None,
                 },
             )?),
         }))
@@ -755,6 +756,7 @@ pub struct IcebergWriteNodeOptions {
     pub preserve_input_partitions: bool,
     /// Carry reserved lineage columns physically, excluding them from schema evolution.
     pub rewrite_lineage: bool,
+    pub(crate) rewrite_sort: Option<crate::procedure::RewriteSort>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1087,6 +1089,7 @@ pub(crate) async fn plan_iceberg_write(
         target_file_size,
         preserve_input_partitions,
         rewrite_lineage,
+        rewrite_sort,
     } = node.options().clone();
 
     let replacement = match &mode {
@@ -1458,6 +1461,7 @@ pub(crate) async fn plan_iceberg_write(
         writer_input_schema.as_ref(),
     )?;
     write_context.rewrite_lineage = rewrite_lineage;
+    write_context.rewrite_sort = rewrite_sort;
     if replacement.is_none()
         && matches!(
             mode,
@@ -2165,6 +2169,7 @@ mod tests {
                         target_file_size: None,
                         preserve_input_partitions: false,
                         rewrite_lineage: false,
+                        rewrite_sort: None,
                     },
                 )?;
                 let expected = if defer_commit {

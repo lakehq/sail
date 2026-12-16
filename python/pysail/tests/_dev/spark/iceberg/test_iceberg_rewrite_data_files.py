@@ -952,3 +952,154 @@ def test_rewrite_data_files_options_delete_thresholds_group_limits_and_sequence(
             spark.sql(f"CALL system.rewrite_data_files('{table}', options => map('output-spec-id', '99'))").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# Physical order checked with Spark 4.1.4 and Iceberg 1.12.0, including negative and null Z-order inputs.
+@pytest.mark.parametrize(
+    ("version", "order", "expected", "sort_id"),
+    [
+        (2, "sort_order => 'x DESC, y ASC NULLS LAST'", [3, 11, 8, 1, 7, 4, 2, 12, 10, 9, 5], 1),
+        (3, "strategy => 'SORT'", [11, 5, 9, 12, 3, 2, 7, 10, 4, 1, 8], 2),
+        (3, "strategy => 'sort', sort_order => '`x` DESC NULLS FIRST, y'", [5, 11, 3, 8, 1, 7, 4, 2, 12, 10, 9], 0),
+        (3, "sort_order => 'zorder(p, X, y)'", [5, 10, 9, 11, 4, 2, 1, 7, 12, 8, 3], 0),
+        (2, "strategy => 'sort', sort_order => 'zorder(s, y)'", [11, 4, 5, 8, 1, 7, 2, 12, 3, 9, 10], 0),
+    ],
+)
+def test_rewrite_sort_filtered_files_with_deletes(spark, tmp_path, version, order, expected, sort_id):
+    table = "rewrite_sorted"
+    location = escape_sql_string_literal(str(tmp_path))
+    spark.sql(f"""CREATE TABLE {table} (id INT, x INT, y INT, s STRING, p INT) USING iceberg PARTITIONED BY (p)
+        LOCATION '{location}' TBLPROPERTIES ('format-version'='{version}', 'write.delete.mode'='merge-on-read')""")
+    try:
+        spark.sql(f"""INSERT INTO {table} SELECT /*+ COALESCE(1) */ * FROM VALUES
+            (1,1,0,'aa',1), (2,0,1,'c',1), (3,3,2,'f',1), (4,0,0,NULL,1), (5,NULL,3,'0',1), (6,2,1,'d',1)""")
+        spark.sql(f"""INSERT INTO {table} SELECT /*+ COALESCE(1) */ * FROM VALUES
+            (7,1,1,'b',1), (8,2,0,'a',1), (9,-1,2,'g',1), (10,-1,0,'h',1), (11,3,NULL,'z',1), (12,0,2,'e',1)""")
+        spark.sql(f"INSERT INTO {table} VALUES (13,0,0,'i',2)")
+        spark.sql(f"DELETE FROM {table} WHERE id=6")
+        spark.sql(f"ALTER TABLE {table} WRITE ORDERED BY x DESC, y ASC NULLS LAST")
+        spark.sql(f"ALTER TABLE {table} WRITE ORDERED BY y DESC NULLS FIRST, x")
+        old_files = _data_entries(tmp_path)
+        untouched = {name for name, entry in old_files.items() if entry.data_file.partition[0] == 2}
+        before = _find_latest_metadata(tmp_path)
+        rows = spark.table(table).orderBy("id").collect()
+        lineage = _current_row_lineage(tmp_path) if version == FORMAT_VERSION_WITH_ROW_LINEAGE else None
+        removed = _removed_delete_count(_delete_files(tmp_path), old_files.keys() - untouched)
+
+        # Both selected files contain x=0. The rewrite must retain their other live rows too.
+        result = spark.sql(
+            f"CALL system.rewrite_data_files('{table}', {order}, where => 'p=1 AND x=0', options => map('rewrite-all','true'))"
+        ).first()
+        after = _assert_rewrite_commit(tmp_path, before, old_files, result, removed)
+        assert (result.rewritten_data_files_count, result.added_data_files_count) == (2, 1)
+        assert after["sort-orders"] == before["sort-orders"]
+        assert after["default-sort-order-id"] == before["default-sort-order-id"]
+        files = _data_entries(tmp_path)
+        assert files.keys() & old_files.keys() == untouched
+        (new_file,) = files.keys() - untouched
+        assert files[new_file].data_file.sort_order_id == sort_id
+        physical = pq.ParquetFile(_local_file_path(new_file)).read().to_pylist()
+        assert [r["id"] for r in physical] == expected
+        assert spark.table(table).orderBy("id").collect() == rows
+        if lineage is not None:
+            assert _current_row_lineage(tmp_path) == lineage
+            assert _current_deletion_vectors(tmp_path) == {}
+            for row in physical:
+                assert (row["_row_id"], row["_last_updated_sequence_number"]) == lineage[row["id"]]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("order", ["x DESC, y", "zorder(x, y)"])
+def test_rewrite_sort_file_boundaries(spark, tmp_path, order):
+    table = "rewrite_sort_boundaries"
+    spark.sql(
+        f"CREATE TABLE {table} (x BIGINT, y BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+    )
+    try:
+        # Repeated x values and interleaved keys cross both input batch and output file boundaries.
+        spark.sql(f"INSERT INTO {table} SELECT id % 128, id DIV 128 FROM range(16384)")
+        result = spark.sql(f"""CALL system.rewrite_data_files('{table}', 'sort', '{order}',
+            options => map('rewrite-all','true','target-file-size-bytes','1024'))""").first()
+        assert result.added_data_files_count > 1
+        files = []
+        for path, entry in _data_entries(tmp_path).items():
+            data = pq.ParquetFile(_local_file_path(path)).read().to_pydict()
+            pairs = list(zip(data["x"], data["y"], strict=True))
+            assert len(pairs) == entry.data_file.record_count
+            files.append(pairs)
+        assert len(files) == result.added_data_files_count
+
+        def key(pair):
+            x, y = pair
+            if order.startswith("zorder"):
+                return "".join(a + b for a, b in zip(f"{x:07b}", f"{y:07b}", strict=True))
+            return -x, y
+
+        actual = [pair for file in sorted(files, key=lambda f: key(f[0])) for pair in file]
+        assert actual == sorted(((i % 128, i // 128) for i in range(16384)), key=key)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rewrite_invalid_sort_keeps_table_unchanged(spark, tmp_path):
+    table = "rewrite_invalid_sort"
+    spark.sql(f"""CREATE TABLE {table} (id INT, p INT, amount DECIMAL(9,2)) USING iceberg PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'""")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1,1,3.25)")
+        before = _find_latest_metadata(tmp_path)
+        paths = set(tmp_path.rglob("*"))
+        for args, error in [
+            ("strategy => 'sort'", "Cannot sort data without a valid sort order"),
+            ("strategy => 'zorder'", "unsupported strategy"),
+            ("strategy => 'binpack', sort_order => 'id'", "Cannot set rewrite mode"),
+            ("sort_order => 'id DESC NULLS NONE'", "Unable to parse sortOrder"),
+            ("sort_order => 'ID'", "Cannot find field"),
+            ("sort_order => 'id, zorder(p)'", "Cannot mix"),
+            ("sort_order => 'zorder(p)'", "identity partition columns"),
+            ("sort_order => 'zorder(missing)'", "Cannot find column"),
+            ("sort_order => 'zorder(amount)'", "Unsupported Iceberg ZOrder type"),
+            ("sort_order => 'zorder(id)', options => map('var-length-contribution','0')", "must be positive"),
+        ]:
+            with pytest.raises(Exception, match=error):
+                spark.sql(f"CALL system.rewrite_data_files('{table}', {args})").collect()
+        previous = spark.conf.get("spark.sql.caseSensitive")
+        try:
+            spark.conf.set("spark.sql.caseSensitive", "true")
+            with pytest.raises(Exception, match="Cannot find column 'ID'"):
+                spark.sql(f"CALL system.rewrite_data_files('{table}', sort_order => 'zorder(ID)')").collect()
+        finally:
+            spark.conf.set("spark.sql.caseSensitive", previous)
+        assert _find_latest_metadata(tmp_path) == before
+        assert set(tmp_path.rglob("*")) == paths
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rewrite_sort_transforms_and_zorder_types(spark, tmp_path):
+    table = "rewrite_sort_types"
+    spark.sql(f"""CREATE TABLE {table} (id INT, raw BINARY, v STRING, x DOUBLE, flag BOOLEAN, d DATE) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'""")
+    try:
+        spark.sql(f"""INSERT INTO {table} VALUES
+            (1, X'ff', 'x', 1.5, false, DATE '2024-01-01'),
+            (2, NULL, 'a', -3.5, true, DATE '2021-01-01'),
+            (3, X'0000', 'éä', NULL, false, DATE '1960-01-01'),
+            (4, X'00ff', NULL, 0.5, true, DATE '2022-01-01'),
+            (5, X'fefefe', 'a', 0.0, true, DATE '1970-01-02'),
+            (6, X'0001', 'a', -1.0, NULL, DATE '1970-01-01')""")
+        # Spark 4.1.4 + Iceberg 1.12.0. Z-order uses zero-filled nulls and interleaves the bytes of each input.
+        for order, options, ids in [
+            ("zorder(raw, v)", ",'var-length-contribution','2','max-output-size','4'", [4, 2, 6, 3, 5, 1]),
+            ("zorder(x, flag, d)", "", [3, 6, 2, 1, 5, 4]),
+            ("years(d) DESC, truncate(2, id), id", "", [1, 4, 2, 5, 6, 3]),
+            ("zorder(id), zorder(v)", "", [4, 2, 5, 6, 1, 3]),
+        ]:
+            spark.sql(
+                f"CALL system.rewrite_data_files('{table}', sort_order => '{order}', options => map('rewrite-all','true'{options}))"
+            ).collect()
+            (file,) = _data_entries(tmp_path)
+            assert pq.ParquetFile(_local_file_path(file)).read()["id"].to_pylist() == ids
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -334,7 +334,7 @@ use sail_iceberg::physical_plan::{
     IcebergEqualityDeleteWriterExec, IcebergFileTasksExec, IcebergManifestScanExec,
     IcebergMergeMetadataExec, IcebergMetadataRelationExec, IcebergMetadataScanExec,
     IcebergPartitionTransformExpr, IcebergProcedureExec, IcebergRewriteExec,
-    IcebergScanByDataFilesExec, IcebergWriterExec,
+    IcebergScanByDataFilesExec, IcebergWriterExec, IcebergZOrderExpr,
 };
 use sail_iceberg::spec::Transform as IcebergTransform;
 use sail_iceberg::{IcebergWriteContext, IcebergWriterExecOptions, SnapshotUpdateKind};
@@ -6145,6 +6145,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 })?;
                 Ok(Arc::new(LambdaVariable::new(index, field)))
             }
+            ExprKind::IcebergZorder(node) => Ok(Arc::new(IcebergZOrderExpr::try_new(
+                inputs.to_vec(),
+                node.var_length,
+                node.max_output_size,
+            )?)),
             ExprKind::IcebergPartitionTransform(node) => {
                 if inputs.len() != 1 {
                     return plan_err!(
@@ -6247,6 +6252,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })?;
             let field = try_encode_field_ref(var.field())?;
             ExprKind::LambdaVariable(LambdaVariableExprNode { index, field })
+        } else if let Some(expr) = node.downcast_ref::<IcebergZOrderExpr>() {
+            ExprKind::IcebergZorder(r#gen::IcebergZOrderExprNode {
+                var_length: expr.var_length(),
+                max_output_size: expr.max_output_size(),
+            })
         } else if let Some(transform) = node.downcast_ref::<IcebergPartitionTransformExpr>() {
             if transform.transform() == IcebergTransform::Unknown {
                 return plan_err!("cannot encode unknown Iceberg partition transform");

@@ -16,7 +16,7 @@ use super::types::{PrimitiveType, Type};
 
 /// Transform is used to transform predicates to partition predicates,
 /// in addition to transforming data values.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Hash, Clone, Copy)]
 pub enum Transform {
     /// Source value, unmodified
     Identity,

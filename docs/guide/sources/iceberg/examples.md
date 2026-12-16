@@ -268,7 +268,20 @@ CALL system.rewrite_data_files(
 );
 ```
 
-`rewrite_data_files` performs main-branch binpack compaction. To preview orphan files eligible for deletion, run:
+By default, `rewrite_data_files` compacts Parquet files on the main branch using binpack. Use `strategy => 'sort'` to apply the table's default sort order, or specify `sort_order` for this rewrite. Each file group is sorted independently. The `where` predicate selects files that may contain matching rows. The rewrite keeps all live rows in those files.
+
+```sql
+CALL system.rewrite_data_files(
+  table => 'users',
+  sort_order => 'name ASC NULLS LAST, id DESC',
+  where => 'id >= 3',
+  options => map('rewrite-all', 'true')
+);
+```
+
+To cluster rows by both columns using Z-order, replace the sort expression with `sort_order => 'zorder(name, id)'`. A custom order leaves the table's default sort order unchanged.
+
+Preview orphan files eligible for deletion with a dry run.
 
 ```sql
 CALL system.remove_orphan_files(table => 'users', dry_run => true);

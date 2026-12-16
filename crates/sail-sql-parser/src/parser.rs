@@ -8,9 +8,9 @@ use chumsky::recursive::recursive;
 use chumsky::{IterParser, Parser};
 
 use crate::ast::data_type::DataType;
-use crate::ast::expression::{Expr, IntervalLiteral};
+use crate::ast::expression::{Expr, IntervalLiteral, OrderByExpr};
 use crate::ast::identifier::{Ident, ObjectName, QualifiedWildcard};
-use crate::ast::operator::Semicolon;
+use crate::ast::operator::{Comma, Semicolon};
 use crate::ast::query::{NamedExpr, Query, TableWithJoins};
 use crate::ast::statement::Statement;
 use crate::options::ParserOptions;
@@ -130,6 +130,21 @@ where
     NamedExpr::parser((expression(options), ident), options)
 }
 
+fn sort_order<'a, I, E>(
+    options: &'a ParserOptions,
+) -> impl Parser<'a, I, Vec<OrderByExpr>, E> + Clone
+where
+    I: Input<'a, Token = Token<'a>> + ValueInput<'a>,
+    I::Span: Into<TokenSpan> + Clone,
+    E: ParserExtra<'a, I> + 'a,
+    E::Error: LabelError<'a, I, TokenLabel>,
+{
+    OrderByExpr::parser(expression(options), options)
+        .separated_by(Comma::parser((), options))
+        .at_least(1)
+        .collect()
+}
+
 fn interval_literal<'a, I, E>(
     options: &'a ParserOptions,
 ) -> impl Parser<'a, I, IntervalLiteral, E> + Clone
@@ -191,6 +206,7 @@ define_sub_parser!(
     qualified_wildcard,
 );
 define_sub_parser!(create_expression_parser, Expr, expression);
+define_sub_parser!(create_sort_order_parser, Vec<OrderByExpr>, sort_order);
 define_sub_parser!(create_named_expression_parser, NamedExpr, named_expression);
 define_sub_parser!(
     create_interval_literal_parser,

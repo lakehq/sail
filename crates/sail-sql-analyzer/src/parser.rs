@@ -14,12 +14,12 @@ use sail_sql_parser::options::ParserOptions;
 use sail_sql_parser::parser::{
     create_data_type_parser, create_expression_parser, create_interval_literal_parser,
     create_named_expression_parser, create_object_name_parser, create_parser,
-    create_qualified_wildcard_parser,
+    create_qualified_wildcard_parser, create_sort_order_parser,
 };
 use sail_sql_parser::token::{Punctuation, Token};
 
 use crate::error::{SqlError, SqlResult};
-use crate::expression::from_ast_expression;
+use crate::expression::{from_ast_expression, from_ast_order_by};
 use crate::literal::datetime::{
     DateValue, TimeValue, TimestampValue, create_date_parser, create_time_parser,
     create_timestamp_parser,
@@ -127,6 +127,13 @@ pub fn parse_object_name(s: &str) -> SqlResult<ObjectName> {
 
 pub fn parse_qualified_wildcard(s: &str) -> SqlResult<QualifiedWildcard> {
     parse!(s, create_qualified_wildcard_parser)
+}
+
+pub fn parse_sort_order(s: &str) -> SqlResult<Vec<spec::SortOrder>> {
+    parse!(s, create_sort_order_parser)?
+        .into_iter()
+        .map(from_ast_order_by)
+        .collect()
 }
 
 pub fn parse_named_expression(s: &str) -> SqlResult<NamedExpr> {
