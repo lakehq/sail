@@ -6679,6 +6679,7 @@ impl RemoteExecutionCodec {
                 .transpose()?
                 .unwrap_or_default(),
             reads_target_table: context.reads_target_table,
+            rearrange_only: context.rearrange_only,
         })
     }
 
@@ -6711,6 +6712,7 @@ impl RemoteExecutionCodec {
                 })
                 .transpose()?,
             reads_target_table: context.reads_target_table,
+            rearrange_only: context.rearrange_only,
         })
     }
 
@@ -8091,6 +8093,7 @@ mod tests {
                 identity_columns_to_track: vec!["positive".into()],
                 identity_writer_partitions: Some(19),
                 reads_target_table,
+                rearrange_only: !reads_target_table,
                 ..Default::default()
             };
             let decoded = codec.try_decode_delta_commit_context(
@@ -8102,6 +8105,7 @@ mod tests {
             );
             assert_eq!(decoded.identity_writer_partitions, Some(19));
             assert_eq!(decoded.reads_target_table, reads_target_table);
+            assert_eq!(decoded.rearrange_only, commit.rearrange_only);
         }
         Ok(())
     }

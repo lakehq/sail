@@ -42,7 +42,9 @@ pub use crate::transaction::conflict_checker::CommitReadScope;
 pub(crate) use crate::transaction::conflict_checker::{
     PreparedConflictChecker, WinningCommitSummary, effective_isolation_level,
 };
-pub(crate) use crate::transaction::partition_predicate::extract_add_partition_key;
+pub(crate) use crate::transaction::partition_predicate::{
+    extract_add_partition_key, is_partition_predicate,
+};
 
 pub(crate) mod clustering;
 mod conflict_checker;
@@ -662,6 +664,17 @@ impl CommitData {
         // Merge base info + app metadata (app metadata wins on conflicts).
         let mut merged_info = commit_info.info.clone();
         merged_info.extend(app_metadata.clone());
+        if matches!(
+            operation,
+            DeltaOperation::Write { .. } | DeltaOperation::DynamicPartitionOverwrite { .. }
+        ) {
+            let data_change = actions.iter().any(|action| match action {
+                CommitAction::Add(add) => add.data_change,
+                CommitAction::Remove(remove) => remove.data_change,
+                _ => false,
+            });
+            merged_info.insert("dataChange".to_string(), Value::Bool(data_change));
+        }
         if Self::actions_enable_catalog_managed(&actions) {
             merged_info
                 .entry("txnId".to_string())

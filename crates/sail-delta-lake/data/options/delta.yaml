@@ -483,8 +483,12 @@
 
 - key: data_change
   description: |
-    Set to `false` to indicate that the write operation only rearranges data.
-  supported: false
+    Set to `false` to indicate that the write only rearranges existing data.
+    These file actions are excluded from the change data feed.
+  default:
+    value: "true"
+    parser: crate::options::parsers::parse_bool
+  supported: true
   rust_type: bool
   scopes:
     - write

@@ -1019,6 +1019,18 @@ impl ExecutionPlan for DeltaCommitExec {
                 )?;
             }
 
+            // Dynamic partition overwrites generate their removes here, after the writers finish.
+            if commit_context.rearrange_only {
+                for action in &mut final_actions {
+                    match action {
+                        CommitAction::Add(add) => add.data_change = false,
+                        CommitAction::Remove(remove) => remove.data_change = false,
+                        CommitAction::Txn(_) => {}
+                        _ => return internal_err!("Unexpected action in a dataChange=false write"),
+                    }
+                }
+            }
+
             crate::table::ensure_not_upgrading_to_catalog_managed(
                 reference.as_deref(),
                 &final_actions,

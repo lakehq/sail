@@ -160,6 +160,12 @@ async fn build_overwrite_if_plan(
         .to_dfschema()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let condition_expr = condition.expr.clone();
+    let partition_only = !predicate_requires_stats(&condition_expr, &partition_columns);
+    if !ctx.options().data_change && !partition_only {
+        return datafusion::common::plan_err!(
+            "[DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET] 'replaceWhere' cannot be used with data filters when 'dataChange' is set to false"
+        );
+    }
     let physical_condition = ctx
         .session()
         .create_physical_expr(condition_expr.clone().is_not_true(), &table_df_schema)?;
@@ -176,8 +182,9 @@ async fn build_overwrite_if_plan(
     .await?;
 
     let input_schema = input.schema();
-    let single_stream_cdf = crate::change_data_feed::enabled(snapshot_state.metadata())
-        && !ctx.config().identity_columns_to_track.is_empty();
+    let write_cdf =
+        ctx.options().data_change && crate::change_data_feed::enabled(snapshot_state.metadata());
+    let single_stream_cdf = write_cdf && !ctx.config().identity_columns_to_track.is_empty();
     let operation_override = Some(DeltaOperation::Write {
         mode: SaveMode::Overwrite,
         partition_by: if ctx.partition_columns().is_empty() {
@@ -249,9 +256,7 @@ async fn build_overwrite_if_plan(
     };
     let union_plan = prepare_delta_writer_input(union_plan, ctx.partition_columns(), sort_order)?;
 
-    let change_data_writer = if crate::change_data_feed::enabled(snapshot_state.metadata())
-        && !single_stream_cdf
-    {
+    let change_data_writer = if write_cdf && !single_stream_cdf {
         let deleted = build_old_data_plan(
             ctx,
             condition_expr.clone(),
@@ -293,7 +298,6 @@ async fn build_overwrite_if_plan(
         write_context.clone(),
     )?);
 
-    let partition_only = !predicate_requires_stats(&condition_expr, &partition_columns);
     let log_replay_options = LogReplayOptions {
         // `DeltaRemoveActionsExec` decodes Add.stats to report numTouchedRows, including
         // for partition-only overwrites where data-skipping itself does not need stats_json.

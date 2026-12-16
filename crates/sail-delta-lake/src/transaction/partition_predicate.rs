@@ -149,6 +149,16 @@ fn has_unprunable_sql_constructs(sql: &str) -> bool {
     false
 }
 
+/// Check the complete expression, including every conjunct.
+pub(crate) fn is_partition_predicate(snapshot: &DeltaSnapshot, sql: &str) -> bool {
+    parse_simple_sql_expr(
+        sql,
+        snapshot.metadata().partition_columns(),
+        snapshot.schema(),
+    )
+    .is_some()
+}
+
 pub(crate) fn extract_partition_predicate(
     snapshot: &DeltaSnapshot,
     predicate_sql: &str,

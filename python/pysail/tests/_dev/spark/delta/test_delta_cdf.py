@@ -2,6 +2,7 @@
 
 import json
 import os
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from urllib.parse import unquote
 
@@ -9,6 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 from pyspark.sql.types import LongType, StringType, TimestampType
 
+from pysail.testing._dev.spark.utils.jvm import classic_spark_mode
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 
@@ -267,6 +269,126 @@ def test_cdf_noop_rewrite_and_replace_where(spark, tmp_path):
         (9, "replacement"),
         (None, "null"),
     }
+
+
+# Spark 4.3 / Delta 4.5 allows schema options on a rearrangement if metadata is unchanged.
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"dataChange": "FaLsE", "mergeSchema": "true"}, id="full"),
+        pytest.param({"data_change": "false", "replaceWhere": "p = 1"}, id="partition"),
+        pytest.param({"dataChange": "false", "partitionOverwriteMode": "dynamic"}, id="dynamic"),
+    ],
+)
+def test_cdf_layout_rewrite(spark, tmp_path, options):
+    path = tmp_path / "layout"
+    rows = [(1, 1), (1, 1), (2, 1), (3, 2)]
+    spark.createDataFrame(rows, "id LONG, p INT").write.format("delta").partitionBy("p").option(
+        "delta.enableChangeDataFeed", "true"
+    ).save(str(path))
+    original = [a["add"] for a in _actions(path, 0) if "add" in a]
+    assert original
+    assert all(a["dataChange"] is True for a in original)
+
+    def changes():
+        return _feed(spark, path).select("id", "p", "_change_type", "_commit_version").orderBy("id").collect()
+
+    initial = [(*row, "insert", 0) for row in rows]
+    assert changes() == initial
+    source = spark.read.format("delta").load(str(path))
+    partial = "replaceWhere" in options or "partitionOverwriteMode" in options
+    if partial:
+        source = source.where("p = 1")
+    source.coalesce(1).write.format("delta").mode("overwrite").options(**options).save(str(path))
+
+    actions = _actions(path, 1)
+    assert {key for action in actions for key in action} == {"commitInfo", "add", "remove"}
+    assert all(action[key]["dataChange"] is False for action in actions for key in action)
+    adds = [a["add"] for a in actions if "add" in a]
+    removed = {a["remove"]["path"] for a in actions if "remove" in a}
+    assert removed == {a["path"] for a in original if not partial or a["partitionValues"]["p"] == "1"}
+    assert removed.isdisjoint(a["path"] for a in adds)
+    rewritten = []
+    for add in adds:
+        file = path / unquote(add["path"])
+        assert file.stat().st_size == add["size"]
+        ids = pq.ParquetFile(file).read(columns=["id"]).column("id").to_pylist()
+        rewritten.extend((i, int(add["partitionValues"]["p"])) for i in ids)
+    assert sorted(rewritten) == [row for row in rows if not partial or row[1] == 1]
+    assert not (path / "_change_data").exists()
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == rows
+    assert _feed(spark, path, 1, 1).collect() == []
+    assert changes() == initial
+
+    spark.createDataFrame([(4, 2)], "id LONG, p INT").write.format("delta").mode("append").option(
+        "dataChange", "true"
+    ).save(str(path))
+    assert changes() == [*initial, (4, 2, "insert", 2)]
+
+
+def test_cdf_layout_rewrite_rejects_incompatible_options(spark, tmp_path):
+    path = tmp_path / "invalid"
+    source = spark.sql("SELECT 1 AS id, 2 AS p")
+    with pytest.raises(Exception, match="DELTA_DATA_CHANGE_FALSE"):
+        source.write.format("delta").option("dataChange", "false").save(str(path))
+    with pytest.raises(Exception, match="DELTA_DATA_CHANGE_FALSE"):
+        source.write.format("delta").options(dataChange=False, path=str(path)).saveAsTable("invalid_layout_create")
+    assert not spark.catalog.tableExists("invalid_layout_create")
+    assert not path.exists()
+
+    source.write.format("delta").partitionBy("p").option("delta.enableChangeDataFeed", "true").save(str(path))
+    before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+    changed = source.selectExpr("*", "id + 1 AS extra")
+    for frame, options, error in [
+        (source, {"dataChange": "1"}, "invalid option"),
+        (source, {"replaceWhere": "p = 2 AND id = 1"}, "DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"),
+        (source, {"replaceOn": "target.id = source.id"}, "DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS"),
+        (changed, {"mergeSchema": "true"}, "DELTA_DATA_CHANGE_FALSE"),
+        (changed, {"overwriteSchema": "true"}, "DELTA_DATA_CHANGE_FALSE"),
+        (source, {"overwriteSchema": "true"}, "DELTA_DATA_CHANGE_FALSE"),
+    ]:
+        with pytest.raises(Exception, match=error):
+            frame.write.format("delta").mode("overwrite").options(**{"dataChange": "false", **options}).save(str(path))
+        assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
+
+
+def test_cdf_layout_rewrite_append_only(spark, tmp_path):
+    path = tmp_path / "append_only"
+    source = spark.sql("SELECT 1 AS id, 2 AS p")
+    source.write.format("delta").partitionBy("p").options(
+        **{"delta.appendOnly": "true", "delta.enableChangeDataFeed": "true"}
+    ).save(str(path))
+    with pytest.raises(Exception, match="append-only"):
+        source.write.format("delta").mode("overwrite").option("dataChange", False).save(str(path))
+    with pytest.raises(Exception, match="DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"):
+        source.write.format("delta").mode("append").options(dataChange=False, replaceWhere="id = 1").save(str(path))
+
+    # Like Delta Spark, the writer trusts the caller's declaration on an append.
+    source.write.format("delta").mode("append").options(dataChange=False, replaceWhere="p = 2").save(str(path))
+    adds = [a["add"] for a in _actions(path, 1) if "add" in a]
+    assert adds
+    assert all(a["dataChange"] is False for a in adds)
+    assert _feed(spark, path, 1, 1).collect() == []
+    assert spark.read.format("delta").load(str(path)).collect() == [(1, 2), (1, 2)]
+
+
+@pytest.mark.integration
+def test_cdf_layout_rewrite_delta_spark(spark, delta_jvm_spark, tmp_path):
+    path = tmp_path / "layout_interop"
+    with classic_spark_mode():
+        delta_jvm_spark.range(4).write.format("delta").option("delta.enableChangeDataFeed", "true").save(str(path))
+    for writer, reader in [(spark, delta_jvm_spark), (delta_jvm_spark, spark)]:
+        with classic_spark_mode() if writer is delta_jvm_spark else nullcontext():
+            source = writer.read.format("delta").load(str(path))
+            source.coalesce(1).write.format("delta").mode("overwrite").options(
+                dataChange=False, overwriteSchema=True
+            ).save(str(path))
+        with classic_spark_mode() if reader is delta_jvm_spark else nullcontext():
+            assert reader.read.format("delta").load(str(path)).orderBy("id").collect() == [(i,) for i in range(4)]
+            assert _feed(reader, path, 1).collect() == []
+            assert _feed(reader, path).select("id", "_change_type", "_commit_version").orderBy("id").collect() == [
+                (i, "insert", 0) for i in range(4)
+            ]
 
 
 def test_cdf_enable_disable_and_range_validation(spark, tmp_path):

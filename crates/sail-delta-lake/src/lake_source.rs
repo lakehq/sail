@@ -939,9 +939,10 @@ pub(crate) async fn plan_delta_write(
         .as_deref()
         .and_then(|table| table.delta_create.as_ref())
         .map(|delta| &delta.required_properties);
+    let has_replace_on = find_write_option(&options, "replaceOn").is_some();
     let (options, mut option_table_properties, mut explicit_table_properties) =
         split_delta_write_option_layers(options, required_properties)?;
-    let delta_options = DeltaWriteOptions::resolve(ctx, options)?;
+    let mut delta_options = DeltaWriteOptions::resolve(ctx, options)?;
     if is_table_replace {
         reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
     }
@@ -1214,6 +1215,44 @@ pub(crate) async fn plan_delta_write(
     if let Some(error) = deferred_replace_using_error {
         return plan_err!("{error}");
     }
+    if !delta_options.data_change {
+        if has_replace_on || replace_using.is_some() {
+            return plan_err!(
+                "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceOn or replaceUsing with dataChange=false"
+            );
+        }
+        let Some(snapshot) = &table_snapshot else {
+            return plan_err!(
+                "[DELTA_DATA_CHANGE_FALSE] Cannot create a Delta table with dataChange=false"
+            );
+        };
+        if replaces_metadata || !identity_columns_to_track.is_empty() {
+            return plan_err!(
+                "[DELTA_DATA_CHANGE_FALSE] Cannot change table metadata with dataChange=false"
+            );
+        }
+        if snapshot_is_catalog_managed {
+            return plan_err!(
+                "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] DATA_REORGANIZATION is not supported for catalog-managed tables"
+            );
+        }
+        if matches!(mode, PhysicalSinkMode::Append) {
+            // Append ignores overwriteSchema and does not plan an overwrite predicate.
+            // Delta still checks replaceWhere for references to data columns.
+            delta_options.overwrite_schema = None;
+            if let Some(predicate) = &delta_options.replace_where
+                && !crate::transaction::is_partition_predicate(snapshot, predicate)
+            {
+                return plan_err!(
+                    "[DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET] 'replaceWhere' requires a partition predicate with dataChange=false"
+                );
+            }
+        } else {
+            crate::transaction::PROTOCOL
+                .check_append_only(snapshot)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
+    }
     if let Some(snapshot) = &table_snapshot {
         crate::transaction::PROTOCOL
             .can_write_to_protocol(snapshot.protocol())
@@ -1258,6 +1297,27 @@ pub(crate) async fn plan_delta_write(
     } else {
         canonicalize_against_input(requested_partition_columns)?
     };
+
+    // An unchanged overwriteSchema is allowed, but must not emit a metadata action.
+    if !delta_options.data_change
+        && matches!(mode, PhysicalSinkMode::Overwrite)
+        && delta_options.overwrite_schema_enabled()
+        && let Some(snapshot) = &table_snapshot
+    {
+        let input = normalize_delta_schema(&effective_write_schema);
+        let fields = snapshot.schema().fields();
+        if !partition_columns_match(snapshot.metadata().partition_columns(), &partition_by)
+            || fields.len() != input.fields().len()
+            || !fields.iter().zip(input.fields()).all(|(existing, field)| {
+                delta_create_table_fields_match(existing, &nullable_query_field(field), true)
+            })
+        {
+            return plan_err!(
+                "[DELTA_DATA_CHANGE_FALSE] Cannot overwrite the Delta table schema or change the partition schema with dataChange=false"
+            );
+        }
+        delta_options.overwrite_schema = None;
+    }
 
     let existing_partition_columns = table_snapshot
         .as_ref()
