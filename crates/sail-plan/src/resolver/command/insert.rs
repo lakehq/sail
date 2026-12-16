@@ -545,7 +545,8 @@ impl PlanResolver<'_> {
         let original_input_schema = input.schema().inner().clone();
         let by_name = matches!(column_match, WriteColumnMatch::ByName);
         self.validate_replace_using(&mode, &input, &column_match, &info, true, false)?;
-        let input = self.align_replace_using_columns(input, &mode, &column_match, &info, false)?;
+        let input =
+            self.align_replace_using_columns(input, &mode, &column_match, &info, true, false)?;
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
         let input = Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?;
         if by_name
@@ -679,8 +680,14 @@ impl PlanResolver<'_> {
             builder.sql_insert,
             merge_schema,
         )?;
-        let input =
-            self.align_replace_using_columns(input, &mode, &column_match, &info, merge_schema)?;
+        let input = self.align_replace_using_columns(
+            input,
+            &mode,
+            &column_match,
+            &info,
+            builder.sql_insert,
+            merge_schema,
+        )?;
         let info = if merge_schema {
             self.extend_replace_using_schema(&info, input.schema(), &column_match)?
         } else {

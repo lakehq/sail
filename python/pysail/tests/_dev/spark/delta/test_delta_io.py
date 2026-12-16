@@ -1952,6 +1952,59 @@ def test_delta_io_replace_using_incompatible_struct_key_order(spark, tmp_path):
         incoming.write.format("delta").mode("overwrite").option("replaceUsing", "k").save(str(path))
     assert _delta_commits(path) == before
 
+    # Pre-cast types match positionally, but post-cast BY NAME types swap (SMALLINT, TINYINT)
+    # against target (TINYINT, SMALLINT) and must fail at analysis instead of in StructRename.
+    narrow_path = tmp_path / "replace_using_swapped_narrow_struct"
+    narrow_target = f"delta.`{escape_sql_identifier(str(narrow_path))}`"
+    spark.sql(f"CREATE TABLE {narrow_target} (k STRUCT<a: TINYINT, b: SMALLINT>, v INT) USING DELTA")
+    spark.sql(
+        f"INSERT INTO {narrow_target} VALUES "  # noqa: S608
+        "(named_struct('a', CAST(1 AS TINYINT), 'b', CAST(2 AS SMALLINT)), 10), "
+        "(named_struct('a', CAST(2 AS TINYINT), 'b', CAST(1 AS SMALLINT)), 11)"
+    )
+    narrow_before = _delta_commits(narrow_path)
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.BINARY_OP_DIFF_TYPES"):
+        spark.sql(
+            f"INSERT INTO {narrow_target} BY NAME REPLACE USING (k) "
+            "SELECT named_struct('b', CAST(2 AS TINYINT), 'a', CAST(1 AS SMALLINT)) AS k, 99 AS v"
+        )
+    assert _delta_commits(narrow_path) == narrow_before
+    assert spark.read.format("delta").load(str(narrow_path)).select("k.a", "k.b", "v").orderBy("v").collect() == [
+        (1, 2, 10),
+        (2, 1, 11),
+    ]
+
+    # DataFrameWriter save() matches uncast source struct keys positionally, while SQL BY NAME
+    # casts struct fields before positional comparison.
+    cast_path = tmp_path / "replace_using_cast_struct_key"
+    cast_target = f"delta.`{escape_sql_identifier(str(cast_path))}`"
+    spark.sql(f"CREATE TABLE {cast_target} (k STRUCT<a: INT, b: INT>, v INT) USING DELTA")
+    spark.sql(
+        f"INSERT INTO {cast_target} VALUES "  # noqa: S608
+        "(named_struct('a', 1, 'b', 2), 10), (named_struct('a', 2, 'b', 1), 11)"
+    )
+    cast_before = _delta_commits(cast_path)
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.BINARY_OP_DIFF_TYPES"):
+        spark.sql("SELECT named_struct('b', CAST(2 AS SMALLINT), 'a', CAST(1 AS TINYINT)) AS k, 99 AS v").write.format(
+            "delta"
+        ).mode("overwrite").option("replaceUsing", "k").save(str(cast_path))
+    assert _delta_commits(cast_path) == cast_before
+
+    spark.sql(
+        f"INSERT INTO {cast_target} BY NAME REPLACE USING (k) SELECT named_struct('b', 2L, 'a', 1L) AS k, 20 AS v"
+    )
+    assert spark.read.format("delta").load(str(cast_path)).select("k.a", "k.b", "v").orderBy("v").collect() == [
+        (1, 2, 10),
+        (1, 2, 20),
+    ]
+
+    spark.sql("SELECT named_struct('a', CAST(1 AS TINYINT), 'b', CAST(2 AS SMALLINT)) AS k, 30 AS v").write.format(
+        "delta"
+    ).mode("overwrite").option("replaceUsing", "k").save(str(cast_path))
+    assert spark.read.format("delta").load(str(cast_path)).select("k.a", "k.b", "v").orderBy("v").collect() == [
+        (1, 2, 30)
+    ]
+
 
 @pytest.mark.parametrize("by_path", [False, True])
 def test_delta_io_replace_using_sql_source_keys(spark, tmp_path, by_path):
@@ -2597,6 +2650,27 @@ def test_delta_io_replace_using_variant(spark, tmp_path):
     assert spark.sql(f"SELECT k, to_json(v), s.a, to_json(s.v) FROM {cast_var_target}").collect() == [  # noqa: S608
         (1, "42", 5, '"hello"')
     ]
+    # ARRAY<VARIANT> and nested ARRAY<ARRAY<VARIANT>> cast into VARIANT without wrapping storage structs.
+    spark.sql(
+        "SELECT 1 AS k, array(parse_json('1'), parse_json('\"hi\"')) AS v, "
+        "named_struct('p', 6, 'q', array(parse_json('1'), CAST(NULL AS VARIANT))) AS s "
+        "UNION ALL "
+        "SELECT 2 AS k, CAST(NULL AS ARRAY<VARIANT>) AS v, "
+        "named_struct('p', 7, 'q', CAST(NULL AS ARRAY<VARIANT>)) AS s"
+    ).write.mode("overwrite").option("replaceUsing", "k").insertInto(cast_var_target)
+    assert spark.sql(f"SELECT k, to_json(v), s.a, to_json(s.v) FROM {cast_var_target} ORDER BY k").collect() == [  # noqa: S608
+        (1, '[1,"hi"]', 6, "[1,null]"),
+        (2, None, 7, None),
+    ]
+    spark.sql(
+        f"INSERT INTO {cast_var_target} REPLACE USING (k) "
+        "SELECT 2 AS k, array(array(parse_json('1')), CAST(NULL AS ARRAY<VARIANT>)) AS v, "
+        "named_struct('p', 8, 'q', array(array(parse_json('2')))) AS s"
+    )
+    assert spark.sql(f"SELECT k, to_json(v), s.a, to_json(s.v) FROM {cast_var_target} ORDER BY k").collect() == [  # noqa: S608
+        (1, '[1,"hi"]', 6, "[1,null]"),
+        (2, "[[1],null]", 8, "[[2]]"),
+    ]
     with (
         _settings(spark, **{"spark.sql.storeAssignmentPolicy": "STRICT"}),
         pytest.raises(Exception, match="CANNOT_UP_CAST_DATATYPE"),
@@ -2676,6 +2750,31 @@ def test_delta_io_replace_using_variant_rejected(spark, tmp_path):
     )
     with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION"):
         map_fake.write.mode("overwrite").option("replaceUsing", "k").insertInto(target)
+
+    # Unsupported non-primitive / interval / array-of-non-castable sources into VARIANT must reject
+    # at analysis time (including on empty inputs).
+    for invalid_v in [
+        "array(named_struct('a', 1))",
+        "array(named_struct('metadata', X'010000', 'value', X'00'))",
+        "array(map('a', 1))",
+        "array(NULL, NULL)",
+        "INTERVAL '1' DAY",
+    ]:
+        for filter_clause in ["", " WHERE 1 = 0"]:
+            invalid_df = spark.sql(
+                f"SELECT 1 AS k, {invalid_v} AS v, named_struct('a', 1, 'v', parse_json('1')) AS s, "
+                f"array(parse_json('1')) AS arr, map('a', parse_json('1')) AS m{filter_clause}"
+            )
+            with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION"):
+                invalid_df.write.mode("overwrite").option("replaceUsing", "k").insertInto(target)
+
+    nested_invalid_arr = spark.sql(
+        "SELECT 1 AS k, parse_json('1') AS v, "
+        "named_struct('a', 1, 'v', array(named_struct('a', 1))) AS s, "
+        "array(parse_json('1')) AS arr, map('a', parse_json('1')) AS m WHERE 1 = 0"
+    )
+    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION"):
+        nested_invalid_arr.write.mode("overwrite").option("replaceUsing", "k").insertInto(target)
 
     # Scalar into VARIANT on save must reject with DELTA_FAILED_TO_MERGE_FIELDS.
     with pytest.raises(Exception, match="DELTA_FAILED_TO_MERGE_FIELDS"):

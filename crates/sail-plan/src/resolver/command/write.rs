@@ -1941,6 +1941,7 @@ impl PlanResolver<'_> {
             mode,
             &column_match,
             existing,
+            sink_info.sql_insert,
             delta_merge_schema,
         )?;
         let delta_overwrite_schema = is_delta
@@ -2684,6 +2685,7 @@ impl PlanResolver<'_> {
                     field.as_ref(),
                     &WriteColumnMatch::ByName,
                     true,
+                    true,
                     false,
                     None,
                 )?;
@@ -2699,6 +2701,7 @@ impl PlanResolver<'_> {
         mode: &WriteMode,
         column_match: &WriteColumnMatch,
         info: &TableInfo,
+        sql_insert: bool,
         merge_schema: bool,
     ) -> PlanResult<LogicalPlan> {
         let WriteMode::ReplaceUsing { columns, .. } = mode else {
@@ -2733,6 +2736,7 @@ impl PlanResolver<'_> {
                 field.as_ref(),
                 column_match,
                 key,
+                sql_insert,
                 merge_schema,
                 widening.as_deref(),
             )?;

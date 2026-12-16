@@ -407,6 +407,7 @@ impl PlanResolver<'_> {
             mode,
             &WriteColumnMatch::ByName,
             &table_info,
+            info.sql_insert,
             merge_schema,
         )?;
         if merge_schema && !has_column_expressions && !Self::plan_has_default_column_value(&input)?
@@ -1020,7 +1021,7 @@ impl PlanResolver<'_> {
             ))
         };
         if to_variant {
-            if matches!(from, DataType::Struct(_) | DataType::Map(_, _)) {
+            if !can_cast_to_variant(from_field, false) {
                 return Err(invalid("WITHOUT_SUGGESTION"));
             }
             if policy == StoreAssignmentPolicy::Strict {
@@ -1402,6 +1403,52 @@ fn validate_no_duplicate_delta_fields_in_type(data_type: &DataType) -> PlanResul
     }
 }
 
+/// Spark allows casting primitives, top-level NULL, Variant, and arrays of castable
+/// non-VOID types to VARIANT; structs, maps, intervals, durations, and VOID elements are rejected.
+fn can_cast_to_variant(field: &Field, in_list: bool) -> bool {
+    if is_variant_storage_field(field) {
+        return true;
+    }
+    match field.data_type() {
+        DataType::Null => !in_list,
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _)
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Timestamp(_, _)
+        | DataType::Time32(_)
+        | DataType::Time64(_) => true,
+        DataType::List(elem)
+        | DataType::LargeList(elem)
+        | DataType::FixedSizeList(elem, _)
+        | DataType::ListView(elem)
+        | DataType::LargeListView(elem) => can_cast_to_variant(elem, true),
+        DataType::Dictionary(_, value) => {
+            can_cast_to_variant(&Field::new("", value.as_ref().clone(), true), in_list)
+        }
+        _ => false,
+    }
+}
+
 /// Construct the insertion type in source order. DataFusion struct casts
 /// match by name and can discard extra fields, so check arity before casting.
 pub(super) fn replace_using_nested_type(
@@ -1409,6 +1456,7 @@ pub(super) fn replace_using_nested_type(
     source: &Field,
     column_match: &WriteColumnMatch,
     key: bool,
+    cast_keys: bool,
     merge_schema: bool,
     widening: Option<&dyn LakeSource>,
 ) -> PlanResult<DataType> {
@@ -1420,7 +1468,7 @@ pub(super) fn replace_using_nested_type(
         // Keep Variant's storage field order (`value`, `metadata`) so positional
         // struct casts never swap them; downstream by-name alignment handles Variant.
         (true, true) => return Ok(source_type.clone()),
-        (true, false) if matches!(source_type, DataType::Struct(_) | DataType::Map(_, _)) => {
+        (true, false) if !can_cast_to_variant(source, false) => {
             return Err(PlanError::analysis(format!(
                 "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {source_type} to VARIANT for REPLACE USING"
             )));
@@ -1436,7 +1484,8 @@ pub(super) fn replace_using_nested_type(
     }
     let by_name = matches!(column_match, WriteColumnMatch::ByName);
     let child = |t: &Field, s: &Field| -> PlanResult<Arc<Field>> {
-        let data_type = replace_using_nested_type(t, s, column_match, key, merge_schema, widening)?;
+        let data_type =
+            replace_using_nested_type(t, s, column_match, key, cast_keys, merge_schema, widening)?;
         let field = if is_variant_storage_field(t) != is_variant_storage_field(s) {
             t.clone()
                 .with_nullable(s.is_nullable() || t.is_nullable())
@@ -1453,32 +1502,44 @@ pub(super) fn replace_using_nested_type(
                     "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields for REPLACE USING",
                 ));
             }
+            if key && left.len() != right.len() {
+                return Err(PlanError::analysis(
+                    "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot compare struct fields by position",
+                ));
+            }
+            let fields = right
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let t = if by_name {
+                        left.iter()
+                            .find(|t| spark_case_insensitive_name_eq(t.name(), s.name()))
+                    } else {
+                        left.get(i)
+                    };
+                    match t {
+                        Some(t) => child(t, s),
+                        None if merge_schema && !key => Ok(s.clone()),
+                        None => Err(PlanError::analysis(format!(
+                            "[DELTA_METADATA_MISMATCH] Unexpected nested field `{}` for REPLACE USING",
+                            s.name()
+                        ))),
+                    }
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
             if key
-                && (left.len() != right.len()
-                    || (by_name
-                        && left.iter().zip(right).any(|(l, r)| {
-                            !spark_case_insensitive_name_eq(l.name(), r.name())
-                                && !same_delta_positional_type(l.data_type(), r.data_type())
-                        })))
+                && by_name
+                && left.iter().zip(&fields).zip(right).any(|((l, post), pre)| {
+                    !spark_case_insensitive_name_eq(l.name(), post.name())
+                        && (!same_delta_positional_type(l.data_type(), post.data_type())
+                            || (!cast_keys
+                                && !same_delta_positional_type(l.data_type(), pre.data_type())))
+                })
             {
                 return Err(PlanError::analysis(
                     "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot compare struct fields by position",
                 ));
             }
-            let fields = right.iter().enumerate().map(|(i, s)| {
-                let t = if by_name {
-                    left.iter().find(|t| spark_case_insensitive_name_eq(t.name(), s.name()))
-                } else {
-                    left.get(i)
-                };
-                match t {
-                    Some(t) => child(t, s),
-                    None if merge_schema && !key => Ok(s.clone()),
-                    None => Err(PlanError::analysis(format!(
-                        "[DELTA_METADATA_MISMATCH] Unexpected nested field `{}` for REPLACE USING", s.name()
-                    ))),
-                }
-            }).collect::<PlanResult<Vec<_>>>()?;
             Ok(DataType::Struct(fields.into()))
         }
         (DataType::List(t) | DataType::LargeList(t), DataType::List(s)) => {
