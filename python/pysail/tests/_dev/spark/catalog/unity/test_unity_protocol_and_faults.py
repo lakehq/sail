@@ -910,6 +910,48 @@ def _intercept_cleanup_loads(proxy: UnityFaultProxy, transform) -> None:
     )
 
 
+@pytest.mark.parametrize("missing", ["latest-table-version", "commits", "latest-commit"])
+def test_managed_vacuum_requires_complete_catalog_state(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+    missing: str,
+) -> None:
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.cleanup"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    previous = _delta_api_table(unity_rest_url, table)["commits"]
+    spark.sql(f"INSERT INTO {table} VALUES (2)")
+    location = _location_to_path(_table_location(spark, table))
+    added = location / _actions(_delta_commit_actions(location, 2), "add")[0]["path"]
+    os.utime(added, (1, 1))
+    before = _tree(location)
+
+    def incomplete(_record, status, headers, body):
+        data = json.loads(body)
+        if missing != "commits":
+            # A truncated list omits the commit that added the old file.
+            data["commits"] = previous
+        if missing != "latest-commit":
+            data.pop(missing)
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        _intercept_cleanup_loads(unity_fault_proxy, incomplete)
+        with _settings(spark, **{"spark.databricks.delta.vacuum.logging.enabled": "false"}):
+            for suffix in ("", " DRY RUN"):
+                with pytest.raises(Exception, match="catalog commit state"):
+                    spark.sql(f"VACUUM {table}{suffix}").collect()
+        assert _tree(location) == before
+    finally:
+        unity_fault_proxy.reset()
+    assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,)]
+
+
 @pytest.mark.parametrize("action", ["preview", "delete", "revoked", "unavailable", "late_commit"])
 def test_managed_vacuum_rechecks_catalog_after_listing(
     spark: SparkSession,

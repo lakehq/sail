@@ -33,7 +33,7 @@ pub(in crate::procedure) fn validate_catalog<'a>(
         state.catalog_managed == DeltaCatalogManaged::Yes && state.data_cleanup_allowed
     }) else {
         return plan_err!(
-            "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] VACUUM requires DATA_CLEANUP permission from the managing catalog"
+            "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] VACUUM requires DATA_CLEANUP permission and complete catalog commit state from the managing catalog"
         );
     };
     let identity = &lakehouse.table_identity;

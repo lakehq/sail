@@ -643,13 +643,26 @@ impl UnityCatalogProvider {
                     .unwrap_or_default();
                 let data_reorganization_allowed =
                     allowed.iter().any(|op| op == "DATA_REORGANIZATION");
-                let data_cleanup_allowed = allowed.iter().any(|op| op == "DATA_CLEANUP");
+                // Reads can infer a missing head from the commit list. Cleanup needs both
+                // fields from the same response and a contiguous suffix ending at that head.
+                let cleanup_granted = allowed.iter().any(|op| op == "DATA_CLEANUP")
+                    && response.latest_table_version.is_some()
+                    && response.commits.is_some();
                 let table_id = resolved.execution.table_identity.table_id.as_deref();
                 let commits = delta_ratified_commits_from_load_table(
                     response,
                     table,
                     table_id.unwrap_or_default(),
                 )?;
+                let data_cleanup_allowed = cleanup_granted
+                    && commits
+                        .commits
+                        .iter()
+                        .rev()
+                        .map(|commit| commit.version)
+                        .eq((1..=commits.latest_table_version)
+                            .rev()
+                            .take(commits.commits.len()));
                 Ok(DeltaCatalogState {
                     catalog_managed: DeltaCatalogManaged::Yes,
                     commits: Some(commits),
