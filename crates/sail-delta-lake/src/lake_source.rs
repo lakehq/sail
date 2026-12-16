@@ -1402,21 +1402,21 @@ pub(crate) async fn plan_delta_write(
     .with_reads_target_table(reads_target_table);
     let planner_ctx = PlannerContext::new(ctx, table_config);
     if let Some((columns, case_sensitive, history_columns, source_keys)) = replace_using {
-        return crate::physical_plan::planner::op_replace_using::build_replace_using_plan(
-            &planner_ctx,
-            physical_input,
-            columns,
-            case_sensitive,
-            history_columns,
-            source_keys,
-            physical_sort,
+        return Box::pin(
+            crate::physical_plan::planner::op_replace_using::build_replace_using_plan(
+                &planner_ctx,
+                physical_input,
+                columns,
+                case_sensitive,
+                history_columns,
+                source_keys,
+                physical_sort,
+            ),
         )
         .await;
     }
     let planner = DeltaPhysicalPlanner::new(planner_ctx);
-    planner
-        .create_plan(physical_input, mode, physical_sort)
-        .await
+    Box::pin(planner.create_plan(physical_input, mode, physical_sort)).await
 }
 
 async fn open_delta_write_planning_snapshot(

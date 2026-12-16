@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{FieldMetadata, Sort};
@@ -188,7 +188,10 @@ pub(super) enum WriteMode {
     /// The data must have compatible schema if the target exists.
     TruncatePartitions,
     /// Replace existing Delta rows with matching source keys, then insert every source row.
-    ReplaceUsing { columns: Vec<String> },
+    ReplaceUsing {
+        columns: Vec<String>,
+        source_keys: Vec<FieldRef>,
+    },
 }
 
 impl WriteMode {
@@ -247,6 +250,7 @@ pub(super) struct WritePlanBuilder {
     table_comment: Option<String>,
     table_is_external: bool,
     pub(super) sql_insert: bool,
+    write_v2_create_replace: bool,
     identity_columns_to_track: Vec<String>,
 }
 
@@ -268,6 +272,7 @@ impl WritePlanBuilder {
             table_comment: None,
             table_is_external: false,
             sql_insert: false,
+            write_v2_create_replace: false,
             identity_columns_to_track: Vec::new(),
         }
     }
@@ -279,6 +284,11 @@ impl WritePlanBuilder {
 
     pub fn with_sql_insert(mut self) -> Self {
         self.sql_insert = true;
+        self
+    }
+
+    pub fn with_write_v2_create_replace(mut self) -> Self {
+        self.write_v2_create_replace = true;
         self
     }
 
@@ -401,6 +411,7 @@ impl PlanResolver<'_> {
             table_comment,
             table_is_external,
             sql_insert,
+            write_v2_create_replace,
             identity_columns_to_track,
         } = builder;
 
@@ -622,6 +633,24 @@ impl PlanResolver<'_> {
                     )
                     .await?;
                 let info = resolved_info.as_ref().map(|resolved| &resolved.info);
+                let effective_is_delta = if !write_format.is_empty() {
+                    write_format.eq_ignore_ascii_case("delta")
+                } else if let Some(info) = info {
+                    info.format.eq_ignore_ascii_case("delta")
+                } else {
+                    self.config
+                        .default_table_file_format
+                        .eq_ignore_ascii_case("delta")
+                };
+                if write_v2_create_replace
+                    && effective_is_delta
+                    && (find_write_option(&sink_info.options, "replaceUsing").is_some()
+                        || find_write_option(&sink_info.options, "replaceOn").is_some())
+                {
+                    return Err(PlanError::analysis(
+                        "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] DataFrame Writer V2 create()/replace()/createOrReplace() cannot be used with the `replaceOn` or `replaceUsing` option for Delta tables.",
+                    ));
+                }
                 // `REPLACE TABLE ... AS SELECT` and DataFrameWriterV2 `replace` / `createOrReplace`
                 // replace the table's definition together with its data; V1 `saveAsTable(overwrite)`
                 // replaces only the data.
@@ -1615,35 +1644,12 @@ impl PlanResolver<'_> {
                 ..
             } = &mut sink_info.mode
         {
-            for field in input_schema.fields() {
-                if !field.data_type().is_nested()
-                    || !columns.iter().any(|key| {
-                        field.name() == key
-                            || (!self.config.case_sensitive
-                                && spark_case_insensitive_name_eq(field.name(), key))
-                    })
-                {
-                    continue;
-                }
-                if let Some(target) = input
-                    .schema()
-                    .fields()
-                    .iter()
-                    .find(|f| spark_case_insensitive_name_eq(field.name(), f.name()))
-                {
-                    // Keep the source order with resolved field names. With
-                    // mergeSchema the final table order is only known to Delta.
-                    let key_type = super::delta::replace_using_nested_type(
-                        target.data_type(),
-                        field.data_type(),
-                        &WriteColumnMatch::ByName,
-                        true,
-                        false,
-                        None,
-                    )?;
-                    source_keys.push(Arc::new(field.as_ref().clone().with_data_type(key_type)));
-                }
-            }
+            self.capture_replace_using_source_keys(
+                columns,
+                source_keys,
+                &input_schema,
+                input.schema(),
+            )?;
         }
         input = self
             .rewrite_delta_check_constraints_from_options(
@@ -1683,6 +1689,22 @@ impl PlanResolver<'_> {
             return Err(PlanError::unsupported(
                 "REPLACE USING requires a Delta table",
             ));
+        }
+        if write_format.eq_ignore_ascii_case("delta")
+            && !matches!(sink_info.mode, SinkMode::OverwriteUsing { .. })
+            && find_write_option(&sink_info.options, "replaceUsing").is_some()
+        {
+            if matches!(sink_info.mode, SinkMode::OverwriteIf { .. }) {
+                return Err(PlanError::invalid(
+                    "[DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine overwrite by filter and replaceUsing",
+                ));
+            }
+            if matches!(sink_info.mode, SinkMode::OverwritePartitions) {
+                return Err(PlanError::invalid(
+                    "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine dynamic partition overwrite and replaceUsing",
+                ));
+            }
+            let _ = super::write_v1::parse_replace_using_option_layers(&sink_info.options, false)?;
         }
         let data_source = registry.get_data_source(&write_format)?;
         if data_source.supports_registered_partitions() {
@@ -2085,10 +2107,13 @@ impl PlanResolver<'_> {
                     condition: Box::new(ExprWithSource::new(expr, condition.source)),
                 })
             }
-            WriteMode::ReplaceUsing { columns } => Ok(SinkMode::OverwriteUsing {
+            WriteMode::ReplaceUsing {
+                columns,
+                source_keys,
+            } => Ok(SinkMode::OverwriteUsing {
                 columns,
                 case_sensitive: self.config.case_sensitive,
-                source_keys: vec![],
+                source_keys,
             }),
             WriteMode::TruncatePartitions => Ok(SinkMode::OverwritePartitions),
             WriteMode::SaveAsTableOverwrite { .. } => Err(PlanError::internal(
@@ -2617,6 +2642,46 @@ impl PlanResolver<'_> {
         Ok(extended)
     }
 
+    pub(super) fn capture_replace_using_source_keys(
+        &self,
+        columns: &[String],
+        source_keys: &mut Vec<FieldRef>,
+        original_schema: &Schema,
+        resolved_schema: &DFSchema,
+    ) -> PlanResult<()> {
+        if !source_keys.is_empty() {
+            return Ok(());
+        }
+        let matches = |a: &str, b: &str| {
+            a == b || (!self.config.case_sensitive && spark_case_insensitive_name_eq(a, b))
+        };
+        for field in original_schema.fields() {
+            if !field.data_type().is_nested()
+                || !columns.iter().any(|key| matches(field.name(), key))
+            {
+                continue;
+            }
+            if let Some(target) = resolved_schema
+                .fields()
+                .iter()
+                .find(|f| matches(field.name(), f.name()))
+            {
+                // Keep the source order with resolved field names. With
+                // mergeSchema the final table order is only known to Delta.
+                let key_type = super::delta::replace_using_nested_type(
+                    target.data_type(),
+                    field.data_type(),
+                    &WriteColumnMatch::ByName,
+                    true,
+                    false,
+                    None,
+                )?;
+                source_keys.push(Arc::new(field.as_ref().clone().with_data_type(key_type)));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn align_replace_using_columns(
         &self,
         input: LogicalPlan,
@@ -2625,7 +2690,7 @@ impl PlanResolver<'_> {
         info: &TableInfo,
         merge_schema: bool,
     ) -> PlanResult<LogicalPlan> {
-        let WriteMode::ReplaceUsing { columns } = mode else {
+        let WriteMode::ReplaceUsing { columns, .. } = mode else {
             return Ok(input);
         };
         let widening = self.delta_write_widening(
@@ -2699,7 +2764,7 @@ impl PlanResolver<'_> {
         sql_insert: bool,
         merge_schema: bool,
     ) -> PlanResult<()> {
-        let WriteMode::ReplaceUsing { columns } = mode else {
+        let WriteMode::ReplaceUsing { columns, .. } = mode else {
             return Ok(());
         };
         if matches!(column_match, WriteColumnMatch::ByPosition)

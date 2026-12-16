@@ -43,6 +43,7 @@ use sail_function::scalar::map::map_from::MapFromEntries;
 use sail_function::scalar::math::unhex::UnHex;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
+use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_logical_plan::barrier::BarrierNode;
 use sail_logical_plan::check_constraints::{
     DeltaCheckConstraintExpr, DeltaConstraintViolation, apply_delta_check_constraint_filter,
@@ -435,15 +436,15 @@ impl PlanResolver<'_> {
         let input = if matches!(mode, WriteMode::ReplaceUsing { .. })
             && input.schema().fields().len() < table_info.columns.len()
         {
-            self.rewrite_write_input_with_column_expressions(
+            Box::pin(self.rewrite_write_input_with_column_expressions(
                 input,
                 WriteColumnMatch::ByName,
                 &table_info,
                 state,
-            )
+            ))
             .await?
         } else {
-            self.rewrite_write_input(input, WriteColumnMatch::ByName, &table_info, state)
+            Box::pin(self.rewrite_write_input(input, WriteColumnMatch::ByName, &table_info, state))
                 .await?
         };
         self.apply_delta_check_constraints_with_table_columns(
@@ -1010,10 +1011,32 @@ impl PlanResolver<'_> {
         };
         let result = match (from, to) {
             (DataType::Struct(src), DataType::Struct(dst)) => {
+                let mut seen = std::collections::HashSet::with_capacity(src.len());
+                let duplicate_names = src.iter().any(|f| !seen.insert(f.name().as_str()));
+                let (source, source_names) = if duplicate_names {
+                    let names = (0..src.len())
+                        .map(|index| format!("__sail_cast_{index}"))
+                        .collect::<Vec<_>>();
+                    let renamed_fields = src
+                        .iter()
+                        .zip(&names)
+                        .map(|(field, name)| Arc::new(field.as_ref().clone().with_name(name)))
+                        .collect();
+                    (
+                        ScalarUDF::from(StructRename::new(DataType::Struct(renamed_fields)))
+                            .call(vec![value.clone()]),
+                        names,
+                    )
+                } else {
+                    (
+                        value.clone(),
+                        src.iter().map(|f| f.name().clone()).collect(),
+                    )
+                };
                 let mut changed = false;
                 let mut fields = Vec::with_capacity(src.len());
-                for (s, t) in src.iter().zip(dst) {
-                    let child = value.clone().field(s.name().clone());
+                for ((s, name), t) in src.iter().zip(source_names).zip(dst) {
+                    let child = source.clone().field(name);
                     let child = match self.replace_using_cast(
                         child.clone(),
                         s.data_type(),

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{Column, DataFusionError, Result, ToDFSchema, plan_err};
 use datafusion::functions_aggregate::bool_and_or::bool_or_udaf;
+use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::{Expr, ScalarUDF, WindowFrame, WindowFunctionDefinition, lit, when};
 use datafusion::physical_expr::expressions::{Column as PhysicalColumn, Literal};
 use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
@@ -32,6 +33,7 @@ use crate::physical_plan::{
 use crate::spec::{DeltaOperation, SaveMode, WriteOverwriteScope};
 
 const MATCHED: &str = "__sail_replace_matched";
+const ROW_NUM: &str = "__sail_replace_row";
 const TOUCHED: &str = "__sail_replace_touched";
 
 /// Evaluate the source exactly once. Mark target rows by key, then retain only
@@ -94,6 +96,7 @@ pub(crate) async fn build_replace_using_plan(
         name
     };
     let matched_name = window_name(MATCHED);
+    let row_num_name = window_name(ROW_NUM);
     let touched_name = window_name(TOUCHED);
 
     let mode = PhysicalSinkMode::OverwriteIf {
@@ -207,13 +210,21 @@ pub(crate) async fn build_replace_using_plan(
             comparisons.push((key.clone(), value));
         }
     }
-    let rows = mark_groups(ctx, rows, &keys, &comparisons, valid_source, &matched_name)?;
-    let matched = Expr::Column(Column::from_name(matched_name));
-    let rows = mark_groups(
+    let rows = mark_matched_groups(
         ctx,
         rows,
-        &[PATH_COLUMN.to_string()],
-        &[],
+        &keys,
+        &comparisons,
+        valid_source,
+        &matched_name,
+        &row_num_name,
+    )?;
+    let matched = Expr::Column(Column::from_name(&matched_name));
+    let rows = mark_touched_files(
+        ctx,
+        rows,
+        &keys,
+        &row_num_name,
         matched.clone(),
         &touched_name,
     )?;
@@ -296,17 +307,18 @@ fn struct_order_differs(source: &DataType, target: &DataType) -> bool {
     }
 }
 
-fn mark_groups(
+fn mark_matched_groups(
     ctx: &PlannerContext<'_>,
     input: Arc<dyn ExecutionPlan>,
     keys: &[String],
     source_keys: &[(String, Expr)],
     predicate: Expr,
-    name: &str,
+    matched_name: &str,
+    row_num_name: &str,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = input.schema();
     let df_schema = schema.clone().to_dfschema()?;
-    let keys = keys
+    let partition_keys = keys
         .iter()
         .map(|key| {
             let mut expr = Expr::Column(Column::from_name(key));
@@ -326,11 +338,73 @@ fn mark_groups(
         })
         .collect::<Result<Vec<_>>>()?;
     let predicate = ctx.session().create_physical_expr(predicate, &df_schema)?;
+    let matched_expr = create_window_expr(
+        &WindowFunctionDefinition::AggregateUDF(bool_or_udaf()),
+        matched_name.to_string(),
+        &[predicate],
+        &partition_keys,
+        &[],
+        Arc::new(WindowFrame::new(None)),
+        schema.clone(),
+        false,
+        false,
+        None,
+    )?;
+    let row_num_expr = create_window_expr(
+        &WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        row_num_name.to_string(),
+        &[],
+        &partition_keys,
+        &[],
+        Arc::new(WindowFrame::new(None)),
+        schema,
+        false,
+        false,
+        None,
+    )?;
+    Ok(Arc::new(WindowAggExec::try_new(
+        vec![matched_expr, row_num_expr],
+        input,
+        true,
+    )?))
+}
+
+fn mark_touched_files(
+    ctx: &PlannerContext<'_>,
+    input: Arc<dyn ExecutionPlan>,
+    keys: &[String],
+    row_num_name: &str,
+    predicate: Expr,
+    touched_name: &str,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let df_schema = schema.clone().to_dfschema()?;
+    let is_source = Expr::Column(Column::from_name(PATH_COLUMN)).is_null();
+    // Target rows group strictly by their non-null file path, while source rows
+    // (NULL path) shard by their key values and per-key row number so distributed
+    // writes do not funnel all incoming rows through a single partition.
+    let mut partition_keys = Vec::with_capacity(keys.len() + 2);
+    partition_keys.push(
+        ctx.session()
+            .create_physical_expr(Expr::Column(Column::from_name(PATH_COLUMN)), &df_schema)?,
+    );
+    for col_name in keys
+        .iter()
+        .chain(std::iter::once(&row_num_name.to_string()))
+    {
+        let null_lit = lit(ScalarValue::try_from(
+            schema.field_with_name(col_name)?.data_type(),
+        )?);
+        let shard_expr = when(is_source.clone(), Expr::Column(Column::from_name(col_name)))
+            .otherwise(null_lit)?;
+        partition_keys.push(ctx.session().create_physical_expr(shard_expr, &df_schema)?);
+    }
+    let predicate = ctx.session().create_physical_expr(predicate, &df_schema)?;
     let expr = create_window_expr(
         &WindowFunctionDefinition::AggregateUDF(bool_or_udaf()),
-        name.to_string(),
+        touched_name.to_string(),
         &[predicate],
-        &keys,
+        &partition_keys,
         &[],
         Arc::new(WindowFrame::new(None)),
         schema,

@@ -3,6 +3,7 @@
 use datafusion_expr::LogicalPlan;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
+use sail_common_datafusion::datasource::{OptionLayer, find_write_option};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::error::{PlanError, PlanResult};
@@ -40,7 +41,7 @@ impl PlanResolver<'_> {
         });
 
         let replace_using = if matches!(mode, Some(SaveMode::Overwrite)) {
-            parse_replace_using(&options, replace_where.is_some())?
+            parse_replace_using(&options, replace_where.is_some(), true)?
         } else {
             None
         };
@@ -67,6 +68,7 @@ impl PlanResolver<'_> {
                 Some(SaveMode::Overwrite) => match (&replace_using, &replace_where) {
                     (Some(columns), _) => WriteMode::ReplaceUsing {
                         columns: columns.clone(),
+                        source_keys: vec![],
                     },
                     (_, Some(replace_where)) => WriteMode::truncate_where(replace_where.clone())?,
                     (None, None) => WriteMode::Replace {
@@ -129,7 +131,10 @@ impl PlanResolver<'_> {
                             column_match: WriteColumnMatch::ByName,
                         })
                         .with_mode(match replace_using {
-                            Some(columns) => WriteMode::ReplaceUsing { columns },
+                            Some(columns) => WriteMode::ReplaceUsing {
+                                columns,
+                                source_keys: vec![],
+                            },
                             None => WriteMode::SaveAsTableOverwrite { replace_where },
                         });
                 }
@@ -140,7 +145,10 @@ impl PlanResolver<'_> {
             } => {
                 let mode = match mode {
                     Some(SaveMode::Overwrite) => match replace_using {
-                        Some(columns) => WriteMode::ReplaceUsing { columns },
+                        Some(columns) => WriteMode::ReplaceUsing {
+                            columns,
+                            source_keys: vec![],
+                        },
                         None => WriteMode::Truncate,
                     },
                     _ => WriteMode::Append {
@@ -154,17 +162,16 @@ impl PlanResolver<'_> {
                         .delta_table_path(table.parts())
                         .await?
                 {
-                    return self
-                        .resolve_insert_into_delta_path(
-                            input,
-                            path,
-                            mode,
-                            vec![],
-                            WriteColumnMatch::ByPosition,
-                            builder,
-                            state,
-                        )
-                        .await;
+                    return Box::pin(self.resolve_insert_into_delta_path(
+                        input,
+                        path,
+                        mode,
+                        vec![],
+                        WriteColumnMatch::ByPosition,
+                        builder,
+                        state,
+                    ))
+                    .await;
                 }
                 builder = builder
                     .with_target(WriteTarget::Table {
@@ -174,13 +181,27 @@ impl PlanResolver<'_> {
                     .with_mode(mode);
             }
         };
-        self.resolve_write_with_builder(input, builder, state).await
+        Box::pin(self.resolve_write_with_builder(input, builder, state)).await
     }
+}
+
+pub(super) fn parse_replace_using_option_layers(
+    options: &[OptionLayer],
+    is_overwrite: bool,
+) -> PlanResult<Option<Vec<String>>> {
+    let replace_where = find_write_option(options, "replaceWhere").is_some()
+        || find_write_option(options, "replace_where").is_some();
+    parse_replace_using_with_lookup(
+        |key| find_write_option(options, key),
+        replace_where,
+        is_overwrite,
+    )
 }
 
 fn parse_replace_using(
     options: &[(String, String)],
     replace_where: bool,
+    is_overwrite: bool,
 ) -> PlanResult<Option<Vec<String>>> {
     let option = |key: &str| {
         options
@@ -189,6 +210,14 @@ fn parse_replace_using(
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.as_str())
     };
+    parse_replace_using_with_lookup(option, replace_where, is_overwrite)
+}
+
+fn parse_replace_using_with_lookup<'a>(
+    option: impl Fn(&str) -> Option<&'a str>,
+    replace_where: bool,
+    is_overwrite: bool,
+) -> PlanResult<Option<Vec<String>>> {
     let Some(value) = option("replaceUsing") else {
         return Ok(None);
     };
@@ -198,9 +227,10 @@ fn parse_replace_using(
         ));
     }
     if option("replaceOn").is_some()
-        || ["overwriteSchema", "overwrite_schema"]
-            .iter()
-            .any(|key| option(key).is_some_and(|v| v.eq_ignore_ascii_case("true")))
+        || (is_overwrite
+            && ["overwriteSchema", "overwrite_schema"]
+                .iter()
+                .any(|key| option(key).is_some_and(|v| v.eq_ignore_ascii_case("true"))))
     {
         return Err(PlanError::invalid(
             "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing with replaceOn or overwriteSchema",
@@ -231,15 +261,15 @@ fn parse_replace_using(
         }
         for part in name.split('.') {
             // A leading digit is allowed unless the token is a numeric literal.
+            let digit_identifier_ok = !part.starts_with(|c: char| c.is_ascii_digit())
+                || matches!(
+                    sail_sql_analyzer::parser::parse_expression(part)
+                        .and_then(sail_sql_analyzer::expression::from_ast_expression),
+                    Ok(spec::Expr::UnresolvedAttribute { .. })
+                );
             if part.is_empty()
                 || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                || (part.starts_with(|c: char| c.is_ascii_digit())
-                    && !matches!(
-                        sail_sql_analyzer::expression::from_ast_expression(
-                            sail_sql_analyzer::parser::parse_expression(part)?
-                        )?,
-                        spec::Expr::UnresolvedAttribute { .. }
-                    ))
+                || !digit_identifier_ok
             {
                 return Err(PlanError::analysis(format!(
                     "[INVALID_IDENTIFIER] Invalid replaceUsing column `{name}`"
