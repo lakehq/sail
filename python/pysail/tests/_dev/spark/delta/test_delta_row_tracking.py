@@ -652,7 +652,9 @@ def _write_crafted_row_tracking_v0(
     )
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/test/scala/org/apache/spark/sql/delta/rowtracking/RowTrackingReadWriteSuite.scala#L147-L205
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/test/scala/org/apache/spark/sql/delta/rowtracking/RowTrackingReadWriteSuite.scala#L147-L205
 @pytest.mark.parametrize("replay", [False, True], ids=["eager", "replay"])
 def test_row_tracking_reads_mixed_materialized_columns(spark, tmp_path, replay):
     path = tmp_path / "mixed"
@@ -720,6 +722,9 @@ def test_row_tracking_reads_mixed_materialized_columns(spark, tmp_path, replay):
     for row in rows:
         assert row.file_name == ("part-100.parquet" if row.id < 14 else "part-104.parquet")
         assert row.path.endswith(row.file_name)
+
+
+# SPDX-SnippetEnd
 
 
 def test_row_tracking_parses_numeric_and_string_high_water_mark_and_rejects_malformed(spark, tmp_path):
