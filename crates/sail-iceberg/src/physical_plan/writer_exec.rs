@@ -45,6 +45,7 @@ use crate::physical_plan::partition_transform_expr::IcebergPartitionTransformExp
 use crate::physical_plan::position_delete_writer::PositionDeleteAccumulator;
 use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::writer_options::IcebergWriterExecOptions;
+use crate::procedure::RewriteSort;
 use crate::row_level_metadata::{MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN};
 use crate::spec::FormatVersion;
 use crate::spec::transform::Transform;
@@ -264,12 +265,35 @@ impl IcebergWriterExec {
         schema: &Schema,
         context: &IcebergWriteContext,
     ) -> Result<Option<LexOrdering>> {
-        if context.sort_order.is_unsorted() {
-            return Ok(None);
-        }
-        context
-            .sort_order
-            .fields
+        let fields = match &context.rewrite_sort {
+            Some(RewriteSort::ZOrder {
+                source_ids,
+                var_length,
+                max_output_size,
+            }) => {
+                let inputs = source_ids
+                    .iter()
+                    .map(|id| Self::source_field_expr(schema, context, *id))
+                    .collect::<Result<Vec<_>>>()?;
+                let expr = crate::physical_plan::IcebergZOrderExpr::try_new(
+                    inputs,
+                    *var_length,
+                    *max_output_size,
+                )?;
+                expr.data_type(schema)?;
+                return Ok(LexOrdering::new([PhysicalSortExpr {
+                    expr: Arc::new(expr),
+                    options: SortOptions {
+                        descending: false,
+                        nulls_first: false,
+                    },
+                }]));
+            }
+            Some(RewriteSort::Ordered { fields, .. }) => fields,
+            None if context.sort_order.is_unsorted() => return Ok(None),
+            None => &context.sort_order.fields,
+        };
+        fields
             .iter()
             .map(|field| {
                 if !field.source_ids.is_empty() {
@@ -560,8 +584,14 @@ impl ExecutionPlan for IcebergWriterExec {
                 table_schema: table_schema.clone(),
                 writer_properties: parquet_properties,
                 target_file_size_bytes,
-                sort_order_id: (!write_context.sort_order.is_unsorted())
-                    .then_some(write_context.sort_order.order_id as i32),
+                sort_order_id: write_context
+                    .rewrite_sort
+                    .as_ref()
+                    .map(RewriteSort::order_id)
+                    .or_else(|| {
+                        (!write_context.sort_order.is_unsorted())
+                            .then_some(write_context.sort_order.order_id as i32)
+                    }),
                 iceberg_schema: Arc::new(iceberg_schema.clone()),
                 partition_spec: write_context.unbound_writer_partition_spec(),
                 variant_shredding,

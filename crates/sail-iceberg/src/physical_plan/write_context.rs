@@ -64,6 +64,8 @@ pub struct IcebergWriteContext {
     /// Internal compaction mode: preserve hidden lineage without row-level DML semantics.
     #[serde(default)]
     pub rewrite_lineage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rewrite_sort: Option<crate::procedure::RewriteSort>,
     pub base_table: Option<IcebergBaseWriteContext>,
     pub writer_schema: IcebergSchema,
     pub writer_partition_spec: Option<PartitionSpec>,
@@ -302,6 +304,7 @@ pub fn prepare_iceberg_write_context(
     Ok(IcebergWriteContext {
         operation: None,
         rewrite_lineage: false,
+        rewrite_sort: None,
         base_table: base_metadata.map(IcebergBaseWriteContext::from_metadata),
         writer_schema,
         writer_partition_spec,
