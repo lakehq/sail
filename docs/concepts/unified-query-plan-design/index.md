@@ -657,13 +657,17 @@ The private `Apply(rule)` adapter lifts a rule into a computation from `Plan<M>`
 All rule composition happens at the computation layer, so synchronous groups and suspending steps share one set of combinators.
 
 - `Then<A, B>` sequences rules and computations. A later step can restore a fact that an earlier rule dropped.
-- `Optional<A>` runs a computation `A: Plan<M> → Plan<N>` when enabled, otherwise passes `Plan<M>` through, and joins both paths into `Plan<Intersection<M, N>>`. Because `Intersection<M, N>` exposes only facts guaranteed on both paths, skipping a mandatory rule such as `CoerceTypes` or `LowerSubqueries` fails to satisfy downstream requirements.
+- `Optional<A>` runs a computation `A: Plan<M> → Plan<N>` when enabled, otherwise passes `Plan<M>` through, and joins both paths into `Plan<Intersection<M, N>>`. For example, `Optional<LowerSubqueries>` can satisfy a successor that requires `Decorrelated` only if the input already guarantees it.
 - When two branches produce `Plan<M1>` and `Plan<M2>`, a common successor uses `Plan<Intersection<M1, M2>>`. This conversion leaves the graph unchanged and exposes only facts both branches guarantee. Both arms must preserve the meaning of the same input.
 - To bound type growth or express a loop invariant, the engine summarizes a marker at a checkpoint. For each constraint `C` exposed by the summary, the conversion requires `M: Satisfies<C>` and leaves the graph unchanged.
 - Planning loop adapters wrap a round body with a shared-budget step charge inside generic `Loop`. Mandatory loops map `LoopOutcome::LimitReached` to `PlanError::ResourceLimit`, while best-effort fixed-point optimization maps `LoopOutcome::LimitReached(plan)` to the last valid graph without claiming convergence.
 - Bounded fixed-point optimization runs over a checkpointed `Plan<Inv>` and a round body whose output reestablishes `Inv`. Stop iteration when the canonical graph, including effects and evaluation sites, is unchanged (verify equality after a hash match). Mandatory work such as [subquery lowering](#subquery-lowering) runs outside this loop.
 
+The schedule must justify the identity path of each optional computation and zero-iteration loop, including the preservation of required diagnostics and effects.
+Marker intersection checks constraint availability only.
+
 Keep orchestration generic over `M` small. Specialize combinator control flow on the computation type and keep transformations in non-generic methods.
+Design the marker representation to avoid exponential growth during trait resolution. Each `Intersection<M, After<R, M>>` repeats the input marker `M`, so chaining `k` optional rules between checkpoints produces a fully expanded type tree of size `O(2^k)`.
 
 For example, a metadata lookup can return an exact answer or decline the shortcut.
 Both branches below produce a read description. A decline starts normal scan planning. An authorization failure ends planning.
