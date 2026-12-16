@@ -4,6 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion_common::nested_struct::{
+    requires_nested_struct_cast, validate_data_type_compatibility,
+};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{FieldMetadata, Sort};
@@ -2594,9 +2597,19 @@ impl PlanResolver<'_> {
         } else {
             expr
         };
-        Ok(match (expr.get_type(schema)?, data_type) {
+        let expr_type = expr.get_type(schema)?;
+        Ok(match (&expr_type, data_type) {
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
                 session_wall_clock(expr, data_type, &self.config.session_timezone_label())
+            }
+            (from, to)
+                if from != to
+                    && !matches!(expr, Expr::ScalarSubquery(_))
+                    && requires_nested_struct_cast(from, to)
+                    && nested_struct_fields_subset(from, to)
+                    && validate_data_type_compatibility(field.name(), from, to).is_ok() =>
+            {
+                datafusion_expr::cast(expr, data_type.clone())
             }
             _ => expr.cast_to(data_type, schema)?,
         })
@@ -4212,6 +4225,37 @@ impl TableInfo {
         bucket_by_match && sort_by_match
     }
 }
+
+fn nested_struct_fields_subset(source: &DataType, target: &DataType) -> bool {
+    match (source, target) {
+        (DataType::Struct(src), DataType::Struct(dst)) => src.iter().all(|s| {
+            dst.iter()
+                .find(|d| d.name() == s.name())
+                .is_some_and(|d| nested_struct_fields_subset(s.data_type(), d.data_type()))
+        }),
+        (DataType::List(s), DataType::List(t))
+        | (DataType::LargeList(s), DataType::LargeList(t))
+        | (DataType::ListView(s), DataType::ListView(t))
+        | (DataType::LargeListView(s), DataType::LargeListView(t)) => {
+            nested_struct_fields_subset(s.data_type(), t.data_type())
+        }
+        (DataType::FixedSizeList(s, sn), DataType::FixedSizeList(t, tn)) if sn == tn => {
+            nested_struct_fields_subset(s.data_type(), t.data_type())
+        }
+        (DataType::Map(s, _), DataType::Map(t, _)) => match (s.data_type(), t.data_type()) {
+            (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == 2 && tf.len() == 2 => {
+                nested_struct_fields_subset(sf[0].data_type(), tf[0].data_type())
+                    && nested_struct_fields_subset(sf[1].data_type(), tf[1].data_type())
+            }
+            _ => false,
+        },
+        (DataType::Dictionary(_, s), DataType::Dictionary(_, t)) => {
+            nested_struct_fields_subset(s, t)
+        }
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {

@@ -1497,7 +1497,7 @@ pub(super) fn replace_using_nested_type(
     };
     match (target_type, source_type) {
         (DataType::Struct(left), DataType::Struct(right)) => {
-            if !by_name && right.len() < left.len() {
+            if (!by_name || cast_keys) && right.len() < left.len() {
                 return Err(PlanError::analysis(
                     "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields for REPLACE USING",
                 ));
@@ -1527,6 +1527,18 @@ pub(super) fn replace_using_nested_type(
                     }
                 })
                 .collect::<PlanResult<Vec<_>>>()?;
+            if by_name
+                && cast_keys
+                && left.iter().any(|t| {
+                    !right
+                        .iter()
+                        .any(|s| spark_case_insensitive_name_eq(t.name(), s.name()))
+                })
+            {
+                return Err(PlanError::analysis(
+                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields for REPLACE USING",
+                ));
+            }
             if key
                 && by_name
                 && left.iter().zip(&fields).zip(right).any(|((l, post), pre)| {

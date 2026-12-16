@@ -2809,6 +2809,181 @@ def test_delta_io_replace_using_variant_rejected(spark, tmp_path):
     assert _delta_commits(struct_path) == struct_before
 
 
+@pytest.mark.parametrize("api", ["save", "table"])
+def test_delta_io_replace_using_missing_nested_struct_fields(spark, tmp_path, api):
+    path = tmp_path / f"replace_missing_nested_{api}"
+    table = f"delta_replace_missing_nested_{api}"
+    spark.sql(
+        f"CREATE TABLE {table} ("
+        "k INT, "
+        "gen INT GENERATED ALWAYS AS (k * 10), "
+        "arr ARRAY<STRUCT<a: INT, b: INT, c: INT>>, "
+        "m MAP<STRING, STRUCT<a: INT, b: INT>>, "
+        "deep STRUCT<arr: ARRAY<STRUCT<x: INT, y: INT>>, m: MAP<STRING, ARRAY<STRUCT<p: INT, q: INT>>>>, "
+        "var_arr ARRAY<STRUCT<a: INT, v: VARIANT>>"
+        f") USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {table} (k, arr, m, deep, var_arr) VALUES "  # noqa: S608
+            "(1, array(named_struct('a', 1, 'b', 2, 'c', 3)), "
+            " map('x', named_struct('a', 1, 'b', 2)), "
+            " named_struct('arr', array(named_struct('x', 1, 'y', 2)), "
+            "              'm', map('k', array(named_struct('p', 1, 'q', 2)))), "
+            " array(named_struct('a', 1, 'v', parse_json('{\"init\":1}')))), "
+            "(2, array(named_struct('a', 2, 'b', 3, 'c', 4)), "
+            " map('y', named_struct('a', 2, 'b', 3)), "
+            " named_struct('arr', array(named_struct('x', 2, 'y', 3)), "
+            "              'm', map('k', array(named_struct('p', 2, 'q', 3)))), "
+            " array(named_struct('a', 2, 'v', parse_json('2'))))"
+        )
+
+        def write_df(df):
+            writer = df.write.format("delta").mode("overwrite").option("replaceUsing", "k")
+            if api == "save":
+                writer.save(str(path))
+            else:
+                writer.saveAsTable(table)
+
+        # Omit nullable nested struct fields (including reordered/case-insensitive/widened,
+        # NULL/empty containers, and omitted/retained VARIANT fields) with mergeSchema=false.
+        write_df(
+            spark.sql(
+                "SELECT 1 AS k, "
+                "array(named_struct('C', CAST(30 AS SMALLINT), 'A', CAST(10 AS TINYINT)), "
+                "      CAST(NULL AS STRUCT<C: SMALLINT, A: TINYINT>)) AS arr, "
+                "map('x', named_struct('a', 10), 'n', CAST(NULL AS STRUCT<a: INT>)) AS m, "
+                "named_struct('arr', array(named_struct('x', 10)), "
+                "             'm', map('k', array(named_struct('p', 10)))) AS deep, "
+                "array(named_struct('a', 10)) AS var_arr"
+            )
+        )
+        write_df(
+            spark.sql(
+                "SELECT 3 AS k, "
+                "CAST(NULL AS ARRAY<STRUCT<a: INT>>) AS arr, "
+                "CAST(NULL AS MAP<STRING, STRUCT<a: INT>>) AS m, "
+                "named_struct('arr', CAST(array() AS ARRAY<STRUCT<x: INT>>)) AS deep, "
+                "array(named_struct('v', parse_json('{\"ok\":true}'))) AS var_arr"
+            )
+        )
+
+        rows = spark.sql(
+            f"SELECT k, gen, get(arr, 0).a, get(arr, 0).b, get(arr, 0).c, "  # noqa: S608
+            f"size(arr), get(arr, 1) IS NULL, "
+            f"m['x'].a, m['x'].b, m['n'] IS NULL, "
+            f"size(deep.arr), get(deep.arr, 0).x, get(deep.arr, 0).y, "
+            f"get(deep.m['k'], 0).p, get(deep.m['k'], 0).q, "
+            f"get(var_arr, 0).a, to_json(get(var_arr, 0).v) "
+            f"FROM {table} ORDER BY k"
+        ).collect()
+        assert rows == [
+            (1, 10, 10, None, 30, 2, True, 10, None, True, 1, 10, None, 10, None, 10, None),
+            (2, 20, 2, 3, 4, 1, True, None, None, True, 1, 2, 3, 2, 3, 2, "2"),
+            (3, 30, None, None, None, None, True, None, None, True, 0, None, None, None, None, None, '{"ok":true}'),
+        ]
+
+        # Extra unexpected nested struct fields must still be rejected when mergeSchema=false.
+        before = _delta_commits(path)
+        for bad_sql in [
+            "SELECT 1 AS k, array(named_struct('a', 1, 'extra', 2)) AS arr",
+            "SELECT 1 AS k, map('x', named_struct('a', 1, 'extra', 2)) AS m",
+        ]:
+            with pytest.raises(Exception, match=r"DELTA_FAILED_TO_MERGE_FIELDS|DELTA_METADATA_MISMATCH"):
+                write_df(spark.sql(bad_sql))
+        assert _delta_commits(path) == before
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("route", ["table", "delta_path", "temp_view"])
+def test_delta_io_replace_using_sql_by_name_omitted_columns(spark, tmp_path, route):
+    path = tmp_path / f"replace_sql_bn_omit_{route}"
+    nn_path = tmp_path / f"replace_sql_bn_omit_nn_{route}"
+    table = f"delta_replace_sql_bn_omit_{route}"
+    nn_table = f"delta_replace_sql_bn_omit_nn_{route}"
+    view = f"v_replace_sql_bn_omit_{route}"
+    nn_view = f"v_replace_sql_bn_omit_nn_{route}"
+    spark.sql(
+        f"CREATE TABLE {table} ("
+        "k INT, v INT, s STRUCT<a: INT, b: INT>, "
+        "arr ARRAY<STRUCT<a: INT, b: INT>>, "
+        "m MAP<STRING, STRUCT<a: INT, b: INT>>"
+        f") USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    spark.sql(
+        f"CREATE TABLE {nn_table} (k INT, v INT NOT NULL) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(nn_path))}'"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {table} VALUES "  # noqa: S608
+            "(1, 10, named_struct('a', 1, 'b', 2), array(named_struct('a', 1, 'b', 2)), "
+            " map('x', named_struct('a', 1, 'b', 2))), "
+            "(2, 20, named_struct('a', 3, 'b', 4), array(named_struct('a', 3, 'b', 4)), "
+            " map('y', named_struct('a', 3, 'b', 4)))"
+        )
+        spark.sql(f"INSERT INTO {nn_table} VALUES (1, 10)")  # noqa: S608
+
+        if route == "table":
+            target, nn_target = table, nn_table
+        elif route == "delta_path":
+            target = f"delta.`{escape_sql_identifier(str(path))}`"
+            nn_target = f"delta.`{escape_sql_identifier(str(nn_path))}`"
+        else:
+            spark.sql(
+                f"CREATE OR REPLACE TEMP VIEW {view} USING DELTA "
+                f"OPTIONS (path '{escape_sql_string_literal(str(path))}')"
+            )
+            spark.sql(
+                f"CREATE OR REPLACE TEMP VIEW {nn_view} USING DELTA "
+                f"OPTIONS (path '{escape_sql_string_literal(str(nn_path))}')"
+            )
+            target, nn_target = view, nn_view
+
+        # Omitting nullable top-level columns works across catalog table, delta.`path`, and temp view.
+        spark.sql(f"INSERT INTO {target} BY NAME REPLACE USING (k) SELECT 1 AS k")
+        assert spark.read.format("delta").load(str(path)).select("k", "v", "s.a", "s.b", "arr", "m").orderBy(
+            "k"
+        ).collect() == [
+            (1, None, None, None, None, None),
+            (2, 20, 3, 4, [(3, 4)], {"y": (3, 4)}),
+        ]
+
+        # Reordered complete nested struct fields remain accepted in SQL BY NAME.
+        spark.sql(
+            f"INSERT INTO {target} BY NAME REPLACE USING (k) "
+            "SELECT 1 AS k, 11 AS v, named_struct('b', 20, 'a', 10) AS s, "
+            "array(named_struct('b', 21, 'a', 11)) AS arr, "
+            "map('x', named_struct('b', 22, 'a', 12)) AS m"
+        )
+        assert spark.read.format("delta").load(str(path)).selectExpr(
+            "k", "v", "s.a", "s.b", "arr[0].a", "arr[0].b", "m['x'].a", "m['x'].b"
+        ).where("k = 1").collect() == [(1, 11, 10, 20, 11, 21, 12, 22)]
+
+        # Missing nested struct fields in SQL BY NAME must reject with DELTA_INSERT_COLUMN_ARITY_MISMATCH.
+        before = _delta_commits(path)
+        for missing_sql in [
+            "SELECT 1 AS k, named_struct('a', 10) AS s",
+            "SELECT 1 AS k, array(named_struct('a', 10)) AS arr",
+            "SELECT 1 AS k, map('x', named_struct('a', 10)) AS m",
+        ]:
+            with pytest.raises(Exception, match="DELTA_INSERT_COLUMN_ARITY_MISMATCH"):
+                spark.sql(f"INSERT INTO {target} BY NAME REPLACE USING (k) {missing_sql}")
+        assert _delta_commits(path) == before
+
+        # Omitting a NOT NULL top-level column must reject across all routes.
+        nn_before = _delta_commits(nn_path)
+        with pytest.raises(Exception, match="column not found for INSERT by name"):
+            spark.sql(f"INSERT INTO {nn_target} BY NAME REPLACE USING (k) SELECT 1 AS k")
+        assert _delta_commits(nn_path) == nn_before
+    finally:
+        spark.sql(f"DROP VIEW IF EXISTS {view}")
+        spark.sql(f"DROP VIEW IF EXISTS {nn_view}")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        spark.sql(f"DROP TABLE IF EXISTS {nn_table}")
+
+
 @pytest.mark.integration
 def test_delta_io_replace_using_cross_engine(delta_jvm_spark, spark, tmp_path):
     path = tmp_path / "mapped_replace_using"

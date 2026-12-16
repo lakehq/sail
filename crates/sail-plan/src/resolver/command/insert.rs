@@ -548,7 +548,21 @@ impl PlanResolver<'_> {
         let input =
             self.align_replace_using_columns(input, &mode, &column_match, &info, true, false)?;
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
-        let input = Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?;
+        let input = if by_name
+            && info.format.eq_ignore_ascii_case("delta")
+            && matches!(mode, WriteMode::ReplaceUsing { .. })
+            && input.schema().fields().len() < info.columns.len()
+        {
+            Box::pin(self.rewrite_write_input_with_column_expressions(
+                input,
+                column_match,
+                &info,
+                state,
+            ))
+            .await?
+        } else {
+            Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?
+        };
         if by_name
             && let WriteMode::ReplaceUsing {
                 columns,
@@ -694,7 +708,20 @@ impl PlanResolver<'_> {
             info
         };
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
-        let input = Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?;
+        let input = if by_name
+            && matches!(mode, WriteMode::ReplaceUsing { .. })
+            && input.schema().fields().len() < info.columns.len()
+        {
+            Box::pin(self.rewrite_write_input_with_column_expressions(
+                input,
+                column_match,
+                &info,
+                state,
+            ))
+            .await?
+        } else {
+            Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?
+        };
         if by_name
             && let WriteMode::ReplaceUsing {
                 columns,
