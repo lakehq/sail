@@ -638,16 +638,24 @@ impl PlanResolver<'_> {
             let expression = self
                 .resolve_expression(argument.clone(), schema, state)
                 .await?;
-            if !matches!(
-                expression.get_type(schema)?,
-                DataType::Null
-                    | DataType::List(_)
-                    | DataType::LargeList(_)
-                    | DataType::FixedSizeList(_, _)
-            ) {
-                return Err(PlanError::invalid(
-                    "Procedure array argument must be an array",
-                ));
+            match expression.get_type(schema)? {
+                DataType::Null => {}
+                DataType::List(field)
+                | DataType::LargeList(field)
+                | DataType::FixedSizeList(field, _) => {
+                    if data_type == LakeProcedureDataType::StringArray
+                        && field.data_type().is_nested()
+                    {
+                        return Err(PlanError::invalid(
+                            "Procedure string array argument cannot contain nested elements",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(PlanError::invalid(
+                        "Procedure array argument must be an array",
+                    ));
+                }
             }
         }
         let target = match data_type {

@@ -326,6 +326,7 @@ impl IcebergProcedureType {
                     LakeProcedureParameter::required("table", string),
                     LakeProcedureParameter::optional("use_caching", LakeProcedureDataType::Boolean),
                     LakeProcedureParameter::optional("spec_id", LakeProcedureDataType::Int32),
+                    LakeProcedureParameter::optional("sort_by", LakeProcedureDataType::StringArray),
                 ],
                 vec![
                     LakeProcedureField::new(
