@@ -400,8 +400,7 @@ def test_rewrite_removes_dangling_equality_delete_only_on_target_branch(spark, s
         global_spec = table.spec()
         with table.update_spec() as update:
             update.add_identity("p")
-        for part in (1, 2):
-            table.append(pa.table({"id": [7, 8], "p": [part, part]}))
+        table.append(pa.table({"id": [7, 8, 7, 8], "p": [1, 1, 2, 2]}))
         path = _append_equality_delete_snapshot(table, pa.table({"id": [7]}), [1], partition_spec=global_spec)
         spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'")
         spark.sql(f"ALTER TABLE {name} CREATE BRANCH audit")
@@ -413,6 +412,12 @@ def test_rewrite_removes_dangling_equality_delete_only_on_target_branch(spark, s
             return spark.sql(f"""CALL system.rewrite_data_files(
                 table => '{name}', branch => 'audit', where => 'p = {part}',
                 options => map('rewrite-all', 'true', 'remove-dangling-deletes', '{str(cleanup).lower()}'))""").first()
+
+        # Both entries share a manifest. The first one already keeps the global delete live.
+        manifests = _current_manifest_list(before)["manifests"]
+        assert [m["added-files-count"] for m in manifests if m["content"] == "data"] == [2]
+        assert tuple(rewrite(3, True)) == (0, 0, 0, 0, 0)
+        assert _find_latest_metadata(path) == before
 
         first = rewrite(1, True)
         assert first.rewritten_data_files_count == 1

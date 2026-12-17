@@ -3,9 +3,15 @@
 # ruff: noqa: S608, F811
 """Iceberg REST publication of partial rewrite batches on a diverged branch."""
 
+import time
+
 import pytest
 from pyiceberg.table.snapshots import Operation
 
+from pysail.testing._dev.containers.cloud_storage import s3_passthrough_proxy
+from pysail.testing._dev.isolated_server import isolated_spark_connect_server
+from pysail.testing.spark.session import spark_session_factory
+from pysail.tests._dev.spark.catalog.iceberg.conftest import iceberg_rest_server_env
 from pysail.tests._dev.spark.catalog.iceberg.test_commit import _s3_object_keys
 from pysail.tests._dev.spark.catalog.iceberg.test_lakehouse_ddl import reference_catalog  # noqa: F401
 
@@ -99,3 +105,55 @@ def test_rewrite_partial_progress_on_branch(spark, reference_catalog, seaweedfs_
         assert _rows(after, after.current_snapshot().snapshot_id) == sorted([*expected, (4, 4)])
     finally:
         spark.sql(f"DROP NAMESPACE {namespace} CASCADE")
+
+
+@pytest.mark.parametrize("shuffle_backend", ["flight", "storage"])
+def test_cluster_publishes_first_group_while_next_group_is_reading(
+    iceberg_rest_endpoint, seaweedfs_host_endpoint, reference_catalog, shuffle_backend, tmp_path
+):
+    envs = {"SAIL_CLUSTER__SHUFFLE_BACKEND__TYPE": shuffle_backend}
+    if shuffle_backend == "storage":
+        envs["SAIL_CLUSTER__SHUFFLE_BACKEND__STORAGE__PATH"] = tmp_path.as_uri()
+    with (
+        s3_passthrough_proxy(seaweedfs_host_endpoint) as proxy,
+        isolated_spark_connect_server(
+            mode="local-cluster", envs=iceberg_rest_server_env(iceberg_rest_endpoint, proxy.endpoint) | envs
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        name = "early_progress.t"
+        spark.sql("CREATE NAMESPACE early_progress")
+        try:
+            spark.sql(f"CREATE TABLE {name} (id INT, p INT) USING iceberg PARTITIONED BY (p)")
+            spark.sql(f"INSERT INTO {name} VALUES (1,1), (2,2)")
+            before = reference_catalog.load_table(name)
+            second = next(task.file.file_path for task in before.scan().plan_files() if task.file.partition[0] == 2)
+            observed = []
+
+            # A single lane reads partitions in order. Hold the second GET until the first
+            # commit is visible through REST, with a timeout so a buffered shuffle fails cleanly.
+            def wait_for_commit(*_args):
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    table = reference_catalog.load_table(name)
+                    if table.metadata_location != before.metadata_location:
+                        observed.append(table)
+                        break
+                    time.sleep(0.1)
+
+            proxy.add_before_forward(lambda m, b, k: m == "GET" and f"s3://{b}/{k}" == second, wait_for_commit)
+            result = spark.sql(f"""CALL system.rewrite_data_files('{name}',
+                options => map('rewrite-all', 'true', 'partial-progress.enabled', 'true',
+                'partial-progress.max-commits', '2', 'max-concurrent-file-group-rewrites', '1'))""").first()
+            assert result.rewritten_data_files_count == 2
+            assert observed, "first group was not published before reading the second group"
+            first = observed[0].current_snapshot()
+            assert first.parent_snapshot_id == before.current_snapshot().snapshot_id
+            assert first.summary.operation == Operation.REPLACE
+            assert second in {task.file.file_path for task in observed[0].scan().plan_files()}
+            after = reference_catalog.load_table(name)
+            assert after.current_snapshot().parent_snapshot_id == first.snapshot_id
+            assert _rows(after, after.current_snapshot().snapshot_id) == [(1, 1), (2, 2)]
+        finally:
+            spark.sql("DROP NAMESPACE early_progress CASCADE")

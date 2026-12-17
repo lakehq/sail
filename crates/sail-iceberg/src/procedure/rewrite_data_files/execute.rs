@@ -11,6 +11,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_common::{Result, exec_err, internal_datafusion_err, internal_err};
 use futures::{TryStreamExt, stream};
 use sail_common_datafusion::error::NonRetryableError;
+use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
 use url::Url;
 
 use super::{PartialProgress, RewriteDataFilesPlan};
@@ -72,7 +73,13 @@ impl RewriteDataFilesPlan {
             removed_deletes: 0,
             failed: 0,
         };
-        let stream = committer.input.execute(0, committer.context.clone())?;
+        // Preserve the worker's per-group flushes through the shuffle reader.
+        let input_context = if partial.is_some() {
+            task_context_with_extension(&committer.context, Arc::new(EagerShuffleRead))
+        } else {
+            committer.context.clone()
+        };
+        let stream = committer.input.execute(0, input_context)?;
         if let Some(partial) = partial {
             // A retry of the entire task would replay published groups against the old
             // head and replace the real failure with stale snapshot conflicts.
@@ -276,6 +283,9 @@ impl RewriteCommitter {
             .files()
             .map(|file| DeleteFileIdentity::from_data_file(&file.data_file))
             .collect::<HashSet<_>>();
+        if dangling.is_empty() {
+            return Ok(());
+        }
         // Match every live file on this branch, including files outside the rewrite predicate
         // and groups whose rewrites failed. Puffin siblings are distinct by blob range.
         let selection = EntrySelection::live_data();
@@ -284,9 +294,6 @@ impl RewriteCommitter {
             .iter()
             .filter(|m| m.content == ManifestContentType::Data)
         {
-            if dangling.is_empty() {
-                return Ok(());
-            }
             for entry in manifest_entries(&store, manifest)
                 .await?
                 .into_iter()
@@ -299,10 +306,10 @@ impl RewriteCommitter {
                 for file in matched.positional.iter().chain(&matched.equality) {
                     dangling.remove(&DeleteFileIdentity::from_data_file(&file.data_file));
                 }
+                if dangling.is_empty() {
+                    return Ok(());
+                }
             }
-        }
-        if dangling.is_empty() {
-            return Ok(());
         }
         let meta = encode_commit_meta(CommitMeta {
             table_uri: self.table_url.to_string(),
