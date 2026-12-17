@@ -126,12 +126,12 @@ data:
 name: "test_dynamic_overwrite_replaces_only_touched_partitions_and_empty_input_is_a_noop.1"
 data:
   manifests:
-  - added-files-count: 0
-    added-rows-count: 0
+  - added-files-count: 1
+    added-rows-count: 2
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 1
-    deleted-rows-count: 2
+    deleted-files-count: 0
+    deleted-rows-count: 0
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -168,12 +168,12 @@ data:
       upper-bound: !!binary |
         Qg==
     sequence-number: 2
-  - added-files-count: 1
-    added-rows-count: 2
+  - added-files-count: 0
+    added-rows-count: 0
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
+    deleted-files-count: 1
+    deleted-rows-count: 2
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -336,12 +336,12 @@ data:
 name: "test_predicate_overwrite_rewrites_only_candidate_manifests.1"
 data:
   manifests:
-  - added-files-count: 0
-    added-rows-count: 0
+  - added-files-count: 1
+    added-rows-count: 2
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 1
-    deleted-rows-count: 2
+    deleted-files-count: 0
+    deleted-rows-count: 0
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -378,12 +378,12 @@ data:
       upper-bound: !!binary |
         Qg==
     sequence-number: 2
-  - added-files-count: 1
-    added-rows-count: 2
+  - added-files-count: 0
+    added-rows-count: 0
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
+    deleted-files-count: 1
+    deleted-rows-count: 2
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null

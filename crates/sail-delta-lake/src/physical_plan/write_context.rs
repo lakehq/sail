@@ -640,7 +640,12 @@ fn schema_without_writer_metric_columns(
             .fields()
             .iter()
             .filter(|field| {
-                !options.is_metric_column(field.name()) && preimage != Some(field.name().as_str())
+                !options.is_metric_column(field.name())
+                    && preimage != Some(field.name().as_str())
+                    && !options
+                        .materialized_row_tracking_columns
+                        .as_ref()
+                        .is_some_and(|(id, version)| field.name() == id || field.name() == version)
             })
             .cloned()
             .collect::<Vec<_>>(),

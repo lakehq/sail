@@ -883,7 +883,7 @@
       parser: crate::options::parsers::parse_u64
 
 - key: commit_manifest_target_size_bytes
-  description: Target manifest size for rewrite_manifests (not automatic write-time merging).
+  description: Target size in bytes for commit-time merging and rewrite_manifests.
   default:
     value: "8388608"
     parser: crate::options::parsers::parse_u64
@@ -897,8 +897,11 @@
       parser: crate::options::parsers::parse_u64
 
 - key: commit_manifest_min_count_to_merge
-  description: Iceberg table property controlling manifest merge threshold.
-  supported: false
+  description: Minimum count to merge the bin containing the first manifest of each content type.
+  default:
+    value: "100"
+    parser: crate::options::parsers::parse_usize
+  supported: true
   rust_type: usize
   scopes: [write]
   origins:
@@ -908,8 +911,11 @@
       parser: crate::options::parsers::parse_usize
 
 - key: commit_manifest_merge_enabled
-  description: Iceberg table property controlling manifest merge.
-  supported: false
+  description: Automatically merge compatible manifests during snapshot commits.
+  default:
+    value: "true"
+    parser: crate::options::parsers::parse_bool
+  supported: true
   rust_type: bool
   scopes: [write]
   origins:

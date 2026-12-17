@@ -162,6 +162,9 @@ pub struct DeltaCatalogState {
     /// Whether the catalog explicitly permits data file layout changes.
     #[serde(default)]
     pub data_reorganization_allowed: bool,
+    /// Whether the catalog explicitly permits cleanup of obsolete data files.
+    #[serde(default)]
+    pub data_cleanup_allowed: bool,
     /// All the ratified commits of the table when it was resolved, for a catalog that
     /// returned them with the table. They are requested from the catalog otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -235,7 +235,13 @@ impl ScanByAddsStreamState {
             .cloned()
             .collect::<Vec<_>>();
         if let Some(tracking) = &scan_config.row_tracking_columns {
-            for (_, col_name) in tracking.projected(&scan_config.file_metadata) {
+            let (row_id, version) = RowTrackingScanColumns::names(&snapshot_state)?;
+            for (field, _) in tracking.projected(&scan_config.file_metadata) {
+                let col_name = if field == FileMetadataField::RowId {
+                    &row_id
+                } else {
+                    &version
+                };
                 let mut metadata = std::collections::HashMap::new();
                 match kmode {
                     crate::spec::ColumnMappingMode::Name => {
@@ -566,7 +572,7 @@ impl ScanByAddsStreamState {
     }
 }
 
-/// OPTIMIZE projects the materialized columns directly. Queries project a
+/// A rewrite projects the materialized columns directly. Queries project a
 /// metadata struct, whose row-dependent children need separate Parquet inputs.
 fn row_tracking_scan_schema(config: &DeltaScanConfig, output: &SchemaRef) -> SchemaRef {
     let Some(tracking) = &config.row_tracking_columns else {
@@ -587,11 +593,13 @@ fn row_tracking_scan_schema(config: &DeltaScanConfig, output: &SchemaRef) -> Sch
             fields.push(Arc::new(Field::new(name, DataType::Int64, true)));
         }
         let default = if field == FileMetadataField::RowId {
-            fields.push(Arc::new(Field::new(
-                &tracking.row_index,
-                DataType::Int64,
-                false,
-            )));
+            if output.column_with_name(&tracking.row_index).is_none() {
+                fields.push(Arc::new(Field::new(
+                    &tracking.row_index,
+                    DataType::Int64,
+                    false,
+                )));
+            }
             &tracking.base_row_id
         } else {
             &tracking.default_commit_version

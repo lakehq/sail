@@ -76,7 +76,8 @@ def test_expire_imported_file_preserves_percent_named_neighbor(spark, tmp_path):
         spark.sql("DROP TABLE expire_import")
 
 
-def test_first_import_after_v3_upgrade_assigns_parent_lineage(spark, tmp_path):
+@pytest.mark.parametrize("min_count", [2, 100])
+def test_first_import_after_v3_upgrade_assigns_parent_lineage(spark, tmp_path, min_count):
     from pysail.testing._dev.spark.steps.iceberg import _current_row_lineage, _find_latest_metadata
 
     source = tmp_path / "import.parquet"
@@ -84,7 +85,7 @@ def test_first_import_after_v3_upgrade_assigns_parent_lineage(spark, tmp_path):
     pq.write_table(pa.table({"id": [3]}), source)
     spark.sql(
         f"CREATE TABLE upgraded_import (id BIGINT) USING iceberg LOCATION '{target}' "
-        "TBLPROPERTIES ('format-version'='2')"
+        f"TBLPROPERTIES ('format-version'='2', 'commit.manifest.min-count-to-merge'='{min_count}')"
     )
     try:
         spark.sql("INSERT INTO upgraded_import SELECT /*+ COALESCE(1) */ * FROM VALUES (1), (2)")
@@ -95,8 +96,9 @@ def test_first_import_after_v3_upgrade_assigns_parent_lineage(spark, tmp_path):
         lineage = _current_row_lineage(target)
         assert snapshot["added-rows"] == len(lineage)
         assert metadata["next-row-id"] == snapshot["first-row-id"] + snapshot["added-rows"]
-        assert {lineage[i][0] for i in (1, 2)} == {0, 1}
-        assert lineage[3][0] == max(lineage[i][0] for i in (1, 2)) + 1
+        # Spark assigns IDs in manifest-list order, beginning with the new import.
+        assert lineage[3][0] == 0
+        assert {lineage[i][0] for i in (1, 2)} == {1, 2}
         spark.sql("INSERT INTO upgraded_import VALUES (4)")
         assert _current_row_lineage(target)[4][0] == metadata["next-row-id"]
     finally:

@@ -101,7 +101,7 @@ fn restore_bounds(raw: Option<Vec<RawBound>>, decoded: &mut HashMap<i32, Datum>)
     Ok(())
 }
 
-pub(super) async fn read_entries(
+pub(crate) async fn read_entries(
     store: &StoreContext,
     descriptor: &ManifestFile,
     budget: &mut ManifestReadBudget,
