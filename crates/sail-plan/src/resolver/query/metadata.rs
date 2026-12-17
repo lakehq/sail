@@ -10,7 +10,6 @@ use sail_common::spec;
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::MetadataScan;
-use sail_sql_analyzer::expression::{visit_expression, visit_window};
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
@@ -356,5 +355,129 @@ impl PlanResolver<'_> {
             }
         }
         Ok(None)
+    }
+}
+
+/// Visit expressions in this scope, without entering subqueries.
+pub(in crate::resolver) fn visit_expression(
+    expr: &spec::Expr,
+    visit: &mut impl FnMut(&spec::Expr),
+) {
+    use spec::Expr;
+    visit(expr);
+    let mut child = |expr: &spec::Expr| visit_expression(expr, visit);
+    match expr {
+        Expr::UnresolvedAttribute { .. } => {}
+        Expr::Alias { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::InSubquery { expr, .. }
+        | Expr::LambdaFunction { function: expr, .. }
+        | Expr::NamedArgument { value: expr, .. }
+        | Expr::IdentifierClause { expr }
+        | Expr::Table { expr }
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotUnknown(expr) => child(expr),
+        Expr::UnresolvedFunction(f) => {
+            f.arguments.iter().for_each(&mut child);
+            for (_, arg) in &f.named_arguments {
+                child(arg);
+            }
+            if let Some(filter) = &f.filter {
+                child(filter);
+            }
+            for sort in f.order_by.iter().flatten() {
+                child(&sort.child);
+            }
+        }
+        Expr::UnresolvedExtractValue {
+            child: left,
+            extraction: right,
+        }
+        | Expr::SimilarTo {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::IsDistinctFrom { left, right }
+        | Expr::IsNotDistinctFrom { left, right } => {
+            child(left);
+            child(right);
+        }
+        Expr::InList { expr, list, .. } => {
+            child(expr);
+            list.iter().for_each(child);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            child(expr);
+            child(low);
+            child(high);
+        }
+        Expr::Window {
+            window_function,
+            window,
+        } => {
+            child(window_function);
+            visit_window(window, &mut child);
+        }
+        Expr::UpdateFields {
+            struct_expression,
+            value_expression,
+            ..
+        } => {
+            child(struct_expression);
+            if let Some(value) = value_expression {
+                child(value);
+            }
+        }
+        Expr::CommonInlineUserDefinedFunction(f) => f.arguments.iter().for_each(child),
+        Expr::SortOrder(sort) => child(&sort.child),
+        Expr::CallFunction { arguments, .. }
+        | Expr::Subquery {
+            in_subquery_values: arguments,
+            ..
+        }
+        | Expr::Rollup(arguments)
+        | Expr::Cube(arguments) => arguments.iter().for_each(child),
+        Expr::GroupingSets(sets) => sets.iter().flatten().for_each(child),
+        Expr::UnresolvedStar {
+            wildcard_options, ..
+        } => {
+            for replacement in wildcard_options.replace_columns.iter().flatten() {
+                child(&replacement.expression);
+            }
+        }
+        Expr::UnresolvedNamedLambdaVariable(_)
+        | Expr::UnresolvedRegex { .. }
+        | Expr::Literal(_)
+        | Expr::ScalarSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::UnresolvedDate { .. }
+        | Expr::UnresolvedTime { .. }
+        | Expr::UnresolvedTimestamp { .. }
+        | Expr::DefaultColumnValue
+        | Expr::Placeholder(_) => {}
+    }
+}
+
+fn visit_window(window: &spec::Window, visit: &mut impl FnMut(&spec::Expr)) {
+    if let spec::Window::Unnamed {
+        cluster_by,
+        partition_by,
+        order_by,
+        ..
+    } = window
+    {
+        cluster_by.iter().chain(partition_by).for_each(&mut *visit);
+        for sort in order_by {
+            visit(&sort.child);
+        }
     }
 }

@@ -34,9 +34,9 @@ use sail_common_datafusion::column_features::{
 };
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
-    BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaCheckConstraintExpr, DeltaConstraintViolation,
-    LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
-    TableDefinitionReplace, create_sort_order, find_path_in_options, find_write_option,
+    BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaAppendPredicate, DeltaCheckConstraintExpr,
+    DeltaConstraintViolation, LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode,
+    SourceInfo, TableDefinitionReplace, create_sort_order, find_path_in_options, find_write_option,
 };
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::lakesource::{
@@ -183,6 +183,7 @@ impl DataSource for DeltaLakeSource {
         let SinkInfo {
             input,
             identity_columns_to_track,
+            delta_append_predicate,
             sql_insert,
             mode,
             partition_by,
@@ -263,6 +264,7 @@ impl DataSource for DeltaLakeSource {
                 Arc::new(input),
                 DeltaWriteNodeOptions {
                     replace_where_check,
+                    append_predicate: delta_append_predicate,
                     identity_columns_to_track,
                     output: if sql_insert {
                         CommandOutput::Empty
@@ -284,45 +286,30 @@ impl DataSource for DeltaLakeSource {
     }
 }
 
-// Delta checks references in the parsed predicate, even though an append never evaluates it.
-// The conflict checker's SQL subset would reject valid functions and arithmetic on partitions.
 fn validate_layout_append_predicate(
-    config: &SessionConfig,
     partitions: &[String],
     sql: &str,
-    target_alias: Option<&str>,
+    predicate: Option<DeltaAppendPredicate>,
 ) -> Result<()> {
-    use sail_common::spec::Expr;
-    use sail_sql_analyzer::expression::{from_ast_expression, visit_expression};
-
-    let expr = sail_sql_analyzer::parser::parse_expression(sql)
-        .and_then(from_ast_expression)
-        .map_err(|e| {
-            DataFusionError::Plan(format!(
-                "[DELTA_FAILED_RECOGNIZE_PREDICATE] Cannot recognize the predicate '{sql}': {e}"
-            ))
-        })?;
-    let case_sensitive = crate::options::session_bool(config, "spark.sql.caseSensitive", false)?;
-    let matches =
-        |a: &str, b: &str| a == b || (!case_sensitive && spark_case_insensitive_name_eq(a, b));
-    let mut partition_only = true;
-    visit_expression(&expr, &mut |expr| match expr {
-        Expr::UnresolvedAttribute { name, .. } => {
-            let column = match name.parts() {
-                [column] => Some(column),
-                [alias, column] if target_alias.is_some_and(|a| matches(a, alias.as_ref())) => {
-                    Some(column)
-                }
-                _ => None,
-            };
-            partition_only &=
-                column.is_some_and(|c| partitions.iter().any(|p| matches(p, c.as_ref())));
+    let partition_only = match predicate {
+        Some(DeltaAppendPredicate::Columns {
+            names,
+            case_sensitive,
+        }) => names.iter().all(|name| {
+            partitions
+                .iter()
+                .any(|p| p == name || (!case_sensitive && spark_case_insensitive_name_eq(p, name)))
+        }),
+        Some(DeltaAppendPredicate::DataFilter) => false,
+        Some(DeltaAppendPredicate::Invalid(error)) => {
+            return plan_err!(
+                "[DELTA_FAILED_RECOGNIZE_PREDICATE] Cannot recognize the predicate '{sql}': {error}"
+            );
         }
-        Expr::ScalarSubquery { .. } | Expr::Exists { .. } | Expr::InSubquery { .. } => {
-            partition_only = false
+        None => {
+            return datafusion::common::internal_err!("missing Delta append predicate analysis");
         }
-        _ => {}
-    });
+    };
     if !partition_only {
         return plan_err!(
             "[DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET] 'replaceWhere' requires a partition predicate with dataChange=false"
@@ -762,6 +749,8 @@ impl LakeSource for DeltaLakeSource {
 pub struct DeltaWriteNodeOptions {
     #[educe(Debug(ignore))]
     pub replace_where_check: Option<Expr>,
+    #[educe(Debug(ignore))]
+    pub append_predicate: Option<DeltaAppendPredicate>,
     pub identity_columns_to_track: Vec<String>,
     pub output: CommandOutput,
     pub path: String,
@@ -843,6 +832,7 @@ pub(crate) async fn plan_delta_write(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let DeltaWriteNodeOptions {
         replace_where_check,
+        append_predicate,
         identity_columns_to_track,
         output,
         path,
@@ -1315,8 +1305,7 @@ pub(crate) async fn plan_delta_write(
                         "[DELTA_REPLACE_WHERE_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot combine dynamic partition overwrite with replaceWhere"
                     );
                 }
-                let alias = find_write_option(&node.options().options, "targetAlias");
-                validate_layout_append_predicate(ctx.config(), partitions, sql, alias)?;
+                validate_layout_append_predicate(partitions, sql, append_predicate)?;
             }
         } else {
             crate::transaction::PROTOCOL

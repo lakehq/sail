@@ -683,6 +683,7 @@ def test_cdf_layout_rewrite_append_only(spark, tmp_path):
         ({"replaceWhere": "t.p = 2"}, "DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"),
         ({"replaceWhere": ""}, "DELTA_FAILED_RECOGNIZE_PREDICATE"),
         ({"replaceWhere": "p = 2", "partitionOverwriteMode": "dynamic"}, "DELTA_REPLACE_WHERE_WITH_DYNAMIC"),
+        ({"replaceWhere": "(", "partitionOverwriteMode": "dynamic"}, "DELTA_REPLACE_WHERE_WITH_DYNAMIC"),
     ]:
         with pytest.raises(Exception, match=error):
             source.write.format("delta").mode("append").options(dataChange=False, **options).save(str(path))
@@ -697,6 +698,39 @@ def test_cdf_layout_rewrite_append_only(spark, tmp_path):
     assert all(a["dataChange"] is False for a in adds)
     assert _feed(spark, path, 1, 1).collect() == []
     assert spark.read.format("delta").load(str(path)).collect() == [(1, 2), (1, 2)]
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["path", "named"])
+def test_cdf_layout_append_predicate_references(spark, tmp_path, named):
+    table = "layout_append"
+    path = tmp_path / table
+    target = table if named else f"delta.`{escape_sql_identifier(str(path))}`"
+    source = spark.sql("SELECT 1 AS id, 2 AS p")
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+
+    def append(predicate):
+        source.writeTo(target).options(dataChange=False, replaceWhere=predicate, targetAlias="t").append()
+
+    try:
+        source.write.format("delta").partitionBy("p").options(
+            **{"path": str(path), "delta.enableChangeDataFeed": True}
+        ).saveAsTable(table)
+        before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+        spark.conf.set(key, True)
+        for predicate in ["T.p = 2", "t.P = 2", "t.t.p = 2", "p IN (SELECT 2)", "EXISTS (SELECT 1)", "p = (SELECT 2)"]:
+            with pytest.raises(Exception, match="DELTA_REPLACE_WHERE_WITH_FILTER_DATA_CHANGE_UNSET"):
+                append(predicate)
+            assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file()} == before
+
+        # Delta Spark 4.5.0 checks the references but never evaluates the predicate on append.
+        spark.conf.set(key, False)
+        append("abs(T.P) = 99")
+        assert spark.table(table).collect() == [(1, 2), (1, 2)]
+        assert _feed(spark, path, 1).collect() == []
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
 def test_cdf_layout_append_named_table_retry(spark, tmp_path):

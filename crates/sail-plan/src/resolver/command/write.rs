@@ -36,8 +36,9 @@ use sail_common_datafusion::column_features::{
     ColumnFeatures, ColumnFeaturesBuilder, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
 };
 use sail_common_datafusion::datasource::{
-    BucketBy, CatalogFileCommit, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo,
-    TableDefinitionReplace, find_path_in_options, find_write_option, is_lakehouse_format,
+    BucketBy, CatalogFileCommit, DataSourceRegistry, DeltaAppendPredicate, OptionLayer, SinkInfo,
+    SinkMode, SourceInfo, TableDefinitionReplace, find_path_in_options, find_write_option,
+    is_lakehouse_format,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
@@ -63,6 +64,7 @@ use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::cast::cast_struct_positionally;
+use crate::resolver::query::visit_expression;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
 
@@ -501,6 +503,7 @@ impl PlanResolver<'_> {
         let mut sink_info = SinkInfo {
             input: input.clone(),
             identity_columns_to_track,
+            delta_append_predicate: None,
             sql_insert,
             // The mode will be set later so the value here is just a placeholder.
             mode: SinkMode::ErrorIfExists,
@@ -1843,6 +1846,15 @@ impl PlanResolver<'_> {
                 replace_table_json: deferred_replace_table_json,
                 path_glob_filter: None,
             });
+        }
+        if write_format.eq_ignore_ascii_case("delta")
+            && matches!(sink_info.mode, SinkMode::Append)
+            && Self::is_delta_layout_write(&sink_info.options)
+            && let Some((_, sql)) =
+                Self::find_last_write_option(&sink_info.options, &["replaceWhere", "replace_where"])
+        {
+            let alias = find_write_option(&sink_info.options, "targetAlias");
+            sink_info.delta_append_predicate = Some(self.delta_append_predicate(sql, alias));
         }
         let plan = data_source
             .create_writer(&self.ctx.state(), sink_info)
@@ -3865,6 +3877,53 @@ impl PlanResolver<'_> {
             }
         }
         None
+    }
+
+    // An append never evaluates replaceWhere. Inspect references without binding
+    // functions or resolving the predicate against the incoming rows.
+    fn delta_append_predicate(
+        &self,
+        sql: &str,
+        target_alias: Option<&str>,
+    ) -> DeltaAppendPredicate {
+        use spec::Expr;
+
+        let expr = match sail_sql_analyzer::parser::parse_expression(sql)
+            .and_then(sail_sql_analyzer::expression::from_ast_expression)
+        {
+            Ok(expr) => expr,
+            Err(error) => return DeltaAppendPredicate::Invalid(error.to_string()),
+        };
+        let case_sensitive = self.config.case_sensitive;
+        let matches_alias = |alias: &str| {
+            target_alias.is_some_and(|target| {
+                target == alias
+                    || (!case_sensitive && spark_case_insensitive_name_eq(target, alias))
+            })
+        };
+        let mut names = vec![];
+        let mut data_filter = false;
+        visit_expression(&expr, &mut |expr| match expr {
+            Expr::UnresolvedAttribute { name, .. } => match name.parts() {
+                [column] => names.push(column.as_ref().to_owned()),
+                [alias, column] if matches_alias(alias.as_ref()) => {
+                    names.push(column.as_ref().to_owned())
+                }
+                _ => data_filter = true,
+            },
+            Expr::ScalarSubquery { .. } | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                data_filter = true
+            }
+            _ => {}
+        });
+        if data_filter {
+            DeltaAppendPredicate::DataFilter
+        } else {
+            DeltaAppendPredicate::Columns {
+                names,
+                case_sensitive,
+            }
+        }
     }
 
     pub(super) fn resolve_delta_layout_mode(

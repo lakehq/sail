@@ -276,6 +276,7 @@ mod tests {
         let info = SinkInfo {
             input: input.clone(),
             identity_columns_to_track: vec![],
+            delta_append_predicate: None,
             sql_insert: false,
             mode: SinkMode::OverwriteIf {
                 condition: Box::new(ExprWithSource::new(col("p").eq(lit(1)), None)),

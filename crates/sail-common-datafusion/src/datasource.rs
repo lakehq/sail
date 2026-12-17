@@ -366,6 +366,18 @@ pub struct CatalogFileCommit {
     pub path_glob_filter: Option<String>,
 }
 
+/// References in an unevaluated Delta append `replaceWhere` predicate.
+/// The writer checks table and option conflicts before reporting parse errors.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
+pub enum DeltaAppendPredicate {
+    Columns {
+        names: Vec<String>,
+        case_sensitive: bool,
+    },
+    DataFilter,
+    Invalid(String),
+}
+
 /// Information required to create a data writer.
 #[derive(Debug, Clone)]
 pub struct SinkInfo {
@@ -375,6 +387,7 @@ pub struct SinkInfo {
     /// SQL INSERT has a format-selected result, unlike CTAS and internal writes.
     pub sql_insert: bool,
     pub mode: SinkMode,
+    pub delta_append_predicate: Option<DeltaAppendPredicate>,
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
