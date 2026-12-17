@@ -541,6 +541,71 @@ def test_iceberg_scoped_overwrite_null_partition_with_active_deletes(spark, tmp_
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
+@pytest.mark.parametrize("mode", ["predicate", "dynamic"])
+def test_iceberg_scoped_overwrite_after_spec_evolution_with_historical_deletes(spark, tmp_path, mode):
+    table_name = f"iceberg_ow_hist_spec_del_{mode}"
+    location = tmp_path / table_name
+    escaped_location = escape_sql_string_literal(str(location))
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id BIGINT, category STRING, value BIGINT)
+        USING iceberg
+        LOCATION '{escaped_location}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'merge-on-read',
+            'write.delete.granularity' = 'partition'
+        )
+        """
+    )
+    try:
+        schema = "id BIGINT, category STRING, value BIGINT"
+        # Seed two unpartitioned (spec 0) data files, evolve to spec 1, append spec-1 data, then
+        # create a partition-scoped spec-0 position delete covering both spec-0 files so
+        # rewrite_data_files(remove-dangling-deletes=false) leaves a live spec-0 delete file.
+        spark.createDataFrame([(1, "A", 10), (2, "A", 20)], schema=schema).writeTo(table_name).append()
+        spark.createDataFrame([(3, "A", 30), (4, "A", 40)], schema=schema).writeTo(table_name).append()
+        spark.sql(f"ALTER TABLE {table_name} ADD PARTITION FIELD category")
+        spark.createDataFrame([(10, "A", 100), (20, "B", 200)], schema=schema).writeTo(table_name).append()
+        spark.sql(f"DELETE FROM {table_name} WHERE id IN (1, 3)")  # noqa: S608
+        spark.sql(
+            f"CALL system.rewrite_position_delete_files(table => '{table_name}', options => map('rewrite-all', 'true'))"
+        ).collect()
+        spark.sql(
+            f"CALL system.rewrite_data_files(table => '{table_name}', where => 'id < 10', "
+            "options => map('rewrite-all', 'true', 'remove-dangling-deletes', 'false'))"
+        ).collect()
+        live_deletes = spark.sql(
+            f"SELECT spec_id FROM {table_name}.files WHERE content != 0"  # noqa: S608
+        ).collect()
+        assert [int(r["spec_id"]) for r in live_deletes] == [0]
+
+        # All live data files use spec 1; overwriting A succeeds and retains the newer spec-0 delete.
+        _run_scoped_overwrite(
+            spark,
+            table_name,
+            spark.createDataFrame([(99, "A", 999)], schema=schema),
+            mode,
+            "A",
+        )
+        assert _rows(spark, table_name) == [(20, "B", 200), (99, "A", 999)]
+        assert len(_live_delete_rows(spark, table_name)) == 1
+
+        # Overwriting B leaves only data files newer than the spec-0 delete, dropping it as obsolete.
+        _run_scoped_overwrite(
+            spark,
+            table_name,
+            spark.createDataFrame([(88, "B", 888)], schema=schema),
+            mode,
+            "B",
+        )
+        assert _rows(spark, table_name) == [(88, "B", 888), (99, "A", 999)]
+        assert _live_delete_rows(spark, table_name) == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
 def test_iceberg_dynamic_partition_overwrite_preserves_untouched_partitions(spark, tmp_path):
     table_name = "iceberg_dynamic_partition_overwrite"
     location = tmp_path / table_name
