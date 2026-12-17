@@ -448,16 +448,6 @@ pub enum LakeSourceAlterTableOperation {
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
 #[async_trait]
 pub trait LakeSource: DataSource {
-    /// Return files outside the table directory that retained snapshots still
-    /// reference, even after a change to the table's write location.
-    async fn external_snapshot_files(
-        &self,
-        _runtime: &RuntimeEnv,
-        _metadata: &[u8],
-    ) -> Result<Vec<String>> {
-        not_impl_err!("snapshot file discovery is not supported")
-    }
-
     /// Append requested hidden fields to a regular read, leaving the cached source unchanged.
     fn with_metadata_columns(
         &self,

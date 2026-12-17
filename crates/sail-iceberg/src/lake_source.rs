@@ -355,16 +355,6 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
-    async fn external_snapshot_files(
-        &self,
-        runtime: &datafusion::execution::runtime_env::RuntimeEnv,
-        metadata: &[u8],
-    ) -> Result<Vec<String>> {
-        let metadata = TableMetadata::from_json(metadata)
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        crate::procedure::external_snapshot_files(runtime, &metadata).await
-    }
-
     fn with_metadata_columns(
         &self,
         source: &dyn TableSource,

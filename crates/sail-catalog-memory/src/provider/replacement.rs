@@ -182,12 +182,17 @@ impl MemoryCatalogProvider {
         // Promote any matching reservation to catalog-owned before spawning the
         // detached publication task so caller cancellation cannot release the
         // location while publication is in flight or ends with CommitStateUnknown.
+        let physical = if replacement.is_external {
+            std::borrow::Cow::Borrowed(replacement.location.as_str())
+        } else {
+            sail_catalog::utils::managed_storage_location(
+                &replacement.location,
+                &replacement.format,
+            )?
+        };
         let mut promoted_ids = Vec::new();
         for mut entry in reserved_locations.iter_mut() {
-            if entry.database == database
-                && entry.table == table
-                && entry.location == replacement.location
-            {
+            if entry.database == database && entry.table == table && entry.location == physical {
                 entry.catalog_owned = true;
                 promoted_ids.push(*entry.key());
             }
@@ -199,7 +204,7 @@ impl MemoryCatalogProvider {
                 super::ReservedLocation {
                     database: database.clone(),
                     table: table.clone(),
-                    location: replacement.location.clone(),
+                    location: physical.into_owned(),
                     catalog_owned: true,
                 },
             );
@@ -258,7 +263,10 @@ impl MemoryCatalogProvider {
                         {
                             let backup = &backup.name;
                             original.name.clone_from(backup);
-                            if let TableKind::Table { properties, .. } = &mut original.kind {
+                            if let TableKind::Table { properties, is_external, .. } = &mut original.kind {
+                                // The migrated table now owns the directory. The backup is
+                                // only a reader, even if its listing properties change.
+                                *is_external = true;
                                 properties.push((
                                     sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY
                                         .into(),
@@ -271,7 +279,7 @@ impl MemoryCatalogProvider {
                         db.tables.insert(table.clone(), status);
                         db.changed(&table);
                     } else if matches!(result, Err(CatalogError::CommitStateUnknown(_))) {
-                        db.uncertain_tables.insert(table.clone());
+                        db.uncertain_tables.insert(table.clone(), UncertainOperation::Replacement);
                     }
                 });
                 result

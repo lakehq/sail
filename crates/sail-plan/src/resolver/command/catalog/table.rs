@@ -944,7 +944,15 @@ impl PlanResolver<'_> {
         };
         let unique_location = || format!("{location}-{}", uuid::Uuid::new_v4());
         if database.location.is_none() {
-            return Ok((unique_location(), None));
+            let location = unique_location();
+            if catalog_manager
+                .session_local_catalog_provider(&database.catalog)?
+                .is_some()
+            {
+                // UUID directories skip the occupancy probe but still need a valid writer key.
+                sail_catalog::utils::managed_storage_location(&location, format)?;
+            }
+            return Ok((location, None));
         }
         let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)?
         else {
@@ -974,13 +982,8 @@ impl PlanResolver<'_> {
             Err(CatalogError::NotFound(CatalogObject::Table, _)) => {}
             Err(error) => return Err(error.into()),
         }
-        let physical;
-        let candidate = if format.eq_ignore_ascii_case("iceberg") {
-            physical = sail_catalog::utils::iceberg_storage_location(&location)?;
-            &physical
-        } else {
-            &location
-        };
+        let physical = sail_catalog::utils::managed_storage_location(&location, format)?;
+        let candidate = physical.as_ref();
         let dir = sail_catalog::utils::resolve_local_table_dir(candidate, "CREATE TABLE")?
             .map(sail_catalog::utils::normalize_local_table_dir);
         let occupied = match dir.as_deref() {
@@ -1003,7 +1006,7 @@ impl PlanResolver<'_> {
             .reserve_managed_table_location(
                 &namespace,
                 last.as_ref(),
-                &location,
+                candidate,
                 empty_dir,
                 !occupied,
             )

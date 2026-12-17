@@ -4,13 +4,12 @@ use std::sync::Arc;
 
 use datafusion::common::config::ConfigNonZeroUsize;
 use datafusion::common::{Result, internal_err};
-use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::functions_aggregate::first_last::first_value_udaf;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_expr::registry::FunctionRegistry;
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
-use sail_catalog::command::RuntimeManagedTableDropStorage;
 use sail_catalog::provider::CatalogCacheManager;
 use sail_catalog_memory::MemoryCatalogLocations;
 use sail_catalog_system::service::SystemTableService;
@@ -32,7 +31,7 @@ use sail_physical_optimizer::{
 };
 use sail_telemetry::telemetry::global_system_store_reader;
 
-use crate::catalog::create_catalog_manager_with_session;
+use crate::catalog::create_catalog_manager_with_locations;
 use crate::formats::create_data_source_registry;
 use crate::optimizer::{default_analyzer_rules, default_optimizer_rules};
 use crate::planner::new_query_planner;
@@ -119,11 +118,7 @@ impl SessionFactory<ServerSessionInfo> for ServerSessionFactory {
 }
 
 impl ServerSessionFactory {
-    fn create_session_config(
-        &mut self,
-        info: &mut ServerSessionInfo,
-        runtime_env: Arc<RuntimeEnv>,
-    ) -> Result<SessionConfig> {
+    fn create_session_config(&mut self, info: &mut ServerSessionInfo) -> Result<SessionConfig> {
         let Some(job_runner) = info.job_runner.take() else {
             return internal_err!("job runner is missing from server session information");
         };
@@ -131,24 +126,17 @@ impl ServerSessionFactory {
             self.config.mode,
             ExecutionMode::LocalCluster | ExecutionMode::KubernetesCluster
         );
-        let registry = create_data_source_registry()?;
-        let session = self.catalog_locations.session().with_storage(Arc::new(
-            RuntimeManagedTableDropStorage {
-                registry: Some(registry.clone()),
-                runtime_env,
-            },
-        ));
         let mut config = SessionConfig::new()
             .with_extension(Arc::new(self.runtime.clone()))
             // We do not use the DataFusion catalog and schema since we manage catalogs ourselves.
             .with_create_default_catalog_and_schema(false)
             .with_information_schema(false)
-            .with_extension(registry)
-            .with_extension(Arc::new(create_catalog_manager_with_session(
+            .with_extension(create_data_source_registry()?)
+            .with_extension(Arc::new(create_catalog_manager_with_locations(
                 &self.config,
                 self.runtime.clone(),
                 self.catalog_cache_manager.clone(),
-                &session,
+                &self.catalog_locations,
             )?))
             .with_extension(Arc::new(ActivityTracker::new()))
             .with_extension(Arc::new(JobService::new(job_runner)))
@@ -190,6 +178,7 @@ impl ServerSessionFactory {
     }
 
     fn create_session_state(&mut self, info: &mut ServerSessionInfo) -> Result<SessionState> {
+        let mut config = self.create_session_config(info)?;
         let RegisteredSessionRuntime {
             runtime_env,
             multipart,
@@ -201,7 +190,6 @@ impl ServerSessionFactory {
         } = self
             .runtime_env
             .create_with_registry(|builder| self.mutator.mutate_runtime_env(builder, info))?;
-        let mut config = self.create_session_config(info, runtime_env.clone())?;
         if let Some(multipart) = multipart {
             config.set_extension(multipart);
         }

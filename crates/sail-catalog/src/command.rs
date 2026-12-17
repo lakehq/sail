@@ -917,7 +917,6 @@ impl CatalogCommand {
                     prepare_table_storage_credentials_eviction(ctx, manager, &table);
                 let drop_storage: std::sync::Arc<dyn crate::provider::ManagedTableDropStorage> =
                     std::sync::Arc::new(RuntimeManagedTableDropStorage {
-                        registry: ctx.extension::<DataSourceRegistry>().ok(),
                         runtime_env: ctx.runtime_env(),
                     });
                 if cache_scope.is_some() || cred_eviction.is_some() {
@@ -3199,50 +3198,33 @@ struct DescribeFunctionRow {
     function_desc: String,
 }
 
-pub struct RuntimeManagedTableDropStorage {
-    pub registry: Option<std::sync::Arc<DataSourceRegistry>>,
-    pub runtime_env: std::sync::Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+struct RuntimeManagedTableDropStorage {
+    runtime_env: std::sync::Arc<datafusion::execution::runtime_env::RuntimeEnv>,
 }
 
 #[async_trait::async_trait]
 impl crate::provider::ManagedTableDropStorage for RuntimeManagedTableDropStorage {
-    async fn read_iceberg_metadata(
+    async fn iceberg_gc_enabled(
         &self,
         location: &str,
         source: &crate::utils::IcebergMetadataSource,
-    ) -> CatalogResult<Option<crate::utils::LocalIcebergMetadata>> {
+    ) -> CatalogResult<Option<bool>> {
         let Some(path) = source.remote_path(location)? else {
             return Ok(None);
         };
         let resolved =
-            sail_object_store::resolve_object_store_path(self.runtime_env.as_ref(), &path)
+            sail_object_store::resolve_managed_table_path(self.runtime_env.as_ref(), &path)
                 .map_err(|e| {
                     CatalogError::External(format!(
                         "DROP TABLE cannot resolve table location {location}: {e}"
                     ))
                 })?;
-        crate::utils::read_remote_iceberg_metadata_properties(
-            resolved.store(),
-            resolved.prefix(),
-            source,
-        )
-        .await
-    }
-
-    async fn iceberg_snapshot_files(&self, metadata: &[u8]) -> CatalogResult<Vec<String>> {
-        let registry = self.registry.as_ref().ok_or_else(|| {
-            CatalogError::Internal(
-                "missing data source registry for Iceberg snapshot discovery".into(),
-            )
-        })?;
-        Ok(registry
-            .get_lake_source("iceberg")?
-            .external_snapshot_files(&self.runtime_env, metadata)
-            .await?)
+        crate::utils::read_remote_iceberg_gc_enabled(resolved.store(), resolved.prefix(), source)
+            .await
     }
 
     async fn delete_table_location(&self, location: &str) -> CatalogResult<()> {
-        let resolved = sail_object_store::resolve_object_store_path(
+        let resolved = sail_object_store::resolve_managed_table_path(
             self.runtime_env.as_ref(),
             &crate::utils::catalog_literal_url(location),
         )
@@ -3262,9 +3244,15 @@ impl crate::provider::ManagedTableDropStorage for RuntimeManagedTableDropStorage
         )
         .await
         .map_err(|e| {
-            CatalogError::External(format!(
-                "DROP TABLE failed to delete table directory {location}: {e}"
-            ))
+            let message = format!("DROP TABLE failed to delete table directory {location}: {e}");
+            match e {
+                sail_object_store::DeleteDirectoryError::BeforeDelete(_) => {
+                    CatalogError::External(message)
+                }
+                sail_object_store::DeleteDirectoryError::AfterDeleteAttempt(_) => {
+                    CatalogError::CommitStateUnknown(message.into())
+                }
+            }
         })
     }
 }
@@ -3738,20 +3726,6 @@ mod tests {
         for location in ["", "file://otherhost/tmp/t"] {
             assert!(local_table_dir(location).is_err(), "{location}");
         }
-    }
-
-    #[test]
-    fn purge_references_keep_ambiguous_locations_protected()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let cwd = std::env::current_dir()?;
-        assert_eq!(crate::utils::resolve_purge_reference("")?, Some(cwd));
-        #[cfg(unix)]
-        assert_eq!(
-            crate::utils::resolve_purge_reference("file://otherhost/tmp/a%20b")?,
-            Some(std::path::PathBuf::from("/tmp/a b"))
-        );
-        assert!(crate::utils::resolve_purge_reference("file://[invalid/path").is_err());
-        Ok(())
     }
 
     #[test]

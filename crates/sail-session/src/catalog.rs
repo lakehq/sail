@@ -20,7 +20,7 @@ use sail_catalog_iceberg::{
     IcebergRestCatalogOptions, IcebergRestCatalogProvider, OAuthCatalogCredentials, OAuthOptions,
     SigV4Options, resolve_oauth_token_url,
 };
-use sail_catalog_memory::{MemoryCatalogLocations, MemoryCatalogProvider, MemoryCatalogSession};
+use sail_catalog_memory::{MemoryCatalogLocations, MemoryCatalogProvider};
 use sail_catalog_onelake::{OneLakeApiKind, OneLakeCatalogProvider};
 use sail_catalog_system::{SYSTEM_CATALOG_NAME, SystemCatalogProvider};
 use sail_catalog_unity::{UnityCatalogConfig, UnityCatalogOptions, UnityCatalogProvider};
@@ -33,20 +33,16 @@ pub fn create_catalog_manager(
     runtime: RuntimeHandle,
     cache_manager: Arc<CatalogCacheManager>,
 ) -> Result<CatalogManager> {
-    create_catalog_manager_with_session(
-        config,
-        runtime,
-        cache_manager,
-        &Arc::new(MemoryCatalogLocations::default()).session(),
-    )
+    create_catalog_manager_with_locations(config, runtime, cache_manager, &Arc::default())
 }
 
-pub(crate) fn create_catalog_manager_with_session(
+pub(crate) fn create_catalog_manager_with_locations(
     config: &AppConfig,
     runtime: RuntimeHandle,
     cache_manager: Arc<CatalogCacheManager>,
-    session: &MemoryCatalogSession,
+    locations: &Arc<MemoryCatalogLocations>,
 ) -> Result<CatalogManager> {
+    let session = locations.session();
     let mut catalogs = config
         .catalog
         .list

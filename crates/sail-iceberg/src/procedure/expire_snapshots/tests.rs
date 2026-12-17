@@ -531,50 +531,6 @@ async fn selected_inventory_preserves_file_kinds_and_shared_statistics() {
 }
 
 #[tokio::test]
-async fn catalog_inventory_limit_counts_only_external_references() {
-    let version = FormatVersion::V3;
-    let mut external = entry(3, version);
-    external.data_file.file_path = "memory://bucket/table-other/data.parquet".into();
-    let (store, url, mut metadata, _) = rewrite_fixture(
-        version,
-        vec![
-            (0, vec![entry(1, version)]),
-            (0, vec![entry(2, version)]),
-            (0, vec![external]),
-        ],
-        false,
-    )
-    .await;
-    metadata.statistics.push(
-        serde_json::from_value(serde_json::json!({
-            "snapshot-id": 10, "statistics-path": "metadata/stats.puffin",
-            "file-size-in-bytes": 1, "file-footer-size-in-bytes": 0, "blob-metadata": []
-        }))
-        .expect("statistics"),
-    );
-
-    let result = scan_inventory(&store, &url, &metadata, InventoryScope::Catalog, 1)
-        .await
-        .expect("one external file, even after the manifest cache fills");
-    assert_eq!(result.paths.len(), 1);
-    assert!(
-        result
-            .paths
-            .contains_key(&Path::from("table-other/data.parquet").into())
-    );
-
-    metadata.statistics[0].statistics_path = "memory://foreign/table/metadata/stats.puffin".into();
-    assert!(matches!(
-        scan_inventory(&store, &url, &metadata, InventoryScope::Catalog, 1).await,
-        Err(DataFusionError::Plan(_))
-    ));
-    let result = scan_inventory(&store, &url, &metadata, InventoryScope::Catalog, 2)
-        .await
-        .expect("both external files fit");
-    assert_eq!(result.paths.len(), 2);
-}
-
-#[tokio::test]
 async fn inventory_limit_counts_retained_paths_and_noop_validates_them() {
     let (store, url, mut metadata) = fixture().await;
     for ids in [HashSet::from([10]), HashSet::new()] {

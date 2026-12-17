@@ -38,28 +38,22 @@ pub struct RegisteredIcebergSnapshot {
     pub summary: std::collections::HashMap<String, String>,
 }
 
-/// A trait that defines the interface for a catalog.
-/// A catalog contains *databases*, where each database has a multi-level name
-/// that represents a *namespace*.
 /// Storage operations supplied by the catalog command executor to providers
 /// that clean up remote managed table storage on `DROP TABLE`.
 #[async_trait::async_trait]
 pub trait ManagedTableDropStorage: Send + Sync {
-    async fn read_iceberg_metadata(
+    async fn iceberg_gc_enabled(
         &self,
         location: &str,
         source: &crate::utils::IcebergMetadataSource,
-    ) -> CatalogResult<Option<crate::utils::LocalIcebergMetadata>>;
-
-    async fn iceberg_snapshot_files(&self, _metadata: &[u8]) -> CatalogResult<Vec<String>> {
-        Err(CatalogError::NotSupported(
-            "Iceberg snapshot discovery is unavailable".into(),
-        ))
-    }
+    ) -> CatalogResult<Option<bool>>;
 
     async fn delete_table_location(&self, location: &str) -> CatalogResult<()>;
 }
 
+/// A trait that defines the interface for a catalog.
+/// A catalog contains *databases*, where each database has a multi-level name
+/// that represents a *namespace*.
 /// A database contains *objects* such as *tables* and *views*.
 #[async_trait::async_trait]
 pub trait CatalogProvider: Send + Sync {
@@ -93,7 +87,7 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
-    /// Check whether any table or active reservation already uses this location.
+    /// Check whether any table or active reservation already uses this physical location.
     /// A local directory may also match via a normalized or symlinked path.
     /// Returns `Ok(None)` when the location is already taken (so the caller
     /// should allocate a distinct location), or `Ok(Some(reservation))` when

@@ -200,27 +200,40 @@ without a column list. The location must be accessible to Sail. Unity location
 registration applies to external Delta tables. Native Iceberg DDL uses an Iceberg
 REST catalog connection instead of the Unity table API.
 
-In the Memory catalog, **`DROP TABLE` deletes the table directory for managed
-tables in all formats except Iceberg**, including Delta, Parquet, CSV, JSON,
-and Arrow. This happens even without `PURGE`.
+### Dropping Tables
+
+In the Memory catalog, **`DROP TABLE` deletes the directory of a managed
+table even without `PURGE`**, except for Iceberg tables and migration backups.
+This applies to Delta, Parquet, CSV, JSON, and Arrow tables.
 
 | Memory table                | `DROP TABLE`              | `DROP TABLE ... PURGE`    |
 | --------------------------- | ------------------------- | ------------------------- |
 | Managed, except Iceberg     | Deletes table directory   | Deletes table directory   |
 | Managed Iceberg             | Removes registration only | Deletes table directory   |
 | External table (any format) | Removes registration only | Removes registration only |
+| Iceberg migration backup    | Removes registration only | Removes registration only |
 
-Deletion covers the table directory, including its contents. Files outside
-that directory remain in storage, including Iceberg files written to a separate
-`write.data.path`. Memory preserves migration backups and skips deletion when
-it detects overlapping table locations. It rejects `PURGE` for managed Iceberg
-tables with garbage collection disabled (`gc.enabled=false`).
+For managed Iceberg tables, Memory rejects `PURGE` when garbage collection is
+disabled (`gc.enabled=false`). Files outside the table directory remain in
+storage, including Iceberg files written to a separate `write.data.path`.
 
-A [Delta shallow clone](../sources/delta/features) has its own directory but
-reads files from its source. Dropping a managed source table can make the clone
-unreadable, even in the same Memory catalog. Copy the data to an independent
-table before dropping the source if you need to keep it. Keep managed locations
-separate from data used by other servers or unregistered tables.
+Keep managed table directories separate. Dropping a managed table can delete
+files used by another table, even in another session or catalog. For example,
+an external table at the same location, an Iceberg snapshot of the source,
+or a [Delta shallow clone](../sources/delta/features) can become unreadable.
+Copy any data you need to keep to an independent location before dropping
+the source.
+
+Use native storage URIs such as `s3://bucket/warehouse` or
+`abfss://container@account.dfs.core.windows.net/warehouse` for managed warehouses.
+Memory rejects path-style cloud HTTP(S) URLs with the bucket or container in
+the path because clients may resolve them to a different directory.
+
+If listing fails before the first delete request, the table stays accessible.
+Once deletion starts, a failure can leave files missing. Memory then blocks
+normal access to the table. Retry the drop after resolving the storage error.
+If Iceberg metadata is no longer available, a plain `DROP TABLE` removes the
+registration and leaves any remaining files for manual cleanup.
 
 HMS removes the registration and keeps the data even with `PURGE`.
 Glue and Unity reject `PURGE`.
