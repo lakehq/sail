@@ -476,78 +476,48 @@ impl IcebergRestCatalogProvider {
         }
     }
 
-    async fn bootstrap_client(&self) -> CatalogResult<(ApiClient, Option<String>)> {
-        let catalog_config =
-            CatalogConfig::from_single_layer(Cow::Borrowed(&self.options.properties));
-        Self::configuration(
-            &catalog_config,
-            &self.options.credentials,
-            self.http_client.clone(),
-            self.sigv4_state().await?,
-        )
-        .await
+    async fn with_auth_retry<T, E, F, Fut>(&self, call: F) -> CatalogResult<Result<T, ApiError<E>>>
+    where
+        F: Fn(ApiClient) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ApiError<E>>>,
+    {
+        let config = self.resolved_catalog_config().await?;
+        self.with_config_auth_retry(config, call).await
     }
 
-    async fn client(&self) -> CatalogResult<(ApiClient, Option<String>)> {
-        let catalog_config = self.resolved_catalog_config().await?;
-        Self::configuration(
-            catalog_config,
-            &self.options.credentials,
-            self.http_client.clone(),
-            self.sigv4_state().await?,
-        )
-        .await
-    }
-
-    /// Retry the bootstrap configuration request once on `401 Unauthorized`.
-    /// This uses [`Self::bootstrap_client`] rather than [`Self::client`]
-    /// because the resolved client itself depends on the bootstrap response.
-    /// Before retrying, the rejected credential is invalidated so cached
-    /// credentials such as OAuth tokens are refreshed while reusing the shared
-    /// HTTP client and its connection pool.
-    async fn with_bootstrap_auth_retry<T, E, F, Fut>(
+    /// Bootstrap and regular requests use different catalog configurations.
+    /// Resolve credentials for each attempt and invalidate every rejected token,
+    /// including one rejected on the single allowed retry.
+    async fn with_config_auth_retry<T, E, F, Fut>(
         &self,
+        config: &CatalogConfig<'_>,
         call: F,
     ) -> CatalogResult<Result<T, ApiError<E>>>
     where
         F: Fn(ApiClient) -> Fut,
         Fut: std::future::Future<Output = Result<T, ApiError<E>>>,
     {
-        let (client, token) = self.bootstrap_client().await?;
-        let result = call(client).await;
-        if matches!(&result, Err(e) if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) {
+        let mut retried = false;
+        loop {
+            let (client, token) = Self::configuration(
+                config,
+                &self.options.credentials,
+                self.http_client.clone(),
+                self.sigv4_state().await?,
+            )
+            .await?;
+            let result = call(client).await;
+            if !matches!(&result, Err(e) if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) {
+                return Ok(result);
+            }
             if let Some(rejected) = token.as_deref() {
                 self.options.credentials.invalidate(rejected).await;
             }
-            let (client, _) = self.bootstrap_client().await?;
-            return Ok(call(client).await);
-        }
-        Ok(result)
-    }
-
-    /// Run a single outbound REST request, retrying it once if the server
-    /// answers `401 Unauthorized`. On `401`, the rejected credential is
-    /// invalidated and each attempt builds an [`ApiClient`] from a freshly
-    /// resolved credential, so rotated token files and revoked or expired OAuth
-    /// tokens are recovered on the retry. The credential is resolved per
-    /// request, so every request in a `drop_database` cascade sees the current
-    /// token. The shared `reqwest::Client` and its connection pool are reused
-    /// across attempts.
-    async fn with_auth_retry<T, E, F, Fut>(&self, call: F) -> CatalogResult<Result<T, ApiError<E>>>
-    where
-        F: Fn(ApiClient) -> Fut,
-        Fut: std::future::Future<Output = Result<T, ApiError<E>>>,
-    {
-        let (client, token) = self.client().await?;
-        let result = call(client).await;
-        if matches!(&result, Err(e) if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) {
-            if let Some(rejected) = token.as_deref() {
-                self.options.credentials.invalidate(rejected).await;
+            if retried {
+                return Ok(result);
             }
-            let (client, _) = self.client().await?;
-            return Ok(call(client).await);
+            retried = true;
         }
-        Ok(result)
     }
 
     /// Collect all pages of a paginated REST list endpoint.
@@ -710,7 +680,7 @@ impl IcebergRestCatalogProvider {
                     CatalogConfig::from_single_layer(Cow::Borrowed(&self.options.properties));
                 let warehouse = catalog_config.warehouse();
                 let config = self
-                    .with_bootstrap_auth_retry(|client| {
+                    .with_config_auth_retry(&catalog_config, |client| {
                         let warehouse = warehouse.clone();
                         async move { client.get_config(warehouse).await }
                     })
@@ -8615,27 +8585,33 @@ mod tests {
                     "expires_in": 3600
                 }))
             })
-            .expect(3)
+            .expect(7)
             .mount(&server)
             .await;
 
-        // Bootstrap rejects token 1 with 401, then accepts refreshed token 2.
+        // Each endpoint rejects the first request and its retry. The next
+        // request must start with a fresh token and still get its own retry.
+        for (endpoint, rejected) in [("/v1/config", 1..=3), ("/v1/namespaces/db1", 4..=6)] {
+            for n in rejected {
+                Mock::given(method("GET"))
+                    .and(path(endpoint))
+                    .and(header("authorization", format!("Bearer oauth-tok-{n}")))
+                    .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                        "error": {
+                            "message": "token revoked",
+                            "type": "NotAuthorizedException",
+                            "code": 401
+                        }
+                    })))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+        }
+
         Mock::given(method("GET"))
             .and(path("/v1/config"))
-            .and(header("authorization", "Bearer oauth-tok-1"))
-            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
-                "error": {
-                    "message": "token revoked",
-                    "type": "NotAuthorizedException",
-                    "code": 401
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/config"))
-            .and(header("authorization", "Bearer oauth-tok-2"))
+            .and(header("authorization", "Bearer oauth-tok-4"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "overrides": { "warehouse": "s3://iceberg-catalog" },
                 "defaults": {}
@@ -8644,23 +8620,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        // Namespace lookup rejects token 2 with 401, then accepts refreshed token 3.
         Mock::given(method("GET"))
             .and(path("/v1/namespaces/db1"))
-            .and(header("authorization", "Bearer oauth-tok-2"))
-            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
-                "error": {
-                    "message": "token revoked",
-                    "type": "NotAuthorizedException",
-                    "code": 401
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/namespaces/db1"))
-            .and(header("authorization", "Bearer oauth-tok-3"))
+            .and(header("authorization", "Bearer oauth-tok-7"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "namespace": ["db1"],
                 "properties": {}
@@ -8691,6 +8653,18 @@ mod tests {
         .unwrap();
 
         let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        assert!(matches!(
+            catalog.resolved_catalog_config().await,
+            Err(CatalogError::Unauthorized(_))
+        ));
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+
+        assert!(matches!(
+            catalog.get_database(&namespace).await,
+            Err(CatalogError::Unauthorized(_))
+        ));
+        assert_eq!(token_calls.load(Ordering::SeqCst), 5);
+
         let result = catalog.get_database(&namespace).await.unwrap();
         assert_eq!(result.database, vec!["db1".to_string()]);
     }

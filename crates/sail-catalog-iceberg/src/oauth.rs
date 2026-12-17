@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt::{Debug, Formatter};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -18,11 +18,13 @@ use sail_common::utils::http::SAIL_USER_AGENT;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use url::Url;
 
 const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_REFRESH_MARGIN: Duration = Duration::from_secs(300);
+const REFRESH_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_TOKEN_RESPONSE_BODY_LENGTH: usize = 1024 * 1024;
 const CONTENT_TYPE_JSON: &str = "application/json";
 const TOKEN_PARSE_ERROR_MESSAGE: &str = "Failed to parse OAuth token response";
@@ -135,6 +137,7 @@ fn validate_http_url(url: &Url, option_name: &str) -> CatalogResult<()> {
 struct CachedToken {
     token: String,
     refresh_at: Option<Instant>,
+    expires_at: Option<Instant>,
 }
 
 impl Debug for CachedToken {
@@ -142,7 +145,19 @@ impl Debug for CachedToken {
         f.debug_struct("CachedToken")
             .field("token", &REDACTED)
             .field("refresh_at", &self.refresh_at)
+            .field("expires_at", &self.expires_at)
             .finish()
+    }
+}
+
+enum TokenFetchError {
+    Transient(CatalogError),
+    Permanent(CatalogError),
+}
+
+impl From<CatalogError> for TokenFetchError {
+    fn from(error: CatalogError) -> Self {
+        Self::Permanent(error)
     }
 }
 
@@ -155,7 +170,7 @@ impl TokenCache {
     async fn get_or_insert_with<F, Fut>(&self, fetch: F) -> CatalogResult<String>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = CatalogResult<(String, Option<Instant>)>>,
+        Fut: std::future::Future<Output = Result<(String, Option<Instant>), TokenFetchError>>,
     {
         let mut locked = self.cache.lock().await;
         let now = Instant::now();
@@ -165,7 +180,22 @@ impl TokenCache {
             return Ok(cached.token.clone());
         }
 
-        let (token, expiry) = fetch().await?;
+        let (token, expiry) = match fetch().await {
+            Ok(token) => token,
+            Err(TokenFetchError::Permanent(error)) => return Err(error),
+            Err(TokenFetchError::Transient(error)) => {
+                // A slow refresh can outlive the old token. Check expiry after the request.
+                let now = Instant::now();
+                if let Some(cached) = locked.as_mut()
+                    && let Some(expiry) = cached.expires_at
+                    && now < expiry
+                {
+                    cached.refresh_at = Some((now + REFRESH_RETRY_DELAY).min(expiry));
+                    return Ok(cached.token.clone());
+                }
+                return Err(error);
+            }
+        };
         let now = Instant::now();
         let refresh_at = expiry.map(|expiry| {
             let ttl = expiry.saturating_duration_since(now);
@@ -176,6 +206,7 @@ impl TokenCache {
         *locked = Some(CachedToken {
             token: token.clone(),
             refresh_at,
+            expires_at: expiry,
         });
         Ok(token)
     }
@@ -262,7 +293,7 @@ impl OAuthCatalogCredentials {
         })
     }
 
-    async fn fetch_token(&self) -> CatalogResult<(String, Option<Instant>)> {
+    async fn fetch_token(&self) -> Result<(String, Option<Instant>), TokenFetchError> {
         let secret = self.options.client_secret.expose_secret();
         let secrets = [secret];
         let mut params = vec![("grant_type", "client_credentials")];
@@ -315,7 +346,8 @@ impl OAuthCatalogCredentials {
         if token_response.access_token.trim().is_empty() {
             return Err(CatalogError::External(
                 "OAuth token response contained an empty access_token".to_string(),
-            ));
+            )
+            .into());
         }
         if let Some(token_type) = token_response.token_type.as_deref().map(str::trim)
             && !token_type.is_empty()
@@ -323,12 +355,14 @@ impl OAuthCatalogCredentials {
         {
             return Err(CatalogError::External(
                 "OAuth token response returned an unsupported token_type".to_string(),
-            ));
+            )
+            .into());
         }
         if HeaderValue::from_str(&format!("Bearer {}", token_response.access_token)).is_err() {
             return Err(CatalogError::External(
                 "OAuth token response contained an invalid access_token header value".to_string(),
-            ));
+            )
+            .into());
         }
 
         let expiry = match token_response.expires_in {
@@ -414,27 +448,36 @@ fn token_request_error(
     error: reqwest::Error,
     endpoint_url: &str,
     raw_secrets: &[&str],
-) -> CatalogError {
+) -> TokenFetchError {
+    let transient = error.is_timeout() || error.is_connect() || error.is_request();
     let error = sanitize_reqwest_error(error);
     let message = scrub_oauth_text(&error.to_string(), &[endpoint_url], raw_secrets);
-    CatalogError::External(format!("Failed to fetch OAuth token: {message}"))
+    let error = CatalogError::External(format!("Failed to fetch OAuth token: {message}"));
+    if transient {
+        TokenFetchError::Transient(error)
+    } else {
+        TokenFetchError::Permanent(error)
+    }
 }
 
 async fn read_bounded_body(
     mut response: Response,
     endpoints: &[&str],
     raw_secrets: &[&str],
-) -> CatalogResult<Vec<u8>> {
+) -> Result<Vec<u8>, TokenFetchError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| {
         let e = sanitize_reqwest_error(e);
         let message = scrub_oauth_text(&e.to_string(), endpoints, raw_secrets);
-        CatalogError::External(format!("Failed to read OAuth token response: {message}"))
+        TokenFetchError::Transient(CatalogError::External(format!(
+            "Failed to read OAuth token response: {message}"
+        )))
     })? {
         if body.len().saturating_add(chunk.len()) > MAX_TOKEN_RESPONSE_BODY_LENGTH {
             return Err(CatalogError::External(
                 "OAuth token response body exceeded maximum allowed size".to_string(),
-            ));
+            )
+            .into());
         }
         body.extend_from_slice(&chunk);
     }
@@ -445,30 +488,52 @@ async fn parse_token_response(
     response: Response,
     endpoint_url: &str,
     raw_secrets: &[&str],
-) -> CatalogResult<OAuthTokenResponse> {
+) -> Result<OAuthTokenResponse, TokenFetchError> {
     let status = response.status();
     let response_url = response.url().as_str().to_string();
     let endpoints = [endpoint_url, response_url.as_str()];
     if !status.is_success() {
-        let body = read_error_body(response).await;
-        let secrets = collect_oauth_secrets(&endpoints, raw_secrets);
-        let prepared = prepare_error_response(&body, false, &secrets);
-        let detail = match format_oauth_error_summary(&prepared, &endpoints) {
+        // The shared scrubber skips short standalone secrets. In that case no
+        // server-supplied text is safe to include, even the OAuth error code.
+        let summary = if raw_secrets
+            .iter()
+            .all(|s| SensitiveSecret::standalone(*s).is_some())
+        {
+            let body = read_error_body(response).await;
+            let secrets = collect_oauth_secrets(&endpoints, raw_secrets);
+            let prepared = prepare_error_response(&body, false, &secrets);
+            format_oauth_error_summary(&prepared, &endpoints)
+        } else {
+            None
+        };
+        let detail = match summary {
             Some(summary) => format!("OAuth token request failed with status {status}: {summary}"),
             None => format!("OAuth token request failed with status {status}"),
         };
-        return Err(match status {
+        let error = match status {
             StatusCode::UNAUTHORIZED => CatalogError::Unauthorized(detail),
             StatusCode::FORBIDDEN => CatalogError::Forbidden(detail),
             StatusCode::TOO_MANY_REQUESTS => CatalogError::RateLimited(detail),
             status if status.is_client_error() => CatalogError::InvalidArgument(detail),
             _ => CatalogError::External(detail),
-        });
+        };
+        return Err(
+            if status.is_server_error()
+                || matches!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                )
+            {
+                TokenFetchError::Transient(error)
+            } else {
+                TokenFetchError::Permanent(error)
+            },
+        );
     }
 
     let bytes = read_bounded_body(response, &endpoints, raw_secrets).await?;
     serde_json::from_slice(&bytes)
-        .map_err(|_| CatalogError::External(TOKEN_PARSE_ERROR_MESSAGE.to_string()))
+        .map_err(|_| CatalogError::External(TOKEN_PARSE_ERROR_MESSAGE.to_string()).into())
 }
 
 /// Extracts an expiration [`Instant`] from a JWT `exp` claim when `expires_in`
@@ -680,6 +745,114 @@ mod tests {
             credentials.retrieve().await.unwrap(),
             Some("tok-2".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn only_transient_refresh_errors_allow_fallback() {
+        let server = MockServer::start().await;
+        for status in [408, 429, 503, 400, 401, 403, 200] {
+            let endpoint = format!("/token/{status}");
+            Mock::given(method("POST"))
+                .and(path(endpoint.clone()))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                        "error": "token request failed"
+                    })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let credentials = OAuthCatalogCredentials::try_new(test_options(format!(
+                "{}{endpoint}",
+                server.uri()
+            )))
+            .unwrap();
+            let now = Instant::now();
+            *credentials.cache.cache.lock().await = Some(CachedToken {
+                token: "cached".to_string(),
+                refresh_at: Some(now),
+                expires_at: Some(now + Duration::from_secs(60)),
+            });
+
+            let result = credentials.retrieve().await;
+            if matches!(status, 408 | 429 | 503) {
+                assert_eq!(result.unwrap().as_deref(), Some("cached"));
+                assert_eq!(
+                    credentials.retrieve().await.unwrap().as_deref(),
+                    Some("cached")
+                );
+            } else {
+                // Authentication failures and malformed successes must surface.
+                assert!(result.is_err(), "unexpected fallback for status {status}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_backoff_ends_at_expiry_or_invalidation() {
+        let cache = TokenCache::default();
+        let issue = || async {
+            Ok((
+                "cached".to_string(),
+                Some(Instant::now() + Duration::from_secs(12)),
+            ))
+        };
+        let unavailable = || async {
+            Err(TokenFetchError::Transient(CatalogError::RateLimited(
+                "busy".to_string(),
+            )))
+        };
+
+        cache.get_or_insert_with(issue).await.unwrap();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert_eq!(
+            cache.get_or_insert_with(unavailable).await.unwrap(),
+            "cached"
+        );
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(cache.get_or_insert_with(unavailable).await.is_err());
+
+        cache.get_or_insert_with(issue).await.unwrap();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert_eq!(
+            cache.get_or_insert_with(unavailable).await.unwrap(),
+            "cached"
+        );
+        assert!(cache.invalidate_if_eq("cached").await);
+        assert!(cache.get_or_insert_with(unavailable).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_retries_after_backoff_and_checks_expiry_after_waiting() {
+        let cache = TokenCache::default();
+        cache
+            .get_or_insert_with(|| async {
+                Ok((
+                    "cached".to_string(),
+                    Some(Instant::now() + Duration::from_secs(120)),
+                ))
+            })
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(90)).await;
+        let unavailable = || async {
+            Err(TokenFetchError::Transient(CatalogError::External(
+                "timeout".to_string(),
+            )))
+        };
+        assert_eq!(
+            cache.get_or_insert_with(unavailable).await.unwrap(),
+            "cached"
+        );
+        tokio::time::advance(REFRESH_RETRY_DELAY).await;
+        let result = cache
+            .get_or_insert_with(|| async {
+                tokio::time::advance(Duration::from_secs(30)).await;
+                unavailable().await
+            })
+            .await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]

@@ -654,6 +654,30 @@ def test_iceberg_oauth_no_redirect_and_secret_redaction(
         text_error_oauth.close()
 
 
+def test_iceberg_oauth_short_secret_omits_token_error_details() -> None:
+    """A short client secret echoed by the token endpoint must stay out of Spark errors."""
+    secret = "Q9x"
+
+    def _reject(req: _OAuthTokenRequest) -> tuple[int, str, bytes, dict[str, str]]:
+        value = req.form["client_secret"]
+        payload = json.dumps({"error": f"invalid_{value}", "error_description": f"Rejected secret {value}"})
+        return 400, "application/json", payload.encode(), {}
+
+    oauth = _MockOAuthServer(_reject)
+    try:
+        catalog = f'[{{name="sail", type="iceberg-rest", uri="{oauth.url}", oauth_client_secret="{secret}"}}]'
+        with (
+            isolated_spark_connect_server(envs={"SAIL_CATALOG__LIST": catalog}) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            with pytest.raises(Exception, match="OAuth token request failed with status 400") as exc:
+                spark.sql("SHOW NAMESPACES IN sail").collect()
+            assert secret not in str(exc.value)
+    finally:
+        oauth.close()
+
+
 def test_iceberg_deprecated_oauth_access_token_alias(
     iceberg_rest_endpoint: str,
     seaweedfs_host_endpoint: str,
