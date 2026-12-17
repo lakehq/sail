@@ -147,6 +147,12 @@ def test_nested_string_bounds(spark, tmp_path):
         "nested": {"a": "😄\x7f", "b": "a😄\x7f", "c": f"ab{top}\x7f", "e": f"ab{top}", "f": ""}
     }
     assert stats["nullCount"] == {"nested": {name: int(name == "g") for name in names}}
+    data = spark.read.format("delta").load(str(path))
+    expected_nested = Row(**dict(zip(names, values, strict=True)))
+    assert data.selectExpr("min(nested)", "max(nested)", "min(nested.a)", "max(nested.a)").collect() == [
+        (expected_nested, expected_nested, "😄abc", "😄abc")
+    ]
+    assert data.where("nested.a = '😄abc'").collect() == [Row(nested=expected_nested)]
 
 
 def test_convert_collects_string_bounds_across_row_groups(spark, tmp_path):

@@ -804,6 +804,17 @@ pub(crate) fn rewrite_data_file_location(table_root: &url::Url, location: &str) 
     Ok(Path::from_url_path(url.path())?)
 }
 
+fn arrow_type_has_inexact_delta_bounds(data_type: &ArrowDataType) -> bool {
+    match data_type {
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View => true,
+        ArrowDataType::Dictionary(_, value) => arrow_type_has_inexact_delta_bounds(value),
+        ArrowDataType::RunEndEncoded(_, values) => {
+            arrow_type_has_inexact_delta_bounds(values.data_type())
+        }
+        dt => dt.is_nested(),
+    }
+}
+
 fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Statistics>>> {
     let stats = action
         .get_stats()
@@ -815,9 +826,12 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
     let mut column_statistics = Vec::with_capacity(file_schema.fields().len());
     for field in file_schema.fields() {
         let field_name = field.name();
+        // Even with tight bounds, Delta string bounds may be truncated/padded and nested
+        // bounds combine independent per-leaf extrema rather than exact composite values.
+        let exact_bounds =
+            stats.tight_bounds && !arrow_type_has_inexact_delta_bounds(field.data_type());
         let bound = |value| {
-            // Even a tight Delta string bound may be a truncated prefix or a padded maximum.
-            if stats.tight_bounds && !field.data_type().is_string() {
+            if exact_bounds {
                 Precision::Exact(value)
             } else {
                 Precision::Inexact(value)
@@ -902,7 +916,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray, StructArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
     use datafusion::common::ScalarValue;
     use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
     use object_store::path::Path;
@@ -1167,6 +1182,146 @@ mod tests {
             Precision::Inexact(ScalarValue::from("ab\x7f"))
         );
         assert_eq!(column.null_count, Precision::Exact(0));
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn nested_and_wrapped_string_bounds_are_inexact_even_without_deletions() {
+        let inner_fields = Fields::from(vec![Field::new("s", DataType::Utf8, true)]);
+        let outer_fields = Fields::from(vec![Field::new(
+            "inner",
+            DataType::Struct(inner_fields.clone()),
+            true,
+        )]);
+        let pair_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("nested", DataType::Struct(inner_fields.clone()), true),
+            Field::new("outer", DataType::Struct(outer_fields.clone()), true),
+            Field::new("pair", DataType::Struct(pair_fields.clone()), true),
+            Field::new(
+                "dict_s",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new("id", DataType::Int32, true),
+        ]));
+        let add = Add {
+            stats: Some(
+                r#"{
+                    "numRecords": 2,
+                    "minValues": {
+                        "nested": {"s": "ab"},
+                        "outer": {"inner": {"s": "ab"}},
+                        "pair": {"a": 1, "b": 50},
+                        "dict_s": "ab",
+                        "id": 1
+                    },
+                    "maxValues": {
+                        "nested": {"s": "ab\u007f"},
+                        "outer": {"inner": {"s": "ab\u007f"}},
+                        "pair": {"a": 2, "b": 100},
+                        "dict_s": "ab\u007f",
+                        "id": 2
+                    },
+                    "nullCount": {
+                        "nested": {"s": 0},
+                        "outer": {"inner": {"s": 0}},
+                        "pair": {"a": 0, "b": 0},
+                        "dict_s": 0,
+                        "id": 0
+                    }
+                }"#
+                .to_string(),
+            ),
+            ..Default::default()
+        };
+        let stats = stats_for_add(&add, &schema).unwrap().unwrap();
+
+        let make_nested_s = |val: &str| {
+            ScalarValue::Struct(Arc::new(StructArray::new(
+                inner_fields.clone(),
+                vec![Arc::new(StringArray::from(vec![Some(val)])) as ArrayRef],
+                None,
+            )))
+        };
+        let make_outer_s = |val: &str| {
+            let inner = Arc::new(StructArray::new(
+                inner_fields.clone(),
+                vec![Arc::new(StringArray::from(vec![Some(val)])) as ArrayRef],
+                None,
+            )) as ArrayRef;
+            ScalarValue::Struct(Arc::new(StructArray::new(
+                outer_fields.clone(),
+                vec![inner],
+                None,
+            )))
+        };
+        let make_pair = |a: i32, b: i32| {
+            ScalarValue::Struct(Arc::new(StructArray::new(
+                pair_fields.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![Some(a)])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![Some(b)])) as ArrayRef,
+                ],
+                None,
+            )))
+        };
+
+        assert_eq!(
+            stats.column_statistics[0].min_value,
+            Precision::Inexact(make_nested_s("ab"))
+        );
+        assert_eq!(
+            stats.column_statistics[0].max_value,
+            Precision::Inexact(make_nested_s("ab\x7f"))
+        );
+
+        assert_eq!(
+            stats.column_statistics[1].min_value,
+            Precision::Inexact(make_outer_s("ab"))
+        );
+        assert_eq!(
+            stats.column_statistics[1].max_value,
+            Precision::Inexact(make_outer_s("ab\x7f"))
+        );
+
+        assert_eq!(
+            stats.column_statistics[2].min_value,
+            Precision::Inexact(make_pair(1, 50))
+        );
+        assert_eq!(
+            stats.column_statistics[2].max_value,
+            Precision::Inexact(make_pair(2, 100))
+        );
+
+        assert_eq!(
+            stats.column_statistics[3].min_value,
+            Precision::Inexact(ScalarValue::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(ScalarValue::Utf8(Some("ab".to_string()))),
+            ))
+        );
+        assert_eq!(
+            stats.column_statistics[3].max_value,
+            Precision::Inexact(ScalarValue::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(ScalarValue::Utf8(Some("ab\x7f".to_string()))),
+            ))
+        );
+        assert_eq!(stats.column_statistics[3].null_count, Precision::Exact(0));
+
+        assert_eq!(
+            stats.column_statistics[4].min_value,
+            Precision::Exact(ScalarValue::Int32(Some(1)))
+        );
+        assert_eq!(
+            stats.column_statistics[4].max_value,
+            Precision::Exact(ScalarValue::Int32(Some(2)))
+        );
+        assert_eq!(stats.column_statistics[4].null_count, Precision::Exact(0));
     }
 
     #[test]
