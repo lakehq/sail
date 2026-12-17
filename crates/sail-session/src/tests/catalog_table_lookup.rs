@@ -713,6 +713,7 @@ fn create_table_options(columns: &[&str]) -> CreateTableOptions {
         partition_by: vec![],
         sort_by: vec![],
         bucket_by: None,
+        cluster_by: None,
         mode: CreateTableMode::Create,
         properties: vec![],
         is_external: false,

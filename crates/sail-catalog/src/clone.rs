@@ -9,7 +9,7 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::lakesource::CloneMetrics;
+use sail_common_datafusion::lakesource::{CloneMetrics, LakeSourceCloneOptions};
 
 use crate::command::CloneTarget;
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -82,6 +82,11 @@ impl StageTableOptions {
                     "Iceberg migration staging".into(),
                 ));
             }
+            Self::DeltaConvert { .. } => {
+                return Err(CatalogError::NotSupported(
+                    "Delta conversion staging".into(),
+                ));
+            }
             Self::ShallowClone {
                 default_location,
                 location,
@@ -110,6 +115,7 @@ impl StageTableOptions {
             partition_by: vec![],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode,
             properties: vec![],
             is_external: external,
@@ -123,6 +129,7 @@ pub(crate) async fn clone_table(
     manager: &CatalogManager,
     target: CloneTarget,
     source: Vec<String>,
+    options: LakeSourceCloneOptions,
     location: Option<String>,
     mode: CreateTableMode,
     is_external: bool,
@@ -202,7 +209,13 @@ pub(crate) async fn clone_table(
             .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))
     };
     let prepared = lake
-        .prepare_shallow_clone(ctx, Box::pin(source_location), &destination, storage_mode)
+        .prepare_shallow_clone(
+            ctx,
+            Box::pin(source_location),
+            &destination,
+            storage_mode,
+            options,
+        )
         .await?;
     let publish = Box::pin(async move {
         prepared.publish.await.map_err(|error| {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, BinaryArray};
 use arrow::datatypes::{DataType, Field, FieldRef};
@@ -9,7 +10,7 @@ use datafusion::logical_expr::utils::format_state_name;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, Signature, TypeSignature, Volatility,
 };
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, internal_err};
 
 use super::utils::get_scalar_value;
 use crate::utils::theta_sketch::{
@@ -49,9 +50,17 @@ impl AggregateUDFImpl for ThetaSketchAgg {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        validate_theta_sketch_agg_types("theta_sketch_agg", arg_types)?;
-        Ok(DataType::Binary)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        validate_theta_sketch_agg_types("theta_sketch_agg", arg_fields)?;
+        Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
+    }
+
+    fn default_value(&self, _data_type: &DataType) -> Result<ScalarValue> {
+        Ok(ScalarValue::Binary(Some(empty_compact_sketch_bytes()?)))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -102,9 +111,17 @@ impl AggregateUDFImpl for ThetaUnionAgg {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        validate_binary_agg_types("theta_union_agg", arg_types, true)?;
-        Ok(DataType::Binary)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        validate_binary_agg_types("theta_union_agg", arg_fields, true)?;
+        Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
+    }
+
+    fn default_value(&self, _data_type: &DataType) -> Result<ScalarValue> {
+        Ok(ScalarValue::Binary(Some(empty_compact_sketch_bytes()?)))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -152,9 +169,19 @@ impl AggregateUDFImpl for ThetaIntersectionAgg {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        validate_binary_agg_types("theta_intersection_agg", arg_types, false)?;
-        Ok(DataType::Binary)
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        validate_binary_agg_types("theta_intersection_agg", arg_fields, false)?;
+        Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
+    }
+
+    fn default_value(&self, _data_type: &DataType) -> Result<ScalarValue> {
+        exec_err!(
+            "theta_intersection_agg cannot produce a result without any non-null input sketches"
+        )
     }
 
     fn accumulator(&self, _acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -428,14 +455,18 @@ fn resolve_lg_nom_entries(args: &AccumulatorArgs, index: usize, function_name: &
     validate_lg_nom_entries(value, function_name)
 }
 
-fn validate_theta_sketch_agg_types(function_name: &str, arg_types: &[DataType]) -> Result<()> {
-    if !(1..=2).contains(&arg_types.len()) {
-        return exec_err!(
-            "{function_name} requires 1 or 2 arguments, got {}",
-            arg_types.len()
-        );
-    }
-    match &arg_types[0] {
+fn validate_theta_sketch_agg_types(function_name: &str, arg_fields: &[FieldRef]) -> Result<()> {
+    let (input, lg_nom_entries) = match arg_fields {
+        [input] => (input.data_type(), None),
+        [input, lg_nom_entries] => (input.data_type(), Some(lg_nom_entries.data_type())),
+        _ => {
+            return exec_err!(
+                "{function_name} requires 1 or 2 arguments, got {}",
+                arg_fields.len()
+            );
+        }
+    };
+    match input {
         DataType::Int32
         | DataType::Int64
         | DataType::UInt32
@@ -453,10 +484,11 @@ fn validate_theta_sketch_agg_types(function_name: &str, arg_types: &[DataType]) 
             return exec_err!("{function_name} does not support input type {data_type}");
         }
     }
-    if arg_types.len() == 2 && !matches!(arg_types[1], DataType::Int32 | DataType::Int64) {
+    if let Some(lg_nom_entries) = lg_nom_entries
+        && !matches!(lg_nom_entries, DataType::Int32 | DataType::Int64)
+    {
         return exec_err!(
-            "{function_name} requires an integer lgNomEntries argument, got {}",
-            arg_types[1]
+            "{function_name} requires an integer lgNomEntries argument, got {lg_nom_entries}"
         );
     }
     Ok(())
@@ -464,26 +496,27 @@ fn validate_theta_sketch_agg_types(function_name: &str, arg_types: &[DataType]) 
 
 fn validate_binary_agg_types(
     function_name: &str,
-    arg_types: &[DataType],
+    arg_fields: &[FieldRef],
     has_lg_nom_entries: bool,
 ) -> Result<()> {
-    let expected = if has_lg_nom_entries { 1..=2 } else { 1..=1 };
-    if !expected.contains(&arg_types.len()) {
-        return exec_err!(
-            "{function_name} received invalid argument count: {}",
-            arg_types.len()
-        );
+    let (input, lg_nom_entries) = match (arg_fields, has_lg_nom_entries) {
+        ([input], _) => (input.data_type(), None),
+        ([input, lg_nom_entries], true) => (input.data_type(), Some(lg_nom_entries.data_type())),
+        _ => {
+            return exec_err!(
+                "{function_name} received invalid argument count: {}",
+                arg_fields.len()
+            );
+        }
+    };
+    if !matches!(input, DataType::Binary | DataType::Null) {
+        return exec_err!("{function_name} requires a binary sketch argument, got {input}");
     }
-    if !matches!(arg_types[0], DataType::Binary | DataType::Null) {
+    if let Some(lg_nom_entries) = lg_nom_entries
+        && !matches!(lg_nom_entries, DataType::Int32 | DataType::Int64)
+    {
         return exec_err!(
-            "{function_name} requires a binary sketch argument, got {}",
-            arg_types[0]
-        );
-    }
-    if arg_types.len() == 2 && !matches!(arg_types[1], DataType::Int32 | DataType::Int64) {
-        return exec_err!(
-            "{function_name} requires an integer lgNomEntries argument, got {}",
-            arg_types[1]
+            "{function_name} requires an integer lgNomEntries argument, got {lg_nom_entries}"
         );
     }
     Ok(())

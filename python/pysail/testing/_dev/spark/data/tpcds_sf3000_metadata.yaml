@@ -1,0 +1,1739 @@
+format_version: 1
+generator: tpcgen-cli tpcds parquet (tpcgen-rs v4.0.0)
+tpcgen_commit: 7490bbd310cff0627a14762013582128d6b629e8
+compat_mode: c
+scale_factor: 3000.0
+row_group_bytes: 134217728
+compression: ZSTD
+total_output_rows: 17712252024
+tables:
+  call_center:
+    rows: 48
+    row_groups: 1
+    columns:
+    - {name: cc_call_center_sk, type: int32, nullable: false, field_id: 1}
+    - {name: cc_call_center_id, type: string_view, nullable: false, field_id: 2}
+    - {name: cc_rec_start_date, type: date32, nullable: true, field_id: 3}
+    - {name: cc_rec_end_date, type: date32, nullable: true, field_id: 4}
+    - {name: cc_closed_date_sk, type: int32, nullable: true, field_id: 5}
+    - {name: cc_open_date_sk, type: int32, nullable: true, field_id: 6}
+    - {name: cc_name, type: string_view, nullable: true, field_id: 7}
+    - {name: cc_class, type: string_view, nullable: true, field_id: 8}
+    - {name: cc_employees, type: int32, nullable: true, field_id: 9}
+    - {name: cc_sq_ft, type: int32, nullable: true, field_id: 10}
+    - {name: cc_hours, type: string_view, nullable: true, field_id: 11}
+    - {name: cc_manager, type: string_view, nullable: true, field_id: 12}
+    - {name: cc_mkt_id, type: int32, nullable: true, field_id: 13}
+    - {name: cc_mkt_class, type: string_view, nullable: true, field_id: 14}
+    - {name: cc_mkt_desc, type: string_view, nullable: true, field_id: 15}
+    - {name: cc_market_manager, type: string_view, nullable: true, field_id: 16}
+    - {name: cc_division, type: int32, nullable: true, field_id: 17}
+    - {name: cc_division_name, type: string_view, nullable: true, field_id: 18}
+    - {name: cc_company, type: int32, nullable: true, field_id: 19}
+    - {name: cc_company_name, type: string_view, nullable: true, field_id: 20}
+    - {name: cc_street_number, type: string_view, nullable: true, field_id: 21}
+    - {name: cc_street_name, type: string_view, nullable: true, field_id: 22}
+    - {name: cc_street_type, type: string_view, nullable: true, field_id: 23}
+    - {name: cc_suite_number, type: string_view, nullable: true, field_id: 24}
+    - {name: cc_city, type: string_view, nullable: true, field_id: 25}
+    - {name: cc_county, type: string_view, nullable: true, field_id: 26}
+    - {name: cc_state, type: string_view, nullable: true, field_id: 27}
+    - {name: cc_zip, type: string_view, nullable: true, field_id: 28}
+    - {name: cc_country, type: string_view, nullable: true, field_id: 29}
+    - {name: cc_gmt_offset, type: 'decimal128(5, 2)', nullable: true, field_id: 30}
+    - {name: cc_tax_percentage, type: 'decimal128(5, 2)', nullable: true, field_id: 31}
+    templates:
+    - chunk_index: 0
+      rows: 48
+      columns:
+        cc_call_center_sk: {compressed: 165, uncompressed: 263, dict_bytes: 101, nulls: 0, min: 1, max: 48}
+        cc_call_center_id: {compressed: 176, uncompressed: 545, dict_bytes: 118, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAPBAAAAAA}
+        cc_rec_start_date: {compressed: 85, uncompressed: 67, dict_bytes: 39, nulls: 0, min: '1998-01-01', max: '2002-01-01'}
+        cc_rec_end_date: {compressed: 80, uncompressed: 62, dict_bytes: 35, nulls: 24, min: '2000-01-01', max: '2001-12-31'}
+        cc_closed_date_sk: {compressed: 56, uncompressed: 38, dict_bytes: 23, nulls: 48, min: null, max: null}
+        cc_open_date_sk: {compressed: 161, uncompressed: 167, dict_bytes: 97, nulls: 0, min: 2450794, max: 2451146}
+        cc_name: {compressed: 239, uncompressed: 495, dict_bytes: 175, nulls: 0, min: California, max: Pacific Northwest_3}
+        cc_class: {compressed: 97, uncompressed: 79, dict_bytes: 51, nulls: 0, min: large, max: small}
+        cc_employees: {compressed: 235, uncompressed: 217, dict_bytes: 165, nulls: 0, min: 146280, max: 62879074}
+        cc_sq_ft: {compressed: 239, uncompressed: 221, dict_bytes: 169, nulls: 0, min: -2131742388, max: 1959548348}
+        cc_hours: {compressed: 97, uncompressed: 86, dict_bytes: 50, nulls: 0, min: 8AM-12AM, max: 8AM-8AM}
+        cc_manager: {compressed: 443, uncompressed: 597, dict_bytes: 379, nulls: 0, min: Alden Snyder, max: Wayne Ray}
+        cc_mkt_id: {compressed: 99, uncompressed: 81, dict_bytes: 47, nulls: 0, min: 1, max: 6}
+        cc_mkt_class: {compressed: 1055, uncompressed: 1680, dict_bytes: 985, nulls: 0, min: A bit narrow forms matter animals. Consist, max: Yesterday new men can make moreov}
+        cc_mkt_desc: {compressed: 1370, uncompressed: 2302, dict_bytes: 1300, nulls: 0, min: Anyway daily hands would resist finally electo, max: 'Young tests could buy comfortable, local users; o'}
+        cc_market_manager: {compressed: 511, uncompressed: 704, dict_bytes: 441, nulls: 0, min: Cesar Allen, max: William Larsen}
+        cc_division: {compressed: 99, uncompressed: 81, dict_bytes: 47, nulls: 0, min: 1, max: 6}
+        cc_division_name: {compressed: 123, uncompressed: 105, dict_bytes: 71, nulls: 0, min: able, max: pri}
+        cc_company: {compressed: 99, uncompressed: 81, dict_bytes: 47, nulls: 0, min: 1, max: 6}
+        cc_company_name: {compressed: 123, uncompressed: 105, dict_bytes: 71, nulls: 0, min: able, max: pri}
+        cc_street_number: {compressed: 179, uncompressed: 236, dict_bytes: 115, nulls: 0, min: '100', max: '999'}
+        cc_street_name: {compressed: 298, uncompressed: 371, dict_bytes: 234, nulls: 0, min: '1st ', max: 'Willow '}
+        cc_street_type: {compressed: 163, uncompressed: 164, dict_bytes: 105, nulls: 0, min: Avenue, max: Wy}
+        cc_suite_number: {compressed: 180, uncompressed: 312, dict_bytes: 116, nulls: 0, min: Suite 0, max: Suite W}
+        cc_city: {compressed: 276, uncompressed: 334, dict_bytes: 212, nulls: 0, min: Antioch, max: Woodlawn}
+        cc_county: {compressed: 260, uncompressed: 371, dict_bytes: 196, nulls: 0, min: Arthur County, max: Walker County}
+        cc_state: {compressed: 150, uncompressed: 143, dict_bytes: 92, nulls: 0, min: AL, max: WA}
+        cc_zip: {compressed: 196, uncompressed: 287, dict_bytes: 132, nulls: 0, min: '15281', max: '97838'}
+        cc_country: {compressed: 74, uncompressed: 56, dict_bytes: 40, nulls: 0, min: United States, max: United States}
+        cc_gmt_offset: {compressed: 85, uncompressed: 67, dict_bytes: 39, nulls: 0, min: '-8.00', max: '-5.00'}
+        cc_tax_percentage: {compressed: 133, uncompressed: 115, dict_bytes: 75, nulls: 0, min: '0.00', max: '0.12'}
+  catalog_page:
+    rows: 36000
+    row_groups: 1
+    columns:
+    - {name: cp_catalog_page_sk, type: int32, nullable: false, field_id: 1}
+    - {name: cp_catalog_page_id, type: string_view, nullable: false, field_id: 2}
+    - {name: cp_start_date_sk, type: int32, nullable: true, field_id: 3}
+    - {name: cp_end_date_sk, type: int32, nullable: true, field_id: 4}
+    - {name: cp_department, type: string_view, nullable: true, field_id: 5}
+    - {name: cp_catalog_number, type: int32, nullable: true, field_id: 6}
+    - {name: cp_catalog_page_number, type: int32, nullable: true, field_id: 7}
+    - {name: cp_description, type: string_view, nullable: true, field_id: 8}
+    - {name: cp_type, type: string_view, nullable: true, field_id: 9}
+    templates:
+    - chunk_index: 0
+      rows: 36000
+      columns:
+        cp_catalog_page_sk: {compressed: 154766, uncompressed: 213628, dict_bytes: 87657, nulls: 0, min: 1, max: 36000}
+        cp_catalog_page_id: {compressed: 90202, uncompressed: 789628, dict_bytes: 23093, nulls: 0, min: AAAAAAAAAAABAAAA, max: AAAAAAAAPPPHAAAA}
+        cp_start_date_sk: {compressed: 1512, uncompressed: 2236, dict_bytes: 290, nulls: 356, min: 2450815, max: 2453005}
+        cp_end_date_sk: {compressed: 1546, uncompressed: 2271, dict_bytes: 306, nulls: 368, min: 2450844, max: 2453186}
+        cp_department: {compressed: 955, uncompressed: 1529, dict_bytes: 37, nulls: 353, min: DEPARTMENT, max: DEPARTMENT}
+        cp_catalog_number: {compressed: 1440, uncompressed: 2316, dict_bytes: 204, nulls: 374, min: 1, max: 109}
+        cp_catalog_page_number: {compressed: 9948, uncompressed: 43044, dict_bytes: 617, nulls: 358, min: 1, max: 333}
+        cp_description: {compressed: 1197381, uncompressed: 2824909, dict_bytes: 438988, nulls: 353, min: A bit asleep rooms cannot feel short dry secondary leads. Ab, max: Youngsters worry both workers. Fascinating characters take cheaq}
+        cp_type: {compressed: 1046, uncompressed: 1610, dict_bytes: 60, nulls: 356, min: bi-annual, max: quarterly}
+  catalog_returns:
+    rows: 431824575
+    row_groups: 237
+    columns:
+    - {name: cr_returned_date_sk, type: int32, nullable: true, field_id: 1}
+    - {name: cr_returned_time_sk, type: int32, nullable: true, field_id: 2}
+    - {name: cr_item_sk, type: int32, nullable: false, field_id: 3}
+    - {name: cr_refunded_customer_sk, type: int32, nullable: true, field_id: 4}
+    - {name: cr_refunded_cdemo_sk, type: int32, nullable: true, field_id: 5}
+    - {name: cr_refunded_hdemo_sk, type: int32, nullable: true, field_id: 6}
+    - {name: cr_refunded_addr_sk, type: int32, nullable: true, field_id: 7}
+    - {name: cr_returning_customer_sk, type: int32, nullable: true, field_id: 8}
+    - {name: cr_returning_cdemo_sk, type: int32, nullable: true, field_id: 9}
+    - {name: cr_returning_hdemo_sk, type: int32, nullable: true, field_id: 10}
+    - {name: cr_returning_addr_sk, type: int32, nullable: true, field_id: 11}
+    - {name: cr_call_center_sk, type: int32, nullable: true, field_id: 12}
+    - {name: cr_catalog_page_sk, type: int32, nullable: true, field_id: 13}
+    - {name: cr_ship_mode_sk, type: int32, nullable: true, field_id: 14}
+    - {name: cr_warehouse_sk, type: int32, nullable: true, field_id: 15}
+    - {name: cr_reason_sk, type: int32, nullable: true, field_id: 16}
+    - {name: cr_order_number, type: int64, nullable: false, field_id: 17}
+    - {name: cr_return_quantity, type: int32, nullable: true, field_id: 18}
+    - {name: cr_return_amount, type: 'decimal128(7, 2)', nullable: true, field_id: 19}
+    - {name: cr_return_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 20}
+    - {name: cr_return_amt_inc_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 21}
+    - {name: cr_fee, type: 'decimal128(7, 2)', nullable: true, field_id: 22}
+    - {name: cr_return_ship_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 23}
+    - {name: cr_refunded_cash, type: 'decimal128(7, 2)', nullable: true, field_id: 24}
+    - {name: cr_reversed_charge, type: 'decimal128(7, 2)', nullable: true, field_id: 25}
+    - {name: cr_store_credit, type: 'decimal128(7, 2)', nullable: true, field_id: 26}
+    - {name: cr_net_loss, type: 'decimal128(7, 2)', nullable: true, field_id: 27}
+    templates:
+    - chunk_index: 0
+      rows: 1823317
+      columns:
+        cr_returned_date_sk: {compressed: 2059324, uncompressed: 2058859, dict_bytes: 704, nulls: 0, min: 2450821, max: 2451098}
+        cr_returned_time_sk: {compressed: 4083481, uncompressed: 4203458, dict_bytes: 226335, nulls: 0, min: 0, max: 86399}
+        cr_item_sk: {compressed: 4598948, uncompressed: 4789829, dict_bytes: 530868, nulls: 0, min: 1, max: 359998}
+        cr_refunded_customer_sk: {compressed: 5284688, uncompressed: 7589008, dict_bytes: 927313, nulls: 36343, min: 29, max: 30000000}
+        cr_refunded_cdemo_sk: {compressed: 4833326, uncompressed: 7532371, dict_bytes: 849031, nulls: 36376, min: 2, max: 1920797}
+        cr_refunded_hdemo_sk: {compressed: 3051033, uncompressed: 3062595, dict_bytes: 16367, nulls: 36374, min: 1, max: 7200}
+        cr_refunded_addr_sk: {compressed: 5033973, uncompressed: 7586086, dict_bytes: 896688, nulls: 36424, min: 25, max: 14999996}
+        cr_returning_customer_sk: {compressed: 6948038, uncompressed: 7836603, dict_bytes: 927127, nulls: 36469, min: 14, max: 29999912}
+        cr_returning_cdemo_sk: {compressed: 6406967, uncompressed: 7803145, dict_bytes: 848448, nulls: 36416, min: 1, max: 1920796}
+        cr_returning_hdemo_sk: {compressed: 3051335, uncompressed: 3062897, dict_bytes: 16367, nulls: 36493, min: 1, max: 7200}
+        cr_returning_addr_sk: {compressed: 6746535, uncompressed: 7833825, dict_bytes: 895260, nulls: 36447, min: 9, max: 14999958}
+        cr_call_center_sk: {compressed: 1149505, uncompressed: 1247384, dict_bytes: 70, nulls: 36672, min: 1, max: 46}
+        cr_catalog_page_sk: {compressed: 2135221, uncompressed: 2141756, dict_bytes: 618, nulls: 36504, min: 1, max: 333}
+        cr_ship_mode_sk: {compressed: 1176633, uncompressed: 1247006, dict_bytes: 59, nulls: 36609, min: 1, max: 20}
+        cr_warehouse_sk: {compressed: 1182557, uncompressed: 1247086, dict_bytes: 62, nulls: 36789, min: 1, max: 22}
+        cr_reason_sk: {compressed: 1638701, uncompressed: 1693910, dict_bytes: 151, nulls: 36420, min: 1, max: 75}
+        cr_order_number: {compressed: 1809363, uncompressed: 14448374, dict_bytes: 134797, nulls: 0, min: 2, max: 2025317}
+        cr_return_quantity: {compressed: 1603137, uncompressed: 1693853, dict_bytes: 192, nulls: 36510, min: 1, max: 100}
+        cr_return_amount: {compressed: 5231574, uncompressed: 6345815, dict_bytes: 793822, nulls: 36495, min: '0.00', max: '25937.42'}
+        cr_return_tax: {compressed: 3498948, uncompressed: 3932895, dict_bytes: 168751, nulls: 36499, min: '0.00', max: '2234.95'}
+        cr_return_amt_inc_tax: {compressed: 5501241, uncompressed: 7152021, dict_bytes: 788580, nulls: 36361, min: '0.00', max: '27487.05'}
+        cr_fee: {compressed: 3281433, uncompressed: 3297312, dict_bytes: 23055, nulls: 36400, min: '0.50', max: '100.00'}
+        cr_return_ship_cost: {compressed: 4654099, uncompressed: 4893035, dict_bytes: 617177, nulls: 36264, min: '0.00', max: '13077.70'}
+        cr_refunded_cash: {compressed: 5019896, uncompressed: 5939834, dict_bytes: 776906, nulls: 36349, min: '0.00', max: '22110.68'}
+        cr_reversed_charge: {compressed: 4544061, uncompressed: 4871012, dict_bytes: 604080, nulls: 36504, min: '0.00', max: '20390.94'}
+        cr_store_credit: {compressed: 4525369, uncompressed: 4860416, dict_bytes: 597567, nulls: 36390, min: '0.00', max: '20003.25'}
+        cr_net_loss: {compressed: 5196331, uncompressed: 6356892, dict_bytes: 773058, nulls: 36674, min: '0.53', max: '13502.75'}
+    - chunk_index: 78
+      rows: 1820946
+      columns:
+        cr_returned_date_sk: {compressed: 2056596, uncompressed: 2056158, dict_bytes: 645, nulls: 0, min: 2451486, max: 2451755}
+        cr_returned_time_sk: {compressed: 4078462, uncompressed: 4198441, dict_bytes: 226347, nulls: 0, min: 0, max: 86399}
+        cr_item_sk: {compressed: 4593617, uncompressed: 4784480, dict_bytes: 530862, nulls: 0, min: 1, max: 359998}
+        cr_refunded_customer_sk: {compressed: 5287700, uncompressed: 7580064, dict_bytes: 926326, nulls: 36164, min: 2, max: 29999998}
+        cr_refunded_cdemo_sk: {compressed: 4826311, uncompressed: 7524154, dict_bytes: 849209, nulls: 36559, min: 1, max: 1920800}
+        cr_refunded_hdemo_sk: {compressed: 3046914, uncompressed: 3058476, dict_bytes: 16367, nulls: 36597, min: 1, max: 7200}
+        cr_refunded_addr_sk: {compressed: 5033099, uncompressed: 7577216, dict_bytes: 895917, nulls: 36350, min: 2, max: 15000000}
+        cr_returning_customer_sk: {compressed: 6939059, uncompressed: 7826350, dict_bytes: 926112, nulls: 36306, min: 14, max: 29999994}
+        cr_returning_cdemo_sk: {compressed: 6398593, uncompressed: 7792946, dict_bytes: 848234, nulls: 36640, min: 1, max: 1920799}
+        cr_returning_hdemo_sk: {compressed: 3047316, uncompressed: 3058878, dict_bytes: 16367, nulls: 36587, min: 1, max: 7200}
+        cr_returning_addr_sk: {compressed: 6737783, uncompressed: 7823274, dict_bytes: 894681, nulls: 36689, min: 2, max: 14999992}
+        cr_call_center_sk: {compressed: 1148712, uncompressed: 1245035, dict_bytes: 70, nulls: 36519, min: 1, max: 46}
+        cr_catalog_page_sk: {compressed: 2363315, uncompressed: 2364324, dict_bytes: 2114, nulls: 36519, min: 6328, max: 9324}
+        cr_ship_mode_sk: {compressed: 1174833, uncompressed: 1244729, dict_bytes: 59, nulls: 36308, min: 1, max: 20}
+        cr_warehouse_sk: {compressed: 1180748, uncompressed: 1245111, dict_bytes: 62, nulls: 36372, min: 1, max: 22}
+        cr_reason_sk: {compressed: 1638180, uncompressed: 1691463, dict_bytes: 151, nulls: 36288, min: 1, max: 75}
+        cr_order_number: {compressed: 1811943, uncompressed: 14430590, dict_bytes: 134558, nulls: 0, min: 157974727, max: 160000043}
+        cr_return_quantity: {compressed: 1631395, uncompressed: 1691587, dict_bytes: 190, nulls: 36445, min: 1, max: 100}
+        cr_return_amount: {compressed: 5226037, uncompressed: 6333410, dict_bytes: 794004, nulls: 36487, min: '0.00', max: '26563.90'}
+        cr_return_tax: {compressed: 3489124, uncompressed: 3933063, dict_bytes: 169093, nulls: 36255, min: '0.00', max: '2390.75'}
+        cr_return_amt_inc_tax: {compressed: 5494086, uncompressed: 7139887, dict_bytes: 788167, nulls: 36252, min: '0.00', max: '28954.65'}
+        cr_fee: {compressed: 3276616, uncompressed: 3292495, dict_bytes: 23055, nulls: 36422, min: '0.50', max: '100.00'}
+        cr_return_ship_cost: {compressed: 4656138, uncompressed: 4888870, dict_bytes: 618306, nulls: 36419, min: '0.00', max: '13605.56'}
+        cr_refunded_cash: {compressed: 5011754, uncompressed: 5930896, dict_bytes: 777221, nulls: 36575, min: '0.00', max: '23461.29'}
+        cr_reversed_charge: {compressed: 4534996, uncompressed: 4864072, dict_bytes: 603266, nulls: 36352, min: '0.00', max: '18989.04'}
+        cr_store_credit: {compressed: 4519485, uncompressed: 4854721, dict_bytes: 597796, nulls: 36580, min: '0.00', max: '18078.67'}
+        cr_net_loss: {compressed: 5191508, uncompressed: 6355108, dict_bytes: 772811, nulls: 36420, min: '0.57', max: '14382.50'}
+    - chunk_index: 157
+      rows: 1821884
+      columns:
+        cr_returned_date_sk: {compressed: 2047541, uncompressed: 2057233, dict_bytes: 687, nulls: 0, min: 2452122, max: 2452396}
+        cr_returned_time_sk: {compressed: 4080456, uncompressed: 4200424, dict_bytes: 226340, nulls: 0, min: 0, max: 86399}
+        cr_item_sk: {compressed: 4590110, uncompressed: 4786600, dict_bytes: 525249, nulls: 0, min: 1, max: 359999}
+        cr_refunded_customer_sk: {compressed: 5289107, uncompressed: 7582613, dict_bytes: 926602, nulls: 36290, min: 26, max: 29999994}
+        cr_refunded_cdemo_sk: {compressed: 4830275, uncompressed: 7526712, dict_bytes: 847818, nulls: 36487, min: 3, max: 1920800}
+        cr_refunded_hdemo_sk: {compressed: 3048704, uncompressed: 3060266, dict_bytes: 16367, nulls: 36315, min: 1, max: 7200}
+        cr_refunded_addr_sk: {compressed: 5035347, uncompressed: 7580505, dict_bytes: 896366, nulls: 36484, min: 18, max: 14999995}
+        cr_returning_customer_sk: {compressed: 6942867, uncompressed: 7830311, dict_bytes: 926545, nulls: 36334, min: 26, max: 29999996}
+        cr_returning_cdemo_sk: {compressed: 6401945, uncompressed: 7796770, dict_bytes: 848097, nulls: 36445, min: 1, max: 1920798}
+        cr_returning_hdemo_sk: {compressed: 3049192, uncompressed: 3060754, dict_bytes: 16367, nulls: 36627, min: 1, max: 7200}
+        cr_returning_addr_sk: {compressed: 6741496, uncompressed: 7827622, dict_bytes: 894882, nulls: 36453, min: 4, max: 14999990}
+        cr_call_center_sk: {compressed: 1148833, uncompressed: 1245968, dict_bytes: 70, nulls: 36445, min: 1, max: 47}
+        cr_catalog_page_sk: {compressed: 2364129, uncompressed: 2366017, dict_bytes: 2083, nulls: 36454, min: 18316, max: 20313}
+        cr_ship_mode_sk: {compressed: 1175760, uncompressed: 1246380, dict_bytes: 59, nulls: 36525, min: 1, max: 20}
+        cr_warehouse_sk: {compressed: 1181123, uncompressed: 1245622, dict_bytes: 62, nulls: 36345, min: 1, max: 22}
+        cr_reason_sk: {compressed: 1639923, uncompressed: 1692367, dict_bytes: 151, nulls: 36497, min: 1, max: 75}
+        cr_order_number: {compressed: 1809266, uncompressed: 14436278, dict_bytes: 134331, nulls: 0, min: 317974770, max: 320000086}
+        cr_return_quantity: {compressed: 1614210, uncompressed: 1692588, dict_bytes: 192, nulls: 36422, min: 1, max: 100}
+        cr_return_amount: {compressed: 5229325, uncompressed: 6340454, dict_bytes: 794194, nulls: 36516, min: '0.00', max: '28778.31'}
+        cr_return_tax: {compressed: 3501283, uncompressed: 3930439, dict_bytes: 168585, nulls: 36513, min: '0.00', max: '2074.47'}
+        cr_return_amt_inc_tax: {compressed: 5497471, uncompressed: 7144477, dict_bytes: 788721, nulls: 36552, min: '0.00', max: '29353.87'}
+        cr_fee: {compressed: 3279000, uncompressed: 3294879, dict_bytes: 23055, nulls: 36522, min: '0.50', max: '100.00'}
+        cr_return_ship_cost: {compressed: 4654303, uncompressed: 4889798, dict_bytes: 617045, nulls: 36392, min: '0.00', max: '13567.12'}
+        cr_refunded_cash: {compressed: 5014175, uncompressed: 5932495, dict_bytes: 777203, nulls: 36312, min: '0.00', max: '23775.06'}
+        cr_reversed_charge: {compressed: 4535152, uncompressed: 4867298, dict_bytes: 603470, nulls: 36503, min: '0.00', max: '23801.24'}
+        cr_store_credit: {compressed: 4521005, uncompressed: 4856401, dict_bytes: 597319, nulls: 36517, min: '0.00', max: '22167.49'}
+        cr_net_loss: {compressed: 5193498, uncompressed: 6357462, dict_bytes: 773031, nulls: 36367, min: '0.51', max: '13883.04'}
+    - chunk_index: 236
+      rows: 1822279
+      columns:
+        cr_returned_date_sk: {compressed: 2024924, uncompressed: 2057687, dict_bytes: 685, nulls: 0, min: 2452647, max: 2452924}
+        cr_returned_time_sk: {compressed: 4081240, uncompressed: 4201242, dict_bytes: 226339, nulls: 0, min: 0, max: 86399}
+        cr_item_sk: {compressed: 4596797, uncompressed: 4787491, dict_bytes: 531045, nulls: 0, min: 1, max: 360000}
+        cr_refunded_customer_sk: {compressed: 5291109, uncompressed: 7586023, dict_bytes: 927450, nulls: 36492, min: 50, max: 30000000}
+        cr_refunded_cdemo_sk: {compressed: 4829409, uncompressed: 7530435, dict_bytes: 848414, nulls: 36571, min: 2, max: 1920800}
+        cr_refunded_hdemo_sk: {compressed: 3049157, uncompressed: 3060719, dict_bytes: 16367, nulls: 36655, min: 1, max: 7200}
+        cr_refunded_addr_sk: {compressed: 5039875, uncompressed: 7582190, dict_bytes: 895139, nulls: 36648, min: 5, max: 14999994}
+        cr_returning_customer_sk: {compressed: 6943353, uncompressed: 7832064, dict_bytes: 927170, nulls: 36626, min: 1, max: 29999996}
+        cr_returning_cdemo_sk: {compressed: 6403459, uncompressed: 7799299, dict_bytes: 849014, nulls: 36483, min: 2, max: 1920800}
+        cr_returning_hdemo_sk: {compressed: 3049591, uncompressed: 3061152, dict_bytes: 16368, nulls: 36616, min: 1, max: 7200}
+        cr_returning_addr_sk: {compressed: 6742799, uncompressed: 7829101, dict_bytes: 895230, nulls: 36722, min: 4, max: 14999997}
+        cr_call_center_sk: {compressed: 1149021, uncompressed: 1245715, dict_bytes: 70, nulls: 36322, min: 1, max: 48}
+        cr_catalog_page_sk: {compressed: 2134281, uncompressed: 2140156, dict_bytes: 853, nulls: 36464, min: 29971, max: 30303}
+        cr_ship_mode_sk: {compressed: 1176214, uncompressed: 1246145, dict_bytes: 59, nulls: 36704, min: 1, max: 20}
+        cr_warehouse_sk: {compressed: 1181622, uncompressed: 1246148, dict_bytes: 62, nulls: 36534, min: 1, max: 22}
+        cr_reason_sk: {compressed: 1638342, uncompressed: 1692856, dict_bytes: 151, nulls: 36545, min: 1, max: 75}
+        cr_order_number: {compressed: 1811755, uncompressed: 14441814, dict_bytes: 134609, nulls: 0, min: 477974813, max: 479999998}
+        cr_return_quantity: {compressed: 1594852, uncompressed: 1692726, dict_bytes: 192, nulls: 36332, min: 1, max: 100}
+        cr_return_amount: {compressed: 5229915, uncompressed: 6338237, dict_bytes: 794019, nulls: 36619, min: '0.00', max: '27542.90'}
+        cr_return_tax: {compressed: 3511325, uncompressed: 3928451, dict_bytes: 168539, nulls: 36575, min: '0.00', max: '2193.00'}
+        cr_return_amt_inc_tax: {compressed: 5498133, uncompressed: 7141263, dict_bytes: 788693, nulls: 36521, min: '0.00', max: '27818.32'}
+        cr_fee: {compressed: 3279160, uncompressed: 3295039, dict_bytes: 23055, nulls: 36638, min: '0.50', max: '100.00'}
+        cr_return_ship_cost: {compressed: 4616573, uncompressed: 4889829, dict_bytes: 616593, nulls: 36511, min: '0.00', max: '13686.00'}
+        cr_refunded_cash: {compressed: 5013792, uncompressed: 5924553, dict_bytes: 776935, nulls: 36444, min: '0.00', max: '24788.61'}
+        cr_reversed_charge: {compressed: 4538409, uncompressed: 4867404, dict_bytes: 603448, nulls: 36603, min: '0.00', max: '18908.74'}
+        cr_store_credit: {compressed: 4519557, uncompressed: 4855980, dict_bytes: 596596, nulls: 36633, min: '0.00', max: '22522.94'}
+        cr_net_loss: {compressed: 5194705, uncompressed: 6360220, dict_bytes: 772775, nulls: 36631, min: '0.50', max: '15269.84'}
+  catalog_sales:
+    rows: 4319611089
+    row_groups: 2397
+    columns:
+    - {name: cs_sold_date_sk, type: int32, nullable: true, field_id: 1}
+    - {name: cs_sold_time_sk, type: int32, nullable: true, field_id: 2}
+    - {name: cs_ship_date_sk, type: int32, nullable: true, field_id: 3}
+    - {name: cs_bill_customer_sk, type: int32, nullable: true, field_id: 4}
+    - {name: cs_bill_cdemo_sk, type: int32, nullable: true, field_id: 5}
+    - {name: cs_bill_hdemo_sk, type: int32, nullable: true, field_id: 6}
+    - {name: cs_bill_addr_sk, type: int32, nullable: true, field_id: 7}
+    - {name: cs_ship_customer_sk, type: int32, nullable: true, field_id: 8}
+    - {name: cs_ship_cdemo_sk, type: int32, nullable: true, field_id: 9}
+    - {name: cs_ship_hdemo_sk, type: int32, nullable: true, field_id: 10}
+    - {name: cs_ship_addr_sk, type: int32, nullable: true, field_id: 11}
+    - {name: cs_call_center_sk, type: int32, nullable: true, field_id: 12}
+    - {name: cs_catalog_page_sk, type: int32, nullable: true, field_id: 13}
+    - {name: cs_ship_mode_sk, type: int32, nullable: true, field_id: 14}
+    - {name: cs_warehouse_sk, type: int32, nullable: true, field_id: 15}
+    - {name: cs_item_sk, type: int32, nullable: false, field_id: 16}
+    - {name: cs_promo_sk, type: int32, nullable: true, field_id: 17}
+    - {name: cs_order_number, type: int64, nullable: false, field_id: 18}
+    - {name: cs_quantity, type: int32, nullable: true, field_id: 19}
+    - {name: cs_wholesale_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 20}
+    - {name: cs_list_price, type: 'decimal128(7, 2)', nullable: true, field_id: 21}
+    - {name: cs_sales_price, type: 'decimal128(7, 2)', nullable: true, field_id: 22}
+    - {name: cs_ext_discount_amt, type: 'decimal128(7, 2)', nullable: true, field_id: 23}
+    - {name: cs_ext_sales_price, type: 'decimal128(7, 2)', nullable: true, field_id: 24}
+    - {name: cs_ext_wholesale_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 25}
+    - {name: cs_ext_list_price, type: 'decimal128(7, 2)', nullable: true, field_id: 26}
+    - {name: cs_ext_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 27}
+    - {name: cs_coupon_amt, type: 'decimal128(7, 2)', nullable: true, field_id: 28}
+    - {name: cs_ext_ship_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 29}
+    - {name: cs_net_paid, type: 'decimal128(7, 2)', nullable: true, field_id: 30}
+    - {name: cs_net_paid_inc_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 31}
+    - {name: cs_net_paid_inc_ship, type: 'decimal128(7, 2)', nullable: true, field_id: 32}
+    - {name: cs_net_paid_inc_ship_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 33}
+    - {name: cs_net_profit, type: 'decimal128(7, 2)', nullable: true, field_id: 34}
+    templates:
+    - chunk_index: 0
+      rows: 1802832
+      columns:
+        cs_sold_date_sk: {compressed: 28650, uncompressed: 42327, dict_bytes: 31, nulls: 8879, min: 2450815, max: 2450816}
+        cs_sold_time_sk: {compressed: 1402674, uncompressed: 2197570, dict_bytes: 190408, nulls: 8830, min: 4, max: 86399}
+        cs_ship_date_sk: {compressed: 1617405, uncompressed: 1616653, dict_bytes: 249, nulls: 8995, min: 2450817, max: 2450906}
+        cs_bill_customer_sk: {compressed: 2155240, uncompressed: 2825721, dict_bytes: 704547, nulls: 8820, min: 492, max: 30000000}
+        cs_bill_cdemo_sk: {compressed: 2079541, uncompressed: 2783076, dict_bytes: 614257, nulls: 8952, min: 5, max: 1920765}
+        cs_bill_hdemo_sk: {compressed: 1367876, uncompressed: 1631019, dict_bytes: 16368, nulls: 8798, min: 1, max: 7200}
+        cs_bill_addr_sk: {compressed: 2131626, uncompressed: 2823273, dict_bytes: 678734, nulls: 8874, min: 101, max: 14999993}
+        cs_ship_customer_sk: {compressed: 2158408, uncompressed: 2826462, dict_bytes: 704481, nulls: 9037, min: 492, max: 30000000}
+        cs_ship_cdemo_sk: {compressed: 2078114, uncompressed: 2783057, dict_bytes: 614436, nulls: 8906, min: 5, max: 1920765}
+        cs_ship_hdemo_sk: {compressed: 1364513, uncompressed: 1630937, dict_bytes: 16368, nulls: 8954, min: 1, max: 7200}
+        cs_ship_addr_sk: {compressed: 2132914, uncompressed: 2824626, dict_bytes: 678855, nulls: 8967, min: 101, max: 14999993}
+        cs_call_center_sk: {compressed: 498477, uncompressed: 707450, dict_bytes: 70, nulls: 8902, min: 1, max: 46}
+        cs_catalog_page_sk: {compressed: 2066053, uncompressed: 2065900, dict_bytes: 622, nulls: 8940, min: 1, max: 333}
+        cs_ship_mode_sk: {compressed: 1130672, uncompressed: 1167784, dict_bytes: 59, nulls: 8983, min: 1, max: 20}
+        cs_warehouse_sk: {compressed: 1136305, uncompressed: 1167743, dict_bytes: 62, nulls: 8932, min: 1, max: 22}
+        cs_item_sk: {compressed: 4549035, uncompressed: 4741074, dict_bytes: 530893, nulls: 0, min: 1, max: 359998}
+        cs_promo_sk: {compressed: 2518122, uncompressed: 2520804, dict_bytes: 3655, nulls: 9028, min: 1, max: 1800}
+        cs_order_number: {compressed: 1178951, uncompressed: 7256639, dict_bytes: 133837, nulls: 0, min: 1, max: 200251}
+        cs_quantity: {compressed: 1616831, uncompressed: 1616178, dict_bytes: 190, nulls: 8852, min: 1, max: 100}
+        cs_wholesale_cost: {compressed: 3209840, uncompressed: 3225609, dict_bytes: 22975, nulls: 8916, min: '1.00', max: '100.00'}
+        cs_list_price: {compressed: 3481285, uncompressed: 3526167, dict_bytes: 72418, nulls: 9008, min: '1.01', max: '300.00'}
+        cs_sales_price: {compressed: 3467631, uncompressed: 3508118, dict_bytes: 64377, nulls: 8826, min: '0.00', max: '297.83'}
+        cs_ext_discount_amt: {compressed: 5639162, uncompressed: 7132602, dict_bytes: 807186, nulls: 8959, min: '0.00', max: '28300.44'}
+        cs_ext_sales_price: {compressed: 5639017, uncompressed: 7132888, dict_bytes: 807547, nulls: 8977, min: '0.00', max: '28846.00'}
+        cs_ext_wholesale_cost: {compressed: 5684354, uncompressed: 7081636, dict_bytes: 799864, nulls: 8947, min: '1.01', max: '10000.00'}
+        cs_ext_list_price: {compressed: 6071226, uncompressed: 7554713, dict_bytes: 825408, nulls: 8866, min: '1.10', max: '29976.00'}
+        cs_ext_tax: {compressed: 3791333, uncompressed: 4128684, dict_bytes: 239360, nulls: 8977, min: '0.00', max: '2416.94'}
+        cs_coupon_amt: {compressed: 1887157, uncompressed: 3931279, dict_bytes: 537873, nulls: 9009, min: '0.00', max: '24188.55'}
+        cs_ext_ship_cost: {compressed: 4980600, uncompressed: 5598757, dict_bytes: 792204, nulls: 9053, min: '0.00', max: '14491.26'}
+        cs_net_paid: {compressed: 5635686, uncompressed: 7226184, dict_bytes: 801126, nulls: 8920, min: '0.00', max: '28767.00'}
+        cs_net_paid_inc_tax: {compressed: 5765424, uncompressed: 7489423, dict_bytes: 799808, nulls: 8934, min: '0.00', max: '30261.56'}
+        cs_net_paid_inc_ship: {compressed: 5920793, uncompressed: 7503345, dict_bytes: 812325, nulls: 0, min: '0.00', max: '41371.47'}
+        cs_net_paid_inc_ship_tax: {compressed: 6013155, uncompressed: 7653162, dict_bytes: 811925, nulls: 0, min: '0.00', max: '43335.20'}
+        cs_net_profit: {compressed: 5928120, uncompressed: 7393134, dict_bytes: 831508, nulls: 0, min: '-9897.03', max: '18950.00'}
+    - chunk_index: 798
+      rows: 1800625
+      columns:
+        cs_sold_date_sk: {compressed: 28880, uncompressed: 42852, dict_bytes: 27, nulls: 8970, min: 2451485, max: 2451485}
+        cs_sold_time_sk: {compressed: 1398090, uncompressed: 2204560, dict_bytes: 190456, nulls: 9080, min: 1, max: 86393}
+        cs_ship_date_sk: {compressed: 1615343, uncompressed: 1614605, dict_bytes: 231, nulls: 8983, min: 2451487, max: 2451575}
+        cs_bill_customer_sk: {compressed: 2166335, uncompressed: 2831766, dict_bytes: 704659, nulls: 8977, min: 243, max: 29999761}
+        cs_bill_cdemo_sk: {compressed: 2084162, uncompressed: 2788505, dict_bytes: 615052, nulls: 8947, min: 7, max: 1920800}
+        cs_bill_hdemo_sk: {compressed: 1366688, uncompressed: 1634485, dict_bytes: 16367, nulls: 8903, min: 1, max: 7200}
+        cs_bill_addr_sk: {compressed: 2139487, uncompressed: 2828303, dict_bytes: 678880, nulls: 8931, min: 2, max: 14999921}
+        cs_ship_customer_sk: {compressed: 2165526, uncompressed: 2832542, dict_bytes: 704604, nulls: 9044, min: 374, max: 29999761}
+        cs_ship_cdemo_sk: {compressed: 2086840, uncompressed: 2789613, dict_bytes: 615158, nulls: 9108, min: 7, max: 1920800}
+        cs_ship_hdemo_sk: {compressed: 1364519, uncompressed: 1634608, dict_bytes: 16368, nulls: 8968, min: 1, max: 7200}
+        cs_ship_addr_sk: {compressed: 2138026, uncompressed: 2828120, dict_bytes: 678912, nulls: 8912, min: 2, max: 14999921}
+        cs_call_center_sk: {compressed: 499675, uncompressed: 708808, dict_bytes: 70, nulls: 8988, min: 1, max: 46}
+        cs_catalog_page_sk: {compressed: 2289494, uncompressed: 2290513, dict_bytes: 2114, nulls: 9075, min: 6328, max: 9324}
+        cs_ship_mode_sk: {compressed: 1129050, uncompressed: 1166211, dict_bytes: 59, nulls: 8965, min: 1, max: 20}
+        cs_warehouse_sk: {compressed: 1135130, uncompressed: 1166547, dict_bytes: 62, nulls: 9035, min: 1, max: 22}
+        cs_item_sk: {compressed: 4547718, uncompressed: 4738703, dict_bytes: 530858, nulls: 0, min: 1, max: 359998}
+        cs_promo_sk: {compressed: 2514704, uncompressed: 2517386, dict_bytes: 3655, nulls: 8999, min: 1, max: 1800}
+        cs_order_number: {compressed: 1186167, uncompressed: 7276330, dict_bytes: 133200, nulls: 0, min: 159800299, max: 160000549}
+        cs_quantity: {compressed: 1615397, uncompressed: 1614743, dict_bytes: 191, nulls: 9000, min: 1, max: 100}
+        cs_wholesale_cost: {compressed: 3206335, uncompressed: 3222104, dict_bytes: 22975, nulls: 9069, min: '1.00', max: '100.00'}
+        cs_list_price: {compressed: 3477044, uncompressed: 3521940, dict_bytes: 72456, nulls: 9015, min: '1.01', max: '299.97'}
+        cs_sales_price: {compressed: 3464119, uncompressed: 3504631, dict_bytes: 64464, nulls: 9081, min: '0.00', max: '297.03'}
+        cs_ext_discount_amt: {compressed: 5632780, uncompressed: 7125544, dict_bytes: 807233, nulls: 9049, min: '0.00', max: '28749.00'}
+        cs_ext_sales_price: {compressed: 5632523, uncompressed: 7124783, dict_bytes: 807602, nulls: 9011, min: '0.00', max: '28303.11'}
+        cs_ext_wholesale_cost: {compressed: 5679113, uncompressed: 7078417, dict_bytes: 799366, nulls: 8908, min: '1.01', max: '10000.00'}
+        cs_ext_list_price: {compressed: 6063354, uncompressed: 7544562, dict_bytes: 825709, nulls: 8977, min: '1.21', max: '29604.96'}
+        cs_ext_tax: {compressed: 3802733, uncompressed: 4124033, dict_bytes: 239387, nulls: 8916, min: '0.00', max: '2487.49'}
+        cs_coupon_amt: {compressed: 1967581, uncompressed: 3924289, dict_bytes: 537279, nulls: 9110, min: '0.00', max: '26321.89'}
+        cs_ext_ship_cost: {compressed: 4969384, uncompressed: 5574194, dict_bytes: 792168, nulls: 9177, min: '0.00', max: '14240.00'}
+        cs_net_paid: {compressed: 5628444, uncompressed: 7216271, dict_bytes: 801353, nulls: 8940, min: '0.00', max: '27976.32'}
+        cs_net_paid_inc_tax: {compressed: 5759761, uncompressed: 7481632, dict_bytes: 800419, nulls: 8974, min: '0.00', max: '30126.31'}
+        cs_net_paid_inc_ship: {compressed: 5912947, uncompressed: 7493821, dict_bytes: 811595, nulls: 0, min: '0.00', max: '41393.28'}
+        cs_net_paid_inc_ship_tax: {compressed: 6006549, uncompressed: 7644250, dict_bytes: 811800, nulls: 0, min: '0.00', max: '43351.62'}
+        cs_net_profit: {compressed: 5921048, uncompressed: 7383874, dict_bytes: 831305, nulls: 0, min: '-9907.00', max: '18396.48'}
+    - chunk_index: 1597
+      rows: 1802832
+      columns:
+        cs_sold_date_sk: {compressed: 28906, uncompressed: 42872, dict_bytes: 31, nulls: 9029, min: 2452125, max: 2452126}
+        cs_sold_time_sk: {compressed: 1403517, uncompressed: 2196887, dict_bytes: 190149, nulls: 9102, min: 0, max: 86395}
+        cs_ship_date_sk: {compressed: 1617197, uncompressed: 1616442, dict_bytes: 252, nulls: 8968, min: 2452127, max: 2452216}
+        cs_bill_customer_sk: {compressed: 2163162, uncompressed: 2824994, dict_bytes: 704675, nulls: 8982, min: 301, max: 29999668}
+        cs_bill_cdemo_sk: {compressed: 2084095, uncompressed: 2781968, dict_bytes: 614945, nulls: 8924, min: 10, max: 1920800}
+        cs_bill_hdemo_sk: {compressed: 1364908, uncompressed: 1629303, dict_bytes: 16367, nulls: 9114, min: 1, max: 7200}
+        cs_bill_addr_sk: {compressed: 2137965, uncompressed: 2821361, dict_bytes: 678865, nulls: 8979, min: 39, max: 14999628}
+        cs_ship_customer_sk: {compressed: 2161775, uncompressed: 2824273, dict_bytes: 704701, nulls: 8923, min: 363, max: 29999668}
+        cs_ship_cdemo_sk: {compressed: 2085998, uncompressed: 2782978, dict_bytes: 615092, nulls: 9035, min: 10, max: 1920800}
+        cs_ship_hdemo_sk: {compressed: 1366740, uncompressed: 1629884, dict_bytes: 16367, nulls: 8987, min: 1, max: 7200}
+        cs_ship_addr_sk: {compressed: 2136633, uncompressed: 2822368, dict_bytes: 678882, nulls: 9042, min: 41, max: 14999628}
+        cs_call_center_sk: {compressed: 499544, uncompressed: 708042, dict_bytes: 70, nulls: 9023, min: 1, max: 47}
+        cs_catalog_page_sk: {compressed: 2291974, uncompressed: 2293023, dict_bytes: 2084, nulls: 9041, min: 18316, max: 20313}
+        cs_ship_mode_sk: {compressed: 1130289, uncompressed: 1167288, dict_bytes: 59, nulls: 8874, min: 1, max: 20}
+        cs_warehouse_sk: {compressed: 1136413, uncompressed: 1167425, dict_bytes: 62, nulls: 8904, min: 1, max: 22}
+        cs_item_sk: {compressed: 4547025, uncompressed: 4743658, dict_bytes: 525202, nulls: 0, min: 1, max: 359999}
+        cs_promo_sk: {compressed: 2518031, uncompressed: 2520713, dict_bytes: 3655, nulls: 9042, min: 1, max: 1800}
+        cs_order_number: {compressed: 1183205, uncompressed: 7253407, dict_bytes: 133188, nulls: 0, min: 319800848, max: 320001098}
+        cs_quantity: {compressed: 1617456, uncompressed: 1616802, dict_bytes: 191, nulls: 9046, min: 1, max: 100}
+        cs_wholesale_cost: {compressed: 3210006, uncompressed: 3225777, dict_bytes: 22973, nulls: 9058, min: '1.00', max: '100.00'}
+        cs_list_price: {compressed: 3480869, uncompressed: 3525720, dict_bytes: 72357, nulls: 9019, min: '1.00', max: '299.97'}
+        cs_sales_price: {compressed: 3468017, uncompressed: 3508519, dict_bytes: 64410, nulls: 9033, min: '0.00', max: '295.69'}
+        cs_ext_discount_amt: {compressed: 5640022, uncompressed: 7135973, dict_bytes: 807166, nulls: 8954, min: '0.00', max: '28744.65'}
+        cs_ext_sales_price: {compressed: 5638928, uncompressed: 7134344, dict_bytes: 807171, nulls: 8946, min: '0.00', max: '28553.00'}
+        cs_ext_wholesale_cost: {compressed: 5690945, uncompressed: 7095280, dict_bytes: 799401, nulls: 9017, min: '1.00', max: '10000.00'}
+        cs_ext_list_price: {compressed: 6070448, uncompressed: 7553038, dict_bytes: 825465, nulls: 9068, min: '1.25', max: '29840.00'}
+        cs_ext_tax: {compressed: 3801064, uncompressed: 4127128, dict_bytes: 238312, nulls: 8952, min: '0.00', max: '2532.21'}
+        cs_coupon_amt: {compressed: 1879991, uncompressed: 3925804, dict_bytes: 536177, nulls: 8989, min: '0.00', max: '24896.08'}
+        cs_ext_ship_cost: {compressed: 4975380, uncompressed: 5579392, dict_bytes: 792147, nulls: 8976, min: '0.00', max: '14865.00'}
+        cs_net_paid: {compressed: 5636221, uncompressed: 7227035, dict_bytes: 801509, nulls: 8959, min: '0.00', max: '28553.00'}
+        cs_net_paid_inc_tax: {compressed: 5765515, uncompressed: 7490897, dict_bytes: 799783, nulls: 9075, min: '0.00', max: '30667.89'}
+        cs_net_paid_inc_ship: {compressed: 5920975, uncompressed: 7503681, dict_bytes: 812631, nulls: 0, min: '0.00', max: '41360.22'}
+        cs_net_paid_inc_ship_tax: {compressed: 6013199, uncompressed: 7654202, dict_bytes: 811445, nulls: 0, min: '0.00', max: '42192.97'}
+        cs_net_profit: {compressed: 5927966, uncompressed: 7391874, dict_bytes: 831899, nulls: 0, min: '-10000.00', max: '18775.35'}
+    - chunk_index: 2396
+      rows: 1789010
+      columns:
+        cs_sold_date_sk: {compressed: 28488, uncompressed: 42296, dict_bytes: 31, nulls: 8837, min: 2452653, max: 2452654}
+        cs_sold_time_sk: {compressed: 1387953, uncompressed: 2182453, dict_bytes: 189941, nulls: 9001, min: 1, max: 86397}
+        cs_ship_date_sk: {compressed: 1605158, uncompressed: 1604408, dict_bytes: 257, nulls: 8977, min: 2452655, max: 2452744}
+        cs_bill_customer_sk: {compressed: 2142325, uncompressed: 2804205, dict_bytes: 698921, nulls: 9053, min: 5, max: 29999996}
+        cs_bill_cdemo_sk: {compressed: 2062588, uncompressed: 2762535, dict_bytes: 610368, nulls: 8962, min: 10, max: 1920798}
+        cs_bill_hdemo_sk: {compressed: 1353710, uncompressed: 1620903, dict_bytes: 16368, nulls: 9000, min: 1, max: 7200}
+        cs_bill_addr_sk: {compressed: 2118278, uncompressed: 2800188, dict_bytes: 673467, nulls: 9003, min: 20, max: 14999989}
+        cs_ship_customer_sk: {compressed: 2143126, uncompressed: 2804451, dict_bytes: 698797, nulls: 9034, min: 5, max: 29999996}
+        cs_ship_cdemo_sk: {compressed: 2065189, uncompressed: 2761752, dict_bytes: 610619, nulls: 8937, min: 10, max: 1920798}
+        cs_ship_hdemo_sk: {compressed: 1354502, uncompressed: 1620078, dict_bytes: 16367, nulls: 9063, min: 1, max: 7200}
+        cs_ship_addr_sk: {compressed: 2118140, uncompressed: 2801672, dict_bytes: 673515, nulls: 8981, min: 20, max: 14999989}
+        cs_call_center_sk: {compressed: 494234, uncompressed: 702106, dict_bytes: 70, nulls: 8860, min: 1, max: 48}
+        cs_catalog_page_sk: {compressed: 2050804, uncompressed: 2050431, dict_bytes: 852, nulls: 8995, min: 29971, max: 30303}
+        cs_ship_mode_sk: {compressed: 1122079, uncompressed: 1159014, dict_bytes: 59, nulls: 8933, min: 1, max: 20}
+        cs_warehouse_sk: {compressed: 1127761, uncompressed: 1159498, dict_bytes: 62, nulls: 9037, min: 1, max: 22}
+        cs_item_sk: {compressed: 4521563, uncompressed: 4712556, dict_bytes: 531062, nulls: 0, min: 1, max: 360000}
+        cs_promo_sk: {compressed: 2498712, uncompressed: 2501404, dict_bytes: 3655, nulls: 8969, min: 1, max: 1800}
+        cs_order_number: {compressed: 1179089, uncompressed: 7157556, dict_bytes: 133235, nulls: 0, min: 479801397, max: 480000000}
+        cs_quantity: {compressed: 1605415, uncompressed: 1604770, dict_bytes: 192, nulls: 9050, min: 1, max: 100}
+        cs_wholesale_cost: {compressed: 3185633, uncompressed: 3201413, dict_bytes: 22974, nulls: 8918, min: '1.00', max: '100.00'}
+        cs_list_price: {compressed: 3455257, uncompressed: 3500132, dict_bytes: 72391, nulls: 9000, min: '1.00', max: '300.00'}
+        cs_sales_price: {compressed: 3441866, uncompressed: 3482369, dict_bytes: 64379, nulls: 9027, min: '0.00', max: '297.83'}
+        cs_ext_discount_amt: {compressed: 5600467, uncompressed: 7081034, dict_bytes: 807434, nulls: 9038, min: '0.00', max: '29474.00'}
+        cs_ext_sales_price: {compressed: 5600617, uncompressed: 7082288, dict_bytes: 807350, nulls: 8898, min: '0.00', max: '28889.51'}
+        cs_ext_wholesale_cost: {compressed: 5648351, uncompressed: 7036984, dict_bytes: 799811, nulls: 9058, min: '1.00', max: '10000.00'}
+        cs_ext_list_price: {compressed: 6028360, uncompressed: 7499484, dict_bytes: 825452, nulls: 9078, min: '1.04', max: '29619.00'}
+        cs_ext_tax: {compressed: 3759496, uncompressed: 4098137, dict_bytes: 238530, nulls: 8909, min: '0.00', max: '2498.27'}
+        cs_coupon_amt: {compressed: 1871481, uncompressed: 3900322, dict_bytes: 535343, nulls: 8939, min: '0.00', max: '25047.92'}
+        cs_ext_ship_cost: {compressed: 4945920, uncompressed: 5552464, dict_bytes: 792065, nulls: 9040, min: '0.00', max: '14496.00'}
+        cs_net_paid: {compressed: 5597013, uncompressed: 7171552, dict_bytes: 801688, nulls: 8900, min: '0.00', max: '28026.00'}
+        cs_net_paid_inc_tax: {compressed: 5725595, uncompressed: 7434399, dict_bytes: 800233, nulls: 8949, min: '0.00', max: '30256.88'}
+        cs_net_paid_inc_ship: {compressed: 5879276, uncompressed: 7448176, dict_bytes: 812447, nulls: 0, min: '0.00', max: '40989.48'}
+        cs_net_paid_inc_ship_tax: {compressed: 5971641, uncompressed: 7598129, dict_bytes: 812235, nulls: 0, min: '0.00', max: '42369.76'}
+        cs_net_profit: {compressed: 5885136, uncompressed: 7337213, dict_bytes: 831091, nulls: 0, min: '-9976.00', max: '18471.36'}
+  customer:
+    rows: 30000000
+    row_groups: 18
+    columns:
+    - {name: c_customer_sk, type: int32, nullable: false, field_id: 1}
+    - {name: c_customer_id, type: string_view, nullable: false, field_id: 2}
+    - {name: c_current_cdemo_sk, type: int32, nullable: true, field_id: 3}
+    - {name: c_current_hdemo_sk, type: int32, nullable: true, field_id: 4}
+    - {name: c_current_addr_sk, type: int32, nullable: true, field_id: 5}
+    - {name: c_first_shipto_date_sk, type: int32, nullable: true, field_id: 6}
+    - {name: c_first_sales_date_sk, type: int32, nullable: true, field_id: 7}
+    - {name: c_salutation, type: string_view, nullable: true, field_id: 8}
+    - {name: c_first_name, type: string_view, nullable: true, field_id: 9}
+    - {name: c_last_name, type: string_view, nullable: true, field_id: 10}
+    - {name: c_preferred_cust_flag, type: string_view, nullable: true, field_id: 11}
+    - {name: c_birth_day, type: int32, nullable: true, field_id: 12}
+    - {name: c_birth_month, type: int32, nullable: true, field_id: 13}
+    - {name: c_birth_year, type: int32, nullable: true, field_id: 14}
+    - {name: c_birth_country, type: string_view, nullable: true, field_id: 15}
+    - {name: c_login, type: string_view, nullable: true, field_id: 16}
+    - {name: c_email_address, type: string_view, nullable: true, field_id: 17}
+    - {name: c_last_review_date_sk, type: int32, nullable: true, field_id: 18}
+    templates:
+    - chunk_index: 0
+      rows: 1666667
+      columns:
+        c_customer_sk: {compressed: 4974424, uncompressed: 7233399, dict_bytes: 677614, nulls: 0, min: 1, max: 1666667}
+        c_customer_id: {compressed: 1162656, uncompressed: 33437706, dict_bytes: 33468, nulls: 0, min: AAAAAAAAAAAAABAA, max: AAAAAAAAPPPPPAAA}
+        c_current_cdemo_sk: {compressed: 5861812, uncompressed: 7129209, dict_bytes: 848326, nulls: 58176, min: 2, max: 1920798}
+        c_current_hdemo_sk: {compressed: 2797117, uncompressed: 2809292, dict_bytes: 16367, nulls: 58025, min: 1, max: 7200}
+        c_current_addr_sk: {compressed: 6244452, uncompressed: 7233488, dict_bytes: 896483, nulls: 0, min: 11, max: 15000000}
+        c_first_shipto_date_sk: {compressed: 2582377, uncompressed: 2594072, dict_bytes: 8992, nulls: 58324, min: 2449028, max: 2452678}
+        c_first_sales_date_sk: {compressed: 2582889, uncompressed: 2594477, dict_bytes: 8988, nulls: 58367, min: 2448998, max: 2452648}
+        c_salutation: {compressed: 682677, uncompressed: 769704, dict_bytes: 67, nulls: 58131, min: Dr., max: Sir}
+        c_first_name: {compressed: 2562738, uncompressed: 2822489, dict_bytes: 23220, nulls: 58134, min: Aaron, max: Zulma}
+        c_last_name: {compressed: 2681383, uncompressed: 2829376, dict_bytes: 24183, nulls: 58494, min: Aaron, max: Zuniga}
+        c_preferred_cust_flag: {compressed: 313472, uncompressed: 369616, dict_bytes: 33, nulls: 58085, min: N, max: Y}
+        c_birth_day: {compressed: 1128314, uncompressed: 1172052, dict_bytes: 71, nulls: 58602, min: 1, max: 31}
+        c_birth_month: {compressed: 855739, uncompressed: 970781, dict_bytes: 71, nulls: 58144, min: 1, max: 12}
+        c_birth_year: {compressed: 1511149, uncompressed: 1574835, dict_bytes: 181, nulls: 58126, min: 1924, max: 1992}
+        c_birth_country: {compressed: 1696160, uncompressed: 1777932, dict_bytes: 1436, nulls: 58001, min: AFGHANISTAN, max: ZIMBABWE}
+        c_login: {compressed: 2613, uncompressed: 1974, dict_bytes: 23, nulls: 1666667, min: null, max: null}
+        c_email_address: {compressed: 27869968, uncompressed: 50843185, dict_bytes: 571212, nulls: 58380, min: Aaron.Aaron@imee5iHArPCAQ.org, max: Zulma.Wright@AqokXsju9f2yj.org}
+        c_last_review_date_sk: {compressed: 1942085, uncompressed: 1978127, dict_bytes: 911, nulls: 58471, min: 2452283, max: 2452648}
+    - chunk_index: 5
+      rows: 1666667
+      columns:
+        c_customer_sk: {compressed: 4999907, uncompressed: 7233399, dict_bytes: 700699, nulls: 0, min: 8333336, max: 10000002}
+        c_customer_id: {compressed: 1162672, uncompressed: 33437706, dict_bytes: 33240, nulls: 0, min: AAAAAAAAAAAAAIAA, max: AAAAAAAAPPPPPIAA}
+        c_current_cdemo_sk: {compressed: 5862715, uncompressed: 7129752, dict_bytes: 850290, nulls: 58417, min: 3, max: 1920800}
+        c_current_hdemo_sk: {compressed: 2796679, uncompressed: 2810028, dict_bytes: 16367, nulls: 58362, min: 1, max: 7200}
+        c_current_addr_sk: {compressed: 6244218, uncompressed: 7233592, dict_bytes: 896614, nulls: 0, min: 3, max: 14999992}
+        c_first_shipto_date_sk: {compressed: 2578946, uncompressed: 2595228, dict_bytes: 8992, nulls: 58303, min: 2449028, max: 2452678}
+        c_first_sales_date_sk: {compressed: 2582761, uncompressed: 2593795, dict_bytes: 8988, nulls: 58517, min: 2448998, max: 2452648}
+        c_salutation: {compressed: 669112, uncompressed: 770100, dict_bytes: 62, nulls: 58281, min: Dr., max: Sir}
+        c_first_name: {compressed: 2534574, uncompressed: 2822488, dict_bytes: 23261, nulls: 58292, min: Aaron, max: Zulma}
+        c_last_name: {compressed: 2680355, uncompressed: 2829415, dict_bytes: 24204, nulls: 58634, min: Aaron, max: Zuniga}
+        c_preferred_cust_flag: {compressed: 314312, uncompressed: 370291, dict_bytes: 33, nulls: 58490, min: N, max: Y}
+        c_birth_day: {compressed: 1128521, uncompressed: 1172793, dict_bytes: 71, nulls: 58484, min: 1, max: 31}
+        c_birth_month: {compressed: 856281, uncompressed: 971437, dict_bytes: 71, nulls: 58484, min: 1, max: 12}
+        c_birth_year: {compressed: 1511244, uncompressed: 1574515, dict_bytes: 180, nulls: 58369, min: 1924, max: 1992}
+        c_birth_country: {compressed: 1696392, uncompressed: 1778492, dict_bytes: 1439, nulls: 58541, min: AFGHANISTAN, max: ZIMBABWE}
+        c_login: {compressed: 2613, uncompressed: 1974, dict_bytes: 23, nulls: 1666667, min: null, max: null}
+        c_email_address: {compressed: 27875141, uncompressed: 50851216, dict_bytes: 570960, nulls: 58288, min: Aaron.Abbott@64RxgjPVVRhR.com, max: Zulma.Wood@iJyBqF4Ybo.com}
+        c_last_review_date_sk: {compressed: 1942758, uncompressed: 1978044, dict_bytes: 912, nulls: 58260, min: 2452283, max: 2452648}
+    - chunk_index: 11
+      rows: 1666667
+      columns:
+        c_customer_sk: {compressed: 5002512, uncompressed: 7233399, dict_bytes: 702740, nulls: 0, min: 18333338, max: 20000004}
+        c_customer_id: {compressed: 1162702, uncompressed: 33437706, dict_bytes: 33267, nulls: 0, min: AAAAAAAAAAAAACBA, max: AAAAAAAAPPPPPCBA}
+        c_current_cdemo_sk: {compressed: 5862212, uncompressed: 7130438, dict_bytes: 849141, nulls: 58217, min: 1, max: 1920799}
+        c_current_hdemo_sk: {compressed: 2796325, uncompressed: 2809644, dict_bytes: 16368, nulls: 58326, min: 1, max: 7200}
+        c_current_addr_sk: {compressed: 6243903, uncompressed: 7233284, dict_bytes: 896333, nulls: 0, min: 7, max: 14999996}
+        c_first_shipto_date_sk: {compressed: 2580401, uncompressed: 2594708, dict_bytes: 8993, nulls: 58140, min: 2449028, max: 2452678}
+        c_first_sales_date_sk: {compressed: 2582200, uncompressed: 2594344, dict_bytes: 8988, nulls: 58354, min: 2448998, max: 2452648}
+        c_salutation: {compressed: 668407, uncompressed: 769667, dict_bytes: 62, nulls: 58131, min: Dr., max: Sir}
+        c_first_name: {compressed: 2569574, uncompressed: 2822788, dict_bytes: 23242, nulls: 58184, min: Aaron, max: Zulma}
+        c_last_name: {compressed: 2683593, uncompressed: 2829784, dict_bytes: 24240, nulls: 58384, min: Aaron, max: Zuniga}
+        c_preferred_cust_flag: {compressed: 313550, uncompressed: 369501, dict_bytes: 33, nulls: 58172, min: N, max: Y}
+        c_birth_day: {compressed: 1128093, uncompressed: 1171642, dict_bytes: 71, nulls: 57871, min: 1, max: 31}
+        c_birth_month: {compressed: 856499, uncompressed: 971550, dict_bytes: 71, nulls: 58668, min: 1, max: 12}
+        c_birth_year: {compressed: 1510799, uncompressed: 1574906, dict_bytes: 180, nulls: 58703, min: 1924, max: 1992}
+        c_birth_country: {compressed: 1696087, uncompressed: 1777924, dict_bytes: 1441, nulls: 58196, min: AFGHANISTAN, max: ZIMBABWE}
+        c_login: {compressed: 2613, uncompressed: 1974, dict_bytes: 23, nulls: 1666667, min: null, max: null}
+        c_email_address: {compressed: 27867301, uncompressed: 50838122, dict_bytes: 578826, nulls: 58586, min: Aaron.Abbott@IDuomMT3NC.com, max: Zulma.Woods@gjOK2u.org}
+        c_last_review_date_sk: {compressed: 1941802, uncompressed: 1978176, dict_bytes: 911, nulls: 58180, min: 2452283, max: 2452648}
+    - chunk_index: 17
+      rows: 1666661
+      columns:
+        c_customer_sk: {compressed: 4998568, uncompressed: 7233375, dict_bytes: 698874, nulls: 0, min: 28333340, max: 30000000}
+        c_customer_id: {compressed: 1162539, uncompressed: 33437586, dict_bytes: 33332, nulls: 0, min: AAAAAAAAAAAAAMBA, max: AAAAAAAAPPPPPLBA}
+        c_current_cdemo_sk: {compressed: 5862296, uncompressed: 7129910, dict_bytes: 850020, nulls: 58494, min: 1, max: 1920800}
+        c_current_hdemo_sk: {compressed: 2797685, uncompressed: 2809317, dict_bytes: 16367, nulls: 58502, min: 1, max: 7200}
+        c_current_addr_sk: {compressed: 6244236, uncompressed: 7233492, dict_bytes: 896518, nulls: 0, min: 1, max: 14999989}
+        c_first_shipto_date_sk: {compressed: 2581688, uncompressed: 2594871, dict_bytes: 8992, nulls: 58415, min: 2449028, max: 2452678}
+        c_first_sales_date_sk: {compressed: 2582759, uncompressed: 2594353, dict_bytes: 8988, nulls: 58535, min: 2448998, max: 2452648}
+        c_salutation: {compressed: 688133, uncompressed: 770172, dict_bytes: 67, nulls: 58506, min: Dr., max: Sir}
+        c_first_name: {compressed: 2547351, uncompressed: 2822277, dict_bytes: 23183, nulls: 58057, min: Aaron, max: Zulma}
+        c_last_name: {compressed: 2696778, uncompressed: 2829809, dict_bytes: 24277, nulls: 58578, min: Aaron, max: Zuniga}
+        c_preferred_cust_flag: {compressed: 314250, uncompressed: 370146, dict_bytes: 33, nulls: 58465, min: N, max: Y}
+        c_birth_day: {compressed: 1127963, uncompressed: 1172208, dict_bytes: 71, nulls: 58213, min: 1, max: 31}
+        c_birth_month: {compressed: 856058, uncompressed: 970790, dict_bytes: 71, nulls: 58369, min: 1, max: 12}
+        c_birth_year: {compressed: 1511511, uncompressed: 1574860, dict_bytes: 182, nulls: 58317, min: 1924, max: 1992}
+        c_birth_country: {compressed: 1696357, uncompressed: 1778239, dict_bytes: 1445, nulls: 58229, min: AFGHANISTAN, max: ZIMBABWE}
+        c_login: {compressed: 2613, uncompressed: 1974, dict_bytes: 23, nulls: 1666661, min: null, max: null}
+        c_email_address: {compressed: 27864703, uncompressed: 50837509, dict_bytes: 577907, nulls: 58282, min: Aaron.Abbott@oxvvGqF3rhz3.com, max: Zulma.Worley@N9dY4N8iICo1.org}
+        c_last_review_date_sk: {compressed: 1942174, uncompressed: 1977811, dict_bytes: 912, nulls: 58277, min: 2452283, max: 2452648}
+  customer_address:
+    rows: 15000000
+    row_groups: 4
+    columns:
+    - {name: ca_address_sk, type: int32, nullable: false, field_id: 1}
+    - {name: ca_address_id, type: string_view, nullable: false, field_id: 2}
+    - {name: ca_street_number, type: string_view, nullable: true, field_id: 3}
+    - {name: ca_street_name, type: string_view, nullable: true, field_id: 4}
+    - {name: ca_street_type, type: string_view, nullable: true, field_id: 5}
+    - {name: ca_suite_number, type: string_view, nullable: true, field_id: 6}
+    - {name: ca_city, type: string_view, nullable: true, field_id: 7}
+    - {name: ca_county, type: string_view, nullable: true, field_id: 8}
+    - {name: ca_state, type: string_view, nullable: true, field_id: 9}
+    - {name: ca_zip, type: string_view, nullable: true, field_id: 10}
+    - {name: ca_country, type: string_view, nullable: true, field_id: 11}
+    - {name: ca_gmt_offset, type: 'decimal128(5, 2)', nullable: true, field_id: 12}
+    - {name: ca_location_type, type: string_view, nullable: true, field_id: 13}
+    templates:
+    - chunk_index: 0
+      rows: 3750000
+      columns:
+        ca_address_sk: {compressed: 10563800, uncompressed: 15569055, dict_bytes: 677614, nulls: 0, min: 1, max: 3750000}
+        ca_address_id: {compressed: 2492927, uncompressed: 75106690, dict_bytes: 33468, nulls: 0, min: AAAAAAAAAAAAABAA, max: AAAAAAAAPPPPPCAA}
+        ca_street_number: {compressed: 4837704, uncompressed: 4898673, dict_bytes: 2200, nulls: 112785, min: '1', max: '999'}
+        ca_street_name: {compressed: 5904219, uncompressed: 6387116, dict_bytes: 39212, nulls: 112910, min: '10th ', max: Woodland Woodland}
+        ca_street_type: {compressed: 2451763, uncompressed: 2617382, dict_bytes: 145, nulls: 112550, min: Ave, max: Wy}
+        ca_suite_number: {compressed: 3385215, uncompressed: 3527540, dict_bytes: 237, nulls: 112990, min: Suite 0, max: Suite Y}
+        ca_city: {compressed: 4436716, uncompressed: 4903169, dict_bytes: 5595, nulls: 112933, min: Aberdeen, max: Zion}
+        ca_county: {compressed: 5332753, uncompressed: 5379223, dict_bytes: 12512, nulls: 112281, min: Abbeville County, max: Ziebach County}
+        ca_state: {compressed: 2905155, uncompressed: 3072040, dict_bytes: 182, nulls: 112600, min: AK, max: WY}
+        ca_zip: {compressed: 6122096, uncompressed: 6628059, dict_bytes: 24128, nulls: 113275, min: '00601', max: '99981'}
+        ca_country: {compressed: 190839, uncompressed: 336088, dict_bytes: 40, nulls: 112503, min: United States, max: United States}
+        ca_gmt_offset: {compressed: 1264661, uncompressed: 1706448, dict_bytes: 47, nulls: 112667, min: '-10.00', max: '-5.00'}
+        ca_location_type: {compressed: 987071, uncompressed: 1253983, dict_bytes: 62, nulls: 113010, min: apartment, max: single family}
+    - chunk_index: 1
+      rows: 3750000
+      columns:
+        ca_address_sk: {compressed: 10589552, uncompressed: 15569055, dict_bytes: 701205, nulls: 0, min: 3750001, max: 7500000}
+        ca_address_id: {compressed: 2493555, uncompressed: 75106690, dict_bytes: 33327, nulls: 0, min: AAAAAAAAAAAAAEAA, max: AAAAAAAAPPPPPGAA}
+        ca_street_number: {compressed: 4841267, uncompressed: 4897522, dict_bytes: 2181, nulls: 112528, min: '1', max: '999'}
+        ca_street_name: {compressed: 5849449, uncompressed: 6387238, dict_bytes: 39109, nulls: 112053, min: '10th ', max: Woodland Woodland}
+        ca_street_type: {compressed: 2451328, uncompressed: 2617809, dict_bytes: 144, nulls: 112593, min: Ave, max: Wy}
+        ca_suite_number: {compressed: 3391031, uncompressed: 3528108, dict_bytes: 238, nulls: 112617, min: Suite 0, max: Suite Y}
+        ca_city: {compressed: 4391706, uncompressed: 4902906, dict_bytes: 5587, nulls: 112014, min: Aberdeen, max: Zion}
+        ca_county: {compressed: 5336233, uncompressed: 5379253, dict_bytes: 12491, nulls: 112233, min: Abbeville County, max: Ziebach County}
+        ca_state: {compressed: 2876297, uncompressed: 3071638, dict_bytes: 179, nulls: 112213, min: AK, max: WY}
+        ca_zip: {compressed: 6100671, uncompressed: 6630961, dict_bytes: 24076, nulls: 112325, min: '00601', max: '99981'}
+        ca_country: {compressed: 190906, uncompressed: 336022, dict_bytes: 40, nulls: 112369, min: United States, max: United States}
+        ca_gmt_offset: {compressed: 1249464, uncompressed: 1706627, dict_bytes: 47, nulls: 112711, min: '-10.00', max: '-5.00'}
+        ca_location_type: {compressed: 985632, uncompressed: 1251980, dict_bytes: 62, nulls: 111900, min: apartment, max: single family}
+    - chunk_index: 2
+      rows: 3750000
+      columns:
+        ca_address_sk: {compressed: 10585245, uncompressed: 15569055, dict_bytes: 698312, nulls: 0, min: 7500001, max: 11250000}
+        ca_address_id: {compressed: 2493183, uncompressed: 75106690, dict_bytes: 33262, nulls: 0, min: AAAAAAAAAAAAAIAA, max: AAAAAAAAPPPPPJAA}
+        ca_street_number: {compressed: 4841298, uncompressed: 4897569, dict_bytes: 2194, nulls: 111817, min: '1', max: '999'}
+        ca_street_name: {compressed: 5902896, uncompressed: 6386977, dict_bytes: 39116, nulls: 112176, min: '10th ', max: Woodland Woodland}
+        ca_street_type: {compressed: 2450935, uncompressed: 2617108, dict_bytes: 145, nulls: 112045, min: Ave, max: Wy}
+        ca_suite_number: {compressed: 3449060, uncompressed: 3527659, dict_bytes: 232, nulls: 111907, min: Suite 0, max: Suite Y}
+        ca_city: {compressed: 4424201, uncompressed: 4903464, dict_bytes: 5579, nulls: 112616, min: Aberdeen, max: Zion}
+        ca_county: {compressed: 5327665, uncompressed: 5380071, dict_bytes: 12504, nulls: 111810, min: Abbeville County, max: Ziebach County}
+        ca_state: {compressed: 2869945, uncompressed: 3072253, dict_bytes: 180, nulls: 111904, min: AK, max: WY}
+        ca_zip: {compressed: 6107613, uncompressed: 6626225, dict_bytes: 24158, nulls: 111849, min: '00601', max: '99981'}
+        ca_country: {compressed: 190596, uncompressed: 335779, dict_bytes: 40, nulls: 112047, min: United States, max: United States}
+        ca_gmt_offset: {compressed: 1189778, uncompressed: 1706171, dict_bytes: 47, nulls: 111813, min: '-10.00', max: '-5.00'}
+        ca_location_type: {compressed: 985668, uncompressed: 1251785, dict_bytes: 62, nulls: 111789, min: apartment, max: single family}
+    - chunk_index: 3
+      rows: 3750000
+      columns:
+        ca_address_sk: {compressed: 10586430, uncompressed: 15569055, dict_bytes: 702550, nulls: 0, min: 11250001, max: 15000000}
+        ca_address_id: {compressed: 2493304, uncompressed: 75106690, dict_bytes: 33262, nulls: 0, min: AAAAAAAAAAAAALAA, max: AAAAAAAAPPPPPNAA}
+        ca_street_number: {compressed: 4837482, uncompressed: 4898807, dict_bytes: 2200, nulls: 113279, min: '1', max: '999'}
+        ca_street_name: {compressed: 5869522, uncompressed: 6387796, dict_bytes: 39150, nulls: 112500, min: '10th ', max: Woodland Woodland}
+        ca_street_type: {compressed: 2451300, uncompressed: 2617721, dict_bytes: 145, nulls: 112277, min: Ave, max: Wy}
+        ca_suite_number: {compressed: 3375157, uncompressed: 3528565, dict_bytes: 235, nulls: 112866, min: Suite 0, max: Suite Y}
+        ca_city: {compressed: 4445312, uncompressed: 4903617, dict_bytes: 5555, nulls: 112859, min: Aberdeen, max: Zion}
+        ca_county: {compressed: 5332747, uncompressed: 5380427, dict_bytes: 12460, nulls: 112972, min: Abbeville County, max: Ziebach County}
+        ca_state: {compressed: 2942021, uncompressed: 3072760, dict_bytes: 173, nulls: 112352, min: AK, max: WY}
+        ca_zip: {compressed: 6114991, uncompressed: 6628528, dict_bytes: 24126, nulls: 112516, min: '00601', max: '99981'}
+        ca_country: {compressed: 191036, uncompressed: 336474, dict_bytes: 40, nulls: 112562, min: United States, max: United States}
+        ca_gmt_offset: {compressed: 1265193, uncompressed: 1706664, dict_bytes: 47, nulls: 112553, min: '-10.00', max: '-5.00'}
+        ca_location_type: {compressed: 986571, uncompressed: 1253247, dict_bytes: 62, nulls: 112506, min: apartment, max: single family}
+  customer_demographics:
+    rows: 1920800
+    row_groups: 1
+    columns:
+    - {name: cd_demo_sk, type: int32, nullable: false, field_id: 1}
+    - {name: cd_gender, type: string_view, nullable: true, field_id: 2}
+    - {name: cd_marital_status, type: string_view, nullable: true, field_id: 3}
+    - {name: cd_education_status, type: string_view, nullable: true, field_id: 4}
+    - {name: cd_purchase_estimate, type: int32, nullable: true, field_id: 5}
+    - {name: cd_credit_rating, type: string_view, nullable: true, field_id: 6}
+    - {name: cd_dep_count, type: int32, nullable: true, field_id: 7}
+    - {name: cd_dep_employed_count, type: int32, nullable: true, field_id: 8}
+    - {name: cd_dep_college_count, type: int32, nullable: true, field_id: 9}
+    templates:
+    - chunk_index: 0
+      rows: 1920800
+      columns:
+        cd_demo_sk: {compressed: 5656918, uncompressed: 8250208, dict_bytes: 677614, nulls: 0, min: 1, max: 1920800}
+        cd_gender: {compressed: 13979, uncompressed: 246784, dict_bytes: 33, nulls: 0, min: F, max: M}
+        cd_marital_status: {compressed: 9822, uncompressed: 726999, dict_bytes: 48, nulls: 0, min: D, max: W}
+        cd_education_status: {compressed: 6576, uncompressed: 387355, dict_bytes: 100, nulls: 0, min: 2 yr Degree, max: Unknown}
+        cd_purchase_estimate: {compressed: 9176, uncompressed: 85377, dict_bytes: 100, nulls: 0, min: 500, max: 10000}
+        cd_credit_rating: {compressed: 5673, uncompressed: 7075, dict_bytes: 67, nulls: 0, min: Good, max: Unknown}
+        cd_dep_count: {compressed: 4833, uncompressed: 3978, dict_bytes: 51, nulls: 0, min: 0, max: 6}
+        cd_dep_employed_count: {compressed: 4054, uncompressed: 3199, dict_bytes: 51, nulls: 0, min: 0, max: 6}
+        cd_dep_college_count: {compressed: 3907, uncompressed: 3052, dict_bytes: 51, nulls: 0, min: 0, max: 6}
+  date_dim:
+    rows: 73049
+    row_groups: 1
+    columns:
+    - {name: d_date_sk, type: int32, nullable: false, field_id: 1}
+    - {name: d_date_id, type: string_view, nullable: false, field_id: 2}
+    - {name: d_date, type: date32, nullable: true, field_id: 3}
+    - {name: d_month_seq, type: int32, nullable: true, field_id: 4}
+    - {name: d_week_seq, type: int32, nullable: true, field_id: 5}
+    - {name: d_quarter_seq, type: int32, nullable: true, field_id: 6}
+    - {name: d_year, type: int32, nullable: true, field_id: 7}
+    - {name: d_dow, type: int32, nullable: true, field_id: 8}
+    - {name: d_moy, type: int32, nullable: true, field_id: 9}
+    - {name: d_dom, type: int32, nullable: true, field_id: 10}
+    - {name: d_qoy, type: int32, nullable: true, field_id: 11}
+    - {name: d_fy_year, type: int32, nullable: true, field_id: 12}
+    - {name: d_fy_quarter_seq, type: int32, nullable: true, field_id: 13}
+    - {name: d_fy_week_seq, type: int32, nullable: true, field_id: 14}
+    - {name: d_day_name, type: string_view, nullable: true, field_id: 15}
+    - {name: d_quarter_name, type: string_view, nullable: true, field_id: 16}
+    - {name: d_holiday, type: string_view, nullable: true, field_id: 17}
+    - {name: d_weekend, type: string_view, nullable: true, field_id: 18}
+    - {name: d_following_holiday, type: string_view, nullable: true, field_id: 19}
+    - {name: d_first_dom, type: int32, nullable: true, field_id: 20}
+    - {name: d_last_dom, type: int32, nullable: true, field_id: 21}
+    - {name: d_same_day_ly, type: int32, nullable: true, field_id: 22}
+    - {name: d_same_day_lq, type: int32, nullable: true, field_id: 23}
+    - {name: d_current_day, type: string_view, nullable: true, field_id: 24}
+    - {name: d_current_week, type: string_view, nullable: true, field_id: 25}
+    - {name: d_current_month, type: string_view, nullable: true, field_id: 26}
+    - {name: d_current_quarter, type: string_view, nullable: true, field_id: 27}
+    - {name: d_current_year, type: string_view, nullable: true, field_id: 28}
+    templates:
+    - chunk_index: 0
+      rows: 73049
+      columns:
+        d_date_sk: {compressed: 339072, uncompressed: 437550, dict_bytes: 199196, nulls: 0, min: 2415022, max: 2488070}
+        d_date_id: {compressed: 144859, uncompressed: 1563572, dict_bytes: 33268, nulls: 0, min: AAAAAAAAAAAAFCAA, max: AAAAAAAAPPPPECAA}
+        d_date: {compressed: 324124, uncompressed: 437582, dict_bytes: 184215, nulls: 0, min: '1900-01-02', max: '2100-01-01'}
+        d_month_seq: {compressed: 10051, uncompressed: 16963, dict_bytes: 4994, nulls: 0, min: 0, max: 2400}
+        d_week_seq: {compressed: 82853, uncompressed: 162246, dict_bytes: 24227, nulls: 0, min: 1, max: 10436}
+        d_quarter_seq: {compressed: 3519, uncompressed: 6329, dict_bytes: 1507, nulls: 0, min: 1, max: 801}
+        d_year: {compressed: 1126, uncompressed: 1551, dict_bytes: 486, nulls: 0, min: 1900, max: 2100}
+        d_dow: {compressed: 379, uncompressed: 27701, dict_bytes: 51, nulls: 0, min: 0, max: 6}
+        d_moy: {compressed: 656, uncompressed: 4993, dict_bytes: 71, nulls: 0, min: 1, max: 12}
+        d_dom: {compressed: 2934, uncompressed: 46068, dict_bytes: 71, nulls: 0, min: 1, max: 31}
+        d_qoy: {compressed: 576, uncompressed: 2557, dict_bytes: 39, nulls: 0, min: 1, max: 4}
+        d_fy_year: {compressed: 1126, uncompressed: 1551, dict_bytes: 486, nulls: 0, min: 1900, max: 2100}
+        d_fy_quarter_seq: {compressed: 3519, uncompressed: 6329, dict_bytes: 1507, nulls: 0, min: 1, max: 801}
+        d_fy_week_seq: {compressed: 82853, uncompressed: 162246, dict_bytes: 24227, nulls: 0, min: 1, max: 10436}
+        d_day_name: {compressed: 424, uncompressed: 27753, dict_bytes: 96, nulls: 0, min: Friday, max: Wednesday}
+        d_quarter_name: {compressed: 2532, uncompressed: 11137, dict_bytes: 576, nulls: 0, min: 1900Q1, max: 2100Q1}
+        d_holiday: {compressed: 589, uncompressed: 2150, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_weekend: {compressed: 286, uncompressed: 9418, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_following_holiday: {compressed: 598, uncompressed: 2152, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_first_dom: {compressed: 11860, uncompressed: 16963, dict_bytes: 6803, nulls: 0, min: 2415021, max: 2488070}
+        d_last_dom: {compressed: 11864, uncompressed: 16963, dict_bytes: 6807, nulls: 0, min: 2415020, max: 2488372}
+        d_same_day_ly: {compressed: 341114, uncompressed: 437386, dict_bytes: 199115, nulls: 0, min: 2414657, max: 2487705}
+        d_same_day_lq: {compressed: 341125, uncompressed: 436178, dict_bytes: 199148, nulls: 0, min: 2414930, max: 2487978}
+        d_current_day: {compressed: 188, uncompressed: 143, dict_bytes: 28, nulls: 0, min: N, max: N}
+        d_current_week: {compressed: 188, uncompressed: 143, dict_bytes: 28, nulls: 0, min: N, max: N}
+        d_current_month: {compressed: 201, uncompressed: 156, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_current_quarter: {compressed: 202, uncompressed: 157, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_current_year: {compressed: 202, uncompressed: 157, dict_bytes: 33, nulls: 0, min: N, max: Y}
+  dbgen_version:
+    rows: 1
+    row_groups: 1
+    columns:
+    - {name: dv_version, type: string_view, nullable: true, field_id: 1}
+    - {name: dv_create_date, type: date32, nullable: true, field_id: 2}
+    - {name: dv_create_time, type: int32, nullable: true, field_id: 3}
+    - {name: dv_cmdline_args, type: string_view, nullable: true, field_id: 4}
+    templates:
+    - chunk_index: 0
+      rows: 1
+      columns:
+        dv_version: {compressed: 66, uncompressed: 48, dict_bytes: 32, nulls: 0, min: 2.0.0, max: 2.0.0}
+        dv_create_date: {compressed: 61, uncompressed: 43, dict_bytes: 27, nulls: 0, min: '2026-12-02', max: '2026-12-02'}
+        dv_create_time: {compressed: 61, uncompressed: 43, dict_bytes: 27, nulls: 0, min: 51259, max: 51259}
+        dv_cmdline_args: {compressed: 61, uncompressed: 43, dict_bytes: 27, nulls: 0, min: '', max: ''}
+  household_demographics:
+    rows: 7200
+    row_groups: 1
+    columns:
+    - {name: hd_demo_sk, type: int32, nullable: false, field_id: 1}
+    - {name: hd_income_band_sk, type: int32, nullable: true, field_id: 2}
+    - {name: hd_buy_potential, type: string_view, nullable: true, field_id: 3}
+    - {name: hd_dep_count, type: int32, nullable: true, field_id: 4}
+    - {name: hd_vehicle_count, type: int32, nullable: true, field_id: 5}
+    templates:
+    - chunk_index: 0
+      rows: 7200
+      columns:
+        hd_demo_sk: {compressed: 27911, uncompressed: 40557, dict_bytes: 16371, nulls: 0, min: 1, max: 7200}
+        hd_income_band_sk: {compressed: 167, uncompressed: 4638, dict_bytes: 59, nulls: 0, min: 1, max: 20}
+        hd_buy_potential: {compressed: 153, uncompressed: 834, dict_bytes: 94, nulls: 0, min: 0-500, max: Unknown}
+        hd_dep_count: {compressed: 141, uncompressed: 263, dict_bytes: 63, nulls: 0, min: 0, max: 9}
+        hd_vehicle_count: {compressed: 102, uncompressed: 84, dict_bytes: 47, nulls: 0, min: -1, max: 4}
+  income_band:
+    rows: 20
+    row_groups: 1
+    columns:
+    - {name: ib_income_band_sk, type: int32, nullable: false, field_id: 1}
+    - {name: ib_lower_bound, type: int32, nullable: true, field_id: 2}
+    - {name: ib_upper_bound, type: int32, nullable: true, field_id: 3}
+    templates:
+    - chunk_index: 0
+      rows: 20
+      columns:
+        ib_income_band_sk: {compressed: 102, uncompressed: 129, dict_bytes: 59, nulls: 0, min: 1, max: 20}
+        ib_lower_bound: {compressed: 149, uncompressed: 136, dict_bytes: 100, nulls: 0, min: 0, max: 190001}
+        ib_upper_bound: {compressed: 154, uncompressed: 136, dict_bytes: 105, nulls: 0, min: 10000, max: 200000}
+  inventory:
+    rows: 1033560000
+    row_groups: 27
+    columns:
+    - {name: inv_date_sk, type: int32, nullable: false, field_id: 1}
+    - {name: inv_item_sk, type: int32, nullable: false, field_id: 2}
+    - {name: inv_warehouse_sk, type: int32, nullable: false, field_id: 3}
+    - {name: inv_quantity_on_hand, type: int32, nullable: true, field_id: 4}
+    templates:
+    - chunk_index: 0
+      rows: 38280000
+      columns:
+        inv_date_sk: {compressed: 61316, uncompressed: 44558, dict_bytes: 63, nulls: 0, min: 2450815, max: 2450878}
+        inv_item_sk: {compressed: 80459543, uncompressed: 86945708, dict_bytes: 483430, nulls: 0, min: 1, max: 359998}
+        inv_warehouse_sk: {compressed: 62156, uncompressed: 45448, dict_bytes: 62, nulls: 0, min: 1, max: 22}
+        inv_quantity_on_hand: {compressed: 49444509, uncompressed: 50070201, dict_bytes: 1917, nulls: 1915524, min: 0, max: 1000}
+    - chunk_index: 8
+      rows: 38280000
+      columns:
+        inv_date_sk: {compressed: 61375, uncompressed: 44617, dict_bytes: 63, nulls: 0, min: 2451354, max: 2451417}
+        inv_item_sk: {compressed: 80465219, uncompressed: 86945708, dict_bytes: 489106, nulls: 0, min: 1, max: 359998}
+        inv_warehouse_sk: {compressed: 62106, uncompressed: 45398, dict_bytes: 62, nulls: 0, min: 1, max: 22}
+        inv_quantity_on_hand: {compressed: 49449534, uncompressed: 50067137, dict_bytes: 1922, nulls: 1915184, min: 0, max: 1000}
+    - chunk_index: 17
+      rows: 38280000
+      columns:
+        inv_date_sk: {compressed: 61375, uncompressed: 44617, dict_bytes: 63, nulls: 0, min: 2451963, max: 2452026}
+        inv_item_sk: {compressed: 80456082, uncompressed: 86945708, dict_bytes: 479969, nulls: 0, min: 1, max: 359999}
+        inv_warehouse_sk: {compressed: 62106, uncompressed: 45398, dict_bytes: 62, nulls: 0, min: 1, max: 22}
+        inv_quantity_on_hand: {compressed: 49442382, uncompressed: 50070965, dict_bytes: 1917, nulls: 1914930, min: 0, max: 1000}
+    - chunk_index: 26
+      rows: 38280000
+      columns:
+        inv_date_sk: {compressed: 61375, uncompressed: 44617, dict_bytes: 63, nulls: 0, min: 2452572, max: 2452635}
+        inv_item_sk: {compressed: 80465588, uncompressed: 86945708, dict_bytes: 489475, nulls: 0, min: 1, max: 360000}
+        inv_warehouse_sk: {compressed: 62106, uncompressed: 45398, dict_bytes: 62, nulls: 0, min: 1, max: 22}
+        inv_quantity_on_hand: {compressed: 49437628, uncompressed: 50069114, dict_bytes: 1922, nulls: 1911964, min: 0, max: 1000}
+  item:
+    rows: 360000
+    row_groups: 1
+    columns:
+    - {name: i_item_sk, type: int32, nullable: false, field_id: 1}
+    - {name: i_item_id, type: string_view, nullable: false, field_id: 2}
+    - {name: i_rec_start_date, type: date32, nullable: true, field_id: 3}
+    - {name: i_rec_end_date, type: date32, nullable: true, field_id: 4}
+    - {name: i_item_desc, type: string_view, nullable: true, field_id: 5}
+    - {name: i_current_price, type: 'decimal128(7, 2)', nullable: true, field_id: 6}
+    - {name: i_wholesale_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 7}
+    - {name: i_brand_id, type: int32, nullable: true, field_id: 8}
+    - {name: i_brand, type: string_view, nullable: true, field_id: 9}
+    - {name: i_class_id, type: int32, nullable: true, field_id: 10}
+    - {name: i_class, type: string_view, nullable: true, field_id: 11}
+    - {name: i_category_id, type: int32, nullable: true, field_id: 12}
+    - {name: i_category, type: string_view, nullable: true, field_id: 13}
+    - {name: i_manufact_id, type: int32, nullable: true, field_id: 14}
+    - {name: i_manufact, type: string_view, nullable: true, field_id: 15}
+    - {name: i_size, type: string_view, nullable: true, field_id: 16}
+    - {name: i_formulation, type: string_view, nullable: true, field_id: 17}
+    - {name: i_color, type: string_view, nullable: true, field_id: 18}
+    - {name: i_units, type: string_view, nullable: true, field_id: 19}
+    - {name: i_container, type: string_view, nullable: true, field_id: 20}
+    - {name: i_manager_id, type: int32, nullable: true, field_id: 21}
+    - {name: i_product_name, type: string_view, nullable: true, field_id: 22}
+    templates:
+    - chunk_index: 0
+      rows: 360000
+      columns:
+        i_item_sk: {compressed: 1470544, uncompressed: 2005260, dict_bytes: 677614, nulls: 0, min: 1, max: 360000}
+        i_item_id: {compressed: 369885, uncompressed: 6350326, dict_bytes: 38338, nulls: 0, min: AAAAAAAAAAAABAAA, max: AAAAAAAAPPPPEAAA}
+        i_rec_start_date: {compressed: 10065, uncompressed: 95385, dict_bytes: 39, nulls: 931, min: '1997-10-27', max: '2001-10-27'}
+        i_rec_end_date: {compressed: 1231, uncompressed: 91556, dict_bytes: 35, nulls: 180000, min: '1999-10-27', max: '2001-10-26'}
+        i_item_desc: {compressed: 12185534, uncompressed: 37246483, dict_bytes: 440313, nulls: 886, min: A, max: Youngsters used to save quite colour}
+        i_current_price: {compressed: 605942, uncompressed: 655600, dict_bytes: 22731, nulls: 904, min: '0.09', max: '99.99'}
+        i_wholesale_cost: {compressed: 566039, uncompressed: 611390, dict_bytes: 17127, nulls: 876, min: '0.02', max: '89.49'}
+        i_brand_id: {compressed: 438786, uncompressed: 458335, dict_bytes: 2927, nulls: 911, min: 1001001, max: 10016017}
+        i_brand: {compressed: 435904, uncompressed: 468931, dict_bytes: 3421, nulls: 898, min: 'amalgamalg #1', max: 'univunivamalg #9'}
+        i_class_id: {compressed: 158832, uncompressed: 185053, dict_bytes: 51, nulls: 870, min: 1, max: 16}
+        i_class: {compressed: 311965, uncompressed: 320975, dict_bytes: 683, nulls: 910, min: accent, max: womens watch}
+        i_category_id: {compressed: 157744, uncompressed: 185199, dict_bytes: 63, nulls: 914, min: 1, max: 10}
+        i_category: {compressed: 157655, uncompressed: 185040, dict_bytes: 108, nulls: 855, min: Books, max: Women}
+        i_manufact_id: {compressed: 456600, uncompressed: 458519, dict_bytes: 1918, nulls: 900, min: 1, max: 1000}
+        i_manufact: {compressed: 458889, uncompressed: 470274, dict_bytes: 4134, nulls: 924, min: able, max: pripripri}
+        i_size: {compressed: 98202, uncompressed: 139393, dict_bytes: 89, nulls: 924, min: N/A, max: small}
+        i_formulation: {compressed: 3261891, uncompressed: 8383067, dict_bytes: 490000, nulls: 928, min: 0000016727peach23624, max: yellow98911509228741}
+        i_color: {compressed: 311330, uncompressed: 320817, dict_bytes: 545, nulls: 939, min: almond, max: yellow}
+        i_units: {compressed: 223794, uncompressed: 230200, dict_bytes: 152, nulls: 905, min: Box, max: Unknown}
+        i_container: {compressed: 3712, uncompressed: 4804, dict_bytes: 34, nulls: 900, min: Unknown, max: Unknown}
+        i_manager_id: {compressed: 320108, uncompressed: 320154, dict_bytes: 191, nulls: 886, min: 1, max: 100}
+        i_product_name: {compressed: 855403, uncompressed: 9736282, dict_bytes: 92425, nulls: 908, min: able, max: pripripripripripri}
+  promotion:
+    rows: 1800
+    row_groups: 1
+    columns:
+    - {name: p_promo_sk, type: int32, nullable: false, field_id: 1}
+    - {name: p_promo_id, type: string_view, nullable: false, field_id: 2}
+    - {name: p_start_date_sk, type: int32, nullable: true, field_id: 3}
+    - {name: p_end_date_sk, type: int32, nullable: true, field_id: 4}
+    - {name: p_item_sk, type: int32, nullable: true, field_id: 5}
+    - {name: p_cost, type: 'decimal128(15, 2)', nullable: true, field_id: 6}
+    - {name: p_response_target, type: int32, nullable: true, field_id: 7}
+    - {name: p_promo_name, type: string_view, nullable: true, field_id: 8}
+    - {name: p_channel_dmail, type: string_view, nullable: true, field_id: 9}
+    - {name: p_channel_email, type: string_view, nullable: true, field_id: 10}
+    - {name: p_channel_catalog, type: string_view, nullable: true, field_id: 11}
+    - {name: p_channel_tv, type: string_view, nullable: true, field_id: 12}
+    - {name: p_channel_radio, type: string_view, nullable: true, field_id: 13}
+    - {name: p_channel_press, type: string_view, nullable: true, field_id: 14}
+    - {name: p_channel_event, type: string_view, nullable: true, field_id: 15}
+    - {name: p_channel_demo, type: string_view, nullable: true, field_id: 16}
+    - {name: p_channel_details, type: string_view, nullable: true, field_id: 17}
+    - {name: p_purpose, type: string_view, nullable: true, field_id: 18}
+    - {name: p_discount_active, type: string_view, nullable: true, field_id: 19}
+    templates:
+    - chunk_index: 0
+      rows: 1800
+      columns:
+        p_promo_sk: {compressed: 6174, uncompressed: 9717, dict_bytes: 3664, nulls: 0, min: 1, max: 1800}
+        p_promo_id: {compressed: 3773, uncompressed: 38518, dict_bytes: 1263, nulls: 0, min: AAAAAAAAAABAAAAA, max: AAAAAAAAPPGAAAAA}
+        p_start_date_sk: {compressed: 4044, uncompressed: 5267, dict_bytes: 1688, nulls: 25, min: 2450096, max: 2450915}
+        p_end_date_sk: {compressed: 4015, uncompressed: 5208, dict_bytes: 1674, nulls: 20, min: 2450107, max: 2450970}
+        p_item_sk: {compressed: 7875, uncompressed: 9669, dict_bytes: 5293, nulls: 23, min: 56, max: 359779}
+        p_cost: {compressed: 140, uncompressed: 140, dict_bytes: 31, nulls: 22, min: '1000.00', max: '1000.00'}
+        p_response_target: {compressed: 146, uncompressed: 150, dict_bytes: 27, nulls: 29, min: 1, max: 1}
+        p_promo_name: {compressed: 335, uncompressed: 1112, dict_bytes: 88, nulls: 25, min: able, max: pri}
+        p_channel_dmail: {compressed: 373, uncompressed: 354, dict_bytes: 33, nulls: 19, min: N, max: Y}
+        p_channel_email: {compressed: 136, uncompressed: 129, dict_bytes: 28, nulls: 22, min: N, max: N}
+        p_channel_catalog: {compressed: 132, uncompressed: 125, dict_bytes: 28, nulls: 21, min: N, max: N}
+        p_channel_tv: {compressed: 131, uncompressed: 133, dict_bytes: 28, nulls: 21, min: N, max: N}
+        p_channel_radio: {compressed: 142, uncompressed: 141, dict_bytes: 28, nulls: 24, min: N, max: N}
+        p_channel_press: {compressed: 135, uncompressed: 131, dict_bytes: 28, nulls: 21, min: N, max: N}
+        p_channel_event: {compressed: 132, uncompressed: 129, dict_bytes: 28, nulls: 20, min: N, max: N}
+        p_channel_demo: {compressed: 135, uncompressed: 130, dict_bytes: 28, nulls: 21, min: N, max: N}
+        p_channel_details: {compressed: 38324, uncompressed: 80714, dict_bytes: 35758, nulls: 17, min: Able ambitions set anyway principles. Extra forests ju, max: 'Young, valuable companies watch walls. Payments can flour'}
+        p_purpose: {compressed: 144, uncompressed: 135, dict_bytes: 34, nulls: 20, min: Unknown, max: Unknown}
+        p_discount_active: {compressed: 147, uncompressed: 152, dict_bytes: 28, nulls: 27, min: N, max: N}
+  reason:
+    rows: 75
+    row_groups: 1
+    columns:
+    - {name: r_reason_sk, type: int32, nullable: false, field_id: 1}
+    - {name: r_reason_id, type: string_view, nullable: false, field_id: 2}
+    - {name: r_reason_desc, type: string_view, nullable: true, field_id: 3}
+    templates:
+    - chunk_index: 0
+      rows: 75
+      columns:
+        r_reason_sk: {compressed: 252, uncompressed: 409, dict_bytes: 151, nulls: 0, min: 1, max: 75}
+        r_reason_id: {compressed: 224, uncompressed: 1609, dict_bytes: 123, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAPDAAAAAA}
+        r_reason_desc: {compressed: 546, uncompressed: 1354, dict_bytes: 438, nulls: 0, min: Did not fit, max: unauthoized purchase}
+  ship_mode:
+    rows: 20
+    row_groups: 1
+    columns:
+    - {name: sm_ship_mode_sk, type: int32, nullable: false, field_id: 1}
+    - {name: sm_ship_mode_id, type: string_view, nullable: false, field_id: 2}
+    - {name: sm_type, type: string_view, nullable: true, field_id: 3}
+    - {name: sm_code, type: string_view, nullable: true, field_id: 4}
+    - {name: sm_carrier, type: string_view, nullable: true, field_id: 5}
+    - {name: sm_contract, type: string_view, nullable: true, field_id: 6}
+    templates:
+    - chunk_index: 0
+      rows: 20
+      columns:
+        sm_ship_mode_sk: {compressed: 102, uncompressed: 129, dict_bytes: 59, nulls: 0, min: 1, max: 20}
+        sm_ship_mode_id: {compressed: 148, uncompressed: 450, dict_bytes: 105, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAPAAAAAAA}
+        sm_type: {compressed: 129, uncompressed: 119, dict_bytes: 86, nulls: 0, min: EXPRESS, max: TWO DAY}
+        sm_code: {compressed: 96, uncompressed: 78, dict_bytes: 56, nulls: 0, min: AIR, max: SURFACE}
+        sm_carrier: {compressed: 220, uncompressed: 269, dict_bytes: 171, nulls: 0, min: AIRBORNE, max: ZOUROS}
+        sm_contract: {compressed: 358, uncompressed: 388, dict_bytes: 309, nulls: 0, min: 2mM8l, max: yVfotg7Tio3MVhBg6Bkn}
+  store:
+    rows: 1350
+    row_groups: 1
+    columns:
+    - {name: s_store_sk, type: int32, nullable: false, field_id: 1}
+    - {name: s_store_id, type: string_view, nullable: false, field_id: 2}
+    - {name: s_rec_start_date, type: date32, nullable: true, field_id: 3}
+    - {name: s_rec_end_date, type: date32, nullable: true, field_id: 4}
+    - {name: s_closed_date_sk, type: int32, nullable: true, field_id: 5}
+    - {name: s_store_name, type: string_view, nullable: true, field_id: 6}
+    - {name: s_number_employees, type: int32, nullable: true, field_id: 7}
+    - {name: s_floor_space, type: int32, nullable: true, field_id: 8}
+    - {name: s_hours, type: string_view, nullable: true, field_id: 9}
+    - {name: s_manager, type: string_view, nullable: true, field_id: 10}
+    - {name: s_market_id, type: int32, nullable: true, field_id: 11}
+    - {name: s_geography_class, type: string_view, nullable: true, field_id: 12}
+    - {name: s_market_desc, type: string_view, nullable: true, field_id: 13}
+    - {name: s_market_manager, type: string_view, nullable: true, field_id: 14}
+    - {name: s_division_id, type: int32, nullable: true, field_id: 15}
+    - {name: s_division_name, type: string_view, nullable: true, field_id: 16}
+    - {name: s_company_id, type: int32, nullable: true, field_id: 17}
+    - {name: s_company_name, type: string_view, nullable: true, field_id: 18}
+    - {name: s_street_number, type: string_view, nullable: true, field_id: 19}
+    - {name: s_street_name, type: string_view, nullable: true, field_id: 20}
+    - {name: s_street_type, type: string_view, nullable: true, field_id: 21}
+    - {name: s_suite_number, type: string_view, nullable: true, field_id: 22}
+    - {name: s_city, type: string_view, nullable: true, field_id: 23}
+    - {name: s_county, type: string_view, nullable: true, field_id: 24}
+    - {name: s_state, type: string_view, nullable: true, field_id: 25}
+    - {name: s_zip, type: string_view, nullable: true, field_id: 26}
+    - {name: s_country, type: string_view, nullable: true, field_id: 27}
+    - {name: s_gmt_offset, type: 'decimal128(5, 2)', nullable: true, field_id: 28}
+    - {name: s_tax_precentage, type: 'decimal128(5, 2)', nullable: true, field_id: 29}
+    templates:
+    - chunk_index: 0
+      rows: 1350
+      columns:
+        s_store_sk: {compressed: 4569, uncompressed: 7300, dict_bytes: 2676, nulls: 0, min: 1, max: 1350}
+        s_store_id: {compressed: 2322, uncompressed: 15232, dict_bytes: 598, nulls: 0, min: AAAAAAAAAABAAAAA, max: AAAAAAAAPPEAAAAA}
+        s_rec_start_date: {compressed: 171, uncompressed: 439, dict_bytes: 39, nulls: 9, min: '1997-03-13', max: '2001-03-13'}
+        s_rec_end_date: {compressed: 98, uncompressed: 394, dict_bytes: 35, nulls: 675, min: '1999-03-13', max: '2001-03-12'}
+        s_closed_date_sk: {compressed: 1185, uncompressed: 1497, dict_bytes: 559, nulls: 961, min: 2450820, max: 2451313}
+        s_store_name: {compressed: 552, uncompressed: 838, dict_bytes: 88, nulls: 8, min: able, max: pri}
+        s_number_employees: {compressed: 1495, uncompressed: 1673, dict_bytes: 233, nulls: 11, min: 200, max: 300}
+        s_floor_space: {compressed: 5228, uncompressed: 5811, dict_bytes: 3472, nulls: 8, min: 5002549, max: 9997773}
+        s_hours: {compressed: 388, uncompressed: 473, dict_bytes: 57, nulls: 13, min: 8AM-12AM, max: 8AM-8AM}
+        s_manager: {compressed: 9319, uncompressed: 18382, dict_bytes: 7543, nulls: 13, min: Adam Cox, max: Zane Clifton}
+        s_market_id: {compressed: 749, uncompressed: 799, dict_bytes: 63, nulls: 10, min: 1, max: 10}
+        s_geography_class: {compressed: 111, uncompressed: 93, dict_bytes: 34, nulls: 9, min: Unknown, max: Unknown}
+        s_market_desc: {compressed: 31145, uncompressed: 66201, dict_bytes: 29203, nulls: 13, min: 'Able proposals may see still british, royal stages. Operations s', max: Yesterday left factors handle continuing co}
+        s_market_manager: {compressed: 9229, uncompressed: 18223, dict_bytes: 7461, nulls: 12, min: Aaron Boudreau, max: Zane Perez}
+        s_division_id: {compressed: 97, uncompressed: 79, dict_bytes: 27, nulls: 7, min: 1, max: 1}
+        s_division_name: {compressed: 108, uncompressed: 90, dict_bytes: 34, nulls: 9, min: Unknown, max: Unknown}
+        s_company_id: {compressed: 111, uncompressed: 93, dict_bytes: 27, nulls: 10, min: 1, max: 1}
+        s_company_name: {compressed: 117, uncompressed: 99, dict_bytes: 34, nulls: 10, min: Unknown, max: Unknown}
+        s_street_number: {compressed: 3189, uncompressed: 6084, dict_bytes: 1416, nulls: 12, min: '10', max: '999'}
+        s_street_name: {compressed: 5469, uncompressed: 11971, dict_bytes: 3710, nulls: 10, min: '10th ', max: Woodland Willow}
+        s_street_type: {compressed: 1068, uncompressed: 1093, dict_bytes: 145, nulls: 10, min: Ave, max: Wy}
+        s_suite_number: {compressed: 1480, uncompressed: 2165, dict_bytes: 236, nulls: 6, min: Suite 0, max: Suite Y}
+        s_city: {compressed: 1922, uncompressed: 2449, dict_bytes: 661, nulls: 10, min: Antioch, max: Woodville}
+        s_county: {compressed: 1519, uncompressed: 1898, dict_bytes: 433, nulls: 8, min: Adams County, max: Ziebach County}
+        s_state: {compressed: 1050, uncompressed: 1097, dict_bytes: 133, nulls: 8, min: AL, max: WV}
+        s_zip: {compressed: 3117, uncompressed: 6637, dict_bytes: 1356, nulls: 10, min: 00769, max: '99843'}
+        s_country: {compressed: 105, uncompressed: 87, dict_bytes: 40, nulls: 6, min: United States, max: United States}
+        s_gmt_offset: {compressed: 399, uncompressed: 427, dict_bytes: 39, nulls: 6, min: '-8.00', max: '-5.00'}
+        s_tax_precentage: {compressed: 790, uncompressed: 803, dict_bytes: 71, nulls: 9, min: '0.00', max: '0.11'}
+  store_returns:
+    rows: 863783866
+    row_groups: 356
+    columns:
+    - {name: sr_returned_date_sk, type: int32, nullable: true, field_id: 1}
+    - {name: sr_return_time_sk, type: int32, nullable: true, field_id: 2}
+    - {name: sr_item_sk, type: int32, nullable: false, field_id: 3}
+    - {name: sr_customer_sk, type: int32, nullable: true, field_id: 4}
+    - {name: sr_cdemo_sk, type: int32, nullable: true, field_id: 5}
+    - {name: sr_hdemo_sk, type: int32, nullable: true, field_id: 6}
+    - {name: sr_addr_sk, type: int32, nullable: true, field_id: 7}
+    - {name: sr_store_sk, type: int32, nullable: true, field_id: 8}
+    - {name: sr_reason_sk, type: int32, nullable: true, field_id: 9}
+    - {name: sr_ticket_number, type: int64, nullable: false, field_id: 10}
+    - {name: sr_return_quantity, type: int32, nullable: true, field_id: 11}
+    - {name: sr_return_amt, type: 'decimal128(7, 2)', nullable: true, field_id: 12}
+    - {name: sr_return_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 13}
+    - {name: sr_return_amt_inc_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 14}
+    - {name: sr_fee, type: 'decimal128(7, 2)', nullable: true, field_id: 15}
+    - {name: sr_return_ship_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 16}
+    - {name: sr_refunded_cash, type: 'decimal128(7, 2)', nullable: true, field_id: 17}
+    - {name: sr_reversed_charge, type: 'decimal128(7, 2)', nullable: true, field_id: 18}
+    - {name: sr_store_credit, type: 'decimal128(7, 2)', nullable: true, field_id: 19}
+    - {name: sr_net_loss, type: 'decimal128(7, 2)', nullable: true, field_id: 20}
+    templates:
+    - chunk_index: 0
+      rows: 2423228
+      columns:
+        sr_returned_date_sk: {compressed: 3437623, uncompressed: 3466557, dict_bytes: 4787, nulls: 84562, min: 2450820, max: 2452822}
+        sr_return_time_sk: {compressed: 4706609, uncompressed: 4755166, dict_bytes: 79887, nulls: 84324, min: 28799, max: 61199}
+        sr_item_sk: {compressed: 7514478, uncompressed: 9758072, dict_bytes: 774087, nulls: 0, min: 1, max: 360000}
+        sr_customer_sk: {compressed: 7382213, uncompressed: 9974272, dict_bytes: 926175, nulls: 84607, min: 1, max: 29999993}
+        sr_cdemo_sk: {compressed: 8278366, uncompressed: 10124107, dict_bytes: 847962, nulls: 84269, min: 1, max: 1920800}
+        sr_hdemo_sk: {compressed: 4059185, uncompressed: 4072105, dict_bytes: 16367, nulls: 84950, min: 1, max: 7200}
+        sr_addr_sk: {compressed: 8723725, uncompressed: 10156549, dict_bytes: 897588, nulls: 84361, min: 18, max: 14999990}
+        sr_store_sk: {compressed: 3120544, uncompressed: 3168596, dict_bytes: 1383, nulls: 84507, min: 1, max: 1348}
+        sr_reason_sk: {compressed: 2197715, uncompressed: 2288643, dict_bytes: 150, nulls: 84246, min: 1, max: 75}
+        sr_ticket_number: {compressed: 2155253, uncompressed: 19114345, dict_bytes: 134226, nulls: 0, min: 1, max: 2022472}
+        sr_return_quantity: {compressed: 2176089, uncompressed: 2289024, dict_bytes: 192, nulls: 84495, min: 1, max: 100}
+        sr_return_amt: {compressed: 6518194, uncompressed: 7640238, dict_bytes: 788427, nulls: 84896, min: '0.00', max: '18011.34'}
+        sr_return_tax: {compressed: 4505146, uncompressed: 5087138, dict_bytes: 141021, nulls: 85039, min: '0.00', max: '1576.83'}
+        sr_return_amt_inc_tax: {compressed: 6952716, uncompressed: 9151903, dict_bytes: 781826, nulls: 84328, min: '0.00', max: '19097.27'}
+        sr_fee: {compressed: 4359685, uncompressed: 4375273, dict_bytes: 23056, nulls: 84716, min: '0.50', max: '100.00'}
+        sr_return_ship_cost: {compressed: 5793048, uncompressed: 6106892, dict_bytes: 534434, nulls: 84323, min: '0.00', max: '8885.25'}
+        sr_refunded_cash: {compressed: 6302417, uncompressed: 7179000, dict_bytes: 771308, nulls: 84669, min: '0.00', max: '16594.93'}
+        sr_reversed_charge: {compressed: 5724629, uncompressed: 6140982, dict_bytes: 562804, nulls: 84839, min: '0.00', max: '14221.17'}
+        sr_store_credit: {compressed: 5692597, uncompressed: 6130013, dict_bytes: 556016, nulls: 84614, min: '0.00', max: '13098.29'}
+        sr_net_loss: {compressed: 6471007, uncompressed: 7598418, dict_bytes: 765587, nulls: 84580, min: '0.50', max: '9892.39'}
+    - chunk_index: 118
+      rows: 2429185
+      columns:
+        sr_returned_date_sk: {compressed: 3446398, uncompressed: 3474714, dict_bytes: 4786, nulls: 84847, min: 2450820, max: 2452822}
+        sr_return_time_sk: {compressed: 4717546, uncompressed: 4766092, dict_bytes: 79888, nulls: 84446, min: 28799, max: 61199}
+        sr_item_sk: {compressed: 7529861, uncompressed: 9775088, dict_bytes: 773756, nulls: 0, min: 1, max: 360000}
+        sr_customer_sk: {compressed: 7370047, uncompressed: 9998998, dict_bytes: 927473, nulls: 84287, min: 8, max: 29999995}
+        sr_cdemo_sk: {compressed: 8298191, uncompressed: 10148330, dict_bytes: 848226, nulls: 84625, min: 1, max: 1920798}
+        sr_hdemo_sk: {compressed: 4070548, uncompressed: 4081809, dict_bytes: 16368, nulls: 84748, min: 1, max: 7200}
+        sr_addr_sk: {compressed: 8741443, uncompressed: 10178798, dict_bytes: 895096, nulls: 84644, min: 4, max: 14999997}
+        sr_store_sk: {compressed: 3132689, uncompressed: 3176456, dict_bytes: 1391, nulls: 84627, min: 1, max: 1348}
+        sr_reason_sk: {compressed: 2203604, uncompressed: 2294755, dict_bytes: 151, nulls: 84575, min: 1, max: 75}
+        sr_ticket_number: {compressed: 2164226, uncompressed: 19159173, dict_bytes: 134167, nulls: 0, min: 238651697, max: 240674166}
+        sr_return_quantity: {compressed: 2197640, uncompressed: 2294734, dict_bytes: 190, nulls: 84744, min: 1, max: 100}
+        sr_return_amt: {compressed: 6537705, uncompressed: 7678413, dict_bytes: 788582, nulls: 84578, min: '0.00', max: '17409.70'}
+        sr_return_tax: {compressed: 4497002, uncompressed: 5097715, dict_bytes: 140570, nulls: 84668, min: '0.00', max: '1523.98'}
+        sr_return_amt_inc_tax: {compressed: 6970759, uncompressed: 9180543, dict_bytes: 781819, nulls: 84662, min: '0.00', max: '19634.56'}
+        sr_fee: {compressed: 4370132, uncompressed: 4385711, dict_bytes: 23055, nulls: 84865, min: '0.50', max: '100.00'}
+        sr_return_ship_cost: {compressed: 5817367, uncompressed: 6124202, dict_bytes: 535574, nulls: 84708, min: '0.00', max: '9223.73'}
+        sr_refunded_cash: {compressed: 6316298, uncompressed: 7210906, dict_bytes: 771363, nulls: 85036, min: '0.00', max: '17061.50'}
+        sr_reversed_charge: {compressed: 5727204, uncompressed: 6154576, dict_bytes: 562989, nulls: 84824, min: '0.00', max: '13386.93'}
+        sr_store_credit: {compressed: 5708998, uncompressed: 6147846, dict_bytes: 557835, nulls: 84971, min: '0.00', max: '14405.62'}
+        sr_net_loss: {compressed: 6488316, uncompressed: 7629570, dict_bytes: 765622, nulls: 85447, min: '0.50', max: '10024.60'}
+    - chunk_index: 236
+      rows: 2426694
+      columns:
+        sr_returned_date_sk: {compressed: 3440918, uncompressed: 3471475, dict_bytes: 4786, nulls: 85045, min: 2450820, max: 2452822}
+        sr_return_time_sk: {compressed: 4712894, uncompressed: 4761450, dict_bytes: 79888, nulls: 85026, min: 28799, max: 61199}
+        sr_item_sk: {compressed: 7522987, uncompressed: 9767948, dict_bytes: 773582, nulls: 0, min: 1, max: 360000}
+        sr_customer_sk: {compressed: 7364012, uncompressed: 9986005, dict_bytes: 925625, nulls: 85193, min: 3, max: 29999991}
+        sr_cdemo_sk: {compressed: 8291457, uncompressed: 10138469, dict_bytes: 850457, nulls: 84647, min: 1, max: 1920800}
+        sr_hdemo_sk: {compressed: 4062788, uncompressed: 4077408, dict_bytes: 16367, nulls: 85385, min: 1, max: 7200}
+        sr_addr_sk: {compressed: 8735497, uncompressed: 10170133, dict_bytes: 898020, nulls: 84520, min: 8, max: 14999994}
+        sr_store_sk: {compressed: 3131889, uncompressed: 3172959, dict_bytes: 1383, nulls: 85066, min: 1, max: 1348}
+        sr_reason_sk: {compressed: 2201029, uncompressed: 2292560, dict_bytes: 151, nulls: 85102, min: 1, max: 75}
+        sr_ticket_number: {compressed: 2154611, uncompressed: 19140237, dict_bytes: 134285, nulls: 0, min: 477303393, max: 479325862}
+        sr_return_quantity: {compressed: 2155198, uncompressed: 2292389, dict_bytes: 192, nulls: 85110, min: 1, max: 100}
+        sr_return_amt: {compressed: 6531689, uncompressed: 7660408, dict_bytes: 788483, nulls: 85039, min: '0.00', max: '17280.02'}
+        sr_return_tax: {compressed: 4514027, uncompressed: 5092841, dict_bytes: 140654, nulls: 84635, min: '0.00', max: '1483.42'}
+        sr_return_amt_inc_tax: {compressed: 6962149, uncompressed: 9163898, dict_bytes: 781913, nulls: 85479, min: '0.00', max: '18532.63'}
+        sr_fee: {compressed: 4365757, uncompressed: 4381346, dict_bytes: 23055, nulls: 85042, min: '0.50', max: '100.00'}
+        sr_return_ship_cost: {compressed: 5808200, uncompressed: 6114654, dict_bytes: 535019, nulls: 85221, min: '0.00', max: '8986.60'}
+        sr_refunded_cash: {compressed: 6310323, uncompressed: 7201731, dict_bytes: 771495, nulls: 84898, min: '0.00', max: '16395.58'}
+        sr_reversed_charge: {compressed: 5733829, uncompressed: 6149123, dict_bytes: 563451, nulls: 85113, min: '0.00', max: '14366.08'}
+        sr_store_credit: {compressed: 5700561, uncompressed: 6138620, dict_bytes: 556845, nulls: 84878, min: '0.00', max: '14615.25'}
+        sr_net_loss: {compressed: 6478565, uncompressed: 7603571, dict_bytes: 765694, nulls: 85154, min: '0.50', max: '9744.50'}
+    - chunk_index: 355
+      rows: 2426012
+      columns:
+        sr_returned_date_sk: {compressed: 3440981, uncompressed: 3470253, dict_bytes: 4786, nulls: 84927, min: 2450820, max: 2452822}
+        sr_return_time_sk: {compressed: 4710782, uncompressed: 4759338, dict_bytes: 79888, nulls: 85058, min: 28799, max: 61199}
+        sr_item_sk: {compressed: 7521808, uncompressed: 9765720, dict_bytes: 774006, nulls: 0, min: 1, max: 360000}
+        sr_customer_sk: {compressed: 7365787, uncompressed: 9984999, dict_bytes: 925924, nulls: 84949, min: 4, max: 29999977}
+        sr_cdemo_sk: {compressed: 8287583, uncompressed: 10136089, dict_bytes: 847873, nulls: 84264, min: 1, max: 1920800}
+        sr_hdemo_sk: {compressed: 4063282, uncompressed: 4076747, dict_bytes: 16366, nulls: 84596, min: 1, max: 7200}
+        sr_addr_sk: {compressed: 8731428, uncompressed: 10167377, dict_bytes: 897120, nulls: 84683, min: 3, max: 15000000}
+        sr_store_sk: {compressed: 3127067, uncompressed: 3172054, dict_bytes: 1384, nulls: 84964, min: 1, max: 1348}
+        sr_reason_sk: {compressed: 2201754, uncompressed: 2291695, dict_bytes: 151, nulls: 84897, min: 1, max: 75}
+        sr_ticket_number: {compressed: 2154437, uncompressed: 19132836, dict_bytes: 134048, nulls: 0, min: 717977564, max: 720000000}
+        sr_return_quantity: {compressed: 2185861, uncompressed: 2291972, dict_bytes: 191, nulls: 84938, min: 1, max: 100}
+        sr_return_amt: {compressed: 6529671, uncompressed: 7657462, dict_bytes: 788507, nulls: 84621, min: '0.00', max: '17941.70'}
+        sr_return_tax: {compressed: 4510254, uncompressed: 5092111, dict_bytes: 140964, nulls: 84625, min: '0.00', max: '1487.80'}
+        sr_return_amt_inc_tax: {compressed: 6964928, uncompressed: 9176225, dict_bytes: 781837, nulls: 84424, min: '0.00', max: '18751.66'}
+        sr_fee: {compressed: 4364796, uncompressed: 4380384, dict_bytes: 23056, nulls: 84941, min: '0.50', max: '100.00'}
+        sr_return_ship_cost: {compressed: 5812483, uncompressed: 6117923, dict_bytes: 536270, nulls: 84626, min: '0.00', max: '9416.88'}
+        sr_refunded_cash: {compressed: 6310798, uncompressed: 7204161, dict_bytes: 771449, nulls: 84740, min: '0.00', max: '17524.92'}
+        sr_reversed_charge: {compressed: 5734412, uncompressed: 6147471, dict_bytes: 563119, nulls: 84659, min: '0.00', max: '13608.48'}
+        sr_store_credit: {compressed: 5703813, uncompressed: 6136635, dict_bytes: 556400, nulls: 84751, min: '0.00', max: '14162.20'}
+        sr_net_loss: {compressed: 6479806, uncompressed: 7615476, dict_bytes: 765552, nulls: 84845, min: '0.51', max: '10503.74'}
+  store_sales:
+    rows: 8640380429
+    row_groups: 3109
+    columns:
+    - {name: ss_sold_date_sk, type: int32, nullable: true, field_id: 1}
+    - {name: ss_sold_time_sk, type: int32, nullable: true, field_id: 2}
+    - {name: ss_item_sk, type: int32, nullable: false, field_id: 3}
+    - {name: ss_customer_sk, type: int32, nullable: true, field_id: 4}
+    - {name: ss_cdemo_sk, type: int32, nullable: true, field_id: 5}
+    - {name: ss_hdemo_sk, type: int32, nullable: true, field_id: 6}
+    - {name: ss_addr_sk, type: int32, nullable: true, field_id: 7}
+    - {name: ss_store_sk, type: int32, nullable: true, field_id: 8}
+    - {name: ss_promo_sk, type: int32, nullable: true, field_id: 9}
+    - {name: ss_ticket_number, type: int64, nullable: false, field_id: 10}
+    - {name: ss_quantity, type: int32, nullable: true, field_id: 11}
+    - {name: ss_wholesale_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 12}
+    - {name: ss_list_price, type: 'decimal128(7, 2)', nullable: true, field_id: 13}
+    - {name: ss_sales_price, type: 'decimal128(7, 2)', nullable: true, field_id: 14}
+    - {name: ss_ext_discount_amt, type: 'decimal128(7, 2)', nullable: true, field_id: 15}
+    - {name: ss_ext_sales_price, type: 'decimal128(7, 2)', nullable: true, field_id: 16}
+    - {name: ss_ext_wholesale_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 17}
+    - {name: ss_ext_list_price, type: 'decimal128(7, 2)', nullable: true, field_id: 18}
+    - {name: ss_ext_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 19}
+    - {name: ss_coupon_amt, type: 'decimal128(7, 2)', nullable: true, field_id: 20}
+    - {name: ss_net_paid, type: 'decimal128(7, 2)', nullable: true, field_id: 21}
+    - {name: ss_net_paid_inc_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 22}
+    - {name: ss_net_profit, type: 'decimal128(7, 2)', nullable: true, field_id: 23}
+    templates:
+    - chunk_index: 0
+      rows: 2779246
+      columns:
+        ss_sold_date_sk: {compressed: 867274, uncompressed: 1115862, dict_bytes: 4334, nulls: 125515, min: 2450816, max: 2452642}
+        ss_sold_time_sk: {compressed: 1012814, uncompressed: 1342775, dict_bytes: 118033, nulls: 125052, min: 28800, max: 75599}
+        ss_item_sk: {compressed: 8561152, uncompressed: 11176857, dict_bytes: 773520, nulls: 0, min: 1, max: 360000}
+        ss_customer_sk: {compressed: 1784461, uncompressed: 2255494, dict_bytes: 814472, nulls: 125244, min: 1, max: 29999922}
+        ss_cdemo_sk: {compressed: 1687364, uncompressed: 2205417, dict_bytes: 705957, nulls: 125175, min: 15, max: 1920797}
+        ss_hdemo_sk: {compressed: 939483, uncompressed: 1158475, dict_bytes: 16367, nulls: 125196, min: 1, max: 7200}
+        ss_addr_sk: {compressed: 1754999, uncompressed: 2250973, dict_bytes: 784226, nulls: 125393, min: 318, max: 14999861}
+        ss_store_sk: {compressed: 819474, uncompressed: 1098182, dict_bytes: 1383, nulls: 125426, min: 1, max: 1348}
+        ss_promo_sk: {compressed: 3937788, uncompressed: 3975207, dict_bytes: 3654, nulls: 124895, min: 1, max: 1800}
+        ss_ticket_number: {compressed: 653967, uncompressed: 11145585, dict_bytes: 133826, nulls: 0, min: 1, max: 231586}
+        ss_quantity: {compressed: 2579328, uncompressed: 2640659, dict_bytes: 191, nulls: 125448, min: 1, max: 100}
+        ss_wholesale_cost: {compressed: 4987277, uncompressed: 5002568, dict_bytes: 22973, nulls: 125480, min: '1.00', max: '100.00'}
+        ss_list_price: {compressed: 5338564, uncompressed: 5368689, dict_bytes: 47439, nulls: 125485, min: '1.01', max: '200.00'}
+        ss_sales_price: {compressed: 5296603, uncompressed: 5325176, dict_bytes: 44739, nulls: 125157, min: '0.00', max: '199.56'}
+        ss_ext_discount_amt: {compressed: 2968997, uncompressed: 5878187, dict_bytes: 604719, nulls: 125287, min: '0.00', max: '17588.25'}
+        ss_ext_sales_price: {compressed: 8148993, uncompressed: 10496812, dict_bytes: 799822, nulls: 125708, min: '0.00', max: '19562.40'}
+        ss_ext_wholesale_cost: {compressed: 8473721, uncompressed: 10794452, dict_bytes: 799465, nulls: 125469, min: '1.00', max: '10000.00'}
+        ss_ext_list_price: {compressed: 8791885, uncompressed: 11156694, dict_bytes: 815126, nulls: 125313, min: '1.12', max: '19984.00'}
+        ss_ext_tax: {compressed: 5540807, uncompressed: 6088379, dict_bytes: 202271, nulls: 125809, min: '0.00', max: '1749.87'}
+        ss_coupon_amt: {compressed: 2968997, uncompressed: 5878187, dict_bytes: 604719, nulls: 125287, min: '0.00', max: '17588.25'}
+        ss_net_paid: {compressed: 8154428, uncompressed: 10675679, dict_bytes: 794081, nulls: 124902, min: '0.00', max: '19562.40'}
+        ss_net_paid_inc_tax: {compressed: 8339624, uncompressed: 11083631, dict_bytes: 792404, nulls: 125499, min: '0.00', max: '21192.87'}
+        ss_net_profit: {compressed: 8568134, uncompressed: 10949172, dict_bytes: 819928, nulls: 125748, min: '-9969.53', max: '9731.70'}
+    - chunk_index: 1036
+      rows: 2778046
+      columns:
+        ss_sold_date_sk: {compressed: 865726, uncompressed: 1114820, dict_bytes: 4333, nulls: 125335, min: 2450816, max: 2452642}
+        ss_sold_time_sk: {compressed: 1014070, uncompressed: 1343730, dict_bytes: 118294, nulls: 125335, min: 28800, max: 75599}
+        ss_item_sk: {compressed: 8556720, uncompressed: 11169697, dict_bytes: 774035, nulls: 0, min: 1, max: 360000}
+        ss_customer_sk: {compressed: 1783430, uncompressed: 2255875, dict_bytes: 814250, nulls: 125024, min: 41, max: 29999905}
+        ss_cdemo_sk: {compressed: 1688284, uncompressed: 2206250, dict_bytes: 705557, nulls: 125326, min: 5, max: 1920797}
+        ss_hdemo_sk: {compressed: 940458, uncompressed: 1159548, dict_bytes: 16367, nulls: 125044, min: 1, max: 7200}
+        ss_addr_sk: {compressed: 1755742, uncompressed: 2252213, dict_bytes: 784525, nulls: 124845, min: 104, max: 14999935}
+        ss_store_sk: {compressed: 819146, uncompressed: 1096452, dict_bytes: 1388, nulls: 125162, min: 1, max: 1348}
+        ss_promo_sk: {compressed: 3937495, uncompressed: 3973196, dict_bytes: 3654, nulls: 125489, min: 1, max: 1800}
+        ss_ticket_number: {compressed: 653373, uncompressed: 11151893, dict_bytes: 133169, nulls: 0, min: 239923097, max: 240154682}
+        ss_quantity: {compressed: 2578787, uncompressed: 2639279, dict_bytes: 191, nulls: 124909, min: 1, max: 100}
+        ss_wholesale_cost: {compressed: 4985049, uncompressed: 5000339, dict_bytes: 22974, nulls: 124894, min: '1.00', max: '100.00'}
+        ss_list_price: {compressed: 5336953, uncompressed: 5367083, dict_bytes: 47446, nulls: 124893, min: '1.00', max: '200.00'}
+        ss_sales_price: {compressed: 5296988, uncompressed: 5325562, dict_bytes: 44734, nulls: 125125, min: '0.00', max: '198.94'}
+        ss_ext_discount_amt: {compressed: 2818806, uncompressed: 5884101, dict_bytes: 607451, nulls: 125028, min: '0.00', max: '17207.46'}
+        ss_ext_sales_price: {compressed: 8143753, uncompressed: 10489263, dict_bytes: 799909, nulls: 125108, min: '0.00', max: '19378.00'}
+        ss_ext_wholesale_cost: {compressed: 8471047, uncompressed: 10794946, dict_bytes: 799789, nulls: 125635, min: '1.00', max: '10000.00'}
+        ss_ext_list_price: {compressed: 8787999, uncompressed: 11150822, dict_bytes: 815472, nulls: 125241, min: '1.00', max: '19902.00'}
+        ss_ext_tax: {compressed: 5540095, uncompressed: 6083863, dict_bytes: 202037, nulls: 124575, min: '0.00', max: '1667.25'}
+        ss_coupon_amt: {compressed: 2818806, uncompressed: 5884101, dict_bytes: 607451, nulls: 125028, min: '0.00', max: '17207.46'}
+        ss_net_paid: {compressed: 8153628, uncompressed: 10672966, dict_bytes: 794158, nulls: 124839, min: '0.00', max: '19378.00'}
+        ss_net_paid_inc_tax: {compressed: 8338025, uncompressed: 11079433, dict_bytes: 792769, nulls: 124997, min: '0.00', max: '20734.46'}
+        ss_net_profit: {compressed: 8565751, uncompressed: 10952853, dict_bytes: 818931, nulls: 124744, min: '-9983.00', max: '9491.00'}
+    - chunk_index: 2072
+      rows: 2780172
+      columns:
+        ss_sold_date_sk: {compressed: 865097, uncompressed: 1113495, dict_bytes: 4334, nulls: 124990, min: 2450816, max: 2452642}
+        ss_sold_time_sk: {compressed: 1012765, uncompressed: 1341407, dict_bytes: 118175, nulls: 124701, min: 28800, max: 75599}
+        ss_item_sk: {compressed: 8566030, uncompressed: 11189548, dict_bytes: 774109, nulls: 0, min: 1, max: 360000}
+        ss_customer_sk: {compressed: 1785869, uncompressed: 2256275, dict_bytes: 814545, nulls: 125681, min: 97, max: 29999750}
+        ss_cdemo_sk: {compressed: 1686331, uncompressed: 2205210, dict_bytes: 706134, nulls: 124985, min: 10, max: 1920788}
+        ss_hdemo_sk: {compressed: 940085, uncompressed: 1158961, dict_bytes: 16368, nulls: 125345, min: 1, max: 7200}
+        ss_addr_sk: {compressed: 1755230, uncompressed: 2251841, dict_bytes: 784464, nulls: 125466, min: 22, max: 14999920}
+        ss_store_sk: {compressed: 820814, uncompressed: 1098202, dict_bytes: 1383, nulls: 125202, min: 1, max: 1348}
+        ss_promo_sk: {compressed: 3940521, uncompressed: 3975970, dict_bytes: 3655, nulls: 125362, min: 1, max: 1800}
+        ss_ticket_number: {compressed: 653479, uncompressed: 11160789, dict_bytes: 133162, nulls: 0, min: 479846193, max: 480077778}
+        ss_quantity: {compressed: 2580220, uncompressed: 2641746, dict_bytes: 192, nulls: 125227, min: 1, max: 100}
+        ss_wholesale_cost: {compressed: 4988298, uncompressed: 5004156, dict_bytes: 22975, nulls: 125516, min: '1.00', max: '100.00'}
+        ss_list_price: {compressed: 5340836, uncompressed: 5370967, dict_bytes: 47445, nulls: 124922, min: '1.00', max: '200.00'}
+        ss_sales_price: {compressed: 5301058, uncompressed: 5329541, dict_bytes: 44621, nulls: 125118, min: '0.00', max: '199.56'}
+        ss_ext_discount_amt: {compressed: 2954063, uncompressed: 5890553, dict_bytes: 606674, nulls: 125301, min: '0.00', max: '17415.38'}
+        ss_ext_sales_price: {compressed: 8152435, uncompressed: 10501846, dict_bytes: 800109, nulls: 124867, min: '0.00', max: '19476.52'}
+        ss_ext_wholesale_cost: {compressed: 8477962, uncompressed: 10802924, dict_bytes: 799835, nulls: 124972, min: '1.00', max: '9999.00'}
+        ss_ext_list_price: {compressed: 8795431, uncompressed: 11161591, dict_bytes: 815332, nulls: 124831, min: '1.13', max: '19894.00'}
+        ss_ext_tax: {compressed: 5578701, uncompressed: 6090284, dict_bytes: 201963, nulls: 125109, min: '0.00', max: '1693.26'}
+        ss_coupon_amt: {compressed: 2954063, uncompressed: 5890553, dict_bytes: 606674, nulls: 125301, min: '0.00', max: '17415.38'}
+        ss_net_paid: {compressed: 8159746, uncompressed: 10679630, dict_bytes: 794148, nulls: 125365, min: '0.00', max: '19476.52'}
+        ss_net_paid_inc_tax: {compressed: 8341964, uncompressed: 11085033, dict_bytes: 792307, nulls: 125360, min: '0.00', max: '21034.64'}
+        ss_net_profit: {compressed: 8570730, uncompressed: 10959708, dict_bytes: 819167, nulls: 125818, min: '-9968.00', max: '9738.26'}
+    - chunk_index: 3108
+      rows: 2767725
+      columns:
+        ss_sold_date_sk: {compressed: 860942, uncompressed: 1108922, dict_bytes: 4333, nulls: 124017, min: 2450816, max: 2452642}
+        ss_sold_time_sk: {compressed: 1010797, uncompressed: 1339992, dict_bytes: 118050, nulls: 124930, min: 28800, max: 75599}
+        ss_item_sk: {compressed: 8526137, uncompressed: 11129449, dict_bytes: 773626, nulls: 0, min: 1, max: 360000}
+        ss_customer_sk: {compressed: 1779205, uncompressed: 2247779, dict_bytes: 811425, nulls: 124693, min: 62, max: 29999977}
+        ss_cdemo_sk: {compressed: 1682159, uncompressed: 2198561, dict_bytes: 702691, nulls: 124909, min: 1, max: 1920791}
+        ss_hdemo_sk: {compressed: 936269, uncompressed: 1154064, dict_bytes: 16367, nulls: 124424, min: 1, max: 7200}
+        ss_addr_sk: {compressed: 1749619, uncompressed: 2244020, dict_bytes: 781686, nulls: 124517, min: 115, max: 14999956}
+        ss_store_sk: {compressed: 815995, uncompressed: 1091719, dict_bytes: 1388, nulls: 124294, min: 1, max: 1348}
+        ss_promo_sk: {compressed: 3921901, uncompressed: 3958795, dict_bytes: 3655, nulls: 124155, min: 1, max: 1800}
+        ss_ticket_number: {compressed: 651807, uncompressed: 11061334, dict_bytes: 133267, nulls: 0, min: 719769289, max: 720000000}
+        ss_quantity: {compressed: 2568469, uncompressed: 2629345, dict_bytes: 191, nulls: 124687, min: 1, max: 100}
+        ss_wholesale_cost: {compressed: 4967562, uncompressed: 4982862, dict_bytes: 22974, nulls: 124578, min: '1.00', max: '100.00'}
+        ss_list_price: {compressed: 5317214, uncompressed: 5347354, dict_bytes: 47446, nulls: 124280, min: '1.00', max: '200.00'}
+        ss_sales_price: {compressed: 5278281, uncompressed: 5306894, dict_bytes: 44793, nulls: 124690, min: '0.00', max: '199.64'}
+        ss_ext_discount_amt: {compressed: 2804851, uncompressed: 5853765, dict_bytes: 604073, nulls: 124363, min: '0.00', max: '17480.34'}
+        ss_ext_sales_price: {compressed: 8115099, uncompressed: 10449951, dict_bytes: 799949, nulls: 124217, min: '0.00', max: '19890.00'}
+        ss_ext_wholesale_cost: {compressed: 8442865, uncompressed: 10758635, dict_bytes: 799439, nulls: 124414, min: '1.00', max: '10000.00'}
+        ss_ext_list_price: {compressed: 8757800, uncompressed: 11112121, dict_bytes: 815338, nulls: 124479, min: '1.17', max: '19890.00'}
+        ss_ext_tax: {compressed: 5541218, uncompressed: 6064880, dict_bytes: 202093, nulls: 124000, min: '0.00', max: '1699.04'}
+        ss_coupon_amt: {compressed: 2804851, uncompressed: 5853765, dict_bytes: 604073, nulls: 124363, min: '0.00', max: '17480.34'}
+        ss_net_paid: {compressed: 8124474, uncompressed: 10632872, dict_bytes: 793661, nulls: 124529, min: '0.00', max: '19890.00'}
+        ss_net_paid_inc_tax: {compressed: 8308344, uncompressed: 11039249, dict_bytes: 792228, nulls: 124386, min: '0.00', max: '20715.00'}
+        ss_net_profit: {compressed: 8535441, uncompressed: 10909743, dict_bytes: 819512, nulls: 124219, min: '-9940.24', max: '9895.00'}
+  time_dim:
+    rows: 86400
+    row_groups: 1
+    columns:
+    - {name: t_time_sk, type: int32, nullable: false, field_id: 1}
+    - {name: t_time_id, type: string_view, nullable: false, field_id: 2}
+    - {name: t_time, type: int32, nullable: true, field_id: 3}
+    - {name: t_hour, type: int32, nullable: true, field_id: 4}
+    - {name: t_minute, type: int32, nullable: true, field_id: 5}
+    - {name: t_second, type: int32, nullable: true, field_id: 6}
+    - {name: t_am_pm, type: string_view, nullable: true, field_id: 7}
+    - {name: t_shift, type: string_view, nullable: true, field_id: 8}
+    - {name: t_sub_shift, type: string_view, nullable: true, field_id: 9}
+    - {name: t_meal_time, type: string_view, nullable: true, field_id: 10}
+    templates:
+    - chunk_index: 0
+      rows: 86400
+      columns:
+        t_time_sk: {compressed: 381023, uncompressed: 519360, dict_bytes: 214192, nulls: 0, min: 0, max: 86399}
+        t_time_id: {compressed: 153609, uncompressed: 1830596, dict_bytes: 33468, nulls: 0, min: AAAAAAAAAAAABAAA, max: AAAAAAAAPPPPAAAA}
+        t_time: {compressed: 381066, uncompressed: 519399, dict_bytes: 214192, nulls: 0, min: 0, max: 86399}
+        t_hour: {compressed: 331, uncompressed: 333, dict_bytes: 64, nulls: 0, min: 0, max: 23}
+        t_minute: {compressed: 873, uncompressed: 3297, dict_bytes: 114, nulls: 0, min: 0, max: 59}
+        t_second: {compressed: 771, uncompressed: 65381, dict_bytes: 114, nulls: 0, min: 0, max: 59}
+        t_am_pm: {compressed: 238, uncompressed: 184, dict_bytes: 35, nulls: 0, min: AM, max: PM}
+        t_shift: {compressed: 261, uncompressed: 207, dict_bytes: 51, nulls: 0, min: first, max: third}
+        t_sub_shift: {compressed: 277, uncompressed: 223, dict_bytes: 67, nulls: 0, min: afternoon, max: night}
+        t_meal_time: {compressed: 233, uncompressed: 188, dict_bytes: 55, nulls: 50400, min: breakfast, max: lunch}
+  warehouse:
+    rows: 22
+    row_groups: 1
+    columns:
+    - {name: w_warehouse_sk, type: int32, nullable: false, field_id: 1}
+    - {name: w_warehouse_id, type: string_view, nullable: false, field_id: 2}
+    - {name: w_warehouse_name, type: string_view, nullable: true, field_id: 3}
+    - {name: w_warehouse_sq_ft, type: int32, nullable: true, field_id: 4}
+    - {name: w_street_number, type: string_view, nullable: true, field_id: 5}
+    - {name: w_street_name, type: string_view, nullable: true, field_id: 6}
+    - {name: w_street_type, type: string_view, nullable: true, field_id: 7}
+    - {name: w_suite_number, type: string_view, nullable: true, field_id: 8}
+    - {name: w_city, type: string_view, nullable: true, field_id: 9}
+    - {name: w_county, type: string_view, nullable: true, field_id: 10}
+    - {name: w_state, type: string_view, nullable: true, field_id: 11}
+    - {name: w_zip, type: string_view, nullable: true, field_id: 12}
+    - {name: w_country, type: string_view, nullable: true, field_id: 13}
+    - {name: w_gmt_offset, type: 'decimal128(5, 2)', nullable: true, field_id: 14}
+    templates:
+    - chunk_index: 0
+      rows: 22
+      columns:
+        w_warehouse_sk: {compressed: 105, uncompressed: 137, dict_bytes: 62, nulls: 0, min: 1, max: 22}
+        w_warehouse_id: {compressed: 154, uncompressed: 490, dict_bytes: 111, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAPAAAAAAA}
+        w_warehouse_name: {compressed: 370, uncompressed: 479, dict_bytes: 319, nulls: 1, min: Agricultural measur, max: Therefore urg}
+        w_warehouse_sq_ft: {compressed: 160, uncompressed: 142, dict_bytes: 109, nulls: 1, min: 73065, max: 977787}
+        w_street_number: {compressed: 155, uncompressed: 196, dict_bytes: 104, nulls: 1, min: '15', max: '957'}
+        w_street_name: {compressed: 279, uncompressed: 335, dict_bytes: 228, nulls: 1, min: 11th College, max: Wilson Elm}
+        w_street_type: {compressed: 159, uncompressed: 163, dict_bytes: 111, nulls: 1, min: Ave, max: Wy}
+        w_suite_number: {compressed: 162, uncompressed: 284, dict_bytes: 111, nulls: 1, min: Suite 0, max: Suite X}
+        w_city: {compressed: 185, uncompressed: 197, dict_bytes: 139, nulls: 0, min: Centerville, max: Shiloh}
+        w_county: {compressed: 264, uncompressed: 353, dict_bytes: 218, nulls: 0, min: Barrow County, max: Ziebach County}
+        w_state: {compressed: 133, uncompressed: 131, dict_bytes: 87, nulls: 0, min: AL, max: SD}
+        w_zip: {compressed: 157, uncompressed: 236, dict_bytes: 108, nulls: 0, min: '19843', max: '84593'}
+        w_country: {compressed: 74, uncompressed: 56, dict_bytes: 40, nulls: 0, min: United States, max: United States}
+        w_gmt_offset: {compressed: 77, uncompressed: 59, dict_bytes: 35, nulls: 1, min: '-7.00', max: '-5.00'}
+  web_page:
+    rows: 3600
+    row_groups: 1
+    columns:
+    - {name: wp_web_page_sk, type: int32, nullable: false, field_id: 1}
+    - {name: wp_web_page_id, type: string_view, nullable: false, field_id: 2}
+    - {name: wp_rec_start_date, type: date32, nullable: true, field_id: 3}
+    - {name: wp_rec_end_date, type: date32, nullable: true, field_id: 4}
+    - {name: wp_creation_date_sk, type: int32, nullable: true, field_id: 5}
+    - {name: wp_access_date_sk, type: int32, nullable: true, field_id: 6}
+    - {name: wp_autogen_flag, type: string_view, nullable: true, field_id: 7}
+    - {name: wp_customer_sk, type: int32, nullable: true, field_id: 8}
+    - {name: wp_url, type: string_view, nullable: true, field_id: 9}
+    - {name: wp_type, type: string_view, nullable: true, field_id: 10}
+    - {name: wp_char_count, type: int32, nullable: true, field_id: 11}
+    - {name: wp_link_count, type: int32, nullable: true, field_id: 12}
+    - {name: wp_image_count, type: int32, nullable: true, field_id: 13}
+    - {name: wp_max_ad_count, type: int32, nullable: true, field_id: 14}
+    templates:
+    - chunk_index: 0
+      rows: 3600
+      columns:
+        wp_web_page_sk: {compressed: 13244, uncompressed: 19847, dict_bytes: 7805, nulls: 0, min: 1, max: 3600}
+        wp_web_page_id: {compressed: 6422, uncompressed: 40997, dict_bytes: 1433, nulls: 0, min: AAAAAAAAAABAAAAA, max: AAAAAAAAPPNAAAAA}
+        wp_rec_start_date: {compressed: 351, uncompressed: 1113, dict_bytes: 39, nulls: 39, min: '1997-09-03', max: '2001-09-03'}
+        wp_rec_end_date: {compressed: 99, uncompressed: 962, dict_bytes: 35, nulls: 1800, min: '1999-09-03', max: '2001-09-02'}
+        wp_creation_date_sk: {compressed: 4153, uncompressed: 4707, dict_bytes: 593, nulls: 44, min: 2450570, max: 2450815}
+        wp_access_date_sk: {compressed: 3587, uncompressed: 3734, dict_bytes: 264, nulls: 39, min: 2452548, max: 2452648}
+        wp_autogen_flag: {compressed: 701, uncompressed: 763, dict_bytes: 33, nulls: 48, min: N, max: Y}
+        wp_customer_sk: {compressed: 4977, uncompressed: 5334, dict_bytes: 3118, nulls: 2567, min: 9522, max: 29931793}
+        wp_url: {compressed: 189, uncompressed: 216, dict_bytes: 45, nulls: 38, min: 'http://www.foo.com', max: 'http://www.foo.com'}
+        wp_type: {compressed: 1614, uncompressed: 1607, dict_bytes: 86, nulls: 38, min: ad, max: welcome}
+        wp_char_count: {compressed: 10588, uncompressed: 14233, dict_bytes: 5007, nulls: 52, min: 303, max: 8523}
+        wp_link_count: {compressed: 2448, uncompressed: 2530, dict_bytes: 65, nulls: 35, min: 2, max: 25}
+        wp_image_count: {compressed: 1540, uncompressed: 1561, dict_bytes: 51, nulls: 34, min: 1, max: 7}
+        wp_max_ad_count: {compressed: 1446, uncompressed: 1578, dict_bytes: 43, nulls: 41, min: 0, max: 4}
+  web_returns:
+    rows: 216083392
+    row_groups: 117
+    columns:
+    - {name: wr_returned_date_sk, type: int32, nullable: true, field_id: 1}
+    - {name: wr_returned_time_sk, type: int32, nullable: true, field_id: 2}
+    - {name: wr_item_sk, type: int32, nullable: false, field_id: 3}
+    - {name: wr_refunded_customer_sk, type: int32, nullable: true, field_id: 4}
+    - {name: wr_refunded_cdemo_sk, type: int32, nullable: true, field_id: 5}
+    - {name: wr_refunded_hdemo_sk, type: int32, nullable: true, field_id: 6}
+    - {name: wr_refunded_addr_sk, type: int32, nullable: true, field_id: 7}
+    - {name: wr_returning_customer_sk, type: int32, nullable: true, field_id: 8}
+    - {name: wr_returning_cdemo_sk, type: int32, nullable: true, field_id: 9}
+    - {name: wr_returning_hdemo_sk, type: int32, nullable: true, field_id: 10}
+    - {name: wr_returning_addr_sk, type: int32, nullable: true, field_id: 11}
+    - {name: wr_web_page_sk, type: int32, nullable: true, field_id: 12}
+    - {name: wr_reason_sk, type: int32, nullable: true, field_id: 13}
+    - {name: wr_order_number, type: int64, nullable: false, field_id: 14}
+    - {name: wr_return_quantity, type: int32, nullable: true, field_id: 15}
+    - {name: wr_return_amt, type: 'decimal128(7, 2)', nullable: true, field_id: 16}
+    - {name: wr_return_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 17}
+    - {name: wr_return_amt_inc_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 18}
+    - {name: wr_fee, type: 'decimal128(7, 2)', nullable: true, field_id: 19}
+    - {name: wr_return_ship_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 20}
+    - {name: wr_refunded_cash, type: 'decimal128(7, 2)', nullable: true, field_id: 21}
+    - {name: wr_reversed_charge, type: 'decimal128(7, 2)', nullable: true, field_id: 22}
+    - {name: wr_account_credit, type: 'decimal128(7, 2)', nullable: true, field_id: 23}
+    - {name: wr_net_loss, type: 'decimal128(7, 2)', nullable: true, field_id: 24}
+    templates:
+    - chunk_index: 0
+      rows: 1846408
+      columns:
+        wr_returned_date_sk: {compressed: 2763794, uncompressed: 2864885, dict_bytes: 5204, nulls: 83361, min: 2450825, max: 2453001}
+        wr_returned_time_sk: {compressed: 4161280, uncompressed: 4282280, dict_bytes: 226283, nulls: 82833, min: 0, max: 86399}
+        wr_item_sk: {compressed: 5810123, uncompressed: 7446378, dict_bytes: 773757, nulls: 0, min: 1, max: 360000}
+        wr_refunded_customer_sk: {compressed: 6933699, uncompressed: 7826370, dict_bytes: 927719, nulls: 83019, min: 9, max: 29999988}
+        wr_refunded_cdemo_sk: {compressed: 6402129, uncompressed: 7793269, dict_bytes: 850458, nulls: 83144, min: 3, max: 1920799}
+        wr_refunded_hdemo_sk: {compressed: 3090617, uncompressed: 3105398, dict_bytes: 16367, nulls: 82942, min: 1, max: 7200}
+        wr_refunded_addr_sk: {compressed: 6740047, uncompressed: 7824000, dict_bytes: 896057, nulls: 82829, min: 7, max: 14999990}
+        wr_returning_customer_sk: {compressed: 6933727, uncompressed: 7826237, dict_bytes: 927679, nulls: 83027, min: 9, max: 29999988}
+        wr_returning_cdemo_sk: {compressed: 6401151, uncompressed: 7792504, dict_bytes: 847995, nulls: 82865, min: 3, max: 1920799}
+        wr_returning_hdemo_sk: {compressed: 3093247, uncompressed: 3105336, dict_bytes: 16368, nulls: 82975, min: 1, max: 7200}
+        wr_returning_addr_sk: {compressed: 6739781, uncompressed: 7823215, dict_bytes: 895949, nulls: 82977, min: 7, max: 14999990}
+        wr_web_page_sk: {compressed: 2857360, uncompressed: 2869885, dict_bytes: 7779, nulls: 83097, min: 1, max: 3600}
+        wr_reason_sk: {compressed: 1683057, uncompressed: 1754451, dict_bytes: 151, nulls: 83328, min: 1, max: 75}
+        wr_order_number: {compressed: 1730300, uncompressed: 14499026, dict_bytes: 134207, nulls: 0, min: 1, max: 1538462}
+        wr_return_quantity: {compressed: 1651012, uncompressed: 1754305, dict_bytes: 191, nulls: 82645, min: 1, max: 100}
+        wr_return_amt: {compressed: 5243148, uncompressed: 6327252, dict_bytes: 794123, nulls: 83190, min: '0.00', max: '27569.34'}
+        wr_return_tax: {compressed: 3518764, uncompressed: 3963699, dict_bytes: 167344, nulls: 83105, min: '0.00', max: '2269.87'}
+        wr_return_amt_inc_tax: {compressed: 5506930, uncompressed: 7133347, dict_bytes: 788198, nulls: 82719, min: '0.00', max: '27958.93'}
+        wr_fee: {compressed: 3320823, uncompressed: 3336691, dict_bytes: 23056, nulls: 83486, min: '0.50', max: '100.00'}
+        wr_return_ship_cost: {compressed: 4679211, uncompressed: 4919661, dict_bytes: 614379, nulls: 83194, min: '0.00', max: '13578.84'}
+        wr_refunded_cash: {compressed: 5031812, uncompressed: 5920470, dict_bytes: 777095, nulls: 83272, min: '0.00', max: '26466.56'}
+        wr_reversed_charge: {compressed: 4554588, uncompressed: 4893958, dict_bytes: 599326, nulls: 82928, min: '0.00', max: '20074.10'}
+        wr_account_credit: {compressed: 4529246, uncompressed: 4883101, dict_bytes: 593647, nulls: 83173, min: '0.00', max: '23028.27'}
+        wr_net_loss: {compressed: 5213561, uncompressed: 6353422, dict_bytes: 773159, nulls: 83043, min: '0.52', max: '14479.21'}
+    - chunk_index: 38
+      rows: 1847084
+      columns:
+        wr_returned_date_sk: {compressed: 2763605, uncompressed: 2863815, dict_bytes: 5197, nulls: 82510, min: 2450827, max: 2453002}
+        wr_returned_time_sk: {compressed: 4162568, uncompressed: 4283630, dict_bytes: 226265, nulls: 82789, min: 0, max: 86399}
+        wr_item_sk: {compressed: 5811872, uncompressed: 7447668, dict_bytes: 773994, nulls: 0, min: 1, max: 360000}
+        wr_refunded_customer_sk: {compressed: 6935865, uncompressed: 7829140, dict_bytes: 927486, nulls: 82991, min: 7, max: 29999965}
+        wr_refunded_cdemo_sk: {compressed: 6404515, uncompressed: 7795968, dict_bytes: 848894, nulls: 82916, min: 1, max: 1920799}
+        wr_refunded_hdemo_sk: {compressed: 3093048, uncompressed: 3106861, dict_bytes: 16368, nulls: 83053, min: 1, max: 7200}
+        wr_refunded_addr_sk: {compressed: 6743472, uncompressed: 7827276, dict_bytes: 896623, nulls: 82758, min: 30, max: 14999993}
+        wr_returning_customer_sk: {compressed: 6936083, uncompressed: 7829296, dict_bytes: 927663, nulls: 82734, min: 7, max: 29999965}
+        wr_returning_cdemo_sk: {compressed: 6403206, uncompressed: 7795079, dict_bytes: 848324, nulls: 83101, min: 1, max: 1920799}
+        wr_returning_hdemo_sk: {compressed: 3093336, uncompressed: 3107079, dict_bytes: 16367, nulls: 82677, min: 1, max: 7200}
+        wr_returning_addr_sk: {compressed: 6743547, uncompressed: 7827816, dict_bytes: 896709, nulls: 82640, min: 30, max: 14999993}
+        wr_web_page_sk: {compressed: 2853348, uncompressed: 2872087, dict_bytes: 7779, nulls: 82985, min: 1, max: 3600}
+        wr_reason_sk: {compressed: 1683859, uncompressed: 1755250, dict_bytes: 151, nulls: 83119, min: 1, max: 75}
+        wr_order_number: {compressed: 1733303, uncompressed: 14500584, dict_bytes: 134016, nulls: 0, min: 58461557, max: 60000018}
+        wr_return_quantity: {compressed: 1659830, uncompressed: 1755157, dict_bytes: 192, nulls: 83105, min: 1, max: 100}
+        wr_return_amt: {compressed: 5244761, uncompressed: 6331664, dict_bytes: 794124, nulls: 83095, min: '0.00', max: '28715.88'}
+        wr_return_tax: {compressed: 3526273, uncompressed: 3966328, dict_bytes: 168216, nulls: 82766, min: '0.00', max: '2114.24'}
+        wr_return_amt_inc_tax: {compressed: 5512067, uncompressed: 7138463, dict_bytes: 788788, nulls: 83011, min: '0.00', max: '29290.19'}
+        wr_fee: {compressed: 3321951, uncompressed: 3337819, dict_bytes: 23056, nulls: 82690, min: '0.50', max: '100.00'}
+        wr_return_ship_cost: {compressed: 4682061, uncompressed: 4921468, dict_bytes: 614125, nulls: 82794, min: '0.00', max: '13157.76'}
+        wr_refunded_cash: {compressed: 5030219, uncompressed: 5924224, dict_bytes: 777279, nulls: 83005, min: '0.00', max: '26992.92'}
+        wr_reversed_charge: {compressed: 4562358, uncompressed: 4896770, dict_bytes: 600447, nulls: 82941, min: '0.00', max: '20424.30'}
+        wr_account_credit: {compressed: 4536691, uncompressed: 4884394, dict_bytes: 593839, nulls: 83465, min: '0.00', max: '18719.45'}
+        wr_net_loss: {compressed: 5210794, uncompressed: 6347780, dict_bytes: 772970, nulls: 83238, min: '0.51', max: '15187.27'}
+    - chunk_index: 77
+      rows: 1847129
+      columns:
+        wr_returned_date_sk: {compressed: 2763613, uncompressed: 2863927, dict_bytes: 5183, nulls: 83322, min: 2450826, max: 2452996}
+        wr_returned_time_sk: {compressed: 4161956, uncompressed: 4282867, dict_bytes: 226308, nulls: 83363, min: 0, max: 86399}
+        wr_item_sk: {compressed: 5812386, uncompressed: 7449214, dict_bytes: 773798, nulls: 0, min: 1, max: 360000}
+        wr_refunded_customer_sk: {compressed: 6936648, uncompressed: 7829600, dict_bytes: 928340, nulls: 82950, min: 3, max: 29999999}
+        wr_refunded_cdemo_sk: {compressed: 6404299, uncompressed: 7796052, dict_bytes: 848969, nulls: 83176, min: 1, max: 1920798}
+        wr_refunded_hdemo_sk: {compressed: 3091892, uncompressed: 3106750, dict_bytes: 16368, nulls: 83151, min: 1, max: 7200}
+        wr_refunded_addr_sk: {compressed: 6742296, uncompressed: 7826497, dict_bytes: 896822, nulls: 83259, min: 2, max: 14999999}
+        wr_returning_customer_sk: {compressed: 6936316, uncompressed: 7828843, dict_bytes: 928130, nulls: 83173, min: 3, max: 29999999}
+        wr_returning_cdemo_sk: {compressed: 6403846, uncompressed: 7795615, dict_bytes: 848841, nulls: 83192, min: 1, max: 1920798}
+        wr_returning_hdemo_sk: {compressed: 3093275, uncompressed: 3106519, dict_bytes: 16367, nulls: 83192, min: 1, max: 7200}
+        wr_returning_addr_sk: {compressed: 6741374, uncompressed: 7825652, dict_bytes: 896595, nulls: 83450, min: 2, max: 14999999}
+        wr_web_page_sk: {compressed: 2853404, uncompressed: 2872295, dict_bytes: 7779, nulls: 82883, min: 1, max: 3600}
+        wr_reason_sk: {compressed: 1684103, uncompressed: 1754950, dict_bytes: 151, nulls: 83083, min: 1, max: 75}
+        wr_order_number: {compressed: 1734586, uncompressed: 14500140, dict_bytes: 133923, nulls: 0, min: 118461575, max: 120000036}
+        wr_return_quantity: {compressed: 1641904, uncompressed: 1755142, dict_bytes: 191, nulls: 83148, min: 1, max: 100}
+        wr_return_amt: {compressed: 5245985, uncompressed: 6332339, dict_bytes: 794017, nulls: 83023, min: '0.00', max: '27093.33'}
+        wr_return_tax: {compressed: 3521803, uncompressed: 3966834, dict_bytes: 168408, nulls: 83104, min: '0.00', max: '2283.58'}
+        wr_return_amt_inc_tax: {compressed: 5509080, uncompressed: 7135058, dict_bytes: 788720, nulls: 83426, min: '0.00', max: '28989.86'}
+        wr_fee: {compressed: 3322086, uncompressed: 3337954, dict_bytes: 23056, nulls: 83280, min: '0.50', max: '100.00'}
+        wr_return_ship_cost: {compressed: 4665603, uncompressed: 4922213, dict_bytes: 615019, nulls: 83330, min: '0.00', max: '13828.32'}
+        wr_refunded_cash: {compressed: 5034766, uncompressed: 5927101, dict_bytes: 777140, nulls: 82966, min: '0.00', max: '25680.35'}
+        wr_reversed_charge: {compressed: 4555730, uncompressed: 4898185, dict_bytes: 601696, nulls: 82900, min: '0.00', max: '19050.40'}
+        wr_account_credit: {compressed: 4531107, uncompressed: 4886401, dict_bytes: 594604, nulls: 83106, min: '0.00', max: '20288.75'}
+        wr_net_loss: {compressed: 5214355, uncompressed: 6353065, dict_bytes: 772766, nulls: 83300, min: '0.50', max: '15779.64'}
+    - chunk_index: 116
+      rows: 1846347
+      columns:
+        wr_returned_date_sk: {compressed: 2764241, uncompressed: 2864972, dict_bytes: 5205, nulls: 83425, min: 2450822, max: 2453000}
+        wr_returned_time_sk: {compressed: 4160156, uncompressed: 4281028, dict_bytes: 226320, nulls: 83698, min: 0, max: 86399}
+        wr_item_sk: {compressed: 5810107, uncompressed: 7446542, dict_bytes: 774079, nulls: 0, min: 1, max: 360000}
+        wr_refunded_customer_sk: {compressed: 6931893, uncompressed: 7824833, dict_bytes: 927412, nulls: 83449, min: 3, max: 29999998}
+        wr_refunded_cdemo_sk: {compressed: 6398821, uncompressed: 7790547, dict_bytes: 847890, nulls: 83637, min: 1, max: 1920799}
+        wr_refunded_hdemo_sk: {compressed: 3092751, uncompressed: 3105369, dict_bytes: 16367, nulls: 83284, min: 1, max: 7200}
+        wr_refunded_addr_sk: {compressed: 6738771, uncompressed: 7821462, dict_bytes: 895883, nulls: 83692, min: 3, max: 14999999}
+        wr_returning_customer_sk: {compressed: 6932369, uncompressed: 7824615, dict_bytes: 926977, nulls: 83192, min: 3, max: 29999998}
+        wr_returning_cdemo_sk: {compressed: 6400796, uncompressed: 7792297, dict_bytes: 848226, nulls: 83016, min: 1, max: 1920799}
+        wr_returning_hdemo_sk: {compressed: 3092965, uncompressed: 3105071, dict_bytes: 16368, nulls: 83365, min: 1, max: 7200}
+        wr_returning_addr_sk: {compressed: 6738752, uncompressed: 7822301, dict_bytes: 895881, nulls: 83481, min: 3, max: 14999999}
+        wr_web_page_sk: {compressed: 2853678, uncompressed: 2870898, dict_bytes: 7779, nulls: 83487, min: 1, max: 3600}
+        wr_reason_sk: {compressed: 1683260, uncompressed: 1754225, dict_bytes: 151, nulls: 83245, min: 1, max: 75}
+        wr_order_number: {compressed: 1732575, uncompressed: 14493012, dict_bytes: 133796, nulls: 0, min: 178461593, max: 179999999}
+        wr_return_quantity: {compressed: 1656489, uncompressed: 1754587, dict_bytes: 191, nulls: 83422, min: 1, max: 100}
+        wr_return_amt: {compressed: 5243654, uncompressed: 6327723, dict_bytes: 794063, nulls: 83104, min: '0.00', max: '26821.35'}
+        wr_return_tax: {compressed: 3517063, uncompressed: 3964529, dict_bytes: 168084, nulls: 83231, min: '0.00', max: '2302.10'}
+        wr_return_amt_inc_tax: {compressed: 5508296, uncompressed: 7135957, dict_bytes: 788430, nulls: 83693, min: '0.00', max: '28162.41'}
+        wr_fee: {compressed: 3321427, uncompressed: 3337296, dict_bytes: 23055, nulls: 82997, min: '0.50', max: '100.00'}
+        wr_return_ship_cost: {compressed: 4682628, uncompressed: 4919150, dict_bytes: 613853, nulls: 83508, min: '0.00', max: '13403.55'}
+        wr_refunded_cash: {compressed: 5029434, uncompressed: 5917801, dict_bytes: 776929, nulls: 83116, min: '0.00', max: '25067.32'}
+        wr_reversed_charge: {compressed: 4553538, uncompressed: 4892982, dict_bytes: 599472, nulls: 83423, min: '0.00', max: '19575.28'}
+        wr_account_credit: {compressed: 4526825, uncompressed: 4882747, dict_bytes: 593328, nulls: 83332, min: '0.00', max: '21069.28'}
+        wr_net_loss: {compressed: 5211372, uncompressed: 6348537, dict_bytes: 772816, nulls: 83497, min: '0.52', max: '14463.16'}
+  web_sales:
+    rows: 2159518222
+    row_groups: 1072
+    columns:
+    - {name: ws_sold_date_sk, type: int32, nullable: true, field_id: 1}
+    - {name: ws_sold_time_sk, type: int32, nullable: true, field_id: 2}
+    - {name: ws_ship_date_sk, type: int32, nullable: true, field_id: 3}
+    - {name: ws_item_sk, type: int32, nullable: false, field_id: 4}
+    - {name: ws_bill_customer_sk, type: int32, nullable: true, field_id: 5}
+    - {name: ws_bill_cdemo_sk, type: int32, nullable: true, field_id: 6}
+    - {name: ws_bill_hdemo_sk, type: int32, nullable: true, field_id: 7}
+    - {name: ws_bill_addr_sk, type: int32, nullable: true, field_id: 8}
+    - {name: ws_ship_customer_sk, type: int32, nullable: true, field_id: 9}
+    - {name: ws_ship_cdemo_sk, type: int32, nullable: true, field_id: 10}
+    - {name: ws_ship_hdemo_sk, type: int32, nullable: true, field_id: 11}
+    - {name: ws_ship_addr_sk, type: int32, nullable: true, field_id: 12}
+    - {name: ws_web_page_sk, type: int32, nullable: true, field_id: 13}
+    - {name: ws_web_site_sk, type: int32, nullable: true, field_id: 14}
+    - {name: ws_ship_mode_sk, type: int32, nullable: true, field_id: 15}
+    - {name: ws_warehouse_sk, type: int32, nullable: true, field_id: 16}
+    - {name: ws_promo_sk, type: int32, nullable: true, field_id: 17}
+    - {name: ws_order_number, type: int64, nullable: false, field_id: 18}
+    - {name: ws_quantity, type: int32, nullable: true, field_id: 19}
+    - {name: ws_wholesale_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 20}
+    - {name: ws_list_price, type: 'decimal128(7, 2)', nullable: true, field_id: 21}
+    - {name: ws_sales_price, type: 'decimal128(7, 2)', nullable: true, field_id: 22}
+    - {name: ws_ext_discount_amt, type: 'decimal128(7, 2)', nullable: true, field_id: 23}
+    - {name: ws_ext_sales_price, type: 'decimal128(7, 2)', nullable: true, field_id: 24}
+    - {name: ws_ext_wholesale_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 25}
+    - {name: ws_ext_list_price, type: 'decimal128(7, 2)', nullable: true, field_id: 26}
+    - {name: ws_ext_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 27}
+    - {name: ws_coupon_amt, type: 'decimal128(7, 2)', nullable: true, field_id: 28}
+    - {name: ws_ext_ship_cost, type: 'decimal128(7, 2)', nullable: true, field_id: 29}
+    - {name: ws_net_paid, type: 'decimal128(7, 2)', nullable: true, field_id: 30}
+    - {name: ws_net_paid_inc_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 31}
+    - {name: ws_net_paid_inc_ship, type: 'decimal128(7, 2)', nullable: true, field_id: 32}
+    - {name: ws_net_paid_inc_ship_tax, type: 'decimal128(7, 2)', nullable: true, field_id: 33}
+    - {name: ws_net_profit, type: 'decimal128(7, 2)', nullable: true, field_id: 34}
+    templates:
+    - chunk_index: 0
+      rows: 2015190
+      columns:
+        ws_sold_date_sk: {compressed: 403100, uncompressed: 517641, dict_bytes: 4333, nulls: 509, min: 2450816, max: 2452642}
+        ws_sold_time_sk: {compressed: 631540, uncompressed: 807938, dict_bytes: 180450, nulls: 486, min: 0, max: 86397}
+        ws_ship_date_sk: {compressed: 2785874, uncompressed: 2788051, dict_bytes: 4635, nulls: 472, min: 2450817, max: 2452762}
+        ws_item_sk: {compressed: 6305642, uncompressed: 8121512, dict_bytes: 773633, nulls: 0, min: 1, max: 360000}
+        ws_bill_customer_sk: {compressed: 1031688, uncompressed: 1283560, dict_bytes: 590977, nulls: 455, min: 212, max: 29999649}
+        ws_bill_cdemo_sk: {compressed: 967138, uncompressed: 1258011, dict_bytes: 520673, nulls: 479, min: 6, max: 1920798}
+        ws_bill_hdemo_sk: {compressed: 438360, uncompressed: 539444, dict_bytes: 16367, nulls: 478, min: 1, max: 7200}
+        ws_bill_addr_sk: {compressed: 1011313, uncompressed: 1281977, dict_bytes: 570069, nulls: 469, min: 76, max: 14999996}
+        ws_ship_customer_sk: {compressed: 1031933, uncompressed: 1283943, dict_bytes: 591122, nulls: 497, min: 559, max: 29999903}
+        ws_ship_cdemo_sk: {compressed: 966765, uncompressed: 1257496, dict_bytes: 520163, nulls: 506, min: 12, max: 1920791}
+        ws_ship_hdemo_sk: {compressed: 438307, uncompressed: 539402, dict_bytes: 16367, nulls: 475, min: 1, max: 7200}
+        ws_ship_addr_sk: {compressed: 1011229, uncompressed: 1282068, dict_bytes: 569927, nulls: 490, min: 146, max: 14999980}
+        ws_web_page_sk: {compressed: 3040967, uncompressed: 3046617, dict_bytes: 7779, nulls: 501, min: 1, max: 3600}
+        ws_web_site_sk: {compressed: 1718366, uncompressed: 1773108, dict_bytes: 132, nulls: 507, min: 1, max: 66}
+        ws_ship_mode_sk: {compressed: 1233397, uncompressed: 1269107, dict_bytes: 59, nulls: 489, min: 1, max: 20}
+        ws_warehouse_sk: {compressed: 1239271, uncompressed: 1269074, dict_bytes: 62, nulls: 480, min: 1, max: 22}
+        ws_promo_sk: {compressed: 2784977, uncompressed: 2787551, dict_bytes: 3654, nulls: 488, min: 1, max: 1800}
+        ws_order_number: {compressed: 536697, uncompressed: 5048346, dict_bytes: 133799, nulls: 0, min: 1, max: 167911}
+        ws_quantity: {compressed: 1774008, uncompressed: 1773245, dict_bytes: 191, nulls: 493, min: 1, max: 100}
+        ws_wholesale_cost: {compressed: 3559895, uncompressed: 3575555, dict_bytes: 22975, nulls: 492, min: '1.00', max: '100.00'}
+        ws_list_price: {compressed: 3858868, uncompressed: 3903683, dict_bytes: 72488, nulls: 492, min: '1.01', max: '300.00'}
+        ws_sales_price: {compressed: 3846027, uncompressed: 3886703, dict_bytes: 64915, nulls: 478, min: '0.00', max: '299.94'}
+        ws_ext_discount_amt: {compressed: 6259501, uncompressed: 7984495, dict_bytes: 808051, nulls: 494, min: '0.00', max: '29317.00'}
+        ws_ext_sales_price: {compressed: 6257662, uncompressed: 7982385, dict_bytes: 807573, nulls: 501, min: '0.00', max: '28592.19'}
+        ws_ext_wholesale_cost: {compressed: 6319530, uncompressed: 7939012, dict_bytes: 799569, nulls: 525, min: '1.00', max: '10000.00'}
+        ws_ext_list_price: {compressed: 6727240, uncompressed: 8401754, dict_bytes: 824965, nulls: 515, min: '1.11', max: '29970.00'}
+        ws_ext_tax: {compressed: 4242709, uncompressed: 4571278, dict_bytes: 246437, nulls: 490, min: '0.00', max: '2454.03'}
+        ws_coupon_amt: {compressed: 2167868, uncompressed: 4363086, dict_bytes: 581397, nulls: 526, min: '0.00', max: '26909.62'}
+        ws_ext_ship_cost: {compressed: 5565427, uncompressed: 6449422, dict_bytes: 792150, nulls: 510, min: '0.00', max: '14446.08'}
+        ws_net_paid: {compressed: 6251971, uncompressed: 8076856, dict_bytes: 801323, nulls: 491, min: '0.00', max: '28538.37'}
+        ws_net_paid_inc_tax: {compressed: 6384324, uncompressed: 8334870, dict_bytes: 799575, nulls: 512, min: '0.00', max: '30821.43'}
+        ws_net_paid_inc_ship: {compressed: 6565014, uncompressed: 8353739, dict_bytes: 811469, nulls: 0, min: '0.00', max: '41222.09'}
+        ws_net_paid_inc_ship_tax: {compressed: 6662297, uncompressed: 8502458, dict_bytes: 811702, nulls: 0, min: '0.00', max: '43505.15'}
+        ws_net_profit: {compressed: 6578332, uncompressed: 8245271, dict_bytes: 831075, nulls: 0, min: '-9965.00', max: '18864.56'}
+    - chunk_index: 357
+      rows: 2015059
+      columns:
+        ws_sold_date_sk: {compressed: 402356, uncompressed: 517304, dict_bytes: 4333, nulls: 465, min: 2450816, max: 2452642}
+        ws_sold_time_sk: {compressed: 631679, uncompressed: 808605, dict_bytes: 181013, nulls: 474, min: 0, max: 86393}
+        ws_ship_date_sk: {compressed: 2785733, uncompressed: 2787919, dict_bytes: 4635, nulls: 484, min: 2450817, max: 2452762}
+        ws_item_sk: {compressed: 6306483, uncompressed: 8121292, dict_bytes: 773923, nulls: 0, min: 1, max: 360000}
+        ws_bill_customer_sk: {compressed: 1031909, uncompressed: 1283785, dict_bytes: 591016, nulls: 489, min: 56, max: 29999828}
+        ws_bill_cdemo_sk: {compressed: 966632, uncompressed: 1257182, dict_bytes: 519831, nulls: 479, min: 11, max: 1920790}
+        ws_bill_hdemo_sk: {compressed: 438401, uncompressed: 539474, dict_bytes: 16368, nulls: 457, min: 1, max: 7200}
+        ws_bill_addr_sk: {compressed: 1011702, uncompressed: 1282259, dict_bytes: 570094, nulls: 495, min: 289, max: 14999989}
+        ws_ship_customer_sk: {compressed: 1032095, uncompressed: 1283926, dict_bytes: 591084, nulls: 492, min: 56, max: 29999980}
+        ws_ship_cdemo_sk: {compressed: 966893, uncompressed: 1257686, dict_bytes: 520159, nulls: 499, min: 3, max: 1920788}
+        ws_ship_hdemo_sk: {compressed: 438398, uncompressed: 539511, dict_bytes: 16367, nulls: 485, min: 1, max: 7200}
+        ws_ship_addr_sk: {compressed: 1011674, uncompressed: 1282231, dict_bytes: 569990, nulls: 500, min: 140, max: 14999961}
+        ws_web_page_sk: {compressed: 3040646, uncompressed: 3046304, dict_bytes: 7780, nulls: 459, min: 1, max: 3600}
+        ws_web_site_sk: {compressed: 1726792, uncompressed: 1772970, dict_bytes: 132, nulls: 498, min: 1, max: 66}
+        ws_ship_mode_sk: {compressed: 1233165, uncompressed: 1268975, dict_bytes: 59, nulls: 483, min: 1, max: 20}
+        ws_warehouse_sk: {compressed: 1239376, uncompressed: 1269002, dict_bytes: 62, nulls: 488, min: 1, max: 22}
+        ws_promo_sk: {compressed: 2784656, uncompressed: 2787239, dict_bytes: 3654, nulls: 469, min: 1, max: 1800}
+        ws_order_number: {compressed: 536351, uncompressed: 5047265, dict_bytes: 133167, nulls: 0, min: 59944228, max: 60112138}
+        ws_quantity: {compressed: 1773723, uncompressed: 1772969, dict_bytes: 191, nulls: 467, min: 1, max: 100}
+        ws_wholesale_cost: {compressed: 3559672, uncompressed: 3575342, dict_bytes: 22974, nulls: 483, min: '1.00', max: '100.00'}
+        ws_list_price: {compressed: 3858482, uncompressed: 3903299, dict_bytes: 72487, nulls: 474, min: '1.00', max: '300.00'}
+        ws_sales_price: {compressed: 3845964, uncompressed: 3886747, dict_bytes: 65085, nulls: 481, min: '0.00', max: '297.57'}
+        ws_ext_discount_amt: {compressed: 6257261, uncompressed: 7979702, dict_bytes: 807251, nulls: 502, min: '0.00', max: '29583.00'}
+        ws_ext_sales_price: {compressed: 6256588, uncompressed: 7979885, dict_bytes: 807373, nulls: 459, min: '0.00', max: '28785.72'}
+        ws_ext_wholesale_cost: {compressed: 6318052, uncompressed: 7936659, dict_bytes: 799493, nulls: 480, min: '1.00', max: '10000.00'}
+        ws_ext_list_price: {compressed: 6725250, uncompressed: 8398139, dict_bytes: 825061, nulls: 470, min: '1.16', max: '29949.00'}
+        ws_ext_tax: {compressed: 4149451, uncompressed: 4571049, dict_bytes: 246435, nulls: 471, min: '0.00', max: '2583.55'}
+        ws_coupon_amt: {compressed: 2066014, uncompressed: 4357196, dict_bytes: 578605, nulls: 490, min: '0.00', max: '28330.77'}
+        ws_ext_ship_cost: {compressed: 5557679, uncompressed: 6422124, dict_bytes: 792239, nulls: 449, min: '0.00', max: '14757.93'}
+        ws_net_paid: {compressed: 6250861, uncompressed: 8074697, dict_bytes: 801377, nulls: 479, min: '0.00', max: '28785.72'}
+        ws_net_paid_inc_tax: {compressed: 6384394, uncompressed: 8335141, dict_bytes: 800157, nulls: 517, min: '0.00', max: '31289.71'}
+        ws_net_paid_inc_ship: {compressed: 6563871, uncompressed: 8351577, dict_bytes: 811445, nulls: 0, min: '0.00', max: '42080.54'}
+        ws_net_paid_inc_ship_tax: {compressed: 6661529, uncompressed: 8502722, dict_bytes: 812122, nulls: 0, min: '0.00', max: '43459.05'}
+        ws_net_profit: {compressed: 6576484, uncompressed: 8240226, dict_bytes: 831198, nulls: 0, min: '-9986.00', max: '19190.48'}
+    - chunk_index: 714
+      rows: 2013202
+      columns:
+        ws_sold_date_sk: {compressed: 402793, uncompressed: 517529, dict_bytes: 4335, nulls: 513, min: 2450816, max: 2452642}
+        ws_sold_time_sk: {compressed: 631796, uncompressed: 808292, dict_bytes: 181004, nulls: 490, min: 1, max: 86399}
+        ws_ship_date_sk: {compressed: 2783232, uncompressed: 2785419, dict_bytes: 4634, nulls: 502, min: 2450817, max: 2452762}
+        ws_item_sk: {compressed: 6301208, uncompressed: 8113711, dict_bytes: 773810, nulls: 0, min: 1, max: 360000}
+        ws_bill_customer_sk: {compressed: 1031864, uncompressed: 1283584, dict_bytes: 591025, nulls: 507, min: 90, max: 29999759}
+        ws_bill_cdemo_sk: {compressed: 966355, uncompressed: 1257048, dict_bytes: 519857, nulls: 516, min: 10, max: 1920782}
+        ws_bill_hdemo_sk: {compressed: 438553, uncompressed: 539438, dict_bytes: 16367, nulls: 488, min: 1, max: 7200}
+        ws_bill_addr_sk: {compressed: 1011466, uncompressed: 1281989, dict_bytes: 570054, nulls: 501, min: 46, max: 15000000}
+        ws_ship_customer_sk: {compressed: 1031876, uncompressed: 1283592, dict_bytes: 591085, nulls: 500, min: 164, max: 29999722}
+        ws_ship_cdemo_sk: {compressed: 966613, uncompressed: 1257350, dict_bytes: 520305, nulls: 491, min: 6, max: 1920796}
+        ws_ship_hdemo_sk: {compressed: 438271, uncompressed: 539354, dict_bytes: 16367, nulls: 475, min: 1, max: 7200}
+        ws_ship_addr_sk: {compressed: 1011115, uncompressed: 1281662, dict_bytes: 569711, nulls: 521, min: 4, max: 14999884}
+        ws_web_page_sk: {compressed: 3037930, uncompressed: 3043589, dict_bytes: 7779, nulls: 493, min: 1, max: 3600}
+        ws_web_site_sk: {compressed: 1715760, uncompressed: 1771469, dict_bytes: 132, nulls: 533, min: 1, max: 66}
+        ws_ship_mode_sk: {compressed: 1232230, uncompressed: 1267952, dict_bytes: 59, nulls: 516, min: 1, max: 20}
+        ws_warehouse_sk: {compressed: 1238105, uncompressed: 1267910, dict_bytes: 62, nulls: 508, min: 1, max: 22}
+        ws_promo_sk: {compressed: 2782240, uncompressed: 2784822, dict_bytes: 3655, nulls: 507, min: 1, max: 1800}
+        ws_order_number: {compressed: 536233, uncompressed: 5040717, dict_bytes: 133195, nulls: 0, min: 119888455, max: 120056365}
+        ws_quantity: {compressed: 1772231, uncompressed: 1771476, dict_bytes: 192, nulls: 501, min: 1, max: 100}
+        ws_wholesale_cost: {compressed: 3556440, uncompressed: 3572109, dict_bytes: 22975, nulls: 505, min: '1.00', max: '100.00'}
+        ws_list_price: {compressed: 3855076, uncompressed: 3899920, dict_bytes: 72536, nulls: 490, min: '1.00', max: '299.97'}
+        ws_sales_price: {compressed: 3842365, uncompressed: 3883097, dict_bytes: 65000, nulls: 466, min: '0.00', max: '298.13'}
+        ws_ext_discount_amt: {compressed: 6252004, uncompressed: 7972980, dict_bytes: 807696, nulls: 526, min: '0.00', max: '28388.25'}
+        ws_ext_sales_price: {compressed: 6250965, uncompressed: 7969036, dict_bytes: 807342, nulls: 484, min: '0.00', max: '28080.00'}
+        ws_ext_wholesale_cost: {compressed: 6311320, uncompressed: 7925088, dict_bytes: 799881, nulls: 535, min: '1.00', max: '10000.00'}
+        ws_ext_list_price: {compressed: 6721007, uncompressed: 8392258, dict_bytes: 826142, nulls: 510, min: '1.13', max: '29784.00'}
+        ws_ext_tax: {compressed: 4221262, uncompressed: 4568595, dict_bytes: 247567, nulls: 482, min: '0.00', max: '2442.70'}
+        ws_coupon_amt: {compressed: 2064243, uncompressed: 4349250, dict_bytes: 578987, nulls: 500, min: '0.00', max: '25361.11'}
+        ws_ext_ship_cost: {compressed: 5557410, uncompressed: 6428609, dict_bytes: 792235, nulls: 501, min: '0.00', max: '14747.04'}
+        ws_net_paid: {compressed: 6241420, uncompressed: 8061233, dict_bytes: 800995, nulls: 502, min: '0.00', max: '28080.00'}
+        ws_net_paid_inc_tax: {compressed: 6377498, uncompressed: 8326939, dict_bytes: 799368, nulls: 499, min: '0.00', max: '29600.80'}
+        ws_net_paid_inc_ship: {compressed: 6557919, uncompressed: 8342855, dict_bytes: 811798, nulls: 0, min: '0.00', max: '39755.64'}
+        ws_net_paid_inc_ship_tax: {compressed: 6654549, uncompressed: 8494756, dict_bytes: 810469, nulls: 0, min: '0.00', max: '41645.92'}
+        ws_net_profit: {compressed: 6570915, uncompressed: 8231966, dict_bytes: 831911, nulls: 0, min: '-9971.00', max: '18233.00'}
+    - chunk_index: 1071
+      rows: 2008334
+      columns:
+        ws_sold_date_sk: {compressed: 401596, uncompressed: 515955, dict_bytes: 4335, nulls: 506, min: 2450816, max: 2452642}
+        ws_sold_time_sk: {compressed: 628860, uncompressed: 803479, dict_bytes: 179919, nulls: 544, min: 5, max: 86396}
+        ws_ship_date_sk: {compressed: 2776546, uncompressed: 2778732, dict_bytes: 4635, nulls: 513, min: 2450817, max: 2452762}
+        ws_item_sk: {compressed: 6286454, uncompressed: 8095640, dict_bytes: 773557, nulls: 0, min: 1, max: 360000}
+        ws_bill_customer_sk: {compressed: 1028248, uncompressed: 1279179, dict_bytes: 588943, nulls: 504, min: 516, max: 29999569}
+        ws_bill_cdemo_sk: {compressed: 963413, uncompressed: 1252923, dict_bytes: 518029, nulls: 531, min: 10, max: 1920797}
+        ws_bill_hdemo_sk: {compressed: 437480, uncompressed: 538188, dict_bytes: 16367, nulls: 536, min: 1, max: 7200}
+        ws_bill_addr_sk: {compressed: 1008103, uncompressed: 1277769, dict_bytes: 568123, nulls: 525, min: 2, max: 14999867}
+        ws_ship_customer_sk: {compressed: 1028583, uncompressed: 1279629, dict_bytes: 589221, nulls: 522, min: 411, max: 29999908}
+        ws_ship_cdemo_sk: {compressed: 963598, uncompressed: 1253080, dict_bytes: 518348, nulls: 519, min: 6, max: 1920799}
+        ws_ship_hdemo_sk: {compressed: 437319, uncompressed: 538022, dict_bytes: 16367, nulls: 503, min: 1, max: 7200}
+        ws_ship_addr_sk: {compressed: 1007755, uncompressed: 1277356, dict_bytes: 567793, nulls: 500, min: 2, max: 14999975}
+        ws_web_page_sk: {compressed: 3030780, uncompressed: 3036436, dict_bytes: 7782, nulls: 521, min: 1, max: 3600}
+        ws_web_site_sk: {compressed: 1720498, uncompressed: 1767050, dict_bytes: 132, nulls: 499, min: 1, max: 66}
+        ws_ship_mode_sk: {compressed: 1229194, uncompressed: 1264943, dict_bytes: 59, nulls: 525, min: 1, max: 20}
+        ws_warehouse_sk: {compressed: 1235429, uncompressed: 1264938, dict_bytes: 62, nulls: 527, min: 1, max: 22}
+        ws_promo_sk: {compressed: 2775575, uncompressed: 2778157, dict_bytes: 3655, nulls: 516, min: 1, max: 1800}
+        ws_order_number: {compressed: 535299, uncompressed: 4985597, dict_bytes: 133185, nulls: 0, min: 179832682, max: 180000000}
+        ws_quantity: {compressed: 1768019, uncompressed: 1767266, dict_bytes: 190, nulls: 508, min: 1, max: 100}
+        ws_wholesale_cost: {compressed: 3547957, uncompressed: 3563628, dict_bytes: 22973, nulls: 511, min: '1.00', max: '100.00'}
+        ws_list_price: {compressed: 3845960, uncompressed: 3890799, dict_bytes: 72521, nulls: 505, min: '1.01', max: '299.94'}
+        ws_sales_price: {compressed: 3833251, uncompressed: 3873945, dict_bytes: 64926, nulls: 517, min: '0.00', max: '299.67'}
+        ws_ext_discount_amt: {compressed: 6238770, uncompressed: 7953527, dict_bytes: 807686, nulls: 526, min: '0.00', max: '28404.32'}
+        ws_ext_sales_price: {compressed: 6237410, uncompressed: 7954473, dict_bytes: 807048, nulls: 494, min: '0.00', max: '28647.00'}
+        ws_ext_wholesale_cost: {compressed: 6298487, uncompressed: 7908973, dict_bytes: 799829, nulls: 500, min: '1.00', max: '10000.00'}
+        ws_ext_list_price: {compressed: 6705797, uncompressed: 8372531, dict_bytes: 825909, nulls: 503, min: '1.01', max: '29729.00'}
+        ws_ext_tax: {compressed: 4192608, uncompressed: 4557091, dict_bytes: 246608, nulls: 551, min: '0.00', max: '2578.23'}
+        ws_coupon_amt: {compressed: 2058441, uncompressed: 4343243, dict_bytes: 578407, nulls: 479, min: '0.00', max: '24266.78'}
+        ws_ext_ship_cost: {compressed: 5544531, uncompressed: 6414090, dict_bytes: 792173, nulls: 528, min: '0.00', max: '14702.49'}
+        ws_net_paid: {compressed: 6231573, uncompressed: 8048238, dict_bytes: 801624, nulls: 521, min: '0.00', max: '28647.00'}
+        ws_net_paid_inc_tax: {compressed: 6363592, uncompressed: 8306885, dict_bytes: 800372, nulls: 538, min: '0.00', max: '31225.23'}
+        ws_net_paid_inc_ship: {compressed: 6544066, uncompressed: 8325059, dict_bytes: 811818, nulls: 0, min: '0.00', max: '41113.92'}
+        ws_net_paid_inc_ship_tax: {compressed: 6640477, uncompressed: 8475396, dict_bytes: 810663, nulls: 0, min: '0.00', max: '43092.55'}
+        ws_net_profit: {compressed: 6557947, uncompressed: 8215784, dict_bytes: 831795, nulls: 0, min: '-9968.00', max: '18936.00'}
+  web_site:
+    rows: 66
+    row_groups: 1
+    columns:
+    - {name: web_site_sk, type: int32, nullable: false, field_id: 1}
+    - {name: web_site_id, type: string_view, nullable: false, field_id: 2}
+    - {name: web_rec_start_date, type: date32, nullable: true, field_id: 3}
+    - {name: web_rec_end_date, type: date32, nullable: true, field_id: 4}
+    - {name: web_name, type: string_view, nullable: true, field_id: 5}
+    - {name: web_open_date_sk, type: int32, nullable: true, field_id: 6}
+    - {name: web_close_date_sk, type: int32, nullable: true, field_id: 7}
+    - {name: web_class, type: string_view, nullable: true, field_id: 8}
+    - {name: web_manager, type: string_view, nullable: true, field_id: 9}
+    - {name: web_mkt_id, type: int32, nullable: true, field_id: 10}
+    - {name: web_mkt_class, type: string_view, nullable: true, field_id: 11}
+    - {name: web_mkt_desc, type: string_view, nullable: true, field_id: 12}
+    - {name: web_market_manager, type: string_view, nullable: true, field_id: 13}
+    - {name: web_company_id, type: int32, nullable: true, field_id: 14}
+    - {name: web_company_name, type: string_view, nullable: true, field_id: 15}
+    - {name: web_street_number, type: string_view, nullable: true, field_id: 16}
+    - {name: web_street_name, type: string_view, nullable: true, field_id: 17}
+    - {name: web_street_type, type: string_view, nullable: true, field_id: 18}
+    - {name: web_suite_number, type: string_view, nullable: true, field_id: 19}
+    - {name: web_city, type: string_view, nullable: true, field_id: 20}
+    - {name: web_county, type: string_view, nullable: true, field_id: 21}
+    - {name: web_state, type: string_view, nullable: true, field_id: 22}
+    - {name: web_zip, type: string_view, nullable: true, field_id: 23}
+    - {name: web_country, type: string_view, nullable: true, field_id: 24}
+    - {name: web_gmt_offset, type: 'decimal128(5, 2)', nullable: true, field_id: 25}
+    - {name: web_tax_percentage, type: 'decimal128(5, 2)', nullable: true, field_id: 26}
+    templates:
+    - chunk_index: 0
+      rows: 66
+      columns:
+        web_site_sk: {compressed: 226, uncompressed: 366, dict_bytes: 132, nulls: 0, min: 1, max: 66}
+        web_site_id: {compressed: 230, uncompressed: 751, dict_bytes: 146, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAPBAAAAAA}
+        web_rec_start_date: {compressed: 95, uncompressed: 77, dict_bytes: 39, nulls: 2, min: '1997-08-16', max: '2001-08-16'}
+        web_rec_end_date: {compressed: 88, uncompressed: 70, dict_bytes: 35, nulls: 33, min: '1999-08-16', max: '2001-08-15'}
+        web_name: {compressed: 140, uncompressed: 189, dict_bytes: 68, nulls: 2, min: site_0, max: site_9}
+        web_open_date_sk: {compressed: 217, uncompressed: 233, dict_bytes: 123, nulls: 1, min: 2450271, max: 2450807}
+        web_close_date_sk: {compressed: 179, uncompressed: 173, dict_bytes: 101, nulls: 12, min: 2441163, max: 2446218}
+        web_class: {compressed: 73, uncompressed: 55, dict_bytes: 34, nulls: 1, min: Unknown, max: Unknown}
+        web_manager: {compressed: 615, uncompressed: 876, dict_bytes: 521, nulls: 1, min: Adam Stonge, max: William Young}
+        web_mkt_id: {compressed: 113, uncompressed: 95, dict_bytes: 47, nulls: 1, min: 1, max: 6}
+        web_mkt_class: {compressed: 1245, uncompressed: 2004, dict_bytes: 1150, nulls: 1, min: About rural reasons shall no, max: 'Written, political plans show to the models. T'}
+        web_mkt_desc: {compressed: 1868, uncompressed: 3288, dict_bytes: 1777, nulls: 0, min: Acres see else children. Mutual too, max: Windows increase to a differences. Other parties might in}
+        web_market_manager: {compressed: 655, uncompressed: 970, dict_bytes: 561, nulls: 1, min: Albert Leung, max: Zachery Oneil}
+        web_company_id: {compressed: 110, uncompressed: 92, dict_bytes: 47, nulls: 0, min: 1, max: 6}
+        web_company_name: {compressed: 135, uncompressed: 117, dict_bytes: 71, nulls: 2, min: able, max: pri}
+        web_street_number: {compressed: 268, uncompressed: 413, dict_bytes: 174, nulls: 1, min: '184', max: '983'}
+        web_street_name: {compressed: 632, uncompressed: 956, dict_bytes: 537, nulls: 1, min: 10th First, max: Wilson Ridge}
+        web_street_type: {compressed: 226, uncompressed: 252, dict_bytes: 145, nulls: 0, min: Ave, max: Wy}
+        web_suite_number: {compressed: 284, uncompressed: 640, dict_bytes: 193, nulls: 0, min: Suite 0, max: Suite Y}
+        web_city: {compressed: 442, uncompressed: 635, dict_bytes: 348, nulls: 1, min: Antioch, max: Woodlawn}
+        web_county: {compressed: 418, uncompressed: 666, dict_bytes: 334, nulls: 1, min: Adams County, max: Williamson County}
+        web_state: {compressed: 190, uncompressed: 220, dict_bytes: 109, nulls: 0, min: AL, max: WV}
+        web_zip: {compressed: 284, uncompressed: 485, dict_bytes: 193, nulls: 0, min: '16614', max: '99101'}
+        web_country: {compressed: 79, uncompressed: 61, dict_bytes: 40, nulls: 1, min: United States, max: United States}
+        web_gmt_offset: {compressed: 95, uncompressed: 77, dict_bytes: 39, nulls: 1, min: '-8.00', max: '-5.00'}
+        web_tax_percentage: {compressed: 150, uncompressed: 132, dict_bytes: 75, nulls: 1, min: '0.00', max: '0.12'}

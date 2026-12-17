@@ -13,7 +13,12 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::error::ArrowError;
 use itertools::Itertools;
 use parquet_variant_compute::VariantType;
-use sail_common_datafusion::variant::{is_marked_variant_storage_type, variant_metadata_field};
+use sail_common::spec::{
+    SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY, SPARK_METADATA_JSON_KEY,
+};
+use sail_common_datafusion::variant::{
+    is_marked_variant_storage_type, is_variant_storage_field, variant_metadata_field,
+};
 
 use crate::spec::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, PrimitiveType, StructField,
@@ -33,15 +38,25 @@ impl TryFrom<&StructType> for ArrowSchema {
 impl TryFrom<&StructField> for ArrowField {
     type Error = ArrowError;
     fn try_from(f: &StructField) -> Result<Self, ArrowError> {
-        let mut metadata = f
-            .metadata()
-            .iter()
-            .map(|(key, val)| match val {
-                MetadataValue::String(val) => Ok((key.clone(), val.clone())),
-                _ => Ok((key.clone(), serde_json::to_string(val)?)),
-            })
-            .collect::<Result<HashMap<_, _>, serde_json::Error>>()
-            .map_err(|err| ArrowError::JsonError(err.to_string()))?;
+        let mut metadata = HashMap::new();
+        let mut spark_metadata = serde_json::Map::new();
+        for (key, val) in f.metadata() {
+            let string_val = match val {
+                MetadataValue::String(s) => s.clone(),
+                _ => serde_json::to_string(val)
+                    .map_err(|err| ArrowError::JsonError(err.to_string()))?,
+            };
+            metadata.insert(key.clone(), string_val);
+            if !is_delta_internal_field_metadata_key(key) {
+                spark_metadata.insert(key.clone(), metadata_value_to_json(val));
+            }
+        }
+        if !spark_metadata.is_empty() && !metadata.contains_key(SPARK_METADATA_JSON_KEY) {
+            metadata.insert(
+                SPARK_METADATA_JSON_KEY.to_string(),
+                serde_json::Value::Object(spark_metadata).to_string(),
+            );
+        }
         if matches!(f.data_type(), DataType::Variant(_)) {
             metadata.insert(
                 EXTENSION_TYPE_NAME_KEY.to_string(),
@@ -55,6 +70,32 @@ impl TryFrom<&StructField> for ArrowField {
             f.is_nullable(),
         )
         .with_metadata(metadata))
+    }
+}
+
+fn is_delta_internal_field_metadata_key(key: &str) -> bool {
+    key == SPARK_METADATA_JSON_KEY
+        || key == SAIL_SPARK_UDT_METADATA_KEY
+        || key == SAIL_SPARK_INTERVAL_METADATA_KEY
+        || key == ColumnMetadataKey::ColumnMappingId.as_ref()
+        || key == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()
+        || key == ColumnMetadataKey::GenerationExpression.as_ref()
+        || key == ColumnMetadataKey::CurrentDefault.as_ref()
+        || key == ColumnMetadataKey::IdentityStart.as_ref()
+        || key == ColumnMetadataKey::IdentityStep.as_ref()
+        || key == ColumnMetadataKey::IdentityHighWaterMark.as_ref()
+        || key == ColumnMetadataKey::IdentityAllowExplicitInsert.as_ref()
+        || key == ColumnMetadataKey::TypeChanges.as_ref()
+        || key == ColumnMetadataKey::Invariants.as_ref()
+        || key == ColumnMetadataKey::ParquetFieldId.as_ref()
+}
+
+fn metadata_value_to_json(value: &MetadataValue) -> serde_json::Value {
+    match value {
+        MetadataValue::Number(n) => serde_json::Value::Number((*n).into()),
+        MetadataValue::String(s) => serde_json::Value::String(s.clone()),
+        MetadataValue::Boolean(b) => serde_json::Value::Bool(*b),
+        MetadataValue::Other(v) => v.clone(),
     }
 }
 
@@ -166,7 +207,7 @@ impl TryFrom<ArrowSchemaRef> for StructType {
 impl TryFrom<&ArrowField> for StructField {
     type Error = ArrowError;
     fn try_from(arrow_field: &ArrowField) -> Result<Self, ArrowError> {
-        let is_variant = is_variant_arrow_field(arrow_field);
+        let is_variant = is_variant_storage_field(arrow_field);
         let data_type = if is_variant {
             if !is_unshredded_variant_arrow_type(arrow_field.data_type()) {
                 return Err(ArrowError::SchemaError(format!(
@@ -178,47 +219,96 @@ impl TryFrom<&ArrowField> for StructField {
         } else {
             DataType::try_from(arrow_field.data_type())?
         };
+        let mut metadata = HashMap::new();
+        if let Some(spark_json) = arrow_field.metadata().get(SPARK_METADATA_JSON_KEY) {
+            let parsed = serde_json::from_str::<serde_json::Value>(spark_json).map_err(|e| {
+                ArrowError::JsonError(format!(
+                    "{SPARK_METADATA_JSON_KEY} contains invalid JSON: {e}"
+                ))
+            })?;
+            let serde_json::Value::Object(entries) = parsed else {
+                return Err(ArrowError::SchemaError(format!(
+                    "{SPARK_METADATA_JSON_KEY} must contain a JSON object, got {parsed:?}"
+                )));
+            };
+            for (k, v) in entries {
+                if k == SPARK_METADATA_JSON_KEY
+                    || (is_variant
+                        && (k == EXTENSION_TYPE_NAME_KEY || k == EXTENSION_TYPE_METADATA_KEY))
+                {
+                    continue;
+                }
+                let value = if k == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref() {
+                    match v {
+                        serde_json::Value::String(s) => MetadataValue::String(s),
+                        other => MetadataValue::String(other.to_string()),
+                    }
+                } else {
+                    json_to_metadata_value(v)
+                };
+                metadata.insert(k, value);
+            }
+        }
+        for (k, v) in arrow_field.metadata() {
+            if k == SPARK_METADATA_JSON_KEY
+                || (is_variant
+                    && (k == EXTENSION_TYPE_NAME_KEY || k == EXTENSION_TYPE_METADATA_KEY))
+            {
+                continue;
+            }
+            let value = parse_keyed_metadata_value(k, v);
+            if k == "comment" || is_delta_internal_field_metadata_key(k) {
+                metadata.insert(k.clone(), value);
+            } else {
+                metadata.entry(k.clone()).or_insert(value);
+            }
+        }
         Ok(StructField::new(
             arrow_field.name().clone(),
             data_type,
             arrow_field.is_nullable(),
         )
-        .with_metadata(
-            arrow_field
-                .metadata()
-                .iter()
-                .filter(|(k, _)| {
-                    !(is_variant
-                        && (*k == EXTENSION_TYPE_NAME_KEY || *k == EXTENSION_TYPE_METADATA_KEY))
-                })
-                .map(|(k, v)| {
-                    let value = if k == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref() {
-                        MetadataValue::String(v.clone())
-                    } else {
-                        parse_metadata_value(v)
-                    };
-                    (k.clone(), value)
-                }),
-        ))
+        .with_metadata(metadata))
     }
 }
 
-fn parse_metadata_value(v: &str) -> MetadataValue {
-    match serde_json::from_str::<serde_json::Value>(v) {
-        Ok(serde_json::Value::Number(n)) => n
+fn json_to_metadata_value(value: serde_json::Value) -> MetadataValue {
+    match value {
+        serde_json::Value::Number(n) => n
             .as_i64()
             .map(MetadataValue::Number)
-            .unwrap_or_else(|| MetadataValue::String(v.to_string())),
-        Ok(serde_json::Value::Bool(b)) => MetadataValue::Boolean(b),
-        Ok(serde_json::Value::String(s)) => MetadataValue::String(s),
-        Ok(other) => MetadataValue::Other(other),
-        Err(_) => MetadataValue::String(v.to_string()),
+            .unwrap_or_else(|| MetadataValue::Other(serde_json::Value::Number(n))),
+        serde_json::Value::Bool(b) => MetadataValue::Boolean(b),
+        serde_json::Value::String(s) => MetadataValue::String(s),
+        other => MetadataValue::Other(other),
     }
 }
 
-fn is_variant_arrow_field(field: &ArrowField) -> bool {
-    field.extension_type_name() == Some(VariantType::NAME)
-        || is_marked_variant_storage_type(field.data_type())
+fn parse_keyed_metadata_value(key: &str, v: &str) -> MetadataValue {
+    match key {
+        "delta.columnMapping.id"
+        | "parquet.field.id"
+        | "delta.identity.start"
+        | "delta.identity.step"
+        | "delta.identity.highWaterMark" => v
+            .parse::<i64>()
+            .map(MetadataValue::Number)
+            .unwrap_or_else(|_| MetadataValue::String(v.to_string())),
+        "delta.identity.allowExplicitInsert" | "delta.isInternalColumn" => v
+            .parse::<bool>()
+            .map(MetadataValue::Boolean)
+            .unwrap_or_else(|_| MetadataValue::String(v.to_string())),
+        "delta.columnMapping.nested.ids"
+        | "parquet.field.nested.ids"
+        | "delta.typeChanges"
+        | "delta.metadataSpec" => match serde_json::from_str::<serde_json::Value>(v) {
+            Ok(val @ (serde_json::Value::Array(_) | serde_json::Value::Object(_))) => {
+                MetadataValue::Other(val)
+            }
+            _ => MetadataValue::String(v.to_string()),
+        },
+        _ => MetadataValue::String(v.to_string()),
+    }
 }
 
 fn is_unshredded_variant_arrow_type(data_type: &ArrowDataType) -> bool {
@@ -274,12 +364,18 @@ impl TryFrom<&ArrowDataType> for DataType {
             // Any timezone-aware timestamp maps to Delta TIMESTAMP regardless of the timezone
             // label — the session/display timezone does not affect the logical type.
             ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(_)) => Ok(DataType::TIMESTAMP),
-            ArrowDataType::Struct(fields) => DataType::try_struct_type_from_results(
-                fields
-                    .iter()
-                    .map(|field| StructField::try_from(field.as_ref())),
-            )
-            .map_err(|e| ArrowError::from_external_error(Box::new(e))),
+            ArrowDataType::Struct(fields) => {
+                if is_marked_variant_storage_type(arrow_datatype) {
+                    Ok(DataType::unshredded_variant())
+                } else {
+                    DataType::try_struct_type_from_results(
+                        fields
+                            .iter()
+                            .map(|field| StructField::try_from(field.as_ref())),
+                    )
+                    .map_err(|e| ArrowError::from_external_error(Box::new(e)))
+                }
+            }
             ArrowDataType::List(field)
             | ArrowDataType::ListView(field)
             | ArrowDataType::LargeList(field)
@@ -329,7 +425,7 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::Literal;
-    use sail_common_datafusion::variant::is_variant_storage_field;
+    use sail_common_datafusion::variant::is_marked_variant_storage_type;
 
     use super::*;
 
@@ -520,5 +616,76 @@ mod tests {
                 "expected error for {arrow_type}"
             );
         }
+    }
+
+    #[test]
+    fn test_arrow_field_flattens_spark_metadata_json() -> Result<(), ArrowError> {
+        let empty_meta_field = ArrowField::new("extra", ArrowDataType::Utf8, true).with_metadata(
+            HashMap::from([(SPARK_METADATA_JSON_KEY.to_string(), "{}".to_string())]),
+        );
+        let delta_field = StructField::try_from(&empty_meta_field)?;
+        assert!(delta_field.metadata().is_empty());
+
+        let rich_meta_field =
+            ArrowField::new("v", ArrowDataType::Utf8, true).with_metadata(HashMap::from([
+                (
+                    SPARK_METADATA_JSON_KEY.to_string(),
+                    r#"{"comment":"note","num":7,"flag":true}"#.to_string(),
+                ),
+                (SAIL_SPARK_UDT_METADATA_KEY.to_string(), "udt".to_string()),
+                (
+                    SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                    "interval".to_string(),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName
+                        .as_ref()
+                        .to_string(),
+                    "col-1".to_string(),
+                ),
+            ]));
+        let delta_field = StructField::try_from(&rich_meta_field)?;
+        assert!(!delta_field.metadata().contains_key(SPARK_METADATA_JSON_KEY));
+        assert_eq!(
+            delta_field.metadata().get(SAIL_SPARK_UDT_METADATA_KEY),
+            Some(&MetadataValue::String("udt".to_string()))
+        );
+        assert_eq!(
+            delta_field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY),
+            Some(&MetadataValue::String("interval".to_string()))
+        );
+        assert_eq!(
+            delta_field.metadata().get("comment"),
+            Some(&MetadataValue::String("note".to_string()))
+        );
+        assert_eq!(
+            delta_field.metadata().get("num"),
+            Some(&MetadataValue::Number(7))
+        );
+        assert_eq!(
+            delta_field.metadata().get("flag"),
+            Some(&MetadataValue::Boolean(true))
+        );
+        assert_eq!(
+            delta_field
+                .metadata()
+                .get(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()),
+            Some(&MetadataValue::String("col-1".to_string()))
+        );
+
+        // Round-trip back to Arrow reconstructs SPARK::metadata::json for user metadata
+        // while excluding internal Delta column-mapping keys.
+        let roundtrip_arrow = ArrowField::try_from(&delta_field)?;
+        let spark_json = roundtrip_arrow
+            .metadata()
+            .get(SPARK_METADATA_JSON_KEY)
+            .ok_or_else(|| ArrowError::SchemaError("missing SPARK::metadata::json".to_string()))?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(spark_json).map_err(|e| ArrowError::JsonError(e.to_string()))?;
+        assert_eq!(
+            parsed,
+            serde_json::json!({"comment": "note", "num": 7, "flag": true})
+        );
+        Ok(())
     }
 }

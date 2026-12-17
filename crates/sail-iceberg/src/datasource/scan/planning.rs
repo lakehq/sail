@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! File selection shared by logical metadata evaluation and physical scans.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use datafusion::catalog::Session;
-use datafusion::common::Result;
+use datafusion::common::{DataFusionError, Result, plan_datafusion_err};
 use datafusion::logical_expr::Expr;
+use futures::{StreamExt, TryStreamExt, stream};
 use url::Url;
 
 use super::IcebergScan;
@@ -13,9 +14,12 @@ use crate::datasource::predicate::Predicate;
 use crate::datasource::pruning::{
     prune_data_files_by_partition_values, prune_manifests_by_partition_summaries,
 };
-use crate::io::{StoreContext, load_manifest as io_load_manifest, load_snapshot_manifest_list};
+use crate::io::{StoreContext, load_manifest_cached, load_snapshot_manifest_list};
 use crate::spec::delete_index::{DeleteFileIndex, MatchedDeletes};
-use crate::spec::{DataFile, ManifestContentType, ManifestList, ManifestStatus, PartitionSpec};
+use crate::spec::snapshots::Operation;
+use crate::spec::{
+    DataFile, ManifestContentType, ManifestList, ManifestStatus, PartitionSpec, TableMetadata,
+};
 use crate::utils::get_object_store_from_session;
 
 /// A live data file loaded from a manifest.
@@ -61,6 +65,40 @@ impl IcebergScanPlan {
 }
 
 impl IcebergScan {
+    pub(crate) fn with_incremental_appends(
+        mut self,
+        start: i64,
+        metadata: &TableMetadata,
+    ) -> Result<Self> {
+        let mut snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| plan_datafusion_err!("Missing end snapshot"))?;
+        let end = snapshot.snapshot_id();
+        let mut by_id: HashMap<_, _> = metadata
+            .snapshots
+            .iter()
+            .map(|s| (s.snapshot_id(), s))
+            .collect();
+        let mut appends = BTreeMap::new();
+        loop {
+            if snapshot.summary().operation == Operation::Append {
+                appends.insert(snapshot.snapshot_id(), snapshot.clone());
+            }
+            // An exclusive boundary can be an expired parent of a retained snapshot.
+            if snapshot.parent_snapshot_id() == Some(start) {
+                break;
+            }
+            snapshot = snapshot.parent_snapshot_id()
+                .and_then(|parent| by_id.remove(&parent))
+                .ok_or_else(|| plan_datafusion_err!(
+                    "Starting snapshot (exclusive) {start} is not a parent ancestor of end snapshot {end}"
+                ))?;
+        }
+        self.append_snapshots = Some(appends.into());
+        Ok(self)
+    }
+
     pub(crate) async fn plan_files(
         &self,
         session: &dyn Session,
@@ -78,12 +116,58 @@ impl IcebergScan {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))?;
         let store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(store, &table_url)?;
-        let manifests = self.load_manifest_list(&store_ctx).await?;
+        let store_ctx =
+            StoreContext::new(store, &table_url)?.with_session_cache(session, &table_url);
+        let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
+        let manifests = if let Some(appends) = &self.append_snapshots {
+            // An earlier append may no longer be live at the end of the interval.
+            let store = &store_ctx;
+            let mut lists = stream::iter(appends.values().cloned())
+                .map(|snapshot| async move { load_snapshot_manifest_list(store, &snapshot).await })
+                .buffered(concurrency.max(1));
+            let mut paths = HashSet::new();
+            let mut manifests = Vec::new();
+            while let Some(list) = lists.try_next().await? {
+                manifests.extend(list.into_entries().into_iter().filter(|manifest| {
+                    manifest.content == ManifestContentType::Data
+                        && appends.contains_key(&manifest.added_snapshot_id)
+                        && paths.insert(manifest.manifest_path.clone())
+                }));
+            }
+            ManifestList::new(manifests)
+        } else {
+            self.load_manifest_list(&store_ctx).await?
+        };
         let (pruning_filters, _) = self.separate_filters(filters);
-        let mut files = self
-            .load_data_files_with_seq(&pruning_filters, &store_ctx, &manifests)
-            .await?;
+        let data_manifests = self.prune_data_manifests(&manifests, &pruning_filters);
+        if data_manifests.is_empty() {
+            return Ok(planned);
+        }
+        let has_delete_manifests = manifests
+            .entries()
+            .iter()
+            .any(|manifest| manifest.content == ManifestContentType::Deletes);
+        let (mut files, deletes) = if has_delete_manifests {
+            tokio::try_join!(
+                self.load_data_files_from_manifests(
+                    &pruning_filters,
+                    &store_ctx,
+                    data_manifests,
+                    concurrency
+                ),
+                self.build_delete_file_index(&store_ctx, &manifests, concurrency),
+            )?
+        } else {
+            let files = self
+                .load_data_files_from_manifests(
+                    &pruning_filters,
+                    &store_ctx,
+                    data_manifests,
+                    concurrency,
+                )
+                .await?;
+            (files, DeleteFileIndex::new())
+        };
         if let Some(predicate) = &self.candidate_file_predicate {
             files = crate::datasource::copy_on_write::select_copy_on_write_files(
                 predicate,
@@ -93,13 +177,7 @@ impl IcebergScan {
             )
             .candidates;
         }
-        let file_limit = limit.filter(|_| {
-            filters.is_empty()
-                && !manifests
-                    .entries()
-                    .iter()
-                    .any(|manifest| manifest.content == ManifestContentType::Deletes)
-        });
+        let file_limit = limit.filter(|_| filters.is_empty() && !has_delete_manifests);
         if let Some(limit) = file_limit {
             let mut rows = 0u64;
             files.retain(|file| {
@@ -111,7 +189,6 @@ impl IcebergScan {
         if files.is_empty() {
             return Ok(planned);
         }
-        let deletes = self.build_delete_file_index(&store_ctx, &manifests).await?;
         planned.tasks = files
             .into_iter()
             .map(|file| {
@@ -159,14 +236,11 @@ impl IcebergScan {
         load_snapshot_manifest_list(store_ctx, snapshot).await
     }
 
-    /// Load live data files from manifests, preserving per-file data sequence numbers and the
-    /// IDs of the snapshots that added them.
-    pub(super) async fn load_data_files_with_seq(
+    fn prune_data_manifests(
         &self,
-        filters: &[Expr],
-        store_ctx: &StoreContext,
         manifest_list: &ManifestList,
-    ) -> Result<Vec<ManifestDataFile>> {
+        filters: &[Expr],
+    ) -> Vec<crate::spec::ManifestFile> {
         let spec_map: HashMap<i32, PartitionSpec> = self
             .partition_specs
             .iter()
@@ -176,23 +250,56 @@ impl IcebergScan {
             .candidate_file_predicate
             .as_ref()
             .map(|predicate| vec![predicate.clone()]);
-        let manifest_files = prune_manifests_by_partition_summaries(
+        prune_manifests_by_partition_summaries(
             manifest_list,
             &self.schema,
             &spec_map,
             candidate_filters.as_deref().unwrap_or(filters),
-        );
+        )
+        .into_iter()
+        .filter(|mf| mf.content == ManifestContentType::Data)
+        .cloned()
+        .collect()
+    }
+
+    /// Load live data files from manifests, preserving per-file data sequence numbers and the
+    /// IDs of the snapshots that added them.
+    pub(crate) async fn load_data_files_with_seq(
+        &self,
+        filters: &[Expr],
+        store_ctx: &StoreContext,
+        manifest_list: &ManifestList,
+        concurrency: usize,
+    ) -> Result<Vec<ManifestDataFile>> {
+        let data_manifests = self.prune_data_manifests(manifest_list, filters);
+        self.load_data_files_from_manifests(filters, store_ctx, data_manifests, concurrency)
+            .await
+    }
+
+    async fn load_data_files_from_manifests(
+        &self,
+        filters: &[Expr],
+        store_ctx: &StoreContext,
+        data_manifests: Vec<crate::spec::ManifestFile>,
+        concurrency: usize,
+    ) -> Result<Vec<ManifestDataFile>> {
+        let spec_map: HashMap<i32, PartitionSpec> = self
+            .partition_specs
+            .iter()
+            .map(|s| (s.spec_id(), s.clone()))
+            .collect();
+
+        let mut manifest_stream = stream::iter(data_manifests)
+            .map(|manifest_file| async move {
+                let manifest_path_str = manifest_file.manifest_path.as_str();
+                log::trace!("Loading manifest: {}", manifest_path_str);
+                let manifest = load_manifest_cached(store_ctx, manifest_path_str).await?;
+                Ok::<_, DataFusionError>((manifest_file, manifest))
+            })
+            .buffered(concurrency.max(1));
 
         let mut out: Vec<ManifestDataFile> = Vec::new();
-        for manifest_file in manifest_files {
-            if manifest_file.content != ManifestContentType::Data {
-                continue;
-            }
-
-            let manifest_path_str = manifest_file.manifest_path.as_str();
-            log::trace!("Loading manifest: {}", manifest_path_str);
-            let manifest = io_load_manifest(store_ctx, manifest_path_str).await?;
-
+        while let Some((manifest_file, manifest)) = manifest_stream.try_next().await? {
             let partition_spec_id = manifest_file.partition_spec_id;
             let parent_seq = manifest_file.sequence_number;
             let mut inherited_next_row_id = manifest_file.first_row_id;
@@ -222,10 +329,18 @@ impl IcebergScan {
                         })?;
                     }
                 }
+                let added_snapshot_id =
+                    entry.snapshot_id.unwrap_or(manifest_file.added_snapshot_id);
+                if let Some(appends) = &self.append_snapshots
+                    && (entry.status != ManifestStatus::Added
+                        || !appends.contains_key(&added_snapshot_id))
+                {
+                    continue;
+                }
                 live_files.push(ManifestDataFile {
                     data_file: df,
                     data_sequence_number: entry.sequence_number.unwrap_or(parent_seq),
-                    added_snapshot_id: entry.snapshot_id.unwrap_or(manifest_file.added_snapshot_id),
+                    added_snapshot_id,
                 });
             }
 
@@ -277,16 +392,18 @@ impl IcebergScan {
         Ok(out)
     }
 
-    pub(super) async fn build_delete_file_index(
+    pub(crate) async fn build_delete_file_index(
         &self,
         store_ctx: &StoreContext,
         manifest_list: &ManifestList,
+        concurrency: usize,
     ) -> Result<DeleteFileIndex> {
         crate::io::load_delete_file_index(
             &self.partition_specs,
             self.format_version,
             store_ctx,
             manifest_list,
+            concurrency,
         )
         .await
     }

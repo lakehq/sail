@@ -22,6 +22,7 @@ pub(crate) mod write_context;
 pub(crate) mod write_location;
 mod writer_exec;
 mod writer_options;
+mod zorder_expr;
 
 pub use commit::commit_exec::IcebergCommitExec;
 pub use delete_apply_exec::IcebergDeleteApplyExec;
@@ -42,5 +43,6 @@ pub use write_context::{
 };
 pub use writer_exec::IcebergWriterExec;
 pub use writer_options::IcebergWriterExecOptions;
+pub use zorder_expr::IcebergZOrderExpr;
 
 pub use crate::row_lineage::RowLineage;

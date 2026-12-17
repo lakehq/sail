@@ -338,6 +338,10 @@ pub enum CommandNode {
         table: ObjectName,
         property: Option<String>,
     },
+    ShowCreateTable {
+        table: ObjectName,
+        as_serde: bool,
+    },
     ShowTables {
         database: Option<ObjectName>,
         pattern: Option<String>,
@@ -390,11 +394,23 @@ pub enum CommandNode {
         #[serde(flatten)]
         definition: TableDefinition,
     },
-    CloneTable {
+    CreateTableLike {
         table: ObjectName,
         source: ObjectName,
         #[serde(flatten)]
         definition: TableDefinition,
+    },
+    CloneTable {
+        table: ObjectName,
+        source: ObjectName,
+        temporal: Option<Box<TableTemporal>>,
+        #[serde(flatten)]
+        definition: TableDefinition,
+    },
+    ConvertToDelta {
+        table: ObjectName,
+        collect_stats: bool,
+        partition_by: Vec<TableColumnDefinition>,
     },
     CreateTableAsSelect {
         table: ObjectName,
@@ -463,6 +479,7 @@ pub enum CommandNode {
     },
     TruncateTable {
         table: ObjectName,
+        partition: Vec<(Identifier, Option<Expr>)>,
     },
     CreateView {
         view: ObjectName,
@@ -951,7 +968,7 @@ pub struct TableDefinition {
     pub partition_by: Vec<PartitionColumn>,
     pub sort_by: Vec<SortOrder>,
     pub bucket_by: Option<SaveBucketBy>,
-    pub cluster_by: Vec<ObjectName>,
+    pub cluster_by: Option<Vec<ObjectName>>,
     pub mode: CreateTableMode,
     pub options: Vec<(String, String)>,
     pub properties: Vec<(String, String)>,
@@ -1112,7 +1129,7 @@ pub struct SaveBucketBy {
     pub num_buckets: usize,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SaveMode {
     Append,
@@ -1182,6 +1199,15 @@ pub enum InsertMode {
     },
     Replace {
         condition: Box<ExprWithSource>,
+    },
+    ReplaceOn {
+        condition: Box<ExprWithSource>,
+        target_alias: Option<Identifier>,
+        by_name: bool,
+    },
+    ReplaceUsing {
+        columns: Vec<Identifier>,
+        by_name: bool,
     },
 }
 
@@ -1463,6 +1489,9 @@ pub enum AlterTableOperation {
     AddCheckConstraint {
         name: Identifier,
         expression: ExprWithSource,
+    },
+    ClusterBy {
+        columns: Vec<ObjectName>,
     },
     // TODO: add all the alter table operations
 }

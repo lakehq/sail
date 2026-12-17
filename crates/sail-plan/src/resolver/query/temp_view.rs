@@ -14,7 +14,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::datasource::source_as_provider;
 use datafusion_common::tree_node::Transformed;
@@ -27,11 +26,11 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
 use sail_catalog::utils::{quote_name_if_needed, split_fqn_table};
-use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_common_datafusion::catalog::{TableKind, TableStatus};
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakerelation::LakeRelationResolution;
+use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
 use sail_common_datafusion::rename::table_provider::RenameTableProvider;
 use sail_common_datafusion::variant::VARIANT_METADATA_MARKER_KEY;
 use sail_function::scalar::r#struct::struct_rename::{
@@ -43,15 +42,6 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::{CatalogTableLookup, PlanResolverState, ViewDefinitionReads, arc_id};
 use crate::shared_cte::{transform_cte_definitions_up, visit_scans};
-
-/// The logical metadata keys that distinguish distinct logical types sharing an Arrow type.
-const LOGICAL_TYPE_METADATA_KEYS: [&str; 5] = [
-    SAIL_SPARK_INTERVAL_METADATA_KEY,
-    SAIL_SPARK_UDT_METADATA_KEY,
-    EXTENSION_TYPE_NAME_KEY,
-    EXTENSION_TYPE_METADATA_KEY,
-    VARIANT_METADATA_MARKER_KEY,
-];
 
 /// What a live table scan inside a temporary view reads, reloaded on every view read.
 #[derive(Debug)]
@@ -144,6 +134,8 @@ struct ViewTableReference {
     table: SchemaRef,
     /// Column indices in `table` projected by this scan.
     columns: Vec<usize>,
+    /// Hidden fields to request again when reloading the underlying table.
+    metadata: Fields,
     origin: Arc<TableOrigin>,
 }
 
@@ -158,7 +150,10 @@ impl ViewTableReference {
         scan.source.downcast_ref::<Self>()
     }
 
-    fn store(scan: TableScan, origin: &Arc<TableOrigin>) -> datafusion_common::Result<TableScan> {
+    fn store(
+        scan: TableScan,
+        read: &crate::resolver::state::RecordedViewRead,
+    ) -> datafusion_common::Result<TableScan> {
         let schema = scan.source.schema();
         // If duplicate column names were disambiguated via `RenameTableProvider`, capture
         // the underlying table schema for validation while preserving the renamed `schema`.
@@ -178,7 +173,8 @@ impl ViewTableReference {
             schema: projected_schema,
             table: table_schema,
             columns,
-            origin: Arc::clone(origin),
+            origin: Arc::clone(&read.origin),
+            metadata: read.metadata.clone(),
         });
         TableScanBuilder::new(scan.table_name, reference)
             .with_filters(scan.filters)
@@ -347,23 +343,26 @@ impl PlanResolver<'_> {
             LogicalPlan::Union(union) => {
                 if let Some(LogicalPlan::TableScan(first_scan)) =
                     union.inputs.first().map(Arc::as_ref)
-                    && let Some((origin, Some(group_id))) = reads.get(&first_scan.source)
+                    && let Some(read) = reads.get(&first_scan.source)
+                    && let Some(group_id) = read.group_id
                     && union.inputs[1..].iter().all(|input| {
                         matches!(
                             input.as_ref(),
                             LogicalPlan::TableScan(scan)
-                                if matches!(reads.get(&scan.source), Some((_, Some(id))) if id == group_id)
+                                if reads.get(&scan.source).is_some_and(|r| r.group_id == Some(group_id))
                         )
                     })
                 {
-                    let stored = ViewTableReference::store(first_scan.clone(), origin)?;
+                    let stored = ViewTableReference::store(first_scan.clone(), read)?;
                     return Ok(Transformed::yes(LogicalPlan::TableScan(stored)));
                 }
                 Ok(Transformed::no(LogicalPlan::Union(union)))
             }
             LogicalPlan::TableScan(scan) => {
-                if let Some((origin, None)) = reads.get(&scan.source) {
-                    let stored = ViewTableReference::store(scan, origin)?;
+                if let Some(read) = reads.get(&scan.source)
+                    && read.group_id.is_none()
+                {
+                    let stored = ViewTableReference::store(scan, read)?;
                     return Ok(Transformed::yes(LogicalPlan::TableScan(stored)));
                 }
                 Ok(Transformed::no(LogicalPlan::TableScan(scan)))
@@ -412,7 +411,7 @@ impl PlanResolver<'_> {
             let reference = source
                 .downcast_ref::<ViewTableReference>()
                 .ok_or_else(|| PlanError::internal("expected ViewTableReference"))?;
-            let sources = match reference.origin.as_ref() {
+            let mut sources = match reference.origin.as_ref() {
                 TableOrigin::CatalogTable(origin) => {
                     self.reload_catalog_table_origin(origin, view, state)
                         .await?
@@ -421,6 +420,35 @@ impl PlanResolver<'_> {
                     vec![self.create_path_source(origin, true, state).await?]
                 }
             };
+            if !reference.metadata.is_empty() {
+                let format = match reference.origin.as_ref() {
+                    TableOrigin::CatalogTable(origin) => &origin.format,
+                    TableOrigin::LakePath(origin) => &origin.format,
+                };
+                let lake = self
+                    .ctx
+                    .extension::<DataSourceRegistry>()?
+                    .get_lake_source(format)?;
+                for source in &mut sources {
+                    let requested = |root: &str, child: Option<&str>| {
+                        reference.metadata.iter().any(|field| {
+                            if field.name() != root {
+                                return false;
+                            }
+                            match (child, field.data_type()) {
+                                (None, _) => true,
+                                (Some(name), DataType::Struct(fields)) => {
+                                    fields.iter().any(|f| f.name() == name)
+                                }
+                                _ => false,
+                            }
+                        })
+                    };
+                    if let Some(scan) = lake.with_metadata_columns(source.as_ref(), &requested)? {
+                        *source = scan.source;
+                    }
+                }
+            }
             let current_schema = sources
                 .first()
                 .ok_or_else(|| PlanError::internal("no table sources returned for view"))?
@@ -456,7 +484,12 @@ impl PlanResolver<'_> {
                 };
                 let group_id = (bound_sources.len() > 1).then(|| reads.next_group_id());
                 for bound in &bound_sources {
-                    reads.record_table_origin(bound, Arc::clone(&effective_origin), group_id);
+                    reads.record_table_origin(
+                        bound,
+                        Arc::clone(&effective_origin),
+                        group_id,
+                        reference.metadata.clone(),
+                    );
                 }
             }
             bound_data.insert(key, (bound_sources, matched));
@@ -745,7 +778,10 @@ fn validate_logical_metadata(
     path: &[String],
     changes: &mut Vec<String>,
 ) {
-    for key in LOGICAL_TYPE_METADATA_KEYS {
+    for key in TYPE_METADATA_KEYS
+        .into_iter()
+        .chain(std::iter::once(VARIANT_METADATA_MARKER_KEY))
+    {
         if stored.metadata().get(key) != current.metadata().get(key) {
             changes.push(format!(
                 "{} logical type metadata ({key}) has changed",
@@ -1038,6 +1074,7 @@ fn quote_names<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
     use arrow_schema::{IntervalUnit, TimeUnit, UnionFields, UnionMode};
     use sail_common::spec::SPARK_METADATA_JSON_KEY;
 

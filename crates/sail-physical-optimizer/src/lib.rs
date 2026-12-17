@@ -36,6 +36,7 @@ use crate::partition_sensitive::KeepPartitionSensitiveInputs;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
 pub use crate::statistics::sail_statistics_registry;
+use crate::struct_field_pushdown::PushDownStructFieldAccess;
 use crate::window_topn::WindowTopN;
 use crate::writer_input::ResolveWriterInputs;
 
@@ -54,6 +55,7 @@ mod projection_pushdown;
 mod scan_partitions;
 mod select_semi_join_build_side;
 mod statistics;
+mod struct_field_pushdown;
 mod window_topn;
 mod writer_input;
 
@@ -90,6 +92,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(scan_partitions::OptimizeScanPartitions));
     rules.push(Arc::new(CombinePartialFinalAggregate::new()));
     rules.push(Arc::new(OptimizeAggregateOrder::new()));
+    rules.push(Arc::new(PushDownStructFieldAccess));
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(OutputRequirements::new_remove_mode()));
     rules.push(Arc::new(TopKAggregation::new()));

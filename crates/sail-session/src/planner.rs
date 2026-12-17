@@ -769,7 +769,10 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
             Arc::new(StreamCollectorExec::try_new(input.clone())?)
         } else if let Some(node) = node.as_any().downcast_ref::<CatalogCommandNode>() {
             let schema = node.schema().inner().clone();
-            Arc::new(CatalogCommandExec::new(node.command().clone(), schema))
+            Arc::new(
+                CatalogCommandExec::new(node.command().clone(), schema)
+                    .with_reservation(node.reservation().cloned()),
+            )
         } else if let Some(node) = node.as_any().downcast_ref::<LakeProcedureNode>() {
             let [input] = physical_inputs else {
                 return internal_err!("LakeProcedure requires exactly one physical input");
@@ -782,7 +785,8 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 node.call().clone(),
                 input.clone(),
                 node.root_placement(),
-            )?;
+            )?
+            .with_reservation(node.reservation().cloned());
             Arc::new(procedure)
         } else if let Some(node) = node.as_any().downcast_ref::<AccessCleanupNode>() {
             let [input] = physical_inputs else {

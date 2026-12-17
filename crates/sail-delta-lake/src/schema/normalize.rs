@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use sail_common::spec::SPARK_METADATA_JSON_KEY;
 use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
 
 use crate::schema::mapping::is_column_mapping_metadata_key;
@@ -79,9 +80,28 @@ fn strip_column_mapping_field(field: &Field) -> Field {
         field.clone()
     };
     let mut metadata = stripped_field.metadata().clone();
+    let mut changed = false;
     let previous_len = metadata.len();
     metadata.retain(|key, _| !is_column_mapping_metadata_key(key));
     if metadata.len() != previous_len {
+        changed = true;
+    }
+    if let Some(spark_json) = metadata.get(SPARK_METADATA_JSON_KEY)
+        && let Ok(serde_json::Value::Object(mut obj)) =
+            serde_json::from_str::<serde_json::Value>(spark_json)
+    {
+        let obj_len = obj.len();
+        obj.retain(|key, _| !is_column_mapping_metadata_key(key));
+        if obj.len() != obj_len {
+            changed = true;
+            if obj.is_empty() {
+                metadata.remove(SPARK_METADATA_JSON_KEY);
+            } else if let Ok(serialized) = serde_json::to_string(&serde_json::Value::Object(obj)) {
+                metadata.insert(SPARK_METADATA_JSON_KEY.to_string(), serialized);
+            }
+        }
+    }
+    if changed {
         stripped_field = stripped_field.with_metadata(metadata);
     }
     stripped_field
@@ -135,4 +155,67 @@ fn strip_sail_write_metadata(mut field: Field) -> Field {
         field = field.with_metadata(metadata);
     }
     field
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use sail_common::spec::SPARK_METADATA_JSON_KEY;
+
+    use super::strip_column_mapping_metadata;
+    use crate::spec::{ColumnMetadataKey, MetadataValue, StructField};
+
+    #[test]
+    fn strip_column_mapping_metadata_removes_nested_spark_json_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let field = Field::new("v", DataType::Utf8, true).with_metadata(HashMap::from([(
+            SPARK_METADATA_JSON_KEY.to_string(),
+            serde_json::json!({
+                "delta.columnMapping.id": 1,
+                "delta.columnMapping.physicalName": "col-abc",
+                "comment": "keep me"
+            })
+            .to_string(),
+        )]));
+        let schema = Arc::new(Schema::new(vec![field]));
+        let stripped = strip_column_mapping_metadata(&schema);
+        let delta_field = StructField::try_from(stripped.field(0))?;
+        assert!(
+            !delta_field
+                .metadata()
+                .contains_key(ColumnMetadataKey::ColumnMappingId.as_ref())
+        );
+        assert!(
+            !delta_field
+                .metadata()
+                .contains_key(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
+        );
+        assert_eq!(
+            delta_field.metadata().get("comment"),
+            Some(&MetadataValue::String("keep me".to_string()))
+        );
+
+        // When only mapping keys were inside SPARK::metadata::json, remove the wrapper key entirely.
+        let only_mapping =
+            Field::new("id", DataType::Int64, true).with_metadata(HashMap::from([(
+                SPARK_METADATA_JSON_KEY.to_string(),
+                serde_json::json!({
+                    "delta.columnMapping.id": 2,
+                    "delta.columnMapping.physicalName": "col-id"
+                })
+                .to_string(),
+            )]));
+        let stripped_only =
+            strip_column_mapping_metadata(&Arc::new(Schema::new(vec![only_mapping])));
+        assert!(
+            !stripped_only
+                .field(0)
+                .metadata()
+                .contains_key(SPARK_METADATA_JSON_KEY)
+        );
+        Ok(())
+    }
 }

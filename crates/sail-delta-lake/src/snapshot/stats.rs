@@ -23,7 +23,8 @@ use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 
 use super::DeltaSnapshot;
 use crate::datasource::pruning::{
-    arrow_type_contains_timestamp, widen_timestamp_max_scalar, widen_timestamp_max_stat,
+    arrow_type_contains_timestamp, canonicalize_float_nan_array, canonicalize_float_stat_array,
+    widen_timestamp_max_scalar, widen_timestamp_max_stat,
 };
 use crate::schema::arrow_field_physical_name;
 use crate::spec::fields::{
@@ -313,7 +314,8 @@ impl<'a> SnapshotPruningStats<'a> {
             contributing_files.push(true);
         }
 
-        exact_bounds_for_files(array, BooleanArray::from(contributing_files), fun_type)
+        let canonical = canonicalize_float_nan_array(Arc::clone(array));
+        exact_bounds_for_files(&canonical, BooleanArray::from(contributing_files), fun_type)
     }
 
     fn partition_null_count(&self, physical_name: &str) -> Precision<usize> {
@@ -367,7 +369,8 @@ impl<'a> SnapshotPruningStats<'a> {
         }
         let live_files =
             BooleanArray::from_iter(file_rows.iter().map(|counts| Some(counts.logical > 0)));
-        exact_bounds_for_files(values, live_files, fun_type)
+        let canonical = canonicalize_float_nan_array(Arc::clone(values));
+        exact_bounds_for_files(&canonical, live_files, fun_type)
     }
 
     fn num_records(&self) -> Precision<usize> {
@@ -463,7 +466,12 @@ impl<'a> SnapshotPruningStats<'a> {
         }
         // TODO: Pruning still uses the float maximum, which leaves out NaN.
         if !is_partition && data_type.is_floating() {
-            (min_value, max_value) = float_file_statistics_bounds(min_value, max_value, None);
+            let non_null_count = match (self.num_records(), &null_count) {
+                (Precision::Exact(rows), Precision::Exact(nulls)) => rows.checked_sub(*nulls),
+                _ => None,
+            };
+            (min_value, max_value) =
+                float_file_statistics_bounds(min_value, max_value, non_null_count);
         }
         let contains_timestamp = arrow_type_contains_timestamp(&data_type);
         if !is_partition && contains_timestamp {
@@ -531,10 +539,19 @@ impl<'a> SnapshotPruningStats<'a> {
                         return None;
                     }
                 };
-            return partition_values.column_by_name(physical_name).cloned();
+            return partition_values
+                .column_by_name(physical_name)
+                .cloned()
+                .map(canonicalize_float_stat_array);
         }
 
-        nested_stats_column(self.stats, stats_field, &[physical_name.to_string()]).cloned()
+        let col =
+            nested_stats_column(self.stats, stats_field, &[physical_name.to_string()]).cloned()?;
+        if stats_field == STATS_FIELD_MIN_VALUES || stats_field == STATS_FIELD_MAX_VALUES {
+            Some(canonicalize_float_stat_array(col))
+        } else {
+            Some(col)
+        }
     }
 }
 

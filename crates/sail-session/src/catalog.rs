@@ -213,13 +213,14 @@ pub fn create_catalog_manager(
                     catalog_id,
                     region,
                     endpoint_url,
-                    vended_credentials: _,
+                    vended_credentials,
                     cache,
                 } => {
                     let config = GlueCatalogConfig {
                         catalog_id: catalog_id.clone(),
                         region: region.clone(),
                         endpoint_url: endpoint_url.clone(),
+                        vended_credentials: *vended_credentials,
                     };
                     wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
                         Ok(GlueCatalogProvider::new(name.to_string(), config))

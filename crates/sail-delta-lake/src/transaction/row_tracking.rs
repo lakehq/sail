@@ -203,18 +203,30 @@ pub(super) fn assign_row_tracking(
     }
 
     if enabled {
-        // Rows that an operation copies to a new file get fresh row IDs, since the
-        // materialized row tracking columns are not written. A partial overwrite
-        // (such as `replaceWhere`) may copy the rows of the removed files that do not
-        // match the predicate. Operations that drop all old rows without copying
-        // (such as `REPLACE TABLE` and full/dynamic overwrites) preserve row tracking.
+        // DML materializes the existing IDs of surviving rows, even when
+        // the containing file receives a fresh range of default IDs.
         let copies_rows = adds_new_rows
             && actions
                 .iter()
                 .any(|action| matches!(action, CommitAction::Remove(_)))
             && !(operation.is_table_replace()
                 || operation.is_unconditional_overwrite()
-                || matches!(operation, DeltaOperation::DynamicPartitionOverwrite { .. }));
+                || matches!(
+                    operation,
+                    DeltaOperation::DynamicPartitionOverwrite { .. }
+                        | DeltaOperation::Optimize { .. }
+                        | DeltaOperation::Update { .. }
+                        | DeltaOperation::Delete { .. }
+                        | DeltaOperation::Merge { .. }
+                        | DeltaOperation::Write {
+                            overwrite_scope: Some(
+                                crate::spec::WriteOverwriteScope::Partial
+                                    | crate::spec::WriteOverwriteScope::ReplaceUsing { .. }
+                                    | crate::spec::WriteOverwriteScope::ReplaceOn { .. }
+                            ),
+                            ..
+                        }
+                ));
         if let Some(info) = actions.iter_mut().find_map(|action| match action {
             CommitAction::CommitInfo(info) => Some(info),
             _ => None,
@@ -307,10 +319,14 @@ pub(crate) fn validate_row_tracking(
     }
     // The files of an existing table need row IDs before the table can track rows. A table
     // that is replaced, or overwritten as a whole, removes all of its files.
-    let replaces_or_overwrites_table =
-        operation.is_table_replace() || operation.is_unconditional_overwrite();
+    let replaces_or_overwrites_table = operation.is_table_replace()
+        || operation.is_unconditional_overwrite()
+        || matches!(operation, DeltaOperation::Clone { .. });
     if let Some(snapshot) = read_snapshot
         && !replaces_or_overwrites_table
+        // RESTORE can re-enable tracking. validate_untracked_files_removed still
+        // verifies every file that survives the restore has tracking metadata.
+        && !matches!(operation, DeltaOperation::Restore { .. })
         && supported
         && (!supports_row_tracking(snapshot.protocol())
             || (enabled && !row_tracking_enabled(snapshot.metadata().configuration())))
@@ -452,7 +468,37 @@ mod tests {
             2,
             &DeltaOperation::Update { predicate: None },
         )?;
-        assert_eq!(preserved_tag(&actions).as_deref(), Some("false"));
+        assert_eq!(preserved_tag(&actions).as_deref(), Some("true"));
+        Ok(())
+    }
+
+    #[test]
+    fn optimize_marks_row_tracking_as_preserved() -> DeltaResult<()> {
+        let protocol = row_tracking_protocol();
+        let metadata = test_metadata(&[
+            (ENABLE_ROW_TRACKING_KEY, "true"),
+            (MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, "_rid"),
+            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY, "_rcv"),
+        ])?;
+        let mut actions = vec![
+            CommitAction::CommitInfo(CommitInfo::default()),
+            CommitAction::Remove(add_file("old1.parquet", 3).into_remove(0)),
+            CommitAction::Remove(add_file("old2.parquet", 2).into_remove(0)),
+            CommitAction::Add(add_file("compacted.parquet", 5)),
+        ];
+        assign_row_tracking(
+            &mut actions,
+            None,
+            &protocol,
+            &metadata,
+            3,
+            &DeltaOperation::Optimize {
+                predicate: None,
+                z_order_by: vec!["id".to_string()],
+                cluster_by: vec![],
+            },
+        )?;
+        assert_eq!(preserved_tag(&actions).as_deref(), Some("true"));
         Ok(())
     }
 }

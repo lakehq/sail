@@ -1333,13 +1333,16 @@ def test_parquet_sub_additive_arrow_types_sizing_and_readback(spark, tmp_path):
     assert mixed_rgs == [1, 1, 20, 20, 8], mixed_rgs
 
 
-def _non_byte_array_dict_case(case, n):
+def _non_byte_array_dict_case(case):
     # 1. Default settings (`max_row_group_bytes` unset): non-byte-array Dictionary wrappers
     #    stripped by `file_schema` must still slice proportionally without `Offset overflow error`.
+    #    5,000 rows x 500 KiB = 2.5 GiB exceeds `i32::MAX` (2 GiB) if expanded.
     if case == "dict_struct":
+        n = 5_000
         keys_20 = pa.array([i % 20 for i in range(n)], type=pa.int32())
         u_vals = pa.array([f"{i:04d}-" + ("U" * (500 * 1024 - 5)) for i in range(20)], type=pa.string())
         spec = (
+            n,
             pa.table({"d": pa.DictionaryArray.from_arrays(keys_20, pa.StructArray.from_arrays([u_vals], names=["s"]))}),
             {},
             10,
@@ -1347,9 +1350,11 @@ def _non_byte_array_dict_case(case, n):
             lambda v: v["s"].startswith(f"{(n - 1) % 20:04d}-"),
         )
     elif case == "dict_list":
+        n = 5_000
         keys_20 = pa.array([i % 20 for i in range(n)], type=pa.int32())
         list_vals = pa.array([[f"{i:04d}-" + ("L" * (500 * 1024 - 5))] for i in range(20)], type=pa.list_(pa.string()))
         spec = (
+            n,
             pa.table({"d": pa.DictionaryArray.from_arrays(keys_20, list_vals)}),
             {},
             10,
@@ -1357,9 +1362,11 @@ def _non_byte_array_dict_case(case, n):
             lambda v: v[0].startswith(f"{(n - 1) % 20:04d}-"),
         )
     elif case == "dict_map":
+        n = 5_000
         keys_20 = pa.array([i % 20 for i in range(n)], type=pa.int32())
         u_vals = pa.array([f"{i:04d}-" + ("U" * (500 * 1024 - 5)) for i in range(20)], type=pa.string())
         spec = (
+            n,
             pa.table(
                 {
                     "d": pa.DictionaryArray.from_arrays(
@@ -1378,9 +1385,11 @@ def _non_byte_array_dict_case(case, n):
             lambda v: v[0][1].startswith(f"{(n - 1) % 20:04d}-"),
         )
     elif case == "dict_fsl":
+        n = 5_000
         keys_20 = pa.array([i % 20 for i in range(n)], type=pa.int32())
         fsl_inner = pa.array([f"{i:04d}-" + ("F" * (250 * 1024 - 5)) for i in range(40)], type=pa.string())
         spec = (
+            n,
             pa.table({"d": pa.DictionaryArray.from_arrays(keys_20, pa.FixedSizeListArray.from_arrays(fsl_inner, 2))}),
             {},
             10,
@@ -1390,9 +1399,11 @@ def _non_byte_array_dict_case(case, n):
     # 2. Explicit `max_row_group_bytes = 2 MiB`: top-level and nested stripped
     #    `Dictionary(Int32, FixedSizeBinary)` must not shatter into tiny row groups.
     elif case == "dict_fsb_1m":
+        n = 2_000
         fsb_1m_vals = pa.array([bytes([65 + i]) * (1024 * 1024) for i in range(10)], type=pa.binary(1024 * 1024))
         d_fsb_1m = pa.DictionaryArray.from_arrays(pa.array([i % 10 for i in range(n)], type=pa.int32()), fsb_1m_vals)
         spec = (
+            n,
             pa.table({"d": d_fsb_1m}),
             {"compression": "lz4_raw", "max_row_group_bytes": str(2 * 1024 * 1024)},
             100,
@@ -1400,12 +1411,14 @@ def _non_byte_array_dict_case(case, n):
             lambda v: v == bytes([65 + (n - 1) % 10]) * (1024 * 1024),
         )
     elif case == "struct_dict_fsb_200k":
+        n = 2_000
         fsb_200k_vals = pa.array([bytes([65 + (i % 26)]) * (200 * 1024) for i in range(50)], type=pa.binary(200 * 1024))
         d_fsb_200k = pa.DictionaryArray.from_arrays(
             pa.array([i % 50 for i in range(n)], type=pa.int32()), fsb_200k_vals
         )
         struct_dict_fsb = pa.StructArray.from_arrays([d_fsb_200k], names=["inner"])
         spec = (
+            n,
             pa.table({"d": struct_dict_fsb}),
             {"compression": "lz4_raw", "max_row_group_bytes": str(2 * 1024 * 1024)},
             100,
@@ -1418,14 +1431,14 @@ def _non_byte_array_dict_case(case, n):
     return spec
 
 
+@pytest.mark.timeout(120)
 @pytest.mark.skipif(is_jvm_spark(), reason="Arrow IPC non-byte-array Dictionary source is specific to Sail")
 @pytest.mark.parametrize(
     "case",
     ["dict_struct", "dict_list", "dict_map", "dict_fsl", "dict_fsb_1m", "struct_dict_fsb_200k"],
 )
 def test_parquet_non_byte_array_dictionary_sizing_and_readback(spark, tmp_path, case):
-    n = 10_000
-    tbl, options, max_rgs, check_first, check_last = _non_byte_array_dict_case(case, n)
+    n, tbl, options, max_rgs, check_first, check_last = _non_byte_array_dict_case(case)
 
     src = tmp_path / f"src_{case}"
     src.mkdir()

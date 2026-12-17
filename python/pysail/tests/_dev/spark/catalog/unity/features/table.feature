@@ -403,3 +403,114 @@ Feature: Unity Catalog table operations
       """
     Then query result
       | database | tableName | isTemporary |
+
+  Scenario: External Delta table reads and VERSION AS OF use authoritative Delta log after schema evolution
+    Given Unity Catalog Delta REST API is available
+    Given statement template
+      """
+      CREATE TABLE unity_table_test.ext_evolve_t (
+        id INT COMMENT 'pk'
+      )
+      USING delta
+      LOCATION '{{ storage.file_uri }}/ext_evolve_t'
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.ext_evolve_t VALUES (1)
+      """
+    Given statement
+      """
+      ALTER TABLE unity_table_test.ext_evolve_t ADD COLUMNS (tag STRING COMMENT 'evolved tag')
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.ext_evolve_t VALUES (2, 'v2')
+      """
+    When query
+      """
+      SELECT id, tag FROM unity_table_test.ext_evolve_t ORDER BY id
+      """
+    Then query result ordered
+      | id | tag  |
+      | 1  | NULL |
+      | 2  | v2   |
+    When query
+      """
+      SELECT id FROM unity_table_test.ext_evolve_t VERSION AS OF 1 ORDER BY id
+      """
+    Then query result ordered
+      | id |
+      | 1  |
+    When query
+      """
+      DESCRIBE TABLE unity_table_test.ext_evolve_t
+      """
+    Then query result ordered
+      | col_name | data_type | comment     |
+      | id       | int       | pk          |
+      | tag      | string    | evolved tag |
+
+  Scenario: Registering existing external Delta directory syncs non-trailing partitions, comments, and properties
+    Given Unity Catalog Delta REST API is available
+    Given statement template
+      """
+      CREATE TABLE unity_table_test.ext_reg_seed (
+        p STRING COMMENT 'partition col',
+        id INT COMMENT 'id col'
+      )
+      USING delta
+      PARTITIONED BY (p)
+      COMMENT 'seeded external delta'
+      LOCATION '{{ storage.file_uri }}/ext_reg_shared'
+      TBLPROPERTIES ('custom.seed' = 'from_log', 'custom.override' = 'log_wins')
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.ext_reg_seed VALUES ('east', 10), ('west', 20)
+      """
+    Given statement template
+      """
+      CREATE TABLE unity_table_test.ext_reg_inferred
+      USING delta
+      OPTIONS ('custom.override' = 'from_option', 'custom.opt_only' = 'kept')
+      LOCATION '{{ storage.file_uri }}/ext_reg_shared'
+      """
+    When query
+      """
+      SELECT p, id FROM unity_table_test.ext_reg_inferred ORDER BY id
+      """
+    Then query result ordered
+      | p    | id |
+      | east | 10 |
+      | west | 20 |
+    When query
+      """
+      DESCRIBE TABLE unity_table_test.ext_reg_inferred
+      """
+    Then query result ordered
+      | col_name | data_type | comment       |
+      | p        | string    | partition col |
+      | id       | int       | id col        |
+    When query
+      """
+      DESCRIBE TABLE EXTENDED unity_table_test.ext_reg_inferred
+      """
+    Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.seed=from_log"
+    Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.override=log_wins"
+    Given statement template
+      """
+      CREATE TABLE unity_table_test.ext_reg_explicit (
+        p STRING COMMENT 'partition col',
+        id INT COMMENT 'id col'
+      )
+      USING delta
+      PARTITIONED BY (p)
+      OPTIONS ('custom.override' = 'from_option', 'custom.opt_only' = 'kept')
+      LOCATION '{{ storage.file_uri }}/ext_reg_shared'
+      """
+    When query
+      """
+      DESCRIBE TABLE EXTENDED unity_table_test.ext_reg_explicit
+      """
+    Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.seed=from_log"
+    Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.override=log_wins"

@@ -55,17 +55,43 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::path::{Path, PathPart};
 use object_store::{ObjectMeta, ObjectStore};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::scan::ParquetMetadataFetcher;
 use sail_object_store::{ColdReadRouteToken, RouteReadToken, VendedObjectStores};
 pub use sail_object_store::{RouteCachePolicy, RouteCacheScope};
 use url::Url;
 
 use crate::file_listing_cache::MokaFileListingCache;
+use crate::file_range_cache::{FileRangeCacheKey, MokaFileRangeCache};
 
 /// Session or task context used to compute cache isolation scopes.
 pub trait CacheScopeContext {
     fn cache_session_id(&self) -> Cow<'_, str>;
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>>;
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        None
+    }
+}
+
+/// Adapter allowing any [`SessionExtensionAccessor`] to participate in cache scoping.
+pub struct SessionExtensionCacheScope<'a, C: SessionExtensionAccessor + ?Sized>(pub &'a C);
+
+impl<C: SessionExtensionAccessor + ?Sized> CacheScopeContext for SessionExtensionCacheScope<'_, C> {
+    fn cache_session_id(&self) -> Cow<'_, str> {
+        Cow::Owned(format!("env:{:p}", Arc::as_ptr(&self.0.runtime_env())))
+    }
+
+    fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
+        self.0
+            .session_config()
+            .get_extension::<VendedObjectStores>()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.0
+            .session_config()
+            .get_extension::<MokaFileRangeCache>()
+    }
 }
 
 impl CacheScopeContext for dyn Session + '_ {
@@ -75,6 +101,10 @@ impl CacheScopeContext for dyn Session + '_ {
 
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         self.config().get_extension::<VendedObjectStores>()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.config().get_extension::<MokaFileRangeCache>()
     }
 }
 
@@ -86,6 +116,10 @@ impl CacheScopeContext for SessionState {
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         self.config().get_extension::<VendedObjectStores>()
     }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.config().get_extension::<MokaFileRangeCache>()
+    }
 }
 
 impl CacheScopeContext for TaskContext {
@@ -95,6 +129,10 @@ impl CacheScopeContext for TaskContext {
 
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         self.session_config().get_extension::<VendedObjectStores>()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        self.session_config().get_extension::<MokaFileRangeCache>()
     }
 }
 
@@ -106,6 +144,10 @@ impl<T: CacheScopeContext + ?Sized> CacheScopeContext for &T {
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         (**self).vended_object_stores()
     }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        (**self).file_range_cache()
+    }
 }
 
 impl<T: CacheScopeContext + ?Sized> CacheScopeContext for Arc<T> {
@@ -115,6 +157,10 @@ impl<T: CacheScopeContext + ?Sized> CacheScopeContext for Arc<T> {
 
     fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
         (**self).vended_object_stores()
+    }
+
+    fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+        (**self).file_range_cache()
     }
 }
 
@@ -283,6 +329,17 @@ pub fn read_route_cache_policy_with_version<C: CacheScopeContext + ?Sized>(
 ) -> (u64, RouteCachePolicy) {
     let vended = ctx.vended_object_stores();
     sample_read_policy(vended.as_deref(), object_store_url, path)
+}
+
+/// Returns `(policy_version, RouteCachePolicy)` for listing `prefix` in the object store at
+/// `object_store_url` in `ctx`, sampling `policy_version()` before `listing_route_cache_policy`.
+pub fn listing_route_cache_policy_with_version<C: CacheScopeContext + ?Sized>(
+    object_store_url: &ObjectStoreUrl,
+    ctx: &C,
+    prefix: &Path,
+) -> (u64, RouteCachePolicy) {
+    let vended = ctx.vended_object_stores();
+    sample_listing_policy(vended.as_deref(), object_store_url, prefix)
 }
 
 /// Returns `(policy_version, RouteCachePolicy, Option<Path>)` for `path` in the object store at
@@ -844,6 +901,32 @@ pub fn vended_table_cache_scope_with_version(
     vended_table_cache_scope_for_stores(vended.as_deref(), table_url)
 }
 
+/// Returns `(policy_version, RouteCachePolicy, Option<Path>)` for a table root URL in `ctx`,
+/// decoding the URL path via [`Path::from_url_path`] and sampling the subtree/listing-aware
+/// vended route policy so descendant route changes cannot reuse stale table-level cache entries.
+pub fn try_scoped_table_path_with_policy<C: CacheScopeContext + ?Sized>(
+    object_store_url: &ObjectStoreUrl,
+    ctx: &C,
+    table_url: &Url,
+) -> (u64, RouteCachePolicy, Option<Path>) {
+    let vended = ctx.vended_object_stores();
+    let (policy_version, policy) =
+        vended_table_cache_scope_for_stores(vended.as_deref(), table_url);
+    // Bypass table-level caching for ephemeral `memory:` stores so global caches can never
+    // reuse entries if a dropped runtime's address or session state is recycled.
+    if table_url.scheme().eq_ignore_ascii_case("memory")
+        || object_store_url.as_str().starts_with("memory://")
+    {
+        return (policy_version, RouteCachePolicy::Bypass, None);
+    }
+    let Ok(decoded_path) = Path::from_url_path(table_url.path()) else {
+        return (policy_version, RouteCachePolicy::Bypass, None);
+    };
+    let scoped = resolve_cache_scope(object_store_url, ctx, &policy)
+        .map(|scope| prefixed(PathPart::from(scope.as_ref()), &decoded_path));
+    (policy_version, policy, scoped)
+}
+
 /// Pre-encoded object-store cache scope shared by Parquet metadata helpers.
 #[derive(Clone)]
 struct FileMetadataScope {
@@ -851,6 +934,10 @@ struct FileMetadataScope {
     /// Single-segment pre-encoded base scope path (avoiding re-percent-encoding on every lookup).
     base_prefix: Path,
     vended: Option<Arc<VendedObjectStores>>,
+    /// When `true`, callers guarantee that data file paths are immutable by protocol
+    /// (e.g. Delta Lake / Iceberg data files) and may be cached on remote object stores
+    /// even when `ObjectMeta` omits `e_tag` and `version`.
+    immutable_files: bool,
 }
 
 impl fmt::Debug for FileMetadataScope {
@@ -859,6 +946,7 @@ impl fmt::Debug for FileMetadataScope {
             .field("object_store_url", &self.object_store_url)
             .field("base_prefix", &self.base_prefix)
             .field("has_vended", &self.vended.is_some())
+            .field("immutable_files", &self.immutable_files)
             .finish()
     }
 }
@@ -871,6 +959,7 @@ impl FileMetadataScope {
             object_store_url: object_store_url.clone(),
             base_prefix,
             vended: ctx.vended_object_stores(),
+            immutable_files: false,
         }
     }
 
@@ -902,6 +991,39 @@ impl FileMetadataScope {
     }
 }
 
+fn is_local_or_memory_store(url: &ObjectStoreUrl) -> bool {
+    let url = url.as_str();
+    url.starts_with("memory://") || url.starts_with("file://")
+}
+
+/// Returns `true` when `object_meta` carries a non-empty `e_tag` or `version` validator
+/// capable of distinguishing same-second, same-size overwrites on remote object stores.
+pub fn has_object_validator(object_meta: &ObjectMeta) -> bool {
+    object_meta.e_tag.as_deref().is_some_and(|s| !s.is_empty())
+        || object_meta
+            .version
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+}
+
+/// Strong validation for cached [`ObjectMeta`] entries: requires matching `size`,
+/// `last_modified`, `e_tag`, and `version`.
+pub fn object_meta_matches_cached(cached: &ObjectMeta, current: &ObjectMeta) -> bool {
+    cached.size == current.size
+        && cached.last_modified == current.last_modified
+        && cached.e_tag == current.e_tag
+        && cached.version == current.version
+}
+
+/// Returns `true` when file metadata or statistics caches should bypass `object_meta`
+/// because a remote object store did not provide a non-empty `e_tag` or `version` validator.
+pub fn should_bypass_unvalidated_remote_cache(
+    url: &ObjectStoreUrl,
+    object_meta: &ObjectMeta,
+) -> bool {
+    !is_local_or_memory_store(url) && !has_object_validator(object_meta)
+}
+
 async fn fetch_scoped_parquet_metadata_inner(
     scope: &FileMetadataScope,
     metadata_cache: &FileMetadataCache,
@@ -911,7 +1033,9 @@ async fn fetch_scoped_parquet_metadata_inner(
     page_index_policy: Option<PageIndexPolicy>,
     decryption_properties: Option<Arc<FileDecryptionProperties>>,
 ) -> Result<Arc<ParquetMetaData>> {
-    let cache_metadata = decryption_properties.is_none();
+    let cache_metadata = decryption_properties.is_none()
+        && (scope.immutable_files
+            || !should_bypass_unvalidated_remote_cache(&scope.object_store_url, object_meta));
     let (pre_version, pre_policy, raw_pre_cold) = scope.sample_read_snapshot(&object_meta.location);
     let pre_scoped_key = if cache_metadata {
         scope.scoped_key_for_policy(&pre_policy, &object_meta.location)
@@ -933,6 +1057,7 @@ async fn fetch_scoped_parquet_metadata_inner(
     if let Some(scoped_key) = pre_scoped_key.as_ref()
         && let Some(cached) = metadata_cache.get(scoped_key)
         && cached.is_valid_for(object_meta)
+        && object_meta_matches_cached(&cached.meta, object_meta)
         && let Some(cached_parquet) = cached
             .file_metadata
             .as_any()
@@ -1039,6 +1164,7 @@ pub struct ScopedParquetFileReaderFactory {
     inner: DefaultParquetFileReaderFactory,
     scope: FileMetadataScope,
     metadata_cache: Arc<FileMetadataCache>,
+    range_cache: Option<Arc<MokaFileRangeCache>>,
 }
 
 impl ScopedParquetFileReaderFactory {
@@ -1050,12 +1176,21 @@ impl ScopedParquetFileReaderFactory {
     ) -> Self {
         let inner = DefaultParquetFileReaderFactory::new(Arc::clone(&store));
         let scope = FileMetadataScope::new(object_store_url, ctx);
+        let range_cache = ctx.file_range_cache();
         Self {
             store,
             inner,
             scope,
             metadata_cache,
+            range_cache,
         }
+    }
+
+    /// Marks the scanned files as protocol-immutable (e.g. Delta Lake or Iceberg data files),
+    /// allowing remote metadata and byte-range caching when `ObjectMeta` omits `e_tag`/`version`.
+    pub fn with_immutable_files(mut self, immutable_files: bool) -> Self {
+        self.scope.immutable_files = immutable_files;
+        self
     }
 }
 
@@ -1081,6 +1216,7 @@ impl ParquetFileReaderFactory for ScopedParquetFileReaderFactory {
             metadata_size_hint,
             scope: self.scope.clone(),
             metadata_cache: Arc::clone(&self.metadata_cache),
+            range_cache: self.range_cache.clone(),
         }))
     }
 }
@@ -1092,18 +1228,158 @@ struct ScopedParquetFileReader {
     metadata_size_hint: Option<usize>,
     scope: FileMetadataScope,
     metadata_cache: Arc<FileMetadataCache>,
+    range_cache: Option<Arc<MokaFileRangeCache>>,
+}
+
+fn should_bypass_range_cache(
+    url: &ObjectStoreUrl,
+    object_meta: &ObjectMeta,
+    immutable_files: bool,
+) -> bool {
+    is_local_or_memory_store(url) || (!immutable_files && !has_object_validator(object_meta))
 }
 
 impl AsyncFileReader for ScopedParquetFileReader {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
-        self.inner.get_bytes(range)
+        async move {
+            let Some(cache) = self.range_cache.as_ref() else {
+                return self.inner.get_bytes(range).await;
+            };
+            if should_bypass_range_cache(
+                &self.scope.object_store_url,
+                &self.object_meta,
+                self.scope.immutable_files,
+            ) {
+                return self.inner.get_bytes(range).await;
+            }
+            let (pre_version, pre_policy, pre_cold) =
+                self.scope.sample_read_snapshot(&self.object_meta.location);
+            let pre_scoped_key = self
+                .scope
+                .scoped_key_for_policy(&pre_policy, &self.object_meta.location);
+            if let Some(scoped_key) = pre_scoped_key.as_ref() {
+                let key = FileRangeCacheKey::new(scoped_key, &self.object_meta, &range);
+                if let Some(bytes) = cache.get(&key) {
+                    return Ok(bytes);
+                }
+            }
+            let bytes = self.inner.get_bytes(range.clone()).await?;
+            if pre_scoped_key.is_some() || pre_cold.is_some() {
+                let (post_version, post_policy, _) =
+                    self.scope.sample_read_snapshot(&self.object_meta.location);
+                if can_cache_after_read_fetch(
+                    pre_version,
+                    &pre_policy,
+                    pre_cold,
+                    post_version,
+                    &post_policy,
+                ) && let Some(scoped_key) = pre_scoped_key.or_else(|| {
+                    self.scope
+                        .scoped_key_for_policy(&post_policy, &self.object_meta.location)
+                }) {
+                    let key = FileRangeCacheKey::new(&scoped_key, &self.object_meta, &range);
+                    cache.insert(key, bytes.clone());
+                }
+            }
+            Ok(bytes)
+        }
+        .boxed()
     }
 
     fn get_byte_ranges(
         &mut self,
         ranges: Vec<Range<u64>>,
     ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
-        self.inner.get_byte_ranges(ranges)
+        async move {
+            let Some(cache) = self.range_cache.as_ref() else {
+                return self.inner.get_byte_ranges(ranges).await;
+            };
+            if ranges.is_empty()
+                || should_bypass_range_cache(
+                    &self.scope.object_store_url,
+                    &self.object_meta,
+                    self.scope.immutable_files,
+                )
+            {
+                return self.inner.get_byte_ranges(ranges).await;
+            }
+            let (pre_version, pre_policy, pre_cold) =
+                self.scope.sample_read_snapshot(&self.object_meta.location);
+            let pre_scoped_key = self
+                .scope
+                .scoped_key_for_policy(&pre_policy, &self.object_meta.location);
+            if pre_scoped_key.is_none() && pre_cold.is_none() {
+                return self.inner.get_byte_ranges(ranges).await;
+            }
+
+            let mut results: Vec<Option<Bytes>> = vec![None; ranges.len()];
+            let mut missing_indices: Vec<usize> = Vec::new();
+            let mut missing_ranges: Vec<Range<u64>> = Vec::new();
+
+            if let Some(scoped_key) = pre_scoped_key.as_ref() {
+                for (idx, range) in ranges.iter().enumerate() {
+                    let key = FileRangeCacheKey::new(scoped_key, &self.object_meta, range);
+                    if let Some(bytes) = cache.get(&key) {
+                        results[idx] = Some(bytes);
+                    } else {
+                        missing_indices.push(idx);
+                        missing_ranges.push(range.clone());
+                    }
+                }
+            } else {
+                for (idx, range) in ranges.iter().enumerate() {
+                    missing_indices.push(idx);
+                    missing_ranges.push(range.clone());
+                }
+            }
+
+            if !missing_ranges.is_empty() {
+                let had_cache_hits = missing_ranges.len() < ranges.len();
+                let fetched = self.inner.get_byte_ranges(missing_ranges.clone()).await?;
+                let (post_version, post_policy, _) =
+                    self.scope.sample_read_snapshot(&self.object_meta.location);
+                let policy_valid = can_cache_after_read_fetch(
+                    pre_version,
+                    &pre_policy,
+                    pre_cold,
+                    post_version,
+                    &post_policy,
+                );
+                if !policy_valid && had_cache_hits {
+                    // The read route changed while fetching missing ranges; discard hits from the
+                    // previous route and refetch the entire batch consistently.
+                    return self.inner.get_byte_ranges(ranges).await;
+                }
+                let cache_scoped_key = if policy_valid {
+                    pre_scoped_key.or_else(|| {
+                        self.scope
+                            .scoped_key_for_policy(&post_policy, &self.object_meta.location)
+                    })
+                } else {
+                    None
+                };
+
+                for ((idx, range), bytes) in
+                    missing_indices.into_iter().zip(missing_ranges).zip(fetched)
+                {
+                    if let Some(scoped_key) = cache_scoped_key.as_ref() {
+                        let key = FileRangeCacheKey::new(scoped_key, &self.object_meta, &range);
+                        cache.insert(key, bytes.clone());
+                    }
+                    results[idx] = Some(bytes);
+                }
+            }
+
+            results
+                .into_iter()
+                .map(|entry| {
+                    entry.ok_or_else(|| {
+                        ParquetError::General("Missing cached byte range entry".to_string())
+                    })
+                })
+                .collect()
+        }
+        .boxed()
     }
 
     fn get_metadata<'a>(
@@ -1155,6 +1431,13 @@ impl ScopedParquetMetadataFetcher {
             scope: FileMetadataScope::new(object_store_url, ctx),
             metadata_cache,
         }
+    }
+
+    /// Marks the scanned files as protocol-immutable (e.g. Delta Lake or Iceberg data files),
+    /// allowing remote metadata caching when `ObjectMeta` omits `e_tag`/`version`.
+    pub fn with_immutable_files(mut self, immutable_files: bool) -> Self {
+        self.scope.immutable_files = immutable_files;
+        self
     }
 }
 
@@ -2181,5 +2464,682 @@ mod tests {
             invalidation_scope_key("abfs://cont@workspace.z28.dfs.fabric.microsoft.com/"),
             invalidation_scope_key("az://cont@workspace.z28.blob.fabric.microsoft.com/")
         );
+    }
+
+    #[test]
+    fn scoped_file_range_cache_hits_misses_metadata_and_route_rotation() -> Result<()> {
+        futures::executor::block_on(async {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            use datafusion::execution::cache::cache_manager::{CacheManager, CacheManagerConfig};
+            use datafusion::execution::object_store::DefaultObjectStoreRegistry;
+            use object_store::memory::InMemory;
+            use object_store::{
+                GetOptions, GetResult, ListResult, ObjectStoreExt, PutOptions, PutPayload,
+                PutResult,
+            };
+
+            #[derive(Debug)]
+            struct CountingRangeStore {
+                inner: Arc<InMemory>,
+                get_calls: Arc<AtomicUsize>,
+            }
+
+            impl std::fmt::Display for CountingRangeStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("CountingRangeStore")
+                }
+            }
+
+            #[async_trait::async_trait]
+            impl ObjectStore for CountingRangeStore {
+                async fn put_opts(
+                    &self,
+                    location: &Path,
+                    payload: PutPayload,
+                    opts: PutOptions,
+                ) -> object_store::Result<PutResult> {
+                    self.inner.put_opts(location, payload, opts).await
+                }
+
+                async fn put_multipart_opts(
+                    &self,
+                    location: &Path,
+                    opts: object_store::PutMultipartOptions,
+                ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                    self.inner.put_multipart_opts(location, opts).await
+                }
+
+                async fn get_opts(
+                    &self,
+                    location: &Path,
+                    options: GetOptions,
+                ) -> object_store::Result<GetResult> {
+                    self.get_calls.fetch_add(1, Ordering::SeqCst);
+                    self.inner.get_opts(location, options).await
+                }
+
+                fn delete_stream(
+                    &self,
+                    locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<Path>>
+                {
+                    self.inner.delete_stream(locations)
+                }
+
+                fn list(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>>
+                {
+                    self.inner.list(prefix)
+                }
+
+                async fn list_with_delimiter(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> object_store::Result<ListResult> {
+                    self.inner.list_with_delimiter(prefix).await
+                }
+
+                async fn copy_opts(
+                    &self,
+                    from: &Path,
+                    to: &Path,
+                    options: object_store::CopyOptions,
+                ) -> object_store::Result<()> {
+                    self.inner.copy_opts(from, to, options).await
+                }
+            }
+
+            struct RotatingStore {
+                inner: Arc<dyn ObjectStore>,
+                rotate: Arc<dyn Fn() + Send + Sync>,
+            }
+
+            impl std::fmt::Debug for RotatingStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.debug_struct("RotatingStore").finish()
+                }
+            }
+
+            impl std::fmt::Display for RotatingStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("RotatingStore")
+                }
+            }
+
+            #[async_trait::async_trait]
+            impl ObjectStore for RotatingStore {
+                async fn put_opts(
+                    &self,
+                    location: &Path,
+                    payload: PutPayload,
+                    opts: PutOptions,
+                ) -> object_store::Result<PutResult> {
+                    self.inner.put_opts(location, payload, opts).await
+                }
+
+                async fn put_multipart_opts(
+                    &self,
+                    location: &Path,
+                    opts: object_store::PutMultipartOptions,
+                ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                    self.inner.put_multipart_opts(location, opts).await
+                }
+
+                async fn get_opts(
+                    &self,
+                    location: &Path,
+                    options: GetOptions,
+                ) -> object_store::Result<GetResult> {
+                    let res = self.inner.get_opts(location, options).await;
+                    (self.rotate)();
+                    res
+                }
+
+                fn delete_stream(
+                    &self,
+                    locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<Path>>
+                {
+                    self.inner.delete_stream(locations)
+                }
+
+                fn list(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>>
+                {
+                    self.inner.list(prefix)
+                }
+
+                async fn list_with_delimiter(
+                    &self,
+                    prefix: Option<&Path>,
+                ) -> object_store::Result<ListResult> {
+                    self.inner.list_with_delimiter(prefix).await
+                }
+
+                async fn copy_opts(
+                    &self,
+                    from: &Path,
+                    to: &Path,
+                    options: object_store::CopyOptions,
+                ) -> object_store::Result<()> {
+                    self.inner.copy_opts(from, to, options).await
+                }
+            }
+
+            struct RangeScope {
+                session_id: String,
+                vended: Option<Arc<VendedObjectStores>>,
+                range_cache: Arc<MokaFileRangeCache>,
+            }
+
+            impl CacheScopeContext for RangeScope {
+                fn cache_session_id(&self) -> Cow<'_, str> {
+                    Cow::Borrowed(&self.session_id)
+                }
+
+                fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
+                    self.vended.clone()
+                }
+
+                fn file_range_cache(&self) -> Option<Arc<MokaFileRangeCache>> {
+                    Some(Arc::clone(&self.range_cache))
+                }
+            }
+
+            let inner = Arc::new(InMemory::new());
+            let file_path = Path::from("warehouse/t1/part-0.parquet");
+            inner
+                .put(&file_path, Bytes::from_static(b"0123456789abcdef").into())
+                .await?;
+            let meta = inner.head(&file_path).await?;
+            let get_calls = Arc::new(AtomicUsize::new(0));
+            let store: Arc<dyn ObjectStore> = Arc::new(CountingRangeStore {
+                inner: Arc::clone(&inner),
+                get_calls: Arc::clone(&get_calls),
+            });
+
+            let url = ObjectStoreUrl::parse("s3://range-test-bucket/")?;
+            let range_cache = Arc::new(MokaFileRangeCache::new(
+                Some(1800),
+                Some(1024 * 1024),
+                Some(1024 * 1024),
+            ));
+            let metadata_cache =
+                CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+            let scope = RangeScope {
+                session_id: "sess-1".to_string(),
+                vended: None,
+                range_cache: Arc::clone(&range_cache),
+            };
+            let factory = ScopedParquetFileReaderFactory::new(
+                Arc::clone(&store),
+                &url,
+                &scope,
+                Arc::clone(&metadata_cache),
+            );
+            let metrics = ExecutionPlanMetricsSet::new();
+
+            // 1. Repeated single-range get_bytes hits cache.
+            let mut reader =
+                factory.create_reader(0, PartitionedFile::from(meta.clone()), None, &metrics)?;
+            assert_eq!(reader.get_bytes(0..4).await?, Bytes::from_static(b"0123"));
+            assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(reader.get_bytes(0..4).await?, Bytes::from_static(b"0123"));
+            assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+
+            // 2. Mixed hit/miss batch preserves order and fetches only missing ranges.
+            let batch = reader
+                .get_byte_ranges(vec![0..4, 8..12, 0..4, 4..8])
+                .await?;
+            assert_eq!(
+                batch,
+                vec![
+                    Bytes::from_static(b"0123"),
+                    Bytes::from_static(b"89ab"),
+                    Bytes::from_static(b"0123"),
+                    Bytes::from_static(b"4567"),
+                ]
+            );
+            let calls_after_mixed = get_calls.load(Ordering::SeqCst);
+            assert!(calls_after_mixed >= 2);
+            let batch2 = reader
+                .get_byte_ranges(vec![0..4, 8..12, 0..4, 4..8])
+                .await?;
+            assert_eq!(batch2, batch);
+            assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_mixed);
+
+            // 3. Changed object metadata (e_tag or version) prevents reuse.
+            let mut changed_meta = meta.clone();
+            changed_meta.e_tag = Some("new-etag".to_string());
+            let mut changed_reader =
+                factory.create_reader(0, PartitionedFile::from(changed_meta), None, &metrics)?;
+            assert_eq!(
+                changed_reader.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_mixed + 1);
+
+            let mut versioned_meta = meta.clone();
+            versioned_meta.e_tag = None;
+            versioned_meta.version = Some("v1".to_string());
+            let mut versioned_reader_v1 = factory.create_reader(
+                0,
+                PartitionedFile::from(versioned_meta.clone()),
+                None,
+                &metrics,
+            )?;
+            assert_eq!(
+                versioned_reader_v1.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            let calls_after_v1 = get_calls.load(Ordering::SeqCst);
+            assert_eq!(
+                versioned_reader_v1.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_v1);
+            versioned_meta.version = Some("v2".to_string());
+            let mut versioned_reader_v2 =
+                factory.create_reader(0, PartitionedFile::from(versioned_meta), None, &metrics)?;
+            assert_eq!(
+                versioned_reader_v2.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(get_calls.load(Ordering::SeqCst), calls_after_v1 + 1);
+
+            // 3b. Missing both e_tag and version (e.g. after cluster FileScanConfig proto
+            // serialization) bypasses the range cache so stale bytes are never served.
+            let mut unvalidated_meta = meta.clone();
+            unvalidated_meta.e_tag = None;
+            unvalidated_meta.version = None;
+            let calls_before_unvalidated = get_calls.load(Ordering::SeqCst);
+            let mut unvalidated_reader = factory.create_reader(
+                0,
+                PartitionedFile::from(unvalidated_meta.clone()),
+                None,
+                &metrics,
+            )?;
+            assert_eq!(
+                unvalidated_reader.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(
+                unvalidated_reader.get_bytes(0..4).await?,
+                Bytes::from_static(b"0123")
+            );
+            assert_eq!(
+                get_calls.load(Ordering::SeqCst),
+                calls_before_unvalidated + 2
+            );
+            let batch_unvalidated = unvalidated_reader.get_byte_ranges(vec![0..4, 4..8]).await?;
+            assert_eq!(
+                batch_unvalidated,
+                vec![Bytes::from_static(b"0123"), Bytes::from_static(b"4567")]
+            );
+            let calls_after_unvalidated_batch = get_calls.load(Ordering::SeqCst);
+            assert!(calls_after_unvalidated_batch > calls_before_unvalidated + 2);
+            let batch_unvalidated_2 = unvalidated_reader.get_byte_ranges(vec![0..4, 4..8]).await?;
+            assert_eq!(batch_unvalidated_2, batch_unvalidated);
+            assert!(get_calls.load(Ordering::SeqCst) > calls_after_unvalidated_batch);
+
+            // 4. Route rotation during a miss discards earlier hits and refetches the full batch.
+            let registry = Arc::new(DefaultObjectStoreRegistry::new());
+            registry.register_store(url.as_ref(), Arc::new(InMemory::new()));
+            let store_v1 = Arc::new(InMemory::new());
+            store_v1
+                .put(&file_path, Bytes::from_static(b"AAAA_BBBB_CCCC_D").into())
+                .await?;
+            let store_v2 = Arc::new(InMemory::new());
+            store_v2
+                .put(&file_path, Bytes::from_static(b"1111_2222_3333_4").into())
+                .await?;
+            let vended_meta = store_v1.head(&file_path).await?;
+            let route_stores = Arc::new(std::sync::Mutex::new(vec![
+                Arc::clone(&store_v1),
+                Arc::clone(&store_v2),
+            ]));
+            let factory_fn: VendedStoreFactory = Arc::new(move |_| {
+                let mut guard = route_stores.lock().unwrap_or_else(|e| e.into_inner());
+                let next = if guard.len() > 1 {
+                    guard.remove(0)
+                } else {
+                    Arc::clone(&guard[0])
+                };
+                Ok(next as Arc<dyn ObjectStore>)
+            });
+            let vended = Arc::new(VendedObjectStores::with_factory(
+                VendedRegistryTarget::Generic(Arc::clone(&registry) as Arc<dyn ObjectStoreRegistry>),
+                factory_fn,
+            ));
+            let owner = test_owner();
+            let route_url = Url::parse("s3://range-test-bucket/warehouse/t1/")
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let (cred_v1, fetch_v1) = s3_creds_and_fetch("k1", "s1", "http://ep1.test", None);
+            vended.install_all(
+                &owner,
+                vec![ScopedRouteInstall::new(
+                    StorageRouteTarget::from_url(&route_url)?,
+                    cred_v1,
+                    fetch_v1,
+                )],
+            )?;
+
+            let routing_store = registry.get_store(url.as_ref())?;
+            let vended_scope = RangeScope {
+                session_id: "sess-vended".to_string(),
+                vended: Some(Arc::clone(&vended)),
+                range_cache: Arc::clone(&range_cache),
+            };
+            let vended_factory = ScopedParquetFileReaderFactory::new(
+                Arc::clone(&routing_store),
+                &url,
+                &vended_scope,
+                Arc::clone(&metadata_cache),
+            );
+            let mut vended_reader = vended_factory.create_reader(
+                0,
+                PartitionedFile::from(vended_meta.clone()),
+                None,
+                &metrics,
+            )?;
+            assert_eq!(
+                vended_reader.get_bytes(0..4).await?,
+                Bytes::from_static(b"AAAA")
+            );
+
+            let vended_for_hook = Arc::clone(&vended);
+            let owner_for_hook = owner.clone();
+            let route_url_for_hook = route_url.clone();
+            let rotated = Arc::new(AtomicBool::new(false));
+            let rotating_store: Arc<dyn ObjectStore> = Arc::new(RotatingStore {
+                inner: Arc::clone(&routing_store),
+                rotate: Arc::new(move || {
+                    if !rotated.swap(true, Ordering::SeqCst) {
+                        let (cred_v2, fetch_v2) =
+                            s3_creds_and_fetch("k2", "s2", "http://ep2.test", None);
+                        if let Ok(target) = StorageRouteTarget::from_url(&route_url_for_hook) {
+                            let _ = vended_for_hook.install_all(
+                                &owner_for_hook,
+                                vec![ScopedRouteInstall::new(target, cred_v2, fetch_v2)],
+                            );
+                        }
+                    }
+                }),
+            });
+            let rotating_factory = ScopedParquetFileReaderFactory::new(
+                rotating_store,
+                &url,
+                &vended_scope,
+                Arc::clone(&metadata_cache),
+            );
+            let mut rotating_reader = rotating_factory.create_reader(
+                0,
+                PartitionedFile::from(vended_meta),
+                None,
+                &metrics,
+            )?;
+            let rotated_batch = rotating_reader.get_byte_ranges(vec![0..4, 5..9]).await?;
+            assert_eq!(
+                rotated_batch,
+                vec![Bytes::from_static(b"1111"), Bytes::from_static(b"2222")]
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn file_range_cache_bypasses_local_memory_and_unvalidated_objects() -> Result<()> {
+        let with_etag = ObjectMeta {
+            location: Path::from("warehouse/t/part-0.parquet"),
+            last_modified: chrono::Utc::now(),
+            size: 16,
+            e_tag: Some("etag-1".to_string()),
+            version: None,
+        };
+        let with_version = ObjectMeta {
+            e_tag: None,
+            version: Some("v1".to_string()),
+            ..with_etag.clone()
+        };
+        let unvalidated = ObjectMeta {
+            e_tag: None,
+            version: None,
+            ..with_etag.clone()
+        };
+        let empty_validators = ObjectMeta {
+            e_tag: Some(String::new()),
+            version: Some(String::new()),
+            ..with_etag.clone()
+        };
+
+        let s3 = ObjectStoreUrl::parse("s3://bucket/")?;
+        assert!(should_bypass_range_cache(
+            &ObjectStoreUrl::parse("file:///")?,
+            &with_etag,
+            false
+        ));
+        assert!(should_bypass_range_cache(
+            &ObjectStoreUrl::parse("memory:///")?,
+            &with_etag,
+            false
+        ));
+        assert!(!should_bypass_range_cache(&s3, &with_etag, false));
+        assert!(!should_bypass_range_cache(&s3, &with_version, false));
+        assert!(should_bypass_range_cache(&s3, &unvalidated, false));
+        assert!(should_bypass_range_cache(&s3, &empty_validators, false));
+        assert!(!should_bypass_range_cache(&s3, &unvalidated, true));
+        assert!(should_bypass_range_cache(
+            &ObjectStoreUrl::parse("file:///")?,
+            &unvalidated,
+            true
+        ));
+
+        assert!(!should_bypass_unvalidated_remote_cache(
+            &ObjectStoreUrl::parse("file:///")?,
+            &unvalidated
+        ));
+        assert!(!should_bypass_unvalidated_remote_cache(
+            &ObjectStoreUrl::parse("memory:///")?,
+            &unvalidated
+        ));
+        assert!(!should_bypass_unvalidated_remote_cache(&s3, &with_etag));
+        assert!(!should_bypass_unvalidated_remote_cache(&s3, &with_version));
+        assert!(should_bypass_unvalidated_remote_cache(&s3, &unvalidated));
+        assert!(should_bypass_unvalidated_remote_cache(
+            &s3,
+            &empty_validators
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_file_metadata_validates_etag_version_and_bypasses_unvalidated_remote() -> Result<()> {
+        let parquet_for_col = |name: &str| -> Bytes {
+            let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(vec![1_i64, 2])) as ArrayRef],
+            )
+            .unwrap();
+            let mut buf = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            Bytes::from(buf)
+        };
+
+        let bytes_a = parquet_for_col("a");
+        let bytes_b = parquet_for_col("b");
+        assert_eq!(bytes_a.len(), bytes_b.len());
+
+        let shared =
+            CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+        let scope = TestScope::new("s");
+        let s3_url = ObjectStoreUrl::parse("s3://bucket/")?;
+        let path = Path::from("warehouse/t/part-0.parquet");
+        let fixed_mtime = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .into();
+        let store = InMemory::new();
+
+        futures::executor::block_on(async {
+            store
+                .put(&path, PutPayload::from(bytes_a.clone()))
+                .await
+                .unwrap();
+            let meta_e1 = ObjectMeta {
+                location: path.clone(),
+                last_modified: fixed_mtime,
+                size: bytes_a.len() as u64,
+                e_tag: Some("etag-1".to_string()),
+                version: None,
+            };
+
+            let md1 = fetch_scoped_parquet_metadata(
+                &store,
+                &s3_url,
+                &scope,
+                shared.as_ref(),
+                &meta_e1,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(md1.file_metadata().schema_descr().column(0).name(), "a");
+
+            // Same-second, same-size overwrite with a new e_tag must miss and refresh.
+            store
+                .put(&path, PutPayload::from(bytes_b.clone()))
+                .await
+                .unwrap();
+            let meta_e2 = ObjectMeta {
+                e_tag: Some("etag-2".to_string()),
+                ..meta_e1.clone()
+            };
+            let md2 = fetch_scoped_parquet_metadata(
+                &store,
+                &s3_url,
+                &scope,
+                shared.as_ref(),
+                &meta_e2,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(md2.file_metadata().schema_descr().column(0).name(), "b");
+
+            // Same-second, same-size overwrite with a new version must miss and refresh.
+            store
+                .put(&path, PutPayload::from(bytes_a.clone()))
+                .await
+                .unwrap();
+            let meta_v1 = ObjectMeta {
+                e_tag: None,
+                version: Some("v1".to_string()),
+                ..meta_e1.clone()
+            };
+            let md_v1 = fetch_scoped_parquet_metadata(
+                &store,
+                &s3_url,
+                &scope,
+                shared.as_ref(),
+                &meta_v1,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(md_v1.file_metadata().schema_descr().column(0).name(), "a");
+
+            store
+                .put(&path, PutPayload::from(bytes_b.clone()))
+                .await
+                .unwrap();
+            let meta_v2 = ObjectMeta {
+                e_tag: None,
+                version: Some("v2".to_string()),
+                ..meta_e1.clone()
+            };
+            let md_v2 = fetch_scoped_parquet_metadata(
+                &store,
+                &s3_url,
+                &scope,
+                shared.as_ref(),
+                &meta_v2,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(md_v2.file_metadata().schema_descr().column(0).name(), "b");
+
+            // Unvalidated remote ObjectMeta (missing both e_tag and version) must bypass the
+            // cache so same-second, same-size overwrites never serve stale metadata.
+            shared.clear();
+            let meta_unvalidated = ObjectMeta {
+                e_tag: None,
+                version: None,
+                ..meta_e1.clone()
+            };
+            store
+                .put(&path, PutPayload::from(bytes_a.clone()))
+                .await
+                .unwrap();
+            let md_u1 = fetch_scoped_parquet_metadata(
+                &store,
+                &s3_url,
+                &scope,
+                shared.as_ref(),
+                &meta_unvalidated,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(md_u1.file_metadata().schema_descr().column(0).name(), "a");
+            assert_eq!(shared.len(), 0);
+
+            store.put(&path, PutPayload::from(bytes_b)).await.unwrap();
+            let md_u2 = fetch_scoped_parquet_metadata(
+                &store,
+                &s3_url,
+                &scope,
+                shared.as_ref(),
+                &meta_unvalidated,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(md_u2.file_metadata().schema_descr().column(0).name(), "b");
+            assert_eq!(shared.len(), 0);
+
+            // Protocol-immutable remote files (e.g. Delta/Iceberg data files) opt into
+            // remote footer caching even when ObjectMeta omits e_tag and version.
+            let immutable_fetcher =
+                ScopedParquetMetadataFetcher::new(&s3_url, &scope, Arc::clone(&shared))
+                    .with_immutable_files(true);
+            let store_arc: Arc<dyn ObjectStore> = Arc::new(store);
+            let md_imm = immutable_fetcher
+                .fetch_metadata(&store_arc, &meta_unvalidated, None, None)
+                .await
+                .unwrap();
+            assert_eq!(md_imm.file_metadata().schema_descr().column(0).name(), "b");
+            assert_eq!(shared.len(), 1);
+        });
+        Ok(())
     }
 }

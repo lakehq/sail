@@ -17,7 +17,7 @@ pub(crate) const WRITE_WAP_ENABLED: &str = "write.wap.enabled";
 pub(crate) const STAGED_WAP_ID_PROP: &str = "wap.id";
 
 /// Commit destination for an Iceberg snapshot write.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum SnapshotCommitTarget {
     /// Advance (or create, when `create_if_missing` is true) the named branch ref
     /// (defaults to `"main"`).

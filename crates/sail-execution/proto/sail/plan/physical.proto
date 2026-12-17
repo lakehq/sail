@@ -161,7 +161,38 @@ message ExtendedPhysicalExprNode {
     IcebergPartitionTransformExprNode iceberg_partition_transform = 5;
     SchemaEvolutionDefaultExprNode schema_evolution_default = 6;
     Float16LiteralExprNode float16_literal = 7;
+    HilbertKeyExprNode hilbert_key = 8;
+    ScalarUdfMetadataExprNode scalar_udf_metadata = 9;
+    ZOrderKeyExprNode zorder_key = 10;
+    IcebergZOrderExprNode iceberg_zorder = 11;
   }
+}
+
+message ScalarUdfMetadataExprNode {
+  map<string, string> metadata = 1;
+}
+
+message HilbertKeyExprNode {
+  repeated HilbertColumnPath column_paths = 1;
+}
+
+message HilbertColumnPath {
+  repeated string segments = 1;
+  repeated string string_boundaries = 2;
+}
+
+message ZOrderKeyExprNode {
+  repeated ZOrderColumnPath column_paths = 1;
+}
+
+message ZOrderColumnPath {
+  repeated string segments = 1;
+  repeated string string_boundaries = 2;
+  optional uint64 min_bound = 3;
+  optional uint64 max_bound = 4;
+  // Signed upper halves for unscaled decimal bounds, zero for u64 coordinates.
+  sint64 min_bound_high = 5;
+  sint64 max_bound_high = 6;
 }
 
 message Float16LiteralExprNode {
@@ -172,6 +203,11 @@ message Float16LiteralExprNode {
 
 message SchemaEvolutionDefaultExprNode {
   bytes field = 1;
+}
+
+message IcebergZOrderExprNode {
+  uint32 var_length = 1;
+  uint32 max_output_size = 2;
 }
 
 message IcebergPartitionTransformExprNode {
@@ -231,7 +267,9 @@ message HigherOrderUdf {
   }
 }
 
-message CoalesceLazyUdf {}
+message CoalesceLazyUdf {
+  map<string, string> return_metadata = 1;
+}
 
 message SparkMapZipWithUdf {
   bool ansi_mode = 1;
@@ -369,6 +407,8 @@ message ExtendedAggregateUdf {
     ArrayAggUdaf array_agg = 6;
     FirstValueUdaf first_value = 7;
     LastValueUdaf last_value = 8;
+    CountMinSketchUdaf count_min_sketch = 9;
+    HllSketchAggUdaf hll_sketch_agg = 10;
   }
 }
 
@@ -386,6 +426,16 @@ message FirstValueUdaf {
 
 message LastValueUdaf {
   bool is_input_pre_ordered = 1;
+}
+
+message CountMinSketchUdaf {
+  optional double eps = 1;
+  optional double confidence = 2;
+  optional int32 seed = 3;
+}
+
+message HllSketchAggUdaf {
+  optional uint32 lg_config_k = 1;
 }
 
 message StandardUdf {}
@@ -459,6 +509,7 @@ message SparkFloatToDecimalUdf {
 
 message SparkDateFormatUdf {
   string session_timezone = 1;
+  bool nullable = 2;
 }
 
 message SparkMapFromArraysUdf {
@@ -856,6 +907,15 @@ message CsvExecNode {
   bytes options = 2;
 }
 
+message PartitionedFileValidator {
+  optional string e_tag = 1;
+  optional string version = 2;
+}
+
+message FileGroupValidators {
+  repeated PartitionedFileValidator files = 1;
+}
+
 message ParquetExecNode {
   bytes base_config = 1;
   bytes options = 2;
@@ -864,6 +924,8 @@ message ParquetExecNode {
   StructFieldMatching struct_field_matching = 5;
   SchemaEvolutionCastMode cast_mode = 6;
   repeated bytes virtual_columns = 7;
+  repeated FileGroupValidators file_validators = 8;
+  bool immutable_files = 9;
 }
 
 message ArrowExecNode {
@@ -973,6 +1035,7 @@ message DeltaCommitContext {
   optional uint64 identity_writer_partitions = 3;
   optional string transaction_json = 4;
   bool reads_target_table = 5;
+  optional string domain_metadata_actions_json = 6;
 }
 
 message DeltaWriteContext {
@@ -1401,6 +1464,8 @@ message IcebergCommitExecNode {
   // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
   bool create_branch_if_missing = 14;
   optional IcebergOverwriteFilter overwrite_filter = 15;
+  repeated string referenced_data_file_paths = 16;
+  optional string row_level_conflict_json = 17;
 }
 
 message IcebergOverwriteFilter {
@@ -1454,6 +1519,8 @@ message IcebergDeleteApplyExecNode {
   string table_url = 5;
   string iceberg_schema_json = 6;
   repeated PhysicalProjectionExpr input_file_projection = 7;
+  string include_positional_deletes_json = 8;
+  string include_equality_deletes_json = 9;
 }
 
 message IcebergRowLineage {

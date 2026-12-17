@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import os
 import shutil
 import time
 import uuid
@@ -45,6 +46,7 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _actions,
     _create_table_with_table_api,
     _create_unity_managed_delta_table,
+    _delta_api_table,
     _delta_commit_actions,
     _delta_commit_file,
     _location_to_path,
@@ -53,9 +55,10 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _staged_delta_commit_files,
     _table_location,
     _unity_column,
+    _unity_delta_commit_info,
     _unity_table_info,
 )
-from pysail.tests._dev.spark.delta.utils import _commits
+from pysail.tests._dev.spark.delta.utils import _commits, _paths, _settings, _tree
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -413,6 +416,98 @@ def test_delta_commit_fault_recovery_unknown_outcome_and_rate_limit(
         unity_fault_proxy.reset()
 
 
+@pytest.mark.parametrize(
+    ("alter", "competing_keys"),
+    [
+        pytest.param("ADD CONSTRAINT id_pos CHECK (id > 0)", None, id="check"),
+        pytest.param("CLUSTER BY (name)", ["name", "id"], id="change"),
+        pytest.param("CLUSTER BY NONE", ["name"], id="disable"),
+    ],
+)
+def test_managed_delta_ddl_rejection_and_conflict(
+    spark: SparkSession,
+    remote: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+    alter: str,
+    competing_keys: list[str] | None,
+) -> None:
+    table = f"{database}.ddl_race"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, name STRING) USING delta CLUSTER BY (id) "
+        "TBLPROPERTIES ('delta.isolationLevel'='SnapshotIsolation')"
+    )
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'ok')")
+    location = _location_to_path(_table_location(spark, table))
+    before = _tree(location)
+    features = spark.sql(f"DESCRIBE DETAIL {table}").first().tableFeatures
+    properties = _unity_table_info(unity_rest_url, table)["properties"]
+
+    def is_commit(path: str) -> bool:
+        if unity_uses_delta_api:
+            return "/delta/v1/" in path and path.endswith("/tables/ddl_race")
+        return path == "/delta/preview/commits"
+
+    def check_table(version: int, columns: list[str], rows: list[tuple[int, str]]) -> None:
+        with spark_session_factory(remote) as sessions:
+            reader = sessions.create()
+            detail = reader.sql(f"DESCRIBE DETAIL {table}").first()
+            assert set(detail.tableFeatures) == set(features)
+            assert detail.clusteringColumns == columns
+            assert "delta.constraints.id_pos" not in detail.properties
+            assert _rows(reader, f"SELECT * FROM {table} ORDER BY id") == rows
+        assert _published_versions(location) == list(range(version + 1))
+        assert _unity_delta_commit_info(unity_rest_url, table, version)
+        if unity_uses_delta_api:
+            published = _delta_api_table(unity_rest_url, table)
+            assert published["latest-table-version"] == version
+            props = published["metadata"]["properties"]
+        else:
+            props = _unity_table_info(unity_rest_url, table)["properties"]
+        assert "delta.constraints.id_pos" not in props
+        assert json.loads(props["clusteringColumns"]) == [[column] for column in columns]
+
+    unity_fault_proxy.reset()
+    try:
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "POST",
+                is_commit,
+                "respond",
+                status=403,
+                body=delta_error_bytes("ForbiddenException", 403, "DDL denied"),
+            )
+        )
+        with pytest.raises(Exception, match=r"403|DDL denied"):
+            spark.sql(f"ALTER TABLE {table} {alter}").collect()
+        assert _tree(location) == before
+        assert _unity_table_info(unity_rest_url, table)["properties"] == properties
+        check_table(1, ["id"], [(1, "ok")])
+
+        # Insert an unchecked row or change the same domain after validation and before ratification.
+        if competing_keys is None:
+            winner = f"INSERT INTO {table} VALUES (0, 'bad')"
+            expected_rows = [(0, "bad"), (1, "ok")]
+        else:
+            winner = f"ALTER TABLE {table} CLUSTER BY ({', '.join(competing_keys)})"
+            expected_rows = [(1, "ok")]
+        with spark_session_factory(remote) as sessions:
+            other = sessions.create()
+            unity_fault_proxy.add_rule(
+                FaultRule("main", "POST", is_commit, "before_forward", callback=lambda: other.sql(winner).collect())
+            )
+            with pytest.raises(Exception, match=r"(?i)conflict"):
+                spark.sql(f"ALTER TABLE {table} {alter}").collect()
+        (staged,) = _staged_delta_commit_files(location, 2)
+        assert staged.read_bytes() == _delta_commit_file(location, 2).read_bytes()
+        check_table(2, competing_keys or ["id"], expected_rows)
+    finally:
+        unity_fault_proxy.reset()
+
+
 def test_concurrent_commit_409_rebase_for_blind_append_vs_self_read_and_dml(
     spark: SparkSession,
     remote: str,
@@ -496,6 +591,59 @@ def test_concurrent_commit_409_rebase_for_blind_append_vs_self_read_and_dml(
             assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,), (50,)]
         finally:
             unity_fault_proxy.reset()
+
+
+def test_row_tracking_update_after_concurrent_append(
+    spark: SparkSession,
+    remote: str,
+    database: str,
+    unity_rest_url: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+) -> None:
+    """An UPDATE retried after a blind append must use the ratified version for the changed row."""
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.tracked_update"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, v INT) USING delta "
+        "TBLPROPERTIES ('delta.enableRowTracking'='true', 'delta.isolationLevel'='WriteSerializable')"
+    )
+    spark.sql(f"INSERT INTO {table} VALUES (1, 10), (2, 20)")
+    path = _location_to_path(_table_location(spark, table))
+    query = f"SELECT id, v, _metadata.row_id, _metadata.row_commit_version FROM {table} ORDER BY id"
+    first, second = _rows(spark, query)
+
+    def is_commit(path: str) -> bool:
+        return "/delta/v1/" in path and path.endswith("/tables/tracked_update")
+
+    unity_fault_proxy.reset()
+    try:
+        with spark_session_factory(remote) as sessions:
+            other = sessions.create()
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    "main",
+                    "POST",
+                    is_commit,
+                    "before_forward",
+                    callback=lambda: other.sql(f"INSERT INTO {table} VALUES (3, 30)").collect(),
+                )
+            )
+            spark.sql(f"UPDATE {table} SET v = 11 WHERE id = 1")
+            assert _rows(other, query) == [(1, 11, first[2], 3), second, (3, 30, 2, 2)]
+        assert any(r.status == 409 and is_commit(r.rel_path) for r in unity_fault_proxy.records("main"))
+        assert _published_versions(path) == [0, 1, 2, 3]
+        for version in (2, 3):
+            (staged,) = _staged_delta_commit_files(path, version)
+            assert staged.read_bytes() == _delta_commit_file(path, version).read_bytes()
+        adds = _actions(_delta_commit_actions(path, 3), "add")
+        (updated,) = [add for add in adds if not add.get("deletionVector")]
+        assert (updated["baseRowId"], updated["defaultRowCommitVersion"]) == (3, 3)
+        published = _delta_api_table(unity_rest_url, table)
+        assert published["latest-table-version"] == 3
+        assert published["metadata"]["properties"]["delta.rowTracking.rowIdHighWaterMark"] == "3"
+    finally:
+        unity_fault_proxy.reset()
 
 
 def test_backfill_limit_429_retries_after_backfill_and_names_blocked_version(
@@ -709,6 +857,235 @@ def test_clustered_and_row_tracking_create_request_domain_metadata(
             assert not derived_keys, f"derived properties leaked into DeltaCreateTableRequest: {derived_keys}"
     finally:
         unity_fault_proxy.reset()
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/035a78fc860be37e7e42b793a54cf096665603ee/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L664-L681
+@pytest.mark.parametrize(
+    ("properties", "clause"),
+    [("", " ZORDER BY (id)"), (" TBLPROPERTIES ('delta.enableRowTracking'='true')", "")],
+    ids=["zorder", "row-tracking"],
+)
+def test_managed_optimize_requires_data_reorganization(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+    properties: str,
+    clause: str,
+) -> None:
+    table = f"{database}.layout"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta{properties}")
+    for value in (2, 1):
+        spark.sql(f"INSERT INTO {table} VALUES ({value})")
+    location = _location_to_path(_table_location(spark, table))
+    before = _tree(location)
+    grants = []
+
+    def permissions(_record, status, headers, body):
+        data = json.loads(body)
+        data["allowed-maintenance-operations"] = grants
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "GET",
+                lambda p: p.startswith("/delta/v1/") and urlsplit(p).path.endswith("/tables/layout"),
+                "response_transform",
+                response_transform=permissions,
+                remaining=None,
+            )
+        )
+        sql = f"OPTIMIZE {table}{clause}"
+        with pytest.raises(Exception, match="DATA_REORGANIZATION"):
+            spark.sql(sql).collect()
+        assert _tree(location) == before
+        assert all(request.method != "POST" for request in unity_fault_proxy.records("main"))
+
+        if unity_uses_delta_api:
+            grants.append("DATA_REORGANIZATION")
+            assert spark.sql(sql).first().metrics.numFilesRemoved == 2
+        assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,)]
+    finally:
+        unity_fault_proxy.reset()
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1698-L1722
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_managed_vacuum_requires_data_cleanup(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    database: str,
+    dry_run: bool,  # noqa: FBT001
+) -> None:
+    table = f"{database}.cleanup"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    location = _location_to_path(_table_location(spark, table))
+    orphan = location / "expired"
+    orphan.write_bytes(b"expired")
+    os.utime(orphan, (1, 1))
+    before = _tree(location)
+
+    def deny(_record, status, headers, body):
+        data = json.loads(body)
+        data["allowed-maintenance-operations"] = ["DATA_REORGANIZATION", "METADATA_CLEANUP"]
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        _intercept_cleanup_loads(unity_fault_proxy, deny)
+        with pytest.raises(Exception, match="DATA_CLEANUP"):
+            spark.sql(f"VACUUM {table} {'DRY RUN' if dry_run else ''}").collect()
+        assert _tree(location) == before
+        assert all(request.method != "POST" for request in unity_fault_proxy.records("main"))
+    finally:
+        unity_fault_proxy.reset()
+
+
+# SPDX-SnippetEnd
+
+
+def _intercept_cleanup_loads(proxy: UnityFaultProxy, transform) -> None:
+    proxy.add_rule(
+        FaultRule(
+            "main",
+            "GET",
+            lambda p: p.startswith("/delta/v1/") and urlsplit(p).path.endswith("/tables/cleanup"),
+            "response_transform",
+            response_transform=transform,
+            remaining=None,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["latest-table-version", "commits", "latest-commit", "wrong-location", "external", "published-filename"]
+)
+def test_managed_vacuum_requires_complete_catalog_state(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+    fault: str,
+) -> None:
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.cleanup"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    previous = _delta_api_table(unity_rest_url, table)["commits"]
+    spark.sql(f"INSERT INTO {table} VALUES (2)")
+    location = _location_to_path(_table_location(spark, table))
+    added = location / _actions(_delta_commit_actions(location, 2), "add")[0]["path"]
+    os.utime(added, (1, 1))
+    orphan = location / "expired"
+    orphan.write_bytes(b"expired")
+    os.utime(orphan, (1, 1))
+    if fault == "published-filename":
+        # A published copy with the right byte count can still omit an active file.
+        published = _delta_commit_file(location, 2)
+        published.write_bytes(published.read_bytes().replace(added.name.encode(), b"x" * len(added.name)))
+    before = _tree(location)
+
+    def incomplete(_record, status, headers, body):
+        data = json.loads(body)
+        if fault == "wrong-location":
+            data["metadata"]["location"] += "/different"
+        elif fault == "external":
+            data["metadata"]["table-type"] = "EXTERNAL"
+        elif fault == "published-filename":
+            latest = next(commit for commit in data["commits"] if commit["version"] == 2)
+            latest["file-name"] = _delta_commit_file(location, 2).name
+        else:
+            if fault != "commits":
+                # A truncated list omits the commit that added the old file.
+                data["commits"] = previous
+            if fault != "latest-commit":
+                data.pop(fault)
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        _intercept_cleanup_loads(unity_fault_proxy, incomplete)
+        with _settings(spark, **{"spark.databricks.delta.vacuum.logging.enabled": "false"}):
+            for suffix in ("", " DRY RUN"):
+                with pytest.raises(Exception, match="catalog commit state"):
+                    spark.sql(f"VACUUM {table}{suffix}").collect()
+        assert _tree(location) == before
+    finally:
+        unity_fault_proxy.reset()
+    assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,)]
+
+
+@pytest.mark.parametrize("action", ["preview", "delete", "revoked", "unavailable", "late_commit"])
+def test_managed_vacuum_rechecks_catalog_after_listing(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+    action: str,
+) -> None:
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.cleanup"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    spark.sql(f"INSERT INTO {table} VALUES (2)")
+    location = _location_to_path(_table_location(spark, table))
+    added = location / _actions(_delta_commit_actions(location, 2), "add")[0]["path"]
+    _delta_commit_file(location, 2).unlink()
+    orphan = location / "expired"
+    orphan.write_bytes(b"expired")
+    for path in [added, orphan]:
+        os.utime(path, (1, 1))
+    before = _tree(location)
+    loads = 0
+
+    def advance(_record, status, headers, body):
+        nonlocal loads
+        loads += 1
+        data = json.loads(body)
+        data["allowed-maintenance-operations"] = ["DATA_CLEANUP"]
+        # Planning and initial execution see v1. The catalog ratifies v2 during discovery.
+        if loads <= 2 or (action == "late_commit" and loads == 3):
+            data["latest-table-version"] = 1
+            data["commits"] = []
+        elif action == "unavailable":
+            return 403, headers, delta_error_bytes("ForbiddenException", 403, "cleanup denied")
+        elif action == "revoked" and loads >= 4:
+            # Revoke permission between the post-list refresh and deletion.
+            data.pop("allowed-maintenance-operations")
+        return status, headers, json.dumps(data).encode()
+
+    unity_fault_proxy.reset()
+    try:
+        _intercept_cleanup_loads(unity_fault_proxy, advance)
+        with _settings(spark, **{"spark.databricks.delta.vacuum.logging.enabled": "false"}):
+            sql = f"VACUUM {table}"
+            if action == "preview":
+                assert _paths(spark.sql(f"{sql} DRY RUN").collect()) == {str(orphan)}
+            elif action == "delete":
+                assert _paths(spark.sql(sql).collect()) == {str(location)}
+                assert not orphan.exists()
+            else:
+                match = {
+                    "revoked": "DATA_CLEANUP",
+                    "unavailable": "403|cleanup denied|Forbidden",
+                    "late_commit": "Delta catalog commits changed",
+                }[action]
+                with pytest.raises(Exception, match=match):
+                    spark.sql(sql).collect()
+        assert loads >= 3
+        assert added.read_bytes() == before[str(added.relative_to(location))]
+        if action != "delete":
+            assert _tree(location) == before
+    finally:
+        unity_fault_proxy.reset()
+    assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,)]
 
 
 def test_catalog_managed_v1_discovery_validation_corrupt_missing_retry_and_checkpoint(
@@ -1368,6 +1745,11 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
                 "delta.enableInCommitTimestamps": "true",
             },
         ).raise_for_status()
+        # Rejected maintenance must not initialize a legacy table, even for a preview.
+        for suffix in (" DRY RUN", ""):
+            with pytest.raises(Exception, match="DATA_CLEANUP"):
+                spark.sql(f"VACUUM {leg_boot}{suffix}").collect()
+            assert not (boot_path / "_delta_log").exists()
         assert _rows(spark, f"SELECT id FROM {leg_boot}") == []
         assert _delta_commit_file(boot_path, 0).is_file()
 
@@ -1609,8 +1991,8 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
             )
         )
         unity_fault_proxy.clear_records()
-        with pytest.raises(Exception, match=r"(?i)catalog-managed|constraint|not supported"):
-            spark.sql(f"ALTER TABLE {reuse_cat}.db.t1 ADD CONSTRAINT pos CHECK (id > 0)")
+        with pytest.raises(Exception, match=r"(?i)Snapshot references require an Iceberg table|not supported"):
+            spark.sql(f"ALTER TABLE {reuse_cat}.db.t1 CREATE BRANCH b1")
         reuse_load_reqs = [
             r
             for r in unity_fault_proxy.records("main")
@@ -2168,12 +2550,13 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
                     status=500,
                     headers={"Content-Type": "text/plain"},
                     body=plain_500_body,
-                    remaining=1,
+                    remaining=None,
                 )
             )
             with pytest.raises(Exception, match=r"500") as exc_tbl_plain:
                 bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
             _assert_clean(str(exc_tbl_plain.value))
+            unity_fault_proxy.reset()
 
             unity_fault_proxy.add_rule(
                 FaultRule(
@@ -2183,7 +2566,7 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
                     action="respond",
                     status=500,
                     body=structured_500_body,
-                    remaining=1,
+                    remaining=None,
                 )
             )
             with pytest.raises(Exception, match=r"500") as exc_tbl_json:
@@ -2191,6 +2574,7 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
             tbl_json_msg = str(exc_tbl_json.value)
             assert "[REDACTED]" in tbl_json_msg, tbl_json_msg
             _assert_clean(tbl_json_msg)
+            unity_fault_proxy.reset()
 
             unity_fault_proxy.add_rule(
                 FaultRule(
@@ -3436,29 +3820,30 @@ def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
             assert len(csu_reconcile_gets) == 4, f"expected reconciliation GET 500s: {csu_reconcile_gets}"
             assert _rows(spark_a, f"SELECT id, val FROM {tbl} ORDER BY id") == [(1, "init"), (99, "concurrent")]
 
-            # 3. Catalog-managed ALTER TABLE hitting real concurrent 409 in local-cluster:
-            #    must NOT retry (0 retries) and the property must remain unset!
+            # 3. Catalog-managed ALTER TABLE hitting real concurrent metadata-conflict 409 in local-cluster:
+            #    must NOT retry (0 retries) and the losing property must remain unset!
             proxy.reset()
+            win_sql = f"ALTER TABLE {tbl} SET TBLPROPERTIES ('concurrent_winner_prop' = 'won')"
             proxy.add_rule(
                 FaultRule(
                     "main",
                     "POST",
                     is_table_delta_path,
                     "before_forward",
-                    callback=lambda: spark_b.sql(f"INSERT INTO {tbl} VALUES (100, 'concurrent_alter')").collect(),
+                    callback=lambda: spark_b.sql(win_sql).collect(),
                     remaining=1,
                 )
             )
-            with pytest.raises(Exception, match=r"(?i)conflict"):
+            with pytest.raises(Exception, match=r"(?i)conflict|metadata"):
                 spark_a.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('cluster_nr_prop' = 'should_not_commit')").collect()
             alter_posts = [r for r in proxy.records("main") if r.method == "POST" and is_table_delta_path(r.rel_path)]
             assert len(alter_posts) == 2, f"expected 1 concurrent + 1 failed alter POST (0 retries): {alter_posts}"
             assert _rows(spark_a, f"SELECT id, val FROM {tbl} ORDER BY id") == [
                 (1, "init"),
                 (99, "concurrent"),
-                (100, "concurrent_alter"),
             ]
             props = {r.key: r.value for r in spark_a.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
+            assert props.get("concurrent_winner_prop") == "won", props
             assert "cluster_nr_prop" not in props, props
     finally:
         proxy.close()
@@ -3470,6 +3855,7 @@ def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
 
 def test_v1_missing_delta_log_write_and_replace_paths(
     spark: SparkSession,
+    unity_rest_url: str,
     unity_fault_proxy: UnityFaultProxy,
     unity_storage_root: Path,
     unity_uses_delta_api: bool,  # noqa: FBT001
@@ -3487,7 +3873,9 @@ def test_v1_missing_delta_log_write_and_replace_paths(
             spark.sql(f"CREATE TABLE {tbl} (id INT) USING delta")
             if seed_v1:
                 spark.sql(f"INSERT INTO {tbl} VALUES (1)")
-            loc = _location_to_path(_table_location(spark, tbl))
+            resp = requests.get(f"{unity_rest_url}/tables/{DEFAULT_CATALOG}.{tbl}", timeout=30)
+            resp.raise_for_status()
+            loc = _location_to_path(resp.json()["storage_location"])
             shutil.rmtree(loc / "_delta_log")
             assert not (loc / "_delta_log").exists()
 
@@ -3867,3 +4255,88 @@ def test_unlatched_staged_ctas_preserves_staging_api_mode_across_v1_latch(
             f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{db}', safe='')}?force=true",
             timeout=10,
         )
+
+
+def test_preview_fallback_ddl_staging_and_comment_clear_on_v070(
+    spark: SparkSession,
+    database: str,
+    unity_rest_url: str,
+    unity_storage_root: Path,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+) -> None:
+    """Simulated Preview mode on uc-0.7.0 stages DDL CREATE TABLE via BeforeCatalogLakeSource
+    and clears table comments with `description: \"\"`."""
+    _require_v1(unity_uses_delta_api)
+    prev_cat = f"prevsim_{uuid.uuid4().hex[:6]}"
+    create_uc_catalog(unity_rest_url, prev_cat, unity_storage_root / prev_cat)
+    create_uc_schema(unity_rest_url, prev_cat, "db")
+    unity_fault_proxy.reset()
+    try:
+        # Force `/delta/v1` probe for `prev_cat` to fall back and latch onto `DeltaCommitApi::Preview`.
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="main",
+                method="GET",
+                path_predicate=lambda p: p.startswith("/delta/v1/config") and prev_cat in p,
+                action="respond",
+                status=404,
+                body=b"not found",
+                remaining=None,
+            )
+        )
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="main",
+                method="GET",
+                path_predicate=lambda p: f"/delta/v1/catalogs/{prev_cat}/" in p,
+                action="respond",
+                status=404,
+                body=b"not found",
+                remaining=None,
+            )
+        )
+
+        unity_fault_proxy.clear_records()
+        spark.sql(
+            f"CREATE TABLE {prev_cat}.db.t_ddl (id INT, val STRING) USING delta "
+            "COMMENT 'preview initial' TBLPROPERTIES ('delta.columnMapping.mode' = 'name')"
+        )
+        recs = unity_fault_proxy.records("main")
+        stage_idx = next(
+            i for i, r in enumerate(recs) if r.method == "POST" and urlsplit(r.rel_path).path == "/staging-tables"
+        )
+        table_idx = next(i for i, r in enumerate(recs) if r.method == "POST" and urlsplit(r.rel_path).path == "/tables")
+        assert stage_idx < table_idx, recs
+        loc = _location_to_path(_table_location(spark, f"{prev_cat}.db.t_ddl"))
+        assert _delta_commit_file(loc, 0).is_file()
+
+        spark.sql(f"INSERT INTO {prev_cat}.db.t_ddl VALUES (1, 'ok')")
+        assert _rows(spark, f"SELECT id, val FROM {prev_cat}.db.t_ddl") == [(1, "ok")]
+
+        # Preview mode ADD COLUMNS and CREATE TABLE IF NOT EXISTS.
+        spark.sql(f"ALTER TABLE {prev_cat}.db.t_ddl ADD COLUMNS (extra STRING)")
+        spark.sql(f"INSERT INTO {prev_cat}.db.t_ddl VALUES (2, 'seven', 'added')")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {prev_cat}.db.t_ddl (id INT, val STRING) USING delta")
+        assert _rows(spark, f"SELECT id, val, extra FROM {prev_cat}.db.t_ddl ORDER BY id") == [
+            (1, "ok", None),
+            (2, "seven", "added"),
+        ]
+
+        # Pre-staging wire-level check on `main` v0.7.0 catalog: `catalogManaged = 'false'`
+        # must fail with zero `POST .../staging-tables` requests.
+        unity_fault_proxy.clear_records()
+        with pytest.raises(Exception, match=r"(?i)catalogManaged|supported"):
+            spark.sql(
+                f"CREATE TABLE {DEFAULT_CATALOG}.{database}.bad_cm_false_wire (id INT) USING delta "
+                "TBLPROPERTIES ('delta.feature.catalogManaged' = 'false')"
+            )
+        staging_posts = [
+            r
+            for r in unity_fault_proxy.records("main")
+            if r.method == "POST" and urlsplit(r.rel_path).path.endswith("/staging-tables")
+        ]
+        assert staging_posts == [], f"pre-staging guard leaked staging-tables POSTs: {staging_posts}"
+    finally:
+        unity_fault_proxy.reset()
+        delete_uc_catalog(unity_rest_url, prev_cat)

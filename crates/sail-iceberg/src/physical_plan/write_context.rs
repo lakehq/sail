@@ -64,6 +64,8 @@ pub struct IcebergWriteContext {
     /// Internal compaction mode: preserve hidden lineage without row-level DML semantics.
     #[serde(default)]
     pub rewrite_lineage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rewrite_sort: Option<crate::procedure::RewriteSort>,
     pub base_table: Option<IcebergBaseWriteContext>,
     pub writer_schema: IcebergSchema,
     pub writer_partition_spec: Option<PartitionSpec>,
@@ -98,6 +100,25 @@ impl IcebergWriteContext {
             &iceberg_schema_to_arrow(&self.writer_schema)?,
             &self.writer_schema,
         )?))
+    }
+
+    pub(crate) fn select_rewrite_spec(
+        &mut self,
+        spec_id: i32,
+    ) -> Result<Vec<CatalogPartitionField>> {
+        let spec = self
+            .base_table
+            .as_ref()
+            .and_then(|base| {
+                base.partition_specs
+                    .iter()
+                    .find(|spec| spec.spec_id() == spec_id)
+            })
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!("Cannot find partition spec with id {spec_id}"))
+            })?;
+        self.writer_partition_spec = Some(spec.clone());
+        extract_partition_columns(&self.writer_partition_spec, &self.writer_schema)
     }
 
     pub fn writer_partition_spec_id(&self) -> i32 {
@@ -302,6 +323,7 @@ pub fn prepare_iceberg_write_context(
     Ok(IcebergWriteContext {
         operation: None,
         rewrite_lineage: false,
+        rewrite_sort: None,
         base_table: base_metadata.map(IcebergBaseWriteContext::from_metadata),
         writer_schema,
         writer_partition_spec,
@@ -349,7 +371,7 @@ fn extract_partition_columns(
         .collect()
 }
 
-fn get_schema_mode(
+pub(crate) fn get_schema_mode(
     options: &IcebergWriterExecOptions,
     sink_mode: &PhysicalSinkMode,
 ) -> Result<Option<SchemaMode>> {

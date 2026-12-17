@@ -101,10 +101,28 @@ fn restore_bounds(raw: Option<Vec<RawBound>>, decoded: &mut HashMap<i32, Datum>)
     Ok(())
 }
 
-pub(super) async fn read_entries(
+pub(crate) async fn read_entries(
     store: &StoreContext,
     descriptor: &ManifestFile,
     budget: &mut ManifestReadBudget,
+) -> Result<(ManifestMetadata, Vec<ManifestEntry>, bool)> {
+    read_entries_with_bounds(store, descriptor, budget, true).await
+}
+
+pub(super) async fn read_all_entries(
+    store: &StoreContext,
+    descriptor: &ManifestFile,
+    budget: &mut ManifestReadBudget,
+) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
+    let (metadata, entries, _) = read_entries_with_bounds(store, descriptor, budget, false).await?;
+    Ok((metadata, entries))
+}
+
+async fn read_entries_with_bounds(
+    store: &StoreContext,
+    descriptor: &ManifestFile,
+    budget: &mut ManifestReadBudget,
+    live_bounds_only: bool,
 ) -> Result<(ManifestMetadata, Vec<ManifestEntry>, bool)> {
     if descriptor.key_metadata.is_some() {
         return not_impl_err!("Cannot rewrite encrypted Iceberg manifests");
@@ -129,7 +147,7 @@ pub(super) async fn read_entries(
     // Inherit using the source format, before upgrading or discarding deleted entries.
     inherit_manifest_entries(descriptor, manifest_metadata.format_version, &mut entries)?;
     for (entry, raw) in entries.iter_mut().zip(raw_entries) {
-        if EntrySelection::live().matches(entry) {
+        if !live_bounds_only || EntrySelection::live().matches(entry) {
             restore_bounds(
                 raw.data_file.lower_bounds,
                 &mut entry.data_file.lower_bounds,
@@ -138,6 +156,14 @@ pub(super) async fn read_entries(
                 raw.data_file.upper_bounds,
                 &mut entry.data_file.upper_bounds,
             )?;
+            // Rewrites now have exact bytes in the data file, including opaque
+            // bounds. Keep only the distinction between absent and empty maps.
+            if !entry.data_file.lower_bounds.is_empty() {
+                entry.metric_encoding.lower_bounds = None;
+            }
+            if !entry.data_file.upper_bounds.is_empty() {
+                entry.metric_encoding.upper_bounds = None;
+            }
         }
     }
     Ok((manifest_metadata, entries, needs_normalization))

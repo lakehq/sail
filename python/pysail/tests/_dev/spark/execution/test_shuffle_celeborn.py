@@ -25,6 +25,22 @@ from pysail.testing._dev.utils.proxy import (
 )
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.common import shares_deterministic_ctes
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.tests._dev.spark.execution.cluster_write_utils import (
+    LAKEHOUSE_FORMATS,
+    NON_LAKEHOUSE_FORMATS,
+    ctas_stage_preconditions,
+    ctas_write_topology,
+    read_ids,
+    register_call_recording_udf,
+    server_session_id,
+    single_stage_write_topology,
+    verify_delta_add_constraint_barrier,
+    verify_failed_ctas_query,
+    verify_iceberg_metadata_only_driver_commits,
+    verify_single_partition_non_lakehouse_writes,
+    verify_write_execution,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -48,6 +64,19 @@ def remote(
     """Run Spark Connect with a Celeborn shuffle backend."""
     with spark_connect_server(envs=_celeborn_envs(celeborn_master, celeborn_workers)) as server:
         yield server.remote
+
+
+@pytest.fixture(scope="module")
+def observer_spark(remote: str) -> Generator[SparkSession, None, None]:
+    # Query `system.execution.*` from a separate observer session so observation
+    # queries do not register jobs inside the session under test.
+    with spark_session_factory(remote) as sessions:
+        yield sessions.create()
+
+
+@pytest.fixture(scope="module")
+def session_id(observer_spark: SparkSession, spark: SparkSession) -> str:
+    return server_session_id(observer_spark, spark)
 
 
 def _celeborn_envs(
@@ -159,15 +188,6 @@ def test_cancelled_chunk_fetch_does_not_leave_its_reply(
         assert proxy.events.count(ConnectionOpened) == 2
 
 
-def _server_session_id(spark: SparkSession) -> str:
-    rows = spark.sql(
-        "select session_id from system.session.sessions where client_session_id = :id",
-        args={"id": spark.session_id},
-    ).collect()
-    assert len(rows) == 1
-    return rows[0].session_id
-
-
 def _master_shuffle_ids(master: MasterService) -> list[str]:
     with urlopen(f"http://{master.host}:{master.http_port}/api/v1/shuffles", timeout=5) as response:
         return json.load(response)["shuffleIds"]
@@ -215,7 +235,7 @@ def test_consumed_celeborn_shuffle_data_is_removed(spark, celeborn_master: Maste
         time.sleep(2)
         return value
 
-    session_id = _server_session_id(spark)
+    session_id = server_session_id(spark, spark)
     assert _application_shuffle_ids(celeborn_master, session_id) == []
 
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -325,3 +345,120 @@ def test_sorted_tail_with_shuffle(spark):
     projected = df.selectExpr("concat('row-', cast(id as string)) AS payload")
     assert [row.payload for row in projected.tail(7)] == [f"row-{i}" for i in range(6, -1, -1)]
     assert [row.payload for row in projected.tail(101)] == [f"row-{i}" for i in range(99, -1, -1)]
+
+
+@LAKEHOUSE_FORMATS
+def test_celeborn_lakehouse_writes_separate_worker_and_driver_stages(
+    spark, observer_spark, session_id, tmp_path, table_format, writer_op, commit_op
+):
+    table = f"celeborn_{table_format}_writes"
+    loc = escape_sql_string_literal((tmp_path / table).as_uri())
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING {table_format} LOCATION '{loc}'")
+    try:
+        for sql in [
+            f"INSERT INTO {table} VALUES (42)",  # noqa: S608
+            f"INSERT INTO {table} SELECT CAST(1 AS BIGINT) AS id WHERE false",
+        ]:
+            verify_write_execution(
+                spark,
+                observer_spark,
+                session_id,
+                sql,
+                writer_op=writer_op,
+                commit_op=commit_op,
+                expected_stages=single_stage_write_topology("celeborn", 1),
+            )
+
+        verify_write_execution(
+            spark,
+            observer_spark,
+            session_id,
+            f"INSERT INTO {table} SELECT id FROM range(0, 8, 1, 4)",  # noqa: S608
+            writer_op=writer_op,
+            commit_op=commit_op,
+            expected_stages=single_stage_write_topology("celeborn", 4),
+        )
+        assert read_ids(spark, table) == [0, 1, 2, 3, 4, 5, 6, 7, 42]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@LAKEHOUSE_FORMATS
+def test_celeborn_single_partition_lakehouse_ctas(
+    spark, observer_spark, session_id, tmp_path, table_format, writer_op, commit_op
+):
+    table = f"celeborn_{table_format}_ctas"
+    conflict_view = f"celeborn_{table_format}_ctas_conflict_view"
+    loc = escape_sql_string_literal((tmp_path / table).as_uri())
+    bad_dir = tmp_path / f"{table}_bad"
+    bad_loc = escape_sql_string_literal(bad_dir.as_uri())
+    calls_dir = tmp_path / f"{table}_calls"
+    udf_name = register_call_recording_udf(spark, f"celeborn_marker_{table_format}", calls_dir)
+
+    spark.sql(f"CREATE VIEW {conflict_view} AS SELECT 1 AS id")
+    try:
+        planned = verify_write_execution(
+            spark,
+            observer_spark,
+            session_id,
+            f"CREATE TABLE {table} USING {table_format} LOCATION '{loc}' AS SELECT 1 AS id",
+            writer_op=writer_op,
+            commit_op=commit_op,
+            expected_stages=ctas_write_topology("celeborn"),
+            expected_preconditions=ctas_stage_preconditions("celeborn"),
+        )
+        assert "CatalogCommandExec" in planned[0].body
+        assert "BarrierExec" in planned[-1].body
+        assert read_ids(spark, table) == [1]
+
+        fail_sql = (
+            f"CREATE TABLE {conflict_view} USING {table_format} LOCATION '{bad_loc}' "  # noqa: S608
+            f"AS SELECT {udf_name}(id) AS id, 100 DIV id AS bad FROM range(0, 4, 1, 2)"
+        )
+        verify_failed_ctas_query(
+            spark,
+            observer_spark,
+            session_id,
+            fail_sql,
+            expected_error_re=r"(?i)already exists",
+            calls_dir=calls_dir,
+            target_dir=bad_dir,
+        )
+    finally:
+        spark.sql(f"DROP VIEW IF EXISTS {conflict_view}")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_celeborn_delta_add_constraint_worker_precondition_gates_driver_alter(
+    spark, observer_spark, session_id, tmp_path
+):
+    verify_delta_add_constraint_barrier(
+        spark,
+        observer_spark,
+        session_id,
+        tmp_path,
+        shuffle_backend="celeborn",
+        table="celeborn_delta_add_constraint_barrier",
+        check_tblproperties=False,
+    )
+
+
+def test_celeborn_iceberg_metadata_only_commits_stay_on_driver(spark, observer_spark, session_id, tmp_path):
+    verify_iceberg_metadata_only_driver_commits(
+        spark, observer_spark, session_id, tmp_path, table="celeborn_iceberg_metadata_driver_commits"
+    )
+
+
+@NON_LAKEHOUSE_FORMATS
+def test_celeborn_single_partition_non_lakehouse_writes_separate_worker_and_driver_stages(
+    spark, observer_spark, session_id, tmp_path, case
+):
+    verify_single_partition_non_lakehouse_writes(
+        spark,
+        observer_spark,
+        session_id,
+        tmp_path,
+        case,
+        shuffle_backend="celeborn",
+        table=f"celeborn_{case.table_format}_single_partition_writes",
+    )

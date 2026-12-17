@@ -11,12 +11,15 @@ use datafusion::common::{
 };
 use datafusion::functions::core::expr_fn::nullif;
 use datafusion::functions::core::getfield::GetFieldFunc;
+use datafusion::functions::expr_fn::isnan;
 use datafusion::logical_expr::expr::{Between, BinaryExpr, Cast, InList};
 use datafusion::logical_expr::utils::{conjunction, disjunction, split_conjunction};
-use datafusion::logical_expr::{Expr, Operator, lit};
+use datafusion::logical_expr::{Expr, ExprSchemable, Operator, lit, when};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 
+use crate::conversion::scalar::{CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS};
+use crate::datasource::pruning::canonicalize_physical_predicate_floats;
 use crate::datasource::{predicate_uses_struct_value, simplify_expr};
 use crate::physical_plan::DeltaMetadataStatsExec;
 use crate::schema::{logical_to_physical_arrow_paths, make_physical_arrow_schema};
@@ -88,8 +91,99 @@ pub(crate) fn build_metadata_filter(
     };
     let predicate = type_partition_columns(predicate, &partition_columns, logical_schema)?;
     let df_schema = input.schema().to_dfschema()?;
+    let predicate = canonicalize_float_comparisons(predicate, &df_schema)?;
     let physical_expr = simplify_expr(session, &df_schema, predicate)?;
+    let physical_expr = canonicalize_physical_predicate_floats(physical_expr)?;
     Ok(Arc::new(FilterExec::try_new(physical_expr, input)?))
+}
+
+fn wrap_canonical_float_expr(expr: Expr, leaf_type: &ArrowDataType) -> Option<Expr> {
+    let (nan_lit, zero_lit) = match leaf_type {
+        ArrowDataType::Float32 => (lit(f32::from_bits(CANONICAL_F32_NAN_BITS)), lit(0.0_f32)),
+        ArrowDataType::Float64 => (lit(f64::from_bits(CANONICAL_F64_NAN_BITS)), lit(0.0_f64)),
+        _ => return Some(expr),
+    };
+    when(isnan(expr.clone()), nan_lit)
+        .otherwise(Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(expr),
+            Operator::Plus,
+            Box::new(zero_lit),
+        )))
+        .ok()
+}
+
+fn canonicalize_float_operand(
+    expr: Expr,
+    df_schema: &datafusion::common::DFSchema,
+) -> Result<Expr> {
+    let Ok(data_type) = expr.get_type(df_schema) else {
+        return Ok(expr);
+    };
+    if matches!(data_type, ArrowDataType::Float32 | ArrowDataType::Float64) {
+        Ok(wrap_canonical_float_expr(expr.clone(), &data_type).unwrap_or(expr))
+    } else {
+        Ok(expr)
+    }
+}
+
+/// Canonicalizes floating-point operands (`-0.0 -> +0.0`, `NaN -> canonical NaN`) only inside
+/// comparison, `IN`, and `BETWEEN` expressions so sign-sensitive casts/functions such as
+/// `CAST(p AS STRING)` still observe the original `-0.0` value.
+pub(crate) fn canonicalize_float_comparisons(
+    predicate: Expr,
+    df_schema: &datafusion::common::DFSchema,
+) -> Result<Expr> {
+    predicate
+        .transform_up(|expr| match expr {
+            Expr::BinaryExpr(BinaryExpr { left, op, right })
+                if matches!(
+                    op,
+                    Operator::Eq
+                        | Operator::NotEq
+                        | Operator::Lt
+                        | Operator::LtEq
+                        | Operator::Gt
+                        | Operator::GtEq
+                        | Operator::IsDistinctFrom
+                        | Operator::IsNotDistinctFrom
+                ) =>
+            {
+                let left = Box::new(canonicalize_float_operand(*left, df_schema)?);
+                let right = Box::new(canonicalize_float_operand(*right, df_schema)?);
+                Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+                    left, op, right,
+                ))))
+            }
+            Expr::InList(InList {
+                expr,
+                list,
+                negated,
+            }) => {
+                let expr = Box::new(canonicalize_float_operand(*expr, df_schema)?);
+                let list = list
+                    .into_iter()
+                    .map(|item| canonicalize_float_operand(item, df_schema))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Transformed::yes(Expr::InList(InList::new(
+                    expr, list, negated,
+                ))))
+            }
+            Expr::Between(Between {
+                expr,
+                negated,
+                low,
+                high,
+            }) => {
+                let expr = Box::new(canonicalize_float_operand(*expr, df_schema)?);
+                let low = Box::new(canonicalize_float_operand(*low, df_schema)?);
+                let high = Box::new(canonicalize_float_operand(*high, df_schema)?);
+                Ok(Transformed::yes(Expr::Between(Between::new(
+                    expr, negated, low, high,
+                ))))
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .map(|transformed| transformed.data)
 }
 
 fn type_partition_columns(
@@ -111,10 +205,8 @@ fn type_partition_columns(
                 .data_type()
                 .clone();
             let value = nullif(expr, lit(""));
-            Ok(Transformed::yes(Expr::Cast(Cast::new(
-                Box::new(value),
-                data_type,
-            ))))
+            let cast_expr = Expr::Cast(Cast::new(Box::new(value), data_type));
+            Ok(Transformed::yes(cast_expr))
         })
         .map(|transformed| transformed.data)
 }

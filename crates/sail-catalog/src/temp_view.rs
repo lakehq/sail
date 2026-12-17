@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use datafusion_expr::LogicalPlan;
 use lazy_static::lazy_static;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{TableColumnStatus, TemporaryViewSource};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -158,15 +159,54 @@ impl TemporaryViewManager {
         Ok(())
     }
 
+    fn matching_name(
+        views: &HashMap<String, Arc<TemporaryView>>,
+        name: &str,
+        case_sensitive: bool,
+    ) -> CatalogResult<Option<String>> {
+        if case_sensitive {
+            return Ok(views.contains_key(name).then(|| name.to_string()));
+        }
+        let mut matches = views
+            .keys()
+            .filter(|key| spark_case_insensitive_name_eq(key, name));
+        let matched = matches.next();
+        if matches.next().is_some() {
+            return Err(CatalogError::InvalidArgument(format!(
+                "ambiguous temporary view name `{name}`"
+            )));
+        }
+        Ok(matched.cloned())
+    }
+
+    pub(crate) fn resolve_name(
+        &self,
+        name: &str,
+        case_sensitive: bool,
+    ) -> CatalogResult<Option<String>> {
+        let views = self.read()?;
+        Self::matching_name(&views, name, case_sensitive)
+    }
+
     pub fn drop_view(&self, name: &str, if_exists: bool) -> CatalogResult<()> {
+        self.drop_view_with_case(name, if_exists, true)
+    }
+
+    pub(crate) fn drop_view_with_case(
+        &self,
+        name: &str,
+        if_exists: bool,
+        case_sensitive: bool,
+    ) -> CatalogResult<()> {
         let mut views = self.write()?;
-        if !views.contains_key(name) && !if_exists {
+        if let Some(key) = Self::matching_name(&views, name, case_sensitive)? {
+            views.remove(&key);
+        } else if !if_exists {
             return Err(CatalogError::NotFound(
                 CatalogObject::TemporaryView,
                 name.to_string(),
             ));
         }
-        views.remove(name);
         Ok(())
     }
 

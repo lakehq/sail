@@ -14,7 +14,7 @@ use super::snapshot::operation::{
     snapshot_change_batch,
 };
 use crate::io::{ManifestReadBudget, StoreContext, load_snapshot_manifest_list_with_budget};
-use crate::operations::snapshot::assign_parent_row_ids;
+use crate::operations::snapshot::assign_manifest_row_ids;
 use crate::operations::write::partition::build_partition_dir;
 use crate::spec::delete_index::PartitionKey;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
@@ -27,7 +27,6 @@ use crate::spec::{
     TableRequirement, TableUpdate,
 };
 use crate::table::files::inherit_manifest_entries;
-use crate::table::metadata_loader::table_metadata_location;
 
 const STAGED_WAP_ID: &str = "wap.id";
 
@@ -149,6 +148,7 @@ pub(super) async fn prepare(
     let mut prepared = prepare_main_reference_update(metadata, current, snapshot_id, output)?;
     let mut replay = Replay::new(
         url,
+        &metadata.properties,
         ManifestListWriteContext {
             version: metadata.format_version,
             snapshot_id,
@@ -184,18 +184,24 @@ pub(super) async fn prepare(
     if let Some(wap) = props.get(STAGED_WAP_ID) {
         summary = summary.with_property(keys::PUBLISHED_WAP_ID, wap);
     }
-    let list_path = format!("metadata/snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+    let list_filename = format!("snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
+    let (list_path, manifest_list_uri) =
+        crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+            &metadata.properties,
+            url,
+            &list_filename,
+        )?;
     let mut snapshot = SnapshotBuilder::new()
         .with_snapshot_id(snapshot_id)
         .with_schema_id(metadata.current_schema_id)
         .with_sequence_number(sequence_number)
-        .with_manifest_list(table_metadata_location(url, &list_path)?)
+        .with_manifest_list(manifest_list_uri)
         .with_summary(summary);
     if let Some(parent) = current {
         snapshot = snapshot.with_parent_snapshot_id(parent);
     }
     if let Some(start) = replay.context.first_row_id {
-        let next = assign_parent_row_ids(&mut replay.manifests, start)
+        let next = assign_manifest_row_ids(&mut replay.manifests, start)
             .map_err(DataFusionError::Execution)?;
         snapshot = snapshot
             .with_first_row_id(start)
@@ -246,6 +252,7 @@ pub(super) async fn prepare(
 
 struct Replay<'a> {
     url: &'a Url,
+    properties: &'a HashMap<String, String>,
     context: ManifestListWriteContext,
     input: ManifestReadBudget,
     remaining_output_bytes: usize,
@@ -260,9 +267,15 @@ struct Replay<'a> {
 }
 
 impl<'a> Replay<'a> {
-    fn new(url: &'a Url, context: ManifestListWriteContext, partition_limit: usize) -> Self {
+    fn new(
+        url: &'a Url,
+        properties: &'a HashMap<String, String>,
+        context: ManifestListWriteContext,
+        partition_limit: usize,
+    ) -> Self {
         Self {
             url,
+            properties,
             context,
             partition_limit,
             input: ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES),
@@ -326,20 +339,26 @@ impl<'a> Replay<'a> {
             let schema = header.schema.clone();
             let mut writer = ManifestWriter::new(Some(self.context.snapshot_id), None, header);
             let mut has_additions = false;
-            for entry in entries {
-                let mut file = entry.data_file;
+            for mut entry in entries {
                 match entry.status {
                     ManifestStatus::Added
-                        if added_paths.insert((file.partition_spec_id, file.file_path.clone())) =>
+                        if added_paths.insert((
+                            entry.data_file.partition_spec_id,
+                            entry.data_file.file_path.clone(),
+                        )) =>
                     {
                         // Replayed additions inherit fresh row IDs from the publishing snapshot.
-                        file.first_row_id = None;
-                        self.record(&file, true, &spec, &schema)?;
-                        writer.add(file);
+                        entry.data_file.first_row_id = None;
+                        self.record(&entry.data_file, true, &spec, &schema)?;
+                        entry.status = ManifestStatus::Added;
+                        entry.snapshot_id = Some(self.context.snapshot_id);
+                        entry.sequence_number = None;
+                        entry.file_sequence_number = None;
+                        writer.add_entry(entry);
                         has_additions = true;
                     }
                     ManifestStatus::Deleted if dynamic => {
-                        self.deleted_paths.insert(file.file_path);
+                        self.deleted_paths.insert(entry.data_file.file_path);
                     }
                     _ => {}
                 }
@@ -481,13 +500,19 @@ impl<'a> Replay<'a> {
     }
 
     fn write_manifest(&mut self, writer: ManifestWriter) -> Result<()> {
-        let path = format!("metadata/{}.avro", uuid::Uuid::new_v4());
+        let filename = format!("{}.avro", uuid::Uuid::new_v4());
+        let (path, manifest_uri) =
+            crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                self.properties,
+                self.url,
+                &filename,
+            )?;
         let bytes = writer
             .to_avro_bytes_with_limit(self.remaining_output_bytes)
             .map_err(DataFusionError::Execution)?;
         let mut descriptor = writer
             .into_manifest_file(
-                table_metadata_location(self.url, &path)?,
+                manifest_uri,
                 self.context.sequence_number,
                 self.context.snapshot_id,
             )
@@ -668,8 +693,11 @@ mod tests {
     use crate::procedure::rewrite_manifests::tests::{entry, rewrite_fixture};
 
     fn replay(url: &Url, version: FormatVersion) -> Replay<'_> {
+        static EMPTY_PROPERTIES: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
         Replay::new(
             url,
+            &EMPTY_PROPERTIES,
             ManifestListWriteContext {
                 version,
                 snapshot_id: 20,
@@ -841,5 +869,42 @@ mod tests {
                 assert_eq!(result.expect("exact budget").len(), 3);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn replay_pick_changes_preserves_empty_metric_maps() {
+        let version = FormatVersion::V2;
+        let mut source_entry = entry(1, version);
+        source_entry.data_file.column_sizes.clear();
+        source_entry.data_file.value_counts.clear();
+        source_entry.data_file.null_value_counts.clear();
+        source_entry.data_file.nan_value_counts.clear();
+        source_entry.data_file.lower_bounds.clear();
+        source_entry.data_file.upper_bounds.clear();
+        source_entry.metric_encoding.empty_column_sizes = true;
+        source_entry.metric_encoding.empty_value_counts = true;
+        source_entry.metric_encoding.empty_null_value_counts = true;
+        source_entry.metric_encoding.empty_nan_value_counts = true;
+        source_entry.metric_encoding.lower_bounds = Some(Box::new([]));
+        source_entry.metric_encoding.upper_bounds = Some(Box::new([]));
+
+        let (store, url, metadata, _) =
+            rewrite_fixture(version, vec![(0, vec![source_entry])], false).await;
+        let source = metadata.current_snapshot().expect("source");
+        let mut pick = replay(&url, version);
+        pick.pick_changes(&store, source, false)
+            .await
+            .expect("source");
+        assert_eq!(pick.artifacts.len(), 1);
+        let replayed =
+            crate::spec::Manifest::parse_avro(&pick.artifacts[0].1).expect("replayed manifest");
+        assert_eq!(replayed.entries.len(), 1);
+        let encoding = &replayed.entries[0].metric_encoding;
+        assert!(encoding.empty_column_sizes);
+        assert!(encoding.empty_value_counts);
+        assert!(encoding.empty_null_value_counts);
+        assert!(encoding.empty_nan_value_counts);
+        assert_eq!(encoding.lower_bounds.as_deref(), Some(&[][..]));
+        assert_eq!(encoding.upper_bounds.as_deref(), Some(&[][..]));
     }
 }

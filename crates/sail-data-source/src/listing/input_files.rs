@@ -48,14 +48,17 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
         let config = source.config();
         let path_glob_filter = config.path_glob_filter.as_ref();
         let direct_only = config.direct_files_only();
-        for (table_path, values) in &config.table_paths {
-            if !listed.insert((
-                table_path.as_str().to_string(),
-                path_glob_filter.map(|filter| filter.as_str().to_string()),
-                direct_only,
-                config.partition_directories_only,
-                values.is_some(),
-            )) {
+        for (root, values) in &config.table_paths {
+            let table_path = &root.url;
+            if !root.has_alternatives()
+                && !listed.insert((
+                    table_path.as_str().to_string(),
+                    path_glob_filter.map(|filter| filter.as_str().to_string()),
+                    direct_only,
+                    config.partition_directories_only,
+                    values.is_some(),
+                ))
+            {
                 continue;
             }
             let store = ctx.runtime_env().object_store(table_path)?;
@@ -65,7 +68,7 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
                 list_partition_files(table_path, store.as_ref(), path_glob_filter).await?
             } else {
                 list_all_files(
-                    table_path,
+                    root,
                     &state,
                     store.as_ref(),
                     path_glob_filter,

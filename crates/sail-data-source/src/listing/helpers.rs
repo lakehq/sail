@@ -26,7 +26,7 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
-use sail_common::utils::hive_partition::partition_value_for_column;
+use sail_common::utils::hive_partition::{partition_value_for_column, unescape_path_name};
 
 use crate::listing::partition::{
     BasePathOptions, cast_partition_value_with_null_name, resolve_partition_read_options,
@@ -388,6 +388,118 @@ fn partition_values_for_file(
 
     directory?;
     Ok(Some(partition_values.into_iter().collect::<Result<_>>()?))
+}
+
+/// Parses and prunes partition values for URL-glob reads whose Hive partition
+/// directories may be separated by ordinary directory components.
+pub(super) struct GlobPartitionMatcher {
+    fields: Vec<FieldRef>,
+    schema: DFSchema,
+    options: BasePathOptions,
+    null_name: String,
+    equalities: Vec<PartitionEquality>,
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+}
+
+impl GlobPartitionMatcher {
+    pub(super) fn try_new(
+        ctx: &dyn Session,
+        partition_fields: &[FieldRef],
+        filters: &[Expr],
+        partition_time_zone: Option<&str>,
+    ) -> Result<Self> {
+        let fields: Vec<FieldRef> = partition_fields
+            .iter()
+            .map(|f| Arc::new(f.as_ref().clone().with_nullable(true)))
+            .collect();
+        let schema =
+            DFSchema::from_unqualified_fields(fields.iter().cloned().collect(), Metadata::new())?;
+        let options = resolve_partition_read_options(ctx, partition_time_zone)?;
+        let null_name = ctx
+            .config_options()
+            .execution
+            .listing_table_hive_default_partition_name
+            .clone();
+        let equalities = leading_equalities(&fields, filters)?;
+        let predicate = utils::conjunction(filters.iter().cloned())
+            .map(|expr| {
+                create_physical_expr(
+                    &expr,
+                    &schema,
+                    &ExecutionProps::new(),
+                    &PhysicalPlanningContext::default(),
+                )
+            })
+            .transpose()?;
+        Ok(Self {
+            fields,
+            schema,
+            options,
+            null_name,
+            equalities,
+            predicate,
+        })
+    }
+
+    pub(super) fn match_file(
+        &self,
+        table_path: &ListingTableUrl,
+        object: ObjectMeta,
+    ) -> Result<Option<PartitionedFile>> {
+        let mut file =
+            PartitionedFile::from(object).with_table_reference(table_path.get_table_ref().clone());
+        if self.fields.is_empty() {
+            return Ok(Some(file));
+        }
+        let path = &file.object_meta.location;
+        let directory = validate_partition_directory(table_path, path);
+        let expected_fields = if directory.is_err() {
+            &self.fields[..self.equalities.len()]
+        } else {
+            &self.fields[..]
+        };
+        let Some(parts) = table_path.strip_prefix(path) else {
+            return Err(internal_datafusion_err!(
+                "file {path} is outside the partition discovery root {table_path}"
+            ));
+        };
+        let mut directories = parts.collect::<Vec<_>>();
+        directories.pop();
+        let parsed: Vec<_> = directories
+            .into_iter()
+            .filter_map(|part| part.split_once('='))
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(name, value)| (unescape_path_name(name), value))
+            .collect();
+        if parsed.len() < expected_fields.len()
+            || parsed
+                .iter()
+                .zip(expected_fields)
+                .any(|((name, _), field)| name.as_ref() != field.name())
+        {
+            return Ok(None);
+        }
+        let mut partition_values = Vec::with_capacity(self.fields.len());
+        for (index, ((_, raw), field)) in parsed.into_iter().zip(&self.fields).enumerate() {
+            let value =
+                cast_partition_value_with_null_name(&self.options, raw, field, &self.null_name);
+            if let Some(equality) = self.equalities.get(index)
+                && !equality.matches(&value)?
+            {
+                return Ok(None);
+            }
+            partition_values.push(value);
+        }
+        directory?;
+        let values = partition_values.into_iter().collect::<Result<Vec<_>>>()?;
+        if let Some(predicate) = &self.predicate
+            && !partition_values_match(&values, &self.schema, predicate.as_ref())?
+        {
+            return Ok(None);
+        }
+        file.partition_values = values;
+        Ok(Some(file))
+    }
 }
 
 /// Discover the partitions on the given path and prune out files
@@ -1489,6 +1601,128 @@ mod tests {
             err_partial.is_err_and(|e| e.to_string().contains("403 Forbidden")),
             "expected 403 propagation when predicate stops short of authorized leaf route"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn glob_partition_matcher_preserves_hive_escaping_nulls_and_timezone() -> Result<()> {
+        use arrow::datatypes::TimeUnit;
+
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        let base = Path::from("table/dir");
+        let make_object = |location: Path| ObjectMeta {
+            location,
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size: 1,
+            e_tag: None,
+            version: None,
+        };
+
+        let string_fields = vec![Arc::new(Field::new("p", DataType::Utf8, true))];
+        let matcher = GlobPartitionMatcher::try_new(&state, &string_fields, &[], None)?;
+
+        let null_file = matcher
+            .match_file(
+                &root,
+                make_object(
+                    append_partition_directory(base.clone(), "p", DEFAULT_PARTITION_NAME)?
+                        .join("part.parquet"),
+                ),
+            )?
+            .ok_or_else(|| internal_datafusion_err!("expected null partition match"))?;
+        assert_eq!(null_file.partition_values, vec![ScalarValue::Utf8(None)]);
+
+        let escaped_default = matcher
+            .match_file(
+                &root,
+                make_object(
+                    append_partition_directory(base.clone(), "p", "%5F_HIVE_DEFAULT_PARTITION__")?
+                        .join("part.parquet"),
+                ),
+            )?
+            .ok_or_else(|| internal_datafusion_err!("expected escaped literal match"))?;
+        assert_eq!(
+            escaped_default.partition_values,
+            vec![ScalarValue::Utf8(Some(DEFAULT_PARTITION_NAME.to_string()))]
+        );
+
+        let escaped_bytes = matcher
+            .match_file(
+                &root,
+                make_object(
+                    append_partition_directory(base.clone(), "p", "%C3%A9")?.join("part.parquet"),
+                ),
+            )?
+            .ok_or_else(|| internal_datafusion_err!("expected escaped bytes match"))?;
+        assert_eq!(
+            escaped_bytes.partition_values,
+            vec![ScalarValue::Utf8(Some("Ã©".to_string()))]
+        );
+
+        let ts_fields = vec![Arc::new(Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            true,
+        ))];
+        let utc_matcher = GlobPartitionMatcher::try_new(&state, &ts_fields, &[], Some("UTC"))?;
+        let plus_two_matcher =
+            GlobPartitionMatcher::try_new(&state, &ts_fields, &[], Some("+02:00"))?;
+        let ts_object = make_object(
+            append_partition_directory(base, "ts", "2024-01-02 03%3A04%3A05")?.join("part.parquet"),
+        );
+        let utc_file = utc_matcher
+            .match_file(&root, ts_object.clone())?
+            .ok_or_else(|| internal_datafusion_err!("expected UTC timestamp match"))?;
+        let plus_two_file = plus_two_matcher
+            .match_file(&root, ts_object)?
+            .ok_or_else(|| internal_datafusion_err!("expected +02:00 timestamp match"))?;
+        let (
+            ScalarValue::TimestampMicrosecond(Some(utc_micros), _),
+            ScalarValue::TimestampMicrosecond(Some(plus_two_micros), _),
+        ) = (
+            &utc_file.partition_values[0],
+            &plus_two_file.partition_values[0],
+        )
+        else {
+            return Err(internal_datafusion_err!("expected timestamp scalars"));
+        };
+        assert_eq!(utc_micros - plus_two_micros, 2 * 3600 * 1_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn glob_partition_matcher_prunes_leading_equality_before_casting_remaining_keys() -> Result<()>
+    {
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        let fields = vec![
+            Arc::new(Field::new("k", DataType::Int32, true)),
+            Arc::new(Field::new("s", DataType::Int32, true)),
+        ];
+        let filters = [col("k").eq(lit(1_i32))];
+        let matcher = GlobPartitionMatcher::try_new(&state, &fields, &filters, None)?;
+        let make_object = |location: &str| ObjectMeta {
+            location: Path::from(location),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size: 1,
+            e_tag: None,
+            version: None,
+        };
+
+        let matching = matcher
+            .match_file(&root, make_object("table/dir/k=1/s=2/part.parquet"))?
+            .ok_or_else(|| internal_datafusion_err!("expected matching partition"))?;
+        assert_eq!(
+            matching.partition_values,
+            vec![ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2))]
+        );
+
+        let excluded =
+            matcher.match_file(&root, make_object("table/dir/k=2/s=bad/part.parquet"))?;
+        assert!(excluded.is_none());
         Ok(())
     }
 }

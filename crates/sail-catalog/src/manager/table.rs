@@ -12,8 +12,9 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest,
     LakehouseResolvedTable, LakehouseScanPlanningRequest, LakehouseScanPlanningResponse,
-    RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest, StagedTableReplacement,
-    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    PublishIcebergTableRequest, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
+    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{
@@ -84,10 +85,18 @@ impl CatalogManager {
         &self,
         name: &'a [T],
     ) -> CatalogResult<Option<&'a str>> {
+        self.format_table_path(name, "delta").await
+    }
+
+    pub async fn format_table_path<'a, T: AsRef<str>>(
+        &self,
+        name: &'a [T],
+        expected_format: &str,
+    ) -> CatalogResult<Option<&'a str>> {
         let [format, path] = name else {
             return Ok(None);
         };
-        if !format.as_ref().eq_ignore_ascii_case("delta") {
+        if !format.as_ref().eq_ignore_ascii_case(expected_format) {
             return Ok(None);
         }
         let path = path.as_ref();
@@ -210,6 +219,17 @@ impl CatalogManager {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .create_table_with_credentials(&database, &table, options)
+            .await
+    }
+
+    pub async fn publish_iceberg_table<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .publish_iceberg_table(&database, &table, request)
             .await
     }
 
@@ -586,6 +606,14 @@ impl CatalogManager {
         if let Some(view) = self.find_temporary_view(reference).await? {
             return Ok(view);
         }
+        self.get_catalog_table_or_view(reference).await
+    }
+
+    /// A permanent CREATE target and a temporary view may share a name.
+    pub(crate) async fn get_catalog_table_or_view<T: AsRef<str>>(
+        &self,
+        reference: &[T],
+    ) -> CatalogResult<TableStatus> {
         self.get_catalog_table_or_view_with(reference, self.get_table(reference), |status| status)
             .await
     }

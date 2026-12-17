@@ -17,7 +17,7 @@ use datafusion::physical_plan::{
     PlanProperties, SendableRecordBatchStream,
 };
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{self, StreamExt};
 use sail_catalog::lakehouse::RegisterStagedDeltaTableRequest;
@@ -40,14 +40,18 @@ use crate::schema::{
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
-    ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata, MetadataValue, SaveMode,
-    StructField, StructType, WriteOverwriteScope, update_materialized_row_tracking_column_names,
+    ColumnMappingMode, ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata,
+    MetadataValue, SaveMode, StructField, StructType, WriteOverwriteScope,
+    update_materialized_row_tracking_column_names,
 };
 use crate::table::{
     create_delta_table_with_object_store, open_catalog_table, open_table_error,
     resolved_delta_catalog_context,
 };
-use crate::transaction::{CommitBuilder, CommitProperties, FinalizedCommit, OperationMetrics};
+use crate::transaction::{
+    CommitBuilder, CommitProperties, CommitReadScope, FinalizedCommit, OperationMetrics,
+    extract_add_partition_key,
+};
 
 const METRIC_NUM_COMMIT_RETRIES: &str = "num_commit_retries";
 const METRIC_CHECKPOINT_CREATED: &str = "checkpoint_created";
@@ -326,7 +330,6 @@ impl DeltaCommitExec {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(())
     }
-
     async fn load_reference_snapshot(
         context: &Arc<TaskContext>,
         lakehouse_table: Option<&LakehouseExecutionContext>,
@@ -613,6 +616,7 @@ impl ExecutionPlan for DeltaCommitExec {
             let mut operation: Option<DeltaOperation> = None;
             let mut operation_metrics = OperationMetrics::default();
             let mut identity_evidence = Vec::new();
+            let mut replaced_files = std::collections::HashSet::new();
             let mut unknown_touched_rows = false;
             let mut data = input_stream;
 
@@ -634,15 +638,15 @@ impl ExecutionPlan for DeltaCommitExec {
                             ))
                         })?;
                         match ca {
-                            CommitAction::Protocol(_) | CommitAction::Metadata(_) => {
-                                initial_actions.push(ca)
-                            }
+                            CommitAction::Protocol(_)
+                            | CommitAction::Metadata(_)
+                            | CommitAction::DomainMetadata(_) => initial_actions.push(ca),
                             _ => actions.push(ca),
                         }
                     }
                     for ExecCommitMeta {
                         row_count,
-                        operation: op,
+                        operation: mut op,
                         operation_metrics: metrics,
                         identity_high_water_marks,
                     } in decoded_meta
@@ -652,6 +656,17 @@ impl ExecutionPlan for DeltaCommitExec {
                         })?;
                         unknown_touched_rows |= metrics.num_removed_files.unwrap_or_default() > 0
                             && metrics.num_touched_rows.is_none();
+                        if let Some(DeltaOperation::Write {
+                            overwrite_scope:
+                                Some(
+                                    WriteOverwriteScope::ReplaceUsing { touched_files, .. }
+                                    | WriteOverwriteScope::ReplaceOn { touched_files, .. },
+                                ),
+                            ..
+                        }) = &mut op
+                        {
+                            replaced_files.extend(touched_files.drain());
+                        }
                         if operation.is_none() {
                             operation = op;
                         }
@@ -678,6 +693,9 @@ impl ExecutionPlan for DeltaCommitExec {
 
             // Prepend initial actions
             let mut final_actions = initial_actions;
+            for dm in &commit_context.domain_metadata_actions {
+                final_actions.push(CommitAction::DomainMetadata(dm.clone()));
+            }
             final_actions.extend(actions);
             if let Some(mut txn) = commit_context.transaction.clone() {
                 txn.last_updated = Some(Utc::now().timestamp_millis());
@@ -793,7 +811,14 @@ impl ExecutionPlan for DeltaCommitExec {
                     })?;
                 let create_mode = match &operation {
                     Some(DeltaOperation::Create { mode, .. }) => *mode,
-                    _ => SaveMode::ErrorIfExists,
+                    _ => match sink_mode {
+                        PhysicalSinkMode::Append => SaveMode::Append,
+                        PhysicalSinkMode::IgnoreIfExists => SaveMode::Ignore,
+                        PhysicalSinkMode::Overwrite
+                        | PhysicalSinkMode::OverwriteIf { .. }
+                        | PhysicalSinkMode::OverwritePartitions => SaveMode::Overwrite,
+                        PhysicalSinkMode::ErrorIfExists => SaveMode::ErrorIfExists,
+                    },
                 };
                 (
                     DeltaOperation::Create {
@@ -816,7 +841,9 @@ impl ExecutionPlan for DeltaCommitExec {
             let needs_full_snapshot = final_actions
                 .iter()
                 .any(|action| matches!(action, CommitAction::Remove(_)))
+                || matches!(sink_mode, PhysicalSinkMode::OverwritePartitions)
                 || operation.read_whole_table()
+                || operation.read_predicate().is_some()
                 || operation.is_table_replace()
                 || operation.is_unconditional_overwrite();
 
@@ -897,6 +924,41 @@ impl ExecutionPlan for DeltaCommitExec {
                 None
             };
 
+            // Use the authoritative Add actions, including any deletion vectors and encoded paths.
+            if !replaced_files.is_empty() {
+                let snapshot = reference.as_ref().ok_or_else(|| {
+                    DataFusionError::Internal("Delta replacement requires a base snapshot".into())
+                })?;
+                let mut removed = Vec::with_capacity(replaced_files.len());
+                let mut matched_paths =
+                    std::collections::HashSet::with_capacity(replaced_files.len());
+                for add in snapshot.adds() {
+                    let path = crate::spec::utils::decode_path(&add.path)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    if replaced_files.contains(&path) {
+                        matched_paths.insert(path);
+                        removed.push(add.clone());
+                    }
+                }
+                if matched_paths.len() != replaced_files.len() {
+                    return internal_err!(
+                        "Delta replacement found files outside the write snapshot"
+                    );
+                }
+                operation_metrics.num_removed_files = Some(removed.len() as u64);
+                operation_metrics.num_removed_bytes = Some(
+                    removed
+                        .iter()
+                        .map(|a| u64::try_from(a.size).unwrap_or_default())
+                        .sum(),
+                );
+                final_actions.extend(
+                    crate::datasource::actions::adds_to_remove_actions(removed)
+                        .into_iter()
+                        .map(CommitAction::Remove),
+                );
+            }
+            let mut explicit_read_scope: Option<CommitReadScope> = None;
             if matches!(sink_mode, PhysicalSinkMode::OverwritePartitions)
                 && let Some(snapshot) = &reference
             {
@@ -918,37 +980,20 @@ impl ExecutionPlan for DeltaCommitExec {
                         Ok((column.physical_name, field.data_type().clone()))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let partition_key = |add: &crate::spec::Add| -> Result<Vec<ScalarValue>> {
-                    partition_fields
-                        .iter()
-                        .map(|(name, data_type)| {
-                            crate::conversion::parse_optional_partition_value(
-                                add.partition_values
-                                    .get(name)
-                                    .and_then(|value| value.as_deref()),
-                                data_type,
-                            )
-                            // ScalarValue compares float bits, while Spark equates signed zeros.
-                            .map(|value| match value {
-                                ScalarValue::Float32(Some(0.0)) => ScalarValue::Float32(Some(0.0)),
-                                ScalarValue::Float64(Some(0.0)) => ScalarValue::Float64(Some(0.0)),
-                                value => value,
-                            })
-                            .map_err(|error| DataFusionError::External(Box::new(error)))
-                        })
-                        .collect()
-                };
                 let partitions = final_actions
                     .iter()
                     .filter_map(|action| match action {
-                        CommitAction::Add(add) => Some(partition_key(add)),
+                        CommitAction::Add(add) => {
+                            Some(extract_add_partition_key(add, &partition_fields))
+                        }
                         _ => None,
                     })
                     .collect::<Result<std::collections::HashSet<_>>>()?;
                 let removed = snapshot.adds().iter().try_fold(
                     Vec::new(),
                     |mut removed, add| -> Result<_> {
-                        if partitions.contains(&partition_key(add)?) {
+                        if partitions.contains(&extract_add_partition_key(add, &partition_fields)?)
+                        {
                             removed.push(add.clone());
                         }
                         Ok(removed)
@@ -959,6 +1004,15 @@ impl ExecutionPlan for DeltaCommitExec {
                         .into_iter()
                         .map(CommitAction::Remove),
                 );
+                let has_metadata_action = final_actions
+                    .iter()
+                    .any(|action| matches!(action, CommitAction::Metadata(_)));
+                if !partitions.is_empty()
+                    && !commit_context.reads_target_table
+                    && !has_metadata_action
+                {
+                    explicit_read_scope = Some(CommitReadScope::PartitionKeys(partitions));
+                }
             }
 
             if table_exists {
@@ -1117,7 +1171,8 @@ impl ExecutionPlan for DeltaCommitExec {
                                 CommitProperties::default()
                                     .with_operation_metrics(operation_metrics)
                                     .with_user_metadata(user_metadata)
-                                    .with_reads_target_table(commit_context.reads_target_table),
+                                    .with_reads_target_table(commit_context.reads_target_table)
+                                    .with_read_scope(explicit_read_scope),
                             )
                             .await?;
                     FinalizedCommit {
@@ -1129,14 +1184,17 @@ impl ExecutionPlan for DeltaCommitExec {
             } else {
                 operation_metrics.finalize_for(&operation);
                 result = commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
-                let pre_commit = CommitBuilder::from(
+                let mut builder = CommitBuilder::from(
                     CommitProperties::default()
                         .with_operation_metrics(operation_metrics)
                         .with_user_metadata(user_metadata)
                         .with_reads_target_table(commit_context.reads_target_table),
                 )
-                .with_actions(final_actions)
-                .build(reference.clone(), log_store.clone(), operation);
+                .with_actions(final_actions);
+                if let Some(read_scope) = explicit_read_scope {
+                    builder = builder.with_read_scope(read_scope);
+                }
+                let pre_commit = builder.build(reference.clone(), log_store.clone(), operation);
                 pre_commit
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -1332,6 +1390,43 @@ fn collect_identity_writer_candidates(
         );
     }
     Ok(candidates)
+}
+
+/// Carry forward identity values already issued by the destination. Match physical
+/// names across renames and round to the incoming column's start and step.
+pub(crate) fn merge_identity_high_water_marks(
+    incoming: &Metadata,
+    incoming_mode: ColumnMappingMode,
+    current: &Metadata,
+    current_mode: ColumnMappingMode,
+) -> Result<Metadata> {
+    let current_schema = current.parse_schema()?;
+    let marks = current_schema
+        .fields()
+        .filter_map(|field| {
+            let mark = metadata_i64(field, &ColumnMetadataKey::IdentityHighWaterMark)?;
+            Some((field.physical_name(current_mode), mark))
+        })
+        .collect::<HashMap<_, _>>();
+    if marks.is_empty() {
+        return Ok(incoming.clone());
+    }
+    let schema = incoming.parse_schema()?;
+    let identities = collect_identity_columns_for_commit(&schema)?;
+    let candidates = schema
+        .fields()
+        .filter_map(|field| {
+            let mark = marks.get(field.physical_name(incoming_mode))?;
+            Some((field.name.clone(), *mark))
+        })
+        .collect();
+    let (schema, changed) =
+        update_identity_high_water_marks_in_schema(schema, &identities, &candidates)?;
+    if changed {
+        Ok(incoming.clone().with_schema(&schema)?)
+    } else {
+        Ok(incoming.clone())
+    }
 }
 
 fn update_identity_high_water_marks_in_schema(

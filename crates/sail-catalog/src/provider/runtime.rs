@@ -20,9 +20,9 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate,
+    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 
 pub struct RuntimeAwareCatalogProvider<P: CatalogProvider> {
@@ -98,6 +98,19 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
 
     fn is_session_local(&self) -> bool {
         self.inner.is_session_local()
+    }
+
+    async fn reserve_managed_table_location(
+        &self,
+        database: &Namespace,
+        table: &str,
+        location: &str,
+        local_dir: Option<&std::path::Path>,
+        reserve: bool,
+    ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
+        self.inner
+            .reserve_managed_table_location(database, table, location, local_dir, reserve)
+            .await
     }
 
     fn case_insensitive_identifiers(&self) -> bool {
@@ -257,6 +270,22 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.run_write("stage_table_replacement", move |inner| async move {
             inner
                 .stage_table_replacement(&database, &table, options)
+                .await
+        })
+        .await
+    }
+
+    async fn publish_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_commit(move |inner| async move {
+            inner
+                .publish_iceberg_table(&database, &table, request)
                 .await
         })
         .await
@@ -913,6 +942,7 @@ mod tests {
             partition_by: vec![],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode,
             properties: vec![],
             is_external: false,

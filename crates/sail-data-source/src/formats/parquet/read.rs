@@ -11,6 +11,7 @@ use datafusion::datasource::physical_plan::parquet::metadata::{
     DFParquetMetadata, ordering_from_parquet_metadata,
 };
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::basic::{
     ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
@@ -354,6 +355,37 @@ fn reconciled_read_schema(
         .collect::<Result<Fields>>()?;
     Ok((fields != schema.fields)
         .then(|| Schema::new_with_metadata(fields, schema.metadata.clone())))
+}
+
+/// Infer the logical Arrow schema of a single Parquet file using Sail's standard
+/// physical-type reconciliation (INT96, embedded Arrow hints, byte arrays) and
+/// Spark footer metadata (`org.apache.spark.sql.parquet.row.metadata`), while
+/// dropping file-specific schema-level metadata so multiple files can be merged.
+pub fn infer_parquet_file_schema(
+    arrow_metadata: &ArrowReaderMetadata,
+    session_timezone: &str,
+) -> Result<SchemaRef> {
+    let int96_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+    let mut schema = reconciled_read_schema(
+        arrow_metadata.metadata().file_metadata(),
+        arrow_metadata.schema().as_ref(),
+        DurationHints::Qualified,
+        Some(&int96_type),
+        Some(false),
+        None,
+    )?
+    .unwrap_or_else(|| arrow_metadata.schema().as_ref().clone());
+    let resolver = DataTypeResolver {
+        session_timezone: Arc::from(session_timezone),
+        default_timestamp_ltz: true,
+        use_large_var_types: false,
+    };
+    let spark_fields = schema
+        .metadata
+        .remove("org.apache.spark.sql.parquet.row.metadata")
+        .and_then(|raw| spark_footer_fields(&raw, &resolver));
+    let fields = spark_fields.unwrap_or(schema.fields);
+    Ok(Arc::new(Schema::new(fields)))
 }
 
 fn parquet_file_schema(

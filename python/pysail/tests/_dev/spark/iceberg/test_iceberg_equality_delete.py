@@ -971,3 +971,213 @@ def test_iceberg_sql_delete_duplicate_complex_rows_and_reinsert(spark, tmp_path)
         ]
     finally:
         _drop_table(spark, name)
+
+
+def test_iceberg_v2_mor_delete_partition_transforms_and_bounds(spark, tmp_path):
+    name = "iceberg_v2_mor_transforms"
+    path = tmp_path / name
+    _drop_table(spark, name)
+    try:
+        spark.sql(f"""
+            CREATE TABLE {name} (
+              id BIGINT,
+              region STRING,
+              ts DATE,
+              score DOUBLE,
+              meta STRUCT<tag: STRING, flags: ARRAY<INT>>
+            )
+            USING iceberg
+            PARTITIONED BY (bucket(4, id), truncate(3, region), years(ts))
+            LOCATION '{_uri_sql(path)}'
+            TBLPROPERTIES (
+              'format-version' = '2',
+              'write.delete.mode' = 'merge-on-read'
+            )
+        """)
+        spark.sql(f"""
+            INSERT INTO {name} VALUES
+              (1L, 'us-east', DATE '2024-03-01', 1.5D, named_struct('tag', 'a', 'flags', array(1, 2))),
+              (2L, 'us-west', DATE '2024-06-15', 2.5D, named_struct('tag', 'b', 'flags', array(3))),
+              (3L, 'eu-north', DATE '2025-01-10', 3.5D, named_struct('tag', 'c', 'flags', array(4, 5))),
+              (4L, 'eu-south', DATE '2025-09-20', 4.5D, named_struct('tag', 'd', 'flags', array(6)))
+        """)  # noqa: S608
+
+        spark.sql(f"DELETE FROM {name} WHERE id IN (2, 3)").collect()  # noqa: S608
+
+        remaining = [
+            (row.id, row.region, row.score, row.meta.tag)
+            for row in spark.sql(f"SELECT id, region, score, meta FROM {name} ORDER BY id").collect()  # noqa: S608
+        ]
+        assert remaining == [(1, "us-east", 1.5, "a"), (4, "eu-south", 4.5, "d")]
+
+        snapshot = _current_snapshot(_find_latest_metadata(path))
+        summary = snapshot["summary"]
+        assert summary["operation"] == "delete"
+        assert int(summary["added-delete-files"]) >= 1
+        assert int(summary["added-position-delete-files"]) == int(summary["added-delete-files"])
+        assert summary["added-position-deletes"] == "2"
+
+        entries = _current_delete_entries(path)
+        assert entries
+        for entry in entries:
+            df = entry.data_file
+            assert df.content == DataFileContent.POSITION_DELETES
+            assert not df.equality_ids
+            assert 2147483546 not in (df.value_counts or {})
+            assert 2147483545 not in (df.value_counts or {})
+            rows = pq.read_table(_local_table_path(df.file_path)).to_pylist()
+            distinct_paths = {r["file_path"] for r in rows}
+            positions = [r["pos"] for r in rows]
+            if len(distinct_paths) == 1:
+                only_path = next(iter(distinct_paths))
+                assert df.lower_bounds[2147483546].decode() == only_path
+                assert df.upper_bounds[2147483546].decode() == only_path
+                assert int.from_bytes(df.lower_bounds[2147483545], "little", signed=True) == min(positions)
+                assert int.from_bytes(df.upper_bounds[2147483545], "little", signed=True) == max(positions)
+            else:
+                assert 2147483546 not in (df.lower_bounds or {})
+                assert 2147483546 not in (df.upper_bounds or {})
+                assert 2147483545 not in (df.lower_bounds or {})
+                assert 2147483545 not in (df.upper_bounds or {})
+
+        assert sorted(
+            StaticTable.from_metadata(_latest_metadata_path(path).as_uri(), properties=pyiceberg_file_io_properties())
+            .scan()
+            .to_arrow()["id"]
+            .to_pylist()
+        ) == [1, 4]
+    finally:
+        _drop_table(spark, name)
+
+
+@pytest.mark.parametrize("granularity", ["partition", "file"])
+def test_iceberg_v2_mor_delete_sequential_granularity_and_dml_interactions(spark, tmp_path, granularity):
+    name = f"iceberg_v2_mor_seq_{granularity}"
+    path = tmp_path / name
+    _drop_table(spark, name)
+    try:
+        spark.sql(f"""
+            CREATE TABLE {name} (
+              id BIGINT,
+              part STRING,
+              score FLOAT,
+              tags ARRAY<STRING>,
+              attrs MAP<STRING, INT>
+            )
+            USING iceberg
+            PARTITIONED BY (part)
+            LOCATION '{_uri_sql(path)}'
+            TBLPROPERTIES (
+              'format-version' = '2',
+              'write.delete.mode' = 'merge-on-read',
+              'write.delete.granularity' = '{granularity}'
+            )
+        """)
+        spark.sql(f"""
+            INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES
+              (1L, 'p1', CAST(1.25 AS FLOAT), array('a'), map('k', 1)),
+              (2L, 'p1', CAST(2.50 AS FLOAT), array('b'), map('k', 2))
+        """)  # noqa: S608
+        spark.sql(f"""
+            INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES
+              (3L, 'p1', CAST(3.75 AS FLOAT), array('c'), map('k', 3)),
+              (4L, 'p2', CAST(4.00 AS FLOAT), array('d'), map('k', 4)),
+              (5L, 'p2', CAST(5.25 AS FLOAT), array('e'), map('k', 5))
+        """)  # noqa: S608
+
+        # Delete rows from both data files in partition p1 in a single MOR DELETE
+        spark.sql(f"DELETE FROM {name} WHERE id IN (1, 3)").collect()  # noqa: S608
+
+        entries = _current_delete_entries(path)
+        assert all(entry.data_file.content == DataFileContent.POSITION_DELETES for entry in entries)
+        assert all(entry.data_file.partition == Record("p1") for entry in entries)
+        if granularity == "file":
+            assert len(entries) == 2
+            referenced_paths = set()
+            for entry in entries:
+                df = entry.data_file
+                lower = df.lower_bounds[2147483546].decode()
+                upper = df.upper_bounds[2147483546].decode()
+                assert lower == upper
+                assert 2147483545 in (df.lower_bounds or {})
+                assert 2147483545 in (df.upper_bounds or {})
+                referenced_paths.add(lower)
+            assert len(referenced_paths) == 2
+        else:
+            assert len(entries) == 1
+            df = entries[0].data_file
+            assert 2147483546 not in (df.lower_bounds or {})
+            assert 2147483546 not in (df.upper_bounds or {})
+            assert 2147483545 not in (df.lower_bounds or {})
+            assert 2147483545 not in (df.upper_bounds or {})
+
+        # Second consecutive MOR DELETE on an already-deleted data file in partition p1
+        spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()  # noqa: S608
+        assert sorted(row.id for row in spark.table(name).collect()) == [4, 5]
+
+        # Follow-up INSERT, UPDATE, and COW DELETE after MOR deletes
+        spark.sql(f"""
+            INSERT INTO {name} VALUES (6L, 'p1', CAST(6.50 AS FLOAT), array('f'), map('k', 6))
+        """)  # noqa: S608
+        spark.sql(f"UPDATE {name} SET score = CAST(9.50 AS FLOAT) WHERE id = 4").collect()  # noqa: S608
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('write.delete.mode' = 'copy-on-write')")
+        spark.sql(f"DELETE FROM {name} WHERE id = 5").collect()  # noqa: S608
+
+        rows = [
+            (row.id, row.part, round(row.score, 2))
+            for row in spark.sql(f"SELECT id, part, score FROM {name} ORDER BY id").collect()  # noqa: S608
+        ]
+        assert rows == [(4, "p2", 9.5), (6, "p1", 6.5)]
+        assert sorted(
+            StaticTable.from_metadata(_latest_metadata_path(path).as_uri(), properties=pyiceberg_file_io_properties())
+            .scan()
+            .to_arrow()["id"]
+            .to_pylist()
+        ) == [4, 6]
+    finally:
+        _drop_table(spark, name)
+
+
+def test_metadata_columns_with_position_and_equality_deletes(spark, sql_catalog):
+    identifier = "default.metadata_with_deletes"
+    name = "metadata_with_deletes"
+    table = sql_catalog.create_table(
+        identifier,
+        Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "v", IntegerType(), required=False),
+        ),
+        properties={"write.delete.mode": "merge-on-read"},
+    )
+    try:
+        table.append(pa.table({"id": pa.array([10, 11, 12], pa.int64()), "v": pa.array([1, 2, 3], pa.int32())}))
+        table.append(pa.table({"id": pa.array([20, 21, 22], pa.int64()), "v": pa.array([4, 5, 6], pa.int32())}))
+        path = _append_equality_delete_snapshot(table, pa.table({"id": pa.array([11], pa.int64())}), [1])
+        spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{_uri_sql(path)}'")
+        # Append a clean file after the equality delete snapshot, then apply a MOR positional delete to file 2.
+        spark.sql(f"INSERT INTO {name} VALUES (30L, 7), (31L, 8)").collect()  # noqa: S608
+        spark.sql(f"DELETE FROM {name} WHERE id = 21").collect()  # noqa: S608
+
+        rows = spark.sql(f"SELECT id, _file, _pos, _spec_id FROM {name} ORDER BY id").collect()  # noqa: S608
+        assert [(r.id, r["_pos"], r["_spec_id"]) for r in rows] == [
+            (10, 0, 0),
+            (12, 2, 0),
+            (20, 0, 0),
+            (22, 2, 0),
+            (30, 0, 0),
+            (31, 1, 0),
+        ]
+        assert len({r["_file"] for r in rows}) == 3
+        assert all(r["_file"].endswith(".parquet") for r in rows)
+
+        filtered = spark.sql(f"SELECT id, _pos FROM {name} WHERE id >= 12 ORDER BY id").collect()  # noqa: S608
+        assert [(r.id, r["_pos"]) for r in filtered] == [
+            (12, 2),
+            (20, 0),
+            (22, 2),
+            (30, 0),
+            (31, 1),
+        ]
+    finally:
+        _drop_table(spark, name)
+        sql_catalog.drop_table(identifier)

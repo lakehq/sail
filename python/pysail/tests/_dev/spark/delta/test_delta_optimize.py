@@ -5,6 +5,7 @@ import shutil
 from collections import Counter
 from contextlib import nullcontext
 from datetime import date
+from decimal import Decimal
 from urllib.parse import unquote
 
 import pytest
@@ -263,3 +264,246 @@ def test_optimize_dv_ratio_and_file_size_boundaries(spark, delta_jvm_spark, tmp_
                     reader.read.format("delta").option("versionAsOf", version).load(str(path)).orderBy("id").collect()
                     == expected
                 )
+
+
+def test_optimize_zorder_basic_where_and_idempotent(spark, tmp_path, request):
+    path = tmp_path / "zorder_basic"
+    name = "optimize_zorder_basic"
+    spark.sql(
+        f"CREATE TABLE {name} (x INT, y INT, part STRING) USING delta "
+        f"PARTITIONED BY (part) LOCATION '{escape_sql_string_literal(str(path))}'"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
+
+    for i in range(4):
+        spark.sql(
+            f"INSERT INTO {name} VALUES ({i}, {10 - i}, 'a'), ({i + 10}, {20 - i}, 'b')"  # noqa: S608
+        ).collect()
+
+    rows_before = spark.table(name).orderBy("part", "x", "y").collect()
+    files_before = _active_files(path)
+    part_b_before = {f.path for f in files_before if f.partitionValues["part"] == "b"}
+    part_a_before = {f.path for f in files_before if f.partitionValues["part"] == "a"}
+    assert len(part_a_before) == 4
+    assert len(part_b_before) == 4
+
+    # OPTIMIZE ... WHERE part = 'a' ZORDER BY (x, y)
+    metrics = spark.sql(f"OPTIMIZE {name} WHERE part = 'a' ZORDER BY (x, y)").first().metrics
+    assert metrics.numFilesRemoved == 4
+    assert metrics.numFilesAdded == 1
+    assert metrics.partitionsOptimized == 1
+    assert metrics.clusteringStats is None
+    assert metrics.zOrderStats is not None
+    assert metrics.zOrderStats.strategyName == "all"
+    assert metrics.zOrderStats.inputCubeFiles.num == 0
+    assert metrics.zOrderStats.inputOtherFiles.num == 4
+    assert metrics.zOrderStats.inputNumCubes == 0
+    assert metrics.zOrderStats.numOutputCubes == 1
+    assert metrics.zOrderStats.mergedFiles.num == 4
+    assert metrics.zOrderStats.mergedNumCubes is None
+
+    after = _active_files(path)
+    assert part_b_before <= {f.path for f in after}
+    part_a_after = [f for f in after if f.partitionValues["part"] == "a"]
+    assert len(part_a_after) == 1
+
+    history = spark.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first()
+    assert history.operation == "OPTIMIZE"
+    assert history.operationParameters["zOrderBy"] == '["x","y"]'
+    assert "part = 'a'" in history.operationParameters["predicate"]
+
+    assert spark.table(name).orderBy("part", "x", "y").collect() == rows_before
+
+    # ZORDER BY uses strategyName="all" (matching Delta Spark), so re-running ZORDER BY rewrites
+    # all files in the matching partition even when it is a single file.
+    reordered = spark.sql(f"OPTIMIZE {name} WHERE part = 'a' ZORDER BY (y, x)").first().metrics
+    assert reordered.numFilesRemoved == 1
+    assert reordered.numFilesAdded == 1
+    assert spark.table(name).orderBy("part", "x", "y").collect() == rows_before
+
+
+@pytest.mark.parametrize("columns", [("id", "ID"), ("id", "id"), ("ID",)])
+def test_optimize_zorder_history_preserves_requested_columns(spark, semantic_table, columns):
+    name, _ = semantic_table
+    spark.sql(f"INSERT INTO {name} VALUES (2, 'a'), (1, 'a')").collect()  # noqa: S608
+    metrics = spark.sql(f"OPTIMIZE {name} ZORDER BY ({', '.join(columns)})").first().metrics
+    assert metrics.numFilesRemoved == metrics.numFilesAdded == 1
+    history = spark.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first()
+    assert history.operation == "OPTIMIZE"
+    assert json.loads(history.operationParameters["zOrderBy"]) == list(columns)
+    assert spark.table(name).orderBy("id").collect() == [Row(id=1, part="a"), Row(id=2, part="a")]
+
+
+def test_optimize_zorder_history_quotes_only_dotted_segments(spark, tmp_path):
+    table = f"delta.`{tmp_path / 'quoted'}`"
+    spark.sql(
+        f"CREATE TABLE {table} (`x-y` INT, `a.b` INT, `名` INT, `a b` INT, `000` INT, s STRUCT<`c.d`: INT>) "
+        "USING delta TBLPROPERTIES ('delta.columnMapping.mode'='name')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, 2, 3, 4, 5, named_struct('c.d', 6))").collect()  # noqa: S608
+    before = spark.table(table).collect()
+    spark.sql(f"OPTIMIZE {table} ZORDER BY (`x-y`, `a.b`, `名`, `a b`, `000`, S.`c.d`, `X-Y`)").collect()
+    history = spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()
+    assert history.operation == "OPTIMIZE"
+    assert json.loads(history.operationParameters["zOrderBy"]) == ["x-y", "`a.b`", "名", "a b", "000", "S.`c.d`", "X-Y"]
+    assert spark.table(table).collect() == before
+
+
+@pytest.mark.parametrize(
+    ("x_type", "prefix"),
+    [
+        ("INT", ""),
+        ("FLOAT", ""),
+        ("DOUBLE", ""),
+        ("DECIMAL(10,2)", "100."),
+        ("DECIMAL(38,2)", "123456789012345678901234567890123456."),
+    ],
+)
+def test_optimize_zorder_clustering_tightens_minmax_stats(spark, tmp_path, request, x_type, prefix):
+    path = tmp_path / "zorder_cluster"
+    name = "optimize_zorder_cluster"
+    spark.sql(
+        f"CREATE TABLE {name} (x {x_type}, y INT, pad STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
+
+    def x_value(x):
+        return f"{prefix}{x:02d}" if prefix else str(x)
+
+    def mean_spans(files):
+        stats = [json.loads(f.stats, parse_float=Decimal) for f in files]
+        # Measure decimal coordinates in units of 0.01, including differences beyond f64 precision.
+        x_span = sum(s["maxValues"]["x"] - s["minValues"]["x"] for s in stats)
+        y_span = sum(s["maxValues"]["y"] - s["minValues"]["y"] for s in stats)
+        return x_span * (100 if prefix else 1) / len(files), y_span / len(files)
+
+    # Interleave the grid across eight files so each one spans both axes.
+    pad = "p" * 200
+    for batch in range(8):
+        values = ", ".join(f"({x_value(x)}, {y}, '{pad}_{x}_{y}')" for x in range(64) for y in range(batch, 64, 8))
+        spark.sql(f"INSERT INTO {name} VALUES {values}").collect()  # noqa: S608
+
+    before_files = _active_files(path)
+    assert len(before_files) == 8
+    before_x_span, before_y_span = mean_spans(before_files)
+    assert before_x_span == 63
+    assert before_y_span >= 56
+
+    rows_before = spark.table(name).orderBy("x", "y").collect()
+    assert rows_before == [
+        Row(x=Decimal(x_value(x)) if prefix else x, y=y, pad=f"{pad}_{x}_{y}") for x in range(64) for y in range(64)
+    ]
+
+    # Force multiple output files so Z-order clustering is observable in per-file min/max stats.
+    with _settings(spark, **{"spark.databricks.delta.optimize.maxFileSize": "4096"}):
+        metrics = spark.sql(f"OPTIMIZE {name} ZORDER BY (x, y)").first().metrics
+
+    after_files = _active_files(path)
+    assert metrics.numFilesRemoved == 8
+    assert metrics.numFilesAdded == len(after_files)
+    assert len(after_files) >= 4
+
+    after_x_span, after_y_span = mean_spans(after_files)
+    assert after_x_span < 40
+    assert after_y_span < 40
+    assert spark.table(name).orderBy("x", "y").collect() == rows_before
+    filtered = spark.sql(
+        f"SELECT count(*) FROM {name} "  # noqa: S608
+        f"WHERE x BETWEEN {x_value(5)} AND {x_value(10)} AND y BETWEEN 12 AND 18"
+    )
+    assert filtered.first()[0] == 42
+
+
+@pytest.mark.parametrize("x_type", ["INT", "STRING"])
+def test_optimize_zorder_uses_partition_local_bounds(spark, tmp_path, x_type):
+    path = tmp_path / "partition_bounds"
+    table = f"delta.`{path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (x {x_type}, y INT, pad STRING, part INT) USING delta PARTITIONED BY (part)"
+    ).collect()
+    # Two identical grids with disjoint numeric domains or long, partition-specific prefixes.
+    x_expr = "part * 1000000 + i" if x_type == "INT" else "concat(repeat(if(part = 0, 'a', 'z'), 12), chr(48 + i))"
+    for batch in range(8):
+        spark.sql(
+            f"INSERT INTO {table} SELECT {x_expr}, y, concat(repeat('p', 200), '_', id), part "  # noqa: S608
+            f"FROM (SELECT id, CAST(floor(id / 512) AS INT) AS part, CAST(id % 64 AS INT) AS i, "
+            f"CAST(floor(id % 512 / 64) * 8 + {batch} AS INT) AS y FROM range(1024))"
+        ).collect()
+    before = spark.table(table).orderBy("part", "x", "y").collect()
+    assert len(before) == 8192
+    with _settings(spark, **{"spark.databricks.delta.optimize.maxFileSize": "4096"}):
+        metrics = spark.sql(f"OPTIMIZE {table} ZORDER BY (x, y)").first().metrics
+    assert metrics.partitionsOptimized == 2
+    assert spark.table(table).orderBy("part", "x", "y").collect() == before
+    files = _active_files(path)
+    for part in (0, 1):
+        x = part * 1_000_000 + 32 if x_type == "INT" else ("a" if part == 0 else "z") * 12 + chr(80)
+        stats = [json.loads(f.stats) for f in files if f.partitionValues["part"] == str(part)]
+        assert len(stats) >= 4
+        for column, midpoint in [("x", x), ("y", 32)]:
+            candidates = [s for s in stats if s["minValues"][column] <= midpoint <= s["maxValues"][column]]
+            assert 0 < len(candidates) < len(stats)
+
+
+def test_optimize_zorder_types_nulls_and_errors(spark, tmp_path, request):
+    path = tmp_path / "zorder_types"
+    name = "optimize_zorder_types"
+    spark.sql(
+        f"CREATE TABLE {name} ("
+        "i INT, l BIGINT, d DOUBLE, s STRING, dt DATE, b BOOLEAN, dec DECIMAL(10, 2), part STRING"
+        f") USING delta PARTITIONED BY (part) LOCATION '{escape_sql_string_literal(str(path))}'"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
+
+    spark.sql(
+        f"INSERT INTO {name} VALUES "  # noqa: S608
+        "(1, 100, 1.5, 'alpha', DATE '2024-01-01', true, CAST(12.34 AS DECIMAL(10, 2)), 'p1'), "
+        "(NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'p1')"
+    ).collect()
+    spark.sql(
+        f"INSERT INTO {name} VALUES "  # noqa: S608
+        "(-5, -200, -3.5, 'beta', DATE '2023-06-15', false, CAST(-9.50 AS DECIMAL(10, 2)), 'p1')"
+    ).collect()
+
+    rows_before = spark.table(name).orderBy("i", "l").collect()
+    before_tree = _tree(path)
+
+    # Error cases must preserve table state.
+    for clause, pattern in [
+        ("ZORDER BY (part)", r"(?i)partition"),
+        ("ZORDER BY (missing)", r"(?i)not found"),
+    ]:
+        with pytest.raises(Exception, match=pattern):
+            spark.sql(f"OPTIMIZE {name} {clause}").collect()
+    assert _tree(path) == before_tree
+
+    # Multi-type ZORDER BY succeeds and preserves all rows including NULLs.
+    metrics = spark.sql(f"OPTIMIZE {name} ZORDER BY (i, l, d, s, dt, b, dec)").first().metrics
+    assert metrics.numFilesRemoved == 2
+    assert metrics.numFilesAdded == 1
+    assert spark.table(name).orderBy("i", "l").collect() == rows_before
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeZOrderSuite.scala#L163-L197
+@pytest.mark.parametrize("mapping", ["none", "name", "id"])
+def test_zorder_requires_statistics(spark, tmp_path, mapping):
+    path = tmp_path / "stats"
+    table = f"delta.`{path}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, nested STRUCT<a: INT, b: INT>) USING delta "
+        f"TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '2', 'delta.columnMapping.mode' = '{mapping}')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, named_struct('a', 2, 'b', 3))").collect()  # noqa: S608
+    before = _tree(path)
+    sql = f"OPTIMIZE {table} ZORDER BY (nested.b)"
+    with pytest.raises(Exception, match="DELTA_ZORDERING_ON_COLUMN_WITHOUT_STATS"):
+        spark.sql(sql).collect()
+    assert _tree(path) == before
+    with _settings(spark, **{"spark.sql.caseSensitive": "true"}), pytest.raises(Exception, match="not found"):
+        spark.sql(f"OPTIMIZE {table} ZORDER BY (NESTED.A)").collect()
+    assert _tree(path) == before
+    assert spark.sql(f"OPTIMIZE {table} ZORDER BY (NESTED.A)").first().metrics.numFilesRemoved == 1
+    with _settings(spark, **{"spark.databricks.delta.optimize.zorder.checkStatsCollection.enabled": "false"}):
+        assert spark.sql(sql).first().metrics.numFilesRemoved == 1
+    assert spark.table(table).collect() == [Row(id=1, nested=Row(a=2, b=3))]

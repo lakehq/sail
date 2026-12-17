@@ -15,6 +15,7 @@ use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, DeltaMetadataInfo, DeltaProtocolInfo,
 };
+use sail_common_datafusion::catalog::same_storage_location;
 use sail_common_datafusion::utils::retry::parse_retry_after;
 use tokio::sync::OnceCell;
 
@@ -375,6 +376,17 @@ impl UnityCatalogProvider {
         }
     }
 
+    /// Returns `true` when the catalog is already known to expose the Delta REST API (`v1`).
+    pub(super) fn is_delta_v1_latched(&self, catalog_name: &str) -> bool {
+        if let Some(api) = self.fixed_delta_commit_api {
+            return api == DeltaCommitApi::V1;
+        }
+        self.delta_commit_api_cell(catalog_name)
+            .ok()
+            .and_then(|cell| cell.get().copied())
+            == Some(DeltaCommitApi::V1)
+    }
+
     /// Resolves the Delta commit API for `catalog_name` using per-catalog single-flight
     /// caching (`OnceCell`), never latching transient, auth, or unprobed errors.
     ///
@@ -583,11 +595,12 @@ impl UnityCatalogProvider {
     /// errors (`400`, `404`, `501`, auth, transient) are surfaced rather than swallowed,
     /// except for `400 UnsupportedTableFormatException` which explicitly signals that the
     /// table format is not served by the Delta REST API.
-    pub(super) async fn get_delta_catalog_state(
+    pub(super) async fn get_delta_catalog_state_with_probed(
         &self,
         database: &Namespace,
         table: &str,
         resolved: &LakehouseResolvedTable,
+        prefetched_table: Option<ProbedTable>,
     ) -> CatalogResult<DeltaCatalogState> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
         let from_properties = |registered_before_log| {
@@ -603,36 +616,86 @@ impl UnityCatalogProvider {
                     DeltaCatalogManaged::Undetermined
                 },
                 commits: None,
+                data_reorganization_allowed: false,
+                data_cleanup_allowed: false,
                 registered_before_log,
             }
         };
-        let ResolvedDeltaCommitApi::V1 { probed_table } = self
-            .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
-            .await?
-        else {
-            // The legacy API registers a table before version 0 of the table is written.
-            return Ok(from_properties(true));
+        let probed_table = if prefetched_table.is_some() {
+            prefetched_table
+        } else {
+            let ResolvedDeltaCommitApi::V1 { probed_table } = self
+                .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
+                .await?
+            else {
+                // The legacy API registers a table before version 0 of the table is written.
+                return Ok(from_properties(true));
+            };
+            probed_table
         };
         let result = self
             .load_table_or_probed(probed_table, &catalog_name, &schema_name, table)
             .await?;
         match result {
             Ok(response) if is_catalog_managed_load_table(&response) => {
-                let table_id = resolved.execution.table_identity.table_id.as_deref();
+                let allowed = response
+                    .allowed_maintenance_operations
+                    .as_deref()
+                    .unwrap_or_default();
+                let data_reorganization_allowed =
+                    allowed.iter().any(|op| op == "DATA_REORGANIZATION");
+                // Bind the grant to the same managed location as the table API.
+                let identity = &resolved.execution.table_identity;
+                let cleanup_granted = allowed.iter().any(|op| op == "DATA_CLEANUP")
+                    && response.metadata.table_type.as_deref() == Some("MANAGED")
+                    && identity
+                        .table_uri
+                        .as_deref()
+                        .zip(response.metadata.location.as_ref())
+                        .is_some_and(|(uri, location)| {
+                            same_storage_location(uri, &self.normalize_location(location.clone()))
+                        })
+                    && response
+                        .latest_table_version
+                        .is_some_and(|version| version >= 0)
+                    && response.commits.is_some();
+                let table_id = identity.table_id.as_deref();
                 let commits = delta_ratified_commits_from_load_table(
                     response,
                     table,
                     table_id.unwrap_or_default(),
                 )?;
+                // The Delta API returns a contiguous suffix of staged file names. A
+                // published <version>.json is never authoritative for a listed commit.
+                let data_cleanup_allowed = cleanup_granted
+                    && commits.commits.iter().all(|commit| {
+                        !commit.file_name.contains('/')
+                            && commit
+                                .file_name
+                                .strip_suffix(".json")
+                                .is_some_and(|stem| stem.contains('.'))
+                    })
+                    && commits
+                        .commits
+                        .iter()
+                        .rev()
+                        .map(|commit| commit.version)
+                        .eq((1..=commits.latest_table_version)
+                            .rev()
+                            .take(commits.commits.len()));
                 Ok(DeltaCatalogState {
                     catalog_managed: DeltaCatalogManaged::Yes,
                     commits: Some(commits),
+                    data_reorganization_allowed,
+                    data_cleanup_allowed,
                     registered_before_log: false,
                 })
             }
             Ok(_) => Ok(DeltaCatalogState {
                 catalog_managed: DeltaCatalogManaged::No,
                 commits: None,
+                data_reorganization_allowed: false,
+                data_cleanup_allowed: false,
                 registered_before_log: false,
             }),
             Err(e)

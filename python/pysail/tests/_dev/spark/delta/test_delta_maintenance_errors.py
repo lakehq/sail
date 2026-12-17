@@ -18,8 +18,8 @@ from pysail.tests._dev.spark.delta.utils import (
 )
 
 _NATIVE_REJECTION = (
-    r"(?i)(not implemented|not supported|unsupported|FULL mode only|parse error|parser error|syntax error"
-    r"|^invalid argument: found (?:RESTORE|REORG|GENERATE|FEATURE|CONVERT|USING) "
+    r"(?i)(not implemented|not supported|unsupported|parse error|parser error|syntax error"
+    r"|^invalid argument: found (?:REORG|GENERATE|FEATURE|USING) "
     r"at \d+:\d+ expected [^\n]+$)"
 )
 
@@ -86,6 +86,7 @@ def test_vacuum_invalid_target_preserves_files(spark, semantic_table, tmp_path, 
     [
         pytest.param("RETAIN -1 HOURS", r"^invalid argument: found - at \d+:\d+ expected number$", id="negative"),
         pytest.param("RETAIN 0 HOURS", "(?i)(retention|retain)", id="zero-guard"),
+        pytest.param("LITE RETAIN 0 HOURS", "(?i)(retention|retain)", id="lite-zero-guard"),
         pytest.param("RETAIN 1 HOURS", "(?i)(retention|retain)", id="short-guard"),
         pytest.param("RETAIN 168 HOURS RETAIN 200 HOURS", "(?i)duplicate", id="duplicate-retain"),
         pytest.param("DRY RUN DRY RUN", "(?i)duplicate", id="duplicate-dry-run"),
@@ -159,8 +160,6 @@ def test_history_invalid_limits_preserve_table(spark, semantic_table, limit, err
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param("RESTORE TABLE {target} TO VERSION AS OF 0", id="restore-version"),
-        pytest.param("RESTORE {target} TO TIMESTAMP AS OF '2020-01-01 00:00:00'", id="restore-time"),
         pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("REORG TABLE {target} WHERE part = 'a' APPLY (PURGE)", id="reorg-partition"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
@@ -168,10 +167,6 @@ def test_history_invalid_limits_preserve_table(spark, semantic_table, limit, err
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors", id="drop-feature"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors TRUNCATE HISTORY", id="drop-feature-history"),
         pytest.param("OPTIMIZE {target} FULL", id="optimize-full"),
-        pytest.param("OPTIMIZE {target} ZORDER BY (id)", id="zorder"),
-        pytest.param("OPTIMIZE {target} ZORDER BY (part)", id="zorder-partition"),
-        pytest.param("OPTIMIZE {target} ZORDER BY (missing)", id="zorder-missing"),
-        pytest.param("VACUUM {target} LITE", id="vacuum-lite"),
         pytest.param("VACUUM {target} USING INVENTORY {target}", id="vacuum-inventory"),
     ],
 )
@@ -199,7 +194,6 @@ def test_unsupported_native_maintenance_preserves_state(spark, semantic_table, c
     "command",
     [
         pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
-        pytest.param("RESTORE TABLE {target} TO VERSION AS OF 0", id="restore"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors TRUNCATE HISTORY", id="drop-feature"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
     ],
@@ -275,9 +269,10 @@ def test_clone_destination_modes(spark, semantic_table, tmp_path, destination_ki
 
 @pytest.mark.parametrize("destination_kind", ["missing", "delta", "parquet", "self"])
 @pytest.mark.parametrize(
-    ("clause", "token"), [("VERSION AS OF 1", "VERSION"), ("TIMESTAMP AS OF '2020-01-01'", "TIMESTAMP")]
+    "clause",
+    ["VERSION AS OF 99", "VERSION AS OF -1", "TIMESTAMP AS OF '2020-01-01'"],
 )
-def test_historical_clone_protects_both_tables(spark, semantic_table, tmp_path, destination_kind, clause, token):
+def test_historical_clone_protects_both_tables(spark, semantic_table, tmp_path, destination_kind, clause):
     name, source = semantic_table
     spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # noqa: S608
     dest = tmp_path / "destination"
@@ -287,7 +282,10 @@ def test_historical_clone_protects_both_tables(spark, semantic_table, tmp_path, 
         dest = source
     before = _tree(tmp_path)
     exists = dest.exists()
-    with pytest.raises(Exception, match=rf"found {token} at \d+:\d+ expected"):
+    with pytest.raises(
+        Exception,
+        match=r"(?i)(does not exist|no version|already exists|not empty|non-overlapping|missing|version)",
+    ):
         spark.sql(f"CREATE TABLE delta.`{dest}` SHALLOW CLONE {name} {clause}").collect()
     assert _tree(tmp_path) == before
     assert dest.exists() == exists
@@ -316,11 +314,9 @@ def test_clone_missing_source_does_not_create_state(spark, semantic_table, tmp_p
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param("RESTORE TABLE {target} TO VERSION AS OF 0", id="restore"),
         pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors", id="drop-feature"),
-        pytest.param("CONVERT TO DELTA parquet.`{missing}`", id="convert"),
     ],
 )
 def test_unsupported_native_missing_target_does_not_create_state(spark, semantic_table, tmp_path, command):
@@ -329,7 +325,7 @@ def test_unsupported_native_missing_target_does_not_create_state(spark, semantic
     missing = tmp_path / "missing"
     before = _tree(tmp_path)
     with pytest.raises(Exception, match=_NATIVE_REJECTION):
-        spark.sql(command.format(target=f"delta.`{missing}`", missing=missing)).collect()
+        spark.sql(command.format(target=f"delta.`{missing}`")).collect()
     assert _tree(tmp_path) == before
     assert not missing.exists()
     assert spark.table(name).collect() == [Row(id=1, part="a")]
@@ -350,30 +346,6 @@ def test_delta_inspection_invalid_target_protects_source(spark, tmp_path, comman
     assert path.exists() == exists
     if kind == "parquet":
         assert spark.read.parquet(str(path)).orderBy("id").collect() == [Row(id=i) for i in range(3)]
-
-
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/ConvertToDeltaSQLSuite.scala#L25-L59
-@pytest.mark.parametrize("partitioned", [False, True])
-@pytest.mark.parametrize("statistics", ["", "NO STATISTICS"], ids=["statistics", "no-statistics"])
-def test_unsupported_convert_preserves_parquet(spark, tmp_path, partitioned, statistics):
-    path = tmp_path / "parquet"
-    data = spark.createDataFrame([(1, "a"), (2, None)], "id LONG, part STRING")
-    writer = data.coalesce(1).write
-    if partitioned:
-        writer = writer.partitionBy("part")
-    writer.parquet(str(path))
-    original = spark.read.parquet(str(path))
-    rows, schema = original.orderBy("id").collect(), original.schema
-    before = _tree(path)
-    with pytest.raises(Exception, match=_NATIVE_REJECTION):
-        spark.sql(
-            f"CONVERT TO DELTA parquet.`{path}` {statistics} {'PARTITIONED BY (part STRING)' if partitioned else ''}"
-        ).collect()
-    assert _tree(path) == before
-    assert not (path / "_delta_log").exists()
-    preserved = spark.read.parquet(str(path))
-    assert preserved.schema == schema
-    assert preserved.orderBy("id").collect() == rows
 
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/IdentityColumnSyncSuite.scala#L58-L82

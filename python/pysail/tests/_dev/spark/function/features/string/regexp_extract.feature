@@ -73,7 +73,6 @@ Feature: regexp_extract() extracts regex capture groups from strings
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null string literal yields a non-nullable string
       When query
         """
@@ -85,7 +84,6 @@ Feature: regexp_extract() extracts regex capture groups from strings
          |-- result: string (nullable = false)
         """
 
-    @sail-bug
     Scenario: a non-null string column yields a non-nullable string
       When query
         """

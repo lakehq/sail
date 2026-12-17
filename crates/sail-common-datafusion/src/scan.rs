@@ -118,6 +118,11 @@ pub struct ParquetRowGroup {
     pub num_rows: u64,
 }
 
+/// Marks a [`PartitionedFile`] as protocol-immutable (e.g. Delta Lake or Iceberg data files)
+/// so distributed workers and Parquet caches know remote caching is safe without `e_tag`/`version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImmutableParquetFile;
+
 /// Fetches Parquet footer metadata for scan planning, allowing cache-scoping
 /// implementations (such as `sail-cache`) to wrap metadata reads without
 /// introducing a crate dependency cycle.

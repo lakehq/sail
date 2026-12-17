@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, BinaryBuilder, StringBuilder};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::{as_binary_array, as_string_array};
-use datafusion_common::{Result, exec_err, plan_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_common::{Result, exec_err, internal_err, plan_err};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use datafusion_functions::utils::make_scalar_function;
 
 /// The RFC 4648 base32 alphabet.
@@ -89,15 +91,21 @@ impl ScalarUDFImpl for ToBase32 {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [arg_type] = arg_types else {
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
             return plan_err!(
                 "{} expects 1 argument, but got {}",
                 self.name(),
-                arg_types.len()
+                args.arg_fields.len()
             );
         };
-        match arg_type {
+        match arg.data_type() {
             DataType::Null
             | DataType::Utf8
             | DataType::LargeUtf8
@@ -105,7 +113,11 @@ impl ScalarUDFImpl for ToBase32 {
             | DataType::Binary
             | DataType::LargeBinary
             | DataType::BinaryView
-            | DataType::FixedSizeBinary(_) => Ok(DataType::Utf8),
+            | DataType::FixedSizeBinary(_) => Ok(Arc::new(Field::new(
+                self.name(),
+                DataType::Utf8,
+                arg.is_nullable() || arg.data_type().is_null(),
+            ))),
             other => plan_err!("{} expects BINARY or STRING, got {other}", self.name()),
         }
     }
@@ -170,7 +182,24 @@ impl ScalarUDFImpl for FromBase32 {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Binary)
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
+            return plan_err!(
+                "{} expects 1 argument, but got {}",
+                self.name(),
+                args.arg_fields.len()
+            );
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Binary,
+            arg.is_nullable() || arg.data_type().is_null(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -239,16 +268,18 @@ mod tests {
     }
 
     fn invoke_scalar(udf: &dyn ScalarUDFImpl, arg: ScalarValue) -> Result<ScalarValue> {
-        use datafusion::arrow::datatypes::Field;
         use datafusion_common::config::ConfigOptions;
 
-        let arg_type = arg.data_type();
-        let return_type = udf.return_type(std::slice::from_ref(&arg_type))?;
+        let arg_field = Arc::new(Field::new("v", arg.data_type(), true));
+        let return_field = udf.return_field_from_args(ReturnFieldArgs {
+            arg_fields: std::slice::from_ref(&arg_field),
+            scalar_arguments: &[Some(&arg)],
+        })?;
         let result = udf.invoke_with_args(ScalarFunctionArgs {
             args: vec![ColumnarValue::Scalar(arg)],
-            arg_fields: vec![Arc::new(Field::new("v", arg_type, true))],
+            arg_fields: vec![arg_field],
             number_rows: 1,
-            return_field: Arc::new(Field::new("r", return_type, true)),
+            return_field,
             config_options: Arc::new(ConfigOptions::default()),
         })?;
         match result {

@@ -26,6 +26,7 @@ use sail_common_datafusion::datasource::{
     CatalogFileCommit, DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode,
     SourceInfo, find_path_in_options, get_partition_columns_and_file_schema,
 };
+use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use url::Url;
@@ -206,17 +207,12 @@ pub struct ListingDataSource<T: FormatFactory> {
     phantom: PhantomData<T>,
 }
 
-#[async_trait]
-impl<T: FormatFactory> DataSource for ListingDataSource<T> {
-    fn name(&self) -> &str {
-        T::name()
-    }
-
-    async fn create_source(
+impl<T: FormatFactory> ListingDataSource<T> {
+    async fn create_listing_source(
         &self,
         ctx: &dyn Session,
         info: SourceInfo,
-    ) -> Result<Arc<dyn TableSource>> {
+    ) -> Result<ListingTableSource> {
         let SourceInfo {
             paths,
             lakehouse_table,
@@ -250,10 +246,11 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 sampling,
                 SchemaSampling::SingleParquet | SchemaSampling::MergeParquet { .. }
             );
+        let parquet_path_read = T::name() == "parquet" && lakehouse_table.is_none();
         let urls = if lakehouse_table.is_some() {
             resolve_catalog_read_urls(ctx, paths, hadoop_paths).await?
         } else {
-            resolve_read_urls(ctx, paths, hadoop_paths).await?
+            resolve_read_urls(ctx, paths, hadoop_paths, parquet_path_read).await?
         };
         let base_path = (hadoop_paths && !recursive)
             .then(|| resolve_base_path(ctx, read_case_sensitive, &options, &urls, path))
@@ -318,13 +315,26 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             }
             None => {
                 let format = T::name();
-                if hadoop_paths
+                if (hadoop_paths || parquet_path_read)
                     && matches!(format, "csv" | "json" | "parquet")
                     && !sampled_files.iter().any(|sample| {
                         !sample.objects.is_empty()
                             || (format != "parquet" && sample.has_listed_file)
                     })
                 {
+                    if parquet_path_read {
+                        let locations = urls
+                            .iter()
+                            .flatten()
+                            .map(|root| root.url.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(ReadPathError::UnableToInferSchema {
+                            format: "Parquet".into(),
+                            locations,
+                        }
+                        .into());
+                    }
                     return plan_err!(
                         "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for {format}. It must be specified manually."
                     );
@@ -380,7 +390,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             )
         };
         if !inferred_names.is_empty() && !partition_fields.is_empty() {
-            if base_path.is_none() && urls.iter().flatten().any(|url| !url.is_collection()) {
+            if base_path.is_none() && urls.iter().flatten().any(|root| !root.url.is_collection()) {
                 return plan_err!(
                     "Can't create a partitioned table backed by a single file, perhaps the URL is missing a trailing slash?"
                 );
@@ -420,7 +430,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
-        let source = ListingTableSource::try_new(ListingTableSourceConfig {
+        ListingTableSource::try_new(ListingTableSourceConfig {
             output_projection,
             table_paths: urls.into_iter().flatten().map(|url| (url, None)).collect(),
             recursive_file_lookup: recursive,
@@ -435,8 +445,49 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             partition_directories_only,
             partition_time_zone,
             compression,
-        })?;
-        Ok(Arc::new(source))
+        })
+    }
+}
+
+#[async_trait]
+impl<T: FormatFactory> DataSource for ListingDataSource<T> {
+    fn name(&self) -> &str {
+        T::name()
+    }
+
+    async fn create_source(
+        &self,
+        ctx: &dyn Session,
+        info: SourceInfo,
+    ) -> Result<Arc<dyn TableSource>> {
+        Ok(Arc::new(self.create_listing_source(ctx, info).await?))
+    }
+
+    async fn infer_file_table_schema(
+        &self,
+        ctx: &dyn Session,
+        info: SourceInfo,
+    ) -> Result<Option<(SchemaRef, Vec<String>)>> {
+        let source = self.create_listing_source(ctx, info).await?;
+        let partitions = source
+            .config()
+            .schema
+            .table_partition_cols()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        Ok(Some((source.schema(), partitions)))
+    }
+
+    fn parse_partition_value(
+        &self,
+        value: &str,
+        field: &Field,
+        time_zone: Option<&str>,
+    ) -> Result<Option<datafusion_common::ScalarValue>> {
+        Ok(Some(crate::listing::partition::parse_partition_value(
+            value, field, time_zone,
+        )?))
     }
 
     fn supports_registered_partitions(&self) -> bool {
@@ -481,7 +532,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                         "invalid catalog partition location: {location}"
                     )
                 })?;
-                Ok((ListingTableUrl::try_new(url, None)?, Some(p.values)))
+                Ok((ListingTableUrl::try_new(url, None)?.into(), Some(p.values)))
             })
             .collect::<Result<_>>()?;
         let source = ListingTableSource::try_new(ListingTableSourceConfig {
@@ -518,6 +569,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             partition_by,
             bucket_by,
             sort_order,
+            cluster_by: _,
             options,
             lakehouse_table,
             sql_insert: _,
@@ -538,6 +590,8 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         } else {
             resolve_listing_writer_url(path.clone())?
         };
+        // TODO: Support CTAS destination checks with vended credentials. These checks
+        // run before table creation, so a new Glue table still needs ambient S3 list access.
         match mode {
             SinkMode::ErrorIfExists => {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)

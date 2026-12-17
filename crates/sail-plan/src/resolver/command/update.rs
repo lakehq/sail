@@ -240,6 +240,7 @@ impl PlanResolver<'_> {
             .resolve_delta_row_level_check_constraints(
                 &target.format,
                 &target.options,
+                &target.partition_by,
                 &input_schema,
                 state,
             )

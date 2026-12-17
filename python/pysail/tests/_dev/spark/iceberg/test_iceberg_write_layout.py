@@ -13,12 +13,23 @@ import pytest
 from pyiceberg.manifest import ManifestContent
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table import StaticTable
 from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform
 from pyiceberg.types import FixedType, LongType, NestedField, TimestampType, UUIDType
 
-from pysail.testing._dev.spark.steps.iceberg import _current_deletion_vectors, _current_snapshot, _find_latest_metadata
-from pysail.tests._dev.spark.iceberg.test_iceberg_merge import _current_manifest_entries, _local_file_path
+from pysail.testing._dev.spark.steps.iceberg import (
+    _current_deletion_vectors,
+    _current_snapshot,
+    _find_latest_metadata,
+    _latest_metadata_path,
+)
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.tests._dev.spark.iceberg.utils import (
+    _current_manifest_entries,
+    _local_file_path,
+    pyiceberg_file_io_properties,
+)
 
 
 @pytest.mark.parametrize("format_version", [2, 3])
@@ -359,6 +370,11 @@ def test_deletion_vectors_share_puffin_and_preserve_siblings_after_replacement(s
             "Unsupported Iceberg Parquet compression codec: bogus_codec",
         ),
         (
+            "write.parquet.row-group-size-bytes",
+            "0",
+            "Iceberg write.parquet.row-group-size-bytes must be positive",
+        ),
+        (
             "write.format.default",
             "avro",
             "unsupported Iceberg write file format avro for write.format.default",
@@ -399,3 +415,66 @@ def test_iceberg_rejects_invalid_overwrite_mode(spark, tmp_path):
         spark.range(1).write.format("iceberg").mode("overwrite").option("overwrite-mode", "bogus_mode").save(
             path.as_uri()
         )
+
+
+def test_iceberg_row_group_sizing_honors_bytes_without_1m_row_cap(spark, tmp_path):
+    name = "iceberg_row_group_bytes"
+    ctas_name = "iceberg_row_group_bytes_ctas"
+    path = tmp_path / name
+    ctas_path = tmp_path / ctas_name
+    location = escape_sql_string_literal(str(path))
+    ctas_location = escape_sql_string_literal(str(ctas_path))
+    row_count = 1_100_000
+    expected_sum = row_count * (row_count - 1) // 2
+    spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg LOCATION '{location}'")
+    try:
+        # Default write.parquet.row-group-size-bytes (128 MiB) must keep >1,048,576 narrow rows in one row group.
+        spark.sql(f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ CAST(id AS INT) FROM range({row_count})").collect()
+        entries = _current_manifest_entries(path, ManifestContent.DATA)
+        assert len(entries) == 1
+        assert entries[0].data_file.record_count == row_count
+        parquet = pq.ParquetFile(_local_file_path(entries[0].data_file.file_path))
+        assert parquet.metadata.num_row_groups == 1
+        assert parquet.metadata.row_group(0).num_rows == row_count
+        assert len(entries[0].data_file.split_offsets or []) == 1
+
+        summary = spark.sql(f"SELECT COUNT(*), MIN(id), MAX(id), SUM(CAST(id AS BIGINT)) FROM {name}").first()
+        assert tuple(summary) == (row_count, 0, row_count - 1, expected_sum)
+
+        static_table = StaticTable.from_metadata(
+            _latest_metadata_path(path).as_uri(), properties=pyiceberg_file_io_properties()
+        )
+        assert static_table.scan().to_arrow().num_rows == row_count
+
+        # CTAS with an explicit larger byte target also skips the 1,048,576-row cap.
+        spark.sql(
+            f"CREATE TABLE {ctas_name} USING iceberg LOCATION '{ctas_location}' "
+            f"TBLPROPERTIES ('write.parquet.row-group-size-bytes'='268435456') "
+            f"AS SELECT /*+ COALESCE(1) */ CAST(id AS INT) AS id FROM range({row_count})"
+        ).collect()
+        ctas_entries = _current_manifest_entries(ctas_path, ManifestContent.DATA)
+        assert len(ctas_entries) == 1
+        ctas_parquet = pq.ParquetFile(_local_file_path(ctas_entries[0].data_file.file_path))
+        assert ctas_parquet.metadata.num_row_groups == 1
+        assert ctas_parquet.metadata.row_group(0).num_rows == row_count
+
+        # Reducing write.parquet.row-group-size-bytes must split the same narrow input into multiple row groups.
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('write.parquet.row-group-size-bytes'='524288')")
+        spark.sql(
+            f"INSERT OVERWRITE {name} SELECT /*+ COALESCE(1) */ CAST(id AS INT) FROM range({row_count})"
+        ).collect()
+        entries = _current_manifest_entries(path, ManifestContent.DATA)
+        assert len(entries) == 1
+        assert entries[0].data_file.record_count == row_count
+        parquet = pq.ParquetFile(_local_file_path(entries[0].data_file.file_path))
+        assert parquet.metadata.num_row_groups > 1
+        row_group_counts = [parquet.metadata.row_group(i).num_rows for i in range(parquet.metadata.num_row_groups)]
+        assert sum(row_group_counts) == row_count
+        assert all(count < 1_048_576 for count in row_group_counts)
+        assert len(entries[0].data_file.split_offsets or []) == parquet.metadata.num_row_groups
+
+        summary = spark.sql(f"SELECT COUNT(*), MIN(id), MAX(id), SUM(CAST(id AS BIGINT)) FROM {name}").first()
+        assert tuple(summary) == (row_count, 0, row_count - 1, expected_sum)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {ctas_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {name}")

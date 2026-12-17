@@ -45,6 +45,7 @@ use crate::physical_plan::partition_transform_expr::IcebergPartitionTransformExp
 use crate::physical_plan::position_delete_writer::PositionDeleteAccumulator;
 use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::writer_options::IcebergWriterExecOptions;
+use crate::procedure::RewriteSort;
 use crate::row_level_metadata::{MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN};
 use crate::spec::FormatVersion;
 use crate::spec::transform::Transform;
@@ -264,12 +265,35 @@ impl IcebergWriterExec {
         schema: &Schema,
         context: &IcebergWriteContext,
     ) -> Result<Option<LexOrdering>> {
-        if context.sort_order.is_unsorted() {
-            return Ok(None);
-        }
-        context
-            .sort_order
-            .fields
+        let fields = match &context.rewrite_sort {
+            Some(RewriteSort::ZOrder {
+                source_ids,
+                var_length,
+                max_output_size,
+            }) => {
+                let inputs = source_ids
+                    .iter()
+                    .map(|id| Self::source_field_expr(schema, context, *id))
+                    .collect::<Result<Vec<_>>>()?;
+                let expr = crate::physical_plan::IcebergZOrderExpr::try_new(
+                    inputs,
+                    *var_length,
+                    *max_output_size,
+                )?;
+                expr.data_type(schema)?;
+                return Ok(LexOrdering::new([PhysicalSortExpr {
+                    expr: Arc::new(expr),
+                    options: SortOptions {
+                        descending: false,
+                        nulls_first: false,
+                    },
+                }]));
+            }
+            Some(RewriteSort::Ordered { fields, .. }) => fields,
+            None if context.sort_order.is_unsorted() => return Ok(None),
+            None => &context.sort_order.fields,
+        };
+        fields
             .iter()
             .map(|field| {
                 if !field.source_ids.is_empty() {
@@ -560,8 +584,14 @@ impl ExecutionPlan for IcebergWriterExec {
                 table_schema: table_schema.clone(),
                 writer_properties: parquet_properties,
                 target_file_size_bytes,
-                sort_order_id: (!write_context.sort_order.is_unsorted())
-                    .then_some(write_context.sort_order.order_id as i32),
+                sort_order_id: write_context
+                    .rewrite_sort
+                    .as_ref()
+                    .map(RewriteSort::order_id)
+                    .or_else(|| {
+                        (!write_context.sort_order.is_unsorted())
+                            .then_some(write_context.sort_order.order_id as i32)
+                    }),
                 iceberg_schema: Arc::new(iceberg_schema.clone()),
                 partition_spec: write_context.unbound_writer_partition_spec(),
                 variant_shredding,
@@ -655,6 +685,10 @@ impl ExecutionPlan for IcebergWriterExec {
             }
 
             let data_files = writer.close().await.map_err(DataFusionError::Execution)?;
+            let referenced_data_file_paths = position_deletes
+                .as_ref()
+                .map(PositionDeleteAccumulator::referenced_data_file_paths)
+                .unwrap_or_default();
             let delete_files = if let Some(position_deletes) = position_deletes {
                 let data_store_ctx = StoreContext::new(data_object_store, &data_location)?;
                 if base_table_context.is_some_and(|base| base.format_version == FormatVersion::V3) {
@@ -688,6 +722,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 table_uri: table_url.to_string(),
                 row_count: total_rows,
                 removed_data_file_paths: removed_data_file_paths.into_iter().collect(),
+                referenced_data_file_paths,
                 skip_empty_commit: action_summary.is_none()
                     && (row_level_mode == Some(RowLevelWriteMode::CopyOnWrite)
                         || (row_level_mode == Some(RowLevelWriteMode::MergeOnRead)

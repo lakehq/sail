@@ -10,17 +10,16 @@ use datafusion::arrow::array::{
     new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::take;
+use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion_common::cast::{as_large_list_array, as_list_array};
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{
-    DataFusionError, HashSet, Result, assert_eq_or_internal_err, exec_err, internal_err,
-};
+use datafusion_common::{DataFusionError, HashSet, Result, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common_datafusion::metadata::coerced_type_field;
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -58,62 +57,49 @@ impl ScalarUDFImpl for ArrayIntersect {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [array1, array2] = take_function_args(self.name(), arg_types)?;
-
-        match (array1, array2) {
-            (DataType::Null, DataType::Null) => Ok(DataType::new_list(DataType::Null, true)),
-            (DataType::Null, dt) | (dt, DataType::Null) => Ok(dt.clone()),
-
-            (DataType::List(field1), DataType::List(field2)) => {
-                let field = if field1.data_type().is_null() {
-                    field2
-                } else {
-                    field1
-                };
-                Ok(DataType::List(field.clone()))
-            }
-
-            (DataType::LargeList(field1), DataType::LargeList(field2)) => {
-                let field = if field1.data_type().is_null() {
-                    field2
-                } else {
-                    field1
-                };
-                Ok(DataType::LargeList(field.clone()))
-            }
-
-            (DataType::List(field1), DataType::LargeList(field2))
-            | (DataType::LargeList(field1), DataType::List(field2)) => {
-                let field = if field1.data_type().is_null() {
-                    field2
-                } else {
-                    field1
-                };
-                Ok(DataType::LargeList(field.clone()))
-            }
-
-            (dt, _) => Ok(dt.clone()),
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let arg_types = args
-            .arg_fields
-            .iter()
-            .map(|field| field.data_type().clone())
-            .collect::<Vec<_>>();
-        let return_type = self.return_type(&arg_types)?;
+        let [arg1, arg2] = take_function_args(self.name(), args.arg_fields)?;
+        let nullable = arg1.is_nullable()
+            || arg2.is_nullable()
+            || arg1.data_type().is_null()
+            || arg2.data_type().is_null();
+        let return_type = match (arg1.data_type(), arg2.data_type()) {
+            (DataType::Null, DataType::Null) => DataType::new_list(DataType::Null, true),
+            (DataType::Null, DataType::List(field)) | (DataType::List(field), DataType::Null) => {
+                let target =
+                    Field::new(field.name(), field.data_type().clone(), field.is_nullable());
+                DataType::List(Arc::new(coerced_type_field(&target, &[field.as_ref()])?))
+            }
+            (DataType::Null, DataType::LargeList(field))
+            | (DataType::LargeList(field), DataType::Null) => {
+                let target =
+                    Field::new(field.name(), field.data_type().clone(), field.is_nullable());
+                DataType::LargeList(Arc::new(coerced_type_field(&target, &[field.as_ref()])?))
+            }
+            (DataType::Null, dt) | (dt, DataType::Null) => dt.clone(),
+            (DataType::List(field1), DataType::List(field2)) => {
+                DataType::List(Arc::new(intersect_element_field(field1, field2)?))
+            }
+            (DataType::LargeList(field1), DataType::LargeList(field2))
+            | (DataType::List(field1), DataType::LargeList(field2))
+            | (DataType::LargeList(field1), DataType::List(field2)) => {
+                DataType::LargeList(Arc::new(intersect_element_field(field1, field2)?))
+            }
+            (dt, _) => dt.clone(),
+        };
 
-        Ok(Arc::new(Field::new(
-            self.name(),
-            return_type,
-            args.arg_fields.iter().any(|field| field.is_nullable()),
-        )))
+        Ok(Arc::new(Field::new(self.name(), return_type, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        make_scalar_function(array_intersect_inner)(&args.args)
+        let return_field = Arc::clone(&args.return_field);
+        make_scalar_function(move |arrays| array_intersect_inner(arrays, &return_field))(&args.args)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -156,41 +142,57 @@ impl ScalarUDFImpl for ArrayIntersect {
     }
 }
 
-fn array_intersect_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
-    let [array1, array2] = take_function_args("array_intersect", args)?;
-    general_set_op(array1, array2)
+fn intersect_element_field(field1: &FieldRef, field2: &FieldRef) -> Result<Field> {
+    let (name, data_type) = if field1.data_type().is_null() {
+        (field2.name(), field2.data_type().clone())
+    } else {
+        (field1.name(), field1.data_type().clone())
+    };
+    let contains_null = field1.is_nullable() && field2.is_nullable();
+    let target = Field::new(name, data_type, contains_null);
+    coerced_type_field(&target, &[field1.as_ref(), field2.as_ref()])
 }
 
-fn general_set_op(array1: &ArrayRef, array2: &ArrayRef) -> Result<ArrayRef> {
+fn array_intersect_inner(args: &[ArrayRef], return_field: &FieldRef) -> Result<ArrayRef> {
+    let [array1, array2] = take_function_args("array_intersect", args)?;
+    general_set_op(array1, array2, return_field)
+}
+
+fn general_set_op(
+    array1: &ArrayRef,
+    array2: &ArrayRef,
+    return_field: &FieldRef,
+) -> Result<ArrayRef> {
     let len = array1.len();
     match (array1.data_type(), array2.data_type()) {
-        (DataType::Null, DataType::Null) => Ok(new_null_array(
-            &DataType::new_list(DataType::Null, true),
-            len,
-        )),
-        (DataType::Null, dt @ DataType::List(_))
-        | (DataType::Null, dt @ DataType::LargeList(_))
-        | (dt @ DataType::List(_), DataType::Null)
-        | (dt @ DataType::LargeList(_), DataType::Null) => Ok(new_null_array(dt, len)),
-        (DataType::List(field1), DataType::List(field2)) => {
-            let field = if field1.data_type().is_null() {
-                Arc::clone(field2)
-            } else {
-                Arc::clone(field1)
+        (DataType::Null, DataType::Null)
+        | (DataType::Null, DataType::List(_))
+        | (DataType::Null, DataType::LargeList(_))
+        | (DataType::List(_), DataType::Null)
+        | (DataType::LargeList(_), DataType::Null) => {
+            Ok(new_null_array(return_field.data_type(), len))
+        }
+        (DataType::List(_), DataType::List(_)) => {
+            let DataType::List(field) = return_field.data_type() else {
+                return internal_err!(
+                    "array_intersect expected List return field, got {}",
+                    return_field.data_type()
+                );
             };
             let array1 = as_list_array(array1)?;
             let array2 = as_list_array(array2)?;
-            generic_set_lists::<i32>(array1, array2, field)
+            generic_set_lists::<i32>(array1, array2, Arc::clone(field))
         }
-        (DataType::LargeList(field1), DataType::LargeList(field2)) => {
-            let field = if field1.data_type().is_null() {
-                Arc::clone(field2)
-            } else {
-                Arc::clone(field1)
+        (DataType::LargeList(_), DataType::LargeList(_)) => {
+            let DataType::LargeList(field) = return_field.data_type() else {
+                return internal_err!(
+                    "array_intersect expected LargeList return field, got {}",
+                    return_field.data_type()
+                );
             };
             let array1 = as_large_list_array(array1)?;
             let array2 = as_large_list_array(array2)?;
-            generic_set_lists::<i64>(array1, array2, field)
+            generic_set_lists::<i64>(array1, array2, Arc::clone(field))
         }
         (data_type1, data_type2) => {
             internal_err!(
@@ -209,11 +211,9 @@ fn generic_set_lists<OffsetSize: OffsetSizeTrait>(
         return null_element_intersection::<OffsetSize>(l, r, field);
     }
 
-    assert_eq_or_internal_err!(
-        l.value_type(),
-        r.value_type(),
-        "array_intersect is not implemented for '{l:?}' and '{r:?}'"
-    );
+    if !l.value_type().equals_datatype(&r.value_type()) {
+        return internal_err!("array_intersect is not implemented for '{l:?}' and '{r:?}'");
+    }
 
     let converter = RowConverter::new(vec![SortField::new(l.value_type())])?;
 
@@ -292,13 +292,18 @@ fn generic_set_loop<OffsetSize: OffsetSizeTrait>(
     // Gather distinct left-side values by index.
     // Use UInt64Array for LargeList to support values arrays exceeding u32::MAX.
     let final_values = if indices.is_empty() {
-        new_empty_array(&l.value_type())
+        new_empty_array(field.data_type())
     } else if OffsetSize::IS_LARGE {
         let indices = UInt64Array::from(indices.into_iter().map(|i| i as u64).collect::<Vec<_>>());
         take(l_values.as_ref(), &indices, None)?
     } else {
         let indices = UInt32Array::from(indices.into_iter().map(|i| i as u32).collect::<Vec<_>>());
         take(l_values.as_ref(), &indices, None)?
+    };
+    let final_values = if final_values.data_type() == field.data_type() {
+        final_values
+    } else {
+        cast(&final_values, field.data_type())?
     };
 
     let arr = GenericListArray::<OffsetSize>::try_new(
@@ -383,7 +388,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Int32Type};
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::{Result, exec_err};
-    use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
+    use datafusion_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 
     use super::ArrayIntersect;
 
@@ -441,38 +446,57 @@ mod tests {
     }
 
     #[test]
-    fn test_array_intersect_inner_nullability_result_type_match_return_type() -> Result<()> {
+    fn test_array_intersect_inner_nullability_result_type_match_return_field() -> Result<()> {
         let udf = ArrayIntersect::new();
 
-        for inner_nullable in [true, false] {
-            let inner_field = Field::new_list_field(DataType::Int32, inner_nullable);
-            let input_field = Field::new_list("input", Arc::new(inner_field.clone()), true);
+        for left_nullable in [true, false] {
+            for right_nullable in [true, false] {
+                let left_inner = Field::new_list_field(DataType::Int32, left_nullable);
+                let right_inner = Field::new_list_field(DataType::Int32, right_nullable);
+                let left_field =
+                    Arc::new(Field::new_list("left", Arc::new(left_inner.clone()), true));
+                let right_field = Arc::new(Field::new_list(
+                    "right",
+                    Arc::new(right_inner.clone()),
+                    true,
+                ));
+                let arg_fields = [Arc::clone(&left_field), Arc::clone(&right_field)];
+                let return_field = udf.return_field_from_args(ReturnFieldArgs {
+                    arg_fields: &arg_fields,
+                    scalar_arguments: &[None, None],
+                })?;
 
-            let input_array = ListArray::new(
-                inner_field.into(),
-                OffsetBuffer::new(vec![0, 3].into()),
-                Arc::new(Int32Array::new(vec![1, 1, 2].into(), None)),
-                None,
-            );
+                let DataType::List(result_inner) = return_field.data_type() else {
+                    return exec_err!("expected List return type");
+                };
+                assert_eq!(result_inner.is_nullable(), left_nullable && right_nullable);
 
-            let result = udf.invoke_with_args(ScalarFunctionArgs {
-                args: vec![
-                    ColumnarValue::Array(Arc::new(input_array.clone())),
-                    ColumnarValue::Array(Arc::new(input_array)),
-                ],
-                arg_fields: vec![input_field.clone().into(), input_field.clone().into()],
-                number_rows: 1,
-                return_field: input_field.clone().into(),
-                config_options: Arc::new(ConfigOptions::default()),
-            })?;
+                let left_array = ListArray::new(
+                    left_inner.into(),
+                    OffsetBuffer::new(vec![0, 3].into()),
+                    Arc::new(Int32Array::new(vec![1, 1, 2].into(), None)),
+                    None,
+                );
+                let right_array = ListArray::new(
+                    right_inner.into(),
+                    OffsetBuffer::new(vec![0, 3].into()),
+                    Arc::new(Int32Array::new(vec![1, 2, 3].into(), None)),
+                    None,
+                );
 
-            assert_eq!(
-                result.data_type(),
-                udf.return_type(&[
-                    input_field.data_type().clone(),
-                    input_field.data_type().clone()
-                ])?
-            );
+                let result = udf.invoke_with_args(ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Array(Arc::new(left_array)),
+                        ColumnarValue::Array(Arc::new(right_array)),
+                    ],
+                    arg_fields: arg_fields.to_vec(),
+                    number_rows: 1,
+                    return_field: Arc::clone(&return_field),
+                    config_options: Arc::new(ConfigOptions::default()),
+                })?;
+
+                assert_eq!(&result.data_type(), return_field.data_type());
+            }
         }
         Ok(())
     }

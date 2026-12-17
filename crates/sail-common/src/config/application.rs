@@ -554,12 +554,46 @@ pub struct ExecutionConfig {
     pub collect_statistics: bool,
     pub use_row_number_estimates_to_optimize_partitioning: bool,
     pub file_listing_cache: FileListingCacheConfig,
+    pub delta_snapshot_cache: DeltaSnapshotCacheConfig,
+    pub iceberg_metadata_cache: IcebergMetadataCacheConfig,
     pub checkpoint: CheckpointConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileListingCacheConfig {
+    pub r#type: CacheType,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub ttl: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub max_entries: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeltaSnapshotCacheConfig {
+    pub r#type: CacheType,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub ttl: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub max_entries: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergMetadataCacheConfig {
     pub r#type: CacheType,
     #[serde(
         serialize_with = "serialize_non_zero",
@@ -641,6 +675,7 @@ pub struct ParquetConfig {
     pub content_defined_chunking: ParquetCdcConfig,
     pub file_statistics_cache: FileStatisticsCacheConfig,
     pub file_metadata_cache: FileMetadataCacheConfig,
+    pub file_range_cache: FileRangeCacheConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -682,6 +717,27 @@ pub struct FileMetadataCacheConfig {
         deserialize_with = "deserialize_non_zero"
     )]
     pub size_limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRangeCacheConfig {
+    pub r#type: CacheType,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub ttl: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub size_limit: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub max_entry_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

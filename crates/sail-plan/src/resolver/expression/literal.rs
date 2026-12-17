@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::str::FromStr;
 
-use arrow::array::timezone::Tz;
 use arrow::datatypes::Date32Type;
 use chrono::{NaiveTime, Timelike};
 use datafusion_expr::expr::{self, FieldMetadata};
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
-use sail_common_datafusion::utils::datetime::localize_with_fallback;
+use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
 use sail_sql_analyzer::parser::{parse_date, parse_time, parse_timestamp};
 
 use crate::config::DefaultTimestampType;
@@ -65,22 +63,27 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let (datetime, timezone) = parse_timestamp(&value).and_then(|x| x.into_naive())?;
-        let timezone = if timezone.is_empty() {
-            None
-        } else {
-            Some(timezone.parse::<Tz>()?)
+        // Zones in the literal and the session zone are resolved as Spark resolves them, so
+        // aliases such as `IST` and offsets such as `+5:30` or `GMT+8` are accepted. A zone in
+        // the literal must be valid even when the timestamp type ignores it.
+        let localize = |zone: SparkZone| -> PlanResult<_> {
+            Ok(match zone {
+                SparkZone::Fixed(offset) => localize_with_fallback(&offset, &datetime)?,
+                SparkZone::Named(tz) => localize_with_fallback(&tz, &datetime)?,
+            })
         };
+        let timezone = (!timezone.is_empty())
+            .then(|| SparkZone::parse(timezone))
+            .transpose()?;
         let (datetime, timestamp_type) = match (timestamp_type, timezone, self.config.default_timestamp_type) {
             (spec::TimestampType::Configured, None, DefaultTimestampType::TimestampLtz)
             | (spec::TimestampType::WithLocalTimeZone, None, _) => {
-                let tz = Tz::from_str(&self.config.session_timezone)?;
-                let datetime = localize_with_fallback(&tz, &datetime)?;
-                (datetime, spec::TimestampType::WithLocalTimeZone)
+                let zone = SparkZone::parse(&self.config.session_timezone)?;
+                (localize(zone)?, spec::TimestampType::WithLocalTimeZone)
             }
             (spec::TimestampType::Configured, Some(tz), _)
             | (spec::TimestampType::WithLocalTimeZone, Some(tz), _) => {
-                let datetime = localize_with_fallback(&tz, &datetime)?;
-                (datetime, spec::TimestampType::WithLocalTimeZone)
+                (localize(tz)?, spec::TimestampType::WithLocalTimeZone)
             }
             (spec::TimestampType::Configured, None, DefaultTimestampType::TimestampNtz)
             // If the timestamp type is explicitly `TIMESTAMP_NTZ`, the time zone in the literal

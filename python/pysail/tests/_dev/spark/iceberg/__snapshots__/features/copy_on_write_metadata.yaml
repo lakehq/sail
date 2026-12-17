@@ -251,10 +251,10 @@ data:
     key-metadata: null
     manifest-length: <bytes>
     manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 1
+    min-sequence-number: 2
     partition-spec-id: 0
     partitions: []
-    sequence-number: 1
+    sequence-number: 2
   - added-files-count: 1
     added-rows-count: 1
     added-snapshot-id: <snapshot-id>
@@ -266,10 +266,10 @@ data:
     key-metadata: null
     manifest-length: <bytes>
     manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 2
+    min-sequence-number: 1
     partition-spec-id: 0
     partitions: []
-    sequence-number: 2
+    sequence-number: 1
 ---
 name: "test_a_mixed_merge_with_only_runtime_inserts_creates_an_append_snapshot[2].2"
 data:
@@ -418,12 +418,12 @@ data:
 name: "test_cow_rewrites_preserve_versioned_metadata_and_manifests[1-DELETE FROM iceberg_cow_metadata WHERE id = 1-3-9-90].1"
 data:
   manifests:
-  - added-files-count: 0
-    added-rows-count: 0
+  - added-files-count: 1
+    added-rows-count: 1
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 1
-    deleted-rows-count: 2
+    deleted-files-count: 0
+    deleted-rows-count: 0
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -460,12 +460,12 @@ data:
       upper-bound: !!binary |
         Qg==
     sequence-number: 0
-  - added-files-count: 1
-    added-rows-count: 1
+  - added-files-count: 0
+    added-rows-count: 0
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
+    deleted-files-count: 1
+    deleted-rows-count: 2
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -629,54 +629,54 @@ data:
 name: "test_cow_rewrites_preserve_versioned_metadata_and_manifests[1-MERGE INTO iceberg_cow_metadata t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = 100-4-10-190].1"
 data:
   manifests:
+  - added-files-count: 1
+    added-rows-count: 2
+    added-snapshot-id: <snapshot-id>
+    content: data
+    deleted-files-count: 0
+    deleted-rows-count: 0
+    existing-files-count: 0
+    existing-rows-count: 0
+    key-metadata: null
+    manifest-length: <bytes>
+    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
+    min-sequence-number: 0
+    partition-spec-id: 0
+    partitions:
+    - contains-nan: false
+      contains-null: false
+      lower-bound: !!binary |
+        QQ==
+      upper-bound: !!binary |
+        QQ==
+    sequence-number: 0
+  - added-files-count: 1
+    added-rows-count: 2
+    added-snapshot-id: <snapshot-id>
+    content: data
+    deleted-files-count: 0
+    deleted-rows-count: 0
+    existing-files-count: 0
+    existing-rows-count: 0
+    key-metadata: null
+    manifest-length: <bytes>
+    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
+    min-sequence-number: 0
+    partition-spec-id: 0
+    partitions:
+    - contains-nan: false
+      contains-null: false
+      lower-bound: !!binary |
+        Qg==
+      upper-bound: !!binary |
+        Qg==
+    sequence-number: 0
   - added-files-count: 0
     added-rows-count: 0
     added-snapshot-id: <snapshot-id>
     content: data
     deleted-files-count: 1
     deleted-rows-count: 2
-    existing-files-count: 0
-    existing-rows-count: 0
-    key-metadata: null
-    manifest-length: <bytes>
-    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 0
-    partition-spec-id: 0
-    partitions:
-    - contains-nan: false
-      contains-null: false
-      lower-bound: !!binary |
-        QQ==
-      upper-bound: !!binary |
-        QQ==
-    sequence-number: 0
-  - added-files-count: 1
-    added-rows-count: 2
-    added-snapshot-id: <snapshot-id>
-    content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
-    existing-files-count: 0
-    existing-rows-count: 0
-    key-metadata: null
-    manifest-length: <bytes>
-    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 0
-    partition-spec-id: 0
-    partitions:
-    - contains-nan: false
-      contains-null: false
-      lower-bound: !!binary |
-        Qg==
-      upper-bound: !!binary |
-        Qg==
-    sequence-number: 0
-  - added-files-count: 1
-    added-rows-count: 2
-    added-snapshot-id: <snapshot-id>
-    content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -840,54 +840,54 @@ data:
 name: "test_cow_rewrites_preserve_versioned_metadata_and_manifests[1-UPDATE iceberg_cow_metadata SET value = 100 WHERE id = 1-4-10-190].1"
 data:
   manifests:
+  - added-files-count: 1
+    added-rows-count: 2
+    added-snapshot-id: <snapshot-id>
+    content: data
+    deleted-files-count: 0
+    deleted-rows-count: 0
+    existing-files-count: 0
+    existing-rows-count: 0
+    key-metadata: null
+    manifest-length: <bytes>
+    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
+    min-sequence-number: 0
+    partition-spec-id: 0
+    partitions:
+    - contains-nan: false
+      contains-null: false
+      lower-bound: !!binary |
+        QQ==
+      upper-bound: !!binary |
+        QQ==
+    sequence-number: 0
+  - added-files-count: 1
+    added-rows-count: 2
+    added-snapshot-id: <snapshot-id>
+    content: data
+    deleted-files-count: 0
+    deleted-rows-count: 0
+    existing-files-count: 0
+    existing-rows-count: 0
+    key-metadata: null
+    manifest-length: <bytes>
+    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
+    min-sequence-number: 0
+    partition-spec-id: 0
+    partitions:
+    - contains-nan: false
+      contains-null: false
+      lower-bound: !!binary |
+        Qg==
+      upper-bound: !!binary |
+        Qg==
+    sequence-number: 0
   - added-files-count: 0
     added-rows-count: 0
     added-snapshot-id: <snapshot-id>
     content: data
     deleted-files-count: 1
     deleted-rows-count: 2
-    existing-files-count: 0
-    existing-rows-count: 0
-    key-metadata: null
-    manifest-length: <bytes>
-    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 0
-    partition-spec-id: 0
-    partitions:
-    - contains-nan: false
-      contains-null: false
-      lower-bound: !!binary |
-        QQ==
-      upper-bound: !!binary |
-        QQ==
-    sequence-number: 0
-  - added-files-count: 1
-    added-rows-count: 2
-    added-snapshot-id: <snapshot-id>
-    content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
-    existing-files-count: 0
-    existing-rows-count: 0
-    key-metadata: null
-    manifest-length: <bytes>
-    manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 0
-    partition-spec-id: 0
-    partitions:
-    - contains-nan: false
-      contains-null: false
-      lower-bound: !!binary |
-        Qg==
-      upper-bound: !!binary |
-        Qg==
-    sequence-number: 0
-  - added-files-count: 1
-    added-rows-count: 2
-    added-snapshot-id: <snapshot-id>
-    content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -1032,12 +1032,12 @@ data:
 name: "test_cow_rewrites_preserve_versioned_metadata_and_manifests[2-DELETE FROM iceberg_cow_metadata WHERE id = 1-3-9-90].1"
 data:
   manifests:
-  - added-files-count: 0
-    added-rows-count: 0
+  - added-files-count: 1
+    added-rows-count: 1
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 1
-    deleted-rows-count: 2
+    deleted-files-count: 0
+    deleted-rows-count: 0
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -1074,12 +1074,12 @@ data:
       upper-bound: !!binary |
         Qg==
     sequence-number: 2
-  - added-files-count: 1
-    added-rows-count: 1
+  - added-files-count: 0
+    added-rows-count: 0
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
+    deleted-files-count: 1
+    deleted-rows-count: 2
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -1230,12 +1230,12 @@ data:
 name: "test_cow_rewrites_preserve_versioned_metadata_and_manifests[2-MERGE INTO iceberg_cow_metadata t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = 100-4-10-190].1"
 data:
   manifests:
-  - added-files-count: 0
-    added-rows-count: 0
+  - added-files-count: 1
+    added-rows-count: 2
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 1
-    deleted-rows-count: 2
+    deleted-files-count: 0
+    deleted-rows-count: 0
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -1272,12 +1272,12 @@ data:
       upper-bound: !!binary |
         Qg==
     sequence-number: 2
-  - added-files-count: 1
-    added-rows-count: 2
+  - added-files-count: 0
+    added-rows-count: 0
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
+    deleted-files-count: 1
+    deleted-rows-count: 2
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -1428,12 +1428,12 @@ data:
 name: "test_cow_rewrites_preserve_versioned_metadata_and_manifests[2-UPDATE iceberg_cow_metadata SET value = 100 WHERE id = 1-4-10-190].1"
 data:
   manifests:
-  - added-files-count: 0
-    added-rows-count: 0
+  - added-files-count: 1
+    added-rows-count: 2
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 1
-    deleted-rows-count: 2
+    deleted-files-count: 0
+    deleted-rows-count: 0
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -1470,12 +1470,12 @@ data:
       upper-bound: !!binary |
         Qg==
     sequence-number: 2
-  - added-files-count: 1
-    added-rows-count: 2
+  - added-files-count: 0
+    added-rows-count: 0
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
+    deleted-files-count: 1
+    deleted-rows-count: 2
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null

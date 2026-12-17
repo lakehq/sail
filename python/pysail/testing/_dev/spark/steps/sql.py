@@ -511,6 +511,12 @@ def query_result_has_row(match_column: str, match_value: str, query: str, spark)
     assert any(str(row[match_column]) == match_value for row in rows)
 
 
+@then(parsers.parse('query result does not have row where "{match_column}" is "{match_value}"'))
+def query_result_does_not_have_row(match_column: str, match_value: str, query: str, spark) -> None:
+    rows = spark.sql(query).collect()
+    assert all(str(row[match_column]) != match_value for row in rows)
+
+
 @then(
     parsers.parse(
         'query result row where "{match_column}" is "{match_value}" has "{value_column}" containing "{substring}"'
@@ -531,8 +537,8 @@ def query_result_row_value_contains(
 
 
 @then(
-    parsers.parse(
-        'query result row where "{match_column}" is "{match_value}" has "{value_column}" equal to "{expected}"'
+    parsers.re(
+        r'query result row where "(?P<match_column>[^"]+)" is "(?P<match_value>[^"]+)" has "(?P<value_column>[^"]+)" equal to "(?P<expected>[^"]*)"'
     )
 )
 def query_result_row_value_equals(

@@ -555,6 +555,15 @@ pub trait LakeProcedureProvider: Send + Sync {
     /// This does not register the procedure as a public SQL CALL name.
     fn get_procedure(&self, name: &str) -> LakeProcedureResolution;
 
+    /// Write behavior for a procedure-specific relation suffix when the full table name does not exist.
+    fn table_relation_write(
+        &self,
+        _procedure: &str,
+        _suffix: &str,
+    ) -> Option<crate::lakerelation::LakeRelationWrite> {
+        None
+    }
+
     /// Plans the format-owned implementation of a fully bound procedure call.
     ///
     /// The returned implementation becomes the input of the engine-owned procedure boundary. It

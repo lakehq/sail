@@ -35,13 +35,13 @@ use crate::snapshot::{
     DeltaSnapshotConfig, catalog_managed_commit_path, catalog_managed_commit_version,
 };
 use crate::spec::{
-    CommitAction, DeltaError, DeltaOperation, DeltaResult, Metadata, Protocol, TableProperties,
-    commit_path,
+    CommitAction, DeltaError, DeltaOperation, DeltaResult, DomainMetadata, Metadata,
+    TableProperties, commit_path,
 };
 use crate::table::{DeltaSnapshot, load_catalog_managed_commits};
 use crate::transaction::{
-    CatalogManagedStagedCommit, CommitBuilder, CommitData, CommitProperties,
-    check_catalog_managed_commit_conflicts, should_create_checkpoint,
+    CatalogManagedStagedCommit, CommitBuilder, CommitProperties, CommitReadScope,
+    check_catalog_managed_commit_conflicts, commit_retry_backoff, should_create_checkpoint,
 };
 
 #[derive(Debug, Clone)]
@@ -114,12 +114,8 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         latest_backfilled_version: Option<i64>,
     ) -> Result<StagedCommitOutcome> {
         let manager = self.context.extension::<CatalogManager>()?;
-        let mut commit = delta_catalog_managed_commit(
-            table,
-            (base.metadata(), base.protocol()),
-            staged,
-            latest_backfilled_version,
-        );
+        let mut commit =
+            delta_catalog_managed_commit(table, base, staged, latest_backfilled_version);
         let mut resends = 0;
         let mut outcome_unknown = false;
         let mut published_ratified_commits = false;
@@ -346,8 +342,10 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                 "catalog-managed Delta commit requires a base snapshot".to_string(),
             ))
         })?;
-        let blind_append =
-            CommitData::is_blind_append(actions, operation, properties.reads_target_table);
+        let initial_reference = Arc::clone(&reference);
+        let effective_read_scope = properties.read_scope.clone().unwrap_or_else(|| {
+            CommitReadScope::infer(actions, operation, properties.reads_target_table)
+        });
         let mut resolved = self
             .lakehouse_table
             .delta
@@ -386,20 +384,20 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                     reference.version()
                 ))));
             }
-            if blind_append {
+            if latest_version > reference.version() {
                 reference = self
                     .rebase_reference(
                         log_store,
+                        &initial_reference,
                         reference,
                         &response,
                         latest_version,
                         actions,
                         operation,
+                        &effective_read_scope,
                     )
                     .await?;
             }
-            // A commit that is not a blind append is not staged on top of the commits of
-            // other writers, since what it read from the table is not known here.
             if latest_version > reference.version() {
                 return Err(commit_conflict_error(&format!(
                     "another writer committed version {latest_version} of the table after \
@@ -432,6 +430,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                 .into_staged_commit_future_with_catalog_latest_version(
                     latest_version,
                     staging_commits,
+                    Some(initial_reference.version()),
                 );
             let (mut staged, latest_backfilled_version) = stage_and_publish_ratified_commits(
                 self.context,
@@ -473,28 +472,32 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                     return Ok(staged);
                 }
                 StagedCommitOutcome::Conflict(message) => {
-                    if !blind_append || retries >= properties.max_retries() as u64 {
+                    if retries >= properties.max_retries() as u64 {
                         return Err(commit_conflict_error(&message));
                     }
                     retries += 1;
                     conflict = Some((staged.version, message));
+                    commit_retry_backoff(retries as usize).await;
                 }
             }
         }
     }
 
     /// Returns the snapshot of the table at the latest version of the catalog for a commit
-    /// that was prepared from the `reference` snapshot. The commit must not conflict with
-    /// the commits after the `reference` snapshot. The `response` has the ratified commits
+    /// that was prepared from the `initial_snapshot`. The commit must not conflict with
+    /// the commits after the `snapshot`. The `response` has the ratified commits
     /// of the table from version 1.
+    #[expect(clippy::too_many_arguments)]
     async fn rebase_reference(
         &self,
         log_store: &LogStoreRef,
+        initial_snapshot: &DeltaSnapshot,
         snapshot: Arc<DeltaSnapshot>,
         response: &DeltaRatifiedCommitResponse,
         latest_version: i64,
         actions: &[CommitAction],
         operation: &DeltaOperation,
+        read_scope: &CommitReadScope,
     ) -> Result<Arc<DeltaSnapshot>> {
         if latest_version < 0 || snapshot.version() == latest_version {
             return Ok(snapshot);
@@ -511,11 +514,13 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         );
         check_catalog_managed_commit_conflicts(
             log_store,
-            &snapshot,
+            initial_snapshot,
+            snapshot.version(),
             catalog_managed_commits.as_ref(),
             latest_version,
             actions,
             operation,
+            read_scope,
         )
         .await
         .map_err(|e| match e {
@@ -525,10 +530,11 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
             other => NonRetryableError::wrap(DataFusionError::External(Box::new(other))),
         })?;
         let replay_hint = snapshot.replay_hint();
+        let require_files = snapshot.load_config().require_files;
         let snapshot = DeltaSnapshot::try_new(
             log_store.as_ref(),
             DeltaSnapshotConfig {
-                require_files: false,
+                require_files,
                 catalog_managed_commits,
                 ..Default::default()
             },
@@ -1207,7 +1213,7 @@ async fn delete_staged_commit(log_store: &LogStoreRef, staged: &CatalogManagedSt
 
 fn delta_catalog_managed_commit(
     table: &DeltaCatalogManagedTable,
-    base: (&Metadata, &Protocol),
+    base: &DeltaSnapshot,
     staged: &CatalogManagedStagedCommit,
     latest_backfilled_version: Option<i64>,
 ) -> DeltaCatalogCommit {
@@ -1230,24 +1236,34 @@ fn delta_catalog_managed_commit(
 /// the staged commit. The metadata action and the protocol action come with the metadata
 /// and the protocol of the base snapshot.
 fn delta_commit_actions(
-    base: (&Metadata, &Protocol),
+    base: &DeltaSnapshot,
     staged: &CatalogManagedStagedCommit,
 ) -> DeltaCommitActions {
-    let metadata = staged.metadata.as_ref();
-    let protocol = staged.protocol.as_ref();
+    let changes_definition = staged.metadata.is_some()
+        || staged.protocol.is_some()
+        || !staged.domain_metadata.is_empty();
+    let domain_info = |action: &DomainMetadata| DeltaDomainMetadataInfo {
+        domain: action.domain.clone(),
+        configuration: action.configuration.clone(),
+        removed: action.removed,
+    };
     DeltaCommitActions {
-        metadata: metadata.map(delta_metadata_info),
-        base_metadata: metadata.map(|_| delta_metadata_info(base.0)),
-        protocol: protocol.map(delta_protocol_info),
-        base_protocol: protocol.map(|_| delta_protocol_info(base.1)),
-        domain_metadata: staged
-            .domain_metadata
+        metadata: staged.metadata.as_ref().map(delta_metadata_info),
+        base_metadata: changes_definition.then(|| delta_metadata_info(base.metadata())),
+        protocol: staged.protocol.as_ref().map(delta_protocol_info),
+        base_protocol: changes_definition.then(|| delta_protocol_info(base.protocol())),
+        domain_metadata: staged.domain_metadata.iter().map(domain_info).collect(),
+        base_domain_metadata: if changes_definition {
+            [
+                crate::spec::CLUSTERING_DOMAIN_NAME,
+                crate::spec::ROW_TRACKING_DOMAIN_NAME,
+            ]
             .iter()
-            .map(|action| DeltaDomainMetadataInfo {
-                domain: action.domain.clone(),
-                configuration: action.configuration.clone(),
-                removed: action.removed,
-            })
-            .collect(),
+            .filter_map(|name| base.domain_metadata().get(*name))
+            .map(domain_info)
+            .collect()
+        } else {
+            vec![]
+        },
     }
 }

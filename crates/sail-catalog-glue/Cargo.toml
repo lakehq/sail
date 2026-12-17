@@ -13,6 +13,7 @@ rust-version = { workspace = true }
 workspace = true
 
 [dependencies]
+sail-common = { path = "../sail-common" }
 sail-common-datafusion = { path = "../sail-common-datafusion" }
 sail-catalog = { path = "../sail-catalog" }
 
@@ -21,6 +22,7 @@ async-trait = { workspace = true }
 aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
 aws-sdk-glue = { workspace = true }
-aws-smithy-types = { workspace = true }
+aws-sdk-lakeformation = { workspace = true }
 regex = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }

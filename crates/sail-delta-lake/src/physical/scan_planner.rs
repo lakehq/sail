@@ -9,8 +9,8 @@ use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, ToDFSchema};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::utils::conjunction;
+use datafusion::logical_expr::{Expr, TableSource};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -25,8 +25,8 @@ use crate::datasource::scan::{
     map_statistics_to_schema,
 };
 use crate::datasource::{
-    DeltaMetadataAggregateConfig, DeltaScanConfig, df_logical_schema, predicate_uses_struct_value,
-    rewrite_predicate_for_column_mapping, simplify_expr,
+    DeltaMetadataAggregateConfig, DeltaScanConfig, RowTrackingScanColumns,
+    predicate_uses_struct_value, rewrite_predicate_for_column_mapping, simplify_expr,
 };
 use crate::delta_log::LogStoreRef;
 use crate::logical::table_source::{DeltaMetadataAggregateSource, DeltaTableSource};
@@ -61,25 +61,30 @@ pub(crate) async fn plan_delta_scan(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let snapshot = source.snapshot();
     let log_store = source.log_store();
-    let config = source.config().clone();
+    let mut config = source.config().clone();
     snapshot
         .ensure_data_read_supported()
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
 
     let kmode = snapshot.effective_column_mapping_mode();
-    let schema = config
-        .schema
-        .clone()
-        .unwrap_or_else(|| Arc::new(snapshot.schema().clone()));
-
-    let full_logical_schema = df_logical_schema(
-        snapshot,
-        &config.file_column_name,
-        &config.row_index_column_name,
-        &config.commit_version_column_name,
-        &config.commit_timestamp_column_name,
-        Some(schema.clone()),
-    )?;
+    let full_logical_schema = source.schema();
+    // Binding may have selected a user column or a lateral alias over a
+    // potential metadata reference. Avoid materializing unprojected metadata.
+    if !config.file_metadata.is_empty()
+        && projection
+            .is_some_and(|columns| !columns.contains(&(full_logical_schema.fields().len() - 1)))
+    {
+        config.file_metadata.clear();
+    } else if config
+        .file_metadata
+        .iter()
+        .any(|field| field.is_row_tracking())
+    {
+        config.row_tracking_columns = Some(RowTrackingScanColumns::new(
+            snapshot,
+            RowTrackingScanColumns::names(snapshot)?,
+        ));
+    }
     let table_partition_cols = snapshot.metadata().partition_columns().clone();
     let logical_schema = if let Some(used_columns) = projection {
         let mut fields = vec![];
@@ -110,6 +115,17 @@ pub(crate) async fn plan_delta_scan(
     } else {
         Arc::clone(&full_logical_schema)
     };
+
+    // A touched-file or row-index branch can prune both rewrite columns.
+    if config.file_metadata.is_empty()
+        && let Some(tracking) = &config.row_tracking_columns
+        && logical_schema.column_with_name(&tracking.row_id).is_none()
+        && logical_schema
+            .column_with_name(&tracking.commit_version)
+            .is_none()
+    {
+        config.row_tracking_columns = None;
+    }
 
     let (scan_projection, projection_prefix_len) = if let Some(used_columns) = projection {
         let mut scan_projection = used_columns.clone();
@@ -286,6 +302,9 @@ pub(crate) async fn plan_delta_scan(
     let has_row_filter = pushdown_filter.is_some();
     if let DeltaFileSource::Eager(files) = &file_source
         && !row_index_projected
+        && config.row_tracking_columns.is_none()
+        // The adds reader materializes block descriptors after file splitting.
+        && !config.file_metadata.iter().any(|field| field.is_block())
         && !files.iter().any(|add| add.deletion_vector.is_some())
     {
         let output_schema = if let Some(used_columns) = projection {
@@ -409,6 +428,8 @@ pub(crate) async fn plan_delta_metadata_aggregate(
         .ensure_data_read_supported()
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let mut config = table.config().clone();
+    config.file_metadata.clear();
+    config.row_tracking_columns = None;
     config.metadata_aggregate = Some(DeltaMetadataAggregateConfig {
         group_columns: source.group_columns.clone(),
     });

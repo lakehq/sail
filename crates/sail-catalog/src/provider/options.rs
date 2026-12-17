@@ -40,6 +40,8 @@ pub struct CreateTableOptions {
     pub sort_by: Vec<CatalogTableSort>,
     pub bucket_by: Option<CatalogTableBucketBy>,
     #[serde(default)]
+    pub cluster_by: Option<Vec<Vec<String>>>,
+    #[serde(default)]
     pub mode: CreateTableMode,
     pub properties: Vec<(String, String)>,
     pub is_external: bool,
@@ -74,6 +76,10 @@ pub enum StageTableOptions {
         definition: CreateTableOptions,
         source: Box<sail_common_datafusion::catalog::TableKind>,
         backup: sail_common_datafusion::catalog::MigrationBackup,
+    },
+    DeltaConvert {
+        definition: CreateTableOptions,
+        source: Box<sail_common_datafusion::catalog::TableKind>,
     },
     ShallowClone {
         default_location: String,
@@ -286,6 +292,13 @@ pub enum AlterTableOptions {
     AddCheckConstraint {
         name: String,
         expression: String,
+        #[serde(default)]
+        validated_version: Option<i64>,
+    },
+    ClusterBy {
+        columns: Vec<Vec<String>>,
+        #[serde(default)]
+        case_sensitive: bool,
     },
 }
 
@@ -385,12 +398,22 @@ impl From<&AlterTableOptions>
                     if_exists: *if_exists,
                 }
             }
-            AlterTableOptions::AddCheckConstraint { name, expression } => {
-                LakeSourceAlterTableOperation::AddCheckConstraint {
-                    name: name.clone(),
-                    expression: expression.clone(),
-                }
-            }
+            AlterTableOptions::AddCheckConstraint {
+                name,
+                expression,
+                validated_version,
+            } => LakeSourceAlterTableOperation::AddCheckConstraint {
+                name: name.clone(),
+                expression: expression.clone(),
+                validated_version: *validated_version,
+            },
+            AlterTableOptions::ClusterBy {
+                columns,
+                case_sensitive,
+            } => LakeSourceAlterTableOperation::ClusterBy {
+                columns: columns.clone(),
+                case_sensitive: *case_sensitive,
+            },
         }
     }
 }

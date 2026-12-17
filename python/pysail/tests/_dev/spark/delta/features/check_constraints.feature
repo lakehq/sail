@@ -169,6 +169,28 @@ Feature: Delta Lake CHECK Constraints
         | metaData.schemaString.fields[0].name    |
         | metaData.schemaString.fields[0].nullable |
 
+    Scenario: UPDATE rejects NULL for a required struct
+      Given statement template
+        """
+        CREATE TABLE delta_check_constraints_test (id INT, s STRUCT<a: INT> NOT NULL)
+        USING DELTA LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_check_constraints_test VALUES (1, named_struct('a', 10))
+        """
+      Given statement with error DELTA_NOT_NULL_CONSTRAINT_VIOLATED
+        """
+        UPDATE delta_check_constraints_test SET s = NULL WHERE id = 1
+        """
+      When query
+        """
+        SELECT id, s.a FROM delta_check_constraints_test
+        """
+      Then query result
+        | id | a  |
+        | 1  | 10 |
+
   Rule: CHECK constraints are recorded in Delta protocol metadata
 
     Background:
@@ -417,3 +439,35 @@ Feature: Delta Lake CHECK Constraints
       Then query result
         | id |
         | -1 |
+
+  Rule: Reserved constraint names and NULL existing rows
+
+    Scenario: ADD CONSTRAINT rejects reserved __CHAR_VARCHAR_STRING_LENGTH_CHECK__ and existing NULL evaluations
+      Given variable location for temporary directory delta_check_reserved_and_null
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_check_reserved_and_null
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_check_reserved_and_null (
+          id INT,
+          amount INT
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        """
+      Given statement with error (?i)__CHAR_VARCHAR_STRING_LENGTH_CHECK__
+        """
+        ALTER TABLE delta_check_reserved_and_null
+        ADD CONSTRAINT __char_varchar_string_length_check__ CHECK (id > 0)
+        """
+      Given statement
+        """
+        INSERT INTO delta_check_reserved_and_null VALUES (1, NULL)
+        """
+      Given statement with error DELTA_NEW_CHECK_CONSTRAINT_VIOLATION
+        """
+        ALTER TABLE delta_check_reserved_and_null
+        ADD CONSTRAINT amount_positive CHECK (amount > 0)
+        """

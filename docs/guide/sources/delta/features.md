@@ -24,7 +24,7 @@ The Delta protocol defines separate requirements for readers and writers. Older 
 | --------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Table creation and CTAS                       | :white_check_mark: | SQL and the DataFrame writer APIs. The Memory catalog also supports table replacement. See [Table DDL](#table-ddl).                                                                                           |
 | Snapshot reads, append, and full overwrite    | :white_check_mark: | Both partitioned and non-partitioned tables.                                                                                                                                                                  |
-| Conditional overwrite                         | :white_check_mark: | `replaceWhere` and SQL `REPLACE WHERE`.                                                                                                                                                                       |
+| Conditional overwrite                         | :white_check_mark: | Use `replaceWhere` for target filters, `replaceUsing` for incoming keys, or `replaceOn` with `targetAlias` for source and target predicates. SQL supports `REPLACE WHERE`, `REPLACE USING`, and `REPLACE ON`. |
 | Partition clauses on INSERT                   | :white_check_mark: | Static, dynamic, and mixed partition assignments.                                                                                                                                                             |
 | Dynamic partition overwrite                   | :white_check_mark: | `overwritePartitions()`, the `partitionOverwriteMode=dynamic` writer option, or SQL `INSERT OVERWRITE` with dynamic partition overwrite enabled. Cannot be combined with `replaceWhere` or `overwriteSchema`. |
 | Partition pruning and file-statistics pruning | :white_check_mark: | Uses partition values and statistics recorded in the log. MERGE can also prune target files using source keys.                                                                                                |
@@ -54,6 +54,7 @@ For row changes, Sail can rewrite affected files (copy-on-write) or use deletion
 | `DataFrame.mergeInto` | :white_check_mark: | PySpark 4 or later.                                                                                                                                                                                                  |
 | `TRUNCATE TABLE`      | :white_check_mark: | Removes all current rows and retains historical files.                                                                                                                                                               |
 | `SHALLOW CLONE`       | :warning:          | Clones the current snapshot into an independent log referencing the source files. Supports path and Memory catalog targets on the same storage authority, for reader v1 / writer v1–2 tables without table features. |
+| `CONVERT TO DELTA`    | :white_check_mark: | Converts unpartitioned and Hive-partitioned Parquet directories or Parquet catalog tables in-place into Delta tables, with optional `NO STATISTICS` and `PARTITIONED BY`.                                            |
 
 ## Table Features
 
@@ -139,11 +140,13 @@ See the [batch example](./examples#change-data-feed).
 | `DESCRIBE DETAIL`           | :white_check_mark: | Table metadata and current file statistics.                  |
 | `DESCRIBE HISTORY`          | :white_check_mark: | Retained commit information with an optional `LIMIT`.        |
 | `VACUUM FULL`               | :white_check_mark: | FULL-mode file discovery, retention controls, and `DRY RUN`. |
+| `VACUUM LITE`               | :white_check_mark: | Log-based file discovery, retention controls, and `DRY RUN`. |
 | `OPTIMIZE` file compaction  | :white_check_mark: | File compaction with optional partition-column filters.      |
-| `VACUUM LITE`               | :construction:     | —                                                            |
 | `OPTIMIZE FULL` / `ZORDER`  | :construction:     | —                                                            |
 | `RESTORE`                   | :construction:     | —                                                            |
 | Structured Streaming reads  | :construction:     | —                                                            |
 | Structured Streaming writes | :construction:     | —                                                            |
 
-Maintenance applies to tables without the `catalogManaged` protocol feature. Review `VACUUM ... DRY RUN` before deleting files needed by historical reads.
+For tables with the `catalogManaged` protocol feature, use the table name for `VACUUM`. Both `FULL` and `LITE` require an explicit `DATA_CLEANUP` grant and the latest ratified commits from the catalog, including for `DRY RUN`. A dry run returns candidate paths without changing data, history, or vacuum progress.
+
+Review `VACUUM ... DRY RUN` before deleting files needed by historical reads. Sail rechecks catalog permissions and the table version before each deletion batch. These checks and file deletion are separate operations. Keep the retention period longer than concurrent transactions and avoid restoring expired files during cleanup.

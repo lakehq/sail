@@ -56,13 +56,9 @@ pub(super) async fn execute(
         return registration_output(schema, snapshot.as_ref().map(|s| (s.id, &s.summary)));
     }
 
-    let url = parse_absolute_url(&metadata_file)
-        .or_else(|| file_url_from_absolute_path(&metadata_file))
-        .ok_or_else(|| {
-            DataFusionError::Plan("metadata_file must be an absolute path or URL".into())
-        })?;
+    let (url, location) = registration_location(metadata_file)?;
     let store = get_object_store_from_context(ctx, &url)?;
-    let bytes = load_metadata_file_bytes(&store, url.as_str()).await?;
+    let bytes = load_metadata_file_bytes(&store, &location).await?;
     let metadata = TableMetadata::from_json(&bytes)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let current_snapshot_id = metadata
@@ -83,11 +79,67 @@ pub(super) async fn execute(
         None => None,
     };
     let output = registration_output(schema, snapshot)?;
-    manager
-        .create_table(&destination, registration_options(&metadata, url.into())?)
-        .await
-        .map_err(catalog_error)?;
+    sail_data_source::parse_absolute_directory_url(&metadata.location).ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "Iceberg table location must be an absolute path or URL: {}",
+            metadata.location
+        ))
+    })?;
+    if manager
+        .has_lakehouse_capability(&destination, LakehouseCapability::IcebergTableDisplay)
+        .map_err(catalog_error)?
+    {
+        manager
+            .publish_iceberg_table(
+                &destination,
+                sail_catalog::lakehouse::PublishIcebergTableRequest {
+                    mode: sail_catalog::lakehouse::PublishIcebergTableMode::Create {
+                        if_not_exists: false,
+                    },
+                    metadata_location: location,
+                    display: crate::catalog_support::table_display(&metadata)?,
+                },
+            )
+            .await
+            .map_err(catalog_error)?;
+    } else {
+        manager
+            .create_table(&destination, registration_options(&metadata, location)?)
+            .await
+            .map_err(catalog_error)?;
+    }
     Ok(output)
+}
+
+fn registration_location(metadata_file: String) -> Result<(url::Url, String)> {
+    // Preserve literal local Hadoop keys. For remote stores the metadata
+    // reader uses the URL-encoded key, so publish that same URL.
+    let (url, location) = if let Some(url) = parse_absolute_url(&metadata_file) {
+        let location = if url.scheme() == "file" {
+            let path = crate::io::literal_uri_path(&url, &metadata_file)?;
+            format!("file://{}/{path}", url.authority())
+        } else {
+            if metadata_file.contains('\\') {
+                return plan_err!(
+                    "Iceberg metadata_file cannot contain backslashes in remote URLs"
+                );
+            }
+            url.to_string()
+        };
+        (url, location)
+    } else if let Some(url) = file_url_from_absolute_path(&metadata_file) {
+        let location = crate::physical_plan::write_location::local_metadata_location(&url)?;
+        (url, location)
+    } else {
+        return plan_err!("metadata_file must be an absolute path or URL");
+    };
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || (url.scheme() == "file" && location.contains(['?', '#']))
+    {
+        return plan_err!("Iceberg metadata_file cannot contain a query or fragment");
+    }
+    Ok((url, location))
 }
 
 fn registration_output(
@@ -141,6 +193,7 @@ fn registration_options(
         partition_by: partition_columns_from_table_metadata(metadata)?,
         sort_by: vec![],
         bucket_by: None,
+        cluster_by: None,
         mode: CreateTableMode::Create,
         properties: vec![
             (
@@ -155,4 +208,40 @@ fn registration_options(
         is_external: true,
         is_write_precondition: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::metadata_loader::metadata_location_to_object_path;
+
+    #[test]
+    fn registration_publishes_the_key_used_to_load_metadata() -> Result<()> {
+        for (input, expected) in [
+            (
+                "s3://bucket/old data/v1.metadata.json",
+                "s3://bucket/old%20data/v1.metadata.json",
+            ),
+            (
+                "file:///C:/old data/v1.metadata.json",
+                "file:///C:/old data/v1.metadata.json",
+            ),
+            (
+                "file:///C:/old%20data/v1.metadata.json",
+                "file:///C:/old%20data/v1.metadata.json",
+            ),
+            (
+                "file:///C:/old%20data/./tmp/../meta files/v1.metadata.json",
+                "file:///C:/old%20data/meta files/v1.metadata.json",
+            ),
+        ] {
+            let (url, location) = registration_location(input.into())?;
+            assert_eq!(location, expected);
+            assert_eq!(
+                metadata_location_to_object_path(&location)?,
+                crate::io::literal_uri_path(&url, &location)?
+            );
+        }
+        Ok(())
+    }
 }

@@ -313,10 +313,12 @@ impl SparkSession {
         Ok(id)
     }
 
-    pub(crate) fn stop_streaming_query(&self, id: &StreamingQueryId) -> SparkResult<()> {
+    pub(crate) fn stop_streaming_query(
+        &self,
+        id: &StreamingQueryId,
+    ) -> SparkResult<StreamingQueryAwaitHandle> {
         let mut state = self.state.lock()?;
-        state.streaming_queries.stop_query(id)?;
-        Ok(())
+        state.streaming_queries.stop_query(id)
     }
 
     pub(crate) fn explain_streaming_query(

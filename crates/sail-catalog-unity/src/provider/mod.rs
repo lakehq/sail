@@ -8,10 +8,11 @@ mod staging;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arrow::datatypes::DataType;
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
@@ -23,21 +24,26 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::openapi::{ApiError, REDACTED, sanitize_url};
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    LakeSourceCreateMetadataMode, Namespace, PartitionTransform,
+    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
+    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace, PartitionTransform,
 };
 use sail_catalog::utils::{get_property, quote_names_if_needed, quote_namespace_if_needed};
-use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogManaged};
+use sail_common::spec::SPARK_METADATA_JSON_KEY;
+use sail_common_datafusion::catalog::delta::{
+    DELTA_UNITY_TABLE_ID_KEY, DeltaCatalogCommit, DeltaCatalogManaged,
+};
 use sail_common_datafusion::catalog::{
     CommitAuthority, DatabaseStatus, LakehouseAuthority, MetadataPointerAuthority,
     TableColumnStatus, TableKind, TableStatus, TableStorageCredentials, identity_partition_fields,
 };
+use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeatures};
 use tokio::sync::OnceCell;
 
-use self::delta_api::{DeltaCommitApi, ResolvedDeltaCommitApi};
+use self::delta_api::{DeltaCommitApi, ProbedTable, ResolvedDeltaCommitApi};
 use crate::data_type::{
-    contains_variant_type, field_to_unity_column_type, unity_type_to_data_type_with_metadata,
+    contains_variant_type, field_to_unity_column_type, normalize_unity_delta_column_type,
+    unity_type_to_data_type_with_metadata,
 };
 use crate::r#gen::ApiClient;
 use crate::{delta_gen, r#gen};
@@ -219,7 +225,7 @@ impl UnityCatalogProvider {
                 namespace.head.to_string(),
             )),
             [x] => Ok((namespace.head.to_string(), x.to_string())),
-            _ => Err(CatalogError::InvalidArgument(format!(
+            _ => Err(CatalogError::InvalidNamespace(format!(
                 "Unity Catalog does not support multi-level schema name: {}",
                 quote_namespace_if_needed(namespace)
             ))),
@@ -300,6 +306,39 @@ impl UnityCatalogProvider {
         }
     }
 
+    pub(super) fn column_info_to_status(
+        mut col: r#gen::ColumnInfo,
+        is_partition: bool,
+    ) -> CatalogResult<TableColumnStatus> {
+        let resolved = unity_type_to_data_type_with_metadata(
+            col.type_name.map(|type_name| *type_name),
+            col.type_json.take(),
+            col.type_text.take(),
+            col.type_precision,
+            col.type_scale,
+            col.type_interval_type.take(),
+        )?;
+        let metadata: BTreeMap<String, String> = resolved.metadata.into_iter().collect();
+        let features = ColumnFeatures::from_metadata_map(&metadata);
+        let comment = col.comment.take().or_else(|| features.comment());
+        let default = features.current_default();
+        let generated_always_as = features.generation_expression();
+        let identity = features.identity();
+        Ok(TableColumnStatus {
+            metadata,
+            name: col.name.unwrap_or_default(),
+            data_type: resolved.data_type,
+            nullable: col.nullable.unwrap_or(true),
+            comment,
+            default,
+            generated_always_as,
+            identity,
+            is_partition,
+            is_bucket: false,
+            is_cluster: false,
+        })
+    }
+
     pub(super) fn table_info_to_table_status(
         &self,
         table_info: r#gen::TableInfo,
@@ -341,54 +380,20 @@ impl UnityCatalogProvider {
         let converted_columns = raw_columns
             .into_iter()
             .enumerate()
-            .map(|(col_idx, col)| {
-                let r#gen::ColumnInfo {
-                    comment,
-                    name,
-                    nullable,
-                    partition_index,
-                    position,
-                    type_interval_type,
-                    type_json,
-                    type_name,
-                    type_precision,
-                    type_scale,
-                    type_text,
-                } = col;
+            .map(|(col_idx, mut col)| {
                 let partition_index = if ignore_partition_index {
                     None
                 } else {
-                    partition_index.filter(|&idx| idx >= 0)
+                    col.partition_index.filter(|&idx| idx >= 0)
                 };
-                let name = name.unwrap_or_default();
                 if let Some(idx) = partition_index
-                    && !name.is_empty()
+                    && let Some(name) = col.name.as_deref().filter(|n| !n.is_empty())
                 {
-                    let pos_tie = position.map_or(i64::MAX, i64::from);
-                    partition_entries.push((idx, pos_tie, col_idx, name.clone()));
+                    let pos_tie = col.position.map_or(i64::MAX, i64::from);
+                    partition_entries.push((idx, pos_tie, col_idx, name.to_string()));
                 }
-                let resolved = unity_type_to_data_type_with_metadata(
-                    type_name.map(|type_name| *type_name),
-                    type_json,
-                    type_text,
-                    type_precision,
-                    type_scale,
-                    type_interval_type,
-                )?;
-                let nullable = nullable.unwrap_or(true);
-                Ok(TableColumnStatus {
-                    metadata: resolved.metadata.into_iter().collect(),
-                    name,
-                    data_type: resolved.data_type,
-                    nullable,
-                    comment,
-                    default: None,
-                    generated_always_as: None,
-                    identity: None,
-                    is_partition: partition_index.is_some(),
-                    is_bucket: false,
-                    is_cluster: false,
-                })
+                col.name = Some(col.name.unwrap_or_default());
+                Self::column_info_to_status(col, partition_index.is_some())
             })
             .collect::<CatalogResult<Vec<_>>>();
 
@@ -418,7 +423,9 @@ impl UnityCatalogProvider {
         let user_properties: HashMap<String, String> = properties
             .map(|p| p.0.into_iter().collect())
             .unwrap_or_default();
-        let comment = comment.or_else(|| get_property(&user_properties, "comment"));
+        let comment = comment
+            .filter(|c| !c.is_empty())
+            .or_else(|| get_property(&user_properties, "comment").filter(|c| !c.is_empty()));
 
         let mut catalog_metadata = Vec::new();
         if let Some(table_id) = table_id {
@@ -489,6 +496,49 @@ impl UnityCatalogProvider {
             },
             catalog_metadata,
         })
+    }
+
+    async fn resolve_lakehouse_table_with_prefetched(
+        &self,
+        database: &Namespace,
+        table: &str,
+        status: &TableStatus,
+        request: ResolveLakehouseTableRequest,
+        prefetched_table: Option<ProbedTable>,
+    ) -> CatalogResult<LakehouseResolvedTable> {
+        ensure_table_access(status)?;
+        let mut resolved = resolve_lakehouse_table_status(
+            self.get_name(),
+            request.catalog_table,
+            status,
+            request.operation,
+            &self.lakehouse_capabilities(),
+        );
+        // A managed Delta table of Unity Catalog may be catalog-managed, which is decided
+        // here once for the statement.
+        if resolved.execution.commit == CommitAuthority::DeltaRatifiedCommit {
+            let state = self
+                .get_delta_catalog_state_with_probed(database, table, &resolved, prefetched_table)
+                .await?;
+            if state.catalog_managed == DeltaCatalogManaged::No {
+                resolved.execution.commit = CommitAuthority::Filesystem;
+                resolved.execution.pointer = MetadataPointerAuthority::StorageDiscovery;
+                if let LakehouseAuthority::CatalogAuthoritative { lifecycle, .. } =
+                    resolved.execution.authority
+                {
+                    resolved.execution.authority = LakehouseAuthority::CatalogRegistered {
+                        lifecycle,
+                        pointer: MetadataPointerAuthority::StorageDiscovery,
+                        commit: CommitAuthority::Filesystem,
+                    };
+                }
+            }
+            resolved.execution.delta = Some(state);
+            if self.options.vended_credentials {
+                resolved.initial_credentials = TableStorageCredentialsUpdate::FetchOnDemand;
+            }
+        }
+        Ok(resolved)
     }
 }
 
@@ -592,7 +642,7 @@ impl CatalogProvider for UnityCatalogProvider {
         let full_name = Self::full_name(&[&catalog_name, &schema_name]);
 
         let result = self
-            .send_legacy_with_auth_refresh(|client| {
+            .send_legacy_with_resends(|client| {
                 let full_name = full_name.clone();
                 async move { client.get_schema(full_name).await }
             })
@@ -640,7 +690,7 @@ impl CatalogProvider for UnityCatalogProvider {
         let mut page_token = None;
         loop {
             let response = self
-                .send_legacy_with_auth_refresh(|client| {
+                .send_legacy_with_resends(|client| {
                     let catalog_name = catalog_name.clone();
                     let page_token = page_token.clone();
                     async move { client.list_schemas(catalog_name, None, page_token).await }
@@ -714,6 +764,7 @@ impl CatalogProvider for UnityCatalogProvider {
             partition_by,
             sort_by: _,
             bucket_by: _,
+            cluster_by: _,
             mode,
             properties,
             is_external,
@@ -732,15 +783,30 @@ impl CatalogProvider for UnityCatalogProvider {
         }
 
         let data_source_format = parse_data_source_format(&format)?;
+        let is_delta = format.eq_ignore_ascii_case("delta");
+
+        let effective_column_types: Vec<DataType> = columns
+            .iter()
+            .map(|col| {
+                if is_delta {
+                    normalize_unity_delta_column_type(&col.data_type, &col.metadata)
+                } else {
+                    col.data_type.clone()
+                }
+            })
+            .collect();
 
         // The servers with the Delta REST API have the variant type, while the variant
         // type is a struct of its storage fields for the other servers.
-        let has_variant = columns.iter().any(|col| {
-            contains_variant_type(
-                &col.data_type,
-                col.metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-            )
-        });
+        let has_variant = columns
+            .iter()
+            .zip(&effective_column_types)
+            .any(|(col, effective_dt)| {
+                contains_variant_type(
+                    effective_dt,
+                    col.metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                )
+            });
         let variant_type = has_variant
             && matches!(
                 self.resolve_delta_commit_api(&catalog_name, None).await?,
@@ -749,16 +815,13 @@ impl CatalogProvider for UnityCatalogProvider {
 
         let unity_columns: Vec<r#gen::ColumnInfo> = columns
             .iter()
+            .zip(&effective_column_types)
             .enumerate()
-            .map(|(idx, col)| {
-                let col_metadata: Vec<(String, String)> = col
-                    .metadata
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
+            .map(|(idx, (col, effective_dt))| {
+                let col_metadata = enrich_unity_column_metadata(col);
                 let unity_type = field_to_unity_column_type(
                     &col.name,
-                    &col.data_type,
+                    effective_dt,
                     col.nullable,
                     &col_metadata,
                     variant_type,
@@ -795,7 +858,7 @@ impl CatalogProvider for UnityCatalogProvider {
             })
             .collect::<CatalogResult<Vec<_>>>()?;
 
-        let props: HashMap<String, String> = properties.into_iter().collect();
+        let mut props: HashMap<String, String> = properties.into_iter().collect();
 
         let table_type = if is_external {
             r#gen::TableType::External
@@ -825,7 +888,10 @@ impl CatalogProvider for UnityCatalogProvider {
                 .create_managed_staging_table(&catalog_name, &schema_name, table)
                 .await
             {
-                Ok((_, location)) => location,
+                Ok((table_id, location)) => {
+                    props.insert(DELTA_UNITY_TABLE_ID_KEY.to_string(), table_id);
+                    location
+                }
                 Err(CatalogError::AlreadyExists(_, _)) if mode.ignore_if_exists() => {
                     return self.get_table(database, table).await;
                 }
@@ -908,7 +974,7 @@ impl CatalogProvider for UnityCatalogProvider {
         let full_name = Self::full_name(&[&catalog_name, &schema_name, table]);
 
         let result = self
-            .send_legacy_with_auth_refresh(|client| {
+            .send_legacy_with_resends(|client| {
                 let full_name = full_name.clone();
                 async move { client.get_table(full_name, None, None).await }
             })
@@ -941,7 +1007,7 @@ impl CatalogProvider for UnityCatalogProvider {
         let mut page_token = None;
         loop {
             let response = self
-                .send_legacy_with_auth_refresh(|client| {
+                .send_legacy_with_resends(|client| {
                     let catalog_name = catalog_name.clone();
                     let schema_name = schema_name.clone();
                     let page_token = page_token.clone();
@@ -1030,6 +1096,67 @@ impl CatalogProvider for UnityCatalogProvider {
         ]
     }
 
+    async fn get_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
+        if let Ok((catalog_name, schema_name)) = self.get_catalog_and_schema_name(database)
+            && self.is_delta_v1_latched(&catalog_name)
+        {
+            let mut get_fut = std::pin::pin!(self.get_table(database, table));
+            let mut load_fut = std::pin::pin!(self.send_delta_with_resends(|client| {
+                let catalog_name = catalog_name.clone();
+                let schema_name = schema_name.clone();
+                let table = table.to_string();
+                async move { client.load_table(catalog_name, schema_name, table).await }
+            }));
+            let mut prefetched_res = None;
+            let status = loop {
+                tokio::select! {
+                    res = &mut get_fut => break res?,
+                    res = &mut load_fut, if prefetched_res.is_none() => {
+                        prefetched_res = Some(res);
+                    }
+                }
+            };
+            ensure_table_access(&status)?;
+            let preview = resolve_lakehouse_table_status(
+                self.get_name(),
+                request.catalog_table.clone(),
+                &status,
+                request.operation,
+                &self.lakehouse_capabilities(),
+            );
+            if preview.execution.commit != CommitAuthority::DeltaRatifiedCommit {
+                // Drop `load_fut` immediately without awaiting it for non-Delta or external tables.
+                return Ok((status, preview));
+            }
+            let load_res = match prefetched_res {
+                Some(res) => res,
+                None => load_fut.await,
+            };
+            let prefetched = match load_res {
+                Ok(Ok(response)) => Some(ProbedTable::Response(Box::new(response.inner))),
+                Ok(Err(err)) => Some(ProbedTable::Error(Box::new(err))),
+                Err(_) => None,
+            };
+            let resolved = self
+                .resolve_lakehouse_table_with_prefetched(
+                    database, table, &status, request, prefetched,
+                )
+                .await?;
+            return Ok((status, resolved));
+        }
+
+        let status = self.get_table(database, table).await?;
+        let resolved = self
+            .resolve_lakehouse_table_with_prefetched(database, table, &status, request, None)
+            .await?;
+        Ok((status, resolved))
+    }
+
     async fn resolve_lakehouse_table(
         &self,
         database: &Namespace,
@@ -1037,39 +1164,8 @@ impl CatalogProvider for UnityCatalogProvider {
         status: &TableStatus,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<LakehouseResolvedTable> {
-        ensure_table_access(status)?;
-        let mut resolved = resolve_lakehouse_table_status(
-            self.get_name(),
-            request.catalog_table,
-            status,
-            request.operation,
-            &self.lakehouse_capabilities(),
-        );
-        // A managed Delta table of Unity Catalog may be catalog-managed, which is decided
-        // here once for the statement.
-        if resolved.execution.commit == CommitAuthority::DeltaRatifiedCommit {
-            let state = self
-                .get_delta_catalog_state(database, table, &resolved)
-                .await?;
-            if state.catalog_managed == DeltaCatalogManaged::No {
-                resolved.execution.commit = CommitAuthority::Filesystem;
-                resolved.execution.pointer = MetadataPointerAuthority::StorageDiscovery;
-                if let LakehouseAuthority::CatalogAuthoritative { lifecycle, .. } =
-                    resolved.execution.authority
-                {
-                    resolved.execution.authority = LakehouseAuthority::CatalogRegistered {
-                        lifecycle,
-                        pointer: MetadataPointerAuthority::StorageDiscovery,
-                        commit: CommitAuthority::Filesystem,
-                    };
-                }
-            }
-            resolved.execution.delta = Some(state);
-            if self.options.vended_credentials {
-                resolved.initial_credentials = TableStorageCredentialsUpdate::FetchOnDemand;
-            }
-        }
-        Ok(resolved)
+        self.resolve_lakehouse_table_with_prefetched(database, table, status, request, None)
+            .await
     }
 
     async fn get_table_storage_credentials(
@@ -1202,6 +1298,57 @@ impl CatalogProvider for UnityCatalogProvider {
             "Open source Unity Catalog does not support dropping views".to_string(),
         ))
     }
+}
+
+/// Enriches top-level column metadata with `comment`, `CURRENT_DEFAULT`,
+/// `delta.generationExpression`, and `delta.identity.*` from [`CreateTableColumnOptions`]
+/// so Unity Catalog `ColumnInfo.type_json` preserves full column features.
+fn enrich_unity_column_metadata(col: &CreateTableColumnOptions) -> Vec<(String, String)> {
+    let mut col_metadata = col.metadata.clone();
+    if let Some(comment) = &col.comment {
+        col_metadata
+            .entry("comment".to_string())
+            .or_insert_with(|| comment.clone());
+    }
+    if let Some(default) = &col.default {
+        col_metadata
+            .entry(ColumnFeatureKey::CurrentDefault.as_str().to_string())
+            .or_insert_with(|| default.clone());
+    }
+    if let Some(gen_expr) = &col.generated_always_as {
+        col_metadata
+            .entry(ColumnFeatureKey::GenerationExpression.as_str().to_string())
+            .or_insert_with(|| gen_expr.clone());
+    }
+    if let Some(identity) = &col.identity {
+        let mut spark_json: serde_json::Map<String, serde_json::Value> = col_metadata
+            .get(SPARK_METADATA_JSON_KEY)
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        spark_json
+            .entry(ColumnFeatureKey::IdentityStart.as_str().to_string())
+            .or_insert_with(|| serde_json::Value::Number(identity.start.into()));
+        spark_json
+            .entry(ColumnFeatureKey::IdentityStep.as_str().to_string())
+            .or_insert_with(|| serde_json::Value::Number(identity.step.into()));
+        spark_json
+            .entry(
+                ColumnFeatureKey::IdentityAllowExplicitInsert
+                    .as_str()
+                    .to_string(),
+            )
+            .or_insert_with(|| serde_json::Value::Bool(identity.allow_explicit_insert));
+        if let Some(hwm) = identity.high_water_mark {
+            spark_json
+                .entry(ColumnFeatureKey::IdentityHighWaterMark.as_str().to_string())
+                .or_insert_with(|| serde_json::Value::Number(hwm.into()));
+        }
+        col_metadata.insert(
+            SPARK_METADATA_JSON_KEY.to_string(),
+            serde_json::Value::Object(spark_json).to_string(),
+        );
+    }
+    col_metadata.into_iter().collect()
 }
 
 /// Returns the error of a request that the server refuses or fails, by the status of the

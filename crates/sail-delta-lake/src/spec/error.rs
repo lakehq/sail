@@ -30,7 +30,7 @@ pub(crate) fn table_feature_names(features: &[TableFeature]) -> String {
 #[derive(Error, Debug)]
 pub enum CommitConflictError {
     #[error(
-        "Commit failed: a concurrent transactions added new data.\nHelp: This transaction's query must be rerun to include the new data. Also, if you don't care to require this check to pass in the future, the isolation level can be set to Snapshot Isolation."
+        "Commit failed: a concurrent transaction added new data.\nHelp: Rerun the transaction to include the new data."
     )]
     ConcurrentAppend,
 
@@ -131,6 +131,9 @@ pub enum DeltaError {
     #[error("No table version found.")]
     MissingVersion,
 
+    #[error("Delta table `{0}` doesn't exist.")]
+    TableNotFound(String),
+
     #[error("No commit files found in _delta_log")]
     MissingDeltaLog,
 
@@ -220,10 +223,6 @@ impl DeltaError {
         Self::Schema(msg.to_string())
     }
 
-    pub fn invalid_table_location(location: impl ToString) -> Self {
-        Self::InvalidTableLocation(location.to_string())
-    }
-
     pub fn missing_column(name: impl ToString) -> Self {
         Self::MissingColumn(name.to_string())
     }
@@ -262,6 +261,9 @@ impl From<DeltaError> for DataFusionError {
             ),
             DeltaError::InvalidUrl(err) => {
                 DataFusionError::Configuration(format!("Invalid Delta URL: {err}"))
+            }
+            DeltaError::TableNotFound(path) => {
+                sail_common_datafusion::error::ReadPathError::DeltaTableNotFound(path).into()
             }
             DeltaError::InvalidTableLocation(location) => {
                 DataFusionError::Configuration(format!("Invalid table location: {location}"))

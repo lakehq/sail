@@ -11,7 +11,9 @@ import time
 import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
+from urllib.parse import unquote
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import Row
@@ -143,27 +145,52 @@ def test_row_tracking_writes(spark, row_tracking_table):
     assert state["preserved"] == {0: "true", 1: "true", 2: "true"}
     assert sorted(add["defaultRowCommitVersion"] for add in state["active"].values()) == [1, 2]
 
+    original = _read_row_tracking(spark, path)
+    ids = {row.id: row.row_id for row in original}
     spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()
     state = _row_tracking_state(path)
+    assert _read_row_tracking(spark, path) == [row for row in original if row.id != 2]
+    assert state["preserved"][3] == "true"
     if deletion_vectors:
         # The file with the deleted row is committed again with a deletion vector.
         assert state["high_water_mark"] == 4
-        assert state["preserved"][3] == "true"
     else:
-        # The rows that the delete copies to a new file get fresh row IDs.
+        # Rewritten files reserve fresh default IDs even for copied rows.
         assert state["high_water_mark"] == 6
-        assert state["preserved"][3] == "false"
 
     spark.sql(f"UPDATE {name} SET value = 'x' WHERE id = 4").collect()
     state = _row_tracking_state(path)
-    assert state["preserved"][4] == "false"
+    assert state["preserved"][4] == "true"
+    assert [(r.id, r.row_id, r.row_commit_version) for r in _read_row_tracking(spark, path)] == [
+        (1, ids[1], 1),
+        (3, ids[3], 1),
+        (4, ids[4], 4),
+        (5, ids[5], 2),
+    ]
+    before_merge = state["high_water_mark"]
 
     spark.sql(
         f"MERGE INTO {name} AS t USING (SELECT 5 AS id, 'y' AS value UNION ALL SELECT 6, 'f') AS s "
         "ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.value WHEN NOT MATCHED THEN INSERT *"
     ).collect()
     state = _row_tracking_state(path)
-    assert state["preserved"][5] == "false"
+    assert state["preserved"][5] == "true"
+    rows = _read_row_tracking(spark, path)
+    assert len({r.row_id for r in rows}) == len(rows)
+    assert before_merge < rows[-1].row_id <= state["high_water_mark"]
+    expected = {1: (ids[1], 1), 3: (ids[3], 1), 4: (ids[4], 4), 5: (ids[5], 5), 6: (rows[-1].row_id, 5)}
+    assert {r.id: (r.row_id, r.row_commit_version) for r in rows} == expected
+    if not deletion_vectors:
+        assert _effective_row_tracking_from_parquet(path) == expected
+    assert (
+        spark.read.format("delta")
+        .option("versionAsOf", 2)
+        .load(str(path))
+        .selectExpr("id", "value", "_metadata.row_id AS row_id", "_metadata.row_commit_version AS row_commit_version")
+        .orderBy("id")
+        .collect()
+        == original
+    )
     assert spark.table(name).orderBy("id").collect() == [
         Row(id=1, value="a"),
         Row(id=3, value="c"),
@@ -171,6 +198,15 @@ def test_row_tracking_writes(spark, row_tracking_table):
         Row(id=5, value="y"),
         Row(id=6, value="f"),
     ]
+
+    # An ambiguous match must leave the old IDs, versions and allocation state intact.
+    with pytest.raises(Exception, match="MERGE_CARDINALITY_VIOLATION"):
+        spark.sql(
+            f"MERGE INTO {name} AS t USING (SELECT 5 AS id, 'x' AS value UNION ALL SELECT 5, 'z') AS s "
+            "ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.value"
+        ).collect()
+    assert _row_tracking_state(path) == state
+    assert _read_row_tracking(spark, path) == rows
 
     # The rows of an overwrite are new rows.
     spark.sql(f"INSERT OVERWRITE {name} VALUES (7, 'g'), (8, 'h')").collect()
@@ -184,6 +220,135 @@ def test_row_tracking_writes(spark, row_tracking_table):
     state = _row_tracking_state(path)
     assert [add["baseRowId"] for add in state["active"].values()] == [state["high_water_mark"]]
     assert spark.table(name).collect() == [Row(id=9, value="i")]
+
+
+@pytest.mark.parametrize("mapping", ["none", "name", "id"])
+def test_row_tracking_rewrites_with_change_data(spark, tmp_path, mapping):
+    path = tmp_path / "tracked_changes"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, value STRING) USING delta TBLPROPERTIES "
+        f"({_ROW_TRACKING}, 'delta.enableChangeDataFeed' = 'true', 'delta.columnMapping.mode' = '{mapping}')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')").collect()
+    original = _effective_row_tracking_from_parquet(path)
+    spark.sql(f"UPDATE {table} SET value = 'x' WHERE id = 1").collect()
+    spark.sql(
+        f"MERGE INTO {table} AS t USING (SELECT 2L AS id, 'y' AS value UNION ALL SELECT 5L, 'e') AS s "
+        "ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.value "
+        "WHEN NOT MATCHED THEN INSERT * WHEN NOT MATCHED BY SOURCE AND t.id = 3 THEN UPDATE SET value = 'z'"
+    ).collect()
+    before = _effective_row_tracking_from_parquet(path)
+    assert {i: before[i] for i in original} == {
+        1: (original[1][0], 2),
+        2: (original[2][0], 3),
+        3: (original[3][0], 3),
+        4: original[4],
+    }
+    assert before[5][0] > max(rid for rid, _ in original.values())
+    assert before[5][1] == 3
+    high_water_mark = _row_tracking_state(path)["high_water_mark"]
+    # Spark 4.3.0 with Delta 4.5.0 accepts replaceUsing on a path via DataFrameWriter.
+    spark.sql("SELECT 2L AS id, 'replaced' AS value").write.format("delta").mode("overwrite").option(
+        "replaceUsing", "id"
+    ).save(str(path))
+    after = _effective_row_tracking_from_parquet(path)
+    assert after[2][0] > high_water_mark
+    assert after[2][1] == 4
+    assert after == {**before, 2: after[2]}
+    assert len({rid for rid, _ in after.values()}) == len(after)
+    assert _row_tracking_state(path)["preserved"][4] == "true"
+    assert spark.table(table).columns == ["id", "value"]
+    config = _effective(path, "metaData")["configuration"]
+    commits = _commits(path)
+    for version in (2, 3, 4):
+        changes = [a["cdc"] for a in commits[version] if "cdc" in a]
+        assert changes
+        for change in changes:
+            file = path / unquote(change["path"])
+            assert file.stat().st_size == change["size"]
+            names = pq.ParquetFile(file).schema_arrow.names
+            assert config[_ROW_ID_COLUMN] not in names
+            assert config[_ROW_COMMIT_VERSION_COLUMN] not in names
+    feed = spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", 2).load(str(path))
+    assert sorted(tuple(r) for r in feed.select("_commit_version", "id", "value", "_change_type").collect()) == [
+        (2, 1, "a", "update_preimage"),
+        (2, 1, "x", "update_postimage"),
+        (3, 2, "b", "update_preimage"),
+        (3, 2, "y", "update_postimage"),
+        (3, 3, "c", "update_preimage"),
+        (3, 3, "z", "update_postimage"),
+        (3, 5, "e", "insert"),
+        (4, 2, "replaced", "insert"),
+        (4, 2, "y", "delete"),
+    ]
+
+
+def test_row_tracking_dml_keeps_colliding_data_and_materialized_columns(spark, tmp_path):
+    path = tmp_path / "colliding_dml"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, __sail_delta_row_id BIGINT, __sail_delta_row_commit_version BIGINT) "
+        f"USING delta TBLPROPERTIES ({_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = '__sail_operation_type', "
+        f"'{_ROW_COMMIT_VERSION_COLUMN}' = '__sail_merge_source_metric')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, 10, 11), (2, 20, 21), (3, 30, 31)").collect()
+    before = _effective_row_tracking_from_parquet(path)
+    spark.sql(f"UPDATE {table} SET __sail_delta_row_id = 12 WHERE id = 1").collect()
+    spark.sql(
+        f"MERGE INTO {table} AS t USING (SELECT 2L AS id) AS s ON t.id = s.id "
+        "WHEN MATCHED THEN UPDATE SET __sail_delta_row_commit_version = 22"
+    ).collect()
+    assert _effective_row_tracking_from_parquet(path) == {1: (before[1][0], 2), 2: (before[2][0], 3), 3: before[3]}
+    assert spark.table(table).orderBy("id").collect() == [(1, 12, 11), (2, 20, 22), (3, 30, 31)]
+
+
+@pytest.mark.parametrize("deletion_vectors", ["false", "true"])
+def test_row_tracking_dml_with_materialized_file_metadata_names(spark, tmp_path, deletion_vectors):
+    path = tmp_path / "tracked_file_metadata"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, value STRING) USING delta TBLPROPERTIES ({_ROW_TRACKING}, "
+        f"'delta.enableDeletionVectors' = '{deletion_vectors}', '{_ROW_ID_COLUMN}' = '__sail_file_path', "
+        f"'{_ROW_COMMIT_VERSION_COLUMN}' = '__sail_file_row_index')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')").collect()
+    first, second = _read_row_tracking(spark, path)
+    spark.sql(f"UPDATE {table} SET value = 'x' WHERE id = 1").collect()
+    spark.sql(
+        f"MERGE INTO {table} AS t USING (SELECT 1L AS id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = 'y'"
+    ).collect()
+    assert _read_row_tracking(spark, path) == [(1, "y", first.row_id, 3), second]
+
+
+@pytest.mark.parametrize("replace", ["using", "on"])
+def test_row_tracking_dml_keeps_new_columns_during_schema_evolution(spark, tmp_path, replace):
+    path = tmp_path / "evolving_dml"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ({_ROW_TRACKING})").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1), (2), (3)").collect()
+    before = _effective_row_tracking_from_parquet(path)
+    spark.sql(
+        f"MERGE WITH SCHEMA EVOLUTION INTO {table} AS t USING "
+        "(SELECT 1L AS id, 11L AS __sail_delta_row_id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *"
+    ).collect()
+    assert _effective_row_tracking_from_parquet(path) == {**before, 1: (before[1][0], 2)}
+    high_water_mark = _row_tracking_state(path)["high_water_mark"]
+    options = {"replaceUsing": "id"} if replace == "using" else {"replaceOn": "t.id = s.id", "targetAlias": "t"}
+    (
+        spark.sql("SELECT 2L AS id, 22L AS __sail_delta_row_id, 23L AS __sail_delta_row_commit_version")
+        .alias("s")
+        .write.format("delta")
+        .mode("overwrite")
+        .option("mergeSchema", "true")
+        .options(**options)
+        .save(str(path))
+    )
+    after = _effective_row_tracking_from_parquet(path)
+    assert after[2][0] > high_water_mark
+    assert after[2][1] == 3
+    assert after == {1: (before[1][0], 2), 2: after[2], 3: before[3]}
+    assert spark.table(table).orderBy("id").collect() == [(1, 11, None), (2, 22, 23), (3, None, None)]
 
 
 def test_row_tracking_dataframe_writes(spark, tmp_path):
@@ -203,12 +368,63 @@ def test_row_tracking_dataframe_writes(spark, tmp_path):
     ]
 
 
+@pytest.mark.parametrize("column", ["__sail_delta_row_id", "__sail_delta_row_commit_version"])
+def test_row_tracking_replace_where_rejects_unsupported_schema_change(spark, tmp_path, column):
+    path = tmp_path / "tracked_replace_where"
+    df = spark.createDataFrame([(1, "a"), (2, "b")], "id BIGINT, value STRING").coalesce(1)
+    df.write.format("delta").option("delta.enableRowTracking", "true").save(str(path))
+    before = _read_row_tracking(spark, path)
+    state = _row_tracking_state(path)
+    # Replacing a field keeps the input width unchanged. Neither tracking alias
+    # may stand in for the missing user field during schema alignment.
+    with pytest.raises(Exception, match=f"Field '{column}' not found in old data schema"):
+        (
+            spark.sql(f"SELECT 1L AS id, 23L AS {column}")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("replaceWhere", "id = 1")
+            .option("mergeSchema", "true")
+            .save(str(path))
+        )
+    assert _row_tracking_state(path) == state
+    assert _read_row_tracking(spark, path) == before
+
+
+def test_row_tracking_replace_on(spark, tmp_path):
+    path = tmp_path / "tracked_replace_on"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {target} (id BIGINT, value STRING) USING delta "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.enableChangeDataFeed' = 'true')"
+    )
+    spark.createDataFrame([(1, "a"), (2, "b"), (3, "c")], "id BIGINT, value STRING").coalesce(1).write.format(
+        "delta"
+    ).mode("append").save(str(path))
+    before = _effective_row_tracking_from_parquet(path)
+    state = _row_tracking_state(path)
+    assert len(state["active"]) == 1
+    spark.sql(f"INSERT INTO {target} AS t REPLACE ON t.id <= s.id SELECT * FROM VALUES (2L, 'new') AS s(id, value)")
+    after = _effective_row_tracking_from_parquet(path)
+    assert set(after) == {2, 3}
+    assert after[3] == before[3]
+    assert after[2][0] > state["high_water_mark"]
+    assert after[2][1] == 2
+    assert _row_tracking_state(path)["preserved"][2] == "true"
+    assert {r.id: (r.row_id, r.row_commit_version) for r in _read_row_tracking(spark, path)} == after
+    feed = spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", 2).load(str(path))
+    assert sorted(tuple(r) for r in feed.select("id", "value", "_change_type").collect()) == [
+        (1, "a", "delete"),
+        (2, "b", "delete"),
+        (2, "new", "insert"),
+    ]
+
+
 def test_row_tracking_replace_where(spark, tmp_path):
     path = tmp_path / "row_tracking"
     df = spark.createDataFrame([(1, "a"), (2, "b")], "id BIGINT, value STRING").coalesce(1)
     df.write.format("delta").option("delta.enableRowTracking", "true").save(str(path))
     assert len(_row_tracking_state(path)["active"]) == 1
-    # The row that does not match the predicate is copied to a new file with a new row ID.
+    before = _effective_row_tracking_from_parquet(path)
     (
         spark.createDataFrame([(1, "x")], "id BIGINT, value STRING")
         .write.format("delta")
@@ -217,7 +433,11 @@ def test_row_tracking_replace_where(spark, tmp_path):
         .save(str(path))
     )
     state = _row_tracking_state(path)
-    assert state["preserved"] == {0: "true", 1: "false"}
+    assert state["preserved"] == {0: "true", 1: "true"}
+    after = _effective_row_tracking_from_parquet(path)
+    assert after[2] == before[2]
+    assert after[1][0] > 1
+    assert after[1][1] == 1
     assert state["high_water_mark"] == 3
     assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [
         Row(id=1, value="x"),
@@ -235,11 +455,14 @@ def test_row_tracking_write_to_overwrite(spark, tmp_path):
     try:
         spark.createDataFrame([(1, "a"), (2, "b")], "id BIGINT, value STRING").coalesce(1).writeTo(name).append()
         assert len(_row_tracking_state(path)["active"]) == 1
-        # The condition has no SQL text, and the row that does not match it is copied to a
-        # new file with a new row ID.
+        before = _effective_row_tracking_from_parquet(path)
         spark.createDataFrame([(1, "x")], "id BIGINT, value STRING").writeTo(name).overwrite(F.col("id") == 1)
         state = _row_tracking_state(path)
-        assert state["preserved"] == {0: "true", 1: "true", 2: "false"}
+        assert state["preserved"] == {0: "true", 1: "true", 2: "true"}
+        after = _effective_row_tracking_from_parquet(path)
+        assert after[2] == before[2]
+        assert after[1][0] > 1
+        assert after[1][1] == 2
         assert state["high_water_mark"] == 3
         assert spark.table(name).orderBy("id").collect() == [
             Row(id=1, value="x"),
@@ -649,6 +872,81 @@ def _write_crafted_row_tracking_v0(
         "\n".join(json.dumps(action) for action in actions) + "\n",
         encoding="utf-8",
     )
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/test/scala/org/apache/spark/sql/delta/rowtracking/RowTrackingReadWriteSuite.scala#L147-L205
+@pytest.mark.parametrize("replay", [False, True], ids=["eager", "replay"])
+def test_row_tracking_reads_mixed_materialized_columns(spark, tmp_path, replay):
+    path = tmp_path / "mixed"
+    _write_crafted_row_tracking_v0(path, '{"rowIdHighWaterMark":99}')
+    config = _effective(path, "metaData")["configuration"]
+    data = {
+        "id": [10, 11, 12, 13],
+        config[_ROW_ID_COLUMN]: [7, None, 8, None],
+        config[_ROW_COMMIT_VERSION_COLUMN]: [0, 0, None, None],
+    }
+    actions = []
+    for base, columns in [(100, data), (104, {"id": [14, 15]})]:
+        file = path / f"part-{base}.parquet"
+        pq.write_table(pa.table(columns), file, row_group_size=2)
+        actions.append(
+            {
+                "add": {
+                    "path": file.name,
+                    "partitionValues": {},
+                    "size": file.stat().st_size,
+                    "modificationTime": 0,
+                    "dataChange": True,
+                    "baseRowId": base,
+                    "defaultRowCommitVersion": 1,
+                    "stats": json.dumps({"numRecords": len(columns["id"])}),
+                }
+            }
+        )
+    actions.append(
+        {
+            "domainMetadata": {
+                "domain": "delta.rowTracking",
+                "configuration": '{"rowIdHighWaterMark":105}',
+                "removed": False,
+            }
+        }
+    )
+    (path / "_delta_log" / "00000000000000000001.json").write_text(
+        "".join(json.dumps(action) + "\n" for action in actions), encoding="utf-8"
+    )
+
+    df = spark.read.format("delta").option("metadataAsDataRead", replay).load(str(path))
+    assert df.columns == ["id"]
+    expected = [(10, 7, 0), (11, 101, 0), (12, 8, 1), (13, 103, 1), (14, 104, 1), (15, 105, 1)]
+    assert df.select("id", "_metadata.row_id", "_metadata.row_commit_version").orderBy("id").collect() == expected
+    assert df.select("_metadata.row_id").orderBy("row_id").collect() == [(7,), (8,), (101,), (103,), (104,), (105,)]
+    assert df.select("_metadata.row_commit_version").orderBy("row_commit_version").collect() == [
+        (0,),
+        (0,),
+        (1,),
+        (1,),
+        (1,),
+        (1,),
+    ]
+    assert df.where("_metadata.row_id >= 100 AND _metadata.row_commit_version = 1").orderBy("id").collect() == [
+        (13,),
+        (14,),
+        (15,),
+    ]
+    filtered = df.where("id >= 12").selectExpr(
+        "id", "_metadata.row_id", "_metadata.file_name", "input_file_name() AS path"
+    )
+    rows = filtered.orderBy("id").collect()
+    assert [(row.id, row.row_id) for row in rows] == [(12, 8), (13, 103), (14, 104), (15, 105)]
+    for row in rows:
+        assert row.file_name == ("part-100.parquet" if row.id < 14 else "part-104.parquet")
+        assert row.path.endswith(row.file_name)
+
+
+# SPDX-SnippetEnd
 
 
 def test_row_tracking_parses_numeric_and_string_high_water_mark_and_rejects_malformed(spark, tmp_path):
@@ -1103,8 +1401,8 @@ def test_row_tracking_is_retained_when_replacing_a_table(spark, tmp_path, kind, 
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-def _jvm_row_tracking(delta_jvm_spark: SparkSession, path: Path) -> list[Row]:
-    return delta_jvm_spark.sql(
+def _read_row_tracking(spark: SparkSession, path: Path) -> list[Row]:
+    return spark.sql(
         "SELECT id, value, _metadata.row_id AS row_id, _metadata.row_commit_version AS row_commit_version "
         f"FROM delta.`{escape_sql_identifier(str(path))}` ORDER BY id"
     ).collect()
@@ -1121,7 +1419,7 @@ def test_delta_spark_reads_row_tracking_written_by_sail(spark, delta_jvm_spark: 
     try:
         spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b'), (3, 'c')").collect()
         spark.sql(f"INSERT INTO {name} VALUES (4, 'd')").collect()
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert [(row.id, row.value, row.row_commit_version) for row in rows] == [
             (1, "a", 1),
             (2, "b", 1),
@@ -1129,6 +1427,7 @@ def test_delta_spark_reads_row_tracking_written_by_sail(spark, delta_jvm_spark: 
             (4, "d", 2),
         ]
         assert sorted(row.row_id for row in rows) == [0, 1, 2, 3]
+        original_ids = {r.id: r.row_id for r in rows}
 
         spark.sql(f"UPDATE {name} SET value = 'x' WHERE id = 1").collect()
         spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()
@@ -1137,8 +1436,15 @@ def test_delta_spark_reads_row_tracking_written_by_sail(spark, delta_jvm_spark: 
             "ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.value WHEN NOT MATCHED THEN INSERT *"
         ).collect()
         state = _row_tracking_state(path)
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert [(row.id, row.value) for row in rows] == [(1, "x"), (3, "c"), (4, "y"), (5, "e")]
+        assert [(r.row_id, r.row_commit_version) for r in rows[:-1]] == [
+            (original_ids[1], 3),
+            (original_ids[3], 1),
+            (original_ids[4], 5),
+        ]
+        assert rows[-1].row_id > 3
+        assert rows[-1].row_commit_version == 5
         assert len({row.row_id for row in rows}) == len(rows)
         assert max(row.row_id for row in rows) <= state["high_water_mark"]
 
@@ -1147,7 +1453,7 @@ def test_delta_spark_reads_row_tracking_written_by_sail(spark, delta_jvm_spark: 
         table = f"delta.`{escape_sql_identifier(str(path))}`"
         delta_jvm_spark.sql(f"UPDATE {table} SET value = 'z' WHERE id = 3")
         delta_jvm_spark.sql(f"INSERT INTO {table} VALUES (6, 'f')")
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert [(row.id, row.value) for row in rows] == [(1, "x"), (3, "z"), (4, "y"), (5, "e"), (6, "f")]
         assert {row.id: row.row_id for row in rows if row.id in before} == before
         assert len({row.row_id for row in rows}) == len(rows)
@@ -1175,7 +1481,8 @@ def test_sail_writes_row_tracking_table_of_delta_spark(
     # The update of Delta Spark writes the materialized row tracking columns to the data file.
     delta_jvm_spark.sql(f"UPDATE {table} SET value = 'x' WHERE id = 1")
     delta_jvm_spark.sql(f"INSERT INTO {table} VALUES (4, 'd')")
-    before = _jvm_row_tracking(delta_jvm_spark, path)
+    before = _read_row_tracking(delta_jvm_spark, path)
+    assert _read_row_tracking(spark, path) == before
     high_water_mark = _row_tracking_state(path)["high_water_mark"]
 
     name = _table_name("row_tracking_interop")
@@ -1188,9 +1495,11 @@ def test_sail_writes_row_tracking_table_of_delta_spark(
             Row(id=4, value="d"),
         ]
         spark.sql(f"INSERT INTO {name} VALUES (5, 'e'), (6, 'f')").collect()
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert rows[:4] == before
+        assert _read_row_tracking(spark, path) == rows
         assert sorted(row.row_id for row in rows[4:]) == [high_water_mark + 1, high_water_mark + 2]
+        original = {r.id: r for r in rows}
 
         spark.sql(f"UPDATE {name} SET value = 'y' WHERE id = 2").collect()
         spark.sql(f"DELETE FROM {name} WHERE id = 3").collect()
@@ -1200,14 +1509,17 @@ def test_sail_writes_row_tracking_table_of_delta_spark(
         ).collect()
         state = _row_tracking_state(path)
         expected = [(1, "x"), (2, "y"), (4, "d"), (5, "e"), (6, "z"), (7, "g")]
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert [(row.id, row.value) for row in rows] == expected
+        assert [r.row_id for r in rows[:-1]] == [original[r.id].row_id for r in rows[:-1]]
+        assert [r.row_commit_version for r in rows] == [2, 5, 3, 4, 7, 7]
+        assert rows[-1].row_id > high_water_mark + 2
         assert len({row.row_id for row in rows}) == len(rows)
         assert max(row.row_id for row in rows) <= state["high_water_mark"]
         assert [(row.id, row.value) for row in spark.table(name).orderBy("id").collect()] == expected
 
         delta_jvm_spark.sql(f"INSERT INTO {table} VALUES (8, 'h')")
-        rows = _jvm_row_tracking(delta_jvm_spark, path)
+        rows = _read_row_tracking(delta_jvm_spark, path)
         assert rows[-1].row_id == state["high_water_mark"] + 1
         assert len({row.row_id for row in rows}) == len(rows)
     finally:
@@ -1428,3 +1740,504 @@ def test_dataframe_writer_v2_replace_preserves_properties_and_overwrite_schema_f
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
         spark.sql(f"DROP TABLE IF EXISTS {fresh_name}").collect()
+
+
+def _effective_row_tracking_from_parquet(path: Path) -> dict[int, tuple[int, int]]:
+    """Computes `{id: (row_id, row_commit_version)}` directly from the active Parquet files and
+    Delta log `Add` actions (without Deletion Vectors), verifying materialized columns are
+    excluded from `Add.stats`."""
+    config = _effective(path, "metaData")["configuration"]
+    row_id_col = config[_ROW_ID_COLUMN]
+    commit_ver_col = config[_ROW_COMMIT_VERSION_COLUMN]
+    state = _row_tracking_state(path)
+    result: dict[int, tuple[int, int]] = {}
+    for rel_path, add in state["active"].items():
+        stats = json.loads(add["stats"])
+        for stat_bucket in ("minValues", "maxValues", "nullCount"):
+            bucket = stats.get(stat_bucket) or {}
+            assert row_id_col not in bucket, (rel_path, stat_bucket, bucket)
+            assert commit_ver_col not in bucket, (rel_path, stat_bucket, bucket)
+        table = pq.read_table(path / rel_path)
+        names = set(table.schema.names)
+        # Find the physical column name for `id` (may be mapped in name/id mode).
+        schema_fields = json.loads(_effective(path, "metaData")["schemaString"])["fields"]
+        id_field = next(f for f in schema_fields if f["name"] == "id")
+        id_phys = id_field.get("metadata", {}).get("delta.columnMapping.physicalName", "id")
+        ids = table.column(id_phys).to_pylist()
+        mat_row_ids = table.column(row_id_col).to_pylist() if row_id_col in names else [None] * len(ids)
+        mat_commit_vers = table.column(commit_ver_col).to_pylist() if commit_ver_col in names else [None] * len(ids)
+        for row_idx, row_key in enumerate(ids):
+            rid = mat_row_ids[row_idx] if mat_row_ids[row_idx] is not None else add["baseRowId"] + row_idx
+            rcv = mat_commit_vers[row_idx] if mat_commit_vers[row_idx] is not None else add["defaultRowCommitVersion"]
+            assert row_key not in result, f"duplicate id {row_key}"
+            result[row_key] = (rid, rcv)
+    return result
+
+
+@pytest.mark.parametrize("zorder", [False, True], ids=["compact", "zorder"])
+@pytest.mark.parametrize("mapping", ["none", "name", "id"])
+def test_row_tracking_optimize_preserves_row_ids_and_commit_versions(spark, tmp_path, zorder, mapping):
+    name = _table_name(f"row_tracking_opt_{mapping}_{int(zorder)}")
+    path = tmp_path / f"rt_opt_{mapping}_{int(zorder)}"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, value STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.columnMapping.mode' = '{mapping}')"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (10, 'z'), (20, 'y')").collect()
+        spark.sql(f"INSERT INTO {name} VALUES (5, 'b'), (15, 'm')").collect()
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()
+
+        before_rt = _effective_row_tracking_from_parquet(path)
+        assert len(before_rt) == 5
+        assert {k: v[1] for k, v in before_rt.items()} == {10: 1, 20: 1, 5: 2, 15: 2, 1: 3}
+
+        opt_sql = f"OPTIMIZE {name} ZORDER BY (value, id)" if zorder else f"OPTIMIZE {name}"
+        metrics = spark.sql(opt_sql).first().metrics
+        assert metrics.numFilesRemoved == 3
+        assert metrics.numFilesAdded == 1
+
+        state = _row_tracking_state(path)
+        opt_version = max(_commits(path))
+        assert state["preserved"][opt_version] == "true"
+
+        after_rt = _effective_row_tracking_from_parquet(path)
+        assert after_rt == before_rt
+        assert spark.table(name).orderBy("id").collect() == [
+            Row(id=1, value="a"),
+            Row(id=5, value="b"),
+            Row(id=10, value="z"),
+            Row(id=15, value="m"),
+            Row(id=20, value="y"),
+        ]
+
+        # Insert another file and run OPTIMIZE a second time to verify already-materialized rows
+        # keep their original row IDs and commit versions across chained OPTIMIZE rewrites.
+        spark.sql(f"INSERT INTO {name} VALUES (30, 'c')").collect()
+        before_second = _effective_row_tracking_from_parquet(path)
+        assert {k: before_second[k] for k in before_rt} == before_rt
+        assert before_second[30][1] == opt_version + 1
+        assert {r.id: (r.row_id, r.row_commit_version) for r in _read_row_tracking(spark, path)} == before_second
+
+        metrics2 = spark.sql(opt_sql).first().metrics
+        assert metrics2.numFilesRemoved == 2
+        assert metrics2.numFilesAdded == 1
+
+        state2 = _row_tracking_state(path)
+        opt2_version = max(_commits(path))
+        assert state2["preserved"][opt2_version] == "true"
+        assert _effective_row_tracking_from_parquet(path) == before_second
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+@pytest.mark.parametrize("zorder", [False, True], ids=["compact", "zorder"])
+def test_row_tracking_optimize_with_deletion_vectors_preserves_row_ids(spark, tmp_path, zorder):
+    name = _table_name(f"row_tracking_dv_opt_{int(zorder)}")
+    path = tmp_path / f"rt_dv_opt_{int(zorder)}"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, value STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, {_DELETION_VECTORS})"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b'), (3, 'c')").collect()
+        spark.sql(f"INSERT INTO {name} VALUES (4, 'd'), (5, 'e')").collect()
+        before_delete = _effective_row_tracking_from_parquet(path)
+
+        # Delete row id=2 using a Deletion Vector (keeps original file with DV).
+        spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()
+        expected_surviving = {k: v for k, v in before_delete.items() if k != 2}
+        assert {r.id: (r.row_id, r.row_commit_version) for r in _read_row_tracking(spark, path)} == expected_surviving
+        assert spark.sql(f"SELECT _metadata.row_id FROM {name} WHERE id >= 3 ORDER BY id").collect() == [
+            (before_delete[key][0],) for key in (3, 4, 5)
+        ]
+
+        opt_sql = f"OPTIMIZE {name} ZORDER BY (value, id)" if zorder else f"OPTIMIZE {name}"
+        metrics = spark.sql(opt_sql).first().metrics
+        assert metrics.numFilesRemoved == 2
+        assert metrics.numFilesAdded == 1
+        assert metrics.deletionVectorStats.numDeletionVectorsRemoved == 1
+        assert metrics.deletionVectorStats.numDeletionVectorRowsRemoved == 1
+
+        state = _row_tracking_state(path)
+        opt_version = max(_commits(path))
+        assert state["preserved"][opt_version] == "true"
+        assert _effective_row_tracking_from_parquet(path) == expected_surviving
+        assert spark.table(name).orderBy("id").collect() == [
+            Row(id=1, value="a"),
+            Row(id=3, value="c"),
+            Row(id=4, value="d"),
+            Row(id=5, value="e"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+# [CREDIT]: https://github.com/delta-io/delta/blob/v4.0.0/spark/src/test/scala/org/apache/spark/sql/delta/rowid/RowTrackingCompactionSuite.scala#L134-L219
+@pytest.mark.integration
+@pytest.mark.parametrize("zorder", [False, True], ids=["compact", "zorder"])
+def test_row_tracking_optimize_delta_spark_interop(spark, delta_jvm_spark: SparkSession, tmp_path, zorder):
+    path = tmp_path / f"rt_opt_interop_{int(zorder)}"
+    jvm_table = f"delta.`{escape_sql_identifier(str(path))}`"
+    delta_jvm_spark.sql(
+        f"CREATE TABLE {jvm_table} (id BIGINT, value STRING) USING DELTA "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, {_DELETION_VECTORS})"
+    )
+    delta_jvm_spark.sql(f"INSERT INTO {jvm_table} VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    delta_jvm_spark.sql(f"INSERT INTO {jvm_table} VALUES (4, 'd'), (5, 'e')")
+    # Trigger Delta Spark materialized row tracking + DV before Sail runs OPTIMIZE.
+    delta_jvm_spark.sql(f"UPDATE {jvm_table} SET value = 'x' WHERE id = 1")
+    delta_jvm_spark.sql(f"DELETE FROM {jvm_table} WHERE id = 2")
+    before = _read_row_tracking(delta_jvm_spark, path)
+
+    name = _table_name(f"row_tracking_opt_interop_{int(zorder)}")
+    spark.sql(f"CREATE TABLE {name} USING delta LOCATION '{escape_sql_string_literal(str(path))}'").collect()
+    try:
+        opt_sql = f"OPTIMIZE {name} ZORDER BY (value, id)" if zorder else f"OPTIMIZE {name}"
+        metrics = spark.sql(opt_sql).first().metrics
+        assert metrics.numFilesRemoved >= 2
+        assert metrics.numFilesAdded == 1
+
+        state = _row_tracking_state(path)
+        opt_version = max(_commits(path))
+        assert state["preserved"][opt_version] == "true"
+
+        # Delta Spark must observe identical _metadata.row_id and _metadata.row_commit_version.
+        after = _read_row_tracking(delta_jvm_spark, path)
+        assert after == before
+
+        # Delta Spark continues writing after Sail's OPTIMIZE.
+        delta_jvm_spark.sql(f"INSERT INTO {jvm_table} VALUES (6, 'f')")
+        after_insert = _read_row_tracking(delta_jvm_spark, path)
+        assert after_insert[:-1] == before
+        assert after_insert[-1].row_id == state["high_water_mark"] + 1
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+@pytest.mark.parametrize("clause", ["", " ZORDER BY (id)"], ids=["compact", "zorder"])
+@pytest.mark.parametrize(
+    ("row_id", "commit_version"),
+    [
+        ("__sail_operation_type", "__sail_merge_source_metric"),
+        ("__sail_merge_source_metric", "__sail_operation_type"),
+        ("_metadata", "_metadata_"),
+    ],
+)
+def test_optimize_row_tracking_keeps_materialized_columns_with_reserved_names(
+    spark, tmp_path, clause, row_id, commit_version
+):
+    path = tmp_path / "materialized"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ({_ROW_TRACKING}, "
+        f"'{_ROW_ID_COLUMN}' = '{row_id}', '{_ROW_COMMIT_VERSION_COLUMN}' = '{commit_version}')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (2), (1)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (3)").collect()
+    original = _effective_row_tracking_from_parquet(path)
+    metrics = spark.sql(f"OPTIMIZE {table}{clause}").first().metrics
+    assert (metrics.numFilesRemoved, metrics.numFilesAdded) == (2, 1)
+    assert spark.table(table).orderBy("id").collect() == [(1,), (2,), (3,)]
+    assert _effective_row_tracking_from_parquet(path) == original
+    rows = spark.sql(f"SELECT id, _metadata FROM {table} ORDER BY id").collect()
+    assert [(r.id, r["_metadata"].row_id, r["_metadata"].row_commit_version) for r in rows] == [
+        (key, *original[key]) for key in sorted(original)
+    ]
+    assert all(r["_metadata"].file_size > 0 for r in rows)
+
+
+@pytest.mark.parametrize("mapping", ["none", "name", "id"])
+def test_optimize_row_tracking_keeps_colliding_data_columns(spark, tmp_path, mapping):
+    path = tmp_path / "colliding"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, __sail_delta_rt_base_row_id BIGINT, "
+        "__sail_delta_rt_base_row_id_ BIGINT, __sail_delta_rt_default_commit_version BIGINT, "
+        "__sail_delta_rt_row_index BIGINT, __sail_operation_type STRING, __sail_merge_source_metric BIGINT) USING delta "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.columnMapping.mode' = '{mapping}')"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (2, 11, 12, 13, 14, 'a', -1), (1, 21, 22, 23, 24, 'b', -2)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (3, 31, 32, 33, 34, 'c', -3)").collect()
+    expected = [(1, 21, 22, 23, 24, "b", -2), (2, 11, 12, 13, 14, "a", -1), (3, 31, 32, 33, 34, "c", -3)]
+    original_ids = _effective_row_tracking_from_parquet(path)
+    assert spark.sql(f"OPTIMIZE {table} ZORDER BY (id)").first().metrics.numFilesRemoved == 2
+    assert spark.table(table).orderBy("id").collect() == expected
+    assert _effective_row_tracking_from_parquet(path) == original_ids
+
+
+@pytest.mark.parametrize("clause", ["", " ZORDER BY (id)"], ids=["compact", "zorder"])
+def test_optimize_after_row_tracking_suspension(spark, tmp_path, request, clause):
+    name = _table_name("optimize_after_suspension")
+    path = tmp_path / "after_suspension"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ({_ROW_TRACKING})"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
+    spark.sql(f"INSERT INTO {name} VALUES (2)").collect()
+    spark.sql(
+        f"ALTER TABLE {name} SET TBLPROPERTIES "
+        "('delta.enableRowTracking' = 'false', 'delta.rowTrackingSuspended' = 'true')"
+    ).collect()
+    spark.sql(f"INSERT INTO {name} VALUES (1)").collect()
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.rowTrackingSuspended' = 'false')").collect()
+
+    # New files need fresh IDs again, but the file written during suspension has no IDs to preserve.
+    assert spark.sql(f"OPTIMIZE {name}{clause}").first().metrics.numFilesRemoved == 2
+    assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
+    commits = _commits(path)
+    actions = commits[max(commits)]
+    (add,) = [a["add"] for a in actions if "add" in a]
+    assert add["baseRowId"] == 1
+    assert add["defaultRowCommitVersion"] == max(commits)
+    assert pq.ParquetFile(path / add["path"]).schema_arrow.names == ["id"]
+    (info,) = [a["commitInfo"] for a in actions if "commitInfo" in a]
+    assert (info.get("tags") or {}).get("delta.rowTracking.preserved") is None
+
+
+@pytest.mark.parametrize(
+    ("row_id_fid", "commit_ver_fid"),
+    [
+        pytest.param(2147483540, 2147483539, id="iceberg-compat-v3"),
+        pytest.param(999, 1000, id="arbitrary-field-ids"),
+    ],
+)
+@pytest.mark.parametrize("metadata_as_data", [False, True], ids=["eager", "replay"])
+def test_row_tracking_id_column_mapping_materialized_columns_with_parquet_field_ids(
+    spark, tmp_path, row_id_fid, commit_ver_fid, metadata_as_data
+):
+    path = tmp_path / "rt_id_parquet_field_ids"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, value STRING, info STRUCT<tag: STRING>) USING delta "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.columnMapping.mode' = 'id')"
+    ).collect()
+    spark.sql(
+        f"INSERT INTO {table} VALUES (1, 'a', named_struct('tag', 't1')), (2, 'b', named_struct('tag', 't2'))"
+    ).collect()
+    spark.sql(f"INSERT INTO {table} VALUES (3, 'c', named_struct('tag', 't3'))").collect()
+    # Compact into a single Parquet file with materialized row tracking columns.
+    assert spark.sql(f"OPTIMIZE {table}").first().metrics.numFilesAdded == 1
+
+    configuration = _effective(path, "metaData")["configuration"]
+    row_id_col = configuration[_ROW_ID_COLUMN]
+    commit_ver_col = configuration[_ROW_COMMIT_VERSION_COLUMN]
+
+    latest_version = max(_commits(path))
+    commit_path = path / "_delta_log" / f"{latest_version:020d}.json"
+    commit_actions = [json.loads(line) for line in commit_path.read_text(encoding="utf-8").splitlines() if line]
+    (add,) = [action["add"] for action in commit_actions if "add" in action]
+
+    # Rewrite the active Parquet file so materialized row tracking columns carry PARQUET:field_id
+    # metadata (as written by Delta IcebergCompatV3 or writers attaching custom field IDs), with
+    # distinct materialized values (plus one NULL row to verify per-row fallback) versus add defaults.
+    original_parquet = path / add["path"]
+    arrow_table = pq.read_table(original_parquet)
+    id_physical = next(
+        field.name
+        for field in arrow_table.schema
+        if field.name not in (row_id_col, commit_ver_col) and pa.types.is_int64(field.type)
+    )
+    row_ids_by_id = {1: 100, 2: None, 3: 300}
+    commit_vers_by_id = {1: 11, 2: None, 3: 33}
+    id_values = arrow_table.column(id_physical).to_pylist()
+    mat_row_ids = pa.array([row_ids_by_id[v] for v in id_values], type=pa.int64())
+    mat_commit_vers = pa.array([commit_vers_by_id[v] for v in id_values], type=pa.int64())
+
+    new_fields = []
+    new_columns = []
+    for i, field in enumerate(arrow_table.schema):
+        if field.name == row_id_col:
+            meta = dict(field.metadata or {})
+            meta[b"PARQUET:field_id"] = str(row_id_fid).encode()
+            new_fields.append(field.with_metadata(meta))
+            new_columns.append(mat_row_ids)
+        elif field.name == commit_ver_col:
+            meta = dict(field.metadata or {})
+            meta[b"PARQUET:field_id"] = str(commit_ver_fid).encode()
+            new_fields.append(field.with_metadata(meta))
+            new_columns.append(mat_commit_vers)
+        else:
+            new_fields.append(field)
+            new_columns.append(arrow_table.column(i))
+
+    rewritten_name = f"part-fid-{row_id_fid}-{commit_ver_fid}.parquet"
+    rewritten_path = path / rewritten_name
+    pq.write_table(pa.Table.from_arrays(new_columns, schema=pa.schema(new_fields)), rewritten_path)
+    original_parquet.unlink()
+
+    # Verify Parquet footer actually persisted PARQUET:field_id on the materialized columns.
+    footer_schema = pq.ParquetFile(rewritten_path).schema_arrow
+    assert footer_schema.field(row_id_col).metadata[b"PARQUET:field_id"] == str(row_id_fid).encode()
+    assert footer_schema.field(commit_ver_col).metadata[b"PARQUET:field_id"] == str(commit_ver_fid).encode()
+
+    base_row_id = 500
+    default_commit_version = 77
+    add["path"] = rewritten_name
+    add["size"] = rewritten_path.stat().st_size
+    add["baseRowId"] = base_row_id
+    add["defaultRowCommitVersion"] = default_commit_version
+    for action in commit_actions:
+        if "domainMetadata" in action and action["domainMetadata"]["domain"] == "delta.rowTracking":
+            action["domainMetadata"]["configuration"] = json.dumps(
+                {"rowIdHighWaterMark": base_row_id + len(id_values) - 1}
+            )
+    commit_path.write_text(
+        "\n".join(json.dumps(action) for action in commit_actions) + "\n",
+        encoding="utf-8",
+    )
+
+    null_row_index = id_values.index(2)
+    expected = [
+        (1, "a", "t1", 100, 11),
+        (2, "b", "t2", base_row_id + null_row_index, default_commit_version),
+        (3, "c", "t3", 300, 33),
+    ]
+
+    df = spark.read.format("delta").option("metadataAsDataRead", str(metadata_as_data).lower()).load(str(path))
+    rows = (
+        df.selectExpr(
+            "id",
+            "value",
+            "info.tag AS tag",
+            "_metadata.row_id AS row_id",
+            "_metadata.row_commit_version AS row_commit_version",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.id, r.value, r.tag, r.row_id, r.row_commit_version) for r in rows] == expected
+
+    # Full _metadata struct projection.
+    full_rows = df.select("id", "_metadata").orderBy("id").collect()
+    assert [(r.id, r["_metadata"].row_id, r["_metadata"].row_commit_version) for r in full_rows] == [
+        (row[0], row[3], row[4]) for row in expected
+    ]
+    assert all(r["_metadata"].file_name == rewritten_name and r["_metadata"].file_size > 0 for r in full_rows)
+
+    # Pushed-down filter on ID-mapped column and unprojected filter column.
+    assert df.where("id = 1").selectExpr(
+        "id", "_metadata.row_id AS row_id", "_metadata.row_commit_version AS row_commit_version"
+    ).collect() == [Row(id=1, row_id=100, row_commit_version=11)]
+    assert df.where("value = 'c'").selectExpr(
+        "_metadata.row_id AS row_id", "_metadata.row_commit_version AS row_commit_version"
+    ).collect() == [Row(row_id=300, row_commit_version=33)]
+
+    # Subsequent OPTIMIZE preserves materialized row IDs and commit versions from the identified columns.
+    if not metadata_as_data:
+        spark.sql(f"INSERT INTO {table} VALUES (4, 'd', named_struct('tag', 't4'))").collect()
+        assert spark.sql(f"OPTIMIZE {table}").first().metrics.numFilesRemoved == 2
+        after_opt = (
+            spark.read.format("delta")
+            .load(str(path))
+            .where("id <= 3")
+            .selectExpr(
+                "id",
+                "value",
+                "info.tag AS tag",
+                "_metadata.row_id AS row_id",
+                "_metadata.row_commit_version AS row_commit_version",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [(r.id, r.value, r.tag, r.row_id, r.row_commit_version) for r in after_opt] == expected
+
+
+@pytest.mark.parametrize("mapping", ["none", "name", "id"])
+@pytest.mark.parametrize("metadata_as_data", [False, True], ids=["eager", "replay"])
+def test_row_tracking_in_list_filters_with_projected_and_reordered_columns(spark, tmp_path, mapping, metadata_as_data):
+    path = tmp_path / f"rt_in_list_{mapping}_{int(metadata_as_data)}"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    cm_prop = "" if mapping == "none" else f", 'delta.columnMapping.mode' = '{mapping}'"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, grp BIGINT, val STRING, info STRUCT<tag: STRING>) USING delta "
+        f"TBLPROPERTIES ({_ROW_TRACKING}{cm_prop})"
+    ).collect()
+    spark.sql(
+        f"INSERT INTO {table} VALUES "
+        "(1, 10, 'a', named_struct('tag', 't1')), "
+        "(2, 20, 'b', named_struct('tag', 't2')), "
+        "(3, 30, 'c', named_struct('tag', 't3'))"
+    ).collect()
+    spark.sql(
+        f"INSERT INTO {table} VALUES (4, 40, 'd', named_struct('tag', 't4')), (5, 50, 'e', named_struct('tag', 't5'))"
+    ).collect()
+
+    expected = _effective_row_tracking_from_parquet(path)
+    by_id = {
+        1: (10, "a", "t1", *expected[1]),
+        2: (20, "b", "t2", *expected[2]),
+        3: (30, "c", "t3", *expected[3]),
+        4: (40, "d", "t4", *expected[4]),
+        5: (50, "e", "t5", *expected[5]),
+    }
+
+    df = spark.read.format("delta").option("metadataAsDataRead", str(metadata_as_data).lower()).load(str(path))
+
+    # Non-first column IN (4+ literals) with all earlier columns unprojected.
+    rows = df.where("val IN ('a', 'b', 'c', 'd')").selectExpr("_metadata.row_id AS row_id").orderBy("row_id").collect()
+    assert [r.row_id for r in rows] == sorted(by_id[k][3] for k in (1, 2, 3, 4))
+
+    rows = (
+        df.where("val IN ('a', 'b', 'c', 'd')")
+        .selectExpr("_metadata.row_commit_version AS rcv", "_metadata.row_id AS row_id")
+        .orderBy("row_id")
+        .collect()
+    )
+    assert [(r.row_id, r.rcv) for r in rows] == sorted((by_id[k][3], by_id[k][4]) for k in (1, 2, 3, 4))
+
+    # Non-first column NOT IN (4+ literals) with earlier columns unprojected.
+    rows = (
+        df.where("val NOT IN ('a', 'b', 'c', 'd')")
+        .selectExpr("_metadata.row_id AS row_id", "_metadata.row_commit_version AS rcv")
+        .collect()
+    )
+    assert [(r.row_id, r.rcv) for r in rows] == [(by_id[5][3], by_id[5][4])]
+
+    # Partial projection skipping middle column `grp` alongside `_metadata.row_id`.
+    rows = (
+        df.where("val IN ('a', 'b', 'c', 'd')")
+        .selectExpr("id", "_metadata.row_id AS row_id", "_metadata.row_commit_version AS rcv")
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.id, r.row_id, r.rcv) for r in rows] == [(k, by_id[k][3], by_id[k][4]) for k in (1, 2, 3, 4)]
+
+    # Middle column `grp` IN / NOT IN (4+ literals) with unprojected or reordered projections.
+    rows = df.where("grp IN (10, 20, 30, 40)").selectExpr("_metadata.row_id AS row_id").orderBy("row_id").collect()
+    assert [r.row_id for r in rows] == sorted(by_id[k][3] for k in (1, 2, 3, 4))
+
+    rows = (
+        df.where("grp IN (10, 20, 30, 40)")
+        .selectExpr("val", "_metadata.row_id AS row_id", "_metadata.row_commit_version AS rcv")
+        .orderBy("val")
+        .collect()
+    )
+    assert [(r.val, r.row_id, r.rcv) for r in rows] == [(by_id[k][1], by_id[k][3], by_id[k][4]) for k in (1, 2, 3, 4)]
+
+    rows = (
+        df.where("grp NOT IN (10, 20, 30, 40)")
+        .selectExpr("val", "id", "_metadata.row_id AS row_id", "_metadata.row_commit_version AS rcv")
+        .collect()
+    )
+    assert [(r.val, r.id, r.row_id, r.rcv) for r in rows] == [(by_id[5][1], 5, by_id[5][3], by_id[5][4])]
+
+    # Nested struct field IN (4+ literals) and combined input_file_name() projection.
+    rows = (
+        df.where("info.tag IN ('t1', 't2', 't3', 't4')")
+        .selectExpr(
+            "val",
+            "id",
+            "_metadata.row_id AS row_id",
+            "_metadata.file_name AS file_name",
+            "input_file_name() AS ifn",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.val, r.id, r.row_id) for r in rows] == [(by_id[k][1], k, by_id[k][3]) for k in (1, 2, 3, 4)]
+    assert all(r.ifn.endswith(r.file_name) for r in rows)

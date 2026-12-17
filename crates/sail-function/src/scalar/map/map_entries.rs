@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, ListArray};
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::array::{Array, ArrayRef, ListArray, StructArray};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion_common::cast::as_map_array;
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, exec_err, internal_err};
@@ -12,6 +12,7 @@ use datafusion_expr::{
     Signature, TypeSignature, Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MapEntries {
@@ -62,22 +63,40 @@ impl ScalarUDFImpl for MapEntries {
             );
         };
 
+        let DataType::Struct(fields) = entries_field.data_type() else {
+            return exec_err!(
+                "map_entries: expected map entries struct, got {:?}",
+                entries_field.data_type()
+            );
+        };
+        let [key, value] = fields.as_ref() else {
+            return exec_err!("map_entries: expected key and value fields");
+        };
+        let item_fields = Fields::from(vec![
+            field_with_type_metadata(key.name(), key, key.is_nullable()),
+            field_with_type_metadata(value.name(), value, value.is_nullable()),
+        ]);
+
         Ok(Arc::new(Field::new(
             self.name(),
             DataType::List(Arc::new(Field::new_list_field(
-                entries_field.data_type().clone(),
-                entries_field.is_nullable(),
+                DataType::Struct(item_fields),
+                false,
             ))),
             map_field.is_nullable(),
         )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        make_scalar_function(map_entries_inner, vec![])(&args.args)
+        let return_field = Arc::clone(&args.return_field);
+        make_scalar_function(
+            move |arrays| map_entries_inner(arrays, &return_field),
+            vec![],
+        )(&args.args)
     }
 }
 
-fn map_entries_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
+fn map_entries_inner(args: &[ArrayRef], return_field: &FieldRef) -> Result<ArrayRef> {
     let [map_arg] = take_function_args("map_entries", args)?;
 
     let map_array = match map_arg.data_type() {
@@ -85,17 +104,33 @@ fn map_entries_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
         _ => return exec_err!("map_entries: expected map argument"),
     };
 
-    let DataType::Map(entries_field, _) = map_arg.data_type() else {
-        unreachable!("map_arg data type was checked above")
+    if map_array.entries().null_count() > 0 {
+        return exec_err!("map_entries: map entries cannot contain nulls");
+    }
+
+    let DataType::List(item_field) = return_field.data_type() else {
+        return internal_err!(
+            "map_entries: expected List return field, got {}",
+            return_field.data_type()
+        );
+    };
+    let DataType::Struct(entry_fields) = item_field.data_type() else {
+        return internal_err!(
+            "map_entries: expected Struct list element, got {}",
+            item_field.data_type()
+        );
     };
 
-    Ok(Arc::new(ListArray::new(
-        Arc::new(Field::new_list_field(
-            entries_field.data_type().clone(),
-            entries_field.is_nullable(),
-        )),
+    let entries = StructArray::try_new(
+        entry_fields.clone(),
+        map_array.entries().columns().to_vec(),
+        None,
+    )?;
+
+    Ok(Arc::new(ListArray::try_new(
+        Arc::clone(item_field),
         map_array.offsets().clone(),
-        Arc::new(map_array.entries().clone()),
+        Arc::new(entries),
         map_array.nulls().cloned(),
-    )))
+    )?))
 }

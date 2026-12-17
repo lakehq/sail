@@ -6,6 +6,7 @@ const DESCRIPTION_START_RE = /^[ \t]*<!--\s*python-test-selection\s*-->[ \t]*$/;
 const DESCRIPTION_END_RE =
   /^[ \t]*<!--\s*\/\s*python-test-selection\s*-->[ \t]*$/;
 const MAINTAINER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+const OPT_IN_SUITES = new Set(["slow", "tpch", "tpcds"]);
 
 function resolveSuiteChoices(suites, event, overrides) {
   if (!["pull_request", "push", "schedule"].includes(event)) {
@@ -18,7 +19,7 @@ function resolveSuiteChoices(suites, event, overrides) {
       }
       return (
         event === "schedule" ||
-        (name !== "slow" && !name.startsWith("integration-"))
+        (!OPT_IN_SUITES.has(name) && !name.startsWith("integration-"))
       );
     })
     .map(({ name }) => name);

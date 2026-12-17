@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::FieldRef;
 use datafusion::logical_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result, plan_err};
@@ -22,6 +23,7 @@ use sail_logical_plan::row_level::{
     RowLevelEffectPlans, RowLevelEffectRequirements, RowLevelWriteNode,
 };
 
+use crate::datasource::RowTrackingScanColumns;
 use crate::logical::table_source::DeltaTableSource;
 
 /// Expand MERGE information into a unified row-level write node for Delta.
@@ -33,10 +35,12 @@ pub fn expand_merge_node(mut info: MergeInfo) -> Result<LogicalPlan> {
     let row_index_column = ((merge_has_delete_actions(&info) || merge_has_update_actions(&info))
         && matches!(mode, RowLevelWriteMode::MergeOnRead))
     .then_some(MERGE_ROW_INDEX_COLUMN);
+    let tracking = row_tracking_columns(&info.target, &info.options.write_fields)?;
     let mut target_plan = ensure_row_level_metadata_columns(
         info.target.as_ref().clone(),
         MERGE_FILE_COLUMN,
         row_index_column,
+        &tracking,
     )?;
     let file_predicates = merge_key_file_predicates(&info);
     if !file_predicates.is_empty() {
@@ -103,9 +107,10 @@ pub fn expand_merge_node(mut info: MergeInfo) -> Result<LogicalPlan> {
         info,
         MERGE_FILE_COLUMN,
         row_index_column,
-        &[],
+        &tracking_names(&tracking),
         MergePlanRequirements {
             preserve_unmodified_target_rows: matches!(mode, RowLevelWriteMode::CopyOnWrite),
+            reserved_write_columns: &[],
             source_metrics: true,
             effects: RowLevelEffectRequirements {
                 // Delta resolves both COW removals and MOR DV updates from touched paths.
@@ -275,12 +280,38 @@ fn merge_target_partition_columns(plan: &LogicalPlan) -> Result<Option<Vec<Strin
     Ok(partition_columns)
 }
 
+pub(super) fn row_tracking_columns(
+    plan: &LogicalPlan,
+    write_fields: &[FieldRef],
+) -> Result<Option<(String, String)>> {
+    let mut columns = None;
+    plan.apply(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && let Some(source) = scan.source.downcast_ref::<DeltaTableSource>()
+        {
+            columns =
+                RowTrackingScanColumns::rewrite_columns_for_write(source.snapshot(), write_fields)?;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(columns)
+}
+
+pub(super) fn tracking_names(columns: &Option<(String, String)>) -> Vec<&str> {
+    columns
+        .iter()
+        .flat_map(|(id, version)| [id.as_str(), version.as_str()])
+        .collect()
+}
+
 /// Attempts to enable MERGE metadata columns on a Delta table source.
 /// Returns `Some((new_source, schema))` if reconfigured, or `None` if unsupported.
 fn try_enable_row_level_metadata_columns(
     source: &Arc<dyn TableSource>,
     file_col: &str,
     row_index_col: Option<&str>,
+    tracking: &Option<(String, String)>,
 ) -> Result<
     Option<(
         Arc<dyn TableSource>,
@@ -304,6 +335,12 @@ fn try_enable_row_level_metadata_columns(
         new_source = delta_source.with_row_index_column(row_index_col)?;
         changed = true;
     }
+    if tracking.is_some()
+        && let Some(delta_source) = new_source.downcast_ref::<DeltaTableSource>()
+    {
+        new_source = Arc::new(delta_source.with_row_tracking(tracking));
+        changed = true;
+    }
     if changed {
         let schema = new_source.schema();
         return Ok(Some((new_source, schema)));
@@ -317,17 +354,19 @@ pub(super) fn ensure_row_level_metadata_columns(
     plan: LogicalPlan,
     file_col: &str,
     row_index_col: Option<&str>,
+    tracking: &Option<(String, String)>,
 ) -> Result<LogicalPlan> {
     let mut metadata_cols = vec![file_col];
     if let Some(row_index_col) = row_index_col {
         metadata_cols.push(row_index_col);
     }
+    metadata_cols.extend(tracking_names(tracking));
     let transformed = plan
         .transform_up(|plan| {
             // First, configure table scans to expose the file path column.
             if let LogicalPlan::TableScan(scan) = &plan
                 && let Some((new_source, schema)) =
-                    try_enable_row_level_metadata_columns(&scan.source, file_col, row_index_col)?
+                    try_enable_row_level_metadata_columns(&scan.source, file_col, row_index_col, tracking)?
                 {
                     trace!(
                         "ensure_row_level_metadata_columns (scan) before - table_name: {:?}, projection: {:?}",

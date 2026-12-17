@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::{DataFusionError, Result, ToDFSchema};
+use datafusion::common::{DataFusionError, Result, ScalarValue, ToDFSchema};
 use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
@@ -20,6 +22,7 @@ use super::utils::{
     LogReplayOptions, align_schemas_for_union, build_log_replay_pipeline_with_options,
     build_standard_write_layers, prepare_delta_writer_input,
 };
+use crate::datasource::{DeltaScanConfig, RowTrackingScanColumns};
 use crate::physical_plan::{
     DeltaCommitExec, DeltaDiscoveryExec, DeltaRemoveActionsExec, DeltaScanByAddsExec,
     DeltaWriterExec, DeltaWriterExecOptions,
@@ -72,7 +75,7 @@ async fn build_full_overwrite_plan(
 
     let writer_schema = plan.schema();
     let write_context =
-        ctx.prepare_write_context(&writer_schema, &PhysicalSinkMode::Overwrite, None)?;
+        ctx.prepare_write_context(&input_schema, &PhysicalSinkMode::Overwrite, None)?;
     let writer: Arc<dyn ExecutionPlan> = Arc::new(DeltaWriterExec::new(
         plan,
         ctx.table_url().clone(),
@@ -165,10 +168,14 @@ async fn build_overwrite_if_plan(
         .create_physical_expr(condition_expr.clone().is_not_true(), &table_df_schema)?;
     let predicate_source = source.or(condition.source);
 
+    let input_schema = input.schema();
+    let tracking =
+        RowTrackingScanColumns::rewrite_columns_for_write(&snapshot_state, input_schema.fields())?;
     let old_data_plan = build_old_data_plan(
         ctx,
         condition_expr.clone(),
         physical_condition.clone(),
+        &tracking,
         true, // No rows survive in a fully replaced partition.
         &snapshot_state,
         table_schema.clone(),
@@ -177,34 +184,6 @@ async fn build_overwrite_if_plan(
 
     let single_stream_cdf = crate::change_data_feed::enabled(snapshot_state.metadata())
         && !ctx.config().identity_columns_to_track.is_empty();
-    let (aligned_new, aligned_old) = align_schemas_for_union(Arc::clone(&input), old_data_plan)?;
-    let union_plan = if single_stream_cdf {
-        use sail_common_datafusion::datasource::RowLevelOperationType;
-
-        use super::change_data::{tag_row_operation, validate_change_data_input};
-        validate_change_data_input(&aligned_new)?;
-        let deleted = build_old_data_plan(
-            ctx,
-            condition_expr.clone(),
-            ctx.session()
-                .create_physical_expr(condition_expr.clone().is_true(), &table_df_schema)?,
-            false, // CDC needs deleted rows even when whole partitions are replaced.
-            &snapshot_state,
-            table_schema.clone(),
-        )
-        .await?;
-        let (_, deleted) = align_schemas_for_union(aligned_new.clone(), deleted)?;
-        UnionExec::try_new(vec![
-            tag_row_operation(aligned_new, RowLevelOperationType::Insert)?,
-            tag_row_operation(aligned_old, RowLevelOperationType::Copy)?,
-            tag_row_operation(deleted, RowLevelOperationType::MatchedDelete)?,
-        ])?
-    } else {
-        UnionExec::try_new(vec![aligned_new, aligned_old])?
-    };
-    let union_plan = prepare_delta_writer_input(union_plan, ctx.partition_columns(), sort_order)?;
-
-    let input_schema = input.schema();
     let operation_override = Some(DeltaOperation::Write {
         mode: SaveMode::Overwrite,
         partition_by: if ctx.partition_columns().is_empty() {
@@ -221,7 +200,7 @@ async fn build_overwrite_if_plan(
     writer_options.change_data_row_tags = single_stream_cdf;
     let write_context = ctx.prepare_write_context_for_snapshot(
         Some(&snapshot_state),
-        &union_plan.schema(),
+        &input_schema,
         &PhysicalSinkMode::OverwriteIf {
             condition: None,
             source: predicate_source.clone(),
@@ -229,6 +208,55 @@ async fn build_overwrite_if_plan(
         operation_override,
         single_stream_cdf,
     )?;
+    let target_schema = write_context.final_schema_ref()?;
+    let session_timezone = ctx
+        .session()
+        .config()
+        .options()
+        .execution
+        .time_zone
+        .as_ref()
+        .map(|tz| tz.as_str());
+
+    writer_options.materialized_row_tracking_columns = tracking.clone();
+    let (aligned_new, aligned_old) = align_schemas_for_union(
+        with_new_row_defaults(Arc::clone(&input), &tracking)?,
+        old_data_plan,
+        target_schema.as_ref(),
+        session_timezone,
+    )?;
+    let union_plan = if single_stream_cdf {
+        use sail_common_datafusion::datasource::RowLevelOperationType;
+
+        use super::change_data::{tag_row_operation, validate_change_data_input};
+        validate_change_data_input(&aligned_new)?;
+        let deleted = build_old_data_plan(
+            ctx,
+            condition_expr.clone(),
+            ctx.session()
+                .create_physical_expr(condition_expr.clone().is_true(), &table_df_schema)?,
+            &None,
+            false, // CDC needs deleted rows even when whole partitions are replaced.
+            &snapshot_state,
+            table_schema.clone(),
+        )
+        .await?;
+        let (_, deleted) = align_schemas_for_union(
+            aligned_new.clone(),
+            with_new_row_defaults(deleted, &tracking)?,
+            target_schema.as_ref(),
+            session_timezone,
+        )?;
+        UnionExec::try_new(vec![
+            tag_row_operation(aligned_new, RowLevelOperationType::Insert)?,
+            tag_row_operation(aligned_old, RowLevelOperationType::Copy)?,
+            tag_row_operation(deleted, RowLevelOperationType::MatchedDelete)?,
+        ])?
+    } else {
+        UnionExec::try_new(vec![aligned_new, aligned_old])?
+    };
+    let union_plan = prepare_delta_writer_input(union_plan, ctx.partition_columns(), sort_order)?;
+
     let change_data_writer = if crate::change_data_feed::enabled(snapshot_state.metadata())
         && !single_stream_cdf
     {
@@ -237,6 +265,7 @@ async fn build_overwrite_if_plan(
             condition_expr.clone(),
             ctx.session()
                 .create_physical_expr(condition_expr.clone().is_true(), &table_df_schema)?,
+            &None,
             false, // CDC needs deleted rows even when whole partitions are replaced.
             &snapshot_state,
             table_schema.clone(),
@@ -245,7 +274,8 @@ async fn build_overwrite_if_plan(
         let deleted = super::change_data::tag_change_rows(deleted, &table_schema, "delete")?;
         let inserted = datafusion::physical_plan::execution_plan::reset_plan_states(input.clone())?;
         let inserted = super::change_data::tag_change_rows(inserted, &input_schema, "insert")?;
-        let (inserted, deleted) = align_schemas_for_union(inserted, deleted)?;
+        let (inserted, deleted) =
+            align_schemas_for_union(inserted, deleted, target_schema.as_ref(), session_timezone)?;
         let changes = UnionExec::try_new(vec![inserted, deleted])?;
         Some(super::change_data::build_change_data_writer(
             ctx,
@@ -324,10 +354,40 @@ async fn build_overwrite_if_plan(
     ))
 }
 
+/// New rows get their ID and version from the file's Add action at commit.
+fn with_new_row_defaults(
+    input: Arc<dyn ExecutionPlan>,
+    tracking: &Option<(String, String)>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let Some((id, version)) = tracking else {
+        return Ok(input);
+    };
+    let mut expressions = input
+        .schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            (
+                Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
+                f.name().clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    expressions.extend([id, version].map(|name| {
+        (
+            Arc::new(Literal::new(ScalarValue::Int64(None))) as Arc<dyn PhysicalExpr>,
+            name.clone(),
+        )
+    }));
+    Ok(Arc::new(ProjectionExec::try_new(expressions, input)?))
+}
+
 async fn build_old_data_plan(
     ctx: &PlannerContext<'_>,
     condition_expr: Expr,
     condition: Arc<dyn PhysicalExpr>,
+    tracking: &Option<(String, String)>,
     skip_partition_only: bool,
     snapshot_state: &DeltaSnapshot,
     table_schema: SchemaRef,
@@ -366,14 +426,16 @@ async fn build_old_data_plan(
         Partitioning::RoundRobinBatch(target_partitions),
     )?);
 
+    let mut scan_config = DeltaScanConfig::default();
+    let scan_schema = scan_config.enable_row_tracking(snapshot_state, &table_schema, tracking);
     let scan_exec = Arc::new(DeltaScanByAddsExec::new(
         Arc::clone(&find_files_exec),
         ctx.table_url().clone(),
         snapshot_state.metadata().id().to_string(),
         version,
         table_schema.clone(),
-        table_schema.clone(),
-        crate::datasource::DeltaScanConfig::default(),
+        scan_schema,
+        scan_config,
         None,
         None,
         None,

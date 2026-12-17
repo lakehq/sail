@@ -87,12 +87,14 @@
 
 - key: timestamp_as_of
   description: |
-    Select snapshot as of the given timestamp. Accepts RFC3339 or 'yyyy-MM-dd HH:mm:ss.SSS'.
+    Select the snapshot current at or before the timestamp. Use RFC3339 or
+    'yyyy-MM-dd HH:mm:ss.SSS' for timestampAsOf, or epoch milliseconds for
+    the legacy as-of-timestamp option. These options are mutually exclusive.
   default:
     value: ""
-    parser: crate::options::parsers::parse_optional_string
+    parser: crate::options::parsers::parse_optional_i64
   supported: true
-  rust_type: "Option<String>"
+  rust_type: "Option<i64>"
   scopes:
     - read
   origins:
@@ -100,7 +102,36 @@
       keys:
         - timestamp_as_of
         - timestampAsOf
-      parser: crate::options::parsers::parse_optional_string
+      parser: crate::options::parse_timestamp_as_of
+    - type: option
+      keys: [as-of-timestamp]
+      parser: crate::options::parsers::parse_optional_i64
+
+- key: start_snapshot_id
+  description: Read files appended after this snapshot ID, excluding the starting snapshot.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [start-snapshot-id]
+      parser: crate::options::parsers::parse_optional_i64
+
+- key: end_snapshot_id
+  description: Include appends through this snapshot ID. Requires start-snapshot-id and defaults to the current snapshot.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [end-snapshot-id]
+      parser: crate::options::parsers::parse_optional_i64
 
 - key: metadata_as_data_read
   description: |
@@ -235,28 +266,8 @@
 
 ### Iceberg Read Options Not Yet Implemented ###
 
-- key: start_snapshot_id
-  description: Start snapshot id for incremental scans.
-  supported: false
-  rust_type: "Option<i64>"
-  scopes: [read]
-  origins:
-    - type: option
-      keys: [start-snapshot-id]
-      parser: crate::options::parsers::parse_optional_i64
-
-- key: end_snapshot_id
-  description: End snapshot id for incremental scans.
-  supported: false
-  rust_type: "Option<i64>"
-  scopes: [read]
-  origins:
-    - type: option
-      keys: [end-snapshot-id]
-      parser: crate::options::parsers::parse_optional_i64
-
 - key: start_timestamp
-  description: Start timestamp for incremental scans.
+  description: Exclusive start timestamp for changelog scans only.
   supported: false
   rust_type: "Option<String>"
   scopes: [read]
@@ -266,7 +277,7 @@
       parser: crate::options::parsers::parse_optional_string
 
 - key: end_timestamp
-  description: End timestamp for incremental scans.
+  description: Inclusive end timestamp for changelog scans only.
   supported: false
   rust_type: "Option<String>"
   scopes: [read]
@@ -274,16 +285,6 @@
     - type: option
       keys: [end-timestamp]
       parser: crate::options::parsers::parse_optional_string
-
-- key: as_of_timestamp
-  description: Timestamp in milliseconds for time travel.
-  supported: false
-  rust_type: "Option<i64>"
-  scopes: [read]
-  origins:
-    - type: option
-      keys: [as-of-timestamp]
-      parser: crate::options::parsers::parse_optional_i64
 
 - key: split_size
   description: Override the read split target size.
@@ -882,7 +883,7 @@
       parser: crate::options::parsers::parse_u64
 
 - key: commit_manifest_target_size_bytes
-  description: Target manifest size for rewrite_manifests (not automatic write-time merging).
+  description: Target size in bytes for commit-time merging and rewrite_manifests.
   default:
     value: "8388608"
     parser: crate::options::parsers::parse_u64
@@ -896,8 +897,11 @@
       parser: crate::options::parsers::parse_u64
 
 - key: commit_manifest_min_count_to_merge
-  description: Iceberg table property controlling manifest merge threshold.
-  supported: false
+  description: Minimum count to merge the bin containing the first manifest of each content type.
+  default:
+    value: "100"
+    parser: crate::options::parsers::parse_usize
+  supported: true
   rust_type: usize
   scopes: [write]
   origins:
@@ -907,8 +911,11 @@
       parser: crate::options::parsers::parse_usize
 
 - key: commit_manifest_merge_enabled
-  description: Iceberg table property controlling manifest merge.
-  supported: false
+  description: Automatically merge compatible manifests during snapshot commits.
+  default:
+    value: "true"
+    parser: crate::options::parsers::parse_bool
+  supported: true
   rust_type: bool
   scopes: [write]
   origins:
@@ -1158,10 +1165,36 @@
   scopes: [write]
   origins:
     - type: table_property
-      keys:
-        - write.metadata.compression-codec
-        - write.metadata.previous-versions-max
-        - write.metadata.delete-after-commit.enabled
+      keys: [write.metadata.compression-codec]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+# Retention is evaluated against the candidate table properties at commit time.
+- key: write_metadata_previous_versions_max
+  description: Number of previous metadata versions to retain in the metadata log (minimum one).
+  default:
+    value: "100"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.metadata.previous-versions-max]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_metadata_delete_after_commit_enabled
+  description: Delete metadata files removed from the log after a successful commit.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.metadata.delete-after-commit.enabled]
       case_sensitive: true
       parser: crate::options::parsers::parse_string
 

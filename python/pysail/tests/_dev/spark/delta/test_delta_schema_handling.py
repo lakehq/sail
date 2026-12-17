@@ -5,6 +5,7 @@ Test Delta Lake schema handling (mergeSchema, overwriteSchema, evolution) in Sai
 """
 
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -29,7 +30,7 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
-from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
 
 
 @pytest.fixture
@@ -342,6 +343,38 @@ def test_delta_schema_evolution_with_merge_schema(spark, tmp_path):
     pd.testing.assert_frame_equal(
         result_pandas.sort_values("id").reset_index(drop=True), expected_data, check_dtype=False
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("creator", ["sail", "delta-spark"])
+def test_delta_merge_schema_literal_fields_across_files(spark, delta_jvm_spark, tmp_path, creator):
+    path = tmp_path / "table"
+    first, second = (spark, delta_jvm_spark) if creator == "sail" else (delta_jvm_spark, spark)
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    first.sql(f"CREATE TABLE {table} (id INT NOT NULL, s STRUCT<a: INT>) USING DELTA").collect()
+    first.sql("SELECT 1 AS id, named_struct('a', 10) AS s").write.format("delta").mode("append").save(str(path))
+    second.sql("SELECT 2 AS id, named_struct('a', 20, 'b', 30) AS s, 'new' AS extra").write.format("delta").mode(
+        "append"
+    ).option("mergeSchema", "true").save(str(path))
+
+    schema = _latest_delta_schema(path)
+    assert _delta_field(schema, "id")["nullable"] is False
+    assert _delta_field(schema, "extra")["nullable"] is True
+    assert _delta_field(_delta_field(schema, "s")["type"], "b")["nullable"] is True
+    actions = _delta_log_actions(path)
+    assert not any("remove" in action for action in actions)
+    old, new = [pq.ParquetFile(path / a["add"]["path"]).read().to_pylist() for a in actions if "add" in a]
+    assert old == [{"id": 1, "s": {"a": 10}}]
+    assert new == [{"id": 2, "s": {"a": 20, "b": 30}, "extra": "new"}]
+    for engine in (first, second):
+        rows = sorted(engine.read.format("delta").load(str(path)).collect(), key=lambda row: row.id)
+        assert rows == [(1, Row(a=10, b=None), None), (2, Row(a=20, b=30), "new")]
+
+    first.sql(f"UPDATE {table} SET s.b = s.a + 5 WHERE id = 1").collect()  # noqa: S608
+    second.sql(f"UPDATE {table} SET s = NULL WHERE id = 2").collect()  # noqa: S608
+    for engine in (first, second):
+        rows = sorted(engine.read.format("delta").load(str(path)).collect(), key=lambda row: row.id)
+        assert rows == [(1, Row(a=10, b=15), None), (2, None, "new")]
 
 
 def test_delta_schema_enforcement_without_merge_schema(spark, tmp_path):
@@ -1192,3 +1225,271 @@ def test_delta_schema_merge_same_kind_timestamps_and_date_widening(spark, tmp_pa
             ).option("mergeSchema", "true").save(str(date_no_tw_path))
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {date_no_tw_table}").collect()
+
+
+def test_delta_overwrite_schema_retains_constraints_and_strips_column_features(spark, tmp_path):
+    """overwriteSchema=true strips stale column-level features, retains and enforces delta.constraints.*,
+    and does not auto-upgrade timestampNtz on legacy (1, 2) tables."""
+    delta_path = tmp_path / "delta_overwrite_hygiene"
+    table_name = "delta_overwrite_hygiene_tbl"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {table_name} (
+              p STRING NOT NULL,
+              keep_id INT NOT NULL DEFAULT 7,
+              retype_col INT,
+              gen INT GENERATED ALWAYS AS (keep_id + 1)
+            )
+            USING DELTA
+            PARTITIONED BY (p)
+            LOCATION '{escape_sql_string_literal(str(delta_path))}'
+            TBLPROPERTIES (
+              'delta.columnMapping.mode' = 'name',
+              'delta.feature.allowColumnDefaults' = 'supported',
+              'delta.constraints.keep_positive' = 'keep_id > 0'
+            )
+            """
+        ).collect()
+        spark.sql(
+            f"INSERT INTO {table_name} (p, keep_id, retype_col) "  # noqa: S608
+            "VALUES ('a', 10, 1)"
+        ).collect()
+
+        overwrite_schema = StructType(
+            [
+                StructField("p", StringType(), True),
+                StructField("keep_id", IntegerType(), True),
+                StructField("retype_col", StringType(), True),
+            ]
+        )
+
+        # Retained CHECK constraint `keep_id > 0` must still reject violating rows during overwriteSchema=true!
+        bad_df = spark.createDataFrame([("b", 0, "bad")], schema=overwrite_schema)
+        with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+            bad_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").partitionBy(
+                "p"
+            ).saveAsTable(table_name)
+
+        good_df = spark.createDataFrame([("b", 25, "now_str")], schema=overwrite_schema)
+        good_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").partitionBy("p").saveAsTable(
+            table_name
+        )
+
+        after_schema = _latest_delta_schema(delta_path)
+        after_keep = _delta_field(after_schema, "keep_id")
+        assert "CURRENT_DEFAULT" not in after_keep["metadata"]
+
+        # overwriteSchema with TIMESTAMP_NTZ on a legacy (1, 2) table without timestampNtz
+        # does NOT auto-upgrade protocol to (3, 7) timestampNtz.
+        legacy_path = tmp_path / "delta_no_auto_ntz_upgrade"
+        spark.createDataFrame([(1, "a")], ["id", "name"]).write.format("delta").save(str(legacy_path))
+        ntz_df = spark.sql("SELECT 1 AS id, TIMESTAMP_NTZ '2025-01-01 00:00:00' AS ts")
+        with pytest.raises(Exception, match=r"(?i)timestampNtz"):
+            ntz_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(str(legacy_path))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+
+
+def test_delta_mixed_non_float_and_float_parquet_filter_preserves_nan_and_neg_zero(spark, tmp_path):
+    """Mixed non-float + float filters prune non-float Parquet row groups while preserving
+    Spark IEEE 754 `-0.0 == 0.0`, `-0.0` sign bit, and `NaN > finite` total-order semantics."""
+    flt_path = tmp_path / "delta_float_safe_parquet_scan"
+    for grp, rows_sql in (
+        (
+            "skip_grp",
+            "(100, CAST('NaN' AS DOUBLE), named_struct('f', CAST('NaN' AS FLOAT)))",
+        ),
+        (
+            "target",
+            "(1, CAST('-0.0' AS DOUBLE), named_struct('f', CAST('-0.0' AS FLOAT))), "
+            "(2, CAST('0.0' AS DOUBLE), named_struct('f', CAST('1.5' AS FLOAT))), "
+            "(3, CAST('5.0' AS DOUBLE), named_struct('f', CAST('2.5' AS FLOAT))), "
+            "(4, CAST('NaN' AS DOUBLE), named_struct('f', CAST('NaN' AS FLOAT)))",
+        ),
+    ):
+        (
+            spark.sql(f"SELECT '{grp}' AS grp, * FROM VALUES {rows_sql} AS t(k, d, s)")  # noqa: S608
+            .coalesce(1)
+            .write.format("delta")
+            .mode("append")
+            .save(str(flt_path))
+        )
+
+    zero_rows = (
+        spark.read.format("delta")
+        .load(str(flt_path))
+        .where("grp = 'target' AND k <= 2 AND d = 0.0D")
+        .select("k", "d")
+        .orderBy("k")
+        .collect()
+    )
+    assert [(r.k, math.copysign(1.0, r.d)) for r in zero_rows] == [(1, -1.0), (2, 1.0)]
+
+    gt_rows = (
+        spark.read.format("delta")
+        .load(str(flt_path))
+        .where("grp = 'target' AND k >= 2 AND d > 1.0D")
+        .orderBy("k")
+        .collect()
+    )
+    assert [r.k for r in gt_rows] == [3, 4]
+    assert gt_rows[0].d == 5.0
+    assert math.isnan(gt_rows[1].d)
+
+    nested_nan = (
+        spark.read.format("delta").load(str(flt_path)).where("grp = 'target' AND s.f = CAST('NaN' AS FLOAT)").collect()
+    )
+    assert [r.k for r in nested_nan] == [4]
+    assert math.isnan(nested_nan[0].s.f)
+
+    empty_rows = spark.read.format("delta").load(str(flt_path)).where("grp = 'nonexistent' AND d > 0.0D").collect()
+    assert empty_rows == []
+
+
+def test_delta_replace_where_from_json_map_columns(spark, tmp_path):
+    """Regression test for #3242: replaceWhere with map columns produced by from_json."""
+    delta_path = tmp_path / "delta_replace_where_from_json_maps"
+    schema_ddl = (
+        "STRUCT<id: INT, m: MAP<STRING, STRING>, "
+        "nested_m: MAP<STRING, MAP<STRING, STRING>>, "
+        "arr_m: ARRAY<MAP<STRING, STRING>>, dt: STRING>"
+    )
+
+    def from_json_df(rows_json: list[str]):
+        values = ", ".join(f"('{escape_sql_string_literal(raw)}')" for raw in rows_json)
+        return spark.sql(
+            f"""
+            SELECT p.id, p.m, p.nested_m, p.arr_m, p.dt
+            FROM (
+                SELECT from_json(raw, '{schema_ddl}') AS p
+                FROM VALUES {values} AS t(raw)
+            )
+            """  # noqa: S608
+        )
+
+    initial_df = from_json_df(
+        [
+            json.dumps(
+                {
+                    "id": 1,
+                    "m": {"k": "old1"},
+                    "nested_m": {"outer": {"inner": "old1"}},
+                    "arr_m": [{"a": "old1"}],
+                    "dt": "2026-12-02",
+                }
+            ),
+            json.dumps(
+                {
+                    "id": 2,
+                    "m": {"k": None},
+                    "nested_m": {"outer": {"inner": None}},
+                    "arr_m": [{"a": None}],
+                    "dt": "2026-12-02",
+                }
+            ),
+            json.dumps(
+                {
+                    "id": 3,
+                    "m": {"k": "old3"},
+                    "nested_m": {"outer": {"inner": "old3"}},
+                    "arr_m": [{"a": "old3"}],
+                    "dt": "2026-12-03",
+                }
+            ),
+        ]
+    )
+    initial_df.write.format("delta").mode("append").partitionBy("dt").save(str(delta_path))
+
+    # Whole-partition replaceWhere where maps come from from_json ("entries" vs Delta "key_value").
+    whole_partition_df = from_json_df(
+        [
+            json.dumps(
+                {
+                    "id": 3,
+                    "m": {"k": "new3"},
+                    "nested_m": {"outer": {"inner": "new3"}},
+                    "arr_m": [{"a": "new3"}, {"b": "extra"}],
+                    "dt": "2026-12-03",
+                }
+            )
+        ]
+    )
+    (
+        whole_partition_df.write.format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", "dt = '2026-12-03'")
+        .partitionBy("dt")
+        .save(str(delta_path))
+    )
+
+    # Partial-partition replaceWhere so surviving rows (including null map values) are unioned with new rows.
+    partial_partition_df = from_json_df(
+        [
+            json.dumps(
+                {
+                    "id": 1,
+                    "m": {"k": "new1"},
+                    "nested_m": {"outer": {"inner": "new1"}},
+                    "arr_m": [{"a": "new1"}],
+                    "dt": "2026-12-02",
+                }
+            )
+        ]
+    )
+    (
+        partial_partition_df.write.format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", "dt = '2026-12-02' AND id = 1")
+        .partitionBy("dt")
+        .save(str(delta_path))
+    )
+
+    result = spark.read.format("delta").load(str(delta_path)).orderBy("id").collect()
+    assert [(r.id, r.m, r.nested_m, r.arr_m, r.dt) for r in result] == [
+        (1, {"k": "new1"}, {"outer": {"inner": "new1"}}, [{"a": "new1"}], "2026-12-02"),
+        (2, {"k": None}, {"outer": {"inner": None}}, [{"a": None}], "2026-12-02"),
+        (3, {"k": "new3"}, {"outer": {"inner": "new3"}}, [{"a": "new3"}, {"b": "extra"}], "2026-12-03"),
+    ]
+
+
+@pytest.mark.parametrize("session_timezone", ["America/Los_Angeles"], indirect=True)
+def test_delta_replace_where_preserves_session_timezone_for_timestamp_cast(spark, tmp_path, session_timezone):
+    """replaceWhere casting NTZ -> UTC TIMESTAMP respects the active session timezone."""
+    _ = session_timezone
+    delta_path = tmp_path / "delta_replace_where_ntz_to_ltz_tz"
+
+    base_schema = StructType(
+        [
+            StructField("id", IntegerType(), True),
+            StructField("event_time", TimestampType(), True),
+        ]
+    )
+    base_data = [
+        Row(id=1, event_time=datetime(2024, 1, 15, 12, 0, tzinfo=timezone.utc)),
+        Row(id=2, event_time=datetime(2024, 1, 15, 15, 0, tzinfo=timezone.utc)),
+    ]
+    spark.createDataFrame(base_data, schema=base_schema).write.format("delta").mode("overwrite").save(str(delta_path))
+
+    ntz_schema = StructType(
+        [
+            StructField("id", IntegerType(), True),
+            StructField("event_time", TimestampNTZType(), True),
+        ]
+    )
+    # 2024-01-15 10:00:00 in America/Los_Angeles (UTC-8) == 2024-01-15 18:00:00 UTC.
+    ntz_wall_clock = datetime(2024, 1, 15, 10, 0)  # noqa: DTZ001
+    (
+        spark.createDataFrame([Row(id=1, event_time=ntz_wall_clock)], schema=ntz_schema)
+        .write.format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", "id = 1")
+        .save(str(delta_path))
+    )
+
+    result_df = spark.read.format("delta").load(str(delta_path)).orderBy("id")
+    assert [(row.id, _as_utc(row.event_time)) for row in result_df.collect()] == [
+        (1, datetime(2024, 1, 15, 18, 0, tzinfo=timezone.utc)),
+        (2, datetime(2024, 1, 15, 15, 0, tzinfo=timezone.utc)),
+    ]

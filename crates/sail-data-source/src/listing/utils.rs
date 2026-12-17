@@ -21,7 +21,7 @@ use sail_common_datafusion::session::config::SessionConfigService;
 use crate::listing::partition::{BasePathOptions, PartitionDiscovery};
 use crate::listing::pruned_partition_list::list_with_cache;
 use crate::listing::source::ListingFileSample;
-use crate::url::PathGlobFilter;
+use crate::url::{ListingReadPath, PathGlobFilter};
 
 /// What normalization does with an inferred nanosecond timestamp.
 ///
@@ -353,7 +353,7 @@ pub enum SchemaSampling {
 /// original input, and partition discovery examines every leaf directory below basePath.
 pub(super) async fn sample_listing_files<'a>(
     ctx: &dyn Session,
-    inputs: &'a [Vec<ListingTableUrl>],
+    inputs: &'a [Vec<ListingReadPath>],
     path_glob_filter: Option<&PathGlobFilter>,
     partition_directories_only: bool,
     base_path: Option<&BasePathOptions>,
@@ -364,6 +364,10 @@ pub(super) async fn sample_listing_files<'a>(
     const SAMPLE_SIZE: usize = 10;
     let merge = matches!(sampling, SchemaSampling::MergeParquet { .. });
     let all_files = merge || sampling == SchemaSampling::MultilineCsv;
+    let ignore_subdirectory = ctx
+        .config_options()
+        .execution
+        .listing_table_ignore_subdirectory;
     let directory_order =
         sampling == SchemaSampling::MultilineCsv && uses_directory_listing(ctx, inputs)?;
     let mut discovery = PartitionDiscovery::default();
@@ -375,17 +379,22 @@ pub(super) async fn sample_listing_files<'a>(
     for roots in inputs {
         let Some(first) = roots.first() else { continue };
         // Glob alternatives from one input use the same object store.
+        let first = &first.url;
         let store = ctx.runtime_env().object_store(first)?;
         let mut objects = Vec::new();
         let mut direct = Vec::new();
         let mut has_listed_file = false;
         let mut has_direct_file = false;
-        'roots: for url in roots {
+        'roots: for root in roots {
+            let url = &root.url;
             let start = objects.len();
+            let mut alt_counts =
+                (base_path.is_none() && !all_files && root.alternative_count() > 1)
+                    .then(|| vec![0usize; root.alternative_count()]);
             let mut files = if registered {
                 list_partition_files(url, store.as_ref(), None).await?
             } else {
-                list_all_files(url, ctx, store.as_ref(), None, partition_directories_only).await?
+                list_all_files(root, ctx, store.as_ref(), None, partition_directories_only).await?
             };
             while let Some(file) = files.try_next().await? {
                 let selected = matches_path_glob_filter(path_glob_filter, &file.location);
@@ -442,10 +451,33 @@ pub(super) async fn sample_listing_files<'a>(
                 if direct_input && (all_files || direct.len() < SAMPLE_SIZE) {
                     direct.push(file.clone());
                 }
-                if (partitioned || all_files) && (all_files || objects.len() < SAMPLE_SIZE) {
+                let sample_file = if all_files {
+                    true
+                } else if let Some(counts) = alt_counts.as_mut() {
+                    let mut needed = false;
+                    for (index, count) in counts.iter_mut().enumerate() {
+                        if *count < SAMPLE_SIZE
+                            && root.alternative_matches(index, &file.location, ignore_subdirectory)
+                        {
+                            *count += 1;
+                            needed = true;
+                        }
+                    }
+                    needed
+                } else {
+                    objects.len() < SAMPLE_SIZE
+                };
+                if (partitioned || all_files) && sample_file {
                     objects.push(file);
                 }
-                if base_path.is_none() && !all_files && objects.len() == SAMPLE_SIZE {
+                if base_path.is_none()
+                    && !all_files
+                    && alt_counts
+                        .as_ref()
+                        .map_or(objects.len() == SAMPLE_SIZE, |counts| {
+                            counts.iter().all(|&count| count >= SAMPLE_SIZE)
+                        })
+                {
                     break 'roots;
                 }
             }
@@ -480,7 +512,7 @@ pub(super) async fn sample_listing_files<'a>(
 }
 
 /// Spark can use a flat recursive listing for a single root on configured filesystems.
-fn uses_directory_listing(ctx: &dyn Session, inputs: &[Vec<ListingTableUrl>]) -> Result<bool> {
+fn uses_directory_listing(ctx: &dyn Session, inputs: &[Vec<ListingReadPath>]) -> Result<bool> {
     let [roots] = inputs else { return Ok(true) };
     let [url] = roots.as_slice() else {
         return Ok(true);
@@ -495,7 +527,7 @@ fn uses_directory_listing(ctx: &dyn Session, inputs: &[Vec<ListingTableUrl>]) ->
         .as_deref()
         .unwrap_or("s3a")
         .split(',')
-        .any(|scheme| scheme.trim().eq_ignore_ascii_case(url.scheme())))
+        .any(|scheme| scheme.trim().eq_ignore_ascii_case(url.url.scheme())))
 }
 
 /// Hadoop emits the immediate files in each directory before walking its child directories.
@@ -605,12 +637,13 @@ pub(super) async fn list_partition_files<'a>(
 }
 
 pub async fn list_all_files<'a>(
-    url: &'a ListingTableUrl,
+    root: &'a ListingReadPath,
     ctx: &'a dyn Session,
     store: &'a dyn ObjectStore,
     path_glob_filter: Option<&'a PathGlobFilter>,
     partition_directories_only: bool,
 ) -> Result<BoxStream<'a, Result<ObjectMeta>>> {
+    let url = &root.url;
     let exec_options = &ctx.config_options().execution;
     let ignore_subdirectory = exec_options.listing_table_ignore_subdirectory;
     // If the prefix is a file, use a head request, otherwise use a list request.
@@ -623,7 +656,7 @@ pub async fn list_all_files<'a>(
     Ok(list
         .try_filter(move |meta| {
             let path = &meta.location;
-            let included = url.contains(path, ignore_subdirectory)
+            let included = root.selects(path, ignore_subdirectory)
                 && (!partition_directories_only || in_partition_directories(url, path))
                 && !has_hidden_path_component(url, path)
                 && matches_path_glob_filter(path_glob_filter, path);
@@ -1423,8 +1456,8 @@ mod tests {
             .register_object_store(root.get_url(), store);
         // The second alternative fails if discovery continues after filling the sample.
         let inputs = [vec![
-            root,
-            ListingTableUrl::parse("memory://bucket/missing.json")?,
+            root.into(),
+            ListingTableUrl::parse("memory://bucket/missing.json")?.into(),
         ]];
         let (samples, discovery) = sample_listing_files(
             &ctx.state(),
@@ -1462,7 +1495,7 @@ mod tests {
                 )
                 .await?;
             let url = ListingTableUrl::parse(format!("s3://{bucket}/data/"))?;
-            let files = list_all_files(&url, &state, &store, None, false)
+            let files = list_all_files(&url.clone().into(), &state, &store, None, false)
                 .await?
                 .map_ok(|meta| meta.location.to_string())
                 .try_collect::<Vec<_>>()
@@ -1626,7 +1659,7 @@ mod tests {
         let url = ListingTableUrl::parse("s3://bucket-a/data/")?;
 
         // Start a listing that misses the cache and pauses after reading `old.parquet`.
-        let task_url = url.clone();
+        let task_url: ListingReadPath = url.clone().into();
         let task_state = state.clone();
         let task_store = Arc::clone(&store);
         let reader = tokio::spawn(async move {
@@ -1660,7 +1693,8 @@ mod tests {
         assert_eq!(in_flight_files, vec!["data/old.parquet".to_string()]);
 
         // A subsequent read must see the newly written file rather than the stale listing.
-        let fresh_files = list_all_files(&url, &state, store.as_ref(), None, false)
+        let read_path: ListingReadPath = url.into();
+        let fresh_files = list_all_files(&read_path, &state, store.as_ref(), None, false)
             .await?
             .map_ok(|meta| meta.location.to_string())
             .try_collect::<Vec<_>>()
@@ -1738,6 +1772,99 @@ mod tests {
                 .try_collect::<Vec<_>>()
                 .await?;
         assert_eq!(fresh_scan, vec!["part_tbl/p=1/new.parquet".to_string()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn brace_glob_combining_file_glob_and_partition_directory_reads_unpartitioned()
+    -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        for path in ["table/a.parquet", "table/p=1/part-0.parquet"] {
+            store
+                .put(&Path::from(path), PutPayload::from_static(b"1"))
+                .await?;
+        }
+        let ctx = SessionContext::new();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        ctx.runtime_env()
+            .register_object_store(root.get_url(), store);
+
+        let inputs = crate::url::resolve_read_urls(
+            &ctx.state(),
+            vec!["memory://bucket/table/{a*.parquet,p=1}".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        let (samples, discovery) = sample_listing_files(
+            &ctx.state(),
+            &inputs,
+            None,
+            false,
+            None,
+            false,
+            false,
+            SchemaSampling::Sample,
+        )
+        .await?;
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].objects.len(), 1);
+        assert_eq!(samples[1].objects.len(), 1);
+        assert!(discovery.fields(None, None)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn merged_brace_alternatives_preserve_per_alternative_sampling() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        for index in 0..12 {
+            store
+                .put(
+                    &Path::from(format!("table/a-{index:02}.parquet")),
+                    PutPayload::from_static(b"1"),
+                )
+                .await?;
+        }
+        store
+            .put(
+                &Path::from("table/b-00.parquet"),
+                PutPayload::from_static(b"1"),
+            )
+            .await?;
+
+        let ctx = SessionContext::new();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        ctx.runtime_env()
+            .register_object_store(root.get_url(), store);
+
+        let inputs = crate::url::resolve_read_urls(
+            &ctx.state(),
+            vec!["memory://bucket/table/{a*.parquet,b*.parquet}".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].len(), 1);
+        let (samples, _) = sample_listing_files(
+            &ctx.state(),
+            &inputs,
+            None,
+            false,
+            None,
+            false,
+            false,
+            SchemaSampling::SampleParquet,
+        )
+        .await?;
+        assert_eq!(samples.len(), 1);
+        let sampled_paths: Vec<_> = samples[0]
+            .objects
+            .iter()
+            .map(|o| o.location.as_ref())
+            .collect();
+        assert_eq!(sampled_paths.len(), 11);
+        assert!(sampled_paths.contains(&"table/b-00.parquet"));
         Ok(())
     }
 }

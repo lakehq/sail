@@ -2,6 +2,7 @@
 
 mod clone;
 pub mod command;
+mod convert;
 pub mod credentials;
 pub mod data_type;
 pub mod error;

@@ -4,16 +4,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, StringArray, StructArray, UInt32Array, new_null_array,
+    Array, ArrayRef, Float32Array, Float64Array, StringArray, StringBuilder, StructArray,
+    UInt32Array, new_null_array,
 };
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, Field, FieldRef, Fields, Schema as ArrowSchema,
     SchemaRef as ArrowSchemaRef,
 };
-use datafusion::arrow::json::LineDelimitedWriter;
+use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::json::writer::{Encoder, EncoderFactory, LineDelimited, NullableEncoder};
+use datafusion::arrow::json::{EncoderOptions, WriterBuilder};
 use datafusion::arrow::record_batch::RecordBatch;
 
+use crate::conversion::scalar::format_delta_non_finite_float;
 use crate::schema::effective_column_mapping_mode;
 use crate::snapshot::materialize::{
     parse_partition_values_array, partition_struct_type, stats_arrow_schema,
@@ -398,13 +402,83 @@ pub(crate) fn coalesce_stats_json_from_stats_parsed(
     }
 }
 
+enum DeltaFloatEncoder<'a> {
+    F32(&'a Float32Array),
+    F64(&'a Float64Array),
+}
+
+impl Encoder for DeltaFloatEncoder<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        match *self {
+            Self::F32(arr) if idx < arr.len() => {
+                let v = arr.value(idx);
+                if v.is_finite() {
+                    let _ = serde_json::to_writer(out, &v);
+                } else {
+                    let _ = serde_json::to_writer(out, format_delta_non_finite_float(f64::from(v)));
+                }
+            }
+            Self::F64(arr) if idx < arr.len() => {
+                let v = arr.value(idx);
+                if v.is_finite() {
+                    let _ = serde_json::to_writer(out, &v);
+                } else {
+                    let _ = serde_json::to_writer(out, format_delta_non_finite_float(v));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DeltaStatsFloatEncoderFactory;
+
+impl EncoderFactory for DeltaStatsFloatEncoderFactory {
+    fn make_default_encoder<'a>(
+        &self,
+        _field: &'a FieldRef,
+        array: &'a dyn Array,
+        _options: &'a EncoderOptions,
+    ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+        match array.data_type() {
+            ArrowDataType::Float32 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .ok_or_else(|| ArrowError::JsonError("expected Float32Array".to_string()))?;
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaFloatEncoder::F32(arr)),
+                    arr.nulls().cloned(),
+                )))
+            }
+            ArrowDataType::Float64 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| ArrowError::JsonError("expected Float64Array".to_string()))?;
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaFloatEncoder::F64(arr)),
+                    arr.nulls().cloned(),
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 fn stats_parsed_to_json_array(stats_parsed: &StructArray) -> DeltaResult<ArrayRef> {
     if stats_parsed.fields().is_empty() {
-        return Ok(Arc::new(StringArray::from(
-            (0..stats_parsed.len())
-                .map(|row| (!stats_parsed.is_null(row)).then(|| "{}".to_string()))
-                .collect::<Vec<_>>(),
-        )));
+        let mut builder =
+            StringBuilder::with_capacity(stats_parsed.len(), stats_parsed.len().saturating_mul(2));
+        for row in 0..stats_parsed.len() {
+            if stats_parsed.is_null(row) {
+                builder.append_null();
+            } else {
+                builder.append_value("{}");
+            }
+        }
+        return Ok(Arc::new(builder.finish()));
     }
     let batch = RecordBatch::try_new(
         Arc::new(ArrowSchema::new(stats_parsed.fields().clone())),
@@ -412,21 +486,23 @@ fn stats_parsed_to_json_array(stats_parsed: &StructArray) -> DeltaResult<ArrayRe
     )?;
     let mut buffer = Vec::new();
     {
-        let mut writer = LineDelimitedWriter::new(&mut buffer);
+        let mut writer = WriterBuilder::new()
+            .with_encoder_factory(Arc::new(DeltaStatsFloatEncoderFactory))
+            .build::<_, LineDelimited>(&mut buffer);
         writer.write(&batch).map_err(DeltaTableError::generic_err)?;
         writer.finish().map_err(DeltaTableError::generic_err)?;
     }
     let text = String::from_utf8(buffer).map_err(DeltaTableError::generic_err)?;
     let mut lines = text.lines();
-    let mut values = Vec::with_capacity(stats_parsed.len());
+    let mut builder = StringBuilder::with_capacity(stats_parsed.len(), text.len());
     for row in 0..stats_parsed.len() {
         let line = lines.next().ok_or_else(|| {
             DeltaTableError::generic("stats JSON writer produced fewer rows than expected")
         })?;
         if stats_parsed.is_null(row) {
-            values.push(None);
+            builder.append_null();
         } else {
-            values.push(Some(line.to_string()));
+            builder.append_value(line);
         }
     }
     if lines.next().is_some() {
@@ -434,7 +510,7 @@ fn stats_parsed_to_json_array(stats_parsed: &StructArray) -> DeltaResult<ArrayRe
             "stats JSON writer produced more rows than expected",
         ));
     }
-    Ok(Arc::new(StringArray::from(values)))
+    Ok(Arc::new(builder.finish()))
 }
 
 fn add_field_refs() -> DeltaResult<Vec<FieldRef>> {

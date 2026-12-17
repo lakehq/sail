@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use datafusion::arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::plan_datafusion_err;
 use datafusion::logical_expr::LogicalPlan;
@@ -203,7 +203,11 @@ pub struct TableDefinitionReplace {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
-    ReplaceTable(Box<crate::catalog::TableReplacement>),
+    ReplaceTable {
+        replacement: Box<crate::catalog::TableReplacement>,
+        /// Preserve the requested write semantics while staging the initial snapshot.
+        mode: sail_common::spec::SaveMode,
+    },
     /// Creates a catalog-staged table with the first commit of the write and registers
     /// it in the catalog after the commit succeeds.
     CreateStagedTable {
@@ -219,6 +223,19 @@ pub enum SinkMode {
     Overwrite,
     OverwriteIf {
         condition: Box<ExprWithSource>,
+    },
+    /// A resolved predicate over the source and target rows.
+    OverwriteOn {
+        condition: Box<ExprWithSource>,
+        case_sensitive: bool,
+        /// Trailing original source columns used only by the predicate.
+        predicate_columns: usize,
+    },
+    OverwriteUsing {
+        columns: Vec<String>,
+        case_sensitive: bool,
+        /// Original field order for struct keys in by-name writes.
+        source_keys: Vec<FieldRef>,
     },
     OverwritePartitions,
 }
@@ -368,6 +385,9 @@ pub struct SinkInfo {
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
+    /// Liquid clustering columns: `None` = not specified, `Some(vec![])` = CLUSTER BY NONE,
+    /// `Some(cols)` = CLUSTER BY (cols).
+    pub cluster_by: Option<Vec<Vec<String>>>,
     /// The sets of options for the data sink.
     /// A later set of options can override earlier ones.
     /// The path for the sink is stored under the `"path"` key in options.
@@ -437,6 +457,7 @@ pub struct MergeIntoOptions {
     pub source_alias: Option<String>,
     pub target: RowLevelTarget,
     pub with_schema_evolution: bool,
+    pub merge_nested_type_coercion: bool,
     pub case_sensitive: bool,
     /// The time zone of the session, in which TIMESTAMP values cast to TIMESTAMP_NTZ.
     pub session_timezone: Arc<str>,
@@ -448,6 +469,8 @@ pub struct MergeIntoOptions {
     /// to real column names without the fragile recover-field-names heuristic.
     pub resolved_target_field_names: Vec<String>,
     pub resolved_source_field_names: Vec<String>,
+    /// Target fields in write order, including changes approved during MERGE analysis.
+    pub write_fields: Fields,
     /// User-facing source column name and its collision-free internal alias.
     pub source_column_aliases: Vec<(String, String)>,
     pub on_condition: ExprWithSource,
@@ -466,7 +489,7 @@ pub struct MergeIntoOptions {
     /// by MERGE expansion before being applied as a post-processing projection.
     pub generated_column_exprs: Vec<(String, Expr)>,
     /// Validated identity metadata from the target snapshot. Names initially reference
-    /// resolved field IDs and are normalized alongside MERGE assignments.
+    /// resolved field IDs and are normalized during MERGE expansion.
     pub identity_columns: Vec<(String, crate::catalog::CatalogTableColumnIdentity)>,
     /// Resolved target column defaults used by explicit MERGE inserts.
     pub default_column_exprs: Vec<(String, Expr)>,
@@ -526,6 +549,7 @@ pub enum MergeNotMatchedByTargetAction {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct MergeAssignment {
+    /// User-facing target name, including for newly added fields.
     pub column: String,
     pub value: Expr,
 }
@@ -570,7 +594,7 @@ pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
 }
 
 /// The kind of row-level DML command being executed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RowLevelCommand {
     Truncate,
     Delete,
@@ -615,6 +639,27 @@ pub trait DataSource: Send + Sync {
             "registered partition reads for {}",
             self.name()
         ))
+    }
+
+    /// Discover a file table's columns and directory partitions in one listing.
+    /// Other data sources can leave schema discovery to their own metadata APIs.
+    async fn infer_file_table_schema(
+        &self,
+        _ctx: &dyn Session,
+        _info: SourceInfo,
+    ) -> Result<Option<(SchemaRef, Vec<String>)>> {
+        Ok(None)
+    }
+
+    /// Parse a raw Hive partition directory token into a typed scalar value
+    /// using the listing reader's partition-value parsing and timezone rules.
+    fn parse_partition_value(
+        &self,
+        _value: &str,
+        _field: &datafusion::arrow::datatypes::Field,
+        _time_zone: Option<&str>,
+    ) -> Result<Option<datafusion_common::ScalarValue>> {
+        Ok(None)
     }
 
     /// Infers the logical schema for planning without requiring callers to construct a read source.

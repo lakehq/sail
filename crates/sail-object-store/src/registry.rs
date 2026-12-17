@@ -511,7 +511,7 @@ pub(crate) fn is_path_style_https_cloud_host(host: &str) -> bool {
 /// `scheme://authority/<bucket-or-container>` for HTTPS path-style cloud URLs).
 /// This prevents `ObjectStoreScheme::parse` from rejecting valid Iceberg or
 /// storage paths containing raw `%` or `//`.
-fn store_base_url(url: &Url) -> Url {
+pub fn store_base_url(url: &Url) -> Url {
     let mut base = url.clone();
     base.set_query(None);
     base.set_fragment(None);

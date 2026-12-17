@@ -28,3 +28,6 @@ chrono = { workspace = true }
 log = { workspace = true }
 moka = { workspace = true }
 url = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }

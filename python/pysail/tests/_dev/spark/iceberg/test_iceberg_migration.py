@@ -72,6 +72,45 @@ def test_table_import(spark, tmp_path, procedure, partition):
             spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_migrate_protects_source_before_backup_removal(spark, tmp_path):
+    source = tmp_path / "source"
+    spark.sql(f"CREATE TABLE src (id INT) USING avro LOCATION '{source.as_uri()}'")
+    try:
+        spark.sql("INSERT INTO src VALUES (1)")
+        for directory, drop in [(".", "false"), ("p=one", "false"), (".", "true"), ("archive", "true")]:
+            with pytest.raises(PySparkException, match="overlap"):
+                spark.sql(
+                    f"CALL system.migrate('src', properties => map('write.metadata.path','{directory}'), drop_backup => {drop})"
+                ).collect()
+            assert spark.table("src").collect() == [(1,)]
+        spark.sql("CALL system.migrate('src', properties => map('write.metadata.path','archive'))").collect()
+        assert list((source / "archive").glob("*.avro"))
+        assert spark.table("src_BACKUP_").collect() == [(1,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS src")
+        spark.sql("DROP TABLE IF EXISTS src_BACKUP_")
+
+
+def test_snapshot_rejects_metadata_in_source(spark, tmp_path):
+    source = tmp_path / "source"
+    dest = tmp_path / "dest"
+    spark.sql(f"CREATE TABLE src (id INT) USING avro LOCATION '{source.as_uri()}'")
+    try:
+        spark.sql("INSERT INTO src VALUES (1)")
+        original = set(source.rglob("*"))
+        for directory in [source.as_uri(), "../source/metadata"]:
+            with pytest.raises(PySparkException, match="overlap"):
+                spark.sql(
+                    f"CALL system.snapshot('src','dest','{dest.as_uri()}', "
+                    f"properties => map('write.metadata.path','{directory}'))"
+                ).collect()
+            assert set(source.rglob("*")) == original
+            assert not spark.catalog.tableExists("dest")
+    finally:
+        spark.sql("DROP TABLE IF EXISTS dest")
+        spark.sql("DROP TABLE IF EXISTS src")
+
+
 def test_migration_collisions_and_empty_source(spark, tmp_path):
     source = tmp_path / "empty"
     source.mkdir()
@@ -386,6 +425,27 @@ def test_avro_import_field_ids(spark, tmp_path, procedure, swapped):
     finally:
         for name in ["src", "src_BACKUP_", "dest"]:
             spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_snapshot_protects_symlinked_partition(spark, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    partition = tmp_path / "external"
+    partition.mkdir()
+    data = partition / "part.parquet"
+    pq.write_table(pa.table({"a": [13]}), data)
+    (source / "p=one").symlink_to(partition, target_is_directory=True)
+    spark.sql(f"CREATE TABLE src (a BIGINT, p STRING) USING parquet PARTITIONED BY (p) LOCATION '{source.as_uri()}'")
+    try:
+        with pytest.raises(PySparkException, match="overlap"):
+            spark.sql(
+                f"CALL system.snapshot('src', 'dst', '{(tmp_path / 'dest').as_uri()}', "
+                f"properties => map('write.metadata.path', '{partition.as_uri()}'))"
+            ).collect()
+        assert list(partition.iterdir()) == [data]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS dst")
+        spark.sql("DROP TABLE IF EXISTS src")
 
 
 def test_snapshot_symlink_overlap(spark, tmp_path):

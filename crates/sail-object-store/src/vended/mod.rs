@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod azure_sas;
 mod builders;
 mod credentials;
 mod routing;
@@ -353,6 +354,43 @@ impl VendedObjectStores {
         access: StorageAccess,
     ) -> bool {
         self.is_not_issued_impl(owner, target, access)
+    }
+
+    /// An unregistered table can have a binding without ever installing a route.
+    pub fn has_table_bindings(&self) -> bool {
+        !self.session().table_ids.is_empty()
+    }
+
+    /// Bind the local owner to the catalog table for an on-demand credential fetch.
+    /// A resource link can change targets without changing the storage location.
+    /// Hold the guard through cache lookup and installation, including refusals.
+    /// Return None if a newer lookup has already bound a different table or location.
+    pub async fn bind_table_id(
+        &self,
+        owner: &TableOwnerKey,
+        table_id: Option<&str>,
+        location: Option<&str>,
+        resolution: u64,
+    ) -> Option<impl Drop + use<>> {
+        let binding = self
+            .session()
+            .table_ids
+            .entry(owner.clone())
+            .or_default()
+            .clone();
+        let mut current = binding.lock_owned().await;
+        if current.table_id.as_deref() != table_id || current.location.as_deref() != location {
+            if current.resolution > resolution {
+                return None;
+            }
+            if current.table_id.is_some() {
+                self.remove_owner_locked(&mut self.session(), owner);
+            }
+            current.table_id = table_id.map(str::to_string);
+            current.location = location.map(str::to_string);
+        }
+        current.resolution = current.resolution.max(resolution);
+        Some(current)
     }
 
     /// Returns the current install generation for `owner`, if any routes are installed.
