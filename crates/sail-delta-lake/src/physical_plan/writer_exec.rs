@@ -863,7 +863,12 @@ impl DeltaWriterExec {
                 let batch = batch_result?;
                 if let Some(DeltaOperation::Write {
                     overwrite_scope:
-                        Some(crate::spec::WriteOverwriteScope::ReplaceUsing { touched_files, .. }),
+                        Some(
+                            crate::spec::WriteOverwriteScope::ReplaceUsing {
+                                touched_files, ..
+                            }
+                            | crate::spec::WriteOverwriteScope::ReplaceOn { touched_files, .. },
+                        ),
                     ..
                 }) = &mut operation
                 {
@@ -1038,7 +1043,7 @@ impl DeltaWriterExec {
                         })
                     })
                     .collect();
-                if cdc_actions.is_empty() && !options.replace_using {
+                if cdc_actions.is_empty() && !options.replace_matching {
                     // Suppress Add/Remove inference for a rewrite with no change events.
                     let file_name = format!("cdc-{}.parquet", uuid::Uuid::new_v4());
                     let properties = parquet::file::properties::WriterProperties::builder()
@@ -1119,7 +1124,7 @@ impl DeltaWriterExec {
                 operation_metrics.num_updated_rows = Some(merge_row_metrics.updated);
                 operation_metrics.num_copied_rows = Some(merge_row_metrics.copied);
             } else if (matches!(operation.as_ref(), Some(DeltaOperation::Delete { .. }))
-                || options.replace_using)
+                || options.replace_matching)
                 && merge_row_metrics.uses_operation
             {
                 operation_metrics.num_deleted_rows = Some(merge_row_metrics.deleted);

@@ -102,7 +102,11 @@ impl PlanResolver<'_> {
             ));
         }
 
-        let input = self.resolve_write_input(input, state).await?;
+        let input = if matches!(&mode, InsertMode::ReplaceOn { by_name: false, .. }) {
+            self.resolve_query_plan(input, state).await?
+        } else {
+            self.resolve_write_input(input, state).await?
+        };
 
         let (mode, column_match) = match mode {
             InsertMode::InsertByPosition { overwrite } => (
@@ -115,6 +119,21 @@ impl PlanResolver<'_> {
             InsertMode::InsertByColumns { columns, overwrite } => (
                 Self::insert_write_mode(overwrite),
                 WriteColumnMatch::ByColumns { columns },
+            ),
+            InsertMode::ReplaceOn {
+                condition,
+                target_alias,
+                by_name,
+            } => (
+                WriteMode::ReplaceOn(super::write::ReplaceOn::Unresolved {
+                    condition,
+                    target_alias: target_alias.map(String::from),
+                }),
+                if by_name {
+                    WriteColumnMatch::ByName
+                } else {
+                    WriteColumnMatch::ByPosition
+                },
             ),
             InsertMode::ReplaceUsing { columns, by_name } => (
                 WriteMode::ReplaceUsing {
@@ -531,19 +550,24 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let TemporaryViewSource { format, options } = source;
-        if matches!(mode, WriteMode::ReplaceUsing { .. }) {
+        if mode.is_replace_matching() {
+            let operation = if matches!(mode, WriteMode::ReplaceOn(_)) {
+                "REPLACE ON"
+            } else {
+                "REPLACE USING"
+            };
             if !format.eq_ignore_ascii_case("delta") {
-                return Err(PlanError::unsupported(
-                    "REPLACE USING requires a Delta table",
-                ));
+                return Err(PlanError::unsupported(format!(
+                    "{operation} requires a Delta table"
+                )));
             }
             let option_layers = [OptionLayer::OptionList {
                 items: options.clone(),
             }];
             let Some(path) = find_path_in_options(&option_layers) else {
-                return Err(PlanError::invalid(
-                    "missing path for Delta temporary view REPLACE USING",
-                ));
+                return Err(PlanError::invalid(format!(
+                    "missing path for Delta temporary view {operation}"
+                )));
             };
             let builder = WritePlanBuilder::new()
                 .with_sql_insert()
@@ -675,16 +699,19 @@ impl PlanResolver<'_> {
             };
             (input, mode, column_match, None)
         };
+        let input = self
+            .resolve_replace_on(&mut mode, input, &column_match, &info, state)
+            .await?;
         let original_input_schema = input.schema().inner().clone();
         let by_name = matches!(column_match, WriteColumnMatch::ByName);
-        let merge_schema = matches!(mode, WriteMode::ReplaceUsing { .. })
+        let merge_schema = mode.is_replace_matching()
             && matches!(column_match, WriteColumnMatch::ByPosition)
             && Self::resolve_boolean_write_option(
                 &builder.options,
                 &["mergeSchema", "merge_schema"],
             )?
             .unwrap_or(false);
-        self.validate_replace_using(
+        self.validate_replace_matching(
             &mode,
             &input,
             &column_match,
@@ -692,7 +719,7 @@ impl PlanResolver<'_> {
             builder.sql_insert,
             merge_schema,
         )?;
-        let input = self.align_replace_using_columns(
+        let input = self.align_replace_matching_columns(
             input,
             &mode,
             &column_match,
@@ -701,13 +728,13 @@ impl PlanResolver<'_> {
             merge_schema,
         )?;
         let info = if merge_schema {
-            self.extend_replace_using_schema(&info, input.schema(), &column_match)?
+            self.extend_replace_matching_schema(&info, input.schema(), &column_match)?
         } else {
             info
         };
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
         let input = if by_name
-            && matches!(mode, WriteMode::ReplaceUsing { .. })
+            && mode.is_replace_matching()
             && input.schema().fields().len() < info.columns.len()
         {
             Box::pin(self.rewrite_write_input_with_column_expressions(

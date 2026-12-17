@@ -1139,6 +1139,9 @@ pub(crate) async fn plan_iceberg_write(
             source: condition.source.clone(),
             condition: Some(condition),
         },
+        SinkMode::OverwriteOn { .. } => {
+            return plan_err!("REPLACE ON requires a Delta table");
+        }
         SinkMode::OverwriteUsing { .. } => {
             return plan_err!("REPLACE USING requires a Delta table");
         }

@@ -658,7 +658,10 @@ impl ExecutionPlan for DeltaCommitExec {
                             && metrics.num_touched_rows.is_none();
                         if let Some(DeltaOperation::Write {
                             overwrite_scope:
-                                Some(WriteOverwriteScope::ReplaceUsing { touched_files, .. }),
+                                Some(
+                                    WriteOverwriteScope::ReplaceUsing { touched_files, .. }
+                                    | WriteOverwriteScope::ReplaceOn { touched_files, .. },
+                                ),
                             ..
                         }) = &mut op
                         {
@@ -924,7 +927,7 @@ impl ExecutionPlan for DeltaCommitExec {
             // Use the authoritative Add actions, including any deletion vectors and encoded paths.
             if !replaced_files.is_empty() {
                 let snapshot = reference.as_ref().ok_or_else(|| {
-                    DataFusionError::Internal("REPLACE USING requires a base snapshot".into())
+                    DataFusionError::Internal("Delta replacement requires a base snapshot".into())
                 })?;
                 let mut removed = Vec::with_capacity(replaced_files.len());
                 let mut matched_paths =
@@ -938,7 +941,9 @@ impl ExecutionPlan for DeltaCommitExec {
                     }
                 }
                 if matched_paths.len() != replaced_files.len() {
-                    return internal_err!("REPLACE USING found files outside the write snapshot");
+                    return internal_err!(
+                        "Delta replacement found files outside the write snapshot"
+                    );
                 }
                 operation_metrics.num_removed_files = Some(removed.len() as u64);
                 operation_metrics.num_removed_bytes = Some(
