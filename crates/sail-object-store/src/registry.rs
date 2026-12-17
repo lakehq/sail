@@ -454,26 +454,71 @@ pub fn canonical_object_store_scheme(scheme: &str) -> std::borrow::Cow<'_, str> 
     }
 }
 
-/// Store identity for overlap checks. Azure's DFS and Blob endpoints can
-/// address the same objects even when the registry builds distinct clients.
-pub fn canonical_object_store_key(url: &Url) -> (String, String) {
+fn azure_host(host: &str) -> String {
+    host.to_ascii_lowercase()
+        .replace(".blob.core.", ".dfs.core.")
+        .replace(".blob.fabric.microsoft.com", ".dfs.fabric.microsoft.com")
+}
+
+fn cloud_http_location(url: &Url) -> Option<(String, &str)> {
+    let host = url.host_str()?;
+    // Ignore repeated separators before a path-style bucket, just as we do
+    // between object key segments when comparing catalog locations.
+    let path = url.path().trim_start_matches('/');
+    let mut normalized = url.clone();
+    normalized.set_path(path);
+    let mut base = store_base_url(&normalized);
+    let bucket = base.path().trim_start_matches('/');
+    let path = path.strip_prefix(bucket)?;
+    if bucket.contains('%') {
+        let decoded = percent_encoding::percent_decode_str(bucket)
+            .decode_utf8()
+            .ok()?
+            .into_owned();
+        base.set_path(&decoded);
+    }
+    let root = if is_aliyun_oss_url(url) {
+        format!("oss://{}", crate::s3::s3_bucket(&base)?)
+    } else {
+        match ObjectStoreScheme::parse(&base).ok()?.0 {
+            ObjectStoreScheme::MicrosoftAzure => {
+                let container = base.path_segments()?.next().filter(|s| !s.is_empty())?;
+                format!("abfs://{container}@{}", azure_host(host))
+            }
+            ObjectStoreScheme::AmazonS3 => {
+                let bucket = crate::s3::s3_bucket(&base)?;
+                if host.ends_with(".r2.cloudflarestorage.com") {
+                    format!("https://{bucket}@{host}")
+                } else {
+                    format!("s3://{bucket}")
+                }
+            }
+            _ => return None,
+        }
+    };
+    Some((root, path))
+}
+
+/// Return the store root and the raw object path for catalog overlap checks.
+/// Path-style cloud URLs include the bucket or container in the first segment.
+pub fn canonical_object_store_location(url: &Url) -> (String, &str) {
     let scheme = canonical_object_store_scheme(url.scheme());
+    let path = url.path();
     match (scheme.as_ref(), url.host_str()) {
         ("az" | "abfs", Some(host)) => {
-            let host = host.to_ascii_lowercase();
-            let host = host
-                .replace(".blob.core.", ".dfs.core.")
-                .replace(".blob.fabric.microsoft.com", ".dfs.fabric.microsoft.com");
-            let authority = format!(
-                "{}{}{}",
+            let root = format!(
+                "abfs://{}{}{}",
                 &url[url::Position::BeforeUsername..url::Position::BeforeHost],
-                host,
+                azure_host(host),
                 &url[url::Position::AfterHost..url::Position::BeforePath]
             );
-            ("abfs".to_owned(), authority)
+            (root, path)
         }
-        ("adl" | "azure", Some(container)) => ("abfs".to_owned(), container.to_ascii_lowercase()),
-        _ => (scheme.into_owned(), url.authority().to_string()),
+        ("adl" | "azure", Some(container)) => {
+            (format!("abfs://{}", container.to_ascii_lowercase()), path)
+        }
+        ("http" | "https", _) if let Some(location) = cloud_http_location(url) => location,
+        _ => (format!("{scheme}://{}", url.authority()), path),
     }
 }
 

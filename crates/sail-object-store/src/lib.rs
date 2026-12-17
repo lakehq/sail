@@ -13,7 +13,7 @@ pub use path::{
 };
 pub use registry::{
     AmbientObjectStoreFallback, DynamicObjectStoreRegistry, StoreWithMultipart,
-    canonical_object_store_key, canonical_object_store_scheme, store_base_url,
+    canonical_object_store_location, canonical_object_store_scheme, store_base_url,
 };
 pub use vended::{
     CanonicalPlace, ColdReadRouteToken, DescendantReadChild, FailedNotIssuedRoute,

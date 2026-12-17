@@ -232,9 +232,9 @@ pub fn normalize_remote_table_location(location: &str) -> Option<String> {
     if url.scheme().eq_ignore_ascii_case("file") {
         return None;
     }
-    let (scheme, authority) = sail_object_store::canonical_object_store_key(&url);
+    let (mut normalized, path) = sail_object_store::canonical_object_store_location(&url);
     let mut segments: Vec<String> = Vec::new();
-    for raw in url.path().split('/') {
+    for raw in path.split('/') {
         let decoded = percent_encoding::percent_decode_str(raw)
             .decode_utf8()
             .ok()?;
@@ -249,7 +249,6 @@ pub fn normalize_remote_table_location(location: &str) -> Option<String> {
             }
         }
     }
-    let mut normalized = format!("{scheme}://{authority}");
     if !segments.is_empty() {
         normalized.push('/');
         normalized.push_str(&segments.join("/"));
@@ -867,9 +866,77 @@ mod tests {
     }
 
     #[test]
+    fn remote_overlap_recognizes_http_bucket_aliases() -> Result<(), Box<dyn std::error::Error>> {
+        for (native, alias) in [
+            ("s3://bucket", "https://bucket.s3.amazonaws.com"),
+            ("s3://bucket", "https://bucket.s3.us-east-1.amazonaws.com"),
+            ("s3://bucket", "https://bucket.s3-accelerate.amazonaws.com"),
+            ("s3://bucket", "https://s3.amazonaws.com/bucket"),
+            ("s3://bucket", "https://s3.amazonaws.com//bucket"),
+            ("s3://bucket", "https://s3.amazonaws.com/%62ucket"),
+            ("s3://bucket", "https://s3.us-east-1.amazonaws.com/bucket"),
+            (
+                "oss://bucket",
+                "https://bucket.s3.oss-cn-hangzhou.aliyuncs.com",
+            ),
+            (
+                "oss://bucket",
+                "https://s3.oss-cn-hangzhou.aliyuncs.com/bucket",
+            ),
+        ] {
+            let table = format!("{native}/wh/t");
+            let normalized = |path: &str| {
+                normalize_remote_table_location(&format!("{alias}{path}")).ok_or("invalid alias")
+            };
+            assert_eq!(normalized("")?, native);
+            assert_eq!(normalized("/wh/t")?, table);
+            assert!(remote_location_prefix_matches(
+                &table,
+                &normalized("/wh//%74/file?query")?
+            ));
+            assert!(!remote_location_prefix_matches(
+                &table,
+                &normalized("/wh/t2")?
+            ));
+        }
+        for unrelated in [
+            "https://other.s3.amazonaws.com/wh/t",
+            "https://s3.amazonaws.com/other/wh/t",
+            "https://bucket.s3.amazonaws.com.example.org/wh/t",
+            "https://account.r2.cloudflarestorage.com/bucket/wh/t",
+        ] {
+            assert_ne!(
+                normalize_remote_table_location(unrelated).as_deref(),
+                Some("s3://bucket/wh/t")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn azure_endpoint_aliases_share_storage() {
         for suffix in ["core.windows.net", "fabric.microsoft.com"] {
             let dfs = format!("abfss://c@acct.dfs.{suffix}/wh/t");
+            for endpoint in ["blob", "dfs"] {
+                let https = format!("https://acct.{endpoint}.{suffix}/c/wh/t");
+                assert_eq!(
+                    normalize_remote_table_location(&https),
+                    normalize_remote_table_location(&dfs)
+                );
+                assert_eq!(
+                    normalize_remote_table_location(&https.replace("/c/", "//%63/")),
+                    normalize_remote_table_location(&dfs)
+                );
+                for other in [
+                    https.replace("/c/", "/other/"),
+                    https.replace("acct.", "other."),
+                ] {
+                    assert_ne!(
+                        normalize_remote_table_location(&other),
+                        normalize_remote_table_location(&dfs)
+                    );
+                }
+            }
             for scheme in ["wasbs", "az", "abfs"] {
                 let blob = format!("{scheme}://c@acct.blob.{suffix}/wh/t");
                 assert_eq!(

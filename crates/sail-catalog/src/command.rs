@@ -3199,9 +3199,9 @@ struct DescribeFunctionRow {
     function_desc: String,
 }
 
-struct RuntimeManagedTableDropStorage {
-    registry: Option<std::sync::Arc<DataSourceRegistry>>,
-    runtime_env: std::sync::Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+pub struct RuntimeManagedTableDropStorage {
+    pub registry: Option<std::sync::Arc<DataSourceRegistry>>,
+    pub runtime_env: std::sync::Arc<datafusion::execution::runtime_env::RuntimeEnv>,
 }
 
 #[async_trait::async_trait]
