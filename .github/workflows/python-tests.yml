@@ -43,15 +43,104 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install Hatch
+        uses: pypa/hatch@install
+
+      - name: Install Rust toolchain and coverage tools
+        run: |
+          {
+            rustup toolchain install stable
+            rustup component add --toolchain stable llvm-tools-preview
+          } &
+
+      - name: Install grcov
+        uses: taiki-e/install-action@grcov
+
+      - name: Download Python Package
+        uses: actions/download-artifact@v7
+        with:
+          name: python-package
+          path: target/wheels
+
+      - name: Set Up Hatch Environment
+        run: |
+          hatch run install-pysail
+
+      - name: List Python packages
+        continue-on-error: true
+        run: |
+          hatch run uv pip freeze || hatch run python -m pip freeze
+
+      - name: Verify Package Version
+        run: |
+          declared_version="$(hatch version)"
+          actual_version="$(hatch run python -c 'import pysail; print(pysail.__version__)')"
+          echo "Declared version: $declared_version"
+          echo "Actual version: $actual_version"
+          if [ "$declared_version" != "$actual_version" ]; then
+            echo "The declared version does not match the actual version."
+            exit 1
+          fi
+
+      - name: Run Tests
+        run: |
+          hatch run pytest -n auto --dist=worksteal -m "not integration" --pyargs pysail.tests pysail.tests._dev -q --timeout=60 --durations=20 || {
+            status=$?
+            # Pytest exits with code 5 when this version has no assigned tests.
+            test "$status" -eq 5
+          }
+
+      # Generate coverage report after Python tests
+      - name: Generate coverage report
+        run: |
+          # Wait for background Rust toolchain installation to complete
+          wait
+          BINARY_PATH=$(hatch run python -c 'import pysail._native; import os; print(os.path.dirname(pysail._native.__file__))')
+          echo "Binary path: $BINARY_PATH"
+          LLVM_PATH=$(.github/scripts/find-llvm-profdata.sh)
+          grcov target --binary-path "$BINARY_PATH" -s . \
+            --llvm-path "$LLVM_PATH" \
+            -t lcov --branch --ignore-not-existing \
+            -o coverage-python-${{ inputs.spark_version }}.info
+
+      - name: Upload Python coverage to Codecov
+        if: ${{ github.actor != 'dependabot[bot]' }}
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage-python-${{ inputs.spark_version }}.info
+          flags: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}
+          name: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}-${{ inputs.spark_version }}
+          fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
+          env_vars: OS
+
+  integration-test:
+    name: Test (integration)
+    if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
+    runs-on: ubuntu-latest
+    env:
+      HATCH_ENV: "test.spark-${{ inputs.spark_version }}"
+      PYSAIL_SOURCE_PATH: ${{ github.workspace }}/python/pysail
+      PYSAIL_TEST_SEED: ${{ inputs.seed }}
+      PYSAIL_TEST_SPARK_VERSIONS: ${{ inputs.spark_versions }}
+      PYSAIL_TEST_SUITE_CHOICES: ${{ inputs.suite_choices }}
+      # Coverage environment variables
+      RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/.github/scripts/rustc-workspace-wrapper.sh
+      LLVM_PROFILE_FILE: ${{ github.workspace }}/target/sail-python-integration-${{ inputs.spark_version }}-%p-%m.profraw
+    steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/setup-java@v5
-        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
         with:
           distribution: "corretto"
           java-version: "17"
 
       - uses: actions/cache/restore@v6
         id: ivy-cache
-        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
         name: Restore Ivy Cache
         with:
           path: |
@@ -110,16 +199,7 @@ jobs:
             exit 1
           fi
 
-      - name: Run Tests
-        run: |
-          hatch run pytest -n auto --dist=worksteal -m "not integration" --pyargs pysail.tests pysail.tests._dev -q --timeout=60 --durations=20 || {
-            status=$?
-            # Pytest exits with code 5 when this version has no assigned tests.
-            test "$status" -eq 5
-          }
-
       - name: Run Integration Tests
-        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
         run: |
           hatch run pytest -m integration --pyargs pysail.tests pysail.tests._dev -q --timeout=60 --durations=20 || {
             status=$?
@@ -129,7 +209,6 @@ jobs:
 
       - name: Resolve Ivy Cache Save Key
         id: ivy-cache-save
-        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
         env:
           CACHE_PREFIX: ${{ format('python-tests-ivy-{0}-{1}-{2}-{3}', inputs.spark_version, runner.os, runner.arch, hashFiles('python/pysail/testing/_dev/spark/utils/jvm.py')) }}
           MATCHED_KEY: ${{ steps.ivy-cache.outputs.cache-matched-key }}
@@ -144,7 +223,7 @@ jobs:
             ~/.ivy2.5.2
           key: ${{ steps.ivy-cache-save.outputs.key }}
 
-      # Generate coverage report after Python tests
+      # Generate coverage report after Python integration tests
       - name: Generate coverage report
         run: |
           # Wait for background Rust toolchain installation to complete
@@ -155,15 +234,15 @@ jobs:
           grcov target --binary-path "$BINARY_PATH" -s . \
             --llvm-path "$LLVM_PATH" \
             -t lcov --branch --ignore-not-existing \
-            -o coverage-python-${{ inputs.spark_version }}.info
+            -o coverage-python-integration-${{ inputs.spark_version }}.info
 
       - name: Upload Python coverage to Codecov
         if: ${{ github.actor != 'dependabot[bot]' }}
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage-python-${{ inputs.spark_version }}.info
+          files: coverage-python-integration-${{ inputs.spark_version }}.info
           flags: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}
-          name: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}-${{ inputs.spark_version }}
+          name: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}-integration-${{ inputs.spark_version }}
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
           env_vars: OS
