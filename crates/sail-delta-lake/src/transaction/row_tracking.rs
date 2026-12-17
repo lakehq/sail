@@ -214,6 +214,7 @@ pub(super) fn assign_row_tracking(
                 || matches!(
                     operation,
                     DeltaOperation::DynamicPartitionOverwrite { .. }
+                        | DeltaOperation::Reorg { .. }
                         | DeltaOperation::Optimize { .. }
                         | DeltaOperation::Update { .. }
                         | DeltaOperation::Delete { .. }

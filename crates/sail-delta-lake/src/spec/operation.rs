@@ -95,6 +95,9 @@ pub enum DeltaOperation {
         #[serde(default)]
         cluster_by: Vec<String>,
     },
+    Reorg {
+        predicate: Option<String>,
+    },
     VacuumStart {
         retention_check_enabled: bool,
         specified_retention_millis: Option<i64>,
@@ -194,6 +197,7 @@ impl DeltaOperation {
             Self::Clone { .. } => "CLONE",
             Self::Convert { .. } => "CONVERT",
             Self::Optimize { .. } => "OPTIMIZE",
+            Self::Reorg { .. } => "REORG",
             Self::VacuumStart { .. } => "VACUUM START",
             Self::VacuumEnd { .. } => "VACUUM END",
             Self::ReplaceColumns { .. } => "REPLACE COLUMNS",
@@ -273,6 +277,14 @@ impl DeltaOperation {
                 insert_json(&mut parameters, "zOrderBy", z_order_by)?;
                 insert_json(&mut parameters, "clusterBy", cluster_by)?;
                 insert_opt(&mut parameters, "auto", Some(false));
+            }
+            Self::Reorg { predicate } => {
+                insert_json(
+                    &mut parameters,
+                    "predicate",
+                    &predicate.iter().collect::<Vec<_>>(),
+                )?;
+                insert_opt(&mut parameters, "applyPurge", Some(true));
             }
             Self::VacuumStart {
                 retention_check_enabled,
@@ -421,7 +433,13 @@ impl DeltaOperation {
         self.operation_parameters_string_map().map(|parameters| {
             parameters
                 .into_iter()
-                .map(|(key, value)| (key, Value::String(value)))
+                .map(|(key, value)| {
+                    if matches!(self, Self::Reorg { .. }) && key == "applyPurge" {
+                        (key, Value::Bool(true))
+                    } else {
+                        (key, Value::String(value))
+                    }
+                })
                 .collect()
         })
     }
@@ -455,6 +473,7 @@ impl DeltaOperation {
             self,
             Self::FileSystemCheck {}
                 | Self::Optimize { .. }
+                | Self::Reorg { .. }
                 | Self::VacuumStart { .. }
                 | Self::VacuumEnd {}
         )
@@ -464,6 +483,11 @@ impl DeltaOperation {
         CommitInfo {
             operation: Some(self.name().into()),
             operation_parameters: self.operation_parameters().ok(),
+            info: if matches!(self, Self::Reorg { .. }) {
+                HashMap::from([("dataChange".to_string(), Value::Bool(false))])
+            } else {
+                HashMap::new()
+            },
             // FIXME: use a proper engine name
             engine_info: Some(format!("sail-delta-lake:{}", env!("CARGO_PKG_VERSION"))),
             ..Default::default()

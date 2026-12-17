@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::Field;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
 use futures::{StreamExt, TryStreamExt};
@@ -27,7 +27,8 @@ use crate::deletion_vector::resolve_dv_absolute_path;
 use crate::schema::manager::{
     is_check_constraint_property, protocol_for_existing_table, strip_protocol_properties,
 };
-use crate::schema::{ColumnMappingBase, arrow_field_physical_name, column_mapping_mode};
+use crate::schema::paths::{parquet_path_key, physical_paths};
+use crate::schema::{ColumnMappingBase, column_mapping_mode};
 use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
 use crate::spec::statistics::validate_stats_columns;
 use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
@@ -91,68 +92,6 @@ fn table_url(path: &str) -> Result<Url> {
         url.set_path(&format!("{}/", url.path()));
     }
     Ok(url)
-}
-
-// Delta paths use element/key/value for collection members. Parquet wrapper
-// field names vary by writer, so only use physical names for actual struct fields.
-fn physical_paths(schema: &Schema, mode: ColumnMappingMode) -> HashSet<Vec<String>> {
-    fn visit(
-        data_type: &DataType,
-        mode: ColumnMappingMode,
-        path: &mut Vec<String>,
-        paths: &mut HashSet<Vec<String>>,
-    ) {
-        match data_type {
-            DataType::Struct(fields) => {
-                for field in fields {
-                    path.push(arrow_field_physical_name(field, mode).to_owned());
-                    paths.insert(path.clone());
-                    visit(field.data_type(), mode, path, paths);
-                    path.pop();
-                }
-            }
-            DataType::List(entry)
-            | DataType::LargeList(entry)
-            | DataType::FixedSizeList(entry, _) => {
-                path.push("element".into());
-                visit(entry.data_type(), mode, path, paths);
-                path.pop();
-            }
-            DataType::Map(entries, _) => {
-                if let DataType::Struct(fields) = entries.data_type() {
-                    for (name, field) in ["key", "value"].into_iter().zip(fields) {
-                        path.push(name.into());
-                        visit(field.data_type(), mode, path, paths);
-                        path.pop();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut paths = HashSet::new();
-    visit(
-        &DataType::Struct(schema.fields().clone()),
-        mode,
-        &mut Vec::new(),
-        &mut paths,
-    );
-    paths
-}
-
-// Spark's ParquetReadSupport looks up each field using toLowerCase(Locale.ROOT).
-// Preserve expansions (e.g. dotted capital I). Java and Rust can disagree on
-// word boundaries for final sigma, so protect both lowercase forms.
-fn parquet_path_key(path: &[String]) -> Vec<String> {
-    path.iter()
-        .map(|component| {
-            component
-                .chars()
-                .flat_map(char::to_lowercase)
-                .map(|ch| if ch == 'ς' { 'σ' } else { ch })
-                .collect()
-        })
-        .collect()
 }
 
 async fn validate_cdf_layout(
@@ -821,37 +760,4 @@ pub(crate) async fn prepare(
             }
         }),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn physical_paths_normalize_collection_wrappers_and_preserve_field_boundaries() {
-        let leaf = Field::new("public", DataType::Utf8, true).with_metadata(HashMap::from([(
-            ColumnMetadataKey::ColumnMappingPhysicalName
-                .as_ref()
-                .to_owned(),
-            "salary.net".to_string(),
-        )]));
-        let value = Field::new_list("values", Field::new_struct("item", vec![leaf], true), true);
-        let schema = Schema::new(vec![Field::new_map(
-            "x",
-            "entries",
-            Field::new("keys", DataType::Int32, false),
-            value,
-            false,
-            true,
-        )]);
-        assert_eq!(
-            physical_paths(&schema, ColumnMappingMode::Name),
-            HashSet::from([
-                vec!["x".to_string()],
-                ["x", "value", "element", "salary.net"]
-                    .map(str::to_owned)
-                    .to_vec(),
-            ])
-        );
-    }
 }

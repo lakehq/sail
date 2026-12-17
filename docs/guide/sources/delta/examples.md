@@ -290,6 +290,16 @@ VACUUM users LITE DRY RUN;
 
 Check the retention period before deleting files. Time travel and CDF reads can no longer use historical files after they are deleted. `OPTIMIZE` supports compaction. The `ZORDER` and `FULL` options are unsupported.
 
+### Purging deleted data
+
+`REORG TABLE ... APPLY (PURGE)` rewrites current files that contain rows masked by deletion vectors or columns dropped from the table schema. To limit the rewrite to specific partitions, use a `WHERE` clause that references only partition columns. For example, this command checks the 2025 partition of the `metrics` table.
+
+```sql
+REORG TABLE metrics WHERE year = 2025 APPLY (PURGE);
+```
+
+Omit `WHERE` to check the whole table. If no files need rewriting, the command leaves the table version unchanged. A rewrite preserves row IDs and commit versions when row tracking is enabled and produces no change feed rows. Historical snapshots can still read the original files until `VACUUM` removes them after the retention period.
+
 ## Column Mapping
 
 Column mapping lets a Delta table track columns by name or ID independently of their Parquet field names. Choose `name` or `id` when creating the table. These examples use separate locations:

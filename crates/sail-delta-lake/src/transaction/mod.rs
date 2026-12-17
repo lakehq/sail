@@ -471,6 +471,7 @@ impl OperationMetrics {
             | DeltaOperation::AlterColumn { .. }
             | DeltaOperation::ClusterBy { .. }
             | DeltaOperation::Optimize { .. }
+            | DeltaOperation::Reorg { .. }
             | DeltaOperation::VacuumStart { .. }
             | DeltaOperation::VacuumEnd {} => {}
         }

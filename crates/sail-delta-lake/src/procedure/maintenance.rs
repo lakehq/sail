@@ -128,7 +128,7 @@ impl DeltaMaintenanceExec {
         call.validate()?;
         if !matches!(
             call.invocation.procedure.name.as_str(),
-            "optimize" | "vacuum" | "restore"
+            "optimize" | "reorg" | "vacuum" | "restore"
         ) {
             return plan_err!("Unknown Delta maintenance operation");
         }
@@ -156,8 +156,10 @@ impl DeltaMaintenanceExec {
         input: Arc<dyn ExecutionPlan>,
         plan: DeltaOptimizePlan,
     ) -> Result<Self> {
-        if self.call.invocation.procedure.name != "optimize"
-            || input.schema() != crate::physical_plan::delta_action_schema()?
+        if !matches!(
+            self.call.invocation.procedure.name.as_str(),
+            "optimize" | "reorg"
+        ) || input.schema() != crate::physical_plan::delta_action_schema()?
             || plan.version < 0
             || plan.parallelism == 0
             || plan.considered < plan.removed.len()
@@ -320,7 +322,7 @@ async fn execute(
     .await?;
     validate_snapshot(&snapshot, &call.invocation, info.lakehouse_table.as_ref())?;
     match call.invocation.procedure.name.as_str() {
-        "optimize" => {
+        "optimize" | "reorg" => {
             let (Some(input), Some(plan)) = (input, optimize) else {
                 return internal_err!("OPTIMIZE is missing its rewrite plan");
             };
@@ -353,7 +355,7 @@ async fn execute(
 }
 
 /// Maintenance needs complete file state, not a metadata-only, CDF, or historical read.
-/// Only OPTIMIZE execution may pin the snapshot version selected during planning.
+/// Only rewrite execution may pin the snapshot version selected during planning.
 pub(super) fn resolve_maintenance_read_options(
     session: &dyn Session,
     options: Vec<OptionLayer>,
@@ -386,7 +388,7 @@ pub(super) fn validate_snapshot(
     if snapshot.protocol().is_catalog_managed() {
         if invocation.procedure.name == "vacuum" {
             vacuum::validate_catalog(snapshot, lakehouse_table)?;
-        } else if invocation.procedure.name == "optimize" {
+        } else if matches!(invocation.procedure.name.as_str(), "optimize" | "reorg") {
             let Some(lakehouse) = resolved_delta_catalog_context(lakehouse_table) else {
                 return plan_err!(
                     "catalog-managed Delta writes require a managed catalog table reference"
@@ -397,7 +399,8 @@ pub(super) fn validate_snapshot(
                     "Missing catalog table identity for catalog-managed Delta commit"
                 );
             }
-            if (super::optional_string(invocation, "zorder")?.is_some()
+            if (invocation.procedure.name == "reorg"
+                || super::optional_string(invocation, "zorder")?.is_some()
                 || snapshot
                     .protocol()
                     .supports_writer_feature(&TableFeature::RowTracking))
@@ -407,7 +410,8 @@ pub(super) fn validate_snapshot(
                     .is_some_and(|state| state.data_reorganization_allowed)
             {
                 return plan_err!(
-                    "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] OPTIMIZE requires DATA_REORGANIZATION permission from the managing catalog"
+                    "[DELTA_UNSUPPORTED_CATALOG_MANAGED_TABLE_OPERATION] {} requires DATA_REORGANIZATION permission from the managing catalog",
+                    invocation.procedure.name.to_ascii_uppercase()
                 );
             }
         } else {
@@ -569,6 +573,19 @@ mod tests {
 
         // OPTIMIZE with valid catalog context succeeds.
         validate_snapshot(&snapshot, &optimize_inv, Some(&catalog_context))?;
+
+        let reorg_inv = make_invocation(crate::spec::inspection::DeltaCommandType::Reorg);
+        assert!(matches!(
+            validate_snapshot(&snapshot, &reorg_inv, Some(&catalog_context)),
+            Err(datafusion_common::DataFusionError::Plan(message))
+                if message.contains("DATA_REORGANIZATION")
+        ));
+        let mut allowed = catalog_context.clone();
+        allowed
+            .delta
+            .get_or_insert_default()
+            .data_reorganization_allowed = true;
+        validate_snapshot(&snapshot, &reorg_inv, Some(&allowed))?;
 
         // Path-based OPTIMIZE without catalog context is rejected.
         let err = match validate_snapshot(&snapshot, &optimize_inv, None) {

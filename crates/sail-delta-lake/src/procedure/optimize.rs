@@ -77,7 +77,7 @@ pub(crate) async fn plan(
     let options = &node.options;
     let table_url = DeltaLakeSource::parse_table_url(session, node.paths.clone()).await?;
     let read_options = resolve_maintenance_read_options(session, node.read_options.clone(), None)?;
-    let (snapshot, _, scan_config) = load_delta_read_state(
+    let (snapshot, log_store, scan_config) = load_delta_read_state(
         session,
         table_url,
         None,
@@ -89,6 +89,7 @@ pub(crate) async fn plan(
     )
     .await?;
     super::maintenance::validate_snapshot(&snapshot, invocation, node.lakehouse_table.as_ref())?;
+    let purge = invocation.procedure.name == "reorg";
     let is_full = optional_bool(invocation, "full")?.unwrap_or(false);
     let zorder_clause = optional_string(invocation, "zorder")?;
     let is_clustered = crate::clustering::is_liquid_clustered(&snapshot);
@@ -177,12 +178,12 @@ pub(crate) async fn plan(
         .iter()
         .map(|col| col.physical_path.clone())
         .collect::<Vec<_>>();
-    let physical_clustering_cols = if is_clustered {
+    let physical_clustering_cols = if is_clustered && !purge {
         crate::clustering::extract_physical_clustering_columns(&snapshot)?
     } else {
         vec![]
     };
-    let logical_clustering_cols = if is_clustered {
+    let logical_clustering_cols = if is_clustered && !purge {
         crate::clustering::extract_logical_clustering_columns(&snapshot)?
     } else {
         vec![]
@@ -191,27 +192,38 @@ pub(crate) async fn plan(
         .iter()
         .map(|p| crate::clustering::format_logical_column_path(p))
         .collect::<Vec<_>>();
-    let min_size = positive_size(
-        options,
-        "spark.databricks.delta.optimize.minFileSize",
-        1 << 30,
-    )?;
+    // PURGE selects files by their contents, independent of OPTIMIZE thresholds.
+    let (min_size, ratio) = if purge {
+        (0, 0.0)
+    } else {
+        let min_size = positive_size(
+            options,
+            "spark.databricks.delta.optimize.minFileSize",
+            1 << 30,
+        )?;
+        let ratio = options
+            .get("spark.databricks.delta.optimize.maxDeletedRowsRatio")
+            .map(|value| value.parse::<f64>())
+            .transpose()
+            .map_err(|e| DeltaError::generic(e.to_string()))?
+            .unwrap_or(0.05);
+        if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+            return plan_err!("OPTIMIZE maxDeletedRowsRatio must be between zero and one");
+        }
+        (min_size, ratio)
+    };
     let max_size = positive_size(
         options,
         "spark.databricks.delta.optimize.maxFileSize",
         1 << 30,
     )?;
-    let ratio = options
-        .get("spark.databricks.delta.optimize.maxDeletedRowsRatio")
-        .map(|value| value.parse::<f64>())
-        .transpose()
-        .map_err(|e| DeltaError::generic(e.to_string()))?
-        .unwrap_or(0.05);
-    if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
-        return plan_err!("OPTIMIZE maxDeletedRowsRatio must be between zero and one");
-    }
     let candidates = select_files(&snapshot, filter.as_ref())?;
     let considered = candidates.len();
+    let candidates = if purge {
+        super::reorg::files_to_purge(session, &snapshot, &log_store, candidates).await?
+    } else {
+        candidates
+    };
     let mut bins = vec![];
     let mut optimized_partitions = 0;
     if is_clustered && !logical_clustering_cols.is_empty() {
@@ -367,7 +379,7 @@ pub(crate) async fn plan(
                     records <= 0 || dv.cardinality as f64 / records as f64 > ratio
                 })
             });
-            if is_full || add.size < min_size || dv_rewrite {
+            if purge || is_full || add.size < min_size || dv_rewrite {
                 let mut key = add
                     .partition_values
                     .iter()
@@ -400,7 +412,7 @@ pub(crate) async fn plan(
             let mut size = 0_i64;
             for file in files {
                 if size.saturating_add(file.size) > max_size && !bin.is_empty() {
-                    retain_bin(&mut bins, std::mem::take(&mut bin));
+                    retain_bin(&mut bins, std::mem::take(&mut bin), purge);
                     size = 0;
                 }
                 size = size
@@ -408,7 +420,7 @@ pub(crate) async fn plan(
                     .ok_or_else(|| DeltaError::generic("OPTIMIZE bin size overflow"))?;
                 bin.push(file);
             }
-            retain_bin(&mut bins, bin);
+            retain_bin(&mut bins, bin, purge);
             if bins.len() > before {
                 optimized_partitions += 1;
             }
@@ -431,11 +443,7 @@ pub(crate) async fn plan(
     let scan_output_schema =
         scan_config.enable_row_tracking(&snapshot, &schema, &row_tracking_cols);
     writer_options.materialized_row_tracking_columns = row_tracking_cols;
-    let operation = DeltaOperation::Optimize {
-        predicate: optional_string(invocation, "predicate")?.map(str::to_string),
-        z_order_by: zorder_column_names.clone(),
-        cluster_by: clustering_column_names.clone(),
-    };
+    let operation = rewrite_operation(invocation, &zorder_column_names, &clustering_column_names)?;
     let write_context = prepare_delta_write_context(
         snapshot.table_url(),
         Some(&snapshot),
@@ -602,6 +610,23 @@ pub(crate) async fn plan(
         .with_optimize(input, rewrite_plan)
 }
 
+fn rewrite_operation(
+    invocation: &LakeProcedureInvocation,
+    zorder_columns: &[String],
+    clustering_columns: &[String],
+) -> Result<DeltaOperation> {
+    let predicate = optional_string(invocation, "predicate")?.map(str::to_string);
+    Ok(if invocation.procedure.name == "reorg" {
+        DeltaOperation::Reorg { predicate }
+    } else {
+        DeltaOperation::Optimize {
+            predicate,
+            z_order_by: zorder_columns.to_vec(),
+            cluster_by: clustering_columns.to_vec(),
+        }
+    })
+}
+
 pub(super) async fn finish<C>(
     ctx: &C,
     lakehouse_table: Option<&LakehouseExecutionContext>,
@@ -626,11 +651,7 @@ where
         ..
     } = plan;
     let schema = snapshot.input_schema()?;
-    let operation = DeltaOperation::Optimize {
-        predicate: optional_string(invocation, "predicate")?.map(str::to_string),
-        z_order_by: zorder_columns.clone(),
-        cluster_by: clustering_columns.clone(),
-    };
+    let operation = rewrite_operation(invocation, zorder_columns, clustering_columns)?;
     let finished = Utc::now().timestamp_millis();
     if !removed.is_empty() {
         let mut actions = added
@@ -842,11 +863,11 @@ fn extract_clustering_string_boundaries(
     per_col
 }
 
-fn retain_bin(bins: &mut Vec<Vec<Add>>, bin: Vec<Add>) {
+fn retain_bin(bins: &mut Vec<Vec<Add>>, bin: Vec<Add>, purge: bool) {
     if bin.len() > 1
         || bin
             .first()
-            .is_some_and(|file| file.deletion_vector.is_some())
+            .is_some_and(|file| purge || file.deletion_vector.is_some())
     {
         bins.push(bin);
     }
