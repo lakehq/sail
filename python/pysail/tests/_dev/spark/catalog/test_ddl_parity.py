@@ -1603,6 +1603,120 @@ def test_drop_table_purge_managed_and_external(spark, managed_db, tmp_path, fmt)
         spark.sql(f"DROP TABLE IF EXISTS {external}")
 
 
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_drop_table_without_purge_managed_and_external(spark, managed_db, tmp_path, fmt):
+    managed = f"{managed_db}.ddl_drop_managed_{fmt}"
+    external = f"{managed_db}.ddl_drop_external_{fmt}"
+    ext_path = tmp_path / f"drop_ext_{fmt}"
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {managed}")
+        spark.sql(f"DROP TABLE IF EXISTS {external}")
+
+        spark.sql(f"CREATE TABLE {managed} (id INT, name STRING) USING {fmt}")
+        spark.sql(f"INSERT INTO {managed} VALUES (1, 'a'), (2, 'b')")
+        desc = {r.col_name: r.data_type for r in spark.sql(f"DESCRIBE EXTENDED {managed}").collect()}
+        managed_loc = desc.get("Location")
+        assert managed_loc
+        managed_dir = Path(managed_loc.removeprefix("file://"))
+        assert managed_dir.exists()
+
+        spark.sql(f"DROP TABLE {managed}").collect()
+        assert not spark.catalog.tableExists(managed)
+        if fmt == "iceberg":
+            assert managed_dir.exists()
+        else:
+            assert not managed_dir.exists()
+            # Recreating the managed table with different partition columns succeeds.
+            spark.sql(f"CREATE TABLE {managed} (id INT, name STRING) USING {fmt} PARTITIONED BY (name)")
+            spark.sql(f"INSERT INTO {managed} VALUES (1, 'a'), (2, 'b')")
+            assert sorted(spark.table(managed).collect()) == [(1, "a"), (2, "b")]
+
+        spark.sql(f"CREATE TABLE {external} (id INT) USING {fmt} LOCATION '{_escape(ext_path)}'")
+        spark.sql(f"INSERT INTO {external} VALUES (10)")
+        assert ext_path.exists()
+
+        spark.sql(f"DROP TABLE {external}").collect()
+        assert not spark.catalog.tableExists(external)
+        assert ext_path.exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {managed}")
+        spark.sql(f"DROP TABLE IF EXISTS {external}")
+
+
+def test_drop_and_recreate_delta_managed_table_dynamic_partition_overwrite(spark, managed_db):
+    from pyspark.sql import functions as f
+
+    t1 = f"{managed_db}.drop_recreate_owp"
+    t2 = f"{managed_db}.drop_recreate_iodp"
+    prev_mode = spark.conf.get("spark.sql.sources.partitionOverwriteMode")
+    try:
+        spark.createDataFrame([(1, "a", 10.0), (2, "b", 20.0)], "id int, name string, amount double").write.format(
+            "delta"
+        ).mode("overwrite").saveAsTable(t1)
+        spark.sql(f"DROP TABLE IF EXISTS {t1}")
+        spark.createDataFrame([(1, "a", 10.0), (2, "b", 20.0)], "id int, name string, amount double").writeTo(t1).using(
+            "delta"
+        ).partitionedBy(f.col("name")).create()
+        spark.createDataFrame([(20, "b", 200.0)], "id int, name string, amount double").writeTo(
+            t1
+        ).overwritePartitions()
+        assert sorted((r.id, r.amount) for r in spark.table(t1).collect()) == [(1, 10.0), (20, 200.0)]
+
+        spark.createDataFrame([(1, "a", 10.0), (2, "b", 20.0)], "id int, name string, amount double").write.format(
+            "delta"
+        ).mode("overwrite").saveAsTable(t2)
+        spark.sql(f"DROP TABLE IF EXISTS {t2}")
+        spark.sql(f"CREATE TABLE {t2} (id INT, name STRING, amount DOUBLE) USING delta PARTITIONED BY (name)")
+        spark.sql(f"INSERT INTO {t2} VALUES (1, 'a', 10.0), (2, 'b', 20.0)")
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+        spark.sql(f"INSERT OVERWRITE {t2} SELECT 22, 'b', 220.0")
+        assert sorted((r.id, r.amount) for r in spark.table(t2).collect()) == [(1, 10.0), (22, 220.0)]
+    finally:
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", prev_mode)
+        spark.sql(f"DROP TABLE IF EXISTS {t1}")
+        spark.sql(f"DROP TABLE IF EXISTS {t2}")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks")
+def test_drop_managed_table_at_symlink_does_not_delete_target(spark, managed_db, tmp_path):
+    external_target = tmp_path / "external_symlink_target"
+    external_target.mkdir(parents=True, exist_ok=True)
+    sentinel = external_target / "precious.txt"
+    sentinel.write_text("keep")
+
+    table = f"{managed_db}.symlink_tbl"
+    table_path = tmp_path / "warehouse" / "symlink_tbl"
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+        if table_path.exists():
+            import shutil
+
+            shutil.rmtree(table_path)
+        table_path.symlink_to(external_target, target_is_directory=True)
+
+        spark.sql(f"DROP TABLE {table}")
+        assert not spark.catalog.tableExists(table)
+        assert external_target.exists()
+        assert sentinel.read_text() == "keep"
+        assert not table_path.is_symlink()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_drop_managed_table_at_regular_file_location(spark, managed_db, tmp_path):
+    single_file = tmp_path / "single_table_file.parquet"
+    single_file.write_bytes(b"placeholder")
+    table = f"{managed_db}.single_file_tbl"
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING parquet")
+        spark.sql(f"ALTER TABLE {table} SET LOCATION '{_escape(single_file)}'")
+        spark.sql(f"DROP TABLE {table}")
+        assert not spark.catalog.tableExists(table)
+        assert not single_file.exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_purge_protects_empty_location_reading_from_working_directory(spark, managed_db, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     table = f"{managed_db}.data"

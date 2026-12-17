@@ -909,6 +909,10 @@ impl CatalogCommand {
                 let cache_scope = ListingCacheScope::resolve(ctx);
                 let cred_eviction =
                     prepare_table_storage_credentials_eviction(ctx, manager, &table);
+                let drop_storage: std::sync::Arc<dyn crate::provider::ManagedTableDropStorage> =
+                    std::sync::Arc::new(RuntimeManagedTableDropStorage {
+                        runtime_env: ctx.runtime_env(),
+                    });
                 if cache_scope.is_some() || cred_eviction.is_some() {
                     tokio::spawn(async move {
                         let _cache_guard = if let Some(cache_scope) = &cache_scope {
@@ -925,7 +929,9 @@ impl CatalogCommand {
                         } else {
                             None
                         };
-                        let result = provider.drop_table(&ns, &name, options).await;
+                        let result = provider
+                            .drop_table_with_storage(&ns, &name, options, Some(drop_storage))
+                            .await;
                         if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
                             && let Some(evict) = cred_eviction
                         {
@@ -938,7 +944,9 @@ impl CatalogCommand {
                         CatalogError::External(format!("DROP TABLE task failed: {e}"))
                     })??;
                 } else {
-                    provider.drop_table(&ns, &name, options).await?;
+                    provider
+                        .drop_table_with_storage(&ns, &name, options, Some(drop_storage))
+                        .await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -3179,6 +3187,53 @@ struct ShowFunctionsRow {
 #[derive(Serialize, Deserialize)]
 struct DescribeFunctionRow {
     function_desc: String,
+}
+
+struct RuntimeManagedTableDropStorage {
+    runtime_env: std::sync::Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+}
+
+#[async_trait::async_trait]
+impl crate::provider::ManagedTableDropStorage for RuntimeManagedTableDropStorage {
+    async fn read_iceberg_metadata(
+        &self,
+        location: &str,
+    ) -> CatalogResult<Option<crate::utils::LocalIcebergMetadata>> {
+        let resolved =
+            sail_object_store::resolve_object_store_path(self.runtime_env.as_ref(), location)
+                .map_err(|e| {
+                    CatalogError::External(format!(
+                        "DROP TABLE cannot resolve table location {location}: {e}"
+                    ))
+                })?;
+        crate::utils::read_remote_iceberg_metadata_properties(resolved.store(), resolved.prefix())
+            .await
+    }
+
+    async fn delete_table_location(&self, location: &str) -> CatalogResult<()> {
+        let resolved =
+            sail_object_store::resolve_object_store_path(self.runtime_env.as_ref(), location)
+                .map_err(|e| {
+                    CatalogError::External(format!(
+                        "DROP TABLE cannot resolve table location {location}: {e}"
+                    ))
+                })?;
+        if resolved.prefix().as_ref().is_empty() {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unsafe DROP TABLE location: {location}"
+            )));
+        }
+        sail_object_store::delete_object_store_directory(
+            resolved.store().as_ref(),
+            resolved.prefix(),
+        )
+        .await
+        .map_err(|e| {
+            CatalogError::External(format!(
+                "DROP TABLE failed to delete table directory {location}: {e}"
+            ))
+        })
+    }
 }
 
 #[cfg(test)]

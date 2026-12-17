@@ -251,16 +251,11 @@ fn parse_iceberg_metadata_file_name(file_name: &str) -> Option<(i32, IcebergMeta
     Some((version, codec))
 }
 
-fn decode_iceberg_metadata_file(
-    path: &std::path::Path,
+fn decode_iceberg_metadata_bytes(
+    raw: Vec<u8>,
     codec: IcebergMetadataCodec,
+    label: &str,
 ) -> CatalogResult<Vec<u8>> {
-    let raw = std::fs::read(path).map_err(|e| {
-        CatalogError::External(format!(
-            "failed to read Iceberg metadata {}: {e}",
-            path.display()
-        ))
-    })?;
     match codec {
         IcebergMetadataCodec::None => Ok(raw),
         IcebergMetadataCodec::Gzip => {
@@ -270,13 +265,45 @@ fn decode_iceberg_metadata_file(
             let mut out = Vec::new();
             decoder.read_to_end(&mut out).map_err(|e| {
                 CatalogError::External(format!(
-                    "failed to decompress Iceberg metadata {}: {e}",
-                    path.display()
+                    "failed to decompress Iceberg metadata {label}: {e}"
                 ))
             })?;
             Ok(out)
         }
     }
+}
+
+fn parse_iceberg_metadata_json(bytes: &[u8], label: &str) -> CatalogResult<LocalIcebergMetadata> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        CatalogError::External(format!("failed to parse Iceberg metadata {label}: {e}"))
+    })?;
+    let location = json
+        .get("location")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let mut properties = std::collections::HashMap::new();
+    if let Some(obj) = json.get("properties").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                properties.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    Ok(LocalIcebergMetadata {
+        location,
+        properties,
+    })
+}
+
+fn decode_iceberg_metadata_file(
+    path: &std::path::Path,
+    codec: IcebergMetadataCodec,
+) -> CatalogResult<Vec<u8>> {
+    let label = path.display().to_string();
+    let raw = std::fs::read(path).map_err(|e| {
+        CatalogError::External(format!("failed to read Iceberg metadata {label}: {e}"))
+    })?;
+    decode_iceberg_metadata_bytes(raw, codec, &label)
 }
 
 /// Discover and read the current Iceberg table metadata JSON's `properties` and
@@ -319,28 +346,93 @@ pub fn read_local_iceberg_metadata_properties(
         return Ok(None);
     };
     let bytes = decode_iceberg_metadata_file(&path, codec)?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-        CatalogError::External(format!(
-            "failed to parse Iceberg metadata {}: {e}",
-            path.display()
-        ))
-    })?;
-    let location = json
-        .get("location")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-    let mut properties = std::collections::HashMap::new();
-    if let Some(obj) = json.get("properties").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
-                properties.insert(k.clone(), s.to_owned());
+    let label = path.display().to_string();
+    Ok(Some(parse_iceberg_metadata_json(&bytes, &label)?))
+}
+
+/// Discover and read the current Iceberg table metadata JSON's `properties` and
+/// `location` from a remote object-store table prefix.
+pub async fn read_remote_iceberg_metadata_properties(
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    table_prefix: &object_store::path::Path,
+) -> CatalogResult<Option<LocalIcebergMetadata>> {
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+
+    let meta_prefix = table_prefix.clone().join("metadata");
+    let meta_depth = meta_prefix.parts().count();
+    let mut best: Option<(i32, String, object_store::path::Path, IcebergMetadataCodec)> = None;
+    let mut stream = store.list(Some(&meta_prefix));
+    loop {
+        match stream.try_next().await {
+            Ok(Some(meta)) => {
+                if !meta.location.prefix_matches(&meta_prefix) {
+                    continue;
+                }
+                if meta.location.parts().count() != meta_depth + 1 {
+                    continue;
+                }
+                let Some(file_name) = meta.location.filename() else {
+                    continue;
+                };
+                let Some((version, codec)) = parse_iceberg_metadata_file_name(file_name) else {
+                    continue;
+                };
+                let replace = match &best {
+                    None => true,
+                    Some((best_ver, best_name, _, _)) => {
+                        version > *best_ver
+                            || (version == *best_ver && file_name > best_name.as_str())
+                    }
+                };
+                if replace {
+                    best = Some((version, file_name.to_owned(), meta.location, codec));
+                }
+            }
+            Ok(None) => break,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => {
+                return Err(CatalogError::External(format!(
+                    "failed to list Iceberg metadata under {meta_prefix}: {e}"
+                )));
             }
         }
     }
-    Ok(Some(LocalIcebergMetadata {
-        location,
-        properties,
-    }))
+
+    let Some((_, _, path, codec)) = best else {
+        return Ok(None);
+    };
+    let label = path.to_string();
+    let raw = match store.get(&path).await {
+        Ok(result) => result
+            .bytes()
+            .await
+            .map_err(|e| {
+                CatalogError::External(format!("failed to read Iceberg metadata {label}: {e}"))
+            })?
+            .to_vec(),
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(e) => {
+            return Err(CatalogError::External(format!(
+                "failed to read Iceberg metadata {label}: {e}"
+            )));
+        }
+    };
+    let bytes = decode_iceberg_metadata_bytes(raw, codec, &label)?;
+    Ok(Some(parse_iceberg_metadata_json(&bytes, &label)?))
+}
+
+/// Checks whether normalized remote location `candidate` equals `prefix` or is
+/// nested underneath `prefix` on a path-segment boundary.
+pub fn remote_location_prefix_matches(prefix: &str, candidate: &str) -> bool {
+    let prefix = prefix.split_once('?').map_or(prefix, |(base, _)| base);
+    let candidate = candidate
+        .split_once('?')
+        .map_or(candidate, |(base, _)| base);
+    candidate == prefix
+        || candidate
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn has_url_scheme(value: &str) -> bool {

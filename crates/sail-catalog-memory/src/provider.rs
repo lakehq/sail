@@ -11,11 +11,13 @@ use sail_catalog::lakehouse::StagedTableReplacement;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
     CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions, CreateViewColumnOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
-    StageTableOptions, plain_lakehouse_create_table_metadata_requirement,
+    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
+    ManagedTableDropStorage, Namespace, StageTableOptions,
+    plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_catalog::utils::{
-    normalize_remote_table_location, quote_namespace_if_needed, resolve_local_table_dir,
+    normalize_remote_table_location, quote_namespace_if_needed, remote_location_prefix_matches,
+    resolve_local_table_dir,
 };
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, ManagedLocationReservation, TableColumnStatus,
@@ -107,9 +109,47 @@ enum CatalogLocation {
     Table(String),
 }
 
+fn strip_trailing_separators(path: &std::path::Path) -> std::path::PathBuf {
+    if path.parent().is_none() {
+        return path.to_path_buf();
+    }
+    let trimmed = path
+        .to_string_lossy()
+        .trim_end_matches(std::path::is_separator)
+        .to_string();
+    if trimmed.is_empty() {
+        path.to_path_buf()
+    } else {
+        std::path::PathBuf::from(trimmed)
+    }
+}
+
 /// Renames preserve storage and distinct databases can share a warehouse. Resolve aliases
 /// before deletion, keeping filesystem calls outside DashMap guards.
 fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> CatalogResult<()> {
+    let dir = strip_trailing_separators(dir);
+    if dir
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Unsafe DROP TABLE PURGE location: {}",
+            dir.display()
+        )));
+    }
+    let metadata = match std::fs::symlink_metadata(&dir) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(CatalogError::External(format!(
+                "Cannot inspect table location {}: {e}",
+                dir.display()
+            )));
+        }
+    };
+    let is_symlink = metadata.file_type().is_symlink();
+    let is_file = metadata.is_file();
+
     let resolve = |path: &std::path::Path| -> CatalogResult<Option<std::path::PathBuf>> {
         match path.canonicalize() {
             Ok(path) => Ok(Some(path)),
@@ -120,23 +160,25 @@ fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> Ca
             ))),
         }
     };
-    let Some(actual) = resolve(dir)? else {
-        return Ok(());
+    let actual = if is_symlink {
+        None
+    } else {
+        let Some(actual) = resolve(&dir)? else {
+            return Ok(());
+        };
+        let cwd = std::env::current_dir()
+            .and_then(std::fs::canonicalize)
+            .map_err(|e| {
+                CatalogError::External(format!("Cannot resolve working directory: {e}"))
+            })?;
+        if actual.parent().is_none() || cwd.starts_with(&actual) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unsafe DROP TABLE PURGE location: {}",
+                dir.display()
+            )));
+        }
+        Some(actual)
     };
-    let cwd = std::env::current_dir()
-        .and_then(std::fs::canonicalize)
-        .map_err(|e| CatalogError::External(format!("Cannot resolve working directory: {e}")))?;
-    if dir
-        .components()
-        .any(|part| part == std::path::Component::ParentDir)
-        || actual.parent().is_none()
-        || cwd.starts_with(&actual)
-    {
-        return Err(CatalogError::InvalidArgument(format!(
-            "Unsafe DROP TABLE PURGE location: {}",
-            dir.display()
-        )));
-    }
     for location in locations {
         // Database warehouses normally contain the target. A table containing the
         // target can own files inside it, such as Delta logs or Iceberg data.
@@ -157,17 +199,38 @@ fn purge_directory(dir: &std::path::Path, locations: Vec<CatalogLocation>) -> Ca
             .any(|part| part == std::path::Component::ParentDir)
             .then(|| sail_catalog::utils::normalize_local_table_dir(other.clone()));
         for path in normalized.iter().chain(std::iter::once(&other)) {
-            if overlaps(dir, path) || resolve(path)?.is_some_and(|path| overlaps(&actual, &path)) {
+            if overlaps(&dir, path)
+                || actual.as_deref().is_some_and(|actual| {
+                    resolve(path)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| overlaps(actual, &p))
+                })
+            {
                 return Ok(());
             }
         }
     }
-    std::fs::remove_dir_all(dir).map_err(|e| {
-        CatalogError::External(format!(
+    // Unlink symlinks and regular files directly so dropping a symlinked table path
+    // never deletes the symlink target directory.
+    if is_symlink || is_file {
+        return match std::fs::remove_file(&dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(CatalogError::External(format!(
+                "failed to purge table location at {}: {e}",
+                dir.display()
+            ))),
+        };
+    }
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CatalogError::External(format!(
             "failed to purge table directory at {}: {e}",
             dir.display()
-        ))
-    })
+        ))),
+    }
 }
 
 struct ReservedLocation {
@@ -937,16 +1000,34 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: DropTableOptions,
     ) -> CatalogResult<()> {
+        self.drop_table_with_storage(database, table, options, None)
+            .await
+    }
+
+    async fn drop_table_with_storage(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+        storage: Option<Arc<dyn ManagedTableDropStorage>>,
+    ) -> CatalogResult<()> {
+        enum DropStorageTarget {
+            Local {
+                dir: std::path::PathBuf,
+                is_iceberg: bool,
+            },
+            Remote {
+                location: String,
+                is_iceberg: bool,
+            },
+        }
+
         let DropTableOptions { if_exists, purge } = options;
         // Keep the alias check and deletion serialized with renames and re-creation.
-        let (purge_guards, _access) = if purge {
-            let locations = self.location_gate.clone().write_owned().await;
-            let namespace = self.namespace_gate(database).write_owned().await;
-            (Some((locations, namespace)), None)
-        } else {
-            (None, Some(self.table_access(database, table).await))
-        };
-        let purge_target = {
+        let location_guard = self.location_gate.clone().write_owned().await;
+        let namespace_guard = self.namespace_gate(database).write_owned().await;
+        let purge_guards = Some((location_guard, namespace_guard));
+        let drop_target = {
             let Some(mut db) = self.databases.get_mut(database) else {
                 if if_exists {
                     return Ok(());
@@ -957,36 +1038,68 @@ impl CatalogProvider for MemoryCatalogProvider {
                 ));
             };
             db.check_known(table)?;
-            let purge_target = match db.tables.get(table).map(|status| &status.kind) {
+            let drop_target = match db.tables.get(table).map(|status| &status.kind) {
                 Some(TableKind::Table {
                     format,
                     properties,
                     is_external: false,
                     location: Some(location),
                     ..
-                }) if purge => {
+                }) => {
                     let is_iceberg = format.eq_ignore_ascii_case("iceberg");
-                    if is_iceberg
-                        && properties.iter().any(|(key, value)| {
-                            key == "gc.enabled" && !value.eq_ignore_ascii_case("true")
-                        })
-                    {
-                        return Err(CatalogError::InvalidArgument(
-                            "Cannot purge Iceberg table: GC is disabled".into(),
-                        ));
+                    let is_migration_backup = properties.iter().any(|(key, value)| {
+                        key == sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY
+                            && value.eq_ignore_ascii_case("true")
+                    });
+                    // Migration backups share storage with the migrated Iceberg table and must
+                    // never delete underlying files on drop. For Iceberg managed tables,
+                    // DROP TABLE without PURGE is metadata-only (matching Iceberg
+                    // SparkCatalog.dropTable). For non-Iceberg managed tables (Delta, Parquet,
+                    // etc.), DROP TABLE deletes managed data like Spark's InMemoryCatalog.
+                    let should_delete_storage = !is_migration_backup && (purge || !is_iceberg);
+                    if !should_delete_storage {
+                        None
+                    } else {
+                        if is_iceberg
+                            && properties.iter().any(|(key, value)| {
+                                key == "gc.enabled" && !value.eq_ignore_ascii_case("true")
+                            })
+                        {
+                            return Err(CatalogError::InvalidArgument(
+                                "Cannot purge Iceberg table: GC is disabled".into(),
+                            ));
+                        }
+                        let operation = if purge {
+                            "DROP TABLE PURGE"
+                        } else {
+                            "DROP TABLE"
+                        };
+                        match resolve_local_table_dir(location, operation)? {
+                            Some(dir) => Some(DropStorageTarget::Local {
+                                dir: sail_catalog::utils::normalize_local_table_dir(dir),
+                                is_iceberg,
+                            }),
+                            None => {
+                                if storage.is_none() {
+                                    if purge {
+                                        return Err(CatalogError::NotSupported(format!(
+                                            "DROP TABLE PURGE for non-local table location: {location}"
+                                        )));
+                                    }
+                                    None
+                                } else {
+                                    Some(DropStorageTarget::Remote {
+                                        location: location.clone(),
+                                        is_iceberg,
+                                    })
+                                }
+                            }
+                        }
                     }
-                    let dir = resolve_local_table_dir(location, "DROP TABLE PURGE")?
-                        .map(sail_catalog::utils::normalize_local_table_dir)
-                        .ok_or_else(|| {
-                            CatalogError::NotSupported(format!(
-                                "DROP TABLE PURGE for non-local table location: {location}"
-                            ))
-                        })?;
-                    Some((dir, is_iceberg))
                 }
                 _ => None,
             };
-            let Some(purge_target) = purge_target else {
+            let Some(drop_target) = drop_target else {
                 db.changed(table);
                 let removed = db.tables.remove(table).is_some();
                 self.reserved_locations.retain(|_, reserved| {
@@ -999,127 +1112,241 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
                 return Err(CatalogError::NotFound(CatalogObject::Table, table.into()));
             };
-            purge_target
+            drop_target
         };
-        let (dir, is_iceberg) = purge_target;
-        let databases = self.databases.clone();
-        let reserved_locations = self.reserved_locations.clone();
-        let database = database.clone();
-        let table = table.to_owned();
-        tokio::task::spawn_blocking(move || -> CatalogResult<()> {
-            let _guards = purge_guards;
-            // Revalidate Iceberg GC policy under the exclusive location and namespace
-            // locks so concurrent ALTER/RENAME/REPLACE cannot race with directory removal.
-            if is_iceberg && dir.exists() {
-                if let Some(meta) =
-                    sail_catalog::utils::read_local_iceberg_metadata_properties(&dir)?
-                {
-                    if meta
-                        .properties
-                        .get("gc.enabled")
-                        .is_some_and(|value| !value.eq_ignore_ascii_case("true"))
+        match drop_target {
+            DropStorageTarget::Local { dir, is_iceberg } => {
+                let databases = self.databases.clone();
+                let reserved_locations = self.reserved_locations.clone();
+                let database = database.clone();
+                let table = table.to_owned();
+                tokio::task::spawn_blocking(move || -> CatalogResult<()> {
+                    let _guards = purge_guards;
+                    // Revalidate Iceberg GC policy under the exclusive location and namespace
+                    // locks so concurrent ALTER/RENAME/REPLACE cannot race with directory removal.
+                    if is_iceberg && dir.exists() {
+                        if let Some(meta) =
+                            sail_catalog::utils::read_local_iceberg_metadata_properties(&dir)?
+                        {
+                            if meta
+                                .properties
+                                .get("gc.enabled")
+                                .is_some_and(|value| !value.eq_ignore_ascii_case("true"))
+                            {
+                                return Err(CatalogError::InvalidArgument(
+                                    "Cannot purge Iceberg table: GC is disabled".into(),
+                                ));
+                            }
+                        } else if dir.join("metadata").exists() {
+                            return Err(CatalogError::InvalidArgument(
+                                "Cannot verify Iceberg GC policy".into(),
+                            ));
+                        }
+                    }
+                    let mut locations = Vec::new();
+                    for db in databases.iter() {
+                        locations.extend(
+                            db.status
+                                .location
+                                .iter()
+                                .cloned()
+                                .map(CatalogLocation::Database),
+                        );
+                        for (name, status) in &db.tables {
+                            if db.key() == &database && name == &table {
+                                continue;
+                            }
+                            if let TableKind::Table {
+                                format,
+                                location,
+                                properties,
+                                ..
+                            } = &status.kind
+                            {
+                                if let Some(location) = location {
+                                    locations.push(CatalogLocation::Table(location.to_owned()));
+                                }
+                                let other_dir = location.as_deref().and_then(|loc| {
+                                    resolve_local_table_dir(loc, "DROP TABLE PURGE")
+                                        .ok()
+                                        .flatten()
+                                        .map(sail_catalog::utils::normalize_local_table_dir)
+                                });
+                                for path in
+                                    sail_catalog::utils::iceberg_protected_paths_from_properties(
+                                        properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                                        other_dir.as_deref(),
+                                    )
+                                {
+                                    locations.push(CatalogLocation::Table(path));
+                                }
+                                if format.eq_ignore_ascii_case("iceberg")
+                                    && let Some(other_dir) = other_dir.as_deref()
+                                    && let Ok(Some(meta)) =
+                                        sail_catalog::utils::read_local_iceberg_metadata_properties(
+                                            other_dir,
+                                        )
+                                {
+                                    let meta_base = meta
+                                        .location
+                                        .as_deref()
+                                        .and_then(|loc| {
+                                            resolve_local_table_dir(loc, "DROP TABLE PURGE")
+                                                .ok()
+                                                .flatten()
+                                                .map(sail_catalog::utils::normalize_local_table_dir)
+                                        })
+                                        .unwrap_or_else(|| other_dir.to_path_buf());
+                                    if let Some(meta_loc) = meta.location {
+                                        locations.push(CatalogLocation::Table(meta_loc));
+                                    }
+                                    for path in
+                                        sail_catalog::utils::iceberg_protected_paths_from_properties(
+                                            meta.properties
+                                                .iter()
+                                                .map(|(k, v)| (k.as_str(), v.as_str())),
+                                            Some(&meta_base),
+                                        )
+                                    {
+                                        locations.push(CatalogLocation::Table(path));
+                                    }
+                                }
+                            } else if let Some(location) = status.kind.location() {
+                                locations.push(CatalogLocation::Table(location.to_owned()));
+                            }
+                        }
+                    }
+                    for entry in reserved_locations.iter() {
+                        let reserved = entry.value();
+                        if reserved.database != database || reserved.table != table {
+                            locations.push(CatalogLocation::Table(reserved.location.clone()));
+                        }
+                    }
+                    purge_directory(&dir, locations)?;
+                    if let Some(mut db) = databases.get_mut(&database) {
+                        db.changed(&table);
+                        db.tables.remove(&table);
+                    }
+                    reserved_locations.retain(|_, reserved| {
+                        !(reserved.database == database
+                            && reserved.table == table
+                            && reserved.catalog_owned)
+                    });
+                    Ok(())
+                })
+                .await
+                .map_err(|e| CatalogError::External(format!("DROP TABLE task failed: {e}")))?
+            }
+            DropStorageTarget::Remote {
+                location,
+                is_iceberg,
+            } => {
+                let target_norm = normalize_remote_table_location(&location).ok_or_else(|| {
+                    CatalogError::InvalidArgument(format!("Unsafe DROP TABLE location: {location}"))
+                })?;
+                let Some(storage) = storage else {
+                    return Err(CatalogError::Internal(
+                        "missing storage backend for remote DROP TABLE".into(),
+                    ));
+                };
+                let databases = self.databases.clone();
+                let reserved_locations = self.reserved_locations.clone();
+                let database = database.clone();
+                let table = table.to_owned();
+                // Run remote deletion and metadata removal in a spawned task owning the
+                // location/namespace guards so cancelling the caller cannot release locks
+                // while remote storage cleanup is still in flight.
+                tokio::spawn(async move {
+                    let _guards = purge_guards;
+                    if is_iceberg
+                        && let Some(meta) = storage.read_iceberg_metadata(&location).await?
+                        && meta
+                            .properties
+                            .get("gc.enabled")
+                            .is_some_and(|value| !value.eq_ignore_ascii_case("true"))
                     {
                         return Err(CatalogError::InvalidArgument(
                             "Cannot purge Iceberg table: GC is disabled".into(),
                         ));
                     }
-                } else if dir.join("metadata").exists() {
-                    return Err(CatalogError::InvalidArgument(
-                        "Cannot verify Iceberg GC policy".into(),
-                    ));
-                }
-            }
-            let mut locations = Vec::new();
-            for db in databases.iter() {
-                locations.extend(
-                    db.status
-                        .location
-                        .iter()
-                        .cloned()
-                        .map(CatalogLocation::Database),
-                );
-                for (name, status) in &db.tables {
-                    if db.key() == &database && name == &table {
-                        continue;
-                    }
-                    if let TableKind::Table {
-                        format,
-                        location,
-                        properties,
-                        ..
-                    } = &status.kind
-                    {
-                        if let Some(location) = location {
-                            locations.push(CatalogLocation::Table(location.to_owned()));
-                        }
-                        let other_dir = location.as_deref().and_then(|loc| {
-                            resolve_local_table_dir(loc, "DROP TABLE PURGE")
-                                .ok()
-                                .flatten()
-                                .map(sail_catalog::utils::normalize_local_table_dir)
-                        });
-                        for path in sail_catalog::utils::iceberg_protected_paths_from_properties(
-                            properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                            other_dir.as_deref(),
-                        ) {
-                            locations.push(CatalogLocation::Table(path));
-                        }
-                        if format.eq_ignore_ascii_case("iceberg")
-                            && let Some(other_dir) = other_dir.as_deref()
-                            && let Ok(Some(meta)) =
-                                sail_catalog::utils::read_local_iceberg_metadata_properties(
-                                    other_dir,
-                                )
-                        {
-                                let meta_base = meta
+
+                    // Collect other catalog locations before awaiting remote deletion so
+                    // DashMap guards are never held across an await point.
+                    let locations = {
+                        let mut locations = Vec::new();
+                        for db in databases.iter() {
+                            locations.extend(
+                                db.status
                                     .location
-                                    .as_deref()
-                                    .and_then(|loc| {
-                                        resolve_local_table_dir(loc, "DROP TABLE PURGE")
-                                            .ok()
-                                            .flatten()
-                                            .map(sail_catalog::utils::normalize_local_table_dir)
-                                    })
-                                    .unwrap_or_else(|| other_dir.to_path_buf());
-                                if let Some(meta_loc) = meta.location {
-                                    locations.push(CatalogLocation::Table(meta_loc));
+                                    .iter()
+                                    .cloned()
+                                    .map(CatalogLocation::Database),
+                            );
+                            for (name, status) in &db.tables {
+                                if db.key() == &database && name == &table {
+                                    continue;
                                 }
-                                for path in
-                                    sail_catalog::utils::iceberg_protected_paths_from_properties(
-                                        meta.properties
-                                            .iter()
-                                            .map(|(k, v)| (k.as_str(), v.as_str())),
-                                        Some(&meta_base),
-                                    )
+                                if let TableKind::Table {
+                                    location: other_loc,
+                                    properties,
+                                    ..
+                                } = &status.kind
                                 {
-                                    locations.push(CatalogLocation::Table(path));
+                                    if let Some(other_loc) = other_loc {
+                                        locations.push(CatalogLocation::Table(other_loc.to_owned()));
+                                    }
+                                    for path in
+                                        sail_catalog::utils::iceberg_protected_paths_from_properties(
+                                            properties
+                                                .iter()
+                                                .map(|(k, v)| (k.as_str(), v.as_str())),
+                                            None,
+                                        )
+                                    {
+                                        locations.push(CatalogLocation::Table(path));
+                                    }
+                                } else if let Some(other_loc) = status.kind.location() {
+                                    locations.push(CatalogLocation::Table(other_loc.to_owned()));
                                 }
                             }
-                    } else if let Some(location) = status.kind.location() {
-                        locations.push(CatalogLocation::Table(location.to_owned()));
+                        }
+                        for entry in reserved_locations.iter() {
+                            let reserved = entry.value();
+                            if reserved.database != database || reserved.table != table {
+                                locations.push(CatalogLocation::Table(reserved.location.clone()));
+                            }
+                        }
+                        locations
+                    };
+
+                    let has_overlap = locations.iter().any(|loc| {
+                        let (other_loc, is_table) = match loc {
+                            CatalogLocation::Database(p) => (p.as_str(), false),
+                            CatalogLocation::Table(p) => (p.as_str(), true),
+                        };
+                        normalize_remote_table_location(other_loc).is_some_and(|other| {
+                            remote_location_prefix_matches(&target_norm, &other)
+                                || (is_table && remote_location_prefix_matches(&other, &target_norm))
+                        })
+                    });
+                    if !has_overlap {
+                        storage.delete_table_location(&location).await?;
                     }
-                }
+                    if let Some(mut db) = databases.get_mut(&database) {
+                        db.changed(&table);
+                        db.tables.remove(&table);
+                    }
+                    reserved_locations.retain(|_, reserved| {
+                        !(reserved.database == database
+                            && reserved.table == table
+                            && reserved.catalog_owned)
+                    });
+                    Ok(())
+                })
+                .await
+                .map_err(|e| CatalogError::External(format!("DROP TABLE task failed: {e}")))?
             }
-            for entry in reserved_locations.iter() {
-                let reserved = entry.value();
-                if reserved.database != database || reserved.table != table {
-                    locations.push(CatalogLocation::Table(reserved.location.clone()));
-                }
-            }
-            purge_directory(&dir, locations)?;
-            if let Some(mut db) = databases.get_mut(&database) {
-                db.changed(&table);
-                db.tables.remove(&table);
-            }
-            reserved_locations.retain(|_, reserved| {
-                !(reserved.database == database
-                    && reserved.table == table
-                    && reserved.catalog_owned)
-            });
-            Ok(())
-        })
-        .await
-        .map_err(|e| CatalogError::External(format!("DROP TABLE PURGE task failed: {e}")))?
+        }
     }
 
     async fn rename_table(
@@ -1385,9 +1612,15 @@ mod tests {
                 .as_nanos()
         ));
         let managed_purge_dir = base.join("managed_purge");
-        let managed_keep_dir = base.join("managed_keep");
+        let managed_drop_dir = base.join("managed_drop");
+        let managed_iceberg_keep_dir = base.join("managed_iceberg_keep");
         let external_purge_dir = base.join("external_purge");
-        for dir in [&managed_purge_dir, &managed_keep_dir, &external_purge_dir] {
+        for dir in [
+            &managed_purge_dir,
+            &managed_drop_dir,
+            &managed_iceberg_keep_dir,
+            &external_purge_dir,
+        ] {
             std::fs::create_dir_all(dir)?;
             std::fs::write(dir.join("data.parquet"), b"rows")?;
         }
@@ -1402,9 +1635,17 @@ mod tests {
         provider
             .create_table(
                 &db,
-                "managed_keep",
-                make_table_options(managed_keep_dir.to_string_lossy().into_owned(), false),
+                "managed_drop",
+                make_table_options(managed_drop_dir.to_string_lossy().into_owned(), false),
             )
+            .await?;
+        let mut iceberg_opts = make_table_options(
+            managed_iceberg_keep_dir.to_string_lossy().into_owned(),
+            false,
+        );
+        iceberg_opts.format = "iceberg".to_string();
+        provider
+            .create_table(&db, "managed_iceberg_keep", iceberg_opts)
             .await?;
         provider
             .create_table(
@@ -1427,18 +1668,31 @@ mod tests {
             .await?;
         assert!(!managed_purge_dir.exists());
 
-        // DROP without PURGE keeps directory.
+        // DROP without PURGE on non-Iceberg managed table also removes directory.
         provider
             .drop_table(
                 &db,
-                "managed_keep",
+                "managed_drop",
                 DropTableOptions {
                     if_exists: false,
                     purge: false,
                 },
             )
             .await?;
-        assert!(managed_keep_dir.exists());
+        assert!(!managed_drop_dir.exists());
+
+        // DROP without PURGE on managed Iceberg table preserves directory.
+        provider
+            .drop_table(
+                &db,
+                "managed_iceberg_keep",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+            )
+            .await?;
+        assert!(managed_iceberg_keep_dir.exists());
 
         // PURGE on external table preserves external directory.
         provider
@@ -1466,6 +1720,185 @@ mod tests {
             .await?;
 
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drop_table_with_storage_respects_aliases_backups_and_gc_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        use sail_catalog::error::{CatalogError, CatalogResult};
+        use sail_catalog::provider::ManagedTableDropStorage;
+
+        struct MockDropStorage {
+            deleted: Mutex<Vec<String>>,
+            gc_disabled_locations: Vec<String>,
+        }
+
+        #[async_trait::async_trait]
+        impl ManagedTableDropStorage for MockDropStorage {
+            async fn read_iceberg_metadata(
+                &self,
+                location: &str,
+            ) -> CatalogResult<Option<sail_catalog::utils::LocalIcebergMetadata>> {
+                if self.gc_disabled_locations.iter().any(|loc| loc == location) {
+                    Ok(Some(sail_catalog::utils::LocalIcebergMetadata {
+                        location: Some(location.to_string()),
+                        properties: HashMap::from([("gc.enabled".into(), "false".into())]),
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            async fn delete_table_location(&self, location: &str) -> CatalogResult<()> {
+                self.deleted
+                    .lock()
+                    .map_err(|_| CatalogError::Internal("lock poisoned".into()))?
+                    .push(location.to_string());
+                Ok(())
+            }
+        }
+
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let db = Namespace::try_from(vec!["default".to_string()])?;
+
+        let storage = Arc::new(MockDropStorage {
+            deleted: Mutex::new(Vec::new()),
+            gc_disabled_locations: vec!["memory://bucket/warehouse/iceberg_gc_off".to_string()],
+        });
+
+        let mut managed_opts =
+            make_table_options("memory://bucket/warehouse/managed_tbl".to_string(), false);
+        managed_opts.format = "delta".to_string();
+        provider
+            .create_table(&db, "managed_tbl", managed_opts)
+            .await?;
+
+        let mut backup_opts =
+            make_table_options("memory://bucket/warehouse/backup_tbl".to_string(), false);
+        backup_opts.properties.push((
+            sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY.to_string(),
+            "true".to_string(),
+        ));
+        provider
+            .create_table(&db, "backup_tbl", backup_opts)
+            .await?;
+
+        let mut iceberg_gc_off = make_table_options(
+            "memory://bucket/warehouse/iceberg_gc_off".to_string(),
+            false,
+        );
+        iceberg_gc_off.format = "iceberg".to_string();
+        provider
+            .create_table(&db, "iceberg_gc_off", iceberg_gc_off)
+            .await?;
+
+        provider
+            .create_table(
+                &db,
+                "external_tbl",
+                make_table_options("memory://bucket/warehouse/external_tbl".to_string(), true),
+            )
+            .await?;
+        provider
+            .create_table(
+                &db,
+                "aliased_tbl",
+                make_table_options("memory://bucket/warehouse/aliased_tbl".to_string(), false),
+            )
+            .await?;
+        provider
+            .create_table(
+                &db,
+                "aliased_ref",
+                make_table_options("memory://bucket/warehouse/aliased_tbl/".to_string(), true),
+            )
+            .await?;
+
+        // Managed Delta table on remote storage triggers storage deletion.
+        provider
+            .drop_table_with_storage(
+                &db,
+                "managed_tbl",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Some(Arc::clone(&storage) as Arc<dyn ManagedTableDropStorage>),
+            )
+            .await?;
+
+        // Migration backup table preserves storage even when managed.
+        provider
+            .drop_table_with_storage(
+                &db,
+                "backup_tbl",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: true,
+                },
+                Some(Arc::clone(&storage) as Arc<dyn ManagedTableDropStorage>),
+            )
+            .await?;
+
+        // External remote table preserves storage.
+        provider
+            .drop_table_with_storage(
+                &db,
+                "external_tbl",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: true,
+                },
+                Some(Arc::clone(&storage) as Arc<dyn ManagedTableDropStorage>),
+            )
+            .await?;
+
+        // Aliased remote table preserves storage.
+        provider
+            .drop_table_with_storage(
+                &db,
+                "aliased_tbl",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+                Some(Arc::clone(&storage) as Arc<dyn ManagedTableDropStorage>),
+            )
+            .await?;
+
+        // Iceberg PURGE with gc.enabled=false in remote metadata fails without deleting.
+        let result = provider
+            .drop_table_with_storage(
+                &db,
+                "iceberg_gc_off",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: true,
+                },
+                Some(Arc::clone(&storage) as Arc<dyn ManagedTableDropStorage>),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(err) if err.to_string().contains("GC is disabled")),
+            "expected GC disabled error, got: {result:?}"
+        );
+
+        let deleted = storage
+            .deleted
+            .lock()
+            .map_err(|_| CatalogError::Internal("lock poisoned".into()))?;
+        assert_eq!(
+            *deleted,
+            vec!["memory://bucket/warehouse/managed_tbl".to_string()]
+        );
         Ok(())
     }
 

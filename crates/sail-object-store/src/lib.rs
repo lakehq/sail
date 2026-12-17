@@ -8,8 +8,8 @@ mod s3;
 mod vended;
 
 pub use path::{
-    ResolvedObjectStorePath, delete_object_store_prefix_objects, parse_local_object_store_path,
-    parse_object_store_location, resolve_object_store_path,
+    ResolvedObjectStorePath, delete_object_store_directory, delete_object_store_prefix_objects,
+    parse_local_object_store_path, parse_object_store_location, resolve_object_store_path,
 };
 pub use registry::{
     AmbientObjectStoreFallback, DynamicObjectStoreRegistry, StoreWithMultipart, store_base_url,

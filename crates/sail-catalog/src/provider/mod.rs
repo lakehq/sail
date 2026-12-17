@@ -5,6 +5,8 @@ mod namespace;
 mod options;
 mod runtime;
 
+use std::sync::Arc;
+
 pub use cache::*;
 use datafusion::arrow::datatypes::SchemaRef;
 pub use namespace::*;
@@ -39,6 +41,18 @@ pub struct RegisteredIcebergSnapshot {
 /// A trait that defines the interface for a catalog.
 /// A catalog contains *databases*, where each database has a multi-level name
 /// that represents a *namespace*.
+/// Storage operations supplied by the catalog command executor to providers
+/// that clean up remote managed table storage on `DROP TABLE`.
+#[async_trait::async_trait]
+pub trait ManagedTableDropStorage: Send + Sync {
+    async fn read_iceberg_metadata(
+        &self,
+        location: &str,
+    ) -> CatalogResult<Option<crate::utils::LocalIcebergMetadata>>;
+
+    async fn delete_table_location(&self, location: &str) -> CatalogResult<()>;
+}
+
 /// A database contains *objects* such as *tables* and *views*.
 #[async_trait::async_trait]
 pub trait CatalogProvider: Send + Sync {
@@ -428,6 +442,18 @@ pub trait CatalogProvider: Send + Sync {
         table: &str,
         options: DropTableOptions,
     ) -> CatalogResult<()>;
+
+    /// Drops a table in the catalog with access to remote storage operations
+    /// for catalogs that manage storage deletion client-side.
+    async fn drop_table_with_storage(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+        _storage: Option<Arc<dyn ManagedTableDropStorage>>,
+    ) -> CatalogResult<()> {
+        self.drop_table(database, table, options).await
+    }
 
     async fn rename_table(
         &self,
