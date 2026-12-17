@@ -22,7 +22,7 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     CloneMetrics, DeltaCreateOptions, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
-    LakeSourceCreateTableResult, LakeSourceMetadata, TableMetadataRequest,
+    LakeSourceCreateTableResult, LakeSourceMetadata, LakeSourcePostCommit, TableMetadataRequest,
 };
 use sail_common_datafusion::session::plan::PlanService;
 use serde::{Deserialize, Serialize};
@@ -626,6 +626,7 @@ impl CatalogCommand {
                     create_plan,
                     created_metadata,
                     iceberg_publication,
+                    post_commit,
                     mut cleanup_guard,
                 }) = prepare_create_table_storage_metadata(
                     ctx,
@@ -644,7 +645,7 @@ impl CatalogCommand {
                         LakehouseCapability::IcebergTableDisplay,
                     )?
                 {
-                    let published = manager
+                    manager
                         .publish_iceberg_table(
                             &table,
                             PublishIcebergTableRequest {
@@ -655,9 +656,11 @@ impl CatalogCommand {
                                 display: *table_display,
                             },
                         )
-                        .await;
+                        .await?;
+                    if let Some(post_commit) = post_commit {
+                        post_commit.await;
+                    }
                     cleanup_guard.run_now();
-                    published?;
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
                 let (status, initial_credentials) = if let Some(create_commit) = created_metadata {
@@ -699,13 +702,16 @@ impl CatalogCommand {
                             },
                         )
                         .await;
-                    cleanup_guard.run_now();
                     (registered?, TableStorageCredentialsUpdate::NotLoaded)
                 } else {
-                    let created = manager.create_table_with_credentials(&table, options).await;
-                    cleanup_guard.run_now();
-                    created?
+                    manager
+                        .create_table_with_credentials(&table, options)
+                        .await?
                 };
+                if let Some(post_commit) = post_commit {
+                    post_commit.await;
+                }
+                cleanup_guard.run_now();
                 let location = match &status.kind {
                     TableKind::Table { location, .. } => location.as_deref(),
                     _ => None,
@@ -1843,6 +1849,7 @@ struct PreparedTableCreate {
     options: CreateTableOptions,
     create_plan: LakehouseCreatePlan,
     created_metadata: Option<DeltaCreatedVersion>,
+    post_commit: Option<LakeSourcePostCommit>,
     iceberg_publication: Option<(
         String,
         Box<sail_common_datafusion::catalog::iceberg::IcebergTableDisplay>,
@@ -1921,6 +1928,7 @@ async fn prepare_create_table_storage_metadata(
             create_plan,
             created_metadata: None,
             iceberg_publication: None,
+            post_commit: None,
             cleanup_guard,
         }));
     };
@@ -1994,6 +2002,7 @@ async fn prepare_create_table_storage_metadata(
         create_plan,
         created_metadata,
         iceberg_publication,
+        post_commit: metadata.post_commit,
         cleanup_guard,
     }))
 }

@@ -47,7 +47,7 @@ mod window;
 mod with_relations;
 
 pub(super) use cte::{CteInfo, CteKind};
-pub(super) use metadata::visit_expression_with_lambda_scope;
+pub(super) use metadata::{visit_expression_in_scope, visit_expression_with_lambda_scope};
 pub(super) use missing_input::{MissingInputBoundaries, MissingInputResolution};
 pub(super) use temp_view::{CatalogTableOrigin, LakePathOrigin, TableOrigin};
 

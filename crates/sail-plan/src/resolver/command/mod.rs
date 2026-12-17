@@ -23,6 +23,7 @@ mod function;
 mod insert;
 mod merge;
 mod procedure;
+mod replace_on;
 mod row_level;
 mod show;
 mod table_properties;

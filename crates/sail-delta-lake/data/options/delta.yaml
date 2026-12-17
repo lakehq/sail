@@ -573,7 +573,10 @@
 
 - key: write_partition_columns
   description: |
-    An option to control if delta will write partition columns to data files.
+    Internal Delta Spark writer option. User-provided values are ignored.
+    Use the `delta.writePartitionColumnsToParquet` table property to opt out of
+    materializing partition columns. The `materializePartitionColumns` writer
+    feature requires materialization regardless of the property.
   supported: false
   rust_type: bool
   scopes:

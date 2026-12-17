@@ -321,7 +321,8 @@ def test_row_tracking_dml_with_materialized_file_metadata_names(spark, tmp_path,
     assert _read_row_tracking(spark, path) == [(1, "y", first.row_id, 3), second]
 
 
-def test_row_tracking_dml_keeps_new_columns_during_schema_evolution(spark, tmp_path):
+@pytest.mark.parametrize("replace", ["using", "on"])
+def test_row_tracking_dml_keeps_new_columns_during_schema_evolution(spark, tmp_path, replace):
     path = tmp_path / "evolving_dml"
     table = f"delta.`{escape_sql_identifier(str(path))}`"
     spark.sql(f"CREATE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ({_ROW_TRACKING})").collect()
@@ -333,12 +334,14 @@ def test_row_tracking_dml_keeps_new_columns_during_schema_evolution(spark, tmp_p
     ).collect()
     assert _effective_row_tracking_from_parquet(path) == {**before, 1: (before[1][0], 2)}
     high_water_mark = _row_tracking_state(path)["high_water_mark"]
+    options = {"replaceUsing": "id"} if replace == "using" else {"replaceOn": "t.id = s.id", "targetAlias": "t"}
     (
         spark.sql("SELECT 2L AS id, 22L AS __sail_delta_row_id, 23L AS __sail_delta_row_commit_version")
+        .alias("s")
         .write.format("delta")
         .mode("overwrite")
         .option("mergeSchema", "true")
-        .option("replaceUsing", "id")
+        .options(**options)
         .save(str(path))
     )
     after = _effective_row_tracking_from_parquet(path)
@@ -385,6 +388,35 @@ def test_row_tracking_replace_where_rejects_unsupported_schema_change(spark, tmp
         )
     assert _row_tracking_state(path) == state
     assert _read_row_tracking(spark, path) == before
+
+
+def test_row_tracking_replace_on(spark, tmp_path):
+    path = tmp_path / "tracked_replace_on"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(
+        f"CREATE TABLE {target} (id BIGINT, value STRING) USING delta "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.enableChangeDataFeed' = 'true')"
+    )
+    spark.createDataFrame([(1, "a"), (2, "b"), (3, "c")], "id BIGINT, value STRING").coalesce(1).write.format(
+        "delta"
+    ).mode("append").save(str(path))
+    before = _effective_row_tracking_from_parquet(path)
+    state = _row_tracking_state(path)
+    assert len(state["active"]) == 1
+    spark.sql(f"INSERT INTO {target} AS t REPLACE ON t.id <= s.id SELECT * FROM VALUES (2L, 'new') AS s(id, value)")
+    after = _effective_row_tracking_from_parquet(path)
+    assert set(after) == {2, 3}
+    assert after[3] == before[3]
+    assert after[2][0] > state["high_water_mark"]
+    assert after[2][1] == 2
+    assert _row_tracking_state(path)["preserved"][2] == "true"
+    assert {r.id: (r.row_id, r.row_commit_version) for r in _read_row_tracking(spark, path)} == after
+    feed = spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", 2).load(str(path))
+    assert sorted(tuple(r) for r in feed.select("id", "value", "_change_type").collect()) == [
+        (1, "a", "delete"),
+        (2, "b", "delete"),
+        (2, "new", "insert"),
+    ]
 
 
 def test_row_tracking_replace_where(spark, tmp_path):

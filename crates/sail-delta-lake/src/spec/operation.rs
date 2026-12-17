@@ -45,6 +45,11 @@ pub enum WriteOverwriteScope {
     FullTable,
     /// Replaces only a subset of rows (`replaceWhere`, `DataFrameWriterV2.overwrite(condition)`).
     Partial,
+    /// Replaces rows that match any source row under a user predicate.
+    ReplaceOn {
+        condition: String,
+        touched_files: std::collections::HashSet<String>,
+    },
     /// Replaces matching keys. Each writer reports the files it rewrote to the committer.
     ReplaceUsing {
         columns: String,
@@ -329,6 +334,9 @@ impl DeltaOperation {
                 predicate,
                 overwrite_scope,
             } => {
+                if let Some(WriteOverwriteScope::ReplaceOn { condition, .. }) = overwrite_scope {
+                    parameters.insert("replaceOnCond".to_string(), condition.clone());
+                }
                 if let Some(WriteOverwriteScope::ReplaceUsing { columns, .. }) = overwrite_scope {
                     parameters.insert("replaceUsingCols".to_string(), format!("({columns})"));
                 }

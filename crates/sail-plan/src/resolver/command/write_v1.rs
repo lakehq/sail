@@ -42,12 +42,23 @@ impl PlanResolver<'_> {
             }
         });
 
-        let replace_using = if matches!(mode, Some(SaveMode::Overwrite)) {
-            parse_replace_using(&options, replace_where.is_some(), true)?
+        let replace_matching = if matches!(mode, Some(SaveMode::Overwrite)) {
+            parse_replace_matching(&options, replace_where.is_some(), true)?
         } else {
             None
         };
-        let input = self.resolve_write_input(*input, state).await?;
+        let input = if matches!(&replace_matching, Some(WriteMode::ReplaceOn(_)))
+            && matches!(
+                &save_type,
+                SaveType::Table {
+                    save_method: TableSaveMethod::InsertInto,
+                    ..
+                }
+            ) {
+            self.resolve_query_plan(*input, state).await?
+        } else {
+            self.resolve_write_input(*input, state).await?
+        };
         let clustering_columns = self.resolve_write_cluster_by_columns(clustering_columns)?;
 
         let partition_by = self.resolve_write_partition_by_expressions(partitioning_columns)?;
@@ -59,6 +70,17 @@ impl PlanResolver<'_> {
                     .default_table_file_format
                     .eq_ignore_ascii_case("delta")
             });
+        // Delta path writes parse replaceOn before checking the save mode
+        // or table existence. Append still inserts without matching rows.
+        if is_delta_source
+            && matches!(save_type, SaveType::Path(_) | SaveType::Sink)
+            && !matches!(mode, Some(SaveMode::Overwrite))
+            && let Some((_, value)) = options
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("replaceOn"))
+        {
+            parse_replace_on_expression(value)?;
+        }
         let mut builder = WritePlanBuilder::new()
             .with_partition_by(partition_by)
             .with_bucket_by(bucket_by)
@@ -68,18 +90,17 @@ impl PlanResolver<'_> {
         if let Some(source) = source {
             builder = builder.with_format(source);
         }
-        let to_write_mode = |mode: Option<SaveMode>| -> PlanResult<WriteMode> {
+        let to_write_mode = |mode: Option<SaveMode>,
+                             replace_matching: Option<WriteMode>|
+         -> PlanResult<WriteMode> {
             let write_mode = match mode {
                 Some(SaveMode::ErrorIfExists) | None => WriteMode::ErrorIfExists,
                 Some(SaveMode::IgnoreIfExists) => WriteMode::IgnoreIfExists,
                 Some(SaveMode::Append) => WriteMode::Append {
                     error_if_absent: false,
                 },
-                Some(SaveMode::Overwrite) => match (&replace_using, &replace_where) {
-                    (Some(columns), _) => WriteMode::ReplaceUsing {
-                        columns: columns.clone(),
-                        source_keys: vec![],
-                    },
+                Some(SaveMode::Overwrite) => match (replace_matching, &replace_where) {
+                    (Some(mode), _) => mode,
                     (_, Some(replace_where)) => WriteMode::truncate_where(replace_where.clone())?,
                     (None, None) => WriteMode::Replace {
                         error_if_absent: false,
@@ -90,7 +111,7 @@ impl PlanResolver<'_> {
         };
 
         let save_type = if is_delta_source
-            && (replace_using.is_some() || Self::is_delta_layout_write(&builder.options))
+            && (replace_matching.is_some() || Self::is_delta_layout_write(&builder.options))
             && let SaveType::Table {
                 table,
                 save_method: TableSaveMethod::SaveAsTable,
@@ -115,14 +136,14 @@ impl PlanResolver<'_> {
 
         match save_type {
             SaveType::Path(location) => {
-                let mode = to_write_mode(mode)?;
+                let mode = to_write_mode(mode, replace_matching)?;
                 builder = builder
                     .with_target(WriteTarget::DataSource)
                     .with_mode(mode)
                     .with_options(vec![("path".to_string(), location)]);
             }
             SaveType::Sink => {
-                let mode = to_write_mode(mode)?;
+                let mode = to_write_mode(mode, replace_matching)?;
                 // Any "path" option supplied by the user (e.g. via
                 // df.write.format(...).option("path", path).save()) remains in
                 // options and is picked up by WriteTarget::DataSource.
@@ -159,14 +180,8 @@ impl PlanResolver<'_> {
                         });
                 }
                 Some(SaveMode::Overwrite) => {
-                    let mode = if let Some(columns) = replace_using {
-                        WriteMode::ReplaceUsing {
-                            columns,
-                            source_keys: vec![],
-                        }
-                    } else {
-                        WriteMode::SaveAsTableOverwrite { replace_where }
-                    };
+                    let mode = replace_matching
+                        .unwrap_or(WriteMode::SaveAsTableOverwrite { replace_where });
                     builder = builder
                         .with_target(WriteTarget::Table {
                             table,
@@ -180,13 +195,7 @@ impl PlanResolver<'_> {
                 save_method: TableSaveMethod::InsertInto,
             } => {
                 let mode = match mode {
-                    Some(SaveMode::Overwrite) => match replace_using {
-                        Some(columns) => WriteMode::ReplaceUsing {
-                            columns,
-                            source_keys: vec![],
-                        },
-                        None => WriteMode::Truncate,
-                    },
+                    Some(SaveMode::Overwrite) => replace_matching.unwrap_or(WriteMode::Truncate),
                     _ => WriteMode::Append {
                         error_if_absent: true,
                     },
@@ -216,24 +225,24 @@ pub(super) fn parse_replace_using_column_names(
     parse_replace_using_columns(value).map(Some)
 }
 
-pub(super) fn parse_replace_using_option_layers(
+pub(super) fn parse_replace_matching_option_layers(
     options: &[OptionLayer],
     is_overwrite: bool,
-) -> PlanResult<Option<Vec<String>>> {
+) -> PlanResult<Option<WriteMode>> {
     let replace_where = find_write_option(options, "replaceWhere").is_some()
         || find_write_option(options, "replace_where").is_some();
-    parse_replace_using_with_lookup(
+    parse_replace_matching_with_lookup(
         |key| find_write_option(options, key),
         replace_where,
         is_overwrite,
     )
 }
 
-fn parse_replace_using(
+fn parse_replace_matching(
     options: &[(String, String)],
     replace_where: bool,
     is_overwrite: bool,
-) -> PlanResult<Option<Vec<String>>> {
+) -> PlanResult<Option<WriteMode>> {
     let option = |key: &str| {
         options
             .iter()
@@ -241,30 +250,32 @@ fn parse_replace_using(
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.as_str())
     };
-    parse_replace_using_with_lookup(option, replace_where, is_overwrite)
+    parse_replace_matching_with_lookup(option, replace_where, is_overwrite)
 }
 
-fn parse_replace_using_with_lookup<'a>(
+fn parse_replace_matching_with_lookup<'a>(
     option: impl Fn(&str) -> Option<&'a str>,
     replace_where: bool,
     is_overwrite: bool,
-) -> PlanResult<Option<Vec<String>>> {
-    let Some(value) = option("replaceUsing") else {
+) -> PlanResult<Option<WriteMode>> {
+    let using = option("replaceUsing");
+    let on = option("replaceOn");
+    if using.is_none() && on.is_none() {
         return Ok(None);
-    };
+    }
     if replace_where {
         return Err(PlanError::invalid(
-            "[DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceWhere and replaceUsing",
+            "[DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceWhere and replaceUsing or replaceOn",
         ));
     }
-    if option("replaceOn").is_some()
+    if (using.is_some() && on.is_some())
         || (is_overwrite
             && ["overwriteSchema", "overwrite_schema"]
                 .iter()
                 .any(|key| option(key).is_some_and(|v| v.eq_ignore_ascii_case("true"))))
     {
         return Err(PlanError::invalid(
-            "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing with replaceOn or overwriteSchema",
+            "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing, replaceOn or overwriteSchema",
         ));
     }
     if ["dataChange", "data_change"]
@@ -272,7 +283,7 @@ fn parse_replace_using_with_lookup<'a>(
         .any(|key| option(key).is_some_and(|v| v.eq_ignore_ascii_case("false")))
     {
         return Err(PlanError::invalid(
-            "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing and dataChange=false",
+            "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing or replaceOn with dataChange=false",
         ));
     }
     if ["partitionOverwriteMode", "partition_overwrite_mode"]
@@ -280,10 +291,35 @@ fn parse_replace_using_with_lookup<'a>(
         .any(|key| option(key).is_some())
     {
         return Err(PlanError::invalid(
-            "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceUsing and partitionOverwriteMode",
+            "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceUsing or replaceOn with partitionOverwriteMode",
         ));
     }
-    parse_replace_using_columns(value).map(Some)
+    if let Some(value) = using {
+        return Ok(Some(WriteMode::ReplaceUsing {
+            columns: parse_replace_using_columns(value)?,
+            source_keys: vec![],
+        }));
+    }
+    // Append ignores the matching condition after checking option compatibility.
+    let Some(value) = on.filter(|_| is_overwrite) else {
+        return Ok(None);
+    };
+    let expr = parse_replace_on_expression(value)?;
+    Ok(Some(WriteMode::ReplaceOn(
+        super::write::ReplaceOn::Unresolved {
+            condition: Box::new(spec::ExprWithSource {
+                expr,
+                source: Some(value.to_string()),
+            }),
+            target_alias: option("targetAlias").map(str::to_owned),
+        },
+    )))
+}
+
+fn parse_replace_on_expression(value: &str) -> PlanResult<spec::Expr> {
+    sail_sql_analyzer::parser::parse_replace_on_expression(value)
+        .and_then(sail_sql_analyzer::expression::from_ast_expression)
+        .map_err(|e| PlanError::invalid(format!("invalid replaceOn expression: {value} ({e})")))
 }
 
 fn parse_replace_using_columns(value: &str) -> PlanResult<Vec<String>> {

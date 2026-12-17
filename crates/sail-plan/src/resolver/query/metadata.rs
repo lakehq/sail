@@ -371,16 +371,27 @@ pub(in crate::resolver) fn visit_expression_with_lambda_scope(
     in_lambda: bool,
     visit: &mut impl FnMut(&spec::Expr, bool),
 ) {
+    visit_expression_in_scope(expr, &mut |expr| {
+        visit(expr, in_lambda);
+        if let spec::Expr::LambdaFunction { function, .. } = expr {
+            visit_expression_with_lambda_scope(function, true, visit);
+        }
+    });
+}
+
+/// Visit the current scope without entering subqueries or lambda bodies.
+pub(in crate::resolver) fn visit_expression_in_scope(
+    expr: &spec::Expr,
+    visit: &mut impl FnMut(&spec::Expr),
+) {
     use spec::Expr;
-    visit(expr, in_lambda);
-    let in_lambda = in_lambda || matches!(expr, Expr::LambdaFunction { .. });
-    let mut child = |expr: &spec::Expr| visit_expression_with_lambda_scope(expr, in_lambda, visit);
+    visit(expr);
+    let mut child = |expr: &spec::Expr| visit_expression_in_scope(expr, visit);
     match expr {
-        Expr::UnresolvedAttribute { .. } => {}
+        Expr::UnresolvedAttribute { .. } | Expr::LambdaFunction { .. } => {}
         Expr::Alias { expr, .. }
         | Expr::Cast { expr, .. }
         | Expr::InSubquery { expr, .. }
-        | Expr::LambdaFunction { function: expr, .. }
         | Expr::NamedArgument { value: expr, .. }
         | Expr::IdentifierClause { expr }
         | Expr::Table { expr }

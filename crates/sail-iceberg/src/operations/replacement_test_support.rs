@@ -149,16 +149,20 @@ impl ObjectStore for ReplacementStore {
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        assert!(
-            matches!(
-                self.fault,
-                ReplacementFault::PreflightList
-                    | ReplacementFault::BootstrapRace
-                    | ReplacementFault::ConditionalConflict
-            ),
-            "replacement must not delete potentially published files"
-        );
-        let paths = paths.inspect_ok(|path| {
+        let fault = self.fault;
+        let paths = paths.inspect_ok(move |path| {
+            if path.as_ref().contains("/metadata/.pending-hint-") {
+                return;
+            }
+            assert!(
+                matches!(
+                    fault,
+                    ReplacementFault::PreflightList
+                        | ReplacementFault::BootstrapRace
+                        | ReplacementFault::ConditionalConflict
+                ),
+                "replacement must not delete potentially published files"
+            );
             assert!(
                 path.as_ref().ends_with(".avro"),
                 "only definitely unpublished manifests may be deleted: {path}"
